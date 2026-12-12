@@ -186,7 +186,7 @@ fn chat_options(raw: Option<&Value>) -> Result<ChatOptions, String> {
 /// runs through Claude's one-shot completion. A failed answer is a result with `ok: false`, never a
 /// throw: the script decides what then.
 async fn ask(s: &Server, schedule: &Value, prompt: &str, opts: &AskOptions) -> Value {
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     ask_with_cli(s, schedule, prompt, opts, std::path::Path::new(&cli)).await
 }
 

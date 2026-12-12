@@ -665,9 +665,21 @@ fn spawn_detached_supervisor(
     if minimal {
         cmd.arg("--minimal");
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    // The supervisor writes its records on stderr, as when `ppm start` starts it (`spawn_detached_process`): with stderr
+    // discarded, a supervisor the watchdog started left no line at all when it failed or panicked.
+    cmd.stdin(Stdio::null());
+    match crate::platform::open_append_create_private_0600(&log_file(home))
+        .and_then(|out| Ok((out.try_clone()?, out)))
+    {
+        Ok((out, err)) => {
+            cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+            cmd.env(crate::supervisor::STDIO_IS_LOG_ENV, "1");
+        }
+        Err(e) => {
+            watchdog_log(home, "WARN", &format!("cannot open ppm.log for the supervisor's output: {e}"));
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
 
     #[cfg(unix)]
     {

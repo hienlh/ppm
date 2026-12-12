@@ -117,10 +117,97 @@ pub(crate) fn extension_folder(folder: &Path) -> io::Result<PathBuf> {
     std::path::absolute(root()?.join(folder))
 }
 
+/// The Claude Code CLI every Claude process PPM starts runs: `PPM_RS_CLAUDE_CLI` when set; else, in an install (an
+/// `app/` beside the binary), the CLI the pinned SDK ships, as TS gets it (the SDK picks its own CLI when PPM names
+/// none); else `claude` on `PATH`.
+///
+/// The `PATH` CLI used to be the default, and nothing ties its version to the SDK's: on a Windows machine whose
+/// `claude` was a WinGet 2.1.177, every chat ended at once with "version 2.1.280 or newer is required" for the default
+/// model. A checkout (no `app/` beside the binary: `cargo run`, the suites) keeps `PATH`, where the suites put their
+/// fake CLIs.
+pub(crate) fn claude_cli() -> std::ffi::OsString {
+    if let Some(cli) = std::env::var_os("PPM_RS_CLAUDE_CLI").filter(|v| !v.is_empty()) {
+        return cli;
+    }
+    static BUNDLED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    BUNDLED
+        .get_or_init(|| {
+            let dir = exe_dir()?;
+            installed_app(Some(dir))?;
+            bundled_claude_cli(dir, std::env::consts::OS, std::env::consts::ARCH, cfg!(target_env = "musl"), &|p| p.is_file())
+        })
+        .clone()
+        .map(PathBuf::into_os_string)
+        .unwrap_or_else(|| "claude".into())
+}
+
+/// The SDK's own lookup (`@anthropic-ai/claude-agent-sdk-<os>-<arch>[-musl]/claude[.exe]`, glibc before musl unless
+/// this build is musl), done the way Node resolves a package from `exe_dir`: in `node_modules` of each folder up from
+/// it, and under the main package's own `node_modules` when npm nested the SDK there.
+fn bundled_claude_cli(exe_dir: &Path, os: &str, arch: &str, musl: bool, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let os = match os {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let base = format!("claude-agent-sdk-{os}-{arch}");
+    let packages = if os == "linux" {
+        let (first, second) = (base.clone(), format!("{base}-musl"));
+        if musl { vec![second, first] } else { vec![first, second] }
+    } else {
+        vec![base]
+    };
+    let file = if os == "win32" { "claude.exe" } else { "claude" };
+    let main = crate::ops::upgrade::NPM_PACKAGE;
+    exe_dir.ancestors().find_map(|dir| {
+        [dir.join("node_modules"), dir.join("node_modules").join(main).join("node_modules")]
+            .into_iter()
+            .flat_map(|nm| packages.iter().map(move |p| nm.join("@anthropic-ai").join(p).join(file)))
+            .find(|candidate| exists(candidate))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn the_sdk_s_own_cli_is_found_as_node_would_find_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let put = |rel: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"x").unwrap();
+            p
+        };
+        let exists = |p: &Path| p.is_file();
+        // A Windows install folder: the SDK beside the binary.
+        let win = put("win/node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe");
+        assert_eq!(bundled_claude_cli(&root.join("win"), "windows", "x86_64", false, &exists), Some(win));
+        // npm, hoisted: the binary in its platform package, the SDK two folders up.
+        let hoisted = put("g/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude");
+        let bin = root.join("g/node_modules/@hienlh/ppm-darwin-arm64");
+        assert_eq!(bundled_claude_cli(&bin, "macos", "aarch64", false, &exists), Some(hoisted));
+        // npm, nested under the main package.
+        let nested = put("n/node_modules/@hienlh/ppm/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude");
+        let bin = root.join("n/node_modules/@hienlh/ppm-linux-x64");
+        assert_eq!(bundled_claude_cli(&bin, "linux", "x86_64", false, &exists), Some(nested));
+        // glibc before musl, unless the build is musl.
+        let glibc = put("m/node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64/claude");
+        let musl = put("m/node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64-musl/claude");
+        assert_eq!(bundled_claude_cli(&root.join("m"), "linux", "aarch64", false, &exists), Some(glibc));
+        assert_eq!(bundled_claude_cli(&root.join("m"), "linux", "aarch64", true, &exists), Some(musl));
+        // Another platform's CLI is never taken, and nothing found means `PATH`.
+        assert_eq!(bundled_claude_cli(&root.join("win"), "linux", "x86_64", false, &exists), None);
+        assert_eq!(bundled_claude_cli(&root.join("none"), "windows", "x86_64", false, &|_| false), None);
+    }
 
     #[test]
     fn a_checkout_reads_everything_from_the_working_directory_as_before() {

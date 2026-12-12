@@ -1242,7 +1242,7 @@
   },
   {
     "name": "session_set_mode",
-    "description": "Change one chat's permission mode. Only the PPM Assistant (any project) and a project's manager chat (its own project) may call it. Modes, least to most permissive: plan, default (ask before edits), acceptEdits (edit without asking), bypassPermissions (run every tool without asking). Making a chat stricter happens at once. Giving it more rights shows the user a card and waits for their answer; you cannot allow it yourself, so say why in `reason`. Bypass is asked once per project: after the user allows it, other chats of that project move to Bypass without a card. A turn already running finishes in its old mode; the new one applies from the chat's next turn.",
+    "description": "Change one chat's permission mode. Only the PPM Assistant (any project) and a project's manager chat (its own project) may call it. Modes, least to most permissive: plan, default (ask before edits), acceptEdits (edit without asking), bypassPermissions (run every tool without asking). Making a chat stricter happens at once. Giving it more rights shows the user a card and waits for their answer; you cannot allow it yourself, so say why in `reason`. Bypass is asked once per project: after the user allows it, other chats of that project move to Bypass without a card. The new mode applies at once, to a turn already running too: a Claude chat runs its next step in it; a Codex chat is paused between two steps, once no command or write it knows of is running, and PPM continues it in the new mode (while it runs a spawned agent, only after that agent finishes). `takes_effect` in the result says which happened.",
     "inputSchema": {
       "type": "object",
       "properties": {

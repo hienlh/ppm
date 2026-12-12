@@ -35,7 +35,7 @@ fn spare_key(request: &Value) -> String {
 }
 
 fn cli() -> std::ffi::OsString {
-    std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into())
+    crate::app_files::claude_cli()
 }
 
 fn login(picked: &Option<(String, String)>) -> crate::accounts::CliLogin {

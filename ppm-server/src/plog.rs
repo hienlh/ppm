@@ -98,6 +98,37 @@ pub fn use_records() {
     RECORDS.store(true, Relaxed);
 }
 
+/// Every panic also leaves a `FATAL [panic]` record, before the standard hook prints its own lines. A process started
+/// detached (the supervisor the Windows watchdog starts, a server the supervisor starts) has no console, so a panic that
+/// ends it would otherwise leave nothing that the Logs window can place in time. Installed once, first thing in `main`,
+/// for every mode; it writes a record only once the process writes records (its stderr is `ppm.log`).
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if RECORDS.load(Relaxed) {
+            write_line(&mut std::io::stderr().lock(), &panic_record(now_ms(), info));
+        }
+        previous(info);
+    }));
+}
+
+fn panic_record(ms: i64, info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = info
+        .payload()
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| info.payload().downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(non-string payload)".to_owned());
+    let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+    let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+    record_line(
+        ms,
+        Level::Fatal,
+        "panic",
+        format_args!("pid {} thread '{thread}' panicked at {at}: {payload}", std::process::id()),
+    )
+}
+
 /// One line on stderr: a record in a process that writes records, else `console_prefix` + the message, which is what
 /// the replaced `eprintln!` printed.
 pub fn emit(level: Level, tag: &str, console_prefix: &str, msg: fmt::Arguments) {
@@ -217,6 +248,19 @@ macro_rules! log_fatal {
 mod tests {
     use super::*;
     use crate::logs::index::{index_for, Format, LV_ERROR, SOURCES};
+
+    #[test]
+    fn a_panic_becomes_one_fatal_record_with_its_place_and_message() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = seen.clone();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| *sink.lock().unwrap() = panic_record(1_765_250_431_466, info)));
+        let _ = std::thread::Builder::new().name("probe".into()).spawn(|| panic!("boom {}", 7)).unwrap().join();
+        std::panic::set_hook(previous);
+        let line = seen.lock().unwrap().clone();
+        assert!(line.starts_with("[2025-12-09T03:20:31.466Z] [FATAL] [panic] pid "), "{line}");
+        assert!(line.contains("thread 'probe' panicked at ") && line.contains("plog.rs:") && line.ends_with(": boom 7\n"), "{line}");
+    }
 
     #[test]
     fn a_record_is_the_reference_format() {

@@ -346,9 +346,8 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
     };
     let env = spawn::child_env(&server, &project);
     let login = crate::accounts::CliLogin { token: token.clone(), ..Default::default() };
-    let bypass = mode == "bypassPermissions";
-    // The hooks a turn in this mode would send (`socket.rs`), the bypass hard-limit hook included.
-    let hooks_init = crate::basic::file_changes::capture::hooks(bypass, bypass && super::smart::limits_in_bypass(&server));
+    // The hooks a turn would send (`socket.rs`): the same in every mode.
+    let hooks_init = crate::basic::file_changes::capture::hooks();
     let digest = {
         let args: Vec<&str> = plan.args.iter().map(String::as_str).collect();
         let paths: Vec<String> = plan.config_paths().into_iter().map(str::to_owned).collect();
@@ -366,7 +365,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         .digest(token.as_deref())
     };
     let ttl = super::claude_warm::credential_cache_ttl_ms(provider, token.as_deref());
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     // `ai.claude_sdk_host`: the spare is a query on the SDK host, with the options its turn would open (`prewarm`).
     let host_options = if super::sdk_host::enabled() {
         let env = super::claude_env::query_env(super::claude_env::EnvInputs {

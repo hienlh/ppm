@@ -191,6 +191,16 @@ pub(crate) fn with_kept_picks(new: &[String], old: &[String]) -> Option<Vec<Stri
     Some(out)
 }
 
+/// `args` with the mode its `--permission-mode` names replaced: a kept CLI that was switched live (`set_permission_mode`)
+/// still carries the mode it was spawned in, and `queryOptions.permissionMode` follows the switch in TS. None when the
+/// line names no mode.
+pub(crate) fn with_permission_mode(args: &[String], mode: &str) -> Option<Vec<String>> {
+    let at = args.iter().position(|a| a == "--permission-mode")? + 1;
+    let mut out = args.to_vec();
+    *out.get_mut(at)? = mode.to_owned();
+    Some(out)
+}
+
 /// Why a parked CLI was not the one this turn needed, as the turn's cold start reports it. TS tears a stream down when
 /// the model, effort, mode or thinking changes (`set_model`, `set_effort`, `permission_mode`, `set_thinking`); anything
 /// else is a changed option.
@@ -332,6 +342,18 @@ mod tests {
         let no_effort = v(&["-p", "--session-id", "s", "--model", "a"]);
         assert_eq!(with_kept_picks(&new, &no_effort), Some(v(&["-p", "--resume", "s", "--model", "a", "--mcp-config", "/tmp/2"])));
         assert_eq!(with_kept_picks(&v(&["-p"]), &old), None);
+    }
+
+    #[test]
+    fn a_cli_switched_live_is_matched_by_the_mode_it_is_in_not_the_one_it_was_spawned_in() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let spawned = v(&["--resume", "s", "--permission-mode", "default", "--model", "a"]);
+        let next_turn = v(&["--resume", "s", "--permission-mode", "bypassPermissions", "--model", "a"]);
+        assert_eq!(mismatch_reason(&spawned, &next_turn), "permission_mode");
+        let switched = with_permission_mode(&spawned, "bypassPermissions").unwrap();
+        assert_eq!(switched, next_turn, "only the mode's value moves");
+        assert_eq!(with_permission_mode(&v(&["--model", "a"]), "plan"), None, "no mode on the line, nothing to move");
+        assert_eq!(with_permission_mode(&v(&["--permission-mode"]), "plan"), None, "a flag with no value is left alone");
     }
 
     #[test]

@@ -226,7 +226,7 @@ async fn spawn_claude_cli(
             return Ok(ClaudeRun::Host(Some(conn)));
         }
     }
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     let mut cmd = Command::new(cli);
     crate::claude::strip_claude_child_env(&mut cmd, false);
     cmd.current_dir(cwd)

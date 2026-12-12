@@ -361,6 +361,19 @@ impl Drop for AssistantDeleteLock {
     }
 }
 
+/// Where a chat's new mode took effect (`AppliedChatMode`).
+pub(crate) struct AppliedMode {
+    pub(crate) session_id: String,
+    /// `none`: no subprocess to restart: none runs, it already ran in the mode, or it took the mode live (`live`). `now` or
+    /// `after-turn`: the provider could not switch it live, so it is restarted at once (idle) or at its first idle moment,
+    /// and the running turn finishes in the old mode.
+    pub(crate) restart: &'static str,
+    /// Set when the running subprocess took the mode without a restart.
+    pub(crate) live: Option<super::live_mode::TakesEffect>,
+    /// With `SafePoint`: a spawned agent runs, and the turn keeps its old mode until it finishes.
+    pub(crate) waiting_for_agent: bool,
+}
+
 /// The live chats by `{project}/{id}`. The map is taken after every handle lock (lock order at the top of the file), so it is
 /// never held while a handle's `state`, `preview` or `cards` is taken: `entries` and `handle` copy handles out first.
 #[derive(Clone, Default)]
@@ -1290,18 +1303,44 @@ impl Chats {
         }
     }
     /// `applyChatPermissionMode`: stores a chat's new mode under every id it has had, tells the open chat (its tabs adopt it,
-    /// `permission_mode_changed`), and restarts a live subprocess still in another mode at its first idle moment, so a turn
-    /// already running finishes in the mode it started in. Answers the chat's id and whether the subprocess restarted now,
-    /// will after its turn, or needs nothing.
+    /// `permission_mode_changed`), and puts it in force in the chat's live provider, a turn in progress included
+    /// (`follow_mode_live`): Claude's CLI decides its next tool call in it, a Codex turn is stopped at a safe point and goes
+    /// on in it. A provider that cannot, or refuses, keeps the mode it started in and is restarted at its first idle
+    /// moment instead, so a turn already running finishes in the old mode. Answers the chat's id, and how the mode took
+    /// effect: `live`, or a `restart` that happened now, will after the turn, or is not needed.
     pub(crate) async fn apply_permission_mode(
         &self,
         server: &Server,
         session: &str,
         mode: &str,
-    ) -> Result<(String, &'static str), api::Failure> {
+    ) -> Result<AppliedMode, api::Failure> {
         let id = self.canonical_of(session);
-        let (store_id, chosen) = (id.clone(), mode.to_owned());
-        let aliases = api::db(server.clone(), move |db| {
+        let aliases = self.store_mode_under_aliases(server, &id, mode).await?;
+        // An open chat is kept under its stored id, which an Antigravity or Cursor chat's listed id is not.
+        let open: Vec<String> =
+            self.entries().into_iter().filter_map(|(key, _)| key.rsplit_once('/').map(|(_, raw)| raw.to_owned())).collect();
+        let live = aliases.iter().find(|a| open.contains(a)).map_or(session, String::as_str);
+        let Some((raw, handle)) = self.adopt_mode(live, &id, mode) else {
+            return Ok(AppliedMode { session_id: id, restart: "none", live: None, waiting_for_agent: false });
+        };
+        use super::live_mode::LiveSwitch;
+        match self.follow_mode_live(server, &handle, &id, mode).await {
+            Some(LiveSwitch::Taken { takes_effect, waiting_for_agent }) => {
+                Ok(AppliedMode { session_id: id, restart: "none", live: Some(takes_effect), waiting_for_agent })
+            }
+            refused => {
+                if let Some(LiveSwitch::Refused(why)) = refused {
+                    log_warn!("chat", "session={id} mode {mode} could not go live ({why}); restarting at its first idle moment");
+                }
+                let restart = self.restart_for_mode(server, &handle, &raw, mode);
+                Ok(AppliedMode { session_id: id, restart, live: None, waiting_for_agent: false })
+            }
+        }
+    }
+    /// A mode, stored for the chat under every id it has had. Answers those ids.
+    async fn store_mode_under_aliases(&self, server: &Server, id: &str, mode: &str) -> Result<Vec<String>, api::Failure> {
+        let (store_id, chosen) = (id.to_owned(), mode.to_owned());
+        api::db(server.clone(), move |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let aliases = super::permission_mode::mode_ids(&tx, &store_id)?;
             for alias in &aliases {
@@ -1314,34 +1353,45 @@ impl Chats {
             tx.commit()?;
             Ok(aliases)
         })
-        .await?;
-        // An open chat is kept under its stored id, which an Antigravity or Cursor chat's listed id is not.
-        let open: Vec<String> =
-            self.entries().into_iter().filter_map(|(key, _)| key.rsplit_once('/').map(|(_, raw)| raw.to_owned())).collect();
-        let live = aliases.iter().find(|a| open.contains(a)).map_or(session, String::as_str);
-        let restart = self.put_mode_in_force(server, live, &id, mode);
-        Ok((id, restart))
+        .await
     }
-    /// The live half of `applyChatPermissionMode`, for a mode already stored: the open chat adopts it and tells its tabs,
-    /// and a live subprocess in another mode restarts at its first idle moment.
-    pub(crate) fn put_mode_in_force(&self, server: &Server, session: &str, id: &str, mode: &str) -> &'static str {
-        let found = self.entries().into_iter().find(|(key, handle)| {
+    /// The open chat for `session` or `id`, with the id its key holds.
+    fn open_entry(&self, session: &str, id: &str) -> Option<(String, Handle)> {
+        let (key, handle) = self.entries().into_iter().find(|(key, handle)| {
             let Some((_, raw)) = key.rsplit_once('/') else { return false };
             raw == session || raw == id || handle.preview.lock().unwrap().canonical.as_deref() == Some(id)
-        });
-        let Some((key, handle)) = found else { return "none" };
+        })?;
         let raw = key.rsplit_once('/').map_or(key.as_str(), |(_, raw)| raw).to_owned();
+        Some((raw, handle))
+    }
+    /// The open chat adopts `mode` and tells its tabs, which take it over even over a mode picked earlier in the tab
+    /// (otherwise their next message would send the old mode back).
+    fn adopt_mode(&self, session: &str, id: &str, mode: &str) -> Option<(String, Handle)> {
+        let (raw, handle) = self.open_entry(session, id)?;
         handle.state.lock().unwrap()["permissionMode"] = json!(mode);
         let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode}));
+        Some((raw, handle))
+    }
+    /// The live half of `applyChatPermissionMode` for a caller that cannot wait (`bootstrap/choices.rs`, inside a database
+    /// closure): the open chat adopts the mode and tells its tabs, and a live subprocess in another mode restarts at its
+    /// first idle moment.
+    pub(crate) fn put_mode_in_force(&self, server: &Server, session: &str, id: &str, mode: &str) -> &'static str {
+        let Some((raw, handle)) = self.adopt_mode(session, id, mode) else { return "none" };
+        self.restart_for_mode(server, &handle, &raw, mode)
+    }
+    /// `restartForModeAtIdle`: a live subprocess that could not take a new mode keeps the one it started in, so it is
+    /// restarted the way a binding change restarts it: at once when idle, else at its first idle moment. `none` when no
+    /// subprocess is kept (the next turn starts in the mode) or it already runs in it, or is about to.
+    fn restart_for_mode(&self, server: &Server, handle: &Handle, raw: &str, mode: &str) -> &'static str {
         let (aborted, restart) = {
             let state = handle.state.lock().unwrap();
             let mut preview = handle.preview.lock().unwrap();
-            if !preview.warm || preview.live_mode.as_deref() == Some(mode) {
+            if !preview.warm || preview.target_mode() == Some(mode) {
                 return "none";
             }
             preview.binding_restart_pending = true;
             preview.restart_why = Some("permission_mode".into());
-            let aborted = consume_idle_restart(&state, &mut preview, handle.provider.as_str(), &raw);
+            let aborted = consume_idle_restart(&state, &mut preview, handle.provider.as_str(), raw);
             (aborted, if preview.binding_restart_pending { "after-turn" } else { "now" })
         };
         if let Some((trace_id, provider_id, reason)) = aborted {
@@ -1357,6 +1407,130 @@ impl Chats {
             );
         }
         restart
+    }
+    /// `followModeLive`: hands a chat's new mode to its live provider, the turn in progress included. Claude switches the
+    /// running CLI (`set_permission_mode`; its hooks read the mode per call), Codex stops the turn at a safe point and goes on
+    /// in it (`CodexModeState`). None when there is nothing to switch: no live provider, the mode is the one the chat is in or
+    /// waits for, or the chat's mode is not the stored one's to decide (a PPM Assistant chat runs under its own policy and an
+    /// extension-bound chat under its tool policy, both fixed when the subprocess starts).
+    async fn follow_mode_live(&self, server: &Server, handle: &Handle, id: &str, mode: &str) -> Option<super::live_mode::LiveSwitch> {
+        use super::live_mode::{cli_mode, CodexModeRequest, LiveSwitch, TakesEffect};
+        if handle.project == "__assistant__" {
+            return None;
+        }
+        let (bound, design) = {
+            let id = id.to_owned();
+            api::db(server.clone(), move |db| {
+                let design = db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)", [&id], |r| r.get::<_, bool>(0))?;
+                Ok((super::mode_change::bound_with_tool_policy(db, &id)?, design))
+            })
+            .await
+            .ok()?
+        };
+        if bound {
+            return None;
+        }
+        match handle.provider {
+            Provider::Claude => {
+                let (controller, target) = {
+                    let preview = handle.preview.lock().unwrap();
+                    (preview.claude_control.clone(), preview.target_mode().map(str::to_owned))
+                };
+                let controller = controller?;
+                if target.as_deref() == Some(mode) {
+                    return None;
+                }
+                let wire = cli_mode(design, mode);
+                let asked = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    controller.request(json!({"subtype": "set_permission_mode", "mode": wire}), true),
+                )
+                .await;
+                match asked {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => return Some(LiveSwitch::Refused(e.to_string())),
+                    Err(_) => return Some(LiveSwitch::Refused("the CLI did not answer".into())),
+                }
+                // Recorded only once the CLI took it, so the hooks never act on a mode the CLI is not in.
+                let mut preview = handle.preview.lock().unwrap();
+                preview.set_cli_mode(wire);
+                preview.live_mode = Some(live_mode_of(&handle.project, mode));
+                preview.pending_live_mode = None;
+                log_info!("chat", "session={id} permission mode is now {mode} in the running CLI");
+                Some(LiveSwitch::now())
+            }
+            Provider::Codex => {
+                let (sender, target, warm) = {
+                    let preview = handle.preview.lock().unwrap();
+                    (preview.codex_mode.clone(), preview.target_mode().map(str::to_owned), preview.warm)
+                };
+                if target.as_deref() == Some(mode) {
+                    return None;
+                }
+                let Some(sender) = sender else {
+                    // Idle: a Codex turn opens its own app-server under the stored mode, so the next turn starts in it.
+                    if !warm {
+                        return None;
+                    }
+                    let mut preview = handle.preview.lock().unwrap();
+                    preview.live_mode = Some(live_mode_of(&handle.project, mode));
+                    preview.pending_live_mode = None;
+                    return Some(LiveSwitch::next_turn());
+                };
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                if sender.send(CodexModeRequest { mode: mode.to_owned(), reply }).is_err() {
+                    return Some(LiveSwitch::Refused("the turn ended".into()));
+                }
+                let switched = match tokio::time::timeout(std::time::Duration::from_secs(10), answer).await {
+                    Ok(Ok(switched)) => switched,
+                    _ => LiveSwitch::Refused("the turn did not answer".into()),
+                };
+                if let LiveSwitch::Taken { takes_effect, .. } = &switched {
+                    // A provider that stops the turn first keeps the old policy until then, and says when it is gone.
+                    let mut preview = handle.preview.lock().unwrap();
+                    if *takes_effect == TakesEffect::SafePoint {
+                        preview.pending_live_mode = Some(mode.to_owned());
+                    } else {
+                        preview.live_mode = Some(live_mode_of(&handle.project, mode));
+                        preview.pending_live_mode = None;
+                    }
+                }
+                Some(switched)
+            }
+            _ => None,
+        }
+    }
+    /// The socket doors' half of `applyChatPermissionMode` (the mode picker, and a message carrying another mode) for a mode
+    /// already stored: switch the live provider, or restart it at its first idle moment when it cannot switch
+    /// (`followModeOrRestart`). A person's tab only: the caller checks (`live_mode::by_person`).
+    async fn follow_mode_or_restart(
+        &self,
+        server: &Server,
+        handle: &Handle,
+        session: &str,
+        id: &str,
+        mode: &str,
+    ) -> Option<super::live_mode::LiveSwitch> {
+        let switched = self.follow_mode_live(server, handle, id, mode).await;
+        if let Some(super::live_mode::LiveSwitch::Refused(why)) = &switched {
+            let restart = self.restart_for_mode(server, handle, session, mode);
+            log_warn!("chat", "session={id} mode {mode} could not go live ({why}); restart {restart}");
+        }
+        switched
+    }
+    /// The mode picker, and a person's message carrying another mode: the chat keeps the mode, its tabs adopt it (`tell_tabs`,
+    /// for the picker; a message's own tab already holds it) and the live provider takes it before the message reaches it.
+    async fn pick_mode(&self, server: &Server, handle: &Handle, session: &str, mode: &str, tell_tabs: bool) -> Option<super::live_mode::LiveSwitch> {
+        let id = handle.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| session.to_owned());
+        if let Err(e) = self.store_mode_under_aliases(server, &id, mode).await {
+            log_warn!("chat", "session={id} could not save permission mode: {}", e.1);
+            return None;
+        }
+        handle.state.lock().unwrap()["permissionMode"] = json!(mode);
+        if tell_tabs {
+            let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode}));
+        }
+        self.follow_mode_or_restart(server, handle, session, &id, mode).await
     }
     /// Completes a deferred restart once `project/id` is idle with no pending approval or queued messages.
     pub(crate) fn restart_if_idle(&self, server: &Server, project: &str, id: &str) {
@@ -1388,6 +1562,8 @@ impl Chats {
     /// which no CLI that is alive between turns has, so that branch never runs and is not ported.
     pub(crate) fn mcp_signed_in(&self, server_name: &str) {
         for (_, handle) in self.entries() {
+            // Every chat: a refusal after this sign-in is news again (TS `handleMcpAuthorized`).
+            handle.preview.lock().unwrap().mcp_calls.signed_in(server_name);
             // An internal turn (group, schedule, proxy) is not in TS's `activeSessions`.
             if handle.is_deleted() || handle.preview.lock().unwrap().origin == Some(crate::assistant::full_mode::TurnOrigin::Internal) {
                 continue;
@@ -1778,6 +1954,19 @@ struct Preview {
     next_admission: u64,
     /// The mode the provider's running turn started in (`entry.liveMode`); read only while the chat is not idle.
     live_mode: Option<String>,
+    /// A mode the live provider took for a safe point (`LiveSwitch::Taken` `SafePoint`) and has not put in force yet: the turn
+    /// that keeps `live_mode` is still running (`pendingLiveMode`). A later change is compared with this, not with `live_mode`,
+    /// or changing back before the stop would be skipped. Cleared when that turn ends and when a turn starts.
+    pending_live_mode: Option<String>,
+    /// The mode the chat's Claude CLI is in now: the one it started in, then the one `set_permission_mode` put it in. The CLI's
+    /// hooks and `canUseTool` answers read it per call (`cli_mode_now`).
+    cli_mode: Option<&'static str>,
+    /// `cli_mode` is Bypass, readable without this lock by the CLI's shell capture (`ShellCapture`).
+    cli_bypass: Arc<std::sync::atomic::AtomicBool>,
+    /// Mode changes for the Codex turn that is running: its loop owns the tool calls and the approvals a safe point is judged by.
+    codex_mode: Option<mpsc::UnboundedSender<super::live_mode::CodexModeRequest>>,
+    /// The mode a Codex turn was stopped for with nothing queued behind it: PPM continues the chat in it (`mode_continue`).
+    mode_continue: Option<String>,
     /// Whether this session has completed a turn and holds warm state (mirrors TS `hasStreamingSession`).
     warm: bool,
     /// Deferred subprocess restart waiting for the session's next idle moment.
@@ -1809,8 +1998,9 @@ struct Preview {
     background_followup_active: bool,
     /// Whether this chat owes the user a "Chat completed" (ppm/108).
     done_gate: crate::notifications::chat_notify::DoneGate,
-    /// MCP servers the CLI last reported connected: one of them asking for a sign-in later lost it (`mcpConnected`).
-    mcp_connected: Vec<String>,
+    /// What the CLI's last `init` said of each MCP server, and which refused calls this chat was already told about
+    /// (TS `chat-mcp-blocked-calls.ts`): a sign-in notice is made only when the chat really calls a tool that is refused.
+    mcp_calls: crate::assistant::mcp_sign_in_notice::CallState,
     /// The live Claude CLI's control channel, while one runs for this chat (`/btw`, `/context-usage`).
     claude_control: Option<crate::claude::Controller>,
     /// What the chat's context is measured by, for `done`'s `contextWindowPct`; kept across turns.
@@ -1847,6 +2037,23 @@ impl Drop for CodexNameSlot {
             preview.codex_name = None;
         }
     }
+}
+
+/// Takes the Codex turn's mode channel away when the turn ends, however it ends, and puts a mode it was stopping for in force
+/// (the old policy went with the turn: `mode_applied`).
+struct CodexModeSlot(Arc<Mutex<Preview>>);
+impl Drop for CodexModeSlot {
+    fn drop(&mut self) {
+        if let Ok(mut preview) = self.0.lock() {
+            preview.codex_mode = None;
+            preview.mode_applied();
+        }
+    }
+}
+
+/// The mode the chat's Claude CLI is in now, which its hooks and approval answers follow (`LivePermissionMode.mode`).
+fn cli_mode_now(preview: &Mutex<Preview>, started_in: &'static str) -> &'static str {
+    preview.lock().unwrap().cli_mode.unwrap_or(started_in)
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -2615,6 +2822,26 @@ fn assistant_permissions_restart_fires_immediately_when_idle_and_defers_while_bu
 }
 
 impl Preview {
+    /// A turn is starting in `live` (`entry.liveMode = effectivePermissionMode(…)`): nothing waits for a stop any more.
+    fn start_turn_mode(&mut self, live: String) {
+        self.live_mode = Some(live);
+        self.pending_live_mode = None;
+    }
+    /// The Claude CLI is in `mode` now.
+    fn set_cli_mode(&mut self, mode: &'static str) {
+        self.cli_mode = Some(mode);
+        self.cli_bypass.store(mode == "bypassPermissions", std::sync::atomic::Ordering::SeqCst);
+    }
+    /// `mode_applied`: the turn that kept the old policy is over, so the mode it was waiting for is in force.
+    fn mode_applied(&mut self) {
+        if let Some(mode) = self.pending_live_mode.take() {
+            self.live_mode = Some(mode);
+        }
+    }
+    /// The mode the chat's live subprocess runs in, or will once a pending stop is over (`targetMode`).
+    fn target_mode(&self) -> Option<&str> {
+        super::live_mode::target_mode(&self.pending_live_mode, &self.live_mode)
+    }
     fn reset_answer(&mut self) {
         self.final_text.clear();
         self.final_units = 0;
@@ -2992,7 +3219,7 @@ async fn a_non_person_socket_gives_a_mode_only_to_a_chat_it_opens() {
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
-    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.remove("_modeContinue");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
 }
 
 /// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
@@ -4010,11 +4237,22 @@ async fn pick_answer(server: &Server, h: &Handle, assistant: bool) -> Value {
     reply
 }
 
+/// The person answered a card in the chat itself: this tab is the device they are on now, so a file the Assistant opens
+/// "for the user" lands there (TS `chat.ts`, `noteUserDevice` on an answered approval).
+fn note_answering_device(server: &Server, session: &str, client: Option<&str>) {
+    use crate::assistant::user_devices::{UserDevice, DEVICES};
+    if let Some(client) = client {
+        DEVICES.note(&server.chats.canonical_of(session), UserDevice::Browser { client_id: client.to_owned(), at: jiff::Timestamp::now().as_millisecond() });
+    }
+}
+
 async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::GrantScope, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool,has_query_origin:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     let (device_tx,mut device_rx)=mpsc::channel(16);
+    // The tab's own id, for `note_answering_device`: a person's tab, never a non-viewer or a loopback socket a server door opened.
+    let answering_client=client_id.clone().filter(|_|!non_viewer && !has_query_origin);
     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
     // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
     let _registration={
@@ -4022,6 +4260,8 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
         DeviceRegistration(server.clone(),session.clone(),socket_id)
     };
     let mut offered=std::collections::HashSet::<String>::new();
+    // A browser tab showing the chat: only its picks move a running turn's permission mode (`byPersonOnSocket`).
+    let by_person=super::live_mode::by_person(non_viewer,has_query_origin);
     let mut rx = h.events.subscribe();
     let mut initial = {
         let mut state = h.state.lock().unwrap();
@@ -4130,6 +4370,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 let settled = server.assistant_approvals.settle(&session, &id, approved)
                                     || canonical.as_deref().is_some_and(|c| c != session && server.assistant_approvals.settle(c, &id, approved));
                                 if settled {
+                                    note_answering_device(&server, &session, answering_client.as_deref());
                                     let mut ids = vec![session.clone()];
                                     if let Some(c) = canonical.filter(|c| !c.is_empty() && c != &session) {
                                         ids.push(c);
@@ -4151,7 +4392,10 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             // Never persist or announce card resolution here: only the actor loop persists it after the provider
                             // actually receives the decision (so actor exit while waiting on a full mailbox leaves the card open).
                             match dispatch_ws_provider_approval(&h.state, &h.cards, &h.commands, &h.deleted_signal, &id, v).await {
-                                WsApprovalHandoff::Dispatched => continue,
+                                WsApprovalHandoff::Dispatched => {
+                                    note_answering_device(&server, &session, answering_client.as_deref());
+                                    continue;
+                                }
                                 WsApprovalHandoff::Busy | WsApprovalHandoff::Stale => {
                                     let stale = json!({"type":"approval_stale","requestId":&id,"message":APPROVAL_NO_LONGER_VALID_MESSAGE});
                                     if ws.send(Message::Text(stale.to_string().into())).await.is_err() { return; }
@@ -4181,6 +4425,30 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 continue;
                             }
                             server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);
+                            // A mode the message carries: a person's pick is stored and put in force before the message reaches
+                            // the provider, so the turn it joins or opens is decided in it. A socket a server door opened (a
+                            // script schedule's `ctx.ai.chat` loopback) or a non-viewer one never moves a running turn, and gives
+                            // a mode only to a chat it opens: stored into a chat that has one, it would reach the user's tab with
+                            // the next greeting and then the running turn, with nobody having chosen it. Its message runs in the
+                            // chat's own mode instead.
+                            if let Some(requested)=v["permissionMode"].as_str().filter(|m|matches!(*m,"default"|"acceptEdits"|"plan"|"bypassPermissions")).map(str::to_owned){
+                                let busy=h.state.lock().unwrap()["phase"]!="idle";
+                                let (subprocess,target)={let p=h.preview.lock().unwrap();(p.warm||p.claude_control.is_some()||p.codex_mode.is_some(),p.target_mode().map(str::to_owned))};
+                                let stored={let id=session.clone();api::db(server.clone(),move|db|Ok(super::permission_mode::stored_any_alias(db,&id).is_some())).await.unwrap_or(true)};
+                                match super::live_mode::message_mode(by_person,super::live_mode::opens_chat(busy,subprocess,stored)){
+                                    super::live_mode::MessageMode::Pick=>{
+                                        let held=h.state.lock().unwrap()["permissionMode"].as_str()==Some(requested.as_str());
+                                        if target.as_deref()!=Some(requested.as_str()) || !held {
+                                            server.chats.pick_mode(&server,&h,&session,&requested,false).await;
+                                        }
+                                    }
+                                    super::live_mode::MessageMode::Give=>{}
+                                    super::live_mode::MessageMode::Drop=>{
+                                        if let Some(obj)=v.as_object_mut(){obj.remove("permissionMode");}
+                                        log_info!("chat", "session={session} kept its own mode: a message from a script or non-viewer socket carried {requested}");
+                                    }
+                                }
+                            }
                             // A message's model, effort and thinking picks are kept for the chat (`ws/chat.ts`, the message's
                             // `model`/`effort`/`thinking`), before the turn reads them.
                             {
@@ -4291,6 +4559,20 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 };
                                 let _=h2.events.send(super::live_tasks::frame(&session2,&tasks));
                             });
+                            continue;
+                        }
+                        Some("set_permission_mode")=>{
+                            // The mode picker: the chat takes the mode now, a running turn included, rather than with the next
+                            // message. The user's own pick, so it needs no card, as a message carrying it never did. Only a
+                            // person's tab picks a chat's mode, and a PPM Assistant chat runs under its own setting.
+                            let Some(mode)=v["mode"].as_str().filter(|m|matches!(*m,"default"|"acceptEdits"|"plan"|"bypassPermissions")).map(str::to_owned) else {continue};
+                            if !by_person || assistant {continue;}
+                            let switched=server.chats.pick_mode(&server,&h,&session,&mode,true).await;
+                            match switched {
+                                Some(super::live_mode::LiveSwitch::Taken{takes_effect,..})=>log_info!("chat", "session={session} mode picked in the UI: {mode} ({takes_effect:?})"),
+                                Some(super::live_mode::LiveSwitch::Refused(why))=>log_info!("chat", "session={session} mode picked in the UI: {mode} not live: {why}"),
+                                None=>{}
+                            }
                             continue;
                         }
                         Some("set_thinking")=>{
@@ -4569,6 +4851,10 @@ fn trace_origin(msg: &Value) -> &'static str {
     }
     if msg["_extension"].is_string() {
         return "extension";
+    }
+    // PPM continuing a chat whose turn it stopped at a safe point to put a new permission mode in force (`mode_continue`).
+    if msg["_modeContinue"] == true {
+        return "mode_change";
     }
     if msg["_providerContinue"] == true {
         return "provider";
@@ -5080,6 +5366,23 @@ impl Turn {
     /// What PPM sends from its queue at a turn's end or on Send now (TS `dispatchQueued`, `sendQueueNow`): every leading
     /// message that can go out together leaves the queue as one message (`queue_merge`), shown once in the conversation
     /// on every device. One message is `take_queued`.
+    /// The turn PPM goes on with after it stopped a Codex turn to put a new permission mode in force (`mode_continue`): its own
+    /// message, drawn on every device once it is taken and never answering a card, traced as `mode_change` (`_modeContinue`).
+    /// It carries the new mode, so the turn it opens runs under it.
+    fn take_mode_continue(&self) -> Option<Value> {
+        let mode = self.preview.lock().unwrap().mode_continue.take()?;
+        let content = super::live_mode::continue_message(&mode);
+        self.open_turn_without_message(json!({"type": "user_message", "content": content}));
+        Some(json!({
+            "type": "message",
+            "content": content,
+            "permissionMode": mode,
+            "clientMessageId": uuid::Uuid::new_v4().to_string(),
+            "_providerContinue": true,
+            "_modeContinue": true,
+            "_systemTurn": true,
+        }))
+    }
     fn take_queued_batch(&mut self) -> Option<Value> {
         // Only what no Stop paused: those wait for Send now, which has unpaused them.
         let ready: Vec<usize> = (0..self.queue.len()).filter(|&i| self.queue[i].1["paused"] != true).collect();
@@ -5191,8 +5494,49 @@ impl Turn {
         }
         self.trace.lock().unwrap().observe(&traced);
     }
+    /// A sign-in notice the moment a call is refused for want of one (TS `chat.ts`, `noteMcpCall` and
+    /// `confirmMcpSignInLost`), a level-1 subagent's call included: a call to a server the last `init` listed as
+    /// `needs-auth` is told at once; an error that only looks like a lost sign-in is checked with the CLI first
+    /// (`mcp_reconnect`, then its status), and told only when the CLI says `needs-auth`. Never for an internal turn.
+    fn observe_mcp_call(&self, event: &Value) {
+        use crate::assistant::telegram::ports::{self, Lifecycle};
+        let (blocked, internal, session_id, controller) = {
+            let mut p = self.preview.lock().unwrap();
+            let blocked = p.mcp_calls.observe(event);
+            if blocked.refused.is_empty() && blocked.suspect.is_empty() {
+                return;
+            }
+            let internal = p.origin == Some(crate::assistant::full_mode::TurnOrigin::Internal);
+            (blocked, internal, p.canonical.clone().unwrap_or_else(|| self.id.clone()), p.claude_control.clone())
+        };
+        if internal {
+            return;
+        }
+        if !blocked.refused.is_empty() {
+            if let Some(p) = ports::get() {
+                let _ = p.lifecycle.send(Lifecycle::McpSignInNeeded { session_id: session_id.clone(), servers: blocked.refused });
+            }
+        }
+        for name in blocked.suspect {
+            let (preview, controller, session_id) = (self.preview.clone(), controller.clone(), session_id.clone());
+            tokio::spawn(async move {
+                if reconnect_mcp_server(controller, &name).await.as_deref() != Some("needs-auth") {
+                    return;
+                }
+                let servers = preview.lock().unwrap().mcp_calls.confirm(&name);
+                if !servers.is_empty() {
+                    if let Some(p) = ports::get() {
+                        let _ = p.lifecycle.send(Lifecycle::McpSignInNeeded { session_id, servers });
+                    }
+                }
+            });
+        }
+    }
     fn emit_with(&self, mut event: Value, trace: bool) {
         use crate::assistant::telegram::ports::{self,Lifecycle};
+        if matches!(event["type"].as_str(), Some("tool_use" | "tool_result")) {
+            self.observe_mcp_call(&event);
+        }
         // The provider's events go into the trace as the reference's provider yields them: not the browser-only
         // signals, not the answer to a card (a server row of its own), and Claude's `turn_started` only where the
         // reference learns it, from the CLI (`execute`).
@@ -5504,7 +5848,7 @@ impl Turn {
     }
     async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
         #[allow(unused_mut)]
-        let mut cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+        let mut cli = crate::app_files::claude_cli();
         #[cfg(test)]
         if let Some(fake) = test_cli_for(&self.cwd) {
             cli = fake;
@@ -5588,8 +5932,7 @@ impl Turn {
         }
         self.store_mode(&msg).await?;
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
-        let selected_mode=mode;
-        self.preview.lock().unwrap().live_mode=Some(live_mode_of(&self.project,mode));
+        self.preview.lock().unwrap().start_turn_mode(live_mode_of(&self.project,mode));
         let restricted = self.project == "__assistant__";
         let (assistant_model, assistant_effort) = if restricted {
             crate::assistant::persona::provider_defaults(&assistant_cfg, "claude")
@@ -5687,15 +6030,15 @@ impl Turn {
                 cli:&cli,started:self.started,mode,model,effort:effective_effort.as_deref(),ai:&ai,restricted,extension_policy:policy.is_some(),
                 token:login.token.as_deref(),limit:&limit,one_m}).await?)
         }else{None};
-        let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_policy,design_check_tool,..}=spawn_plan;
+        let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_check_tool,..}=spawn_plan;
+        // A design chat in Smart runs under the design policy, which follows the mode the CLI is in (`designPolicyNow`).
+        let design_capable=!restricted && policy.is_none() && design;
         let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
         let mut retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
-        // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
-        // Bypass's hard-limit hook is installed only while the switch is on when the CLI starts, and the
-        // hooks are part of what a kept CLI must match, so a switch change never reuses one with the old set.
-        let limits_in_bypass = mode == "bypassPermissions" && super::smart::limits_in_bypass(&self.server);
-        let hooks_init = crate::basic::file_changes::capture::hooks(mode=="bypassPermissions",limits_in_bypass);
+        // What else the CLI is started with: its environment, what its MCP config files hold and its handshake. The hooks are the
+        // same in every mode: each handler asks the mode the CLI is in per call, which can change while it runs.
+        let hooks_init = crate::basic::file_changes::capture::hooks();
         let print_of=|args:&[String]|{
             let refs:Vec<&str>=args.iter().map(String::as_str).collect();
             let print_args=fingerprint_args(&refs,&limit,&provider_limit);
@@ -5709,6 +6052,19 @@ impl Turn {
         // TS pushes a message into the live stream whatever model, effort or thinking it carries: a kept CLI that differs
         // from this turn's only there takes the turn, which then runs on the picks it was started with (the message's are
         // kept for the chat all the same).
+        // A kept CLI that was switched live to this turn's mode still names the mode it was spawned in, and its fingerprint holds
+        // it. The reference's `queryOptions.permissionMode` follows the switch, so it is matched by the mode it is in.
+        {
+            let switched=self.preview.lock().unwrap().cli_mode;
+            if let (Some(parked),Some(switched))=(self.claude_warm.as_mut(),switched.filter(|m|*m==mode)) {
+                if let Some(patched)=super::claude_warm::with_permission_mode(&parked.args,switched) {
+                    if patched!=parked.args {
+                        parked.fingerprint=print_of(&patched).digest(login.token.as_deref());
+                        parked.args=patched;
+                    }
+                }
+            }
+        }
         let kept_picks=self.claude_warm.as_ref().filter(|p|p.fingerprint!=warm_digest)
             .and_then(|p|super::claude_warm::with_kept_picks(&retry_args,&p.args))
             .map(|kept|{let print=print_of(&kept);let digest=print.digest(login.token.as_deref());(kept,print,digest)});
@@ -5760,7 +6116,11 @@ impl Turn {
         let init = conn.initialize_with(hooks_init.clone()).await?;
         self.preview.lock().unwrap().cli_models = init["models"].clone();
         }
-        conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), mode=="bypassPermissions"));
+        // The CLI is in this turn's mode from here until `set_permission_mode` moves it: its hooks and approval answers read
+        // that per call, and so does the shell capture (through the flag).
+        let live_bypass=self.preview.lock().unwrap().cli_bypass.clone();
+        self.preview.lock().unwrap().set_cli_mode(super::live_mode::static_mode(mode));
+        conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), live_bypass.clone()));
         self.preview.lock().unwrap().claude_control = Some(conn.controller());
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
@@ -5825,7 +6185,7 @@ impl Turn {
         // An extension turn's wall-clock budget (TS `armBudget`): it runs with the turn and ends with it.
         let mut turn_budget = Self::extension_budget(&msg);
         let smart_project = self.project.clone();
-        let smart_chat = super::smart::SmartChat {
+        let mut smart_chat = super::smart::SmartChat {
             provider: "claude",
             project_path: &cwd_str,
             project_name: &smart_project,
@@ -5883,6 +6243,11 @@ impl Turn {
         nested_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         'frames: loop {
+            // The mode the CLI is in now: a chat's mode can change while its CLI runs (`set_permission_mode`), and every
+            // decision below (Bypass or not, the design policy, what Smart reads) follows it, not the mode the turn began in.
+            let mode:&'static str=cli_mode_now(&self.preview,super::live_mode::static_mode(mode));
+            let design_policy=design_capable && mode=="acceptEdits";
+            smart_chat.mode=Some(mode);
             tokio::select! {
                 _ = nested_tick.tick(), if nested_spy.as_ref().is_some_and(|s| !s.is_empty()) => {
                     if let Some(spy) = nested_spy.as_mut() {
@@ -6010,6 +6375,8 @@ impl Turn {
                     } else {
                         drop(conn);
                     }
+                    // A mode changed while the CLI ran is the mode a CLI restarted for a retry starts in.
+                    if let Some(moved)=super::claude_warm::with_permission_mode(&retry_args,mode){retry_args=moved;}
                     let mut args:Vec<&str>=retry_args.iter().map(String::as_str).collect();
                     if self.started && super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id).is_ok_and(|p|p.is_file()){
                         if let Some(flag)=args.iter_mut().find(|arg|**arg=="--session-id"){*flag="--resume";}
@@ -6029,7 +6396,7 @@ impl Turn {
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     let init = conn.initialize_with(hooks_init.clone()).await?;
                     self.preview.lock().unwrap().cli_models = init["models"].clone();
-                    conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), mode=="bypassPermissions"));
+                    conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), live_bypass.clone()));
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
                     self.held_cards.extend(pending.drain().map(|(id,_)|id));
@@ -6278,7 +6645,7 @@ impl Turn {
                                 self.cards.lock().unwrap().clear_all(&mut state, &self.events, "superseded_by_message", true);
                             }
                             let requested=v.get("permissionMode").map(|v|v.as_str().unwrap_or(""))
-                                .unwrap_or(selected_mode);
+                                .unwrap_or(mode);
                             if !matches!(requested,"default"|"acceptEdits"|"plan"|"bypassPermissions"){
                                 self.emit(json!({"type":"error","message":"Invalid permission mode"}));
                                 continue;
@@ -6298,14 +6665,14 @@ impl Turn {
                             if !ended && MessagePriority::of_message(candidate) == Some(MessagePriority::Later) { break; }
                             // A native push inherits this CLI's permission mode. Start a fresh
                             // turn for a mode change instead of running it with the old grant.
-                            let requested=candidate["permissionMode"].as_str().unwrap_or(selected_mode);
+                            let requested=candidate["permissionMode"].as_str().unwrap_or(mode);
                             // While a turn runs, nothing joins it across owners (TS: behind a running turn that is not the
                             // extension's own, its message waits). Once the turn is over the CLI is idle and the message opens a
                             // turn of its own, unless it asks for other picks than the CLI was started with.
                             let owners_differ = is_extension_turn || candidate["_extension"].is_string();
                             // Other picks than the chat's were let in only with nothing left in this CLI: it goes first.
                             let own_picks = candidate["_picksDiffer"] == true;
-                            if requested!=selected_mode || (!ended && owners_differ) || (ended && own_picks) {break;}
+                            if requested!=mode || (!ended && owners_differ) || (ended && own_picks) {break;}
                             let next=candidate.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             self.trace_message(&next);
@@ -6539,22 +6906,15 @@ impl Turn {
                         }
                         self.emit(json!({"type":"mcp_status","needsAuth":needs_auth}));
                         if let Some(servers)=f["mcp_servers"].as_array(){
-                            // A server that was connected and now needs a sign-in stopped working mid-session (`serversThatLostSignIn`).
+                            // Only what the calls see: no notice at init for a server that lost its sign-in (TS dropped
+                            // `serversThatLostSignIn`); a notice comes when the chat calls one of its tools and is refused.
                             let mut connected:Vec<String>=Vec::new();
                             for name in servers.iter().filter(|e|e["status"]=="connected").filter_map(|e|e["name"].as_str()).filter(|n|!n.is_empty()){
                                 if !connected.iter().any(|c|c==name){connected.push(name.to_owned());}
                             }
-                            let (lost,session_id,internal)={
-                                let mut preview=self.preview.lock().unwrap();
-                                let lost:Vec<String>=needs_auth.iter().filter(|n|preview.mcp_connected.iter().any(|c|c==*n)).map(|n|n.to_string()).collect();
-                                preview.mcp_connected=connected;
-                                (lost,preview.canonical.clone().unwrap_or_else(||self.id.clone()),preview.origin==Some(crate::assistant::full_mode::TurnOrigin::Internal))
-                            };
-                            if !lost.is_empty() && !internal{
-                                if let Some(ports)=crate::assistant::telegram::ports::get(){
-                                    let _=ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::McpSignInNeeded{session_id,servers:lost});
-                                }
-                            }
+                            let mut preview=self.preview.lock().unwrap();
+                            preview.mcp_calls.needs_auth=needs_auth.iter().map(|n|n.to_string()).collect();
+                            preview.mcp_calls.connected=connected;
                         }
                         {
                             // The reference's SDK answers the CLI's prompt hook as soon as it reads it, ahead of the
@@ -6688,7 +7048,9 @@ impl Turn {
                         if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="heavy-gate" {
                             let tool = &f["request"]["input"];
                             let tool_name = tool["tool_name"].as_str().unwrap_or("");
-                            if crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
+                            // Registered in every mode, since the mode can change while the CLI runs: outside Bypass the
+                            // permission hook (`approve-write`) holds a heavy command itself, once the call is allowed.
+                            if mode == "bypassPermissions" && crate::memory_guard::heavy_gate::is_shell_tool(tool_name) {
                                 if let Some(cmd_str) = crate::memory_guard::heavy_gate::shell_command_from_input(&tool["tool_input"])
                                     .filter(|c| crate::memory_guard::heavy_gate::is_heavy_command(c))
                                     .map(str::to_owned)
@@ -6799,7 +7161,9 @@ impl Turn {
                             let limit_hook = f["request"]["callback_id"] == "hard-limit";
                             let mut limit_hits = None;
                             if limit_hook {
-                                if tool_name.is_empty() || tool_name == "AskUserQuestion" || !super::smart::limits_in_bypass(&self.server) {
+                                // Bypass's check only: outside Bypass the permission hook covers the hard limits, and with the
+                                // switch off (read per call) it asks about nothing.
+                                if mode != "bypassPermissions" || tool_name.is_empty() || tool_name == "AskUserQuestion" || !super::smart::limits_in_bypass(&self.server) {
                                     conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                     continue;
                                 }
@@ -7295,6 +7659,8 @@ async fn run(
         turn.drop_withdrawn(None);
         // What PPM holds goes out as one message when a turn ends (TS `dispatchQueued`); a Stop holds it until Send now.
         let queued=turn.take_queued_batch();
+        // A Codex turn stopped for a new permission mode with nothing queued behind it: PPM goes on in the new mode.
+        let queued=match queued {Some(msg)=>Some(msg),None=>turn.take_mode_continue()};
         let mut accepted=queued.is_some();
         let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
         if msg["type"]=="message" && !accepted && turn.drop_withdrawn(Some(&msg)) {continue;}
@@ -7419,6 +7785,8 @@ async fn run(
                 }
             }
             let owner=msg["_extension"].as_str().map(str::to_owned);
+            // PPM's own continue after a mode stop: if it cannot start, nothing goes on in the old mode (`continue_failure`).
+            let was_mode_continue=msg["_modeContinue"]==true;
             let budget=msg["timeoutMs"].as_u64().unwrap_or(1_800_000);
             let execute=async{match provider {
                 Provider::Codex => turn.execute_codex(msg,accepted,&mut rx).await,
@@ -7471,8 +7839,19 @@ async fn run(
             }
             if let Err(e) = result {
                 turn.trace.lock().unwrap().fail(&e.to_string());
-                turn.last_error=Some(e.to_string());
-                turn.emit(json!({"type":"error","message":e.to_string()}));
+                // Fail closed: the app-server the continue needed could not be opened for the new mode, so the chat is told and
+                // closed instead of going on set up for the old one; the next message opens a fresh one in the new mode.
+                let shown=match super::live_mode::continue_failure(was_mode_continue,true){
+                    Some(text)=>{
+                        let mut p=turn.preview.lock().unwrap();
+                        p.warm=false;
+                        p.teardown_reason=Some("mode_change_failed".into());
+                        text.to_owned()
+                    }
+                    None=>e.to_string(),
+                };
+                turn.last_error=Some(shown.clone());
+                turn.emit(json!({"type":"error","message":shown}));
                 let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
                 turn.claude_done(done);
             } else {
@@ -7788,12 +8167,16 @@ impl Turn {
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
-        self.preview.lock().unwrap().live_mode=Some(live_mode_of(&self.project,active_mode));
+        self.preview.lock().unwrap().start_turn_mode(live_mode_of(&self.project,active_mode));
         // Bypass brings its commands to PPM for the hard limits only while the switch is on when the thread starts.
         let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server);
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
+        // The policy this turn runs under: codex fixes it when the turn starts, and a mode change mid-turn stops the turn at a
+        // safe point to go on in the new one (`CodexModeState`).
+        let turn_policy=json!({"sandbox":params["sandbox"],"approvalPolicy":params["approvalPolicy"]});
+        let mut mode_state=super::live_mode::CodexModeState::new(turn_policy.clone());
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg, false).await? {return Ok(());}
         self.trace_message(&msg);
@@ -7874,6 +8257,11 @@ impl Turn {
                 plog!(Warn, "codex", "[WARN] ", "thread={canonical} could not be named: {e}");
             }
         }
+        // Mode changes for this turn (`Chats::follow_mode_live`), answered by the loop below, which owns the tool calls and the
+        // approvals a safe point is judged by. Taken away, and a mode it was stopping for put in force, when the turn ends.
+        let (mode_tx,mut mode_rx)=mpsc::unbounded_channel::<super::live_mode::CodexModeRequest>();
+        self.preview.lock().unwrap().codex_mode=Some(mode_tx);
+        let _mode_slot=CodexModeSlot(self.preview.clone());
         if self.id!=canonical{
             self.server.devices.rekey(&self.id,&canonical);
             if self.project=="__assistant__"{
@@ -7954,6 +8342,9 @@ impl Turn {
         let mut smart_waiting: HashMap<String, (Value, super::codex_mcp_approval::CodexApprovalAnswer)> = HashMap::new();
         let mut turn_tool_uses = super::smart::TurnToolUses::default();
         let mut auto_approved_items = std::collections::HashSet::<String>::new();
+        // The tool call each open approval request is about, by request id: a call only waiting for its card has not started,
+        // so it does not hold a mode stop back (`atSafePoint`).
+        let mut approval_items = HashMap::<String, String>::new();
         let mut usage=None;
         // Follow-ups steered into this turn, which a replay on another account is steered again, and
         // the turn/steer calls still waiting for an answer (the message, prepared input, and whether it is a replay).
@@ -8043,6 +8434,26 @@ impl Turn {
                 }
                 continue;
             }
+            // A new mode waits for the turn to reach a safe point: no tool call running (one only waiting for its card has not
+            // started). Then the turn is interrupted, what is still open is declined and withdrawn, and the chat goes on in the
+            // new mode once codex reports the turn over (`mode_continue`).
+            let waiting_items:std::collections::HashSet<String>=approval_items.iter()
+                .filter(|(request,_)|pending.contains_key(*request)||smart_waiting.contains_key(*request))
+                .map(|(_,item)|item.clone()).collect();
+            if !turn.is_empty() && mode_state.stop_due(&waiting_items) {
+                log_info!("codex", "thread={canonical} safe point reached: stopping the turn for a new permission mode");
+                // A call still waiting for its card is declined with the turn: its card leaves the slot and every device (the
+                // chat asks again in the new mode, not behind a dead card), and a check Smart approvals still run for one finds
+                // nothing to answer, so shows no card for it.
+                let (cards,checking)=super::live_mode::drain_open(&mut pending,&mut smart_waiting);
+                mode_state.withdraw(cards.iter().map(|(id,_)|id.clone()).chain(checking.iter().map(|(id,_)|id.clone())));
+                let declines=cards.into_iter().map(|(id,entry)|(id,json!({"id":entry.rpc_id,"result":entry.answer.result(false)}))).collect::<Vec<_>>();
+                decline_owned(declines,|frame|rpc.send_owned(&frame),Some(&self.trace),&self.live_card(),"mode_changed",OnFailure::Stop).await?;
+                for (_,(rpc_id,answer)) in checking {
+                    rpc.send(&json!({"id":rpc_id,"result":answer.result(false)})).await?;
+                }
+                rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
+            }
             tokio::select!{
                 command=rx.recv(false)=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
                     Some("cancel")=>{
@@ -8089,6 +8500,9 @@ impl Turn {
                         }
                         while let Some((next,_))=self.unpaused_at(0){
                             if MessagePriority::of_message(next) == Some(MessagePriority::Later) { break; }
+                            // A stop for a new mode is on its way (or sent): the message waits and opens the next turn, in the new mode,
+                            // rather than being steered into a turn that is about to end in the old one.
+                            if mode_state.stopping() { break; }
                             if next["_extension"].is_string() || msg["_extension"].is_string() || next["permissionMode"].as_str().is_some_and(|m|m!=active_mode){
                                 rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
                                 break;
@@ -8168,6 +8582,30 @@ impl Turn {
                         }
                     },_=>{}
                 }},
+                Some(request)=mode_rx.recv()=>{
+                    // The chat's mode changed while this turn runs: codex fixes a turn's policy when it starts, so the turn is
+                    // stopped at the first safe point (checked at the top of the loop) and the chat goes on in the new mode.
+                    use super::live_mode::{LiveSwitch,TakesEffect};
+                    let policy=crate::codex::permission(Some(&json!(request.mode)),None,false,super::smart::limits_in_bypass(&self.server));
+                    let waiting_items:std::collections::HashSet<String>=approval_items.iter()
+                        .filter(|(request,_)|pending.contains_key(*request)||smart_waiting.contains_key(*request))
+                        .map(|(_,item)|item.clone()).collect();
+                    let answer=match policy {
+                        Ok(policy)=>{
+                            if super::live_mode::needs_respawn_for_mode(&turn_policy,&policy) {
+                                log_info!("codex", "thread={canonical} permission mode {} changes how the user's MCP servers are set up: the continue opens its app-server for it",request.mode);
+                            }
+                            mode_state.request(&request.mode,&policy,&waiting_items)
+                        }
+                        Err(e)=>LiveSwitch::Refused(e.1),
+                    };
+                    // A spawned agent holds the safe point back for as long as it runs: interrupting the turn could cut the agent's
+                    // own command. Said as it is, to the caller and on the chat's status line.
+                    if matches!(answer,LiveSwitch::Taken{takes_effect:TakesEffect::SafePoint,waiting_for_agent:true}) {
+                        self.emit(json!({"type":"status_update","phase":"switching","message":"The new mode applies once the running agent finishes; until then this turn keeps its old mode."}));
+                    }
+                    let _=request.reply.send(answer);
+                }
                 Some(())=name_rx.recv()=>{
                     let held_name=self.preview.lock().unwrap().codex_name_held.take();
                     if let Some(name)=held_name{
@@ -8179,6 +8617,8 @@ impl Turn {
                 }
                 Some((mut request, outcome))=smart_rx.recv()=>{
                     let key = request["requestId"].as_str().unwrap_or("").to_owned();
+                    // Withdrawn while it was checked (the turn was stopped for a new mode): its card is never shown.
+                    if mode_state.is_withdrawn(&key) { continue; }
                     // The turn that asked is gone (cancelled, or its app-server replaced): nothing to answer.
                     let Some((rpc_id, answer)) = smart_waiting.remove(&key) else { continue; };
                     let tool_name = request["tool"].as_str().unwrap_or("").to_owned();
@@ -8295,6 +8735,7 @@ impl Turn {
                                     _ => super::remembered_approvals::codex_approval_input(method, p),
                                 };
                                 let key=uuid::Uuid::new_v4().to_string();
+                                if let Some(item)=p["itemId"].as_str().filter(|item|!item.is_empty()){approval_items.insert(key.clone(),item.to_owned());}
                                 let mut ev = json!({"type":"approval_request","requestId":key,"tool":tool_label,"input":card_input});
                                 // PPM's approval pipeline (`ws/chat.ts`), as for Claude: Smart first, then a
                                 // remembered rule, then the wider read check or the judge, then the card. A
@@ -8404,6 +8845,12 @@ impl Turn {
                                 turn_tool_uses.called(ev["tool"].as_str().unwrap_or(""), ev["toolUseId"].as_str().unwrap_or(""));
                                 turn_error=None;
                             }
+                            // The calls that have started and not finished: a mode stop waits for them (a spawned agent too).
+                            match (ev["type"].as_str(),ev["toolUseId"].as_str()) {
+                                (Some("tool_use"),Some(id))=>mode_state.tool_started(id),
+                                (Some("tool_result"),Some(id))=>mode_state.tool_finished(id),
+                                _=>{}
+                            }
                             self.emit(ev);
                         },
                         "item/agentMessage/delta"=>{turn_error=None;self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
@@ -8424,6 +8871,15 @@ impl Turn {
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             if stopped {self.stopped_idle();} else {self.claude_done(done);}
                             self.preview.lock().unwrap().warm = true;
+                            // The turn that kept the old policy is over, whichever way it ended: the mode a stop was asked for is in
+                            // force now (`mode_applied`). A turn really interrupted for it is continued in it, unless the user's own
+                            // message is queued behind it (that one continues the chat, in the new mode).
+                            let mode_end=mode_state.turn_over();
+                            {
+                                let mut preview=self.preview.lock().unwrap();
+                                if mode_end.applied.is_some() {preview.mode_applied();}
+                                if let Some(next)=mode_end.stopped_for.filter(|_|!stopped && self.queue.is_empty()) {preview.mode_continue=Some(next);}
+                            }
                             self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
                             let codex_canonical = canonical.clone();
                             let codex_self_id = self.id.clone();
@@ -14636,6 +15092,10 @@ mod notify_done_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_send_now_tests.rs"]
 mod send_now_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_mode_tests.rs"]
+mod mode_tests;
 
 #[cfg(test)]
 mod worktree_fingerprint_tests {

@@ -76,7 +76,7 @@ async fn refresh(s: &Server) -> std::io::Result<()> {
         *s.usage.cached.lock().unwrap() = usage;
         return Ok(());
     }
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let cli = crate::app_files::claude_cli();
     let cwd = s.home.join("one-shot");
     std::fs::create_dir_all(&cwd)?;
     let mut conn = Connection::spawn(

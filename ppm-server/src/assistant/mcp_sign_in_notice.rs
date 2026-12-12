@@ -60,7 +60,6 @@ pub(crate) fn chats(card: &Value) -> Vec<Value> {
 
 /// The prefixes the CLI gives a server's tools (`mcp__<server>__<tool>`), plain and with a claude.ai connector's runs of
 /// `_` collapsed and ends trimmed.
-#[cfg_attr(not(test), allow(dead_code))] // read by the chat stream once chat/socket.rs calls `CallState::observe`
 pub(crate) fn tool_prefixes(server: &str) -> Vec<String> {
     let plain: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     let mut collapsed = String::new();
@@ -80,7 +79,6 @@ pub(crate) fn tool_prefixes(server: &str) -> Vec<String> {
 }
 
 /// Which of `servers` the tool belongs to; `None` for a tool of none of them (or not an MCP tool).
-#[cfg_attr(not(test), allow(dead_code))] // read by the chat stream once chat/socket.rs calls `CallState::observe`
 pub(crate) fn server_of_tool(tool: &str, servers: &[String]) -> Option<String> {
     if !tool.starts_with("mcp__") {
         return None;
@@ -90,7 +88,6 @@ pub(crate) fn server_of_tool(tool: &str, servers: &[String]) -> Option<String> {
 
 /// Whether an MCP tool's error reads like a lost sign-in. Words only, so a match is a reason to ask the CLI, never a
 /// notice by itself.
-#[cfg_attr(not(test), allow(dead_code))] // read by the chat stream once chat/socket.rs calls `CallState::observe`
 pub(crate) fn looks_like_auth_failure(text: &str) -> bool {
     static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b401\b[^\n]{0,40}\b(?:unauthori|auth)|unauthori[sz]ed|unauthenticated|needs[- ]auth|not (?:signed in|authenticated)|not_authed|invalid_auth|authentication (?:required|failed)|invalid[_ ]token|bad credentials|token (?:has )?expired|re-?authenticate").unwrap()
@@ -100,18 +97,15 @@ pub(crate) fn looks_like_auth_failure(text: &str) -> bool {
 }
 
 /// PPM's own MCP servers: no OAuth, so never a sign-in to ask for.
-#[cfg_attr(not(test), allow(dead_code))] // read by the chat stream once chat/socket.rs calls `CallState::observe`
 pub(crate) fn is_ppm_own_server(name: &str) -> bool {
     name.len() > 3 && name[..3].eq_ignore_ascii_case("ppm") && matches!(name.as_bytes()[3], b'-' | b'_')
 }
 
 /// The most in-flight MCP calls remembered; past it the oldest are forgotten.
-#[cfg_attr(not(test), allow(dead_code))] // read by the chat stream once chat/socket.rs calls `CallState::observe`
 const IN_FLIGHT_MAX: usize = 200;
 
 /// One chat's MCP calls, as far as sign-ins go: the servers its CLI reported at init, the calls still waiting for a
 /// result, the servers already told about (once per chat while PPM runs) and those already checked with the CLI.
-#[cfg_attr(not(test), allow(dead_code))] // read by the chat stream once chat/socket.rs calls `CallState::observe`
 #[derive(Default)]
 pub(crate) struct CallState {
     pub(crate) needs_auth: Vec<String>,
@@ -123,14 +117,12 @@ pub(crate) struct CallState {
 
 /// What an event says: calls `refused` for want of a sign-in (each told once), or calls whose error `suspect`s one, to
 /// be checked with the CLI (each checked once).
-#[cfg_attr(not(test), allow(dead_code))] // read by the chat stream once chat/socket.rs calls `CallState::observe`
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Blocked {
     pub(crate) refused: Vec<String>,
     pub(crate) suspect: Vec<String>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // read by the chat stream once chat/socket.rs calls `CallState::observe`
 impl CallState {
     fn told(&mut self, server: &str) -> Vec<String> {
         if is_ppm_own_server(server) || !self.noticed.insert(server.to_owned()) {

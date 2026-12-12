@@ -692,8 +692,9 @@ pub(crate) fn end(server: &Server, session: &str, tool_use_id: &str) -> Vec<Path
 pub(crate) struct ShellCapture {
     server: Server,
     session: String,
-    /// The CLI was started with Bypass's hooks (no permission hook; the gate and the file-write hook answer).
-    bypass: bool,
+    /// The CLI is in Bypass right now (read per frame: a chat's mode changes while its CLI runs). In Bypass the heavy gate
+    /// and the file-write hook let a call through; elsewhere the permission hook does, and the others answer `{}`.
+    bypass: std::sync::Arc<std::sync::atomic::AtomicBool>,
     asked: Mutex<HashMap<String, Asked>>,
 }
 
@@ -716,8 +717,14 @@ fn file_target(input: &Value) -> Option<PathBuf> {
     })
 }
 
+/// The hooks whose PreToolUse request lets a shell call and a file tool's call run: in Bypass the heavy gate and the
+/// file-write hook, elsewhere the permission hook for both. The others answer `{}` and are not remembered.
+fn hook_names(bypass: bool) -> (&'static str, &'static str) {
+    if bypass { ("heavy-gate", "capture-write") } else { ("approve-write", "approve-write") }
+}
+
 impl ShellCapture {
-    pub(crate) fn new(server: Server, session: String, bypass: bool) -> Self {
+    pub(crate) fn new(server: Server, session: String, bypass: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self { server, session, bypass, asked: Mutex::default() }
     }
 
@@ -733,7 +740,7 @@ impl ShellCapture {
             return;
         }
         let Some(id) = frame["request_id"].as_str() else { return };
-        let (shell_hook, file_hook) = if self.bypass { ("heavy-gate", "capture-write") } else { ("approve-write", "approve-write") };
+        let (shell_hook, file_hook) = hook_names(self.bypass.load(std::sync::atomic::Ordering::SeqCst));
         let callback = frame["request"]["callback_id"].as_str().unwrap_or("");
         let asked = if callback == shell_hook {
             hook_call(input).map(|(_, call)| Asked::Shell(call))
@@ -809,6 +816,36 @@ mod tests {
         // `s/a/b/` holds a slash, so it is a path to TS too (d9655127 answers the same list).
         let want: Vec<PathBuf> = ["/r/other", "/r/p/s/a/b", "/r/p/src/x.ts", "/r/p/dist/y", "/r/p/q d/z", "/r/p/there"].iter().map(PathBuf::from).collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_hook_that_lets_a_call_run_follows_the_mode_the_cli_is_in_now() {
+        assert_eq!(hook_names(true), ("heavy-gate", "capture-write"));
+        assert_eq!(hook_names(false), ("approve-write", "approve-write"));
+    }
+
+    #[tokio::test]
+    async fn a_mode_change_between_two_calls_changes_which_hook_is_remembered() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dir = tempfile::tempdir().unwrap();
+        let capture = ShellCapture::new(crate::test_server(dir.path()), "s1".into(), flag.clone());
+        let frame = |callback: &str, id: &str| {
+            serde_json::json!({
+                "type":"control_request","request_id":id,
+                "request":{"subtype":"hook_callback","callback_id":callback,"input":{
+                    "hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":id,"cwd":"/r","tool_input":{"command":"ls"}}}})
+        };
+        // Ask mode: only the permission hook's request is remembered.
+        capture.saw(&frame("heavy-gate", "a1"));
+        capture.saw(&frame("approve-write", "a2"));
+        assert!(capture.asked.lock().unwrap().contains_key("a2"));
+        assert!(!capture.asked.lock().unwrap().contains_key("a1"));
+        // The same CLI switched to Bypass: now the heavy gate's request is the one that lets the call run.
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        capture.saw(&frame("approve-write", "b1"));
+        capture.saw(&frame("heavy-gate", "b2"));
+        assert!(capture.asked.lock().unwrap().contains_key("b2"));
+        assert!(!capture.asked.lock().unwrap().contains_key("b1"));
     }
 
     #[test]

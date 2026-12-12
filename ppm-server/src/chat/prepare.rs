@@ -69,8 +69,10 @@ fn is_cli_on_path(default_bin: &str, env_var: &str, path_env: &std::ffi::OsStr) 
 }
 
 fn is_claude_available() -> bool {
+    // The CLI chats really run (`app_files::claude_cli`): the SDK's own counts, not only one on PATH.
     let path_env = std::env::var_os("PATH").unwrap_or_default();
-    is_cli_on_path("claude", "PPM_RS_CLAUDE_CLI", &path_env)
+    let pathext = std::env::var("PATHEXT").ok();
+    is_cli_on_path_for(&crate::app_files::claude_cli(), &path_env, cfg!(windows), pathext.as_deref())
 }
 
 fn is_codex_available() -> bool {

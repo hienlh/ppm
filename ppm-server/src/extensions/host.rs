@@ -284,7 +284,7 @@ fn known_extension(ctx: &super::notify::Context, id: &str) -> bool {
 }
 
 async fn run_completion(server: &crate::Server, request: &Value) -> Value {
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(||"claude".into());
+    let cli = crate::app_files::claude_cli();
     run_completion_with_clis(server, Path::new(&cli), None, request).await
 }
 

@@ -363,7 +363,7 @@ async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
 
     let pre = run.init["request"]["hooks"]["PreToolUse"].as_array().unwrap().clone();
     assert_eq!(pre.last().unwrap(), &json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":2147483}), "{pre:?}");
-    assert_eq!(pre.len(), 3, "file capture, the heavy gate, then the hard limits: {pre:?}");
+    assert_eq!(pre.len(), 4, "file capture, the heavy gate, the permission hook, then the hard limits: {pre:?}");
 
     assert_eq!(run.answers["r-ls"], json!({}), "a call with no hard limit runs as Bypass always has");
     assert_eq!(run.answers["r-make"], json!({}), "Bypass never asks the judge");
@@ -385,14 +385,37 @@ async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
     assert!(run.auto.is_empty());
 }
 
+/// The hard-limit hook is installed in every mode (a chat's mode can change while its CLI runs), and with the switch off it
+/// stands aside: Bypass asks for nothing, as it always did.
 #[tokio::test]
-async fn bypass_with_the_switch_off_installs_no_hook_and_one_left_running_stands_aside() {
+async fn bypass_with_the_switch_off_leaves_the_hook_standing_aside() {
     let (tmp, server, proj) = setup();
     let steps = json!([{"id":"r-rm","callback":"hard-limit","tool":"Bash","input":{"command":"rm -rf /"}}]);
     let sid = uuid::Uuid::new_v4().to_string();
     let run = run_turn(&server, &proj, &tmp.path().join("bypass-off"), &sid, "bypassPermissions", steps, &[], json!({})).await;
     let pre = run.init["request"]["hooks"]["PreToolUse"].as_array().unwrap().clone();
-    assert!(pre.iter().all(|h| h["hookCallbackIds"][0] != "hard-limit"), "{pre:?}");
-    assert_eq!(run.answers["r-rm"], json!({}), "turned off mid-chat, the hook asks for nothing");
+    assert!(pre.iter().any(|h| h["hookCallbackIds"][0] == "hard-limit"), "installed whatever the switch says: {pre:?}");
+    assert_eq!(run.answers["r-rm"], json!({}), "turned off, the hook asks for nothing");
     assert!(run.cards.is_empty());
 }
+
+/// Outside Bypass the same hook and the heavy gate answer `{}` and the permission hook decides: the hooks are registered in
+/// every mode, so each handler has to stand aside by the mode the CLI is in.
+#[tokio::test]
+async fn outside_bypass_the_bypass_hooks_stand_aside_and_the_permission_hook_decides() {
+    let (tmp, server, proj) = setup();
+    set_limits_in_bypass(&server, true);
+    let steps = json!([
+        {"id":"g-1","callback":"hard-limit","tool":"Bash","input":{"command":"rm -rf /"}},
+        {"id":"g-2","callback":"heavy-gate","tool":"Bash","input":{"command":"cargo build --release"}},
+        {"id":"g-3","tool":"Bash","input":{"command":"ls -la"}},
+    ]);
+    let sid = uuid::Uuid::new_v4().to_string();
+    let run = run_turn(&server, &proj, &tmp.path().join("smart-standing-aside"), &sid, "acceptEdits", steps, &[], json!({})).await;
+    assert_eq!(run.answers["g-1"], json!({}), "hard-limit is Bypass's: in Smart the permission hook covers the limits");
+    assert_eq!(run.answers["g-2"], json!({}), "the heavy gate is Bypass's: in Smart the permission hook holds a heavy command");
+    assert!(!run.cards.iter().any(|c| c["requestId"] == "g-1" || c["requestId"] == "g-2"), "{:?}", run.cards);
+    // The permission hook still decides a call of its own.
+    assert_eq!(run.answers["g-3"], json!("allow"), "a read-only command runs without a card in Smart");
+}
+

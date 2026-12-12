@@ -163,6 +163,8 @@ fn reason_text(reason: &str) -> String {
         "superseded_by_message" => "a new message was sent instead",
         "ws_cancel" => "the turn was stopped",
         "session_closed" => "the chat was closed",
+        // A Codex turn was stopped for a new permission mode before the call ran (`APPROVAL_END.modeChanged`).
+        "mode_changed" => "the chat's permission mode changed, so the turn was stopped before this ran; it asks again in the new mode",
         // An Assistant request withdrawn or timed out: nobody answered it, so it was not "denied".
         "request_ended" => "the request ended without an answer",
         // A session tool's card gives up after its wait: nothing was done, which the user should know.
