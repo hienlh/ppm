@@ -1,0 +1,18 @@
+{
+  "_": "The Console Host viewer package, vendored byte for byte from the TS reference (ppm/89 G2). Signed there with PPM's release key; ppm-rs does not sign it, it only carries it. Refresh by archiving the same paths from a new pin and rewriting this file.",
+  "ts_ref": "62d8b6e2b763845bdf0d4aaa6c7f339f6fc6a124",
+  "files": {
+    "ui-release.json": "3fc8885d6d54aed0c4072d14bd13e6ed3095dace69a96743b27162a09e8abd47",
+    "ui-release.minisig": "c261b38dc88bb8615ef3ccb600bbb9e3b7a2b2a3ce21d7219cfbc3f169d5276c",
+    "ui/index.html": "763735398fbedf1bde1d75a029312b3e3a78f925757474762127189b8578a912",
+    "ui/manifest.json": "f1be2d63008416cd78bf20a3414beb7a294d77fc04cc71fda071ae27f34e3f07",
+    "ui/manifest.json.minisig": "c261b38dc88bb8615ef3ccb600bbb9e3b7a2b2a3ce21d7219cfbc3f169d5276c",
+    "ui/viewer-6IgcOCM7.woff2": "8fa40e5d248247735eb97a0bd593b8852440430600d6ba01364c31fe0abc1fe1",
+    "ui/viewer-B7LMrjsg.css": "a151a24c003ed6576bce3306ea2fcb7348b94fdbe12d93417150250fcc2d1422",
+    "ui/viewer-BEAKL7Jp.woff2": "6894439694946a589d157ece003086960a6a4013d74a813dab7602efdb3d8c09",
+    "ui/viewer-BgDaEnEv.woff2": "19f9c92546aa300c312235e3125af1b81394d8db9a4bc4a425cd5b641d2d54e1",
+    "ui/viewer-DC-KSUi6.woff2": "824f485b5d26e2f2da3c2b236132ece1bc8e4e43373452950bb0e40548b4313f",
+    "ui/viewer-DXh887GN.js": "525689352d131aa8d82c59f97c99ee72a93ba462e8a40aba7a5db418372d14f3",
+    "ui/viewer-DjL33-gN.woff2": "2317fa4bb293c9c0b110e18315d529235c47a0ddd3338cea3d8c7955e927899e"
+  }
+}

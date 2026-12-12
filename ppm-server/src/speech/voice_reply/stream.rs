@@ -15,7 +15,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-/// How long a finished stream stays for a late follower.
+/// How long a finished stream stays for a late follower. Its PCM stays with it: 16-bit mono at 44.1 kHz is ~5 MB a minute,
+/// small for a spoken summary; revisit if answers are ever read whole.
 pub(crate) const KEEP_DONE: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,7 +140,11 @@ where
     let reading = tokio::spawn(make(Sink(stream.clone())));
     let done = stream.clone();
     tokio::spawn(async move {
-        let outcome = reading.await.unwrap_or_else(|e| Outcome::Failed { status: 503, message: format!("The answer could not be read aloud: {e}") });
+        // What went wrong stays in the log; a browser is told what TS tells it.
+        let outcome = reading.await.unwrap_or_else(|e| {
+            plog!(Warn, "voice-reply", "", "voice reply failed: {e}");
+            Outcome::Failed { status: 503, message: "The answer could not be read aloud".into() }
+        });
         done.finish(outcome);
         {
             let mut reg = registry();
@@ -263,9 +268,7 @@ mod tests {
     async fn an_unknown_stream_answers_404_and_a_reading_that_panics_ends_as_a_failure() {
         assert_eq!(drain(follow("00000000-0000-0000-0000-000000000000")).await, [r#"{"error":"This reply is no longer being read","status":404}"#]);
         let (stream, _) = start(&uuid::Uuid::new_v4().to_string(), "text:3", |_| async { panic!("boom") });
-        let lines = drain(follow(&stream.id)).await;
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains(r#""status":503"#) && lines[0].contains("could not be read aloud"), "{lines:?}");
+        assert_eq!(drain(follow(&stream.id)).await, [r#"{"error":"The answer could not be read aloud","status":503}"#], "no panic text reaches a browser");
     }
 
     #[tokio::test]

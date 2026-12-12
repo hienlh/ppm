@@ -1,22 +1,20 @@
-//! Linux/non-Windows `/api/console-host/*` routes matching TS `76b70b9d1`
-//! (`src/server/routes/console-host.ts`, `console-host-status.ts`, `console-host-path-stats.ts`,
-//! `console-host-files.ts`).
-//!
-//! On non-Windows hosts the Windows Console Host service does not exist, so:
-//! - `GET /api/console-host/status` reports `{ supported: false, service: "absent", paths }`;
-//! - `POST /api/console-host/path-used` validates and persists opening-path counts in
-//!   `<home>/console-host-paths.json`;
-//! - `POST /api/console-host/off` returns `502` (`"the service is not running"`);
-//! - `GET /api/console-host/copied-files` reports `{ supported: false, files: [] }`;
-//! - `POST /api/console-host/restart-machine` applies the same origin/AI-chat/confirm guards and
-//!   returns `502` (`"restarting from PPM is only offered on Windows"`).
+//! `/api/console-host/*` (TS `src/server/routes/console-host.ts`; `console-host-path-stats.ts` at `76b70b9d1`,
+//! the rest at 62d8b6e2b):
+//! - `GET /status`: the service's `hello` + `status` through its control pipe (`console_host_service`), with how
+//!   recent openings went; `{ supported: false, service: "absent", paths }` where no service can exist (off Windows);
+//! - `POST /off`: the emergency off through the control pipe; `502` with why when it is not running or not answering;
+//! - `POST /path-used`: validates and persists opening-path counts in `<home>/console-host-paths.json`;
+//! - `PUT /files?name=`: a file sent from a viewer, streamed into the user's Downloads (TS `saveToDownloads`),
+//!   numbered when the name is taken;
+//! - `GET /copied-files`: the clipboard's file list on Windows, `{ supported: false, files: [] }` elsewhere;
+//! - `POST /restart-machine`: the origin/AI-chat/confirm guards, then `shutdown /r` on Windows, a `502` elsewhere.
 use crate::{api::ok, Server};
 use axum::{
-    body::Bytes,
-    extract::State,
+    body::{Body, Bytes},
+    extract::{RawQuery, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -39,6 +37,7 @@ pub fn routes() -> Router<Server> {
         .route("/path-used", post(path_used))
         .route("/copied-files", get(copied_files))
         .route("/restart-machine", post(restart_machine))
+        .route("/files", put(put_files))
         .fallback(crate::static_files::unmatched_req)
         .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/console-host", console_host)
@@ -183,19 +182,19 @@ async fn status(State(s): State<Server>) -> Response {
     let paths = tokio::task::spawn_blocking(move || read_path_stats(&home))
         .await
         .unwrap_or_else(|_| empty_stats());
-    ok(json!({
-        "supported": false,
-        "service": "absent",
-        "paths": paths,
-    }))
-    .into_response()
+    let mut body = crate::ops::console_host_service::status().await;
+    body["paths"] = paths;
+    ok(body).into_response()
 }
 
 async fn off(headers: HeaderMap) -> Response {
     if let Some(refused) = cross_origin(&headers) {
         return refused;
     }
-    err_json(StatusCode::BAD_GATEWAY, "the service is not running")
+    match crate::ops::console_host_service::turn_off().await {
+        Ok(()) => ok(json!({ "off": true })).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 async fn path_used(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> Response {
@@ -224,12 +223,76 @@ async fn path_used(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> R
     }
 }
 
+/// TS `safeFileName`: the name a sent file is stored under, its last path segment with nothing a path could use.
+pub(crate) fn safe_file_name(raw: &str) -> Option<String> {
+    let last = raw.rsplit(['\\', '/']).next().unwrap_or("");
+    // Windows refuses these characters and control codes; a trailing dot or space is dropped by it.
+    let replaced: String = last.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\u{0}'..='\u{1f}') { '_' } else { c }).collect();
+    let stripped = replaced.trim_end_matches(['.', ' ']);
+    let trimmed = crate::basic::appearance::js_trim(stripped);
+    // `.slice(0, 200)` counts UTF-16 units; a pair cut in two cannot be a Rust string and becomes U+FFFD.
+    let units: Vec<u16> = trimmed.encode_utf16().take(200).collect();
+    let cleaned = String::from_utf16_lossy(&units);
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    // Windows device names, with or without an extension: it also treats the superscript digits ¹ ² ³ as port
+    // numbers, and CONIN$ / CONOUT$ open the console. JS's `.` stops at line terminators, so the class says so.
+    static DEVICE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let device = DEVICE.get_or_init(|| {
+        regex::Regex::new(r"(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\.[^\n\r\u{2028}\u{2029}]*)?$").expect("pattern")
+    });
+    if device.is_match(&cleaned) {
+        return Some(format!("_{cleaned}"));
+    }
+    Some(cleaned)
+}
+
+/// TS `numberedName`: "name.ext" → "name (n).ext"; a leading-dot name keeps its dot. The extension is Node's
+/// `extname`: from the last dot, none when that dot starts the name (or the name is "..").
+pub(crate) fn numbered_name(name: &str, n: u32) -> String {
+    if n == 0 {
+        return name.to_string();
+    }
+    let ext = match name.rfind('.') {
+        Some(i) if i > 0 && name != ".." => &name[i..],
+        _ => "",
+    };
+    format!("{} ({n}){ext}", &name[..name.len() - ext.len()])
+}
+
+/// `c.req.query("name")`: the first `name`, `+` read as a space.
+fn query_name(raw: Option<&str>) -> String {
+    raw.and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "name").map(|(_, v)| v.into_owned())).unwrap_or_default()
+}
+
+fn fs_err(status: StatusCode, message: &str, code: &str) -> Response {
+    (status, Json(json!({ "ok": false, "error": message, "code": code }))).into_response()
+}
+
+/// TS `PUT /files` → `saveToDownloads`: one sent file into Downloads, numbered up to "(999)" when its name is taken.
+async fn put_files(State(s): State<Server>, headers: HeaderMap, RawQuery(query): RawQuery, body: Body) -> Response {
+    if let Some(refused) = cross_origin(&headers) {
+        return refused;
+    }
+    let Some(name) = safe_file_name(&query_name(query.as_deref())) else {
+        return fs_err(StatusCode::BAD_REQUEST, "A file name is required", "EINVAL");
+    };
+    let Some(dir) = crate::basic::system_info::downloads_folder().await else {
+        return fs_err(StatusCode::CONFLICT, "This machine has no Downloads folder PPM can find", "ENOENT");
+    };
+    // Bun hands the handler no body at all for a request that carries none (`Content-Length: 0`, or neither it
+    // nor `Transfer-Encoding`), and `uploadFile` refuses that before it looks at any name.
+    let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).map(str::trim);
+    if length == Some("0") || (length.is_none() && !headers.contains_key(header::TRANSFER_ENCODING)) {
+        return fs_err(StatusCode::BAD_REQUEST, "Missing request body", "EINVAL");
+    }
+    let names = (0..1000).map(|n| numbered_name(&name, n)).collect();
+    crate::files::system::upload_numbered(s, dir, names, body).await
+}
+
 async fn copied_files() -> Response {
-    ok(json!({
-        "supported": false,
-        "files": [],
-    }))
-    .into_response()
+    ok(crate::ops::console_host_service::read_copied_files().await).into_response()
 }
 
 fn restart_refusal(headers: &HeaderMap, body: Option<&Value>) -> Option<(StatusCode, &'static str)> {
@@ -264,10 +327,10 @@ async fn restart_machine(headers: HeaderMap, raw: Bytes) -> Response {
     if let Some((status, error)) = restart_refusal(&headers, body.as_ref()) {
         return err_json(status, error);
     }
-    err_json(
-        StatusCode::BAD_GATEWAY,
-        "restarting from PPM is only offered on Windows",
-    )
+    match crate::ops::console_host_service::restart_machine().await {
+        Ok(()) => ok(json!({ "restarting": true, "inSeconds": 5 })).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 #[cfg(test)]
@@ -483,5 +546,104 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_GATEWAY);
         assert_eq!(body["error"], "restarting from PPM is only offered on Windows");
+    }
+
+    #[test]
+    fn sent_file_names_match_ts_safe_file_name_and_numbered_name() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("", None),
+            ("..", None),
+            ("a/b/", None),
+            (" . . ", None),
+            ("C:\\Users\\x\\report.pdf", Some("report.pdf")),
+            ("../../etc/passwd", Some("passwd")),
+            ("a<b>:c\"d|e?f*g.txt", Some("a_b__c_d_e_f_g.txt")),
+            ("tab\there.txt", Some("tab_here.txt")),
+            ("notes.txt. . ", Some("notes.txt")),
+            ("\u{3000}name.txt", Some("name.txt")),
+            ("con", Some("_con")),
+            ("CON.txt", Some("_CON.txt")),
+            ("com¹.log", Some("_com¹.log")),
+            ("conout$", Some("_conout$")),
+            ("console.txt", Some("console.txt")),
+            ("com10", Some("com10")),
+            ("báo cáo.pdf", Some("báo cáo.pdf")),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(safe_file_name(raw).as_deref(), *want, "{raw:?}");
+        }
+        assert_eq!(safe_file_name(&"x".repeat(300)).unwrap().len(), 200);
+        // A surrogate pair cut by the 200-unit slice.
+        let cut = safe_file_name(&format!("{}😀z", "a".repeat(199))).unwrap();
+        assert_eq!(cut, format!("{}\u{fffd}", "a".repeat(199)));
+
+        assert_eq!(numbered_name("report.pdf", 0), "report.pdf");
+        assert_eq!(numbered_name("report.pdf", 1), "report (1).pdf");
+        assert_eq!(numbered_name("archive.tar.gz", 2), "archive.tar (2).gz");
+        assert_eq!(numbered_name(".bashrc", 1), ".bashrc (1)");
+        assert_eq!(numbered_name(".env.local", 1), ".env (1).local");
+        assert_eq!(numbered_name("README", 3), "README (3)");
+        assert_eq!(numbered_name("a..b", 1), "a. (1).b");
+        assert_eq!(query_name(Some("x=1&name=a+b%20c.txt&name=second")), "a b c.txt");
+        assert_eq!(query_name(None), "");
+    }
+
+    #[tokio::test]
+    async fn a_sent_file_is_numbered_never_overwrites_and_a_folder_of_that_name_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let downloads = tempfile::tempdir().unwrap();
+        let dir = downloads.path().to_string_lossy().into_owned();
+        let names = |n: &str| (0..1000).map(|i| numbered_name(n, i)).collect::<Vec<_>>();
+        let send = |name: &str, bytes: &'static str| {
+            crate::files::system::upload_numbered(server.clone(), dir.clone(), names(name), Body::from(bytes))
+        };
+        let (st, body) = read_json(send("report.pdf", "one").await).await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(body, json!({"ok": true, "data": {"path": downloads.path().join("report.pdf"), "size": 3}}));
+        let (st, body) = read_json(send("report.pdf", "second").await).await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(body["data"]["path"], json!(downloads.path().join("report (1).pdf")));
+        assert_eq!(fs::read_to_string(downloads.path().join("report.pdf")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(downloads.path().join("report (1).pdf")).unwrap(), "second");
+
+        fs::create_dir(downloads.path().join("photos")).unwrap();
+        let (st, body) = read_json(send("photos", "x").await).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().ends_with("photos is a directory"), "{body}");
+
+        // Nothing is left behind but the two files and the folder.
+        let mut left: Vec<String> = fs::read_dir(downloads.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["photos", "report (1).pdf", "report.pdf"]);
+
+        // The PPM home is never a Downloads folder.
+        let (st, _) = read_json(
+            crate::files::system::upload_numbered(server.clone(), tmp.path().to_string_lossy().into_owned(), names("x.txt"), Body::from("x")).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn put_files_refuses_an_empty_body_after_the_name_and_the_folder_like_bun() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = routes().with_state(crate::test_server(tmp.path()));
+        let req = |name: &str, len: Option<&str>| {
+            let mut b = Request::put(format!("/api/console-host/files?name={name}"));
+            if let Some(len) = len {
+                b = b.header(header::CONTENT_LENGTH, len);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+        let (st, body) = read_json(app.clone().oneshot(req("..", Some("0"))).await.unwrap()).await;
+        assert_eq!((st, body["error"].clone()), (StatusCode::BAD_REQUEST, json!("A file name is required")));
+        // The folder lookup runs on the real home here, so only the body refusal's shape is asserted when one exists.
+        let (st, body) = read_json(app.clone().oneshot(req("a.txt", None)).await.unwrap()).await;
+        assert!(
+            body == json!({"ok": false, "error": "Missing request body", "code": "EINVAL"})
+                || body == json!({"ok": false, "error": "This machine has no Downloads folder PPM can find", "code": "ENOENT"}),
+            "{st} {body}"
+        );
     }
 }

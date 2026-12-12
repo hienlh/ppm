@@ -72,11 +72,17 @@ fn failure(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<
 
 // ---- running a program
 
-struct Run {
-    stdout: String,
+pub(crate) struct Run {
+    pub(crate) stdout: String,
     stderr: String,
-    code: Option<i32>,
-    timed_out: bool,
+    pub(crate) code: Option<i32>,
+    pub(crate) timed_out: bool,
+}
+
+/// `defaultRunner` for the Console Host's clipboard read and restart (`ops::console_host_service`).
+#[cfg(windows)]
+pub(crate) async fn run_program(argv: &[&str], timeout_ms: u64) -> Run {
+    run(argv, timeout_ms).await
 }
 
 /// The reference's `defaultRunner`: a missing program is a failed run, never an exception.
@@ -1073,6 +1079,25 @@ where
             vec![format!("{label}: provider timed out after {timeout_ms}ms")],
         ),
     }
+}
+
+/// TS `downloadsFolder` (`console-host-files.ts`, 62d8b6e2b): the OS's own answer first (a redirected or localised
+/// Downloads), else `~/Downloads` when it is a folder. macOS has no lookup of its own in ppm-rs; TS's darwin list names
+/// `~/Downloads` too, which is the fallback here.
+pub(crate) async fn downloads_folder() -> Option<String> {
+    let home = host_homedir();
+    let mut warnings = Vec::new();
+    let known = match host_platform() {
+        "win32" => windows_known_folders(&mut warnings).await,
+        "linux" => linux_known_folders(&home, &mut warnings).await,
+        _ => Vec::new(),
+    };
+    let found = known.iter().find(|f| f["key"] == "downloads").and_then(|f| f["path"].as_str()).filter(|p| !p.is_empty());
+    if let Some(path) = found {
+        return Some(path.to_string());
+    }
+    let fallback = std::path::Path::new(&home).join("Downloads");
+    tokio::fs::metadata(&fallback).await.ok().filter(|m| m.is_dir()).map(|_| fallback.to_string_lossy().into_owned())
 }
 
 async fn build_host() -> Value {

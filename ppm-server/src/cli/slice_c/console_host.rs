@@ -44,7 +44,7 @@ async fn status(client: &mut CliClient, json_out: bool) {
         Ok(v) => v,
         Err(ClientError::ServerDown(_)) => {
             eprintln!("→ No PPM is running; asked the service directly");
-            let mut s = service::status();
+            let mut s = crate::ops::console_host_service::status().await;
             s["paths"] = crate::ops::console_host::read_path_stats(&client.context().home);
             s
         }
@@ -60,7 +60,7 @@ async fn off(client: &mut CliClient) {
         Ok(_) => {}
         Err(ClientError::ServerDown(_)) => {
             eprintln!("→ No PPM is running; asked the service directly");
-            if let Err(why) = service::off() {
+            if let Err(why) = crate::ops::console_host_service::turn_off().await {
                 eprintln!("Could not switch the service off: {why}");
                 std::process::exit(1);
             }
@@ -71,36 +71,6 @@ async fn off(client: &mut CliClient) {
         }
     }
     println!("The service is off. Remote Desktop uses the old path until an administrator switches it back on.");
-}
-
-/// The service's control pipe, which the CLI asks itself when no PPM answers.
-mod service {
-    use serde_json::{json, Value};
-
-    /// `getConsoleHostStatus()` where no service exists: the old Remote Desktop is the only path.
-    #[cfg(not(windows))]
-    pub(super) fn status() -> Value {
-        json!({ "supported": false, "service": "absent" })
-    }
-
-    /// `turnConsoleHostOff()` where no service exists: the control pipe's name is not there to connect to.
-    #[cfg(not(windows))]
-    pub(super) fn off() -> Result<(), String> {
-        Err("the service is not running".to_owned())
-    }
-
-    // STUB(ppm/10): the Windows service's control pipe (`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-control`,
-    // `hello` + `status` / `off`, reduced as `console-host-status.ts` does) is not part of this build yet, so the
-    // answer says so instead of guessing at "installed" or "not installed".
-    #[cfg(windows)]
-    pub(super) fn status() -> Value {
-        json!({ "supported": true, "service": "error", "error": "the service did not answer (this build cannot reach the service's control pipe yet)" })
-    }
-
-    #[cfg(windows)]
-    pub(super) fn off() -> Result<(), String> {
-        Err("the service did not answer (this build cannot reach the service's control pipe yet)".to_owned())
-    }
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
