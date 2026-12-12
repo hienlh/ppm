@@ -53,6 +53,25 @@ export function antigravityEffortOptions(model: { supportedEfforts?: string[] } 
   );
 }
 
+/**
+ * A saved level as a model can take it: the level itself when the model takes it or its levels are unknown, else the
+ * nearest level it does take (the lower one on a tie). The server sends the same (`codex_catalog::fit_effort`), so a
+ * level saved before the model lost it (Max on gpt-5.5) still loads and shows what the turn runs at.
+ */
+export function nearestSupportedEffort(level: string, supported: readonly string[] | undefined): string {
+  const order = EFFORT_OPTIONS.map((o) => o.value as string);
+  const want = order.indexOf(level);
+  if (!supported?.length || want < 0 || supported.includes(level)) return level;
+  let best: { distance: number; at: number } | null = null;
+  for (const l of supported) {
+    const at = order.indexOf(l);
+    if (at < 0) continue;
+    const distance = Math.abs(at - want);
+    if (!best || distance < best.distance || (distance === best.distance && at < best.at)) best = { distance, at };
+  }
+  return best ? order[best.at]! : level;
+}
+
 /** Effort choices for a model across providers: omits unsupported levels (notably `xhigh`) when known. */
 export function effortOptionsForModel(
   providerId: string | undefined,
