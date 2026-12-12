@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     basic::{settings_store, system_procs::redact_secrets},
+    ops::dev_build,
     ops::upgrade::{self, VERSION},
     platform::{self, ProcessId},
     storage,
@@ -2396,21 +2397,53 @@ pub(crate) fn cmd_open(ctx: &CliContext, args: &[String]) {
 
 pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
     let mut check_only = false;
-    for a in args {
-        match a.as_str() {
+    let mut from_local: Option<String> = None;
+    // `Some(None)`: `--rollback` alone, back to the recorded release.
+    let mut rollback: Option<Option<String>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
             "-h" | "--help" => {
                 println!(
                     "Usage: ppm upgrade [options]\n\n\
                      Check for and install PPM updates\n\n\
                      Options:\n\
-                     \x20 --check     Only check for updates, don't install\n\
-                     \x20 -h, --help  display help for command"
+                     \x20 --check               Only check for updates, don't install\n\
+                     \x20 --from-local <path>   Build the PPM checkout at <path> and install it in place of the\n\
+                     \x20                       release (dev channel)\n\
+                     \x20 --rollback [version]  Leave a dev build: reinstall the release it replaced, or the version\n\
+                     \x20                       named\n\
+                     \x20 -h, --help            display help for command"
                 );
                 return;
             }
             "--check" => check_only = true,
+            "--from-local" => match args.get(i + 1) {
+                Some(path) => {
+                    from_local = Some(path.clone());
+                    i += 1;
+                }
+                None => fail("option '--from-local <path>' argument missing"),
+            },
+            "--rollback" => match args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                Some(version) => {
+                    rollback = Some(Some(version.clone()));
+                    i += 1;
+                }
+                None => rollback = Some(None),
+            },
+            _ if a.starts_with("--from-local=") => from_local = Some(a["--from-local=".len()..].to_owned()),
+            _ if a.starts_with("--rollback=") => rollback = Some(Some(a["--rollback=".len()..].to_owned())),
             other => fail(&format!("unknown option '{other}'")),
         }
+        i += 1;
+    }
+    if from_local.is_some() && rollback.is_some() {
+        fail("--from-local and --rollback go one way each — pass one of them.");
+    }
+    if from_local.is_some() || rollback.is_some() {
+        return dev_channel_cmd(ctx, from_local, rollback.flatten());
     }
 
     // `update_channel` of this command's own database (`ppm config set update_channel beta`); a
@@ -2441,14 +2474,73 @@ pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
     match upgrade::apply_binary_upgrade(&ctx.home, channel).await {
         Ok(new_ver) => {
             println!("  ✓  Upgraded to v{new_ver}");
-            let _ = record_restart_caller(&ctx.home, "upgrade", None);
-            if upgrade::signal_supervisor_upgrade(&ctx.home).is_ok() {
-                println!("  Restarting PPM...");
-            } else {
-                println!("  Restart PPM manually with `ppm restart`");
-            }
+            restart_into_installed(ctx, None);
         }
         Err(e) => fail(&format!("Upgrade failed: {e}")),
+    }
+}
+
+/// Ask the supervisor to restart into whatever is installed now, the way every upgrade does.
+fn restart_into_installed(ctx: &CliContext, reason: Option<&str>) {
+    let _ = record_restart_caller(&ctx.home, "upgrade", reason);
+    if upgrade::signal_supervisor_upgrade(&ctx.home).is_ok() {
+        println!("  Restarting PPM...");
+    } else {
+        println!("  Restart PPM manually with `ppm restart`");
+    }
+}
+
+/// `--from-local <path>` / `--rollback [version]`: the dev channel (`ops/dev_build.rs`).
+fn dev_channel_cmd(ctx: &CliContext, from_local: Option<String>, rollback_version: Option<String>) {
+    let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("cannot find the running binary: {e}")));
+    let user_home = crate::platform::user_home_dir();
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let platform = upgrade::npm_platform().unwrap_or_else(|e| fail(&e));
+    let mut runner = dev_build::SpawnRunner;
+    let mut say = |line: &str| println!("{line}");
+    let mut env = dev_build::DevEnv {
+        home: ctx.home.clone(),
+        exe,
+        release_roots: dev_build::release_roots(user_home.as_deref(), xdg.as_deref()),
+        platform,
+        running_schema: storage::SCHEMA_VERSION,
+        cargo_target_dir: std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
+        run: &mut runner,
+        say: &mut say,
+    };
+    if let Some(path) = from_local {
+        match dev_build::install_from_local(Path::new(&path), &mut env) {
+            Ok(done) => {
+                let short = dev_build::short_commit(&done.build.commit);
+                println!(
+                    "  ✓  Installed dev build {short} ({}, on top of v{})",
+                    done.build.branch, done.build.base_version
+                );
+                for note in &done.notes {
+                    println!("     {note}");
+                }
+                println!("     Back to the release: ppm upgrade --rollback");
+                restart_into_installed(ctx, Some(&format!("dev build {short} from {}", done.build.branch)));
+            }
+            Err(e) => {
+                eprintln!("  ✗  Dev build not installed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    match dev_build::rollback_to_release(rollback_version.as_deref(), &mut env) {
+        Ok(done) => {
+            println!("  ✓  Back on v{}", done.version);
+            if let Some(note) = &done.schema_note {
+                println!("     {note}");
+            }
+            restart_into_installed(ctx, Some(&format!("rollback from a dev build to v{}", done.version)));
+        }
+        Err(e) => {
+            eprintln!("  ✗  Rollback failed: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
