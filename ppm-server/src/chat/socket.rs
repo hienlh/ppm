@@ -8422,7 +8422,8 @@ impl Turn {
         let mut turn_params = json!({"threadId":canonical,"input":initial_input.clone()});
         if let Some(ref model) = effective_codex_model { turn_params["model"] = json!(model); }
         if let Some(ref effort) = effective_codex_effort {
-            turn_params["effort"] = json!(effort);
+            // A saved effort the model lacks (Max on a model topping out at High) runs at the nearest one it takes.
+            turn_params["effort"] = json!(crate::chat::codex_catalog::fit_effort_cached(&self.server, effective_codex_model.as_deref().unwrap_or(""), effort));
         }
         turn_params["summary"] = json!(codex_summary);
         if is_assistant {
@@ -8516,7 +8517,7 @@ impl Turn {
                                 turn_params["model"] = json!(model);
                             }
                             if let Some(ref effort) = effective_codex_effort {
-                                turn_params["effort"] = json!(effort);
+                                turn_params["effort"] = json!(crate::chat::codex_catalog::fit_effort_cached(&self.server, effective_codex_model.as_deref().unwrap_or(""), effort));
                             }
                             turn_params["summary"] = json!(codex_summary);
                             if is_assistant {
