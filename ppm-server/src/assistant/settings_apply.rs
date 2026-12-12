@@ -45,6 +45,9 @@ pub fn undo_block_for(db: &Connection, row: &Value) -> Option<Value> {
     if row["before"].is_null() && !matches!(entry.spec, Spec::OptionalInt { .. } | Spec::Decimal { unset: Some(_), .. }) {
         return not_undoable("It had no value before this change.");
     }
+    if let Some(why) = entry.never.and_then(|never| never(&row["before"])) {
+        return not_undoable(why);
+    }
     if check_value(&entry, &row["before"]).is_err() {
         return not_undoable("The old value is no longer a valid one.");
     }

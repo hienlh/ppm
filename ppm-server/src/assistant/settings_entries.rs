@@ -58,6 +58,18 @@ pub(super) fn put(path: &str, body: Value) -> WriteCall {
 fn lowered(before: &Value, after: &Value) -> bool {
     matches!((before.as_f64(), after.as_f64()), (Some(b), Some(a)) if a < b)
 }
+/// Execution modes from the one that asks most to the one that asks least.
+fn mode_rank(v: &Value) -> usize {
+    ["plan", "default", "acceptEdits", "bypassPermissions"].iter().position(|m| v == &json!(m)).unwrap_or(1)
+}
+fn looser_mode(before: &Value, after: &Value) -> bool {
+    mode_rank(after) > mode_rank(before)
+}
+/// An id list grows: something that was not in it now is.
+fn added_to_list(before: &Value, after: &Value) -> bool {
+    let had = before.as_array().cloned().unwrap_or_default();
+    after.as_array().is_some_and(|a| a.iter().any(|v| !had.contains(v)))
+}
 fn lower_warns(_: &Value) -> Option<String> {
     Some(LOWER_WARNS.into())
 }
@@ -89,7 +101,7 @@ impl Base {
     pub(super) fn with(self, read: impl Fn(&Connection) -> Value + Send + Sync + 'static, write: impl Fn(&Connection, &Value) -> WriteCall + Send + Sync + 'static) -> Entry {
         Entry {
             key: self.key, category: self.category, label: self.label, tier: self.tier, card_reason: None, card_when: None, card_when_text: None, spec: self.spec,
-            read: Box::new(read), write: Box::new(write), expand: None, validate: None, warn: None, note: None,
+            read: Box::new(read), write: Box::new(write), expand: None, validate: None, warn: None, note: None, never: None,
         }
     }
 }
@@ -100,6 +112,10 @@ impl Entry {
     }
     fn warns(mut self, f: fn(&Value) -> Option<String>) -> Self {
         self.warn = Some(f);
+        self
+    }
+    pub(super) fn never(mut self, f: fn(&Value) -> Option<&'static str>) -> Self {
+        self.never = Some(f);
         self
     }
     pub(super) fn noted(mut self, note: &'static str) -> Self {
@@ -151,7 +167,7 @@ fn core() -> Vec<Entry> {
         Base::card("auth.enabled", "general", "General → Require login", BOOL())
             .with(|db| json!(row(db, "auth")["enabled"] != false), config_key("auth.enabled"))
             .reason("It changes who can reach PPM")
-            .warns(|v| (v == &json!(false)).then(|| "Anyone who can reach this PPM's address can use it, with no password.".into())),
+            .never(|v| (v == &json!(false)).then_some("Only the user switches PPM's login off: anyone who can reach its address could then use it with no password.")),
         Base::direct("theme.style", "appearance", "Appearance → Theme", choice(THEME_STYLES.iter().map(|(k, _)| (*k).to_owned()).collect(), THEME_STYLES)).with(
             |db| theme(db)["style"].clone(),
             |db, v| put("/api/settings/theme", json!({"style":v,"mode":theme(db)["mode"]})),
@@ -228,10 +244,16 @@ fn core() -> Vec<Entry> {
         ("telegram", "Notifications → Send to Telegram", BOOL()),
         ("ntfy", "Notifications → Send to ntfy", BOOL()),
     ] {
-        out.push(Base::direct(format!("notifications.{field}"), "notifications", label, spec).with(
+        let entry = Base::direct(format!("notifications.{field}"), "notifications", label, spec).with(
             move |db| crate::notifications::settings::resolve(Some(&row(db, "notifications")))[field].clone(),
             move |_, v| put("/api/notifications/settings", json!({field:v})),
-        ));
+        );
+        // Switching Telegram or ntfy off hides the alert that a card is waiting on that channel.
+        out.push(if field == "delay_seconds" {
+            entry
+        } else {
+            entry.when(|_, after| after == &json!(false), "when it switches the channel off").reason("It stops the alerts that a card is waiting for you on that channel")
+        });
     }
     out.push(
         Base::direct("ai.leftover_processes_idle_minutes", "ai-provider", "AI Provider → Stop processes a chat left running after (0 = never)", int(0, 1440, "minutes")).with(
@@ -338,27 +360,34 @@ fn assistant_rows() -> Vec<Entry> {
         assistant_row("persona.soul", "Persona → Personality", card, text(2000), |s| s["persona"]["soul"].clone(), |s, v| s["persona"]["soul"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("manager_template", "Template for new manager rules", card, text(32_000), |s| s["manager_template"].clone(), |s, v| s["manager_template"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row(
-            "permission_mode", "Permissions (Full or Ask)", card, choice(list(&["full", "ask"]), ASSISTANT_MODE_LABELS),
+            "permission_mode", "Permissions (Full or Ask)", direct, choice(list(&["full", "ask"]), ASSISTANT_MODE_LABELS),
             |s| s.get("permission_mode").cloned().unwrap_or(Value::Null), |s, v| s["permission_mode"] = v.clone(),
         )
+        .when(|_, after| after == &json!("full"), "when it switches to Full")
         .reason(ASSISTANT_PERMISSIONS),
         assistant_row(
-            "rule_changes_need_approval", "AI rule changes wait for my approval", card, BOOL(),
+            "rule_changes_need_approval", "AI rule changes wait for my approval", direct, BOOL(),
             |s| s["rule_changes_need_approval"].clone(), |s, v| s["rule_changes_need_approval"] = v.clone(),
         )
+        .when(|_, after| after == &json!(false), "when it stops asking")
         .reason("It decides whether an AI can change rules without you"),
-        assistant_row("act_on_own", "Let the Assistant act on its own", card, BOOL(), |s| s["act_on_own"].clone(), |s, v| s["act_on_own"] = v.clone()).reason(ASSISTANT_PERMISSIONS),
-        assistant_row("auto_readonly_commands", "Run read-only commands without asking", card, BOOL(), |s| s["auto_readonly_commands"].clone(), |s, v| s["auto_readonly_commands"] = v.clone())
+        assistant_row("act_on_own", "Let the Assistant act on its own", direct, BOOL(), |s| s["act_on_own"].clone(), |s, v| s["act_on_own"] = v.clone())
+            .when(|_, after| after == &json!(true), "when it switches it on")
+            .reason(ASSISTANT_PERMISSIONS),
+        assistant_row("auto_readonly_commands", "Run read-only commands without asking", direct, BOOL(), |s| s["auto_readonly_commands"].clone(), |s, v| s["auto_readonly_commands"] = v.clone())
+            .when(|_, after| after == &json!(true), "when it switches it on")
             .reason(ASSISTANT_PERMISSIONS),
         assistant_row(
-            "db_write_connections", "Connections it writes to without a card", card, Spec::IdList { max_items: 100 }, |s| s["db_write_connections"].clone(),
+            "db_write_connections", "Connections it writes to without a card", direct, Spec::IdList { max_items: 100 }, |s| s["db_write_connections"].clone(),
             |s, v| s["db_write_connections"] = v.clone(),
         )
+        .when(added_to_list, "when it adds a connection")
         .reason(ASSISTANT_PERMISSIONS),
         assistant_row(
-            "manager_default_mode", "Mode new manager chats run in", card, choice(list(&MANAGER_MODES), MODE_LABELS), |s| s["manager_default_mode"].clone(),
+            "manager_default_mode", "Mode new manager chats run in", direct, choice(list(&MANAGER_MODES), MODE_LABELS), |s| s["manager_default_mode"].clone(),
             |s, v| s["manager_default_mode"] = v.clone(),
         )
+        .when(looser_mode, "when it moves to a mode that asks less")
         .reason(PERMISSIONS),
     ]
 }
@@ -429,11 +458,12 @@ fn provider_rows(db: &Connection) -> Vec<Entry> {
         out.push(Base::direct(format!("ai.providers.{id}.effort"), "ai-provider", format!("AI Provider → {name} → Effort"), choice(list(&EFFORTS), &[])).with(at(id.clone(), "effort"), set(id.clone(), "effort")));
         let moded = id.clone();
         out.push(
-            Base::card(format!("ai.providers.{id}.permission_mode"), "ai-provider", format!("AI Provider → {name} → Execution mode"), choice(list(&PERMISSION_MODES), MODE_LABELS))
+            Base::direct(format!("ai.providers.{id}.permission_mode"), "ai-provider", format!("AI Provider → {name} → Execution mode"), choice(list(&PERMISSION_MODES), MODE_LABELS))
                 .with(
                     move |db| ai(db)["providers"][&moded]["permission_mode"].clone().as_str().map(|s| json!(s)).unwrap_or(json!("default")),
                     set(id.clone(), "permission_mode"),
                 )
+                .when(looser_mode, "when it moves to a mode that asks less")
                 .reason(PERMISSIONS)
                 .warns(|v| (v == &json!("bypassPermissions")).then(|| "New chats of this provider will run every tool without asking.".into())),
         );
@@ -687,11 +717,12 @@ fn ai_rows(db: &Connection) -> Vec<Entry> {
         let t_read = tool.clone();
         let t_write = tool.clone();
         out.push(
-            Base::card(format!("ai.ppm_tools.{tool}"), "tools", format!("Tools → {tool}"), BOOL())
+            Base::direct(format!("ai.ppm_tools.{tool}"), "tools", format!("Tools → {tool}"), BOOL())
                 .with(
                     move |db| json!(ppm_tool_on(&ai(db), &t_read)),
                     move |_, v| put("/api/settings/ai", json!({"ppm_tools":{t_write.clone():v}})),
                 )
+                .when(|_, after| after == &json!(true), "when it switches a tool on")
                 .reason(PERMISSIONS),
         );
     }
@@ -897,6 +928,41 @@ mod tests {
         assert!(check_value(&entry(&db, "assistant.quiet_hours.start"), &json!("25:00")).is_err());
     }
 
+    /// The user's decisions of 12/12/2026 (card 31960288): what loosens asks with a card, what tightens does not.
+    #[test]
+    fn loosening_asks_and_tightening_does_not_for_tools_permissions_and_channels() {
+        let db = scratch();
+        store(&db, "ai", json!({"providers":{"claude":{"type":"agent-sdk"}}}));
+        let tier = |key: &str, before: Value, after: Value| change_tier(&entry(&db, key), &before, &after);
+        // (a) tools and permissions
+        assert_eq!(tier("ai.ppm_tools.open_file", json!(false), json!(true)), Tier::Card);
+        assert_eq!(tier("ai.ppm_tools.open_file", json!(true), json!(false)), Tier::Direct);
+        assert_eq!(tier("ai.providers.claude.permission_mode", json!("default"), json!("bypassPermissions")), Tier::Card);
+        assert_eq!(tier("ai.providers.claude.permission_mode", json!("acceptEdits"), json!("plan")), Tier::Direct);
+        assert_eq!(tier("assistant.permission_mode", json!("ask"), json!("full")), Tier::Card);
+        assert_eq!(tier("assistant.permission_mode", json!("full"), json!("ask")), Tier::Direct);
+        for key in ["assistant.act_on_own", "assistant.auto_readonly_commands"] {
+            assert_eq!(tier(key, json!(false), json!(true)), Tier::Card, "{key}");
+            assert_eq!(tier(key, json!(true), json!(false)), Tier::Direct, "{key}");
+        }
+        assert_eq!(tier("assistant.rule_changes_need_approval", json!(true), json!(false)), Tier::Card);
+        assert_eq!(tier("assistant.rule_changes_need_approval", json!(false), json!(true)), Tier::Direct);
+        assert_eq!(tier("assistant.db_write_connections", json!([1]), json!([1, 2])), Tier::Card);
+        assert_eq!(tier("assistant.db_write_connections", json!([1, 2]), json!([1])), Tier::Direct);
+        assert_eq!(tier("assistant.manager_default_mode", json!("default"), json!("bypassPermissions")), Tier::Card);
+        assert_eq!(tier("assistant.manager_default_mode", json!("bypassPermissions"), json!("default")), Tier::Direct);
+        // (b) notification channels
+        for key in ["notifications.telegram", "notifications.ntfy"] {
+            assert_eq!(tier(key, json!(true), json!(false)), Tier::Card, "{key}");
+            assert_eq!(tier(key, json!(false), json!(true)), Tier::Direct, "{key}");
+        }
+        // (c) PPM's login: switching it on still asks; switching it off is never the Assistant's.
+        let auth = entry(&db, "auth.enabled");
+        assert_eq!(tier("auth.enabled", json!(false), json!(true)), Tier::Card);
+        assert!(auth.never.unwrap()(&json!(false)).is_some());
+        assert!(auth.never.unwrap()(&json!(true)).is_none());
+    }
+
     #[test]
     fn provider_rows_follow_the_providers_configured_now() {
         let db = scratch();
@@ -905,7 +971,8 @@ mod tests {
         store(&db, "ai", json!({"providers":{"mine":{"type":"cli","model":"m"}}}));
         let e = entry(&db, "ai.providers.mine.permission_mode");
         assert_eq!((e.read)(&db), json!("default"));
-        assert_eq!(e.tier, Tier::Card);
+        assert_eq!(change_tier(&e, &json!("default"), &json!("acceptEdits")), Tier::Card, "a mode that asks less asks with a card");
+        assert_eq!(change_tier(&e, &json!("default"), &json!("plan")), Tier::Direct);
         assert_eq!((e.write)(&db, &json!("plan")).body, json!({"providers":{"mine":{"permission_mode":"plan"}}}));
         assert!(matches!(entry(&db, "ai.default_provider").spec, Spec::Enum { ref values, .. } if values.contains(&"mine".to_owned())));
     }
@@ -979,7 +1046,8 @@ mod tests {
         assert_eq!((entry(&db, "ai.ppm_tools.vault_list").read)(&db), json!(false));
         assert_eq!((entry(&db, "ai.ppm_tools.memory_search").read)(&db), json!(false));
         assert_eq!((entry(&db, "ai.ppm_tools.db_query").read)(&db), json!(true));
-        assert_eq!(entry(&db, "ai.ppm_tools.db_query").tier, Tier::Card);
+        assert_eq!(change_tier(&entry(&db, "ai.ppm_tools.db_query"), &json!(false), &json!(true)), Tier::Card);
+        assert_eq!(change_tier(&entry(&db, "ai.ppm_tools.db_query"), &json!(true), &json!(false)), Tier::Direct);
         assert_eq!(
             (entry(&db, "ai.ppm_tools.db_query").write)(&db, &json!(false)),
             WriteCall { method: "PUT", path: "/api/settings/ai".into(), body: json!({"ppm_tools": {"db_query": false}}) }
