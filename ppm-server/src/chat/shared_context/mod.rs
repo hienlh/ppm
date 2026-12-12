@@ -71,6 +71,8 @@ pub(crate) enum Part {
     Org,
     Managers,
     Notebook,
+    /// PPM's entry for a chat another chat handed work to.
+    Delegated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +89,7 @@ pub(crate) struct SentParts {
     pub org: Option<String>,
     pub managers: Option<String>,
     pub notebook: Option<String>,
+    pub delegated: Option<String>,
 }
 
 impl SentParts {
@@ -98,6 +101,7 @@ impl SentParts {
             (Part::Org, self.org.as_deref()),
             (Part::Managers, self.managers.as_deref()),
             (Part::Notebook, self.notebook.as_deref()),
+            (Part::Delegated, self.delegated.as_deref()),
         ]
         .into_iter()
         .filter_map(|(p, v)| v.filter(|s| !s.is_empty()).map(|s| (p, s)))
@@ -112,6 +116,7 @@ struct PartHashes {
     org: Option<String>,
     managers: Option<String>,
     notebook: Option<String>,
+    delegated: Option<String>,
 }
 
 impl PartHashes {
@@ -123,6 +128,7 @@ impl PartHashes {
             Part::Org => self.org.as_deref(),
             Part::Managers => self.managers.as_deref(),
             Part::Notebook => self.notebook.as_deref(),
+            Part::Delegated => self.delegated.as_deref(),
         }
     }
     fn set(&mut self, part: Part, value: Option<String>) {
@@ -133,6 +139,7 @@ impl PartHashes {
             Part::Org => self.org = value,
             Part::Managers => self.managers = value,
             Part::Notebook => self.notebook = value,
+            Part::Delegated => self.delegated = value,
         }
     }
     fn is_empty(&self) -> bool {
@@ -142,6 +149,7 @@ impl PartHashes {
             && self.org.is_none()
             && self.managers.is_none()
             && self.notebook.is_none()
+            && self.delegated.is_none()
     }
 }
 
@@ -554,6 +562,22 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         .filter(|_| manager && !slash && crate::assistant::reply_language::needs_language_reminder(input.origin, input.message))
         .map(crate::assistant::reply_language::language_reminder_entry);
 
+    // A chat another chat handed work to is told how to stop a turn without leaving anyone waiting: PPM's own entry,
+    // re-sent like the manager's. Never the manager's own chat.
+    let mut delegated_entry = None;
+    if ppm_tools && !manager && !slash {
+        let (ai, project, sid, provider) = (initial.ai.clone(), input.project.to_owned(), input.session_id.to_owned(), input.provider_id.to_owned());
+        let built = api::db(server.clone(), move |db| {
+            let session_tools = crate::chat::claude_spawn::sessions_on(db, &ai, &project, &sid, false, false);
+            Ok(crate::collab::delegated_entry::delegated_chat_entry_for(db, &sid, &provider, &ai, session_tools))
+        })
+        .await;
+        match built {
+            Ok(entry) => delegated_entry = entry.filter(|text| !server.shared_context.unchanged(&key, Part::Delegated, text)),
+            Err(e) => log_warn!("chat", "could not build the delegated chat entry for {}: {}", input.session_id, e.1),
+        }
+    }
+
     // 4. DB-backed entries: manager, org, taskNews, Assistant managers list, Assistant notebook.
     let has_org_before = server.shared_context.has(&key, Part::Org);
     let has_notebook_before = server.shared_context.has(&key, Part::Notebook);
@@ -767,11 +791,12 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     };
 
     // Exact reference entry order (`chat.service.ts:708`):
-    // managerEntry, orgEntry, taskNews, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes, specBlock,
-    // languageReminder
+    // managerEntry, orgEntry, delegatedEntry, taskNews, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes,
+    // specBlock, languageReminder
     let shared_context = join_entries(&[
         manager_entry.clone(),
         org_entry.clone(),
+        delegated_entry.clone(),
         task_news_text,
         shared.clone(),
         ui.clone(),
@@ -793,6 +818,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
             org: org_entry,
             managers: managers_entry,
             notebook: notebook_entry,
+            delegated: delegated_entry,
         },
         task_news_commit,
     }

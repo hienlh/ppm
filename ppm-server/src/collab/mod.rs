@@ -6,6 +6,7 @@ pub(crate) mod unread;
 pub(crate) use assistant_guards::AssistantSendGuards;
 pub(crate) use create::SpawnSlots;
 pub(crate) mod create;
+pub(crate) mod delegated_entry;
 mod send;
 pub(crate) mod waits;
 pub(crate) mod approvals;
