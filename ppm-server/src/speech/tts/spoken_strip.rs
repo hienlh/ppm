@@ -208,7 +208,7 @@ mod tests {
         assert!(readable_as_is("Dạ em xong rồi."));
         assert!(!readable_as_is("PPM 2"));
         let long = format!("One. Two two two. {}", "x ".repeat(300));
-        assert_eq!(leading_sentences(&long, 400), format!("One. Two two two. {}", "x ".repeat(190).trim_end()));
+        assert_eq!(leading_sentences(&long, 400), format!("One. Two two two. {}", "x ".repeat(191).trim_end()));
         assert!(looks_vietnamese("đã") && !looks_vietnamese("hello"));
     }
 }

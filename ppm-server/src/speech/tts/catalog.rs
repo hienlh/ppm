@@ -56,7 +56,6 @@ pub fn this_platform() -> String {
 pub const MODEL_ID: &str = "supertonic-3";
 /// Under `<ppm dir>/tts/models/`.
 pub const MODEL_DIR: &str = "supertonic-3";
-pub const MODEL_LABEL: &str = "Supertonic 3";
 
 pub fn model_asset() -> TtsAsset {
     let root = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11".to_owned();

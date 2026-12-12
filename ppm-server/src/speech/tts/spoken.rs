@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn haikus_answer_is_taken_only_in_its_strict_shape() {
-        assert_eq!(parse_spoken_answer("sure: {\"lang\":\"VI\",\"spoken\":\"Dạ  em\n xong\"} ok"), HaikuAnswer::Spoken { lang: "vi".into(), spoken: "Dạ em xong".into() });
+        assert_eq!(parse_spoken_answer("sure: {\"lang\":\"VI\",\"spoken\":\"Dạ  em\\n xong\"} ok"), HaikuAnswer::Spoken { lang: "vi".into(), spoken: "Dạ em xong".into() });
         assert_eq!(parse_spoken_answer("{\"skip\":true}"), HaikuAnswer::Skip);
         assert!(matches!(parse_spoken_answer("no json"), HaikuAnswer::Error(_)));
         assert!(matches!(parse_spoken_answer("{\"lang\":\"eng\",\"spoken\":\"x\"}"), HaikuAnswer::Error(_)));
