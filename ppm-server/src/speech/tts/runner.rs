@@ -5,7 +5,7 @@
 //! next to the library, so the child gets the library folder at the front of `LD_LIBRARY_PATH` (Linux),
 //! `DYLD_LIBRARY_PATH` (macOS) or `PATH` (Windows), and as its cwd.
 //!
-//! The process can die under it (the chat slice's memory limit, a crash in the native library): its stdout then ends
+//! The process can die under it (an OOM kill, a crash in the native library): its stdout then ends
 //! without an answer line, and the job fails with what it said on stderr or how it exited. It never waits longer than
 //! [`SYNTH_TIMEOUT`], after which it is SIGKILLed by its own handle (a process stuck in the native library may ignore
 //! SIGTERM).
@@ -66,6 +66,47 @@ pub(crate) async fn run(req: &Request, opts: RunOptions) -> Response {
     run_once(req, opts).await
 }
 
+/// Whether the speech process runs in a systemd user scope of its own: Linux with a user manager that answers. An OOM
+/// kill of a process in `ppm-rs.service`'s own cgroup makes systemd stop the whole service (`OOMPolicy=stop`, the
+/// default), every chat with it; in a scope of its own only the scope goes, and the reading fails as any killed one does.
+/// Asked once per server; without one the process is spawned as before (TS always does that).
+static SCOPE: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+
+async fn scope_available() -> bool {
+    if !cfg!(target_os = "linux") || std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) {
+        return false;
+    }
+    *SCOPE
+        .get_or_init(|| async {
+            let probe = tokio::process::Command::new("systemd-run")
+                .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+                .env_remove("NOTIFY_SOCKET")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status();
+            let ok = matches!(tokio::time::timeout(Duration::from_secs(5), probe).await, Ok(Ok(st)) if st.success());
+            if !ok {
+                plog!(Info, "tts", "", "speech processes run in the server's own cgroup: systemd-run --user --scope is not available");
+            }
+            ok
+        })
+        .await
+}
+
+/// `<exe> __tts_synth__`, inside a transient user scope under `app.slice` when `scoped` (`systemd-run --scope` execs
+/// the command in its own process, so the pid, pipes, environment and cwd are the speech process's).
+pub(crate) fn synth_command(exe: OsString, scoped: bool) -> Vec<OsString> {
+    let mut cmd: Vec<OsString> = Vec::new();
+    if scoped {
+        cmd.extend(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--"].map(OsString::from));
+    }
+    cmd.push(exe);
+    cmd.push(SENTINEL.into());
+    cmd
+}
+
 /// The child's environment variable holding the platform's library search path, and its value with `lib_dir` first.
 pub(crate) fn library_path_env(lib_dir: &Path, current: Option<OsString>, platform: &str) -> (&'static str, OsString) {
     let key = match platform {
@@ -101,7 +142,7 @@ async fn run_once(req: &Request, mut opts: RunOptions) -> Response {
     let command = match opts.command.take() {
         Some(c) => c,
         None => match std::env::current_exe() {
-            Ok(exe) => vec![exe.into_os_string(), SENTINEL.into()],
+            Ok(exe) => synth_command(exe.into_os_string(), scope_available().await),
             Err(e) => return Response::failed(format!("the speech process could not start: {e}")),
         },
     };
@@ -111,6 +152,8 @@ async fn run_once(req: &Request, mut opts: RunOptions) -> Response {
     let mut cmd = tokio::process::Command::new(&command[0]);
     cmd.args(&command[1..])
         .env(key, value)
+        // A child that inherits the server's NOTIFY_SOCKET can tell systemd the service stopped.
+        .env_remove("NOTIFY_SOCKET")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -253,7 +296,7 @@ mod tests {
     async fn a_process_killed_mid_reply_fails_at_once_with_how_it_died() {
         let _serial = super::TEST_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        // The chat slice's memory limit kills it after its first piece: no answer line ever comes.
+        // An OOM kill after its first piece: no answer line ever comes.
         let cmd = script(dir.path(), "read -r req\necho '{\"chunk\":\"AAA=\",\"sr\":44100,\"atMs\":5}'\nkill -9 $$");
         let started = std::time::Instant::now();
         let res = run(&request(dir.path()), RunOptions { command: Some(cmd), timeout: Some(Duration::from_secs(30)), ..Default::default() }).await;
@@ -279,6 +322,15 @@ mod tests {
         let res = run(&request(dir.path()), RunOptions { command: Some(cmd), timeout: Some(Duration::from_millis(500)), ..Default::default() }).await;
         assert_eq!(res.error(), Some("reading the reply aloud took longer than 1 s"));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_speech_process_runs_in_a_scope_of_its_own_only_when_one_is_available() {
+        assert_eq!(synth_command("/bin/ppm".into(), false), ["/bin/ppm", "__tts_synth__"].map(OsString::from));
+        assert_eq!(
+            synth_command("/bin/ppm".into(), true),
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--", "/bin/ppm", "__tts_synth__"].map(OsString::from)
+        );
     }
 
     #[tokio::test]
