@@ -6,7 +6,7 @@ import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { modelDisplayName } from "@/lib/model-display-name";
 import type { EffortStatus } from "../../../shared/effort-status";
 import type { ModelOption } from "../../../types/chat";
-import { antigravityModelSupportsXhigh, chipLabel, effortLabel, effortNotice, effortOptionsForModel, noticeText, shownEffort, type EffortNotice } from "./model-thinking-selector-helpers";
+import { antigravityModelSupportsXhigh, chipLabel, effortLabel, effortNotice, effortOptionsForModel, nearestSupportedEffort, noticeText, shownEffort, type EffortNotice } from "./model-thinking-selector-helpers";
 import { ProviderChoiceRow, ProviderIcon } from "./provider-selector";
 
 // Shared by chat tabs; keep successful lists visible while refreshing an old entry.
@@ -124,10 +124,13 @@ export function ModelThinkingSelector({
   const rawEffort = effort ?? suffixEffort;
   const antigravitySupportsXhigh = antigravityModelSupportsXhigh(current);
   const modelDisallowsXhigh = Boolean(current?.supportedEfforts && !current.supportedEfforts.includes("xhigh"));
-  const effectiveEffort = (isAntigravity && current && !antigravitySupportsXhigh && (rawEffort === "xhigh" || rawEffort === "max"))
-    || (!isAntigravity && modelDisallowsXhigh && rawEffort === "xhigh")
-    ? "high"
-    : rawEffort;
+  const effectiveEffort = providerId === "codex" && rawEffort
+    // A Codex level the model lacks shows as the nearest one it takes, which is what the server sends.
+    ? nearestSupportedEffort(rawEffort, current?.supportedEfforts)
+    : (isAntigravity && current && !antigravitySupportsXhigh && (rawEffort === "xhigh" || rawEffort === "max"))
+      || (!isAntigravity && modelDisallowsXhigh && rawEffort === "xhigh")
+      ? "high"
+      : rawEffort;
   const shown = shownEffort(effectiveEffort, effortStatus);
   const notice = effortNotice(shown, effortStatus, modelDisplay);
   const effortOptions = effortOptionsForModel(providerId, current, { keepLevels: [shown.level] });

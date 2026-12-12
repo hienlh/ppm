@@ -18,7 +18,7 @@ import { ProviderBadge } from "@/components/chat/provider-selector";
 import { openSettings } from "./open-settings";
 import { CodexContextSettings } from "./codex-context-settings";
 import { McpSignInList } from "@/components/mcp-auth/mcp-sign-in-list";
-import { antigravityEffortOptions, antigravityModelSupportsXhigh, effortNotice, effortOptionsForModel, noticeText, shownEffort } from "@/components/chat/model-thinking-selector-helpers";
+import { antigravityEffortOptions, antigravityModelSupportsXhigh, effortNotice, effortOptionsForModel, nearestSupportedEffort, noticeText, shownEffort } from "@/components/chat/model-thinking-selector-helpers";
 import { autoModelLabel, modelDisplayName } from "@/lib/model-display-name";
 import type { EffortStatus } from "../../../shared/effort-status";
 import type { ModelOption } from "../../../types/chat";
@@ -190,9 +190,12 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
     ? models.find((m) => m.value === (config?.model ?? models[0]?.value))
     : undefined;
   const sdkEfforts = effortOptionsForModel(activeTab, sdkModel);
-  const sdkEffortValue = sdkModel?.supportedEfforts && !sdkEfforts.some((o) => o.value === (config?.effort ?? "high"))
-    ? "high"
-    : (config?.effort ?? "high");
+  const sdkEffortValue = activeTab === "codex"
+    // A Codex level the model lacks shows as the nearest one it takes, which is what the server sends.
+    ? nearestSupportedEffort(config?.effort ?? "high", sdkModel?.supportedEfforts)
+    : sdkModel?.supportedEfforts && !sdkEfforts.some((o) => o.value === (config?.effort ?? "high"))
+      ? "high"
+      : (config?.effort ?? "high");
 
   return (
     <div className={gapSize}>

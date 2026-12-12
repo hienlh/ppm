@@ -96,6 +96,10 @@ impl ModelCache {
             None => pending.await,
         }
     }
+    /// The list last read, fresh or stale; None before any read succeeded.
+    pub(crate) fn cached(&self) -> Option<Vec<Value>> {
+        self.0.lock().unwrap().models.as_ref().map(|(models, _)| models.clone())
+    }
     #[cfg(test)]
     fn expire(&self) {
         if let Some((_, expiry)) = &mut self.0.lock().unwrap().models {
@@ -143,6 +147,37 @@ fn model_row(item: &Value) -> Option<Value> {
         }
     }
     Some(row)
+}
+
+/// The level to send for a saved `effort` on `model` (empty: Codex's default model). It is the saved level when the
+/// model takes it, or when PPM does not know the model's levels; otherwise the nearest level the model does take, the
+/// lower one on a tie. A level saved before a model lost it (Max on gpt-5.5) therefore still loads and never errors.
+pub(crate) fn fit_effort(rows: &[Value], model: &str, effort: &str) -> String {
+    let row = rows.iter().find(|r| if model.is_empty() { r["isDefault"] == true } else { r["value"] == model });
+    let Some(levels) = row.and_then(|r| r["supportedEfforts"].as_array()).filter(|l| !l.is_empty()) else {
+        return effort.to_owned();
+    };
+    let levels: Vec<&str> = levels.iter().filter_map(Value::as_str).collect();
+    let Some(want) = EFFORT_LEVELS.iter().position(|l| *l == effort) else {
+        return effort.to_owned();
+    };
+    if levels.contains(&effort) {
+        return effort.to_owned();
+    }
+    levels
+        .iter()
+        .filter_map(|l| EFFORT_LEVELS.iter().position(|x| x == l).map(|at| (at.abs_diff(want), at, *l)))
+        .min_by_key(|(distance, at, _)| (*distance, *at))
+        .map(|(_, _, l)| l.to_owned())
+        .unwrap_or_else(|| effort.to_owned())
+}
+
+/// `fit_effort` against the model list already read, without reading it: a turn never waits on `model/list`.
+pub(crate) fn fit_effort_cached(s: &Server, model: &str, effort: &str) -> String {
+    match s.codex_models.cached() {
+        Some(rows) => fit_effort(&rows, model, effort),
+        None => effort.to_owned(),
+    }
 }
 
 async fn read_models(path:&FsPath,home:Option<&FsPath>)->std::io::Result<Vec<Value>>{
@@ -250,6 +285,27 @@ mod model_row_tests {
         assert_eq!(model_row(&older).unwrap()["supportedEfforts"], json!(["low", "medium", "high", "xhigh"]), "no Max where the model has none");
         assert!(model_row(&json!({"id": "codex-auto-review", "hidden": true})).is_none());
         assert_eq!(model_row(&json!({"id": "plain"})), Some(json!({"value": "plain", "label": "plain"})), "no levels named, none claimed");
+    }
+
+    /// A saved level the model does not take still loads, as the nearest level it does take; nothing errors.
+    #[test]
+    fn a_saved_effort_the_model_lacks_falls_back_to_the_nearest_level_it_takes() {
+        let rows = vec![
+            json!({"value": "gpt-6.1-sol", "isDefault": true, "supportedEfforts": ["low", "medium", "high", "xhigh", "max"]}),
+            json!({"value": "gpt-5.5", "supportedEfforts": ["low", "medium", "high", "xhigh"]}),
+            json!({"value": "mini", "supportedEfforts": ["low", "high"]}),
+            json!({"value": "plain"}),
+        ];
+        assert_eq!(fit_effort(&rows, "gpt-5.5", "max"), "xhigh", "Max saved for a model with no Max");
+        assert_eq!(fit_effort(&rows, "gpt-5.5", "high"), "high");
+        assert_eq!(fit_effort(&rows, "gpt-6.1-sol", "max"), "max");
+        assert_eq!(fit_effort(&rows, "", "max"), "max", "empty model is Codex's default");
+        assert_eq!(fit_effort(&rows, "mini", "medium"), "low", "a tie goes to the lower level");
+        assert_eq!(fit_effort(&rows, "mini", "max"), "high");
+        assert_eq!(fit_effort(&rows, "plain", "max"), "max", "levels unknown: sent as saved");
+        assert_eq!(fit_effort(&rows, "gone", "max"), "max", "a model not in the list: sent as saved");
+        assert_eq!(fit_effort(&[], "gpt-5.5", "max"), "max", "no list read yet");
+        assert_eq!(fit_effort(&rows, "gpt-5.5", "odd"), "odd", "an unknown level is left to the caller's own check");
     }
 }
 
