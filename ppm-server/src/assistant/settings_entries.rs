@@ -459,7 +459,7 @@ fn unique_strings(items: Vec<String>) -> Vec<String> {
     out
 }
 
-fn voice_projects(db: &Connection) -> Vec<String> {
+pub(super) fn voice_projects(db: &Connection) -> Vec<String> {
     let mut out = vec![ASSISTANT_PROJECT.to_string()];
     if let Ok(mut stmt) = db.prepare("SELECT name FROM projects ORDER BY sort_order, rowid") {
         if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
@@ -733,6 +733,7 @@ pub fn all_settings(db: &Connection) -> Vec<Entry> {
     out.extend(ai_rows(db));
     out.extend(super::settings_collab::collab_rows(db));
     out.extend(super::settings_ai_more::ai_more_rows(db));
+    out.extend(super::settings_voice::voice_more_rows(db));
     out.extend(super::settings_approval_rules::approval_rule_rows(db));
     out
 }

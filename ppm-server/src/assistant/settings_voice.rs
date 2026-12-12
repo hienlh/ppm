@@ -41,6 +41,103 @@ pub(crate) fn add_to_answer(answer: &mut Value, args: &Value, speech: &crate::sp
     answer["whisper"] = whisper_block(&status, ffmpeg, crate::speech::voice::last_timings());
 }
 
+const VOICE: &str = "voice";
+const ASSISTANT_PROJECT: &str = "__assistant__";
+
+/// The rest of Voice Input that `settings_set` changes: the self-learning switches, the Vietnamese fixes, a project's
+/// own words, and how answers are read aloud. All of it concerns the user's own transcripts and what is read to them,
+/// so every change is direct (no card in Full mode, one in Ask mode).
+pub(super) fn voice_more_rows(db: &rusqlite::Connection) -> Vec<super::settings_catalog::Entry> {
+    use super::settings_catalog::Spec;
+    use super::settings_entries::{put, Base};
+    let config = |db: &rusqlite::Connection| crate::voice_settings::read_config(db);
+    let mut out = vec![];
+    for (key, stored, body, label) in [
+        ("voice.self_learning", "self_learning", "selfLearning", "Learn your words by itself"),
+        ("voice.learn_auto_vocabulary", "learn_auto_vocabulary", "learnAutoVocabulary", "Pick up words from the project"),
+        ("voice.learn_from_cleanup", "learn_from_cleanup", "learnFromCleanup", "Learn from the clean-up's corrections"),
+        ("voice.learn_from_chat", "learn_from_chat", "learnFromChat", "Learn from how the AI read your words"),
+        ("voice.weekly_summary", "weekly_summary", "weeklySummary", "Weekly summary of what it learned"),
+        ("voice.vietnamese_fixes", "vietnamese_fixes", "vietnameseFixes", "Fix Vietnamese words by context"),
+    ] {
+        out.push(
+            Base::direct(key, VOICE, format!("Voice Input → {label}"), Spec::Boolean)
+                .with(move |db| json!(config(db)[stored] == true), move |_, v| put("/api/speech/voice-settings", json!({ body: v }))),
+        );
+    }
+    for project in super::settings_entries::voice_projects(db) {
+        let label = if project == ASSISTANT_PROJECT { "PPM Assistant".to_owned() } else { project.clone() };
+        let (read_p, write_p) = (project.clone(), project.clone());
+        out.push(
+            Base::direct(format!("voice.project_words.{project}"), VOICE, format!("Voice Input → Words · {label}"), Spec::StringList { max_items: 300, max_length: 80 })
+                .with(
+                    move |db| crate::voice_settings::project_words(&config(db), &read_p)["words"].as_array().cloned().map(Value::Array).unwrap_or(json!([])),
+                    move |_, v| put("/api/speech/voice-settings", json!({"project": write_p.clone(), "projectWords": v})),
+                ),
+        );
+    }
+    let reply = |db: &rusqlite::Connection| crate::speech::tts::reply_settings::normalize(&crate::notifications::read(db, "voice_reply").unwrap_or(Value::Null));
+    let put_reply = |field: &'static str| move |_: &rusqlite::Connection, v: &Value| put("/api/speech/voice-reply-settings", json!({ field: v }));
+    out.push(Base::direct("voice.reply.enabled", VOICE, "Voice Input → Read answers aloud", Spec::Boolean).with(move |db| json!(reply(db)["enabled"] == true), put_reply("enabled")));
+    out.push(
+        Base::direct("voice.reply.when", VOICE, "Voice Input → Read aloud after", Spec::Enum {
+            values: vec!["voice".into(), "always".into()],
+            labels: &[("voice", "A voice message"), ("always", "Every message")],
+        })
+        .with(move |db| reply(db)["when"].clone(), put_reply("when")),
+    );
+    out.push(Base::direct("voice.reply.voice", VOICE, "Voice Input → Voice (0 to 9)", Spec::Int { min: 0, max: 9, unit: None }).with(move |db| reply(db)["sid"].clone(), put_reply("sid")));
+    out.push(
+        Base::direct("voice.reply.speed", VOICE, "Voice Input → Speed", Spec::Decimal { min: 0.8, max: 1.3, unit: Some("×"), unset: None })
+            .with(move |db| reply(db)["speed"].clone(), put_reply("speed")),
+    );
+    out.push(
+        Base::direct("voice.reply.quality", VOICE, "Voice Input → Quality", Spec::Enum { values: vec!["high".into(), "fast".into()], labels: &[("high", "High"), ("fast", "Fast")] })
+            .with(move |db| reply(db)["quality"].clone(), put_reply("quality")),
+    );
+    out
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+    use crate::assistant::settings_catalog::{change_tier, Lookup, Tier};
+    use crate::assistant::settings_entries::lookup;
+
+    fn scratch() -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE projects(name TEXT, path TEXT, sort_order INTEGER);
+             INSERT INTO projects VALUES('demo','/d',0);",
+        )
+        .unwrap();
+        db
+    }
+    fn entry(db: &rusqlite::Connection, key: &str) -> Box<crate::assistant::settings_catalog::Entry> {
+        match lookup(db, key) {
+            Lookup::Setting(e) => e,
+            _ => panic!("{key} is not a setting"),
+        }
+    }
+
+    #[test]
+    fn the_rows_read_their_defaults_and_write_the_panes_routes() {
+        let db = scratch();
+        let fixes = entry(&db, "voice.vietnamese_fixes");
+        assert_eq!((fixes.read)(&db), json!(true), "on unless switched off");
+        assert_eq!((fixes.write)(&db, &json!(false)).body, json!({"vietnameseFixes": false}));
+        assert_eq!((entry(&db, "voice.self_learning").read)(&db), json!(false), "off until chosen");
+        let words = entry(&db, "voice.project_words.demo");
+        assert_eq!((words.read)(&db), json!([]));
+        assert_eq!((words.write)(&db, &json!(["Kubernetes"])).body, json!({"project":"demo","projectWords":["Kubernetes"]}));
+        assert_eq!((entry(&db, "voice.reply.speed").read)(&db), json!(1.0));
+        assert_eq!((entry(&db, "voice.reply.when").write)(&db, &json!("always")).path, "/api/speech/voice-reply-settings");
+        assert_eq!((entry(&db, "voice.reply.enabled").read)(&db), json!(false));
+        assert_eq!(change_tier(&entry(&db, "voice.reply.enabled"), &json!(false), &json!(true)), Tier::Direct);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
