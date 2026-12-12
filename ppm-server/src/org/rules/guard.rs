@@ -588,6 +588,8 @@ async fn hold_locked(
     let key = t.project_key.clone();
     let text_db = text.clone();
     let hash_db = hash.clone();
+    let t_name = t.project_name.clone();
+    log_info!("assistant-cards", "rules change of the {} manager held for approval ({reason})", t.project_name);
     let withdrawn = api::db(s.clone(), move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(mut cur) = read_project_rules(&tx, &key)? else {
@@ -623,6 +625,7 @@ async fn hold_locked(
             for cid in ids {
                 let moved = card_store::cas_in(&tx, &cid, "open", "resolved", Some(&answer), now)?;
                 if let Some(card) = moved.card.filter(|_| moved.ok) {
+                    log_info!("assistant-cards", "rules card {cid} closed: replaced by a newer proposal of the {} manager", t_name);
                     closed.push((card, moved.waiting_moved));
                 }
             }
@@ -950,7 +953,7 @@ pub(crate) async fn check_manager_rules(s: &Server, session_id: &str) {
         Ok(row.map(|(project_key, project_path, name)| {
             let project_name = if name.is_empty() {
                 project_path
-                    .rsplit('/')
+                    .rsplit(['/', '\\'])
                     .find(|p| !p.is_empty())
                     .unwrap_or("")
                     .to_owned()

@@ -234,7 +234,10 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
             let ids=q.query_map([hash],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {
                 let moved=crate::assistant::card_store::cas_in(&tx,&id,"open",status,Some(&answer),now)?;
-                if let Some(card)=moved.card.filter(|_|moved.ok){cards.push((card,moved.waiting_moved,"changed"));}
+                if let Some(card)=moved.card.filter(|_|moved.ok){
+                    log_info!("assistant-cards","rules card {id} closed: {note}");
+                    cards.push((card,moved.waiting_moved,"changed"));
+                }
             }
         }
         let managed_name = if managed { Some(project_name(&tx, &id)?) } else { None };

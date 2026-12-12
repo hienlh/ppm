@@ -174,6 +174,11 @@ pub(crate) fn current_or_retired_project(db: &Connection, project: &str) -> Resu
         Ok(match project_path(db,project) {
             Ok(path)=>path,
             Err(Failure(StatusCode::NOT_FOUND,_))=>{
+                // A card made before a manager's project was matched by its key names the project by its folder path
+                // (its rules card's Telegram buttons carry that): the manager whose key that is, whatever its case.
+                if let Some(key)=db.query_row("SELECT project_key FROM manager_chats WHERE lower(project_key)=lower(?1) ORDER BY rowid LIMIT 1",[project],|r|r.get::<_,String>(0)).optional()?{
+                    return Ok(key);
+                }
                 let mut query=db.prepare(&crate::chat::remembered_approvals::key_join("SELECT m.project_key,m.project_path FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key WHERE p.path IS NULL ORDER BY m.rowid"))?;
                 let mut rows=query.query([])?;
                 let mut key=None;
@@ -675,4 +680,27 @@ async fn actions(State(s): State<Server>, Path(project): Path<String>) -> Reply 
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(api::ok(json!({"approves":approves,"actions":actions})))
     }).await
+}
+
+#[cfg(test)]
+mod rules_key_tests {
+    use super::*;
+
+    /// A rules card made before its project was matched by key carries the folder path as its project's name; deciding
+    /// it still finds the manager, whatever the case of that path.
+    #[test]
+    fn a_project_named_by_its_folder_path_finds_its_manager() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r"CREATE TABLE projects(name TEXT, path TEXT);
+              CREATE TABLE manager_chats(project_key TEXT, project_path TEXT, session_id TEXT);
+              INSERT INTO projects VALUES('ppm','C:\Users\PC\ppm');
+              INSERT INTO manager_chats VALUES('C:\Users\PC\ppm','C:\Users\PC\ppm','mgr');",
+        )
+        .unwrap();
+        assert_eq!(current_or_retired_project(&db, "ppm").unwrap(), r"C:\Users\PC\ppm");
+        assert_eq!(current_or_retired_project(&db, r"C:\Users\PC\ppm").unwrap(), r"C:\Users\PC\ppm");
+        assert_eq!(current_or_retired_project(&db, r"c:\users\pc\ppm").unwrap(), r"C:\Users\PC\ppm", "the key as stored");
+        assert!(current_or_retired_project(&db, r"C:\Users\PC\other").is_err());
+    }
 }

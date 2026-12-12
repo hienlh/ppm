@@ -258,6 +258,11 @@ pub(crate) fn sweep_stale_rules_cards_in_db(
         };
         let moved = card_store::cas(db, id, "open", "resolved", Some(&answer), now)?;
         if let Some(updated) = moved.card.filter(|_| moved.ok) {
+            log_info!(
+                "assistant-cards",
+                "rules card {id} closed: the change it shows is no longer the one held ({})",
+                if held.is_some() { "another change is held" } else { "nothing is held" }
+            );
             swept.push((updated, moved.waiting_moved));
         }
     }

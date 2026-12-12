@@ -719,6 +719,30 @@ mod key_join_tests {
         assert_eq!(name_of(true).as_deref(), Some("ppm"));
         assert_eq!(name_of(false), None);
     }
+
+    /// A card keeps its manager's key: matched by its case-folded spelling, a rules card names its project, so its
+    /// Telegram buttons know which project they decide.
+    #[test]
+    fn the_card_join_names_a_windows_project_whatever_the_case_of_its_key() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r"CREATE TABLE projects(name TEXT, path TEXT);
+              CREATE TABLE assistant_cards(id TEXT, project_key TEXT);
+              INSERT INTO projects VALUES('ppm','C:\Users\PC\ppm');
+              INSERT INTO assistant_cards VALUES('a','c:\users\pc\ppm'),('b','C:\Users\PC\ppm');",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT p.name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key ORDER BY c.id",
+            "SELECT p.name FROM assistant_cards c LEFT JOIN projects p ON p.path = c.project_key ORDER BY c.id",
+        ] {
+            let names = |windows| -> Vec<Option<String>> {
+                db.prepare(&key_join_for(sql, windows)).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+            };
+            assert_eq!(names(true), [Some("ppm".to_owned()), Some("ppm".to_owned())]);
+            assert_eq!(names(false), [None, Some("ppm".to_owned())], "paths stay case-sensitive off Windows");
+        }
+    }
 }
 
 // ---- SQLite store & service (exact port of remembered-approvals-db.ts + .service.ts) ----
