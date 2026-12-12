@@ -94,10 +94,10 @@ impl Port for LivePort {
         })
     }
     fn one_shot(&self, provider_id: &str) -> Option<Arc<dyn OneShot>> {
-        match provider_id {
+        match provider_id { // provider-lint: allow(only Claude and Codex have a one-shot runner; any other provider gets no suggestion)
             "claude" => Some(Arc::new(ClaudeOneShot(self.0.clone()))),
             "codex" => Some(Arc::new(CodexOneShot(self.0.clone()))),
-            _ => None, // provider-lint: allow(only Claude and Codex have a one-shot runner; any other provider gets no suggestion)
+            _ => None,
         }
     }
 }
