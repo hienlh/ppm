@@ -89,6 +89,39 @@ fn cards_where(db: &Connection, clause: &str, args: impl rusqlite::Params) -> ru
     Ok(rows)
 }
 
+/// Every kind a card can be (TS `ASSISTANT_CARD_KINDS`).
+pub const ASSISTANT_CARD_KINDS: [&str; 10] =
+    ["needs_decision", "urgent", "approval", "question", "done", "failed", "digest", "rules_note", "rules_change", "budget"];
+
+/// A card to store (TS `NewCardRow`, less the status [`insert`] derives from the kind).
+pub struct NewCardRow<'a> {
+    pub kind: &'a str,
+    pub project_key: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub payload: &'a Value,
+    /// `pending` when the PPM Assistant should be woken for it, else `none`.
+    pub wake: &'a str,
+    pub at: i64,
+}
+
+/// Stores a new card and returns its id (TS `insertCardRow`, with `create`'s status: a `rules_note` is `info`, every
+/// other kind `open`). An unknown kind is refused, as TS throws.
+pub fn insert(db: &Connection, card: &NewCardRow<'_>) -> rusqlite::Result<String> {
+    if !ASSISTANT_CARD_KINDS.contains(&card.kind) {
+        return Err(rusqlite::Error::ToSqlConversionFailure(format!("Unknown card kind \"{}\"", card.kind).into()));
+    }
+    let status = if card.kind == "rules_note" { "info" } else { "open" };
+    let id = uuid::Uuid::new_v4().to_string();
+    db.execute(
+        "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+        params![id, card.kind, card.project_key, card.session_id, card.title, card.body, card.payload.to_string(), status, card.wake, card.at],
+    )?;
+    Ok(id)
+}
+
 pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     let mut card = db.query_row(&format!("{SELECT} WHERE c.id=?"), [id], render).optional()?;
     if let Some(card) = &mut card {
@@ -634,6 +667,51 @@ pub(crate) fn memory_db() -> Connection {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// TS `insertCardRow` + `create`'s status: every column as given, `open` (a `rules_note` is `info`), and an unknown
+    /// kind refused with nothing stored.
+    #[test]
+    fn insert_stores_a_card_as_given_and_refuses_an_unknown_kind() {
+        let db = memory_db();
+        let payload = json!({"detected":true,"tasks":[],"projectName":"demo"});
+        let card = |kind| NewCardRow {
+            kind,
+            project_key: Some("/work/demo"),
+            session_id: Some("mgr-1"),
+            title: "Handed-off work stalled",
+            body: "Body",
+            payload: &payload,
+            wake: "none",
+            at: 42,
+        };
+        let id = insert(&db, &card("needs_decision")).unwrap();
+        let row: (String, String, String, String, String, String, String, String, i64, i64) = db
+            .query_row(
+                "SELECT kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at FROM assistant_cards WHERE id=?",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "needs_decision".into(),
+                "/work/demo".into(),
+                "mgr-1".into(),
+                "Handed-off work stalled".into(),
+                "Body".into(),
+                payload.to_string(),
+                "open".into(),
+                "none".into(),
+                42,
+                42
+            )
+        );
+        let note = insert(&db, &card("rules_note")).unwrap();
+        assert_eq!(db.query_row("SELECT status FROM assistant_cards WHERE id=?", [&note], |r| r.get::<_, String>(0)).unwrap(), "info");
+        assert!(insert(&db, &card("bogus")).unwrap_err().to_string().contains("Unknown card kind \"bogus\""));
+        assert_eq!(db.query_row("SELECT count(*) FROM assistant_cards", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
 
     /// TS b9e6b0a36 (a): a restart settles the copies of requests that died with it, but a deferred card (a script
     /// schedule allowed only in PPM) outlives it, so its copy stays open.

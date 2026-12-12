@@ -22,7 +22,7 @@ import { ScheduleOverviewDetail } from "./schedule-overview-detail";
 import { ROW_GRID, ScheduleOverviewRow } from "./schedule-overview-row";
 import { SchedulePromptSheet } from "./schedule-prompt-sheet";
 import { SchedulesToolbar } from "./schedules-toolbar";
-import { useScheduleActions } from "./use-schedule-actions";
+import { useScheduleActions, type ScheduleActions } from "./use-schedule-actions";
 
 const FILTER_KEY = "ppm:schedules-filter";
 
@@ -70,8 +70,16 @@ export function SchedulesApp({ mode }: { mode: "window" | "phone" }) {
   const current = list.find((s) => s.id === selected) ?? null;
   const promptSchedule = list.find((s) => s.id === promptOf) ?? null;
   const select = (s: ScheduleOverview) => setSelected(selected === s.id && !phone ? null : s.id);
+  // On a phone the details are a sheet over the list. Opening a chat or a task switches tabs, so the
+  // sheet closes first rather than staying over what was opened.
+  const detailActions = useMemo<ScheduleActions>(() => (phone ? {
+    ...actions,
+    openChat: (s) => { setSelected(null); actions.openChat(s); },
+    openRun: (s, target) => { setSelected(null); actions.openRun(s, target); },
+    openTask: (s) => { setSelected(null); actions.openTask(s); },
+  } : actions), [phone, actions]);
   const detailProps = (s: ScheduleOverview) => ({
-    schedule: s, now, actions, onEdit: () => setEditing(s), onOpenPrompt: () => setPromptOf(s.id),
+    schedule: s, now, actions: detailActions, onEdit: () => setEditing(s), onOpenPrompt: () => setPromptOf(s.id),
   });
 
   const empty = loaded && list.length === 0;

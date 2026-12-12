@@ -3,10 +3,13 @@
 // through a scripted sequence of events on a fake clock. The Rust port (ppm-server/src/assistant/telegram/followup_*.rs) replays
 // the same scenario and must print the same.
 // Usage: PPM_HOME=$(mktemp -d) bun followup-trace.ts followup-traces/<name>.json > followup-traces/<name>.golden.json
+// PPM_TS_REF_DIR names another TS checkout. tracker.golden.json was recorded from main bf4c50172 (d7789e8a0 puts
+// `clientMessageId` in each delivered result; the pin does not have it yet); pure.golden.json prints the same on both.
+// Drop the `[config] …` line the TS setup prints first.
 // A string written as {"$repeat": ["ab ", 3]} stands for "ab ab ab ", so the long cases stay readable.
 import { readFileSync } from "node:fs";
 
-const REF = "/home/thawngho/Projects/ppm";
+const REF = process.env.PPM_TS_REF_DIR ?? "/home/thawngho/Projects/ppm";
 await import(`${REF}/tests/test-setup.ts`);
 const tr = await import(`${REF}/src/services/assistant-cards/card-reply-followup-tracker.ts`);
 const fmt = await import(`${REF}/src/services/assistant-telegram/assistant-telegram-followup-format.ts`);

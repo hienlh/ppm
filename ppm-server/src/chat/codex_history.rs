@@ -19,7 +19,8 @@ use std::{
     hash::{DefaultHasher, Hasher},
     io::{self, BufRead, BufReader, Read, Seek},
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex},
+    time::SystemTime,
 };
 
 /// `"(context compacted here)"`: where a compaction happened, in the whole-thread view.
@@ -950,6 +951,40 @@ pub(crate) fn read_header(path: &Path) -> Option<Header> {
     Snapshot::open(path).ok()?.header()
 }
 
+/// The most headers a [`HeaderIndex`] keeps; past it, it starts again empty.
+const HEADER_INDEX_MAX: usize = 20_000;
+
+/// Headers already read, kept by a long-lived caller across searches (TS `codex-rollout-index.ts`): a rollout is read again
+/// only when its size or modification time moved, so a search that finds nothing named for its thread does not open every
+/// rollout of the folder each time. A rollout with no header yet (still being written) is read again next time.
+#[derive(Default)]
+pub(crate) struct HeaderIndex(HashMap<PathBuf, (u64, Option<SystemTime>, Header)>);
+
+impl HeaderIndex {
+    fn header(&mut self, path: &Path) -> Option<Header> {
+        let meta = std::fs::metadata(path).ok()?;
+        let (len, modified) = (meta.len(), meta.modified().ok());
+        if let Some((l, m, h)) = self.0.get(path) {
+            if *l == len && *m == modified {
+                return Some(h.clone());
+            }
+        }
+        let header = read_header(path);
+        match &header {
+            Some(h) => {
+                if self.0.len() >= HEADER_INDEX_MAX && !self.0.contains_key(path) {
+                    self.0.clear();
+                }
+                self.0.insert(path.to_owned(), (len, modified, h.clone()));
+            }
+            None => {
+                self.0.remove(path);
+            }
+        }
+        header
+    }
+}
+
 // ---- one consistent read of a rollout
 
 /// The bytes one pass read and their hash: two passes over a snapshot agree unless the file was rewritten in place under them.
@@ -1103,11 +1138,20 @@ pub(crate) struct Folder {
     headers: HashMap<PathBuf, Option<Header>>,
     /// The project folder a rollout must have run in; `None` takes any.
     cwd: Option<String>,
+    /// Where [`Folder::find`] reads a header it has not read in this search, when the caller keeps one.
+    index: Option<Arc<Mutex<HeaderIndex>>>,
 }
 
 impl Folder {
     pub(crate) fn new(dir: &Path, cwd: Option<&str>) -> Self {
-        Folder { files: list_rollout_files(dir), headers: HashMap::new(), cwd: cwd.map(str::to_owned) }
+        Folder { files: list_rollout_files(dir), headers: HashMap::new(), cwd: cwd.map(str::to_owned), index: None }
+    }
+
+    fn read(&self, file: &Path) -> Option<Header> {
+        match &self.index {
+            Some(index) => index.lock().unwrap().header(file),
+            None => read_header(file),
+        }
     }
 
     /// The rollout of `id`: files named for it first, then any whose header names it; never one whose `cwd` is not the project's.
@@ -1117,7 +1161,7 @@ impl Folder {
         for file in order {
             let by_name = named(&file);
             if !self.headers.contains_key(&file) && !(by_name && self.cwd.is_none()) {
-                let header = read_header(&file);
+                let header = self.read(&file);
                 self.headers.insert(file.clone(), header);
             }
             let header = self.headers.get(&file).cloned().flatten();
@@ -1657,6 +1701,11 @@ pub(crate) fn parent_thread_id(path: &Path) -> Option<String> {
 /// `findRolloutByThreadId` in one sessions folder, fail-closed on the project's folder.
 pub(crate) fn find_rollout(dir: &Path, thread_id: &str, cwd: &str) -> Option<PathBuf> {
     Folder::new(dir, Some(cwd)).find(thread_id)
+}
+
+/// [`find_rollout`], reading headers through `index`, for a caller that searches the same folders again and again.
+pub(crate) fn find_rollout_indexed(dir: &Path, thread_id: &str, cwd: &str, index: &Arc<Mutex<HeaderIndex>>) -> Option<PathBuf> {
+    Folder { index: Some(index.clone()), ..Folder::new(dir, Some(cwd)) }.find(thread_id)
 }
 
 #[cfg(test)]

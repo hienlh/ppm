@@ -440,11 +440,15 @@
         },
         "draft": {
           "type": "string",
-          "description": "needs_decision and urgent only: the message you would send if the user says OK, as plain text, at most 4000 characters. Sent exactly as written. Needs `draft_to`."
+          "description": "needs_decision and urgent only: the message you would send if the user says OK, as plain text, at most 4000 characters. Sent exactly as written. Needs `draft_to`; add `draft_link` when it replies into a thread, PR, issue or ticket."
         },
         "draft_to": {
           "type": "string",
           "description": "Who `draft` goes to (a person, a channel, a Jira issue), at most 200 characters."
+        },
+        "draft_link": {
+          "type": "string",
+          "description": "With `draft`: when the draft replies into a Slack thread, a pull request, a GitHub issue or a Jira ticket, the permalink of that place (https://…), so the user can open it from the card before saying OK. Only an https URL is taken, at most 2000 characters; anything else is left off the card."
         },
         "options": {
           "type": "array",

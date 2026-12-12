@@ -15121,12 +15121,17 @@ mod send_now_tests;
 mod live_mode_tests;
 
 /// What a background task's end says about it (`chat.ts`): its command as the bar shows it, at most 80 UTF-16 units,
-/// else its task id.
+/// else its task id. A character the 80th unit would cut in half is left out: TS keeps its lone first half, which a
+/// Rust string cannot hold.
 fn background_end_detail(task_id: &str, command: &str, status: &str) -> String {
-    let command: String = {
-        let units: Vec<u16> = command.encode_utf16().take(80).collect();
-        String::from_utf16_lossy(&units)
-    };
+    let mut units = 0;
+    let command: String = command
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 80
+        })
+        .collect();
     let what = if command.is_empty() { task_id.to_owned() } else { format!("`{command}`") };
     format!("its background task {what} ended ({status})")
 }
@@ -15142,6 +15147,11 @@ mod background_wake_tests {
         assert_eq!(background_end_detail("bg-task-1", "sleep 7200", "killed"), "its background task `sleep 7200` ended (killed)");
         let long = "x".repeat(100);
         assert_eq!(background_end_detail("t", &long, "completed"), format!("its background task `{}` ended (completed)", "x".repeat(80)));
+        // An emoji across the 80th unit is left out whole, never shown as U+FFFD.
+        let split = format!("{}\u{1F600}tail", "x".repeat(79));
+        assert_eq!(background_end_detail("t", &split, "completed"), format!("its background task `{}` ended (completed)", "x".repeat(79)));
+        let fits = format!("{}\u{1F600}tail", "x".repeat(78));
+        assert_eq!(background_end_detail("t", &fits, "completed"), format!("its background task `{}\u{1F600}` ended (completed)", "x".repeat(78)));
     }
 }
 

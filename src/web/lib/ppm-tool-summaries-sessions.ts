@@ -9,6 +9,7 @@
 import {
   isObj, joinParts, jsonAnswer, labelFor, oneLine, plural, posInt, str, type PpmToolContext, type PpmToolSummary,
 } from "./ppm-tool-summary-types";
+import { cardRefList } from "../../shared/card-withdraw";
 
 /** A search hit: `- <session id> · <provider> · …`, one per title or content match. */
 const SEARCH_HIT = /^- \S+ · \S+ · /;
@@ -90,7 +91,7 @@ function report(ctx: PpmToolContext): PpmToolSummary {
   // Cards it replaced: counted from the answer when there is one, else from what was asked.
   const replaced = Array.isArray(answer?.withdrawn)
     ? answer.withdrawn.filter((w) => isObj(w) && w.outcome === "withdrawn").length
-    : Array.isArray(ctx.args.supersedes) ? ctx.args.supersedes.length : 0;
+    : cardRefList(ctx.args.supersedes)?.length ?? 0;
   // Files the manager attached, from what was asked: the answer does not list them.
   const files = Array.isArray(ctx.args.files) ? ctx.args.files.filter((f) => typeof f === "string").length : 0;
   return {
@@ -105,7 +106,7 @@ function report(ctx: PpmToolContext): PpmToolSummary {
  */
 function withdraw(ctx: PpmToolContext): PpmToolSummary {
   const answer = jsonAnswer(ctx.text);
-  const asked = Array.isArray(ctx.args.cards) ? ctx.args.cards.length : 0;
+  const asked = cardRefList(ctx.args.cards)?.length ?? 0;
   if (!asked) {
     const listed = Array.isArray(answer?.listed) ? answer.listed.length : undefined;
     return {

@@ -177,6 +177,11 @@ impl ChatAlerts {
         self.wakes.card_shown(id);
     }
 
+    /// The lifecycle listener missed events; see [`WakeDebts::lagged`].
+    pub(crate) fn lagged(&mut self, running: &dyn Fn(&str) -> bool) -> usize {
+        self.wakes.lagged(running)
+    }
+
     /// The chats whose target `collect` may read: those with a failure to tell, a wake due, or a memory wait.
     pub(crate) fn candidates(&self, waits: &[MemoryWait], now: i64, busy: &dyn Fn(&str) -> bool) -> Vec<String> {
         let mut out: Vec<String> = self.episodes.iter().filter(|(_, ep)| ep.pending.is_some()).map(|(id, _)| id.to_owned()).collect();

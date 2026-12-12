@@ -174,7 +174,12 @@ fn whole(card: &Value, deps: &Deps, hidden: bool) -> Result<Value, String> {
             shown.insert("choices".into(), Value::Array(choices));
         }
         if truthy(&p["draft"]) {
-            shown.insert("draft".into(), json!({"to": p["draft"]["to"], "text": clip(p["draft"]["text"].as_str().unwrap_or(""), DRAFT_MAX)}));
+            let mut draft = json!({"to": p["draft"]["to"]});
+            if let Some(link) = p["draft"]["link"].as_str().filter(|l| !l.is_empty()) {
+                draft["link"] = json!(link);
+            }
+            draft["text"] = json!(clip(p["draft"]["text"].as_str().unwrap_or(""), DRAFT_MAX));
+            shown.insert("draft".into(), draft);
         }
     }
     if let Some(answer) = answer_facts(card, hidden, zone) {
@@ -399,6 +404,11 @@ mod tests {
         assert_eq!(out["card"]["answer"]["what"], "ok");
         assert_eq!(out["card"]["answer"]["setsOff"], "send this draft to Slack #dev");
         assert_eq!(out["card"]["draft"], json!({"to": "Slack #dev", "text": "Done."}));
+        // A draft that replies into a thread names it, between recipient and text (TS 90b6a92a5).
+        let mut linked = draft_card();
+        linked["payload"]["draft"]["link"] = json!("https://nxsys.slack.com/archives/C1/p2");
+        let l = run(json!({"card": DRAFT}), &[linked], false, false).unwrap();
+        assert_eq!(serde_json::to_string(&l["card"]["draft"]).unwrap(), r#"{"to":"Slack #dev","link":"https://nxsys.slack.com/archives/C1/p2","text":"Done."}"#);
         assert_eq!(out["card"]["afterwards"]["managerAnswer"]["text"], "Posted to #dev.");
         assert_eq!(out["card"]["afterwards"]["managerAnswer"]["newCards"], json!([{"id": "x", "title": "Posted"}]));
 

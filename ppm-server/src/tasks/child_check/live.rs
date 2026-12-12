@@ -9,6 +9,7 @@
 //! child thread's. A miss is remembered for a retry interval, a hit until its file is gone.
 use super::chat_alerts::{ChatTarget, MemoryWaitNews};
 use super::runner::{Env, Fut, Location, Runner, SessionFacts, WakeAnswer, CHECK_TICK_MS};
+use crate::chat::codex_history::HeaderIndex;
 use crate::assistant::telegram::ports::{self, Live as LiveState};
 use crate::memory_guard::waits::MemoryWait;
 use crate::tasks::wake::{self, DeliveryOutcome, Wake};
@@ -43,10 +44,10 @@ fn claude_location(session_id: &str, project_path: &str) -> Option<Location> {
     Some(Location { path, subagents_dir: Some(subagents) })
 }
 
-fn codex_location(db: &Connection, session_id: &str, project_path: &str) -> Option<Location> {
+fn codex_location(db: &Connection, session_id: &str, project_path: &str, headers: &Arc<Mutex<HeaderIndex>>) -> Option<Location> {
     for dir in crate::chat::codex_history::sessions_dirs(db, session_id) {
         // Fail closed, as the ownership check does: a rollout of another folder is not this chat's.
-        if let Some(path) = crate::chat::codex_history::find_rollout(&dir, session_id, project_path) {
+        if let Some(path) = crate::chat::codex_history::find_rollout_indexed(&dir, session_id, project_path, headers) {
             if crate::chat::codex_history::parent_thread_id(&path).is_none() {
                 return Some(Location { path, subagents_dir: None });
             }
@@ -59,11 +60,13 @@ fn codex_location(db: &Connection, session_id: &str, project_path: &str) -> Opti
 pub(crate) struct LiveEnv {
     s: Server,
     locator: Arc<Mutex<Locator>>,
+    /// The Codex rollout headers read so far: a chat whose rollout is not found yet is looked for again every check.
+    headers: Arc<Mutex<HeaderIndex>>,
 }
 
 impl LiveEnv {
     pub(crate) fn new(s: Server) -> Self {
-        Self { s, locator: Arc::default() }
+        Self { s, locator: Arc::default(), headers: Arc::default() }
     }
 }
 
@@ -98,8 +101,8 @@ impl Env for LiveEnv {
     }
 
     fn locate(&self, session_id: &str, facts: &SessionFacts, retry_ms: i64) -> Fut<Option<Location>> {
-        let (s, locator, id, provider, project) =
-            (self.s.clone(), self.locator.clone(), session_id.to_owned(), facts.provider_id.clone(), facts.project_path.clone());
+        let (s, locator, headers, id, provider, project) =
+            (self.s.clone(), self.locator.clone(), self.headers.clone(), session_id.to_owned(), facts.provider_id.clone(), facts.project_path.clone());
         Box::pin(async move {
             if !crate::assistant::project_scope::valid_session_id(&id) || project.is_empty() {
                 return None;
@@ -119,7 +122,7 @@ impl Env for LiveEnv {
             }
             let codex = provider == "codex"; // provider-lint: allow(the reference locates a Codex rollout, and a Claude transcript for every other provider)
             let (lid, lproject) = (id.clone(), project.clone());
-            let location = api::db(s, move |db| Ok(if codex { codex_location(db, &lid, &lproject) } else { claude_location(&lid, &lproject) }))
+            let location = api::db(s, move |db| Ok(if codex { codex_location(db, &lid, &lproject, &headers) } else { claude_location(&lid, &lproject) }))
                 .await
                 .ok()
                 .flatten();
@@ -175,13 +178,21 @@ impl Env for LiveEnv {
         Box::pin(async move {
             let payload = json!({"detected":true,"tasks":tasks,"projectName":name});
             let stored = api::db(s.clone(), move |db| {
-                let (id, now) = (uuid::Uuid::new_v4().to_string(), now_ms());
-                db.execute(
-                    "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
-                     VALUES(?1,'needs_decision',?2,?3,?4,?5,?6,'open','none',?7,?7)",
-                    rusqlite::params![id, key, manager, title, body, payload.to_string(), now],
+                use crate::assistant::card_store::{insert, read, NewCardRow};
+                let id = insert(
+                    db,
+                    &NewCardRow {
+                        kind: "needs_decision",
+                        project_key: Some(&key),
+                        session_id: manager.as_deref(),
+                        title: &title,
+                        body: &body,
+                        payload: &payload,
+                        wake: "none",
+                        at: now_ms(),
+                    },
                 )?;
-                Ok(crate::assistant::card_store::read(db, &id)?)
+                Ok(read(db, &id)?)
             })
             .await;
             match stored {
@@ -260,7 +271,8 @@ pub(crate) fn start(s: Server) {
                 match rx.recv().await {
                     Ok(event) => heard.on_lifecycle(&event),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        log_warn!("ppm-tasks", "the task checks missed {n} chat events");
+                        let dropped = heard.on_lagged();
+                        log_warn!("ppm-tasks", "the task checks missed {n} chat events; {dropped} unanswered wakes dropped");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

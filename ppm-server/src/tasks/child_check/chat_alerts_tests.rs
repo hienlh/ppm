@@ -451,6 +451,41 @@ fn a_wake_queued_while_the_running_turn_was_ending_is_answered_by_its_own_turn()
 }
 
 #[test]
+fn after_missed_lifecycle_events_an_idle_chats_wake_is_not_told_since_its_answer_may_be_among_them() {
+    let (f, r) = start();
+    memory_woken(&r);
+    // The turn that answered it ended while the listener lagged: its `turn_ended` never arrived.
+    assert_eq!(r.on_lagged(), 1);
+    tick_at(&f, &r, t0() + WAKE_ANSWER_MS + MIN);
+    assert_eq!(wake_count(&f), 0);
+    // A wake after the lag is tracked as before.
+    memory_woken(&r);
+    tick_at(&f, &r, t0() + 2 * WAKE_ANSWER_MS + 2 * MIN);
+    assert_eq!(wake_count(&f), 1);
+}
+
+#[test]
+fn after_missed_lifecycle_events_a_running_chats_wake_is_kept_and_answered_by_that_turns_end() {
+    let (f, r) = start();
+    woken(&r, CHILD, WokenKind::Memory, "memory came back (12 GB free asked)", true, None);
+    f.st().live = running();
+    // Running at the lag: whether it is the turn the wake queued behind is unknown, so its end answers it.
+    assert_eq!(r.on_lagged(), 0);
+    f.st().live = None;
+    turn_ended(&r, done());
+    tick_at(&f, &r, t0() + 2 * WAKE_ANSWER_MS);
+    assert_eq!(wake_count(&f), 0);
+
+    // Kept, and told when no turn ends.
+    memory_woken(&r);
+    f.st().live = running();
+    r.on_lagged();
+    f.st().live = None;
+    tick_at(&f, &r, t0() + 3 * WAKE_ANSWER_MS);
+    assert_eq!(wake_count(&f), 1);
+}
+
+#[test]
 fn a_wake_queued_behind_a_long_turn_gets_its_5_minutes_from_that_turns_end() {
     let (f, r) = start();
     woken(&r, CHILD, WokenKind::Memory, "memory came back (12 GB free asked)", true, Some(t0()));

@@ -28,6 +28,7 @@ import { buildBlameHoverMarkdown } from "@/lib/blame-hover";
 import { registerBlameHoverCommands } from "@/lib/blame-hover-commands";
 import { registerDiffLanguage } from "@/lib/monaco-diff-language";
 import { useGitRepo } from "@/hooks/use-git-repo";
+import { isNotAGitRepoError } from "@/lib/git-repo-scope";
 import { useProjectStore } from "@/stores/project-store";
 
 const STYLE_ID = "inline-blame-styles";
@@ -115,7 +116,7 @@ export function useInlineBlame({
   // repository) when nothing was. Every path below is relative to it, because
   // that is where git runs. `fileRepo` null with a `repoFile` is a project
   // inside a repository: git runs unscoped there, as it always did.
-  const { fileScope, fileGitUrl } = useGitRepo(enabled ? projectName : undefined);
+  const { fileScope, fileGitUrl, reportNotRepo } = useGitRepo(enabled ? projectName : undefined);
   const scope = filePath ? fileScope(filePath) : null;
   const fileRepo = scope?.repo ?? null;
   const gitRoot = fileRepo?.path ?? projectPath;
@@ -152,14 +153,16 @@ export function useInlineBlame({
         setBlame(result);
         setStale(false);
       })
-      .catch(() => {
+      .catch((e) => {
         // Not in a repo, or the file is untracked — no annotation, no error.
+        // The first answer is remembered, so the next file opened does not ask.
+        if (isNotAGitRepoError(e)) reportNotRepo(fileRepo);
         if (!cancelled) setBlame(null);
       });
     return () => {
       cancelled = true;
     };
-  }, [enabled, projectName, filePath, repoFile, rev, reloadToken, fileGitUrl, fileRepo]);
+  }, [enabled, projectName, filePath, repoFile, rev, reloadToken, fileGitUrl, fileRepo, reportNotRepo]);
 
   // Follow the cursor, and notice edits.
   useEffect(() => {
