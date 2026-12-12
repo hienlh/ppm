@@ -3,11 +3,20 @@
 //! Telegram forgets an update as soon as a poll asks past it, so the offset never passes an update still waiting (in
 //! a debounce, behind a slow message of the same chat); while one waits Telegram keeps returning it, and the poll
 //! sleeps briefly instead of spinning. The offset is saved after each change, so a restart neither runs a message
-//! twice nor loses one that had not reached the Assistant.
-use super::{client::Client, state::Store};
+//! twice nor loses one that had not reached the Assistant. Updates handed on past a waiting one are saved too
+//! (`Store::mark_handled`): the offset cannot pass them yet, so Telegram returns them after a restart, and they are
+//! skipped then.
+//!
+//! Only one process may read a bot (`read_lease`). A poller without the lease does not poll; it asks again every few
+//! seconds and takes over when the holder exits.
+use super::{
+    client::Client,
+    read_lease::ReadLease,
+    state::{message_key_of, Store},
+};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -17,6 +26,8 @@ const WAIT_FOR_DELIVERY: Duration = Duration::from_millis(250);
 const CONFLICT_RETRY: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(3);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+/// How often a poller without the lease asks for it again.
+pub const LEASE_RETRY: Duration = Duration::from_secs(5);
 
 /// How long to wait before polling again after Telegram refused or could not be reached.
 pub fn retry_delay(error_code: Option<i64>, retry_after: Option<u64>) -> Duration {
@@ -30,6 +41,8 @@ pub fn retry_delay(error_code: Option<i64>, retry_after: Option<u64>) -> Duratio
 struct Book {
     seen: BTreeSet<i64>,
     undelivered: BTreeSet<i64>,
+    /// The message each waiting update carries, remembered once it is handed on.
+    message_keys: HashMap<i64, Option<String>>,
     next_offset: i64,
 }
 
@@ -43,20 +56,32 @@ pub struct Poller {
     last_error: Arc<Mutex<Option<String>>>,
     scale: fn(Duration) -> Duration,
     stopped_by_token: Arc<Mutex<bool>>,
+    lease: Option<Arc<ReadLease>>,
 }
 
 impl Poller {
     pub fn new(client: Arc<Client>, state: Store, dispatch: Arc<dyn Fn(Value) + Send + Sync>, scale: fn(Duration) -> Duration) -> Arc<Self> {
+        Self::with_lease(client, state, dispatch, scale, None)
+    }
+
+    pub fn with_lease(
+        client: Arc<Client>,
+        state: Store,
+        dispatch: Arc<dyn Fn(Value) + Send + Sync>,
+        scale: fn(Duration) -> Duration,
+        lease: Option<Arc<ReadLease>>,
+    ) -> Arc<Self> {
         let next_offset = state.offset();
         Arc::new(Self {
             client,
             state,
             dispatch,
-            book: Mutex::new(Book { seen: BTreeSet::new(), undelivered: BTreeSet::new(), next_offset }),
+            book: Mutex::new(Book { seen: BTreeSet::new(), undelivered: BTreeSet::new(), message_keys: HashMap::new(), next_offset }),
             cancel: watch::channel(false).0,
             last_error: Arc::default(),
             scale,
             stopped_by_token: Arc::default(),
+            lease,
         })
     }
 
@@ -79,11 +104,25 @@ impl Poller {
 
     pub fn stop(&self) {
         self.cancel.send_replace(true);
+        if let Some(lease) = &self.lease {
+            lease.release();
+        }
     }
 
     /// The update reached the Assistant or was answered: it may be confirmed.
     pub fn delivered(&self, update_id: i64) {
-        self.book.lock().unwrap().undelivered.remove(&update_id);
+        // A stopped poller's state is stale: the bridge that replaced it reads and writes the same row, and a late
+        // hand-off here would put this one's old offset back over it.
+        if *self.cancel.borrow() {
+            return;
+        }
+        let handed = {
+            let mut b = self.book.lock().unwrap();
+            b.undelivered.remove(&update_id).then(|| b.message_keys.remove(&update_id).flatten())
+        };
+        if let Some(key) = handed {
+            self.state.mark_handled(update_id, key.as_deref());
+        }
         self.advance();
     }
 
@@ -107,7 +146,22 @@ impl Poller {
     async fn poll(self: Arc<Self>, timeout_s: u64) {
         let mut rx = self.cancel.subscribe();
         let mut conflict_logged = false;
+        let mut lease_logged = false;
         while !*rx.borrow() {
+            if let Some(lease) = self.lease.as_ref().filter(|l| !l.hold()) {
+                *self.last_error.lock().unwrap() = Some("Another PPM on this machine is reading this bot's messages.".into());
+                if !lease_logged {
+                    let by = lease.holder().map(|p| format!(" (PID {p})")).unwrap_or_default();
+                    log_warn!("telegram", "Not reading Telegram: another PPM{by} reads this bot; asking again every {} s", LEASE_RETRY.as_secs());
+                }
+                lease_logged = true;
+                self.sleep(LEASE_RETRY).await;
+                continue;
+            }
+            if lease_logged {
+                log_info!("telegram", "Took over reading Telegram");
+                lease_logged = false;
+            }
             let (offset, waiting) = {
                 let b = self.book.lock().unwrap();
                 (b.next_offset, !b.undelivered.is_empty())
@@ -144,7 +198,12 @@ impl Poller {
                         continue;
                     }
                     b.seen.insert(id);
+                    // Handed on before a restart (or under another update id): confirmed, never run again.
+                    if self.state.was_handled(&update) {
+                        continue;
+                    }
                     b.undelivered.insert(id);
+                    b.message_keys.insert(id, message_key_of(&update));
                 }
                 fresh += 1;
                 (self.dispatch)(update);
@@ -233,6 +292,62 @@ mod tests {
         assert_eq!(p.last_error().as_deref(), Some("Unauthorized"));
         assert_eq!(fake.sent("getUpdates").len(), 1);
     }
+    fn message(id: i64, chat: i64, message_id: i64) -> Value {
+        json!({"update_id":id,"message":{"chat":{"id":chat},"message_id":message_id,"text":"x"}})
+    }
+
+    /// `poller-update-once.test.ts`: an update handed on past one still waiting is saved, so after a restart (when
+    /// Telegram returns it again, the offset not having passed it) it is skipped; so is the same message under
+    /// another update id.
+    #[tokio::test]
+    async fn an_update_handed_on_before_a_restart_is_not_run_again() {
+        let fake = Fake::new();
+        fake.script("getUpdates", Ok(json!({"ok":true,"result":[message(10, 5, 100), message(11, 5, 101)]})));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (p, saved) = poller(&fake, &got);
+        p.start(0);
+        until(|| got.lock().unwrap().len() == 2).await;
+        p.delivered(11);
+        p.stop();
+        assert_eq!(p.offset(), 10, "10 still waits, so Telegram will return 11 too");
+        let row = saved.lock().unwrap().last().unwrap().clone();
+        assert_eq!(row["handled"], json!([11]));
+
+        // The restart: the same row, and Telegram returns both again, plus 11's message under a new update id.
+        let fake = Fake::new();
+        fake.script("getUpdates", Ok(json!({"ok":true,"result":[message(10, 5, 100), message(11, 5, 101), message(12, 5, 101)]})));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let log = got.clone();
+        let store = Store::new(super::super::state::read(Some(&row.to_string()), None), Arc::new(|_| {}));
+        let p = Poller::new(Arc::new(client(&fake)), store, Arc::new(move |u| log.lock().unwrap().push(u["update_id"].as_i64().unwrap())), |_| Duration::from_millis(1));
+        p.start(0);
+        until(|| fake.sent("getUpdates").len() >= 2).await;
+        assert_eq!(*got.lock().unwrap(), [10], "only the one never handed on runs");
+        p.stop();
+    }
+
+    /// A poller without the bot's read lease does not poll: another PPM on this machine reads that bot.
+    #[tokio::test]
+    async fn a_poller_without_the_lease_does_not_read_the_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        let holder = super::super::read_lease::ReadLease::new(dir.path(), "7");
+        assert!(holder.hold());
+        let fake = Fake::new();
+        fake.script("getUpdates", Ok(json!({"ok":true,"result":[update(10)]})));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let log = got.clone();
+        let store = Store::new(State::default(), Arc::new(|_| {}));
+        let lease = Some(Arc::new(super::super::read_lease::ReadLease::new(dir.path(), "7")));
+        let p = Poller::with_lease(Arc::new(client(&fake)), store, Arc::new(move |u| log.lock().unwrap().push(u["update_id"].as_i64().unwrap())), |_| Duration::from_millis(1), lease);
+        p.start(0);
+        until(|| p.last_error().is_some()).await;
+        assert_eq!(p.last_error().as_deref(), Some("Another PPM on this machine is reading this bot's messages."));
+        assert!(fake.sent("getUpdates").is_empty());
+        holder.release();
+        until(|| got.lock().unwrap().len() == 1).await;
+        p.stop();
+    }
+
     #[test]
     fn waits_follow_telegrams_answer() {
         assert_eq!(retry_delay(Some(409), None), CONFLICT_RETRY);

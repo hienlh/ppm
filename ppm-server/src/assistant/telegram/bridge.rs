@@ -413,7 +413,9 @@ impl Bridge {
         let inbound = inbound.clone();
         Arc::new(move |update: Value| inbound.dispatch(update))
     };
-    let poller = Poller::new(client.clone(), store.clone(), dispatch, scale);
+    // One reader per bot on this machine, whichever PPM or database it belongs to (`telegramReadLease`).
+    let lease = s.map(|s| Arc::new(super::read_lease::ReadLease::new(&s.home, client.bot_id())));
+    let poller = Poller::with_lease(client.clone(), store.clone(), dispatch, scale, lease);
     *poller_slot.lock().unwrap() = Some(poller.clone());
 
     recover_interrupted(&queue, &store);

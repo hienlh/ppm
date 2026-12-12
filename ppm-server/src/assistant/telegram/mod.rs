@@ -32,6 +32,7 @@ pub mod own_answers;
 pub mod path_links;
 pub mod photos;
 pub mod poller;
+pub(crate) mod read_lease;
 pub mod ports;
 pub mod question_wizard;
 pub mod questions;
