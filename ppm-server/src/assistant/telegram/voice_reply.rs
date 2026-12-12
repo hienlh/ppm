@@ -56,12 +56,12 @@ pub(crate) fn deliver(e: &Ready, queue: &SendQueue, backend: &dyn Backend, read_
                         // The answer of the turn this reply was made for, not whatever answer is newest by now.
                         let reply_to = anchored_answer_message(&chat_id, anchor.as_deref());
                         let opts = SendOptions { reply_markup: None, reply_to, silent: true };
-                        let res = client.send_voice(&chat_id, (*bytes).clone(), &filename, Some(duration), Some(caption(&lang)), &opts).await;
+                        let res = client.send_voice(&chat_id, (*bytes).clone(), &filename, Some(duration), Some(caption(&lang)), &opts).await.map(|_| ());
                         match &res {
                             Err(f) if f.maybe_sent => Outcome::Failed("may already have arrived; not sent again".into()),
                             // A 5xx page may have been delivered all the same; only a refusal that sent nothing is retried.
                             Err(f) if f.error_code.is_some_and(|c| c >= 500) => Outcome::Failed(format!("{}; not sent again", f.error_code.unwrap_or_default())),
-                            _ => outcome_of(&res.map(|_| ()), n),
+                            _ => outcome_of(&res, n),
                         }
                     })
                 }),
@@ -131,7 +131,7 @@ mod tests {
         record_answer_message("7", 41, turn);
         let anchor = anchor_answer_turn("vr-s", 0);
         assert!(anchor.is_some());
-        let read = |_: &str| Ok(b"OggS".to_vec());
+        let read = |_: &str| -> std::io::Result<Vec<u8>> { Ok(b"OggS".to_vec()) };
         assert_eq!(deliver(&ready("telegram", true, anchor), &queue, &backend, &read), 1);
         queue.when_idle().await;
         let sent = fake.sent("sendVoice");
@@ -147,10 +147,10 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_sent_for_a_browser_turn_a_wav_or_a_reply_that_may_have_arrived() {
         let (fake, queue, backend) = setup();
-        let read = |_: &str| Ok(b"OggS".to_vec());
+        let read = |_: &str| -> std::io::Result<Vec<u8>> { Ok(b"OggS".to_vec()) };
         assert_eq!(deliver(&ready("ws", true, None), &queue, &backend, &read), 0);
         assert_eq!(deliver(&ready("telegram", false, None), &queue, &backend, &read), 0);
-        let unreadable = |_: &str| Err(std::io::Error::other("gone"));
+        let unreadable = |_: &str| -> std::io::Result<Vec<u8>> { Err(std::io::Error::other("gone")) };
         assert_eq!(deliver(&ready("telegram", true, None), &queue, &backend, &unreadable), 0);
         fake.script("sendVoice", Err(Failure { error_code: None, description: "timed out".into(), retry_after: None, maybe_sent: true }));
         assert_eq!(deliver(&ready("telegram", true, None), &queue, &backend, &read), 1);
