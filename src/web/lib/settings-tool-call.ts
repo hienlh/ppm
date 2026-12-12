@@ -17,6 +17,8 @@ export interface SettingsToolCall {
   install: { component: string; action: "install" | "uninstall"; option: string | null } | null;
   /** settings_get: the area or keys read. */
   target: string | null;
+  /** settings_run: which one-off action. */
+  action: string | null;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -32,11 +34,11 @@ export function settingsToolCall(toolName: string, input: unknown): SettingsTool
     ? { component: str(args.component) ?? "?", action: args.action === "uninstall" ? "uninstall" as const : "install" as const, option: str(args.option) }
     : null;
   const target = str(args.area) ?? (Array.isArray(args.keys) ? args.keys.filter((k) => typeof k === "string").join(", ") || null : null);
-  return { tool: name.tool as SettingsToolName, keys, install, target };
+  return { tool: name.tool as SettingsToolName, keys, install, target, action: name.tool === "settings_run" ? str(args.action) : null };
 }
 
 const APPROVALS: readonly SettingChangeApproval[] = ["full", "card", "user"];
-const OUTCOMES: readonly SettingsToolResult["outcome"][] = ["changed", "unchanged", "stale", "installing", "installed", "uninstalled", "undone"];
+const OUTCOMES: readonly SettingsToolResult["outcome"][] = ["changed", "unchanged", "stale", "installing", "installed", "uninstalled", "undone", "done"];
 
 function parseChange(v: unknown): SettingsToolChange | null {
   if (!isObj(v) || !Number.isInteger(v.changeId) || typeof v.label !== "string" || typeof v.key !== "string") return null;
@@ -71,6 +73,10 @@ export function settingsToolTitle(call: SettingsToolCall, result: SettingsToolRe
   switch (call.tool) {
     case "settings_get": return call.target ? `Read settings: ${call.target}` : "Read settings";
     case "settings_history": return "Read settings history";
+    case "settings_run": {
+      const what = (call.action ?? "a Settings action").replace(/_/g, " ");
+      return result?.outcome === "done" ? `Ran ${what}` : `Run ${what}`;
+    }
     case "settings_install_status": return `Check install: ${call.install?.component ?? ""}`;
     case "settings_undo": return result?.outcome === "undone" ? "Setting put back" : "Undo a settings change";
     case "settings_install": {

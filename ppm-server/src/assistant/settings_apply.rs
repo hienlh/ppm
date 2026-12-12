@@ -35,6 +35,7 @@ pub fn undo_block_for(db: &Connection, row: &Value) -> Option<Value> {
     }
     match row["kind"].as_str() {
         Some("install") => return not_undoable("Remove it with Uninstall instead."),
+        Some("action") => return not_undoable("It was a one-off action; running it again does not put anything back."),
         Some("uninstall") => return not_undoable("Install it again instead."),
         _ => {}
     }

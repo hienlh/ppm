@@ -26,7 +26,7 @@ fn valid_strategy(value: &Value) -> bool {
     )
 }
 
-fn normalize_max_retry(v: Option<Value>) -> Value {
+pub(crate) fn normalize_max_retry(v: Option<Value>) -> Value {
     match v {
         Some(Value::Number(n)) => {
             if let Some(f) = n.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0) {
