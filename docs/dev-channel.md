@@ -55,8 +55,10 @@ numbers. Unless those migrations are on main and will ship unchanged, `ppm resto
 (`ppm restore --list`). With `--rollback <version>` other than the recorded one, PPM cannot tell which schema that
 version knows, and says that instead.
 
-An ordinary `ppm upgrade` (or the Upgrade button) over a dev build installs the release and drops the dev channel's
-record and builds as well.
+An ordinary `ppm upgrade` (or the Upgrade button) over a dev build installs a *newer* release when there is one, and
+drops the dev channel's record and builds as well. It offers nothing while the dev build's version is already the
+newest (a dev build keeps its release's version), so going back to that same release is `--rollback`'s job. It does
+not take the dev-channel lock.
 
 ## When a command is cut off
 
