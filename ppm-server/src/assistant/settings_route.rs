@@ -32,7 +32,12 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/speech/voice-settings"),
     ("PUT", "/api/speech/voice-reply-settings"),
     ("PUT", "/api/assistant/settings"),
+    ("PUT", "/api/assistant/main-session"),
+    ("PUT", "/api/memory/settings"),
+    ("PUT", "/api/settings/ui-prefs"),
     ("PUT", "/api/accounts/settings"),
+    ("PUT", "/api/codex-accounts/strategy"),
+    ("PUT", "/api/antigravity-accounts/strategy"),
     ("POST", "/api/speech/install"),
     ("POST", "/api/speech/uninstall"),
     ("POST", "/api/lsp/install"),
@@ -51,6 +56,18 @@ fn is_driver_id(id: &str) -> bool {
 
 fn route_allowed(method: &str, path: &str) -> bool {
     if SETTINGS_ROUTES.iter().any(|(m, p)| *m == method && *p == path) {
+        return true;
+    }
+    if crate::assistant::settings_accounts::route_allowed(method, path) {
+        return true;
+    }
+    if method == "PATCH" && crate::assistant::settings_assistant_more::manager_path(path) {
+        return true;
+    }
+    if crate::assistant::settings_misc::route_allowed(method, path) {
+        return true;
+    }
+    if crate::assistant::settings_actions::route_allowed(method, path) {
         return true;
     }
     // One remembered approval: removed, or put back as it was. Never made: rules come only from a press on a card.
@@ -115,6 +132,9 @@ fn check(method: &str, path: &str, body: Option<&Value>) -> Result<Option<String
     if path == "/api/settings/config-key" && !body["key"].as_str().is_some_and(|k| CONFIG_KEY_WRITES.contains(&k)) {
         return Err(RouteResult::refused("That key is not one the settings tools change"));
     }
+    if let Some(refused) = crate::assistant::settings_misc::body_refusal(path, &body) {
+        return Err(RouteResult::refused(refused));
+    }
     let text = body.to_string();
     if text.len() > MAX_BODY_BYTES {
         return Err(RouteResult::refused("The body is too large"));
@@ -136,6 +156,11 @@ fn app(s: &Server) -> Router {
         .merge(crate::git::routes())
         .merge(crate::database::routes())
         .merge(crate::accounts::routes())
+        .merge(crate::antigravity::routes())
+        .merge(crate::memory::routes())
+        .merge(crate::design_crud::routes())
+        // Declared in main.rs, not in a module router: the same handler, reached here only for the catalog's keys.
+        .route("/api/settings/ui-prefs", axum::routing::put(crate::api::prefs))
         .merge(crate::voice_settings::routes())
         .merge(crate::speech::routes())
         .merge(crate::lsp::install::routes())
@@ -222,6 +247,17 @@ mod tests {
         assert!(check("POST", "/api/remote-desktop/relay/install", Some(&json!({}))).is_ok());
         assert!(check("POST", "/api/remote-desktop/relay/uninstall", Some(&json!({}))).is_ok());
         assert!(check("DELETE", "/api/db/drivers/mysql", Some(&json!({}))).is_err());
+        assert!(check("PATCH", "/api/accounts/8d2f0a3e-0000-4000-8000-000000000001", Some(&json!({"status":"active"}))).is_ok());
+        assert!(check("PATCH", "/api/accounts/export", Some(&json!({}))).is_err(), "accounts: a reserved path is never an account");
+        assert!(check("PATCH", "/api/assistant/managers/web", Some(&json!({"digest":false}))).is_ok());
+        assert!(check("PUT", "/api/settings/ui-prefs", Some(&json!({"tabWrap":true}))).is_ok());
+        assert!(check("PUT", "/api/settings/ui-prefs", Some(&json!({"tabWrap":true,"recentOpen":[]}))).is_err(), "only the catalog's keys");
+        assert!(check("PUT", "/api/memory/settings", Some(&json!({"enabled":true}))).is_ok());
+        assert!(check("PATCH", "/api/projects/web/settings", Some(&json!({"files":{"filesExclude":["dist"]}}))).is_ok());
+        assert!(check("PATCH", "/api/projects/web/settings", Some(&json!({"files":{"filesExclude":[]},"prodKeywords":["x"]}))).is_err(), "nothing but file filters");
+        assert!(check("PATCH", "/api/projects/a/b/settings", Some(&json!({"files":{"useIgnoreFiles":true}}))).is_err());
+        assert!(check("PUT", "/api/assistant/managers/web", Some(&json!({}))).is_err(), "assigning a manager is the manager tools' job");
+        assert!(check("PATCH", "/api/assistant/managers/web/rules", Some(&json!({}))).is_err());
         let rule = "/api/approval-rules/0f8fad5b-d9cb-469f-a165-70867728950e";
         assert_eq!(check("DELETE", rule, None).unwrap(), None);
         assert!(check("POST", &format!("{rule}/restore"), Some(&json!({}))).is_ok());

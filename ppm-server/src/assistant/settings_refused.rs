@@ -71,6 +71,8 @@ pub static REFUSED_SETTINGS: &[Refused] = &[
     secret("ai.memory.embedding.api_key", "memory", "Memory → Embedding API key", embedding_api_key),
     refused("ai.providers.*.cli_command", "ai-provider", "AI Provider → Command line, base URL, API key variable", "They decide which program runs and where requests go: the user changes them in Settings → AI Provider."),
     refused("ai.providers.*.base_url", "ai-provider", "AI Provider → Base URL", "It decides where a provider's requests, and the account's token, are sent: the user changes it in Settings → AI Provider."),
+    refused("memory.embedding.url", "memory", "Memory → Embedding endpoint", "It decides where the memory's text is sent: the user sets it in Settings → Memory."),
+    refused("memory.embedding.model", "memory", "Memory → Embedding model", "It goes with the endpoint the user chose: the user sets it in Settings → Memory."),
     refused("ai.mcp_servers", "ai-provider", "AI Provider → MCP servers for chats", "An MCP server is a program every chat runs, with its own secrets: the user adds it in Settings."),
     Refused {
         key: "tunnel.enabled", category: "remote-access", label: "Remote Access → Public link", reason: "Use the `public_link_set` tool to switch it off, which asks every time; switching it on is the user's alone.",

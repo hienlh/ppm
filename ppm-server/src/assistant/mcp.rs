@@ -351,6 +351,14 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Err(error) => text_result(&error, true),
             }
         }
+        Some("tools/call") if p["name"] == super::settings_actions::RUN_TOOL => {
+            // Held open until the user answers the card (or Full mode answers it for a direct action).
+            match super::settings_actions::call_run(&s, &caller, &p["arguments"]).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
         Some("tools/call") if p["name"] == super::settings_install_tools::INSTALL_TOOL => {
             match super::settings_install_tools::call_install(&s, &caller, &p["arguments"]).await {
                 Ok(value) => text_result(&bounded_json(value, None), false),

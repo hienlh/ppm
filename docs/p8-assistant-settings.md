@@ -69,6 +69,31 @@ The TypeScript catalog has neither; they were added on Rust for the Assistant (p
 - A removed rule is copied to `approval_rules_removed` for 90 days, whoever removed it, so an undo can put it back with its use count. Restoring never overwrites a rule made since for the same request (409). No tool makes a rule: `remembered_approvals` (the switch, new rules) and `hard_limits_in_bypass` stay refused.
 - The route allowlist takes exactly those two rule routes, with a rule id of 36 hex digits and dashes.
 
+### The rest of Settings (Rust only, ppm/261 T2)
+
+A full audit of the Settings window is in `plans/reports/explore-261212-1615-rust-settings-assistant-control-audit.md`. Each area's rows live in their own file. The rule everywhere: a change that loosens (lets chats run, spend, reach or send more unasked) asks with a card even in Full mode; a change that tightens is direct. A value only the user may set is refused by `Entry::never` in `settings_set` and in `settings_undo`.
+
+| File | Covers |
+|---|---|
+| `settings_collab.rs` | The whole Session collaboration block, the automatic-message limits included. |
+| `settings_ai_more.rs` | New chat provider, resume recovery, Claude's built-in cron, the memory guard, next-message suggestions, and per provider the turn limit, budget, thinking budget, agent teams, 1M context, inherited MCP servers, additional instructions (always a card), Codex's context window settings. |
+| `settings_voice.rs` | The read-only `whisper` block of `settings_get area=voice`, the self-learning switches, Vietnamese fixes, project words, and reading answers aloud. |
+| `settings_accounts.rs` | Retries and cooldown parking, each account's name and on/off switch (a card), Codex's and Antigravity's rotation (a card), Codex's daily guard (a card when switched off). |
+| `settings_assistant_more.rs` | The provider new Assistant sessions start on, the main session, the folders managers may attach files from (a card when one is added), and per manager chat its Telegram detail (a card toward whole messages), its digest, and revoking its spec approvals (granting is `never`). |
+| `settings_misc.rs` | The PPM memory switch and where its search by meaning runs (a card toward an API), and the interface preferences kept on the server, sent through `PUT /api/settings/ui-prefs` with only `UI_PREF_WRITES`. |
+
+The user's decisions of 12/12/2026 (card 31960288):
+- Tool switches and execution modes ask only when they loosen.
+- Switching notifications to Telegram or ntfy off asks.
+- `auth.enabled` is never switched off by the Assistant.
+- `public_link_set` never switches the public link on.
+
+Refused besides the earlier list: `ai.providers.*.base_url`, `memory.embedding.url`, `memory.embedding.model`.
+
+Still out of reach, by kind:
+- **One-off actions, not values:** sync memory now, send a test notification, clear the query log, check the GPU, spend a Claude limit reset or a Codex reset credit.
+- **Records rather than settings:** design apps, persona forms of address, manager rules (they have their own approval flow), Telegram pairing.
+
 ## Deviations and gaps
 
 - **Entries exist only while their pane's route is part of this build.** Not in the Rust catalog yet, each a data entry plus its route: `voice.*` (no `/api/speech/voice-settings`), `voice.learned.*` and `voice.learning.*`, `query_audit.*` (no `/api/settings/query-audit`), `accounts.strategy` (no `/api/accounts/settings`), `ai.ppm_tools.*` (the per-tool switches and the feature-intro semantics of `ppmToolOn` are not ported). `SETTINGS_ROUTES` already lists those routes, so adding the pane makes the entry reachable.

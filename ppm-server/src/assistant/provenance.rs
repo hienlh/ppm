@@ -99,6 +99,7 @@ const OWN_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &[
     "jira_config_get",
     "settings_install",
     "settings_install_status",
+    "settings_run",
 ];
 
 const PROVIDER_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &["TodoWrite", "ToolSearch", "AskUserQuestion"];

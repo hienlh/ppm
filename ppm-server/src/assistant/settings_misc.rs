@@ -1,0 +1,177 @@
+//! The last Settings rows the PPM Assistant reaches: the PPM memory switch and where its search by meaning runs, and
+//! the interface preferences kept on the server (Appearance's tab and editor options, Keep Screen Awake, opening
+//! designs in a window). Every write is the pane's own route.
+//!
+//! Protection: everything here is direct, except moving memory search to an API, which sends the memory's text off
+//! the machine and so asks with a card. The embedding endpoint, model and key stay refused (`settings_refused.rs`).
+//! Interface preferences go through `PUT /api/settings/ui-prefs` with only the keys listed in `UI_PREF_WRITES`.
+use super::settings_catalog::{Entry, Spec};
+use super::settings_entries::{ai, put, Base};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+/// The interface preferences a settings write may send, as `(catalog key, category, label, ui-pref key, spec)`.
+pub(crate) const UI_PREF_WRITES: [&str; 7] = ["tabWrap", "wordWrap", "gutterChanges", "editorTabStyle", "explorerSkin", "keepScreenAwake", "designWindows"];
+
+fn ui_pref(db: &Connection, key: &str) -> Value {
+    db.query_row("SELECT value FROM settings WHERE key='ui_prefs'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| v[key].clone())
+        .unwrap_or(Value::Null)
+}
+
+pub(super) fn misc_rows(_db: &Connection) -> Vec<Entry> {
+    let mut out = vec![
+        Base::direct("memory.enabled", "memory", "Memory → PPM memory (one store for every provider)", Spec::Boolean)
+            .with(|db| json!(ai(db)["memory"]["enabled"] == true), |_, v| put("/api/memory/settings", json!({"enabled": v}))),
+        Base::direct("memory.embedding.source", "memory", "Memory → Search by meaning", Spec::Enum {
+            values: vec!["off".into(), "local".into(), "api".into()],
+            labels: &[("off", "Off"), ("local", "On this machine"), ("api", "Through an API")],
+        })
+        .with(
+            |db| ai(db)["memory"]["embedding"]["source"].as_str().map(|s| json!(s)).unwrap_or(json!("off")),
+            |_, v| put("/api/memory/settings", json!({"embedding": {"source": v}})),
+        )
+        .when(|_, after| after == &json!("api"), "when it moves search to an API")
+        .reason("It sends the memory's text to another service"),
+    ];
+    let bool_spec = || Spec::Boolean;
+    for (key, category, label, pref) in [
+        ("appearance.tab_wrap", "appearance", "Appearance → Wrap tabs onto more rows", "tabWrap"),
+        ("appearance.word_wrap", "appearance", "Appearance → Word wrap in the editor (desktop)", "wordWrap"),
+        ("appearance.gutter_changes", "appearance", "Appearance → Changed lines in the gutter", "gutterChanges"),
+        ("general.keep_screen_awake", "general", "General → Keep the screen awake", "keepScreenAwake"),
+        ("design.open_in_window", "design", "Design → Open designs in a window", "designWindows"),
+    ] {
+        out.push(Base::direct(key, category, label, bool_spec()).with(move |db| ui_pref(db, pref), move |_, v| put("/api/settings/ui-prefs", json!({ pref: v }))));
+    }
+    out.push(
+        Base::direct("appearance.editor_tab_style", "appearance", "Appearance → Tab style", Spec::Enum {
+            values: vec!["default".into(), "boxed".into(), "pill".into()],
+            labels: &[("default", "Default"), ("boxed", "Boxed"), ("pill", "Pill")],
+        })
+        .with(|db| ui_pref(db, "editorTabStyle"), |_, v| put("/api/settings/ui-prefs", json!({"editorTabStyle": v}))),
+    );
+    out.push(
+        Base::direct("appearance.explorer_skin", "appearance", "Appearance → Explorer skin", Spec::Enum {
+            values: vec!["auto".into(), "windows".into(), "macos".into()],
+            labels: &[("auto", "Follow the system"), ("windows", "Windows"), ("macos", "macOS")],
+        })
+        .with(|db| ui_pref(db, "explorerSkin"), |_, v| put("/api/settings/ui-prefs", json!({"explorerSkin": v}))),
+    );
+    // File Filters → Project scope: a project's own filters, over the global ones ("Not set" = the global list).
+    let projects: Vec<String> = _db
+        .prepare("SELECT name FROM projects ORDER BY sort_order, name")
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0))?.collect())
+        .unwrap_or_default();
+    for project in projects {
+        for (suffix, field, label, spec) in [
+            ("exclude", "filesExclude", "Hidden from the file tree", Spec::StringList { max_items: 200, max_length: 200 }),
+            ("search_exclude", "searchExclude", "Left out of search", Spec::StringList { max_items: 200, max_length: 200 }),
+            ("use_ignore_files", "useIgnoreFiles", "Follow .gitignore", Spec::Boolean),
+        ] {
+            let (read_p, write_p) = (project.clone(), project.clone());
+            out.push(
+                Base::direct(format!("files.projects.{project}.{suffix}"), "files", format!("File Filters → {project} → {label}"), spec).with(
+                    move |db| project_filter(db, &read_p, field),
+                    move |_, v| super::settings_catalog::WriteCall { method: "PATCH", path: format!("/api/projects/{write_p}/settings"), body: json!({"files": { field: v }}) },
+                ),
+            );
+        }
+    }
+    out
+}
+
+/// A project's own file filter, or null when it follows the global one.
+fn project_filter(db: &Connection, project: &str, field: &str) -> Value {
+    db.query_row("SELECT filters FROM projects WHERE name=?1", [project], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| v[field].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// The file filter keys a project's settings route may be sent by these tools; nothing else that route stores.
+pub(crate) const PROJECT_FILTER_KEYS: [&str; 3] = ["filesExclude", "searchExclude", "useIgnoreFiles"];
+
+/// One project's settings route, which the tools may send only that project's file filters.
+fn project_filters_path(path: &str) -> bool {
+    path.strip_prefix("/api/projects/")
+        .and_then(|r| r.strip_suffix("/settings"))
+        .is_some_and(|p| !p.is_empty() && !p.contains(['/', '\\', '?', '#', '%']) && p != "..")
+}
+
+/// The routes these rows write that are not a fixed path: a project's settings.
+pub(crate) fn route_allowed(method: &str, path: &str) -> bool {
+    method == "PATCH" && project_filters_path(path)
+}
+
+/// Why a body for one of these routes is refused even though the route is allowed: a project's settings take its file
+/// filters only (never the smart-approval lists the same route stores), UI preferences only `UI_PREF_WRITES`.
+pub(crate) fn body_refusal(path: &str, body: &Value) -> Option<&'static str> {
+    if project_filters_path(path)
+        && !(body.as_object().is_some_and(|o| o.len() == 1)
+            && body["files"].as_object().is_some_and(|f| !f.is_empty() && f.keys().all(|k| PROJECT_FILTER_KEYS.contains(&k.as_str()))))
+    {
+        return Some("Only a project's file filters may be changed here");
+    }
+    if path == "/api/settings/ui-prefs" && !body.as_object().is_some_and(|o| !o.is_empty() && o.keys().all(|k| UI_PREF_WRITES.contains(&k.as_str()))) {
+        return Some("Those are not interface preferences the settings tools change");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::settings_catalog::{change_tier, Lookup, Tier};
+    use crate::assistant::settings_entries::lookup;
+
+    fn scratch() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+               INSERT INTO settings VALUES('ui_prefs','{"tabWrap":true,"explorerSkin":"macos"}');
+               INSERT INTO settings VALUES('ai','{"memory":{"enabled":true,"embedding":{"source":"local"}}}');"#,
+        )
+        .unwrap();
+        db
+    }
+    fn entry(db: &Connection, key: &str) -> Box<Entry> {
+        match lookup(db, key) {
+            Lookup::Setting(e) => e,
+            _ => panic!("{key} is not a setting"),
+        }
+    }
+
+    #[test]
+    fn the_rows_read_the_stored_preferences_and_write_one_key_each() {
+        let db = scratch();
+        assert_eq!((entry(&db, "appearance.tab_wrap").read)(&db), json!(true));
+        assert_eq!((entry(&db, "appearance.word_wrap").read)(&db), Value::Null, "never set");
+        assert_eq!((entry(&db, "appearance.explorer_skin").read)(&db), json!("macos"));
+        assert_eq!((entry(&db, "general.keep_screen_awake").write)(&db, &json!(true)).body, json!({"keepScreenAwake": true}));
+        assert_eq!((entry(&db, "memory.enabled").read)(&db), json!(true));
+        assert_eq!((entry(&db, "memory.embedding.source").read)(&db), json!("local"));
+        assert_eq!((entry(&db, "memory.embedding.source").write)(&db, &json!("off")).body, json!({"embedding":{"source":"off"}}));
+        db.execute_batch("CREATE TABLE projects(name TEXT, path TEXT, sort_order INTEGER, filters TEXT); INSERT INTO projects VALUES('web','/w',0,'{\"filesExclude\":[\"dist\"]}');").unwrap();
+        let ex = entry(&db, "files.projects.web.exclude");
+        assert_eq!((ex.read)(&db), json!(["dist"]));
+        assert_eq!((ex.write)(&db, &json!(["dist", "tmp"])).body, json!({"files":{"filesExclude":["dist","tmp"]}}));
+        assert_eq!((entry(&db, "files.projects.web.use_ignore_files").read)(&db), Value::Null, "follows the global setting");
+        for key in ["memory.embedding.url", "memory.embedding.model"] {
+            assert!(matches!(lookup(&db, key), Lookup::Refused(_)), "{key}");
+        }
+    }
+
+    #[test]
+    fn only_moving_memory_search_to_an_api_asks() {
+        let db = scratch();
+        let source = entry(&db, "memory.embedding.source");
+        assert_eq!(change_tier(&source, &json!("local"), &json!("api")), Tier::Card);
+        assert_eq!(change_tier(&source, &json!("api"), &json!("off")), Tier::Direct);
+        assert_eq!(change_tier(&entry(&db, "appearance.tab_wrap"), &json!(true), &json!(false)), Tier::Direct);
+    }
+}
