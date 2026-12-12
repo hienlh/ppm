@@ -40,7 +40,14 @@ fn key(item: &Value) -> Option<(&str, &str)> {
         _ => return None,
     })
 }
+/// The feature whose switch is `ai.next_message_suggestions.enabled`, a level deeper than `key` reaches.
+const NEXT_MESSAGE_SUGGESTIONS: &str = "next_message_suggestions";
+
 fn effective(db: &rusqlite::Connection, item: &Value) -> Result<Option<bool>, api::Failure> {
+    if item["setting"] == NEXT_MESSAGE_SUGGESTIONS {
+        // Only an explicit choice counts: the resolved default is "off" for every install.
+        return Ok(read(db, "ai")?[NEXT_MESSAGE_SUGGESTIONS]["enabled"].as_bool());
+    }
     if let Some((k, f)) = key(item) {
         let v = read(db, k)?;
         return Ok(if f == "permission_mode" {
@@ -66,6 +73,15 @@ fn effective(db: &rusqlite::Connection, item: &Value) -> Result<Option<bool>, ap
 fn set(db: &rusqlite::Connection, item: &Value, on: bool) -> Result<Vec<String>, api::Failure> {
     if item["setting"] == "smart_approvals" && on {
         return crate::smart_approval::upgrade::apply_smart_approvals_upgrade(db);
+    }
+    if item["setting"] == NEXT_MESSAGE_SUGGESTIONS {
+        let mut ai = read(db, "ai")?;
+        if !ai[NEXT_MESSAGE_SUGGESTIONS].is_object() {
+            ai[NEXT_MESSAGE_SUGGESTIONS] = json!({});
+        }
+        ai[NEXT_MESSAGE_SUGGESTIONS]["enabled"] = json!(on);
+        save(db, "ai", &ai)?;
+        return Ok(vec![]);
     }
     if let Some((k, f)) = key(item) {
         let mut value = read(db, k)?;
@@ -690,6 +706,26 @@ mod tests {
         let out = batch_in(&mut db2, "answer", &strs(&["session-tools-2026-11"]), answers.as_object()).unwrap();
         assert!(out.changed.is_empty());
         assert_eq!(out.states["session-tools-2026-11"]["answer"], "on");
+    }
+
+    #[test]
+    fn next_message_suggestions_are_answered_by_their_own_switch_and_only_an_explicit_one() {
+        let id = "next-message-suggestions-2026-12";
+        let (_dir, mut db) = fresh();
+        add_chat(&db);
+        // A saved budget is no answer: the question stays.
+        save(&db, "ai", &json!({"next_message_suggestions": {"daily_budget_usd": 1}})).unwrap();
+        assert!(ids(&view_in(&mut db).unwrap()["pending"]).contains(&id.to_owned()));
+        let answers = json!({id: "on"});
+        let out = batch_in(&mut db, "answer", &strs(&[id]), answers.as_object()).unwrap();
+        assert_eq!(out.states[id]["answer"], "on");
+        assert_eq!(read(&db, "ai").unwrap()["next_message_suggestions"], json!({"daily_budget_usd": 1, "enabled": true}));
+        // Switched in Settings on another install: decided there, never asked.
+        let (_dir2, mut db2) = fresh();
+        add_chat(&db2);
+        save(&db2, "ai", &json!({"next_message_suggestions": {"enabled": false}})).unwrap();
+        assert!(!ids(&view_in(&mut db2).unwrap()["pending"]).contains(&id.to_owned()));
+        assert_eq!(read(&db2, "feature_intros").unwrap()[id]["via"], "settings");
     }
 
     #[test]
