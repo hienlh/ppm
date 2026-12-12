@@ -2783,6 +2783,8 @@ pub struct VoiceMessageOutput {
     pub convert_ms: u64,
     pub transcribe_ms: u64,
     pub cleanup_ms: u64,
+    /// Where whisper ran: "gpu" or "cpu".
+    pub ran_on: &'static str,
     pub review_before_send: bool,
 }
 
@@ -2792,7 +2794,53 @@ pub struct VoiceMessageError {
     pub message: String,
 }
 
+/// How long the newest voice message took, step by step (TS logs the same as "clean-up ok in X ms (Whisper Y ms)"):
+/// `{whisperMs, cleanupMs, convertMs, totalMs, ranOn, cleaned, at}`. Memory only; `None` until one was read.
+pub fn last_timings() -> Option<Value> {
+    LAST_TIMINGS.lock().unwrap().clone()
+}
+
+static LAST_TIMINGS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+/// One voice message to text (and tidied by Haiku when that is on), with its timings logged and kept for
+/// [`last_timings`]: without them a slow voice message cannot be told apart from a slow Whisper.
 pub async fn process_voice_message(
+    s: &Server,
+    input: VoiceMessageInput,
+) -> Result<VoiceMessageOutput, VoiceMessageError> {
+    let started = Instant::now();
+    let surface = input.surface;
+    let out = process_voice_message_steps(s, input).await?;
+    let total_ms = started.elapsed().as_millis() as u64;
+    let step = if out.cleaned {
+        format!("clean-up ok in {} ms", out.cleanup_ms)
+    } else if out.cleanup_skipped {
+        "no clean-up".to_owned()
+    } else {
+        format!("clean-up failed after {} ms", out.cleanup_ms)
+    };
+    // Times and where Whisper ran only: what was said never goes into the log.
+    log_info!(
+        "voice-message",
+        "{surface}: {step} (Whisper {} ms on {}, convert {} ms, total {total_ms} ms)",
+        out.transcribe_ms,
+        out.ran_on,
+        out.convert_ms
+    );
+    *LAST_TIMINGS.lock().unwrap() = Some(json!({
+        "whisperMs": out.transcribe_ms,
+        "cleanupMs": out.cleanup_ms,
+        "convertMs": out.convert_ms,
+        "totalMs": total_ms,
+        "ranOn": out.ran_on,
+        "cleaned": out.cleaned,
+        "surface": surface,
+        "at": jiff::Timestamp::now().to_string(),
+    }));
+    Ok(out)
+}
+
+async fn process_voice_message_steps(
     s: &Server,
     input: VoiceMessageInput,
 ) -> Result<VoiceMessageOutput, VoiceMessageError> {
@@ -2939,6 +2987,7 @@ pub async fn process_voice_message(
             learned: vec![],
             convert_ms,
             transcribe_ms: transcript.ms,
+            ran_on: transcript.ran_on,
             cleanup_ms: 0,
             review_before_send,
         });
@@ -2964,6 +3013,7 @@ pub async fn process_voice_message(
             learned: vec![],
             convert_ms,
             transcribe_ms: transcript.ms,
+            ran_on: transcript.ran_on,
             cleanup_ms: 0,
             review_before_send,
         });
@@ -3039,6 +3089,7 @@ pub async fn process_voice_message(
                 learned,
                 convert_ms,
                 transcribe_ms: transcript.ms,
+            ran_on: transcript.ran_on,
                 cleanup_ms,
                 review_before_send,
             })
@@ -3063,6 +3114,7 @@ pub async fn process_voice_message(
                 learned: vec![],
                 convert_ms,
                 transcribe_ms: transcript.ms,
+            ran_on: transcript.ran_on,
                 cleanup_ms,
                 review_before_send,
             })
