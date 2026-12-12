@@ -30,7 +30,7 @@ export function ConsoleHostRelayView({ onClose, files, directOrigin }: {
   const escapeRoutes = useMemo(() => ({ directOrigin }), [directOrigin]);
   return (
     <div className="h-full w-full" data-testid="console-host-relay-view">
-      <ConsoleHostViewer url={url} path="relay" settings={settings} embedded={false} onClose={onClose} files={files} escapeRoutes={escapeRoutes} />
+      <ConsoleHostViewer url={url} path="relay" settings={settings} embedded={false} onClose={onClose} files={files} escapeRoutes={escapeRoutes} belowBar />
     </div>
   );
 }

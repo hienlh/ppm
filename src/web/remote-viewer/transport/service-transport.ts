@@ -100,6 +100,8 @@ const PING_MS = 5_000;
 
 export class ServiceTransport {
   private socket: SocketLike | null = null;
+  /** Bumped by every connect() and close(); a connect() that awaited past either stops there. */
+  private connectAttempt = 0;
   private channel: SealedChannel | null = null;
   private th: Bytes | null = null;
   private challenge: ChallengeMsg | null = null;
@@ -146,9 +148,13 @@ export class ServiceTransport {
   }
 
   async connect(): Promise<void> {
+    const attempt = ++this.connectAttempt;
     this.teardown();
     this.setState("connecting");
     const eph = await generateEphemeralKeyPair();
+    // Closed (or connected again) while the key was being made: opening a socket now would leave
+    // one nobody owns, holding a session on the service (a viewer unmounted mid-connect does this).
+    if (attempt !== this.connectAttempt) return;
     const socket = (this.opts.socketFactory ?? ((u) => new WebSocket(u) as unknown as SocketLike))(this.opts.url);
     socket.binaryType = "arraybuffer";
     this.socket = socket;
@@ -554,6 +560,7 @@ export class ServiceTransport {
 
   /** Close for good: no resume ticket survives an explicit close. */
   close(): void {
+    this.connectAttempt++;
     this.ticket = null;
     this.finish("closed", true);
   }

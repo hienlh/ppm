@@ -1,6 +1,7 @@
 // First, so browser logging is running before anything below evaluates — see trace-boot.ts.
 import "./lib/trace-boot.ts";
-import { StrictMode } from "react";
+import { StrictMode, Suspense, lazy } from "react";
+import { isRemoteDesktopWindowAddress } from "./lib/remote-desktop-window-handoff.ts";
 import { createRoot } from "react-dom/client";
 import { App } from "./app.tsx";
 import { setTraceRefResolver } from "./lib/trace-client.ts";
@@ -60,10 +61,16 @@ setTraceRefResolver(() => {
   return tabSessionId(tabs.find((t) => t.id === activeTabId)) ?? null;
 });
 
+// A separate Remote Desktop window (`/?remoteDesktopWindow=1`) gets only the Remote Desktop box,
+// never the app around it (remote-desktop-window-app.tsx says why).
+const RemoteDesktopWindowApp = isRemoteDesktopWindowAddress(location.search)
+  ? lazy(() => import("./components/remote-desktop/remote-desktop-window-app.tsx"))
+  : null;
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <RootErrorBoundary>
-      <App />
+      {RemoteDesktopWindowApp ? <Suspense fallback={null}><RemoteDesktopWindowApp /></Suspense> : <App />}
     </RootErrorBoundary>
   </StrictMode>,
 );
