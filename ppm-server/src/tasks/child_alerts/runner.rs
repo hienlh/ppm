@@ -37,6 +37,10 @@ impl Runner {
 
     /// Records what one lifecycle event says about a chat; nothing is told from here.
     pub(crate) fn on_event(&self, event: &Lifecycle) {
+        // The stream is most of the traffic and says nothing the alerts keep.
+        if matches!(event, Lifecycle::Stream { .. }) {
+            return;
+        }
         let env = &*self.env;
         let now = env.now();
         let mut alerts = self.alerts.lock().unwrap_or_else(|e| e.into_inner());
