@@ -70,7 +70,7 @@
   {
     "name": "card_withdraw",
     "title": "Withdraw cards from Waiting on you",
-    "description": "Only when the user turned on card withdrawal (Settings → Tools → Cards). Withdraws report cards (needs_decision, urgent, done, failed; ids from chats_attention, whole or the first 8 characters) that no longer need the user: a newer card replaced them, or the user says they handled it. In a turn the user started, any project's report cards; in a turn PPM started, only cards you wrote yourself. Never a chat's approval or question card, a rules change or a budget card. At most 5 per turn. Each card says why, and the user can bring it back.",
+    "description": "Only when the user turned on card withdrawal (Settings → Tools → Cards). Withdraws report cards (needs_decision, urgent, done, failed; ids from chats_attention, whole or the first 8 characters) that no longer need the user: a newer card replaced them, or the user says they handled it. In a turn the user started, or one PPM started that the user then wrote in, any project's report cards; otherwise only cards you wrote yourself. Never a chat's approval or question card, a rules change or a budget card. Up to 50 cards a call; at most 20 other chats' cards per turn (the user's next message allows 20 more) and 50 of your own. Each card says why, and the user can bring it back.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -80,7 +80,7 @@
             "type": "string"
           },
           "minItems": 1,
-          "maxItems": 5,
+          "maxItems": 50,
           "description": "The cards' ids."
         },
         "reason": {

@@ -5040,6 +5040,14 @@ impl Turn {
         if self.project=="__assistant__" && !turn_still_running{
             self.server.assistant_provenance.turn_ended(&session_id);
             self.server.task_unattended.flush(&self.server, &session_id, Some(&self.id));
+        } else if self.project=="__assistant__" {
+            // The queued message opens the next turn, so that turn is its sender's: a Telegram message queued behind a
+            // turn PPM started opens a turn the user started. Keeping the finished turn's record here (because the queue
+            // keeps the session running) is what made `card_withdraw` read the user's turn as PPM's.
+            if let Some((next,_))=self.unpaused_at(0) {
+                let (_, text, origin, trace)=self.provenance_input(next);
+                self.server.assistant_provenance.turn_opens_with(&session_id,&text,&origin,trace.as_deref());
+            }
         }
         if let Some(ports)=ports::get().filter(|_|!internal){
             let outcome=if self.cancel_origin.is_some(){Outcome::Stopped}
@@ -5052,6 +5060,16 @@ impl Turn {
                 stop,
             });
         }
+    }
+    /// The session, text, lifecycle origin and trace origin a message is recorded under (`Lifecycle::UserMessage`, the
+    /// Assistant's turn provenance).
+    fn provenance_input(&self,msg:&Value)->(String,String,String,Option<String>){
+        let origin=crate::assistant::full_mode::TurnOrigin::of_message(msg);
+        let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+        let trace_origin=msg["_traceOrigin"].as_str().map(str::to_owned);
+        let lifecycle_origin: String = if trace_origin.is_some(){"ws".into()}else if msg["origin"].as_str()==Some("schedule") && msg["_fromUserSocket"]!=true{"schedule".into()}else{origin.channel().into()};
+        let text=lifecycle_text(msg,&session_id,self.provider.as_str());
+        (session_id,text,lifecycle_origin,trace_origin)
     }
     fn publish_user_message(&self,msg:&Value){
         use crate::assistant::{full_mode::{MessagePriority, TurnOrigin},telegram::ports::{self,Lifecycle}};
@@ -5077,12 +5095,11 @@ impl Turn {
                 crate::tasks::wake_budget::on_user_wrote(&self.server, &[&self.id, &canonical]);
             }
         }
-        let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
-        let trace_origin=msg["_traceOrigin"].as_str().map(str::to_owned);
-        let lifecycle_origin: String = if trace_origin.is_some(){"ws".into()}else if msg["origin"].as_str()==Some("schedule") && msg["_fromUserSocket"]!=true{"schedule".into()}else{origin.channel().into()};
-        let text=lifecycle_text(msg,&session_id,self.provider.as_str());
+        let (session_id,text,lifecycle_origin,trace_origin)=self.provenance_input(msg);
         if self.project=="__assistant__"{
-            self.server.assistant_provenance.note_message_known_assistant(&session_id,&text,&lifecycle_origin,trace_origin.as_deref());
+            // A message queued `later` behind a running turn does not reach it: the user's words count for the turn it opens.
+            let joins=!running || priority!=Some(MessagePriority::Later);
+            self.server.assistant_provenance.note_message_joining(&session_id,&text,&lifecycle_origin,trace_origin.as_deref(),joins);
         }
         if let Some(ports)=ports::get().filter(|_|origin!=TurnOrigin::Internal){
             let _=ports.lifecycle.send(Lifecycle::UserMessage{
@@ -14006,6 +14023,91 @@ async fn assistant_stream_tool_use_taints_notebook_before_slow_or_lagged_broadca
     .await
     .unwrap();
     assert_eq!(tainted_migrated["unverified"], true);
+}
+
+/// 12/12/2026: the user wrote to the PPM Assistant on Telegram while a turn PPM had started (a watch report) was still
+/// running. The message waited in the queue and opened the next turn, but that turn kept the finished turn's record, so
+/// `card_withdraw` answered "PPM started this turn" to the user's own request. The turn a queued message opens is its
+/// sender's; one PPM's own message opens stays PPM's.
+#[cfg(test)]
+#[tokio::test]
+async fn a_telegram_message_queued_behind_a_ppm_turn_opens_a_turn_the_user_started() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path());
+    let sid = "asst-queued-tg";
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute(
+            "INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?1,'claude','Asst','2026-12-01T00:00:00Z')",
+            [sid],
+        )
+        .unwrap();
+    }
+    let (events, _rx) = broadcast::channel(64);
+    let preview: Arc<Mutex<Preview>> = Default::default();
+    let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"idle","pendingApproval":null})));
+    let mut turn = Turn {
+        provider: Provider::Claude,
+        acp: None,
+        claude_warm: None,
+        cancel_origin: None,
+        last_error: None,
+        cards: Default::default(),
+        acks: Default::default(),
+        preview: preview.clone(),
+        project: "__assistant__".into(),
+        server: server.clone(),
+        id: sid.into(),
+        cwd: tmp.path().to_path_buf(),
+        events,
+        state: state.clone(),
+        deleted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        delete_scope: server.chats.begin_scope(),
+        started: true,
+        queue: Default::default(),
+        held_cards: Vec::new(),
+        trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
+            (*server.home).clone(),
+            sid.into(),
+            "claude",
+            server.vault.scrubber.clone(),
+            Box::new(Vec::new),
+        ))),
+        bash_spy_tasks: Default::default(),
+    };
+    let prov = server.assistant_provenance.clone();
+
+    // A watch report opens the turn: PPM's, and nobody but PPM speaks in it.
+    turn.publish_user_message(&json!({"type":"message","content":"[PPM] News","_watchTurn":true}));
+    state.lock().unwrap()["phase"] = json!("streaming");
+    assert!(!prov.turn_started_by_user(sid));
+    assert!(!prov.user_spoke_in_turn(sid));
+
+    // The user's Telegram message arrives `later`: it waits for its own turn and does not join this one.
+    let telegram = json!({"type":"message","clientMessageId":"tg-1","content":"Gỡ hết thẻ cũ đi","priority":"later","_fromTelegram":true});
+    turn.publish_user_message(&telegram);
+    assert!(!prov.user_spoke_in_turn(sid), "a message queued behind the turn is not part of it");
+    turn.queue.push_back((telegram, json!({"id":"tg-1"})));
+
+    // The watch turn ends; the queued Telegram message opens the next turn.
+    turn.emit(json!({"type":"done","resultSubtype":"success"}));
+    let p = prov.provenance(sid, None);
+    assert_eq!(p.started_by, crate::assistant::provenance::StartedBy::UserTelegram);
+    assert!(prov.turn_started_by_user(sid));
+    assert!(prov.user_spoke_in_turn(sid));
+
+    // That turn ends with a watch report queued behind it: the turn it opens is PPM's again.
+    turn.queue.clear();
+    let watch = json!({"type":"message","content":"[PPM] More news","_watchTurn":true});
+    turn.queue.push_back((watch, json!({"id":"w-2"})));
+    turn.emit(json!({"type":"done","resultSubtype":"success"}));
+    assert_eq!(prov.provenance(sid, None).started_by, crate::assistant::provenance::StartedBy::Ppm);
+    assert!(!prov.user_spoke_in_turn(sid));
+
+    // The user writes into that running turn from Telegram (`next`): PPM still opened it, but the user now speaks in it.
+    turn.publish_user_message(&json!({"type":"message","content":"withdraw them all","priority":"next","_fromTelegram":true}));
+    assert_eq!(prov.provenance(sid, None).started_by, crate::assistant::provenance::StartedBy::Ppm);
+    assert!(prov.user_spoke_in_turn(sid));
 }
 
 #[cfg(test)]

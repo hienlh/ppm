@@ -492,7 +492,7 @@
         },
         "supersedes": {
           "type": "string",
-          "description": "Not with digest; only when the user turned on card withdrawal. The id of an earlier card of yours this card replaces (the user asked again, or the question changed), or up to 5 ids separated by commas: they are withdrawn, and each says it was replaced by this one. Only your own open reports; at most 5 withdrawn per turn."
+          "description": "Not with digest; only when the user turned on card withdrawal. The id of an earlier card of yours this card replaces (the user asked again, or the question changed), or up to 5 ids separated by commas: they are withdrawn, and each says it was replaced by this one. Only your own open reports."
         },
         "task": {
           "type": "string",
@@ -532,7 +532,7 @@
   {
     "name": "report_withdraw",
     "title": "Withdraw cards you sent the user",
-    "description": "Only for a project's manager chat. Takes back cards you filed with report_to_assistant that no longer need the user: a newer card replaced them, or the user told you they handled it. Each withdrawn card leaves Waiting on you and says why (and which card replaced it); the user can bring it back. Called with no `cards`, it lists your cards still waiting, with their ids. Only needs_decision, urgent, done and failed reports of your project; never a chat's approval or question card. At most 5 per turn: past that, ask the user on a needs_decision card. Never withdraw a card only because it is old: the user may still mean to answer it.",
+    "description": "Only for a project's manager chat. Takes back cards you filed with report_to_assistant that no longer need the user: a newer card replaced them, or the user told you they handled it. Each withdrawn card leaves Waiting on you and says why (and which card replaced it); the user can bring it back. Called with no `cards`, it lists your cards still waiting, with their ids. Only needs_decision, urgent, done and failed reports of your project; never a chat's approval or question card. Up to 50 cards a call and 50 per turn; when the user chose on one of your needs_decision cards to withdraw more than that, pass that card's id in `approved_by` and every card you name is withdrawn. Never withdraw a card only because it is old: the user may still mean to answer it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -542,7 +542,7 @@
             "type": "string"
           },
           "minItems": 1,
-          "maxItems": 5,
+          "maxItems": 50,
           "description": "Ids of your cards to withdraw (whole ids, or the first 8 characters). Leave out to list your open cards."
         },
         "reason": {
@@ -552,6 +552,10 @@
         "superseded_by": {
           "type": "string",
           "description": "The id of your card that replaces them, when one does."
+        },
+        "approved_by": {
+          "type": "string",
+          "description": "The id of your needs_decision card on which the user chose to withdraw these cards (answered in the last 24 hours). Lifts the per-turn count for this call; only your own cards are still withdrawn."
         }
       },
       "additionalProperties": false
