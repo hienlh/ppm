@@ -1,7 +1,7 @@
 //! Voice replies (TS `src/services/text-to-speech/` and `routes/speech-voice-reply.ts`): an answer read aloud on this
 //! host with sherpa-onnx and Supertonic 3. This part is the engine, its install, the `voice_reply` settings row and
 //! Settings → Voice's routes (status, Install, Remove, Listen), and Listen on a chat's answers (`/voice-replies*`, made
-//! by [`crate::speech::voice_reply`]). A reply is answered when it is whole; the pieces as they are read come with H3.
+//! by [`crate::speech::voice_reply`]), followed piece by piece while it is read (`/voice-replies/stream/{id}`).
 pub(crate) mod catalog;
 pub(crate) mod ffi;
 pub(crate) mod install;
@@ -14,7 +14,7 @@ pub(crate) mod synth;
 use super::err_resp;
 use crate::{api, Server};
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -101,8 +101,21 @@ async fn put_settings(State(s): State<Server>, body: Bytes) -> Response {
         return err_resp(StatusCode::BAD_REQUEST, "expected a JSON object");
     };
     let patch = settings::patch_of(&body);
-    match api::db(s.clone(), move |db| Ok(settings::update(db, &patch)?)).await {
-        Ok(v) => api::ok(v).into_response(),
+    let settles = patch.contains_key("enabled");
+    let saved = api::db(s.clone(), move |db| {
+        let next = settings::update(db, &patch)?;
+        // The switch is also the feature question's answer, as a switch saved in Settings → Tools is.
+        let settled = settles && crate::bootstrap::choices::settle_decided_in_settings(db)?;
+        Ok((next, settled))
+    })
+    .await;
+    match saved {
+        Ok((v, settled)) => {
+            if settled {
+                let _ = s.events.send(json!({"type": "feature-intros:changed", "change": "settings"}).to_string());
+            }
+            api::ok(v).into_response()
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -180,8 +193,10 @@ fn turn_id_ok(id: &str) -> bool {
     (1..=200).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-'))
 }
 
-/// `POST /api/speech/voice-replies/speak { session, text, turnId? }` → `{ entry, keys }`: Listen pressed on an answer.
-/// The reply already made for it is answered at once; otherwise it is read now and answered when stored.
+/// `POST /api/speech/voice-replies/speak { session, text, turnId? }` → `{ entry, keys }` for an answer that already has
+/// its reply, else `{ streamId, keys }` at once: Listen. The reply is then read piece by piece and followed at
+/// `GET /voice-replies/stream/<streamId>`, so the first sentence plays while the rest is still being made; it is stored
+/// under the answer's keys as before.
 async fn post_speak(State(s): State<Server>, body: Bytes) -> Response {
     use crate::speech::voice_reply::{events, index, speak};
     let body = body_object(&body);
@@ -200,15 +215,45 @@ async fn post_speak(State(s): State<Server>, body: Bytes) -> Response {
     if !install::installed(&s.home) {
         return err_resp(StatusCode::CONFLICT, "Voice replies are not installed on this host");
     }
+    // Keyed by the whole answer, as the chat works its key out; only the part that is read is cut.
     let keys = events::keys_of(&text, None, turn_id.as_deref());
-    let job = speak::Job { session_id: session, answer: text, keys: keys.clone(), source: "ws", anchor: None, requested: true };
-    match speak::make(&s, job, Default::default()).await {
-        Ok((entry, _)) => api::ok(json!({"entry": entry, "keys": keys})).into_response(),
-        Err(speak::Failed::NothingToRead) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, "There is nothing in this answer the voice can read"),
-        Err(speak::Failed::NotRead(_)) => {
-            err_resp(StatusCode::SERVICE_UNAVAILABLE, "The answer could not be read aloud (the machine is short of memory, or the speech process failed)")
-        }
+    if let Some(entry) = speak::existing(&s, &session, &keys).await {
+        return api::ok(json!({"entry": entry, "keys": keys})).into_response();
     }
+    // Auto-listen may be reading this very answer, or another device pressed first: one stream.
+    let job = speak::Job { session_id: session, answer: text, keys: keys.clone(), source: "ws", anchor: None, requested: true };
+    let (stream, _) = speak::start(&s, job, Default::default());
+    api::ok(json!({"streamId": stream.id, "keys": keys})).into_response()
+}
+
+/// A stream id as [`crate::speech::voice_reply::stream`] makes them (TS `/^[0-9a-f-]{36}$/`).
+fn stream_id_ok(id: &str) -> bool {
+    id.len() == 36 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+}
+
+/// `GET /api/speech/voice-replies/stream/<id>` → `application/x-ndjson`: every piece read so far, then each new one as it
+/// is read (`{ pcm: base64 16-bit mono, sr }`), then `{ done: entry, keys }` or `{ error, status }`. A client that stops
+/// listening never stops the reading. No idle cut: before the first piece it waits for Haiku and for any reading queued
+/// ahead (up to 90 s each).
+async fn get_stream(UrlPath(id): UrlPath<String>) -> Response {
+    if !stream_id_ok(&id) {
+        return err_resp(StatusCode::NOT_FOUND, "unknown stream");
+    }
+    let rx = crate::speech::voice_reply::stream::follow(&id);
+    let lines = futures_util::stream::unfold(rx, |mut rx| async move {
+        let event = rx.recv().await?;
+        Some((Ok::<_, std::convert::Infallible>(Bytes::from(format!("{}\n", event.line()))), rx))
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
+            // Proxies (a Cloudflare tunnel, nginx) must pass each line on as it comes.
+            (header::CACHE_CONTROL, "no-cache, no-transform"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        axum::body::Body::from_stream(lines),
+    )
+        .into_response()
 }
 
 pub(super) fn routes() -> Router<Server> {
@@ -220,4 +265,56 @@ pub(super) fn routes() -> Router<Server> {
         .route("/api/speech/voice-reply-settings", get(get_settings).put(put_settings))
         .route("/api/speech/voice-replies", get(get_voice_replies))
         .route("/api/speech/voice-replies/speak", post(post_speak))
+        .route("/api/speech/voice-replies/stream/{id}", get(get_stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::speech::voice_reply::stream::{self, Outcome};
+
+    async fn text(r: Response) -> String {
+        String::from_utf8(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reading_is_followed_as_ndjson_lines_and_an_id_of_another_shape_is_404() {
+        assert_eq!(get_stream(UrlPath("../../etc".into())).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get_stream(UrlPath("0000000A-0000-0000-0000-000000000000".into())).await.status(), StatusCode::NOT_FOUND);
+        let (reading, _) = stream::start(&uuid::Uuid::new_v4().to_string(), "text:route", |sink| async move {
+            sink.chunk(vec![1, 0], 24_000);
+            Outcome::Failed { status: 503, message: "The answer could not be read aloud".into() }
+        });
+        reading.wait().await;
+        let r = get_stream(UrlPath(reading.id.clone())).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "application/x-ndjson; charset=utf-8");
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache, no-transform");
+        assert_eq!(r.headers()["x-accel-buffering"], "no");
+        assert_eq!(text(r).await, "{\"pcm\":\"AQA=\",\"sr\":24000}\n{\"error\":\"The answer could not be read aloud\",\"status\":503}\n");
+        // A well-formed id nobody is reading: one line saying so, as TS answers.
+        let gone = get_stream(UrlPath("00000000-0000-0000-0000-000000000000".into())).await;
+        assert_eq!(gone.status(), StatusCode::OK);
+        assert_eq!(text(gone).await, "{\"error\":\"This reply is no longer being read\",\"status\":404}\n");
+    }
+
+    #[tokio::test]
+    async fn saving_the_auto_listen_switch_answers_its_feature_question_and_other_fields_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        let mut events = s.events.subscribe();
+        let intro = |s: Server| async move {
+            api::db(s, |db| crate::bootstrap::choices::read(db, "feature_intros")).await.unwrap()["voice-replies-2026-12"].clone()
+        };
+        assert_eq!(put_settings(State(s.clone()), Bytes::from_static(br#"{"speed":1.1}"#)).await.status(), StatusCode::OK);
+        assert!(intro(s.clone()).await["answer"].is_null(), "only the switch answers it");
+        assert_eq!(put_settings(State(s.clone()), Bytes::from_static(br#"{"enabled":true}"#)).await.status(), StatusCode::OK);
+        let state = intro(s.clone()).await;
+        assert_eq!((state["answer"].as_str(), state["via"].as_str()), (Some("on"), Some("settings")));
+        let mut told = false;
+        while let Ok(e) = events.try_recv() {
+            told |= e.contains("feature-intros:changed");
+        }
+        assert!(told, "browsers are told the question is answered");
+    }
 }

@@ -174,11 +174,14 @@ async fn speak_ended(s: Server, ended: Ended, turn_id: Option<String>, anchor: O
         return;
     }
     let keys = events::keys_of(&ended.answer, f.voice_path.as_deref(), turn_id.as_deref());
-    let job = Job { session_id: f.session_id.clone(), answer: ended.answer.clone(), keys, source: f.source, anchor, requested: false };
-    match speak::make(&s, job, Seams::default()).await {
-        Ok(_) | Err(speak::Failed::NothingToRead) => {}
-        Err(speak::Failed::NotRead(e)) => plog!(Warn, "voice-reply", "", "voice reply failed: {e}"),
+    // Listen was pressed on this answer already: it has its reply, and someone has heard it.
+    if speak::existing(&s, &f.session_id, &keys).await.is_some() {
+        return;
     }
+    let job = Job { session_id: f.session_id.clone(), answer: ended.answer.clone(), keys, source: f.source, anchor, requested: false };
+    // One stream per answer (Listen pressed meanwhile follows this one).
+    let (stream, _) = speak::start(&s, job, Seams::default());
+    stream.wait().await;
 }
 
 pub fn start(server: Server) {
