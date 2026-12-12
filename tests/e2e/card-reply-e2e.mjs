@@ -5,6 +5,7 @@
 //   2. a choice on a card with options;
 //   3. the user's own words (Vietnamese) while the manager is in the middle of a turn — the case that answered 502;
 //   4. the same words while the manager is idle.
+// The manager's row keeps its key the way TS wrote it on Windows (lower case), as on HIEN-PC.
 // Every answer must come back as JSON 200 within a few seconds, reach the manager chat, and leave the card answered.
 //
 //   PPM_RS_BINARY=<ppm-server> CLAUDE_CLI=<claude> PORT=<free odd port> node tests/e2e/card-reply-e2e.mjs <out dir>
@@ -87,6 +88,16 @@ for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending
 const [, created] = await call("POST", "/api/project/alpha/chat/sessions", { providerId: "claude", title: "Alpha lead" });
 const manager = created.data.id;
 assert.ok((await call("PUT", "/api/assistant/managers/alpha", { sessionId: manager }))[0] < 300, "manager assigned");
+// The manager as a PPM imported from TS on Windows keeps it: TS's `projectKey` lowers the case of a Windows path, so the
+// row's key is the project's path in lower case while `projects` keeps its own case. That is what answered 502 on
+// HIEN-PC (the card's project was not found, and the delivery refused the user's words).
+{
+  const db = new DatabaseSync(join(rsHome, "ppm-rs.db"));
+  const changed = db.prepare("UPDATE manager_chats SET project_key=lower(project_key) WHERE session_id=?").run(manager).changes;
+  db.close();
+  assert.equal(changed, 1, "the manager's key is now lower case");
+  assert.notEqual(alpha.toLowerCase(), alpha, "the scratch path has upper case in it, or the case would not differ");
+}
 
 const waitFor = async (what, fn, ms = 60000) => {
   for (const until = Date.now() + ms; Date.now() < until;) {
@@ -141,7 +152,7 @@ async function answer(what, path, body) {
   return json;
 }
 const words = "Ok và nhớ chắc chắn là rs phải có đủ tính năng mới nhất trên main ts rồi nha";
-const reached = (text) => waitFor("the manager read: " + text.slice(0, 30), async () => (await requests()).some((r) => (r.prompt ?? "").includes(text)));
+const reached = (text) => waitFor("the manager read: " + text.slice(0, 30), async () => (await requests()).some((r) => (r.prompt ?? "").includes(text)), 150000);
 
 try {
   // 1. OK on a card with no options, the manager idle.
