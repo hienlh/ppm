@@ -497,6 +497,21 @@ async fn a_claude_native_suggestion_arriving_while_the_next_turn_runs_is_dropped
     assert!(h.svc.current(SID).is_none());
 }
 
+/// The native wait's timer was started under the old id: when it runs out after a rename, the wait it drops is the
+/// new id's, so a stale native suggestion arriving during the next turn finds none and is dropped.
+#[tokio::test]
+async fn a_native_wait_that_runs_out_after_a_rename_is_dropped_under_the_new_id() {
+    let h = harness(native_opts());
+    h.turn("fix it", "Done.", "ws").await;
+    h.svc.on_event(&Lifecycle::Migrated { old_session_id: SID.into(), new_session_id: "s-new".into() }).await;
+    h.svc.native_timed_out(SID);
+    assert_eq!(h.svc.last_skip("s-new"), Some(Skip::Native));
+    h.fake.live.lock().unwrap().running = true;
+    h.svc.native_suggestion("s-new", "stale one");
+    flush().await;
+    assert!(h.svc.current("s-new").is_none());
+}
+
 #[tokio::test]
 async fn a_renamed_chat_keeps_its_suggestion() {
     let h = harness(Opts::default());

@@ -171,6 +171,18 @@ impl Service {
         self.offer(session_id, waiting.turn_id, text, "native");
     }
 
+    /// No native suggestion came within [`NATIVE_WAIT_MS`] of the turn's end in `session_id`, which the chat may have
+    /// been renamed from since: the wait is dropped, and the skip noted, under the id it goes by now.
+    pub(crate) fn native_timed_out(&self, session_id: &str) {
+        let sid = {
+            let mut inner = self.inner.lock().unwrap();
+            let sid = resolve_in(&inner, session_id);
+            inner.awaiting_native.remove(&sid);
+            sid
+        };
+        self.skip(&sid, Skip::Native);
+    }
+
     fn skip(&self, session_id: &str, reason: Skip) {
         self.inner.lock().unwrap().last_skip.insert(session_id.to_owned(), reason);
         log_debug!("suggestions", "session={session_id} no suggestion: {}", reason.as_str());
@@ -268,8 +280,7 @@ impl Service {
             let timer = tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(NATIVE_WAIT_MS as u64)).await;
                 if let Some(me) = me.upgrade() {
-                    me.inner.lock().unwrap().awaiting_native.remove(&key);
-                    me.skip(&key, Skip::Native);
+                    me.native_timed_out(&key);
                 }
             });
             if let Some(old) = self.inner.lock().unwrap().awaiting_native.insert(sid.to_owned(), Waiting { turn_id, timer }) {
