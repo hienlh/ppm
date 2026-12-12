@@ -21,8 +21,7 @@ them; neither logs in.
    starts `publish.yml`; its Linux builds take a while, then its `package` job waits (up to 3 hours) for the darwin
    archives.
 2. On the Mac, in a clone of the repository: `git fetch --tags && scripts/release-darwin.sh v<version> --upload`.
-   It builds both darwin targets at once from a worktree of the tag ("Two machines and build speed" below), checks
-   them, and uploads
+   It builds both darwin targets from a worktree of the tag, checks them, and uploads
    `ppm-rs-darwin-{arm64,x64}.tar.gz` with a `.sha256` each to the tag's release, creating it as a draft if needed
    (`gh` logged in as an account that can push to hienlh/ppm). Without `--upload` it only builds and checks, leaving
    the archives in `dist/release-darwin/<tag>/`.
@@ -149,72 +148,79 @@ the Mac, `/usr/bin/time` of each beta.1 build shows user+sys about equal to wall
 
 What follows from that:
 
-- **Running targets side by side is the big lever.** Each build leaves seven cores idle.
-- **sccache does not help.** It caches dependency units, which are about 80 s of a build, and the persistent target
-  directories already reuse them. It cannot cache `ppm-server`, which changes in every release. It is not used.
+- **sccache does not help.** It caches dependency units, which are 55–90 s of a build, and a kept target directory
+  already reuses them. It cannot cache `ppm-server`, which changes in every release. It is not used.
 - **A faster linker does not help a release build.** With fat LTO, the linker gets one object that rustc has already
   optimised. On the Mac, Xcode's linker (ld-prime) is already the fast one. Not changed.
 - **More `-j` does not help** past the dependencies.
+- **Fat LTO is most of a release build.** The same darwin-arm64 build with `release-fast` (no LTO, 16 codegen units)
+  took 6.6 minutes against 42.6, because code generation then spreads over the codegen units: 1,531 s of CPU in 397 s.
+  Published builds stay fat (anh, 2026-12-09, above); test and hotfix builds do not need to.
+- **Running targets side by side would be the next lever**, since each fat build keeps one core busy. But on this
+  hardware, memory stops it (next section).
 - **Splitting the crate** would let rustc work on several crates at once. A read of the module graph
   (ppm-server/src, 72 modules) found that `assistant`, `chat`, `basic`, `cli` and `database` all use each other, and
   that `storage` and `api` reach upwards into them. What can be split off without breaking those cycles
   (a ~17k-line core, plus media, design, database and system crates) leaves a ~360k-line binary crate. That would
   save an estimated 15–25% for about 5–8 days of work, and almost nothing for an edit to `assistant` or `chat`, where
-  most changes land. Breaking the cycles is weeks of work. Not done; revisit if build time is still the bottleneck
-  after the steps below.
+  most changes land. Breaking the cycles is weeks of work. Not done.
 
 ### Memory decides which machine builds what
 
-| Build | Peak memory |
-|---|---|
-| darwin-arm64, fat LTO, Mac, beta.1 | 5.4 GB max RSS |
-| darwin-x64, fat LTO, Mac, beta.1 | 5.0 GB |
-| linux-x64, fat LTO, cargo-zigbuild on the Mac, beta.1 | 5.8 GB |
-| win32-x64 `release-fast`, natively on HIEN-PC | **14.1 GB private** for the one ppm-server rustc; free commit fell from 15.8 GB to 3.4 GB |
-| linux-x64 fat LTO in Docker on HIEN-PC (7 GB cap) | the rustc reached 6.3 GB during the front end alone; the 8 GB Docker VM went 2.4 GB into swap and the Docker engine stopped answering (every container on the PC unreachable) |
+| Build | Peak memory | Time |
+|---|---|---|
+| darwin-arm64, fat LTO, Mac alone (beta.1 / beta.2) | 5.4 GB max RSS | 36.4 / 42.6 min |
+| darwin-x64, fat LTO, Mac alone (beta.1) | 5.0 GB | 30.9 min |
+| linux-x64, fat LTO, cargo-zigbuild, Mac alone (beta.2) | 6.9 GB | 38.1 min |
+| **darwin-arm64 and darwin-x64 at once**, fat LTO, `-j 4` each, Mac | swap grew from 4.9 to 12.6 GB | **stopped unfinished after 90 min**; one after the other takes 67–73 |
+| darwin-arm64 `release-fast`, Mac, `-j 6` | 6.6 GB | 6.6 min |
+| win32-x64 `release-fast`, natively on HIEN-PC, `-j 8` | **14.1 GB private** for the one ppm-server rustc; free commit fell from 15.8 GB to 3.4 GB | 12.0 min |
+| linux-x64 fat LTO in Docker on HIEN-PC (7 GB cap) | rustc at 6.3 GB in the front end alone; the 8 GB Docker VM went into swap and the Docker engine stopped answering for about an hour | rustc died after ~60 min, no binary |
 
-Windows rustc uses the system allocator instead of jemalloc, and that is the likeliest reason for the 14 GB. HIEN-PC
+The Mac is the shared M1 Pro with 16 GB; two fat-LTO rustc processes plus what else runs there do not fit. Windows
+rustc uses the system allocator instead of jemalloc, which is the likeliest reason for the 14 GB on HIEN-PC. HIEN-PC
 has 32 GB, usually 10–16 GB of it free, and its rule is to start no heavy job below 10 GB free commit.
 
-So:
+So, today:
 
+- **The Mac builds one release target at a time**, darwin-arm64, linux-x64, darwin-x64: about 115 minutes of build
+  with the Mac to itself (beta.2: 127 minutes wall clock, including a 7-minute wait for another chat's build).
+  `release-darwin.sh` keeps both architectures in one run and sequential by default.
 - **No release builds in Docker on HIEN-PC.** Docker Desktop's VM there is 8 GB and is shared with other containers.
 - **A native HIEN-PC build is Windows only**, through `scripts\release-windows.ps1`. It refuses to start below 24 GB
   of free commit, which is the 14 GB peak plus the 10 GB floor. It also runs the build inside a Windows job object
   capped at 18 GB, so a build that grows past the cap fails instead of starving PPM and the chats. In practice that
-  means at night, or with the Docker VM stopped.
-- **The Mac stays the release machine** for darwin-arm64, darwin-x64 and linux-x64. It is limited to two cargo
-  builds at once (16 GB, two fat-LTO builds at about 5.5 GB each).
+  means at night, or with the Docker VM stopped. It is not faster than the Mac's cross-build; it frees the Mac.
+- **What would actually shorten a release** is a second machine with the memory for a fat-LTO link running beside
+  the Mac: the Linux runners of `build.yml` once Actions billing works again (linux-x64 then leaves the Mac, saving
+  about 38 minutes), or anh's 32 GB Mac running `PPM_DARWIN_PARALLEL=1`. Neither was measured here.
 
 ### What changed
 
-- `scripts/release-darwin.sh` builds both darwin architectures **at the same time** (`PPM_DARWIN_PARALLEL=1`, the
-  default; `-j 4` each). Each architecture has its own target directory (`<dir>-arm64`, `<dir>-x64`), because cargo
-  locks a target directory. `PPM_DARWIN_PROFILE=release-fast` gives a quick test build, which `--upload` refuses.
 - `[profile.release-fast]` (no LTO, 16 codegen units) is for test and hotfix builds. It replaces the
   `CARGO_PROFILE_RELEASE_*` variables that the Windows cross-builds used to set. Published builds stay on
   `[profile.release]`.
+- `scripts/release-darwin.sh` takes `PPM_DARWIN_PROFILE=release-fast` for a quick test build, which `--upload`
+  refuses, and `PPM_DARWIN_PARALLEL=1` to build both architectures at once on a Mac with the memory for it (off by
+  default; each architecture now has its own target directory, `<dir>-arm64` and `<dir>-x64`, because cargo locks a
+  target directory).
 - `scripts/release-windows.ps1` builds win32-x64 natively on the Windows PC (`-Setup` installs rustc 1.100.1,
   zig 0.17.1 and cargo-zigbuild 0.24.1 under `D:\ppm-build`, with checksums verified). It builds from a worktree of
   the ref, checks `ppm.exe --version`, and writes `ppm-rs-win32-x64.tar.gz` with its `.sha256`.
 
 ### Before and after
 
-Times in minutes. "Before" is measured: beta.1 on the Mac (2026-12-11), and the Mac's Windows cross-builds of
-12/11–12/12. "After" marked *measured* comes from 2026-12-12. Rows marked *to measure* are estimates until the Mac is
-free after beta.2.
+Times in minutes, all measured (beta.1 on 2026-12-11, everything else on 2026-12-12).
 
 | Step | Before | After |
 |---|---|---|
-| darwin-arm64, fat LTO | 36.4 (Mac, alone; beta.2: 42.6) | together with darwin-x64: *to measure*, estimated ~40 for both |
-| darwin-x64, fat LTO | 30.9 (Mac, after arm64) | (above) |
-| linux-x64, fat LTO, zigbuild | 68.7 (Mac; 38 min of CPU, so it spent half its time waiting; beta.2 with the Mac to itself: 38.1, peak 6.9 GB) | Mac, after the darwin pair or beside one darwin build: *to measure* |
-| web + pack + dry-run | 1.5, then 0.9 again with x64 | unchanged |
-| **Release, wall clock** | **139** (17:01 to 19:20 UTC) | *to measure*, estimated 90–110 |
-| win32-x64 hotfix/test build | Mac cross, no LTO: median 10.4, range 6.2–23.7 over 11 builds (longer runs shared the Mac with other cargo) | HIEN-PC native `release-fast`: **12.0** (*measured*, `-j 8`, 14 GB peak); or the Mac cross as before |
-
-The HIEN-PC native build is **not faster** than the Mac's cross-build (12.0 against 6–10 minutes when the Mac is
-idle). What it does is free a Mac cargo slot, but only when the PC has about 24 GB of free commit.
+| darwin-arm64, fat LTO | 36.4 (beta.1), 42.6 (beta.2) | unchanged: both at once on the 16 GB Mac swapped and was slower |
+| darwin-x64, fat LTO | 30.9 | unchanged |
+| linux-x64, fat LTO, zigbuild | 68.7 (beta.1, half of it waiting for other builds); 38.1 with the Mac to itself | unchanged; does not fit on HIEN-PC |
+| web + pack + dry-run | 2–3 | unchanged |
+| **Release, wall clock** | **139** (beta.1), **127** (beta.2) | ~115 when the Mac is free; shorter only with a second machine that has the memory |
+| Test build of a release target (darwin-arm64) | 42.6 (`--release`, fat LTO) | **6.6** (`release-fast`) |
+| win32-x64 hotfix/test build | Mac cross, same settings by environment: median 10.4, range 6.2–23.7 over 11 builds (the long ones shared the Mac) | unchanged on the Mac; or HIEN-PC native **12.0** (`-j 8`, 14 GB peak), which leaves the Mac free |
 
 ## Testing the pipeline without GitHub
 

@@ -14,12 +14,12 @@
 #
 # Environment: PPM_DARWIN_TARGET_DIR (default ~/.cache/ppm-rs-darwin-target, kept between releases; each architecture
 # builds in <dir>-<arch>), PPM_DARWIN_JOBS (cargo -j per architecture, default 4, at nice 10: the Mac is in use),
-# PPM_DARWIN_PARALLEL (default 1: both architectures build at once; 0 builds them one after the other),
+# PPM_DARWIN_PARALLEL (default 0: one architecture after the other; 1 builds both at once, for a Mac with 32 GB),
 # PPM_DARWIN_PROFILE (default release; release-fast for a test build, refused with --upload),
 # PPM_RELEASE_REPO (default hienlh/ppm).
 #
-# Why both at once: almost all of a build is the one ppm-server crate, whose fat-LTO step runs on one core
-# (docs/release-ci.md, "Where the time goes"), so the two architectures overlap on separate cores.
+# Both at once overlaps two fat-LTO builds that each keep one core busy (docs/release-ci.md, "Where the time goes"),
+# but on the shared 16 GB M1 Pro it swapped up to 12.6 GB and was slower than one after the other, so it is off by default.
 set -euo pipefail
 tag=${1:?usage: scripts/release-darwin.sh <tag> [--upload]}
 upload=
@@ -32,7 +32,7 @@ deployment_target=11.0
 gh_repo=${PPM_RELEASE_REPO:-hienlh/ppm}
 target_dir=${PPM_DARWIN_TARGET_DIR:-$HOME/.cache/ppm-rs-darwin-target}
 jobs=${PPM_DARWIN_JOBS:-4}
-parallel=${PPM_DARWIN_PARALLEL:-1}
+parallel=${PPM_DARWIN_PARALLEL:-0}
 profile=${PPM_DARWIN_PROFILE:-release}
 [ "$profile" = release ] || [ -z "$upload" ] || die "only a [profile.release] build is uploaded (PPM_DARWIN_PROFILE=$profile)"
 repo=$(cd "$(dirname "$0")/.." && pwd)
