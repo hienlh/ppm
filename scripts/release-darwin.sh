@@ -12,9 +12,14 @@
 # with a `.sha256` beside it. The names keep clear of `ppm-<os>-<arch>.tar.gz`, which TS 0.27's binary installs
 # download from a release.
 #
-# Environment: PPM_DARWIN_TARGET_DIR (default ~/.cache/ppm-rs-darwin-target, kept between releases),
-# PPM_DARWIN_JOBS (cargo -j, default 6 of the M1 Max's 10 cores, at nice 10: the Mac is in use),
+# Environment: PPM_DARWIN_TARGET_DIR (default ~/.cache/ppm-rs-darwin-target, kept between releases; each architecture
+# builds in <dir>-<arch>), PPM_DARWIN_JOBS (cargo -j per architecture, default 4, at nice 10: the Mac is in use),
+# PPM_DARWIN_PARALLEL (default 1: both architectures build at once; 0 builds them one after the other),
+# PPM_DARWIN_PROFILE (default release; release-fast for a test build, refused with --upload),
 # PPM_RELEASE_REPO (default hienlh/ppm).
+#
+# Why both at once: almost all of a build is the one ppm-server crate, whose fat-LTO step runs on one core
+# (docs/release-ci.md, "Where the time goes"), so the two architectures overlap on separate cores.
 set -euo pipefail
 tag=${1:?usage: scripts/release-darwin.sh <tag> [--upload]}
 upload=
@@ -26,7 +31,10 @@ toolchain=1.100.1
 deployment_target=11.0
 gh_repo=${PPM_RELEASE_REPO:-hienlh/ppm}
 target_dir=${PPM_DARWIN_TARGET_DIR:-$HOME/.cache/ppm-rs-darwin-target}
-jobs=${PPM_DARWIN_JOBS:-6}
+jobs=${PPM_DARWIN_JOBS:-4}
+parallel=${PPM_DARWIN_PARALLEL:-1}
+profile=${PPM_DARWIN_PROFILE:-release}
+[ "$profile" = release ] || [ -z "$upload" ] || die "only a [profile.release] build is uploaded (PPM_DARWIN_PROFILE=$profile)"
 repo=$(cd "$(dirname "$0")/.." && pwd)
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 
@@ -52,16 +60,39 @@ version=$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\(.*\)"$/\1/p' "$src/ppm-s
 [ "$tag" = "v$version" ] || die "$tag does not name ppm-server/Cargo.toml's version $version"
 
 out=$repo/dist/release-darwin/$tag
+[ "$profile" = release ] || out=$out-$profile
 rm -rf "$out"
 mkdir -p "$out"
-for arch in arm64 x64; do
-    case $arch in arm64) triple=aarch64-apple-darwin; lipo_arch=arm64 ;; x64) triple=x86_64-apple-darwin; lipo_arch=x86_64 ;; esac
-    echo "== darwin-$arch ($triple, fat LTO, -j $jobs)"
+triple_of() { case $1 in arm64) echo aarch64-apple-darwin ;; x64) echo x86_64-apple-darwin ;; esac; }
+
+# Builds one architecture into its own target directory (two cargo runs cannot share one: cargo locks it).
+build_arch() {
+    local arch=$1 triple started
+    triple=$(triple_of "$arch")
+    echo "== darwin-$arch ($triple, $profile, -j $jobs) $(date -u +%FT%TZ)"
     started=$(date +%s)
-    (cd "$src" && MACOSX_DEPLOYMENT_TARGET=$deployment_target CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$target_dir \
-        nice -n 10 cargo "+$toolchain" build --locked --release -j "$jobs" -p ppm-server -p ppm-walk --target "$triple")
-    echo "   built in $(( $(date +%s) - started ))s"
-    built=$target_dir/$triple/release
+    (cd "$src" && MACOSX_DEPLOYMENT_TARGET=$deployment_target CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$target_dir-$arch \
+        nice -n 10 cargo "+$toolchain" build --locked --profile "$profile" -j "$jobs" -p ppm-server -p ppm-walk --target "$triple")
+    echo "   darwin-$arch built in $(( $(date +%s) - started ))s"
+}
+
+if [ "$parallel" = 1 ]; then
+    build_arch arm64 >"$work/build-arm64.log" 2>&1 & arm_pid=$!
+    build_arch x64 >"$work/build-x64.log" 2>&1 & x64_pid=$!
+    arm_rc=0; x64_rc=0
+    wait "$arm_pid" || arm_rc=$?
+    wait "$x64_pid" || x64_rc=$?
+    for arch in arm64 x64; do tail -n 3 "$work/build-$arch.log"; done
+    [ $arm_rc -eq 0 ] || { cat "$work/build-arm64.log" >&2; die "darwin-arm64 failed"; }
+    [ $x64_rc -eq 0 ] || { cat "$work/build-x64.log" >&2; die "darwin-x64 failed"; }
+else
+    build_arch arm64
+    build_arch x64
+fi
+
+for arch in arm64 x64; do
+    case $arch in arm64) lipo_arch=arm64 ;; x64) lipo_arch=x86_64 ;; esac
+    built=$target_dir-$arch/$(triple_of "$arch")/$profile
     stage=$work/stage-$arch
     mkdir -p "$stage"
     cp "$built/ppm-server" "$stage/ppm"
@@ -86,7 +117,6 @@ for arch in arm64 x64; do
     (cd "$out" && shasum -a 256 "$name" >"$name.sha256")
     ls -l "$stage" "$out/$name"
 done
-
 if [ -z "$upload" ]; then
     echo "Built $version for darwin-arm64 and darwin-x64 in $out. Nothing was uploaded (add --upload)."
     exit 0
