@@ -46,6 +46,8 @@ mod settings_changes;
 pub(crate) mod settings_catalog;
 #[allow(dead_code)]
 pub(crate) mod settings_entries;
+pub(crate) mod settings_collab;
+pub(crate) mod settings_approval_rules;
 #[allow(dead_code)]
 pub(crate) mod settings_refused;
 #[allow(dead_code)]

@@ -49,10 +49,10 @@ const KEPT_WHEN_UNNAMED: [&str; 15] = [
 fn row(db: &Connection, key: &str) -> Value {
     crate::notifications::read(db, key).unwrap_or(Value::Null)
 }
-fn ai(db: &Connection) -> Value {
+pub(super) fn ai(db: &Connection) -> Value {
     crate::chat::prepare::config(db).unwrap_or(Value::Null)
 }
-fn put(path: &str, body: Value) -> WriteCall {
+pub(super) fn put(path: &str, body: Value) -> WriteCall {
     WriteCall { method: "PUT", path: path.into(), body }
 }
 fn lowered(before: &Value, after: &Value) -> bool {
@@ -72,7 +72,7 @@ fn provider_name(id: &str) -> String {
     }
 }
 
-struct Base {
+pub(super) struct Base {
     key: String,
     category: &'static str,
     label: String,
@@ -80,13 +80,13 @@ struct Base {
     spec: Spec,
 }
 impl Base {
-    fn direct(key: impl Into<String>, category: &'static str, label: impl Into<String>, spec: Spec) -> Self {
+    pub(super) fn direct(key: impl Into<String>, category: &'static str, label: impl Into<String>, spec: Spec) -> Self {
         Self { key: key.into(), category, label: label.into(), tier: Tier::Direct, spec }
     }
-    fn card(key: impl Into<String>, category: &'static str, label: impl Into<String>, spec: Spec) -> Self {
+    pub(super) fn card(key: impl Into<String>, category: &'static str, label: impl Into<String>, spec: Spec) -> Self {
         Self { tier: Tier::Card, ..Self::direct(key, category, label, spec) }
     }
-    fn with(self, read: impl Fn(&Connection) -> Value + Send + Sync + 'static, write: impl Fn(&Connection, &Value) -> WriteCall + Send + Sync + 'static) -> Entry {
+    pub(super) fn with(self, read: impl Fn(&Connection) -> Value + Send + Sync + 'static, write: impl Fn(&Connection, &Value) -> WriteCall + Send + Sync + 'static) -> Entry {
         Entry {
             key: self.key, category: self.category, label: self.label, tier: self.tier, card_reason: None, card_when: None, card_when_text: None, spec: self.spec,
             read: Box::new(read), write: Box::new(write), expand: None, validate: None, warn: None, note: None,
@@ -94,7 +94,7 @@ impl Base {
     }
 }
 impl Entry {
-    fn reason(mut self, why: &'static str) -> Self {
+    pub(super) fn reason(mut self, why: &'static str) -> Self {
         self.card_reason = Some(why);
         self
     }
@@ -102,12 +102,12 @@ impl Entry {
         self.warn = Some(f);
         self
     }
-    fn noted(mut self, note: &'static str) -> Self {
+    pub(super) fn noted(mut self, note: &'static str) -> Self {
         self.note = Some(note);
         self
     }
-    fn when(mut self, f: fn(&Value, &Value) -> bool, text: &'static str) -> Self {
-        self.card_when = Some(f);
+    pub(super) fn when(mut self, f: impl Fn(&Value, &Value) -> bool + Send + Sync + 'static, text: &'static str) -> Self {
+        self.card_when = Some(std::sync::Arc::new(f));
         self.card_when_text = Some(text);
         self
     }
@@ -731,6 +731,8 @@ pub fn all_settings(db: &Connection) -> Vec<Entry> {
     let mut out = core();
     out.extend(voice_word_rows(db));
     out.extend(ai_rows(db));
+    out.extend(super::settings_collab::collab_rows(db));
+    out.extend(super::settings_approval_rules::approval_rule_rows(db));
     out
 }
 

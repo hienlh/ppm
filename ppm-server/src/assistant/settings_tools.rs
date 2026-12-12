@@ -49,6 +49,13 @@ fn allowed(entry: &Entry) -> Value {
             }
             json!({"wholeNumber": w})
         }
+        Spec::OptionalInt { min, max, unit, unset } => {
+            let mut w = json!({"min":min,"max":max});
+            if let Some(u) = unit {
+                w["unit"] = json!(u);
+            }
+            json!({"wholeNumber": w, "orNull": unset})
+        }
         Spec::Text { max_length, multiline } => json!({"text":{"maxLength":max_length,"multiline":multiline}}),
         Spec::StringList { max_items, .. } => json!({"listOfStrings":{"maxItems":max_items}}),
         Spec::IdList { max_items } => json!({"listOfIds":{"maxItems":max_items}}),

@@ -353,15 +353,23 @@ fn apply_changes(
                 continue;
             }
             "session_collab" => {
+                // The two maps are stored whole here (a `null` drops one number); the plain merge below keeps keys.
+                for name in ["projectPairLimits", "pairLimits"] {
+                    if let Some(patch) = item.as_object_mut().and_then(|o| o.remove(name)) {
+                        let whole = crate::collab::pair_limit::patch_overrides(name, &value["session_collab"][name], &patch)
+                            .map_err(api::bad)?;
+                        value["session_collab"][name] = whole;
+                    }
+                }
                 for (k, v) in item
                     .as_object_mut()
                     .ok_or_else(|| api::bad("session_collab must be an object"))?
                 {
-                    if k == "askBeforeCreate" {
+                    if k == "askBeforeCreate" || k == "pairLimitOn" {
                         if !v.is_boolean() {
-                            return Err(api::bad(
-                                "session_collab.askBeforeCreate must be a boolean",
-                            ));
+                            return Err(api::bad(format!(
+                                "session_collab.{k} must be a boolean",
+                            )));
                         }
                         continue;
                     }
@@ -600,6 +608,21 @@ fn config_for_prepare(db: &mut rusqlite::Connection) -> Result<Value, api::Failu
 
 #[cfg(test)]
 mod tests {
+    /// The pair-limit maps are stored whole: a number is added or changed, `null` drops it, a bad one refuses the save.
+    #[test]
+    fn session_collab_pair_limits_are_checked_and_stored_whole() {
+        let mut value = json!({"session_collab":{"maxAutoMessagesPerPair":20,"projectPairLimits":{"web":5,"api":7}}});
+        let patch = |v: Value| v.as_object().unwrap().clone();
+        super::apply_changes(&mut value, patch(json!({"session_collab":{"pairLimitOn":false,"projectPairLimits":{"web":null,"new":3},"pairLimits":{"b|a":0}}}))).unwrap();
+        assert_eq!(value["session_collab"]["pairLimitOn"], json!(false));
+        assert_eq!(value["session_collab"]["projectPairLimits"], json!({"api":7,"new":3}));
+        assert_eq!(value["session_collab"]["pairLimits"], json!({"a|b":0}));
+        assert_eq!(value["session_collab"]["maxAutoMessagesPerPair"], json!(20));
+        for bad in [json!({"pairLimitOn":"no"}), json!({"pairLimits":{"solo":1}}), json!({"projectPairLimits":{"web":"9"}})] {
+            assert!(super::apply_changes(&mut value.clone(), patch(json!({"session_collab": bad.clone()}))).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
 
     #[test]
