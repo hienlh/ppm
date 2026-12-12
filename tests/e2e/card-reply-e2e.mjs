@@ -24,7 +24,8 @@ const port = Number(need("PORT"));
 assert.ok(port % 2 === 1 && ![3210, 8080, 8081, 8291, 3291].includes(port), "an odd scratch port");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
-const home = join(out, "home"), rsHome = join(out, "rust"), bin = join(out, "bin"), alpha = join(out, "alpha");
+// The folder is not named after the project: a name guessed from the folder must not stand in for the project's own.
+const home = join(out, "home"), rsHome = join(out, "rust"), bin = join(out, "bin"), alpha = join(out, "Alpha-Repo");
 for (const d of [home, rsHome, bin, alpha]) mkdirSync(d, { recursive: true });
 writeFileSync(join(alpha, "README.md"), "# Alpha\n");
 const git = (...args) => execFileSync("git", ["-c", "user.email=e2e@example.invalid", "-c", "user.name=e2e", ...args], { cwd: alpha, stdio: "pipe" });
