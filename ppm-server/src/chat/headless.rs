@@ -233,7 +233,8 @@ pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
     Ok(json!({"sessionId":session,"queued":queued}))
 }
 
-#[cfg(test)]
+// The fake CLI these tests drive is a shell script, so they run only where one can be executed.
+#[cfg(all(test, unix))]
 #[path = "headless_busy_tests.rs"]
 mod busy_tests;
 

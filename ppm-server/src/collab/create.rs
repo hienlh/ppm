@@ -1045,6 +1045,7 @@ mod tests {
 
     /// ppm/76: TS `nameInProvider` gives a Codex child's title to codex itself (`provider.setThreadName`, `thread/name/set`
     /// on the app-server holding the thread). A fake app-server records what it is asked.
+    #[cfg(unix)] // the fake app-server is a shell script
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn create_session_names_a_codex_thread_with_thread_name_set() {
         use std::os::unix::fs::PermissionsExt;
@@ -1113,6 +1114,7 @@ mod tests {
     /// ppm/82: RS opens a Codex app-server per turn, so a name that reaches a chat between turns (its turn was short and
     /// ended first) used to be lost with one WARN. It is kept in the chat and sent at the start of the next turn, after
     /// `thread/resume`.
+    #[cfg(unix)] // the fake app-server is a shell script
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_name_given_between_turns_reaches_codex_when_the_next_turn_starts() {
         use std::os::unix::fs::PermissionsExt;
