@@ -1503,6 +1503,8 @@ pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) ->
             return Err(upgrade_refusal(exe.as_deref(), &package, &new_version));
         };
         upgrade_npm_install(&install, &exe, &package, &new_version).await?;
+        // A release installed over a dev build leaves the dev channel: its record and laid-out builds are stale.
+        super::dev_build::leave_dev_channel(home);
         return Ok(new_version);
     }
     // The platform package's metadata names its tarball and the tarball's integrity.

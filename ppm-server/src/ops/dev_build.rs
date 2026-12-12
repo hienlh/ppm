@@ -321,39 +321,39 @@ fn resolve_target(env: &DevEnv) -> Result<Target, String> {
     Ok(Target { install, exe, pkg_dir })
 }
 
-/// One dev-channel command at a time per PPM folder; a lock left by a process that died is taken over.
-struct Lock(PathBuf);
+/// One dev-channel command at a time per PPM folder: an OS lock on `dev-builds/.lock`, held for as long as the command
+/// runs. The OS releases it when the process ends, however it ends, so no lock is ever left behind to take over; and
+/// the file is never deleted, because a command that deleted it would let the next one lock a new file beside one still
+/// held. The pid written into it only names the holder in the refusal.
+struct Lock(#[allow(dead_code)] fs::File);
 
 impl Lock {
     fn take(home: &Path) -> Result<Lock, String> {
         let dir = home.join(DEV_BUILDS_DIR);
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let path = dir.join(LOCK_FILE);
-        for _ in 0..2 {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(Lock(path));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
-                    if let Some(pid) = holder.filter(|&p| p != std::process::id()) {
-                        if crate::platform::ProcessId::from_u32(pid).is_some_and(crate::platform::pid_is_alive) {
-                            return Err(format!("another dev-channel command is running (pid {pid}). Wait for it to finish."));
-                        }
-                    }
-                    let _ = fs::remove_file(&path);
-                }
-                Err(e) => return Err(format!("cannot take {}: {e}", path.display())),
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {
+                let mut f = &file;
+                let _ = file.set_len(0).and_then(|()| write!(f, "{}", std::process::id()));
+                Ok(Lock(file))
             }
+            Err(fs::TryLockError::WouldBlock) => {
+                let holder = fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
+                Err(format!(
+                    "another dev-channel command is running{}. Wait for it to finish.",
+                    holder.map(|p| format!(" (pid {p})")).unwrap_or_default()
+                ))
+            }
+            Err(fs::TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", path.display())),
         }
-        Err(format!("cannot take {}", path.display()))
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -369,6 +369,15 @@ pub fn prune_dev_builds(home: &Path, keep: usize) {
     for (_, path) in builds.into_iter().skip(keep) {
         let _ = fs::remove_dir_all(&path);
     }
+}
+
+/// A release was installed by the ordinary upgrade (`apply_binary_upgrade`): drop the dev channel's record and builds,
+/// which would otherwise name a release to roll back to long after there is no dev build to leave.
+pub fn leave_dev_channel(home: &Path) {
+    if let Err(e) = clear_dev_channel_state(home) {
+        log_warn!("upgrade", "{e}");
+    }
+    prune_dev_builds(home, 0);
 }
 
 /// `SCHEMA_VERSION` in the checkout's `ppm-server/src/storage.rs`, without building it.
@@ -558,14 +567,21 @@ fn build_and_install(checkout_arg: &Path, target: &Target, env: &mut DevEnv) -> 
     }
 
     (env.say)(&format!("  Installing into {}…", target.pkg_dir.display()));
-    if let Err(e) = swap_in(&payload, target) {
+    if let Err(SwapFailed { error, left }) = swap_in(&payload, target) {
+        if let Some(left) = left {
+            // The install is no longer the release: the record stays, so `--rollback` knows what to reinstall.
+            return Err(format!(
+                "install failed: {error}; and {left}. The installed PPM is not as it was: reinstall the release with \
+                 `ppm upgrade --rollback {installed_version}`."
+            ));
+        }
         // The swap has put every `.old` back; only then is the record put back as it was.
         let restored = match &prior {
             Some(p) => write_dev_channel_state(&env.home, p),
             None => clear_dev_channel_state(&env.home),
         };
         let restored = restored.err().map(|r| format!(" ({r})")).unwrap_or_default();
-        return Err(format!("install failed: {e}. The installed PPM (v{installed_version}) was left as it was.{restored}"));
+        return Err(format!("install failed: {error}. The installed PPM (v{installed_version}) was left as it was.{restored}"));
     }
     let marker = serde_json::to_vec_pretty(&build).map_err(|e| e.to_string())?;
     write_synced(&target.pkg_dir.join(DEV_BUILD_FILE), &[marker.as_slice(), b"\n"].concat())
@@ -579,17 +595,29 @@ fn build_and_install(checkout_arg: &Path, target: &Target, env: &mut DevEnv) -> 
 
 /// `app/` first, set aside as `app.old` and put back if the binary and web swap then fails; that swap restores its
 /// own `.old` files before it returns an error.
-fn swap_in(payload: &Path, target: &Target) -> Result<(), String> {
+fn swap_in(payload: &Path, target: &Target) -> Result<(), SwapFailed> {
     let app = AppSwap::stage(&payload.join("app"), &target.pkg_dir)?;
     match swap_binary_and_web(payload, &target.exe, &target.pkg_dir.join("web")) {
         Ok(()) => {
             app.commit();
             Ok(())
         }
-        Err(e) => {
-            app.restore();
-            Err(e)
-        }
+        Err(e) => match app.restore() {
+            Ok(()) => Err(SwapFailed { error: e, left: None }),
+            Err(left) => Err(SwapFailed { error: e, left: Some(left) }),
+        },
+    }
+}
+
+/// Why the swap failed, and what it could not put back (none when the install is as it was).
+struct SwapFailed {
+    error: String,
+    left: Option<String>,
+}
+
+impl From<String> for SwapFailed {
+    fn from(error: String) -> Self {
+        SwapFailed { error, left: None }
     }
 }
 
@@ -599,20 +627,23 @@ struct AppSwap {
 }
 
 impl AppSwap {
-    fn stage(src: &Path, pkg_dir: &Path) -> Result<AppSwap, String> {
+    fn stage(src: &Path, pkg_dir: &Path) -> Result<AppSwap, SwapFailed> {
         let live = pkg_dir.join("app");
         let stage = pkg_dir.join(format!(".ppm-dev-app-stage-{}", &uuid::Uuid::new_v4().to_string()[..8]));
         let staged = copy_tree(src, &stage).map_err(|e| format!("could not stage app/: {e}"));
         if let Err(e) = staged {
             let _ = fs::remove_dir_all(&stage);
-            return Err(e);
+            return Err(e.into());
         }
         let old_path = pkg_dir.join("app.old");
-        remove_path_any_checked(&old_path)?;
+        if let Err(e) = remove_path_any_checked(&old_path) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(e.into());
+        }
         let old = if fs::symlink_metadata(&live).is_ok() {
             if let Err(e) = fs::rename(&live, &old_path) {
                 let _ = fs::remove_dir_all(&stage);
-                return Err(format!("could not set app/ aside: {e}"));
+                return Err(format!("could not set app/ aside: {e}").into());
             }
             Some(old_path)
         } else {
@@ -621,9 +652,14 @@ impl AppSwap {
         if let Err(e) = fs::rename(&stage, &live) {
             let _ = fs::remove_dir_all(&stage);
             if let Some(old) = &old {
-                let _ = fs::rename(old, &live);
+                if let Err(back) = fs::rename(old, &live) {
+                    return Err(SwapFailed {
+                        error: format!("could not put the new app/ in place: {e}"),
+                        left: Some(format!("app/ could not be put back: the previous one is still at {} ({back})", old.display())),
+                    });
+                }
             }
-            return Err(format!("could not put the new app/ in place: {e}"));
+            return Err(format!("could not put the new app/ in place: {e}").into());
         }
         Ok(AppSwap { live, old })
     }
@@ -634,11 +670,18 @@ impl AppSwap {
         }
     }
 
-    fn restore(self) {
-        let _ = fs::remove_dir_all(&self.live);
-        if let Some(old) = &self.old {
-            let _ = fs::rename(old, &self.live);
-        }
+    /// Puts the previous `app/` back; an error names what is left where, since the install is then not as it was.
+    fn restore(self) -> Result<(), String> {
+        let removed = match fs::remove_dir_all(&self.live) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        let Some(old) = &self.old else {
+            return removed.map_err(|e| format!("the new app/ could not be removed from {}: {e}", self.live.display()));
+        };
+        removed
+            .and_then(|()| fs::rename(old, &self.live))
+            .map_err(|e| format!("app/ could not be put back: the previous one is still at {} ({e})", old.display()))
     }
 }
 
@@ -1017,6 +1060,29 @@ mod tests {
     }
 
     #[test]
+    fn an_app_folder_that_cannot_be_put_back_is_named_never_reported_as_left_as_it_was() {
+        let m = machine("0.28.0");
+        let src = m.root.join("new-app");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("host.js"), b"new").unwrap();
+        let swap = AppSwap::stage(&src, &m.pkg_dir).ok().unwrap();
+        assert_eq!(fs::read(m.pkg_dir.join("app/host.js")).unwrap(), b"new");
+        // Something removed the set-aside copy before it could go back.
+        fs::remove_dir_all(m.pkg_dir.join("app.old")).unwrap();
+        let err = swap.restore().unwrap_err();
+        assert!(err.contains("app/ could not be put back"), "{err}");
+
+        // A restore that works leaves the old app/ in place and nothing beside it.
+        fs::create_dir_all(m.pkg_dir.join("app")).unwrap();
+        fs::write(m.pkg_dir.join("app/marker"), b"previous").unwrap();
+        let swap = AppSwap::stage(&src, &m.pkg_dir).ok().unwrap();
+        assert!(!m.pkg_dir.join("app/marker").exists());
+        swap.restore().unwrap();
+        assert_eq!(fs::read(m.pkg_dir.join("app/marker")).unwrap(), b"previous");
+        assert!(!m.pkg_dir.join("app.old").exists());
+    }
+
+    #[test]
     fn a_later_dev_build_keeps_the_first_release_and_says_when_its_schema_is_behind() {
         let m = machine("0.28.0");
         install(&m, &mut Fake::new()).unwrap();
@@ -1103,17 +1169,97 @@ mod tests {
     }
 
     #[test]
-    fn a_live_lock_refuses_and_a_dead_one_is_taken_over() {
+    fn a_lock_held_with_no_pid_written_yet_still_refuses_and_is_never_deleted() {
+        // The race the first lock lost: a command that has just created the lock file but not yet written its pid.
+        // Read as "left by a dead process", it was deleted and taken, so two commands ran at once.
         let m = machine("0.28.0");
-        fs::create_dir_all(m.home.join(DEV_BUILDS_DIR)).unwrap();
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        fs::write(m.home.join(DEV_BUILDS_DIR).join(LOCK_FILE), child.id().to_string()).unwrap();
-        let err = install(&m, &mut Fake::new()).unwrap_err();
-        let _ = child.kill();
+        let first = Lock::take(&m.home).unwrap();
+        let path = m.home.join(DEV_BUILDS_DIR).join(LOCK_FILE);
+        fs::write(&path, b"").unwrap();
+        let err = Lock::take(&m.home).err().expect("a held lock must refuse");
+        assert_eq!(err, "another dev-channel command is running. Wait for it to finish.");
+        assert!(install(&m, &mut Fake::new()).unwrap_err().contains("another dev-channel command is running"));
+        assert!(path.exists(), "a refused command must not delete the holder's lock");
+        drop(first);
+        assert!(path.exists(), "the file stays; only the OS lock goes");
+        drop(Lock::take(&m.home).unwrap());
+    }
+
+    #[test]
+    fn commands_racing_for_the_lock_never_hold_it_together() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        let m = machine("0.28.0");
+        let home = Arc::new(m.home.clone());
+        let (active, won, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let start = Arc::new(Barrier::new(16));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let (home, active, won, most, start) = (home.clone(), active.clone(), won.clone(), most.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..20 {
+                        if let Ok(lock) = Lock::take(&home) {
+                            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            won.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            drop(lock);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1, "two commands held the lock at once");
+        assert!(won.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_held_by_another_process_refuses_until_it_exits_and_a_stale_file_is_taken() {
+        let m = machine("0.28.0");
+        let path = m.home.join(DEV_BUILDS_DIR).join(LOCK_FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A file left by a process that died holds no OS lock: it is simply taken.
+        fs::write(&path, b"999999").unwrap();
+        drop(Lock::take(&m.home).unwrap());
+        // util-linux `flock` takes the same flock(2) lock `File::try_lock` does. It forks `sleep`, which inherits the
+        // lock, so the whole group is killed below.
+        use std::os::unix::process::CommandExt as _;
+        let Ok(mut child) = std::process::Command::new("flock").arg(&path).args(["sleep", "30"]).process_group(0).spawn() else {
+            return;
+        };
+        let held = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Lock::take(&m.home).is_err()
+        });
+        assert!(held, "flock never took the lock");
+        assert!(install(&m, &mut Fake::new()).unwrap_err().contains("another dev-channel command is running"));
+        let group = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         let _ = child.wait();
-        assert!(err.contains("another dev-channel command is running"), "{err}");
+        let free = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Lock::take(&m.home).is_ok()
+        });
+        assert!(free, "the lock outlived the process holding it");
         install(&m, &mut Fake::new()).unwrap();
-        assert!(!m.home.join(DEV_BUILDS_DIR).join(LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn a_release_upgrade_leaves_the_dev_channel() {
+        let m = machine("0.28.0");
+        install(&m, &mut Fake::new()).unwrap();
+        assert!(m.home.join(DEV_CHANNEL_STATE_FILE).exists());
+        leave_dev_channel(&m.home);
+        assert!(read_dev_channel_state(&m.home).is_none());
+        let left: Vec<_> = fs::read_dir(m.home.join(DEV_BUILDS_DIR)).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.iter().all(|n| !n.to_string_lossy().starts_with(BUILD_PREFIX)), "{left:?}");
+        leave_dev_channel(&m.home); // nothing to drop is not an error
     }
 
     #[test]
