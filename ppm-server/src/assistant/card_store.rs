@@ -685,6 +685,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// TS b9e6b0a36 (a): a restart settles the copies of requests that died with it, but a deferred card (a script
+    /// schedule allowed only in PPM) outlives it, so its copy stays open.
+    #[test]
+    fn a_restart_keeps_a_deferred_cards_copy_open() {
+        let mut db = memory_db();
+        for (id, payload) in [
+            ("deferred", json!({"requestId":"deferred-1","answerInPpm":"review_in_ppm"})),
+            ("provider", json!({"requestId":"r1"})),
+        ] {
+            db.execute(
+                "INSERT INTO assistant_cards(id,kind,session_id,title,body,payload_json,status,wake,created_at,updated_at) VALUES(?1,'approval','s1','Card','',?2,'open','none',1,1)",
+                params![id, payload.to_string()],
+            )
+            .unwrap();
+        }
+        let swept = sweep_gone_request_cards(&mut db, 10, |_| None).unwrap();
+        let ids: Vec<&str> = swept.iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(ids, vec!["provider"]);
+        assert_eq!(read(&db, "deferred").unwrap().unwrap()["status"], "open");
+        assert_eq!(read(&db, "provider").unwrap().unwrap()["status"], "gone");
+    }
+
     /// Request id → how many of its next `answer_open_request_card` writes fail as SQLite `database is locked`.
     pub(crate) static FAIL_REQUEST_CARD_WRITES: std::sync::Mutex<Option<std::collections::HashMap<String, u32>>> =
         std::sync::Mutex::new(None);

@@ -1559,6 +1559,41 @@ mod tests {
         assert_eq!(stale_ok.card["answer"]["note"], "No longer waiting");
     }
 
+    /// TS b9e6b0a36 (e): a text reply to a deferred card's copy (a script schedule allowed only in PPM) reaches the chat
+    /// and leaves the card waiting; the same reply answers an ordinary approval's copy.
+    #[tokio::test]
+    async fn a_text_reply_to_a_deferred_card_forwards_the_words_and_leaves_it_waiting() {
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(1000)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: Vec::new() })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let (deferred, ordinary) = ("00000000-0000-4000-8000-000000007791", "00000000-0000-4000-8000-000000007792");
+        for (cid, payload) in [
+            (deferred, json!({"requestId":"deferred-1","answerInPpm":"review_in_ppm"})),
+            (ordinary, json!({"requestId":"r1","deciding":{"complete":true}})),
+        ] {
+            rig.db.lock().unwrap().execute(
+                "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) \
+                 VALUES(?1, 'approval', '/p', 's1', 'Create the script schedule', '', 'open', ?2, 100, 100)",
+                rusqlite::params![cid, payload.to_string()],
+            ).unwrap();
+        }
+        let sent = reply_to_card(deferred, &json!({"text":"only on weekdays, please"}), Actor::ppm(), &rig, &rig, &rig).await;
+        assert!(sent.is_ok(), "{}", sent_json(sent));
+        assert_eq!(read(&rig.db.lock().unwrap(), deferred).unwrap().unwrap()["status"], "open", "the deferred card still waits");
+        let calls = rig.forwards.lock().unwrap().calls.clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["text"], "only on weekdays, please");
+        assert_eq!(calls[0]["how"]["supersede"], false, "nothing the chat waits on is superseded");
+
+        let sent = reply_to_card(ordinary, &json!({"text":"no"}), Actor::ppm(), &rig, &rig, &rig).await;
+        assert!(sent.is_ok(), "{}", sent_json(sent));
+        assert_eq!(read(&rig.db.lock().unwrap(), ordinary).unwrap().unwrap()["status"], "answered");
+    }
+
     /// The chat's actor owns the durable answer of a card it answered the provider for: the HTTP caller then finds the
     /// card already answered with its own decision, and that is still its normal 200. A card answered otherwise is not.
     #[tokio::test]
