@@ -83,6 +83,9 @@ pub(crate) fn normalize_report_args(raw: &Map<String, Value>) -> Map<String, Val
     if is_blank(args.get("draft_to")) && !args.contains_key("draft") {
         args.remove("draft_to");
     }
+    if is_blank(args.get("draft_link")) || args.get("draft_link").is_some_and(Value::is_null) {
+        args.remove("draft_link");
+    }
     if let Some(s) = args.get("supersedes").filter(|v| v.is_string()) {
         if let Some(list) = card_ref_list(s) {
             args.insert("supersedes".into(), json!(list));
@@ -164,6 +167,10 @@ mod tests {
         assert_eq!(norm(json!({"draft_to":"Lan"})), json!({"draft_to":"Lan"}));
         // Blank optional strings count as left out.
         assert_eq!(norm(json!({"supersedes":"  ","draft_to":""})), json!({}));
+        assert_eq!(norm(json!({"draft_link":"  "})), json!({}));
+        assert_eq!(norm(json!({"draft_link":null})), json!({}));
+        // Anything else stays, for the report to keep or leave off with a note (never a refusal).
+        assert_eq!(norm(json!({"draft_link":7})), json!({"draft_link":7}));
         let once = norm(json!({"draft":"Hi","draft_to":"Lan","supersedes":"a1b2c3d4"}));
         assert_eq!(norm(once.clone()), once, "idempotent");
     }

@@ -64,6 +64,7 @@ pub(crate) mod readonly_shell;
 pub(crate) mod shell_decision;
 pub(crate) mod project_scope;
 pub(crate) mod card_summary;
+pub(crate) mod card_draft_link;
 pub(crate) mod project_tools;
 pub(crate) mod family;
 pub(crate) mod schedule_tools;

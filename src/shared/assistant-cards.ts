@@ -168,6 +168,12 @@ export interface CardDraft {
   to: string;
   text: string;
   sha256: string;
+  /**
+   * The permalink of the thread, PR, issue or ticket the draft replies into (`draft_link`), checked
+   * by `safeHttpsUrl` (`card-draft-link.ts`). Not part of `sha256`: it is where the user looks, not
+   * what is sent.
+   */
+  link?: string;
 }
 
 /** What a card carries beyond its title and body; every field is optional and kind-specific. */

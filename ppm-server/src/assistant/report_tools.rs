@@ -67,6 +67,9 @@ pub const CHOICES_IN_TEXT_NOTE: &str = "This card lists choices in its text, so 
 pub const DIGEST_ITEMS_REQUIRED: &str = "A digest needs `items`: one short line each, at most 12. Pass `items: []` if there is nothing to report.";
 pub const DIGEST_BODY_REFUSED: &str = "`body` does not go with digest: only `items` reach the digest card. Put each line in `items` (at most 12, 200 characters each) and call again without `body`.";
 pub const DIGEST_NOT_ASKED: &str = "No morning digest was asked of this chat; use done, failed, needs_decision or urgent.";
+/// Told to a manager whose `draft_link` was left off the card.
+pub const DRAFT_LINK_IGNORED_NOTE: &str = "`draft_link` was not an https URL, so the card shows the recipient without a link. Pass the permalink of the thread, PR, issue or ticket, starting with https://.";
+pub const DRAFT_LINK_WITHOUT_DRAFT_NOTE: &str = "`draft_link` goes with `draft`: it was left off this card.";
 pub const SAME_REPORT_NOTE: &str = "The same report is already on the user's card, still open; it was not filed again.";
 pub const CHAT_CARD_NOTE: &str = "That chat's own card is already in front of the user (Waiting on you in the PPM Assistant, and Telegram when it is connected), where they answer it directly, so this report was not filed. The chat goes on by itself once they answer; check on it afterwards rather than reporting the card again.";
 pub const CHAT_CARD_INFERRED_NOTE: &str = "It was taken to be about that card because it names that chat's session id. If it is about something else, report it again naming the chat by its title instead of its id.";
@@ -448,6 +451,8 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         "body",
         "draft",
         "draft_to",
+        // Never refused: one that is not an https URL is left off the card with a note (see the draft below).
+        "draft_link",
         "items",
         "images",
         "files",
@@ -1583,12 +1588,31 @@ fn execute_report_tx(
         }
     }
 
-    let draft = args.get("draft").and_then(Value::as_object).map(|d| {
+    let raw_draft = args.get("draft").and_then(Value::as_object);
+    // Where the draft replies into, as a link on the card's "to" line; never a reason to refuse. Not in the hash: it
+    // is where the user looks, not what is sent.
+    let draft_link = raw_draft.and_then(|_| super::card_draft_link::safe_https_url(args.get("draft_link")));
+    let link_note = match (args.contains_key("draft_link"), &draft_link, raw_draft) {
+        (false, _, _) | (true, Some(_), _) => None,
+        (true, None, Some(_)) => Some(DRAFT_LINK_IGNORED_NOTE),
+        (true, None, None) => Some(DRAFT_LINK_WITHOUT_DRAFT_NOTE),
+    };
+    let draft = raw_draft.map(|d| {
         let to = neutral(d["to"].as_str().unwrap_or("").trim_matches(js_space));
         let text = neutral(d["text"].as_str().unwrap_or(""));
         let sha = draft_sha256(&to, &text);
-        json!({"to": to, "text": text, "sha256": sha})
+        let mut d = json!({"to": to, "text": text, "sha256": sha});
+        if let Some(link) = &draft_link {
+            d["link"] = json!(link);
+        }
+        d
     });
+    if let Some(ln) = link_note {
+        note = Some(match note {
+            Some(n) => format!("{n} {ln}"),
+            None => ln.into(),
+        });
+    }
 
     let options = args.get("options").and_then(Value::as_array).map(|arr| {
         arr.iter()
@@ -1675,7 +1699,10 @@ fn execute_report_tx(
                 open["id"].as_str().unwrap_or("").to_owned(),
                 kind,
                 open["title"].as_str().unwrap_or("").to_owned(),
-                Some(SAME_REPORT_NOTE.into()),
+                Some(match link_note {
+                    Some(ln) => format!("{SAME_REPORT_NOTE} {ln}"),
+                    None => SAME_REPORT_NOTE.into(),
+                }),
                 false,
                 taken_files,
                 announcements,
@@ -2082,6 +2109,64 @@ mod tests {
             session_id: "mgr-1".into(),
         };
         (dir, home, db_path, caller)
+    }
+
+    /// Files one report the way the route does (normalize, field check, then the transaction) and answers the
+    /// manager's reply with the stored card's payload.
+    fn file_one(raw: Value) -> (Value, Value) {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let args = super::super::report_args::normalize_report_args(raw.as_object().unwrap());
+        assert_eq!(field_error(&args), None);
+        let requested = args["kind"].as_str().unwrap().to_owned();
+        let mut conn = Connection::open(&db_path).unwrap();
+        let out = execute_report_tx(&mut conn, &home, &caller, &args, &requested, &[], false, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+        assert!(out.ok, "{}", out.body);
+        let reply: Value = serde_json::from_str(&out.body).unwrap();
+        let payload: String = conn
+            .query_row("SELECT payload_json FROM assistant_cards WHERE id=?1", [reply["cardId"].as_str().unwrap()], |r| r.get(0))
+            .unwrap();
+        (reply, serde_json::from_str(&payload).unwrap())
+    }
+
+    // The thread, PR or ticket a draft replies into (TS 90b6a92a5): an https link or nothing, never a refusal.
+    const SLACK: &str = "https://nxsys.slack.com/archives/C01ABCD/p1733900000123456";
+    fn linked_report(link: Value) -> Value {
+        json!({"kind":"needs_decision","title":"Reply in the thread?","draft":"Fixed, deploying now.","draft_to":"#culi-devs thread","draft_link":link})
+    }
+
+    #[test]
+    fn draft_link_keeps_an_https_permalink_on_the_draft_outside_its_hash() {
+        let (reply, payload) = file_one(linked_report(json!(format!(" {SLACK} "))));
+        assert_eq!(reply.get("note"), None);
+        assert_eq!(payload["draft"]["link"], SLACK);
+        assert_eq!(payload["draft"]["sha256"], draft_sha256("#culi-devs thread", "Fixed, deploying now."));
+    }
+
+    #[test]
+    fn draft_link_that_is_not_https_is_left_off_with_a_note() {
+        for bad in [json!("javascript:alert(1)"), json!("http://example.com/x"), json!("C01ABCD/1733900000.123456"), json!(7)] {
+            let (reply, payload) = file_one(linked_report(bad.clone()));
+            assert_eq!(reply["note"], DRAFT_LINK_IGNORED_NOTE, "{bad}");
+            assert_eq!(payload["draft"].get("link"), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn draft_link_with_no_draft_is_dropped_and_a_blank_one_is_left_out() {
+        let (reply, payload) = file_one(json!({"kind":"done","title":"Shipped","draft_link":SLACK}));
+        assert_eq!(reply["note"], DRAFT_LINK_WITHOUT_DRAFT_NOTE);
+        assert_eq!(payload.get("draft"), None);
+        let (reply, payload) = file_one(linked_report(json!("  ")));
+        assert_eq!(reply.get("note"), None);
+        assert_eq!(payload["draft"].get("link"), None);
+    }
+
+    #[test]
+    fn draft_link_is_in_the_tools_schema_with_what_to_pass() {
+        let tools: Value = serde_json::from_str(include_str!("../collab/tools.json")).unwrap();
+        let report = tools.as_array().unwrap().iter().find(|t| t["name"] == "report_to_assistant").unwrap();
+        let desc = report["inputSchema"]["properties"]["draft_link"]["description"].as_str().unwrap();
+        assert!(desc.contains("permalink") && desc.contains("Slack thread") && desc.contains("https"), "{desc}");
     }
 
     fn seed_card(
