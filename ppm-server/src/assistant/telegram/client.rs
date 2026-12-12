@@ -464,6 +464,18 @@ impl Client {
         self.send_one_file("sendDocument", "document", chat_id, bytes, filename, mime, caption, options).await
     }
 
+    /// A voice note (Ogg/Opus): Telegram shows it with its waveform, as a recording (`sendVoice`).
+    pub async fn send_voice(
+        &self,
+        chat_id: &str,
+        bytes: Vec<u8>,
+        filename: &str,
+        caption: Option<&str>,
+        options: &SendOptions,
+    ) -> Reply {
+        self.send_one_file("sendVoice", "voice", chat_id, bytes, filename, "audio/ogg", caption, options).await
+    }
+
     /// A file Telegram's player plays in place (MP3, M4A, Ogg, FLAC, WAV).
     pub async fn send_audio(
         &self,
