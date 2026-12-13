@@ -3851,11 +3851,24 @@ pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&s
 /// (`chat::internal::ensure_row`). Refused when the row belongs to a project (registration moved it there): the caller then
 /// opens it in that project.
 pub(crate) async fn open_in_folder(s:Server,session:String,policy:OpenPolicy,title:String)->Result<DeliveryChat,api::Failure>{
+    open_in_folder_for(s,session,policy,title,"claude").await
+}
+/// `open_in_folder` for the provider `provider_id` names: the agent proxy serves every registered provider (TS
+/// `proxy-agent-turn.ts`), so its chat for Cursor or Antigravity runs on the same actor a browser chat of theirs does.
+/// Codex has its own door in the proxy and is refused here. A fresh internal row records no provider, so `open_session_inner`
+/// takes the one asked for (`OpenPolicy::Folder`).
+pub(crate) async fn open_in_folder_for(s:Server,session:String,policy:OpenPolicy,title:String,provider_id:&str)->Result<DeliveryChat,api::Failure>{
     let OpenPolicy::Folder(folder)=&policy else { return Err(api::bad("Not a folder chat")) };
-    if !is_valid_provider_session_id(Provider::Claude,&session){return Err(api::bad("Invalid session id"));}
+    let provider=match provider_id{
+        "claude"=>Provider::Claude,
+        "cursor"=>Provider::Cursor,
+        "antigravity"=>Provider::Antigravity,
+        other=>return Err(api::bad(format!("An internal chat cannot run on provider \"{other}\""))),
+    };
+    if !is_valid_provider_session_id(provider,&session){return Err(api::bad("Invalid session id"));}
     let (id,dir)=(session.clone(),folder.to_string_lossy().into_owned());
     api::db(s.clone(),move|db|Ok(super::internal::ensure_row(db,&id,&title,&dir)?)).await?;
-    open_session(s,super::internal::PROJECT.into(),session,Provider::Claude,policy).await.map(DeliveryChat)
+    open_session(s,super::internal::PROJECT.into(),session,provider,policy).await.map(DeliveryChat)
 }
 async fn open_session(s:Server,project:String,session:String,requested:Provider,policy:OpenPolicy)->Result<Handle,api::Failure>{
     let internal=project==super::internal::PROJECT;
@@ -3953,8 +3966,10 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
         }
         let provider = if let Some((ref p, _)) = assistant {
             Provider::from_param(Some(p.as_str()))
-        } else if kind=="claude" && row.is_none() {
-            // Nothing recorded for the id: the opener's request decides.
+        } else if kind=="claude" && (row.is_none() || matches!(policy, OpenPolicy::Folder(_))) {
+            // Nothing recorded for the id: the opener's request decides. A fresh internal chat (`OpenPolicy::Folder`) has a
+            // row but no provider table row until its first turn, so it is the same case: the agent proxy asks for the
+            // provider its URL names.
             requested
         } else {
             Provider::from_param(Some(kind))
