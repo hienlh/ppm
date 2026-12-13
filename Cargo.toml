@@ -10,6 +10,14 @@ opt-level = 3
 lto = true
 codegen-units = 1
 
+# Test and hotfix builds (a binary for HIEN-PC, a check that a target still builds): what the Mac's Windows
+# cross-builds already set by environment. No LTO and 16 codegen units let the one big crate's code generation run on
+# several cores; a published release always uses [profile.release]. Measurements: docs/release-ci.md.
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+
 # Vendored html5ever 0.39.0 with `TreeSink::pop` reported at every stack pop (marked PPM-PATCH):
 # the design-comments source positions need each element's end, which upstream only reports for
 # some pops. See vendor/html5ever/PPM-PATCH.md.

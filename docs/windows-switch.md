@@ -51,10 +51,16 @@ Building the binaries from a Mac (Homebrew `mingw-w64`, rustc 1.100.1 with the `
 ```sh
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
-export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-cargo +1.100.1 build --locked --release -j 6 --target x86_64-pc-windows-gnu -p ppm-server -p ppm-walk
-# → target/x86_64-pc-windows-gnu/release/{ppm.exe,ppm-walk.exe}
+cargo +1.100.1 build --locked --profile release-fast -j 4 --target x86_64-pc-windows-gnu -p ppm-server -p ppm-walk
+# → target/x86_64-pc-windows-gnu/release-fast/{ppm-server.exe,ppm-walk.exe}
 ```
+
+`release-fast` (no LTO, 16 codegen units) is what the cross-builds used to set by environment
+(`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`); a branch older than the profile still needs
+those two variables and `--release`.
+
+Not on the PC itself: a native Windows build of ppm-server takes about 14 GB, which the PC does not have to spare
+(`docs/release-ci.md`, "Two machines and build speed").
 
 Assembling it (`$v` is the version the binaries were built from):
 
