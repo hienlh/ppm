@@ -763,6 +763,7 @@ async fn cap_blocks(s: &Server, accounts: &[&Value]) -> Vec<Option<usage_caps::C
     }
     let read = |records: Vec<Value>| {
         api::db(s.clone(), move |db| {
+            let db: &rusqlite::Connection = db;
             let now = chrono::Utc::now().timestamp_millis();
             Ok(records.iter().map(|a| usage_caps::block_for(db, "codex", a, now, false)).collect::<Vec<_>>())
         })

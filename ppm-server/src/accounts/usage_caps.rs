@@ -495,7 +495,7 @@ mod tests {
         assert!(b.early);
         assert!((b.rate.unwrap() - 0.6).abs() < 1e-9);
         assert!((b.projected - 96.4).abs() < 1e-9, "{}", b.projected);
-        // Read again just now at 91 %: 91 + 0.6 × 5 = 94, under the cap.
+        // Read again just now, still 91 %: the rise is now 3 points over 9 minutes, 91 + 0.33 × 5 ≈ 92.7, under the cap.
         let fresh = s(100, 0.1, 0.91);
         assert!(verdict(&caps(100, 95), Some(&fresh), &[s(91, 0.1, 0.88)], 100 * MIN, false).is_none());
     }
