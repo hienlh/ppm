@@ -307,8 +307,13 @@ async function testLinux() {
   if (existsSync(tsUnitPath) && existsSync(rsUnitPath)) {
     const tsNorm = normalizeText(readFileSync(tsUnitPath, "utf-8"), tsHome, ".ppm");
     const rsNorm = normalizeText(readFileSync(rsUnitPath, "utf-8"), rsHome, ".ppm");
+    // Documented deviation (ppm/138, G19): Rust runs the service in dedicated `-<DATA_DIR>/work` (created on enable,
+    // `-` makes a deleted work dir non-fatal so `run_supervisor` recreates and enters it) instead of `<DATA_DIR>`.
+    const rsForParity = rsNorm.replace("WorkingDirectory=-<DATA_DIR>/work\n", "WorkingDirectory=<DATA_DIR>\n");
     assert(
-      tsNorm === rsNorm &&
+      tsNorm === rsForParity &&
+        rsNorm.includes("WorkingDirectory=-<DATA_DIR>/work\n") &&
+        existsSync(join(rsHome, ".ppm/work")) &&
         rsNorm.includes("Type=notify") &&
         rsNorm.includes("NotifyAccess=all") &&
         rsNorm.includes("Restart=always") &&
@@ -318,11 +323,11 @@ async function testLinux() {
         rsNorm.includes("KillMode=mixed") &&
         rsNorm.includes('Environment="PATH=/tools:/usr/local/bin:/usr/bin:/bin"') &&
         rsNorm.includes("ExecStart=<EXE> __supervise__ 8413 127.0.0.1 dev --share --minimal"),
-      "linux unit: TS == Rust normalized byte-for-byte parity",
+      "linux unit: TS == Rust normalized byte-for-byte parity (with dedicated <DATA_DIR>/work)",
       `\n--- TS ---\n${tsNorm}\n--- RS ---\n${rsNorm}`,
     );
   } else {
-    fail("linux unit: TS == Rust normalized byte-for-byte parity", "unit file missing");
+    fail("linux unit: TS == Rust normalized byte-for-byte parity (with dedicated <DATA_DIR>/work)", "unit file missing");
   }
 
   const tsCalls = readCalls(tsLog);
@@ -490,8 +495,11 @@ async function testDarwin() {
   if (existsSync(tsPlist) && existsSync(rsPlist)) {
     const tsNorm = normalizeText(readFileSync(tsPlist, "utf-8"), tsHome, ".ppm").replaceAll(tsBin, "<BIN>");
     const rsNorm = normalizeText(readFileSync(rsPlist, "utf-8"), rsHome, ".ppm").replaceAll(rsBin, "<BIN>");
+    // Plist keeps `<DATA_DIR>` (launchd has no non-fatal WorkingDirectory fallback; `run_supervisor`
+    // immediately recreates and chdirs into `<DATA_DIR>/work` before spawning `__serve__`, ppm/138 nit (a)).
     assert(
       tsNorm === rsNorm &&
+        existsSync(join(rsHome, ".ppm/work")) &&
         rsNorm.includes("<string>com.hienlh.ppm</string>") &&
         rsNorm.includes("<key>RunAtLoad</key>\n    <true/>") &&
         rsNorm.includes("<key>KeepAlive</key>\n    <true/>") &&
@@ -651,10 +659,13 @@ async function testWindows() {
     const rsDec = decodeUtf16LeWithBom(readFileSync(rsXml));
     const tsNorm = normalizeText(tsDec.text, tsHome, ".ppm");
     const rsNorm = normalizeText(rsDec.text, rsHome, ".ppm");
+    // Task XML omits `<WorkingDirectory>` (Task Scheduler hard-fails CreateProcess with 0x8007010B if
+    // missing; `__ensure_supervisor__` and `run_supervisor` recreate and enter `<DATA_DIR>/work`, ppm/138 nit (a)).
     assert(
       tsDec.hasBom &&
         rsDec.hasBom &&
         tsNorm === rsNorm &&
+        existsSync(join(rsHome, ".ppm/work")) &&
         rsNorm.startsWith('<?xml version="1.0" encoding="UTF-16"?>') &&
         rsNorm.includes("<Priority>5</Priority>") &&
         rsNorm.includes("<Interval>PT2M</Interval>") &&

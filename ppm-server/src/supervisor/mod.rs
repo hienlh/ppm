@@ -471,6 +471,7 @@ struct TestHooks {
 
 pub struct Supervisor {
     pub(super) home: PathBuf,
+    pub(super) work_dir: Option<PathBuf>,
     pub(super) opts: SupervisorOpts,
     pub(super) cfg: SupervisorConfig,
     pub(super) exe_path: PathBuf,
@@ -557,6 +558,7 @@ impl Supervisor {
         let (shutdown_done_tx, _) = watch::channel(false);
         Arc::new(Self {
             home,
+            work_dir: None,
             opts: SupervisorOpts {
                 port: 0,
                 host: "127.0.0.1".into(),
@@ -1248,6 +1250,12 @@ impl Supervisor {
             .env_remove("PPM_START_REASON")
             .env_remove("PPM_START_DETAIL")
             .env_remove("PPM_START_REQUESTED_BY");
+        if let Some(ref work_dir) = self.work_dir {
+            // Recreate `<home>/work` if it was deleted while the supervisor was running, so the
+            // server child always starts in a live, private empty directory (ppm/138 nit (a)).
+            autostart::ensure_work_dir(&self.home)?;
+            cmd.current_dir(work_dir);
+        }
         for (k, v) in start_reason_env(start) {
             cmd.env(k, v);
         }
@@ -2898,6 +2906,17 @@ async fn claim_supervisor_lock(home: &Path, db_file: String) {
     }
 }
 
+/// Ensure `<home>/work` exists with private permissions (`0o700` on Unix, owner-only DACL on
+/// Windows) and return it when the supervisor / spawned server should enter it.
+pub(crate) fn prepare_supervisor_work_dir(
+    home: &Path,
+    self_contained: bool,
+    cwd: Option<&Path>,
+) -> std::io::Result<Option<PathBuf>> {
+    let dir = autostart::ensure_work_dir(home)?;
+    Ok(autostart::should_enter_work_dir(self_contained, cwd).then_some(dir))
+}
+
 pub async fn run_supervisor(
     home: PathBuf,
     opts: SupervisorOpts,
@@ -2910,6 +2929,19 @@ pub async fn run_supervisor(
     // One supervisor per database (TS 5884e0be4 + 8e4d7e556), taken before this process touches status.json or
     // spawns anything. The lock dies with the process, so a crash never leaves it behind.
     claim_supervisor_lock(&home, storage::db_file_name(opts.profile.as_deref())?).await;
+
+    // Recreate `<home>/work` (private 0700 / owner-only DACL) and move into it before spawning
+    // any child (`__serve__`, edge, share-host). Covers macOS launchd (started in `<data_dir>`),
+    // Windows Task Scheduler (started without `<WorkingDirectory>`), and Linux `WorkingDirectory=-`
+    // fallbacks when `<data_dir>/work` was deleted (ppm/138 nit (a)).
+    let work_dir = prepare_supervisor_work_dir(
+        &home,
+        crate::app_files::has_self_contained_files(),
+        std::env::current_dir().ok().as_deref(),
+    )?;
+    if let Some(ref dir) = work_dir {
+        std::env::set_current_dir(dir)?;
+    }
 
     let _ = fs::remove_file(restarting_flag(&home));
     let _ = fs::remove_file(server_shutdown_file(&home));
@@ -3144,6 +3176,7 @@ pub async fn run_supervisor(
 
     let sup = Arc::new(Supervisor {
         home: home.clone(),
+        work_dir,
         opts: opts.clone(),
         cfg,
         exe_path,
@@ -4121,6 +4154,7 @@ mod tests {
         let (revive_tx, _) = watch::channel(None);
         let (shutdown_done_tx, shutdown_done_rx) = watch::channel(false);
         let sup = Arc::new(Supervisor {
+            work_dir: Some(autostart::work_dir_for_home(&home)),
             home,
             opts: SupervisorOpts {
                 port,
@@ -4756,5 +4790,99 @@ mod tests {
         let status_raw = fs::read_to_string(crate::supervisor::state::status_file(dir.path())).unwrap();
         let status_val: Value = serde_json::from_str(&status_raw).unwrap();
         assert!(status_val["availableVersion"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_spawn_server_recreates_deleted_work_dir_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let work = home.join("work");
+        let cwd_out = home.join("child-cwd.txt");
+
+        // Simulate `<home>/work` created earlier by `autostart enable`, then deleted before spawn.
+        storage::platform_win::create_private_dir_all(&work).unwrap();
+        fs::remove_dir_all(&work).unwrap();
+        assert!(!work.exists());
+
+        let (sup, _rx) = test_supervisor(
+            home.to_path_buf(),
+            0,
+            TestHooks {
+                server_exe_override: Some(PathBuf::from("/bin/sh")),
+                server_args_override: Some(vec![
+                    "-c".into(),
+                    "pwd > \"$1\"".into(),
+                    "sh".into(),
+                    cwd_out.to_string_lossy().into_owned(),
+                ]),
+                skip_edge: true,
+                ..Default::default()
+            },
+        );
+
+        let mut child = sup
+            .spawn_server_child(&StartReason {
+                kind: "manual".into(),
+                detail: None,
+                requested_by: None,
+            })
+            .await
+            .expect("spawn_server_child should recreate deleted work dir");
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("child timed out")
+            .expect("wait failed");
+        assert!(status.success(), "child exited with {status}");
+
+        assert!(work.is_dir(), "expected supervisor to recreate {}", work.display());
+        let mode = fs::metadata(&work).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "recreated work dir must be private (0700), got {mode:o}");
+
+        let got_cwd = fs::read_to_string(&cwd_out).unwrap();
+        assert_eq!(
+            fs::canonicalize(got_cwd.trim()).unwrap(),
+            fs::canonicalize(&work).unwrap(),
+            "server child must run inside the recreated work dir, not parent home"
+        );
+    }
+
+    #[test]
+    fn prepare_supervisor_work_dir_recreates_deleted_dir_and_respects_bare_checkout_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let work = home.join("work");
+
+        // Self-contained install started in `<home>` (macOS launchd) or `System32` (Windows):
+        // recreates deleted `<home>/work` with private permissions and returns it to enter.
+        storage::platform_win::create_private_dir_all(&work).unwrap();
+        fs::remove_dir_all(&work).unwrap();
+        let chosen = prepare_supervisor_work_dir(&home, true, Some(&home)).unwrap();
+        assert_eq!(chosen.as_deref(), Some(work.as_path()));
+        assert!(work.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&work).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+
+        // Bare binary in a paired contract checkout sandbox (`cwd` has `dist/web/index.html`):
+        // still recreates deleted `<home>/work` with private permissions, but returns `None` so
+        // `cwd` stays on the checkout.
+        let checkout = dir.path().join("oracle");
+        fs::create_dir_all(checkout.join("dist/web")).unwrap();
+        fs::write(checkout.join("dist/web/index.html"), "<html>").unwrap();
+        fs::remove_dir_all(&work).unwrap();
+        let chosen_sandbox = prepare_supervisor_work_dir(&home, false, Some(&checkout)).unwrap();
+        assert_eq!(chosen_sandbox, None);
+        assert!(work.is_dir());
+
+        // Bare binary NOT in a checkout (e.g. `cwd = <home>` or `/`): still enters `<home>/work`.
+        fs::remove_dir_all(&work).unwrap();
+        let chosen_non_checkout = prepare_supervisor_work_dir(&home, false, Some(&home)).unwrap();
+        assert_eq!(chosen_non_checkout.as_deref(), Some(work.as_path()));
+        assert!(work.is_dir());
     }
 }

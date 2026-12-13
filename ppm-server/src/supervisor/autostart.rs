@@ -118,6 +118,33 @@ pub fn default_data_dir(user_home: &Path) -> PathBuf {
     user_home.join(home_dir_name())
 }
 
+/// Dedicated empty working directory under an active PPM data home (`<home>/work`).
+/// Matches [`default_work_dir`] for the user's default data directory while respecting `PPM_HOME`/`PPM_RS_HOME`.
+pub fn work_dir_for_home(home: &Path) -> PathBuf {
+    home.join("work")
+}
+
+/// Dedicated empty working directory for service-managed runs (`<data_dir>/work`), keeping the server's
+/// `process.cwd()` (an extension allowed root, `docs/gaps.md` G19) outside both any release folder and the
+/// data root (`ppm-rs.db`, keys, vault).
+pub fn default_work_dir(user_home: &Path) -> PathBuf {
+    work_dir_for_home(&default_data_dir(user_home))
+}
+
+/// Ensure `<home>/work` exists with owner-only permissions (`0o700` on Unix, owner-only DACL on Windows).
+pub fn ensure_work_dir(home: &Path) -> std::io::Result<PathBuf> {
+    let dir = work_dir_for_home(home);
+    storage::platform_win::create_private_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// True when the supervisor/watchdog should switch `cwd` into `<home>/work`: always for self-contained
+/// binaries/installs, and whenever the inherited `cwd` does not itself hold checkout app files (preserving
+/// bare-binary `bwrap` contract sandboxes whose `cwd` is `/oracle`).
+pub fn should_enter_work_dir(self_contained: bool, cwd: Option<&Path>) -> bool {
+    self_contained || !cwd.is_some_and(crate::app_files::cwd_provides_app_files)
+}
+
 fn home_dir_name() -> &'static str {
     match storage::home_kind() {
         storage::HomeKind::RsHome => ".ppm-rs",
@@ -311,6 +338,10 @@ pub fn generate_plist(
         .join("\n");
     let path_val = escape_xml(&build_launchd_path(shell_path));
     let log_str = escape_xml(&log_path.to_string_lossy());
+    // launchd.plist(5) has no StateDirectory or non-fatal WorkingDirectory fallback: pointing it at
+    // `<data_dir>/work` makes launchd fail chdir before our binary runs if `work/` is deleted.
+    // Keep `<data_dir>` (already required by launchd for `ppm-launchd.log`) here; `run_supervisor`
+    // immediately recreates `<home>/work` (`0700`) and chdirs into it before spawning `__serve__`.
     let work_str = escape_xml(&data_dir.to_string_lossy());
 
     format!(
@@ -373,7 +404,7 @@ pub fn generate_systemd_service(
     let env_path = bun_dir
         .map(|d| format!("Environment=\"PATH={}:/usr/local/bin:/usr/bin:/bin\"", d.to_string_lossy()))
         .unwrap_or_default();
-    let work_dir = default_data_dir(user_home);
+    let work_dir = default_work_dir(user_home);
     let work_str = work_dir.to_string_lossy();
 
     format!(
@@ -393,7 +424,7 @@ TimeoutStartSec=60\n\
 TimeoutStopSec=10\n\
 KillMode=mixed\n\
 {env_path}\n\
-WorkingDirectory={work_str}\n\
+WorkingDirectory=-{work_str}\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n"
@@ -520,6 +551,12 @@ pub fn get_windows_user_id_from(
 
 /// Generate Windows Task Scheduler XML (At-logon scoped to user + PT2M watchdog repetition,
 /// ExecutionTimeLimit=PT0S, Priority=5).
+///
+/// Intentionally omits `<Exec><WorkingDirectory>`: Task Scheduler passes it straight to Win32
+/// `CreateProcessW` with no missing-folder fallback, failing with `0x8007010B` (`ERROR_DIRECTORY`)
+/// before `wscript.exe` or `ppm __ensure_supervisor__` can run if `<data_dir>\work` was deleted.
+/// Instead, `__ensure_supervisor__` and `run_supervisor` recreate `<home>\work` with an owner-only
+/// DACL and start `__supervise__` / `__serve__` inside it.
 pub fn generate_task_xml(vbs_path: &str, user_id: &str) -> String {
     let user = escape_xml(user_id);
     let vbs = escape_xml(vbs_path);
@@ -768,6 +805,7 @@ fn enable_macos(
     if let Some(parent) = plist_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    storage::platform_win::create_private_dir_all(&default_work_dir(user_home))?;
     let shell_path = env::var("PATH").ok();
     fs::write(
         &plist_path,
@@ -863,6 +901,7 @@ fn enable_linux(
     if let Some(parent) = service_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    storage::platform_win::create_private_dir_all(&default_work_dir(user_home))?;
     let path_env = env::var("PATH").ok();
     fs::write(
         &service_path,
@@ -1017,6 +1056,7 @@ fn enable_windows(
     if let Some(parent) = vbs_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    ensure_work_dir(&default_data_dir(user_home))?;
     let vbs_str = vbs_path.to_string_lossy().into_owned();
     let xml_str = xml_path.to_string_lossy().into_owned();
 
@@ -1699,6 +1739,7 @@ mod tests {
         assert!(xml.contains("<Priority>5</Priority>"));
         assert!(xml.contains("<Command>wscript.exe</Command>"));
         assert!(xml.contains(r#"<Arguments>"C:\a&amp;b\run-ppm.vbs"</Arguments>"#));
+        assert!(!xml.contains("<WorkingDirectory>"));
 
         let encoded = encode_utf16le_bom(&xml);
         assert_eq!(&encoded[..2], &[0xFF, 0xFE]);
@@ -1871,5 +1912,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stale_windows_task_config(dir.path()), None);
+    }
+
+    #[test]
+    fn service_units_use_a_dedicated_work_directory_outside_release_and_data_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = default_data_dir(dir.path());
+        let expected_work = data_dir.join("work");
+        let exe = Path::new("/opt/ppm/ppm-server");
+
+        // Linux user unit uses systemd's `-` prefix so a deleted `<data_dir>/work` does not
+        // abort startup with 200/CHDIR; `run_supervisor` recreates and enters it before `__serve__`.
+        let unit = generate_systemd_service(&sample_cfg(), dir.path(), exe, None);
+        assert!(
+            unit.contains(&format!("WorkingDirectory=-{}\n", expected_work.to_string_lossy())),
+            "systemd unit must point WorkingDirectory to -<data_dir>/work:\n{unit}"
+        );
+
+        // macOS launchd has no non-fatal WorkingDirectory fallback; keep `<data_dir>` (already
+        // required for `ppm-launchd.log`) so launchd always starts `ppm __supervise__`, which
+        // recreates and enters `<home>/work` before spawning `__serve__`.
+        let plist = generate_plist(&sample_cfg(), dir.path(), exe, Some("/usr/bin"));
+        assert!(
+            plist.contains(&format!(
+                "<key>WorkingDirectory</key>\n    <string>{}</string>",
+                escape_xml(&data_dir.to_string_lossy())
+            )),
+            "launchd plist must keep tolerant WorkingDirectory=<data_dir>:\n{plist}"
+        );
+
+        // Windows Task Scheduler fails CreateProcess with 0x8007010B if `<WorkingDirectory>` is
+        // missing; omit it so `__ensure_supervisor__` and `run_supervisor` recreate and enter `<home>\\work`.
+        let xml = generate_task_xml(&data_dir.join("run-ppm.vbs").to_string_lossy(), r"MYPC\alice");
+        assert!(
+            !xml.contains("<WorkingDirectory>"),
+            "Windows task XML must omit <WorkingDirectory> so missing work\\ never blocks watchdog:\n{xml}"
+        );
+
+        let rs_unit = include_str!("../../../scripts/ppm-rs.service");
+        let work_line = rs_unit
+            .lines()
+            .find(|l| l.starts_with("WorkingDirectory="))
+            .expect("scripts/ppm-rs.service must declare WorkingDirectory=");
+        assert!(!work_line.contains("ppm-rs-release"), "live unit still runs inside release dir: {work_line}");
+        assert!(rs_unit.contains("StateDirectory=ppm-rs/work\n"), "live unit must declare StateDirectory=ppm-rs/work");
+        assert!(rs_unit.contains("StateDirectoryMode=0700\n"), "live unit must declare StateDirectoryMode=0700");
+        assert_eq!(work_line, "WorkingDirectory=%S/ppm-rs/work");
     }
 }
