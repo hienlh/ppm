@@ -14,7 +14,8 @@ import type { ResetCredits, ScopedLimitBucket } from "../../../../types/chat";
 import { AccountBucketRow } from "./account-bucket-row";
 import { AccountHint } from "./account-hint";
 
-export function ScopedBucketRows({ buckets }: { buckets?: ScopedLimitBucket[] }) {
+/** `fableCap`: the account's Fable weekly cap, drawn on the Fable bar. */
+export function ScopedBucketRows({ buckets, fableCap }: { buckets?: ScopedLimitBucket[]; fableCap?: number }) {
   if (!buckets?.length) return null;
   return (
     <>
@@ -23,7 +24,8 @@ export function ScopedBucketRows({ buckets }: { buckets?: ScopedLimitBucket[] })
           b.label.includes("·") || /\b(weekly|hour|session)\b/i.test(b.label)
             ? b.label
             : `Weekly (${b.label})`;
-        return <AccountBucketRow key={b.label} label={label} bucket={b} />;
+        const cap = b.label.trim().toLowerCase() === "fable" ? fableCap : undefined;
+        return <AccountBucketRow key={b.label} label={label} bucket={b} cap={cap} />;
       })}
     </>
   );

@@ -9,6 +9,7 @@
  * own function and everything after that is shared.
  */
 import type { AccountInfo, AccountUsageEntry, OAuthProfileData } from "./api-settings";
+import { capRefusal, type CapState } from "../../shared/account-usage-caps";
 import type { ClaudeLimitResets, LimitBucket, ResetCredits } from "../../types/chat";
 import { bucketResetsAt } from "@/components/settings/accounts/account-usage-format";
 
@@ -84,6 +85,8 @@ export function claudeSwitchAccount(entry: AccountUsageEntry, info?: AccountInfo
     signedOut = true;
   }
   refusal ??= limitRefusal(entry.usage.session, entry.usage.weekly);
+  // The server refuses a switch onto an account at its own usage cap, so the list says so first.
+  refusal ??= capRefusal(info?.capState);
   return {
     id: entry.accountId,
     label: entry.accountLabel ?? info?.label ?? info?.email ?? entry.accountId.slice(0, 8),
@@ -104,6 +107,7 @@ export interface CodexAccountLike {
   type: string;
   status?: "active" | "disabled";
   signedOut?: boolean;
+  capState?: CapState;
 }
 export interface CodexUsageLike {
   fiveHour?: number;
@@ -123,6 +127,7 @@ export function codexSwitchAccount(account: CodexAccountLike, usage: CodexUsageL
     usage.session ?? (usage.fiveHour != null ? { utilization: usage.fiveHour } as LimitBucket : undefined),
     usage.weekly ?? (usage.sevenDay != null ? { utilization: usage.sevenDay } as LimitBucket : undefined),
   );
+  refusal ??= capRefusal(account.capState);
   return {
     id: account.id,
     label: account.label,

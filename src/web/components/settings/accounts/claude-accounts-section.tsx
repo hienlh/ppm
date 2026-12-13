@@ -23,6 +23,8 @@ import { patchAccount, deleteAccount, type OAuthProfileData } from "../../../lib
 import { AccountProfilePanel } from "./account-profile-panel";
 import { AccountDeleteConfirm } from "./account-delete-confirm";
 import { AccountRenameDialog } from "./account-rename-dialog";
+import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
+import type { CapWindow, UsageCaps } from "../../../../shared/account-usage-caps";
 import { AccountCard } from "./account-card";
 import { ClaudeFableUsageLine } from "./claude-fable-usage-line";
 import { ClaudeLimitResetsButton } from "./claude-limit-resets-button";
@@ -41,6 +43,7 @@ export function ClaudeAccountsSection() {
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; display: string } | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ id: string; current: string } | null>(null);
+  const [capsTarget, setCapsTarget] = useState<{ id: string; name: string; caps?: UsageCaps; windows: CapWindow[] } | null>(null);
   const [profileView, setProfileView] = useState<{ profile: OAuthProfileData; accountId: string } | null>(null);
   const [exportPreselect, setExportPreselect] = useState<string | null>(null);
   const [dialog, setDialog] = useState<"add" | "export" | "import" | "rotation" | "token-test" | null>(null);
@@ -154,6 +157,15 @@ export function ClaudeAccountsSection() {
                 onRename={(id, current) => setRenameTarget({ id, current })}
                 onExport={(id) => { setExportPreselect(id); setDialog("export"); }}
                 onViewProfile={(profile, accountId) => setProfileView({ profile, accountId })}
+                usageCaps={accountMap.get(entry.accountId)?.usageCaps}
+                capState={accountMap.get(entry.accountId)?.capState}
+                onEditCaps={() => setCapsTarget({
+                  id: entry.accountId,
+                  name: entry.accountLabel ?? entry.accountId.slice(0, 8),
+                  caps: accountMap.get(entry.accountId)?.usageCaps,
+                  windows: entry.usage.weeklyScoped?.some((b) => b.label.trim().toLowerCase() === "fable")
+                    ? ["session", "weekly", "fable"] : ["session", "weekly"],
+                })}
                 onReauth={() => { setSignInAgainFor({ id: entry.accountId, label: entry.accountLabel ?? entry.accountId.slice(0, 8) }); setDialog("add"); }}
                 flash={flashIds.has(entry.accountId)}
                 afterBuckets={<ClaudeFableUsageLine usage={entry.usage} />}
@@ -183,6 +195,21 @@ export function ClaudeAccountsSection() {
           display={deleteTarget.display}
           onConfirm={() => void confirmDelete()}
           onCancel={() => setDeleteTarget(null)}
+        />
+      )}
+
+      {capsTarget && (
+        <AccountUsageCapsDialog
+          accountName={capsTarget.name}
+          caps={capsTarget.caps}
+          windows={capsTarget.windows}
+          onSave={async (caps) => {
+            await patchAccount(capsTarget.id, { usageCaps: caps });
+            setCapsTarget(null);
+            setMessage(`Usage caps saved for ${capsTarget.name}.`);
+            void reload();
+          }}
+          onCancel={() => setCapsTarget(null)}
         />
       )}
 

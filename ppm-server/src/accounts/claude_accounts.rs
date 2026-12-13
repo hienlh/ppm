@@ -21,6 +21,7 @@ pub(super) async fn list(State(s): State<Server>) -> api::Reply {
                 .as_i64()
                 .or_else(|| a["grantedAt"].as_i64().map(|v| v + 28 * 86_400))
                 .into();
+            a["capState"] = super::usage_caps::state_for(db, "claude", a, chrono::Utc::now().timestamp_millis());
         }
         Ok(api::ok(json!(records)))
     })
@@ -59,7 +60,8 @@ fn round_robin(order: &[Value], last: Option<&Value>, candidates: &[Value]) -> u
     candidates.iter().position(|a| at(&a["id"]) > last).unwrap_or(0)
 }
 
-async fn choose(s: Server, consume: bool, exclude: Vec<String>) -> api::Reply {
+/// `fable`: the turn runs on a Fable model, so each account's Fable cap counts too.
+async fn choose(s: Server, consume: bool, exclude: Vec<String>, fable: bool) -> api::Reply {
     let home = s.home.clone();
     let counts = s.account_retries.clone();
     api::db(s,move |db| {
@@ -76,6 +78,8 @@ async fn choose(s: Server, consume: bool, exclude: Vec<String>) -> api::Reply {
             if settings_store::get(db,&format!("claude_limit_until/{id}"))?.and_then(|v|v.as_i64()).unwrap_or(0)>now{continue}
             if a["reauthRequired"]==true{continue}
             if a["expiresAt"].as_i64().is_some_and(|t|t<now) && store::tokens(db,&home,"claude",id)?.is_some_and(|v|v["refreshToken"].as_str().is_none_or(str::is_empty)){continue}
+            // An account at its own usage cap is never handed out, not even as the fallback when nothing has room.
+            if super::usage_caps::block_for(db,"claude",&a,now*1000,fable).is_some(){continue}
             let u=super::claude_usage::latest(db,id)?;
             let short=u["session"]["utilization"].as_f64().unwrap_or(0.);
             let long=u["weekly"]["utilization"].as_f64().unwrap_or(0.);
@@ -97,14 +101,19 @@ async fn choose(s: Server, consume: bool, exclude: Vec<String>) -> api::Reply {
     }).await
 }
 pub(super) async fn active(State(s): State<Server>) -> api::Reply {
-    choose(s, false, Vec::new()).await
+    choose(s, false, Vec::new(), false).await
 }
 pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
-    choose(s, true, Vec::new()).await
+    choose(s, true, Vec::new(), false).await
 }
-/// The strategy's pick among the accounts not in `exclude`, consumed like `pick`: null when none is left.
-pub(super) async fn pick_excluding(s: Server, exclude: Vec<String>) -> Result<Value, api::Failure> {
-    Ok(choose(s, true, exclude).await?.0["data"].clone())
+/// `pick` for a turn, which may run on a Fable model: null when no account is left under its caps.
+pub(super) async fn pick_for(s: Server, fable: bool) -> Result<Value, api::Failure> {
+    Ok(choose(s, true, Vec::new(), fable).await?.0["data"].clone())
+}
+/// The strategy's pick among the accounts not in `exclude`, consumed like `pick`: null when none is left. `fable`: the
+/// turn runs on a Fable model, so each account's Fable cap counts too.
+pub(super) async fn pick_excluding(s: Server, exclude: Vec<String>, fable: bool) -> Result<Value, api::Failure> {
+    Ok(choose(s, true, exclude, fable).await?.0["data"].clone())
 }
 
 async fn verify(token: &str) -> Value {
@@ -253,8 +262,13 @@ pub(super) async fn patch(
 ) -> api::Reply {
     api::db(s, move |db| {
         let mut record = store::account(db, "claude", &id)?;
-        if body.get("label").is_none() && body.get("status").is_none() {
-            return Err(api::bad("label or status required"));
+        if body.get("label").is_none() && body.get("status").is_none() && body.get("usageCaps").is_none() {
+            return Err(api::bad("label, status or usageCaps required"));
+        }
+        if let Some(patch) = body.get("usageCaps") {
+            let a = record.as_mut().ok_or_else(|| api::bad("Account not found"))?;
+            super::usage_caps::apply_patch(a, patch, true).map_err(api::bad)?;
+            store::update(db, "claude", a)?;
         }
         if let Some(v) = body.get("label") {
             let name = v
@@ -282,7 +296,11 @@ pub(super) async fn patch(
                 store::update(db, "claude", a)?;
             }
         }
-        Ok(api::ok(record.unwrap_or_default()))
+        let mut record = record.unwrap_or_default();
+        if record.get("id").is_some() {
+            record["capState"] = super::usage_caps::state_for(db, "claude", &record, chrono::Utc::now().timestamp_millis());
+        }
+        Ok(api::ok(record))
     })
     .await
 }

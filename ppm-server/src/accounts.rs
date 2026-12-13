@@ -15,6 +15,7 @@ pub(crate) use claude_usage::{fetch_for_token as claude_usage_for_token, latest 
 pub(crate) mod codex_accounts;
 pub(crate) mod codex_usage_cache;
 mod codex_daily_guard;
+pub(crate) mod usage_caps;
 pub(crate) mod oauth;
 pub(crate) mod store;
 pub(crate) mod retry;
@@ -120,8 +121,10 @@ async fn codex_list(State(s): State<Server>) -> api::Reply {
     api::db(s, move |db| {
         let strategy = stored_codex_strategy(db)?;
         let mut accounts = store::all(db, "codex")?;
+        let now = chrono::Utc::now().timestamp_millis();
         for a in &mut accounts {
             a["signedOut"] = json!(accounts_state.refusal(a["id"].as_str().unwrap_or(""))==Some(None));
+            a["capState"] = usage_caps::state_for(db, "codex", a, now);
         }
         Ok(api::ok(json!({"accounts":accounts,"strategy":strategy})))
     })
@@ -395,7 +398,22 @@ pub(crate) async fn session_login(
     session: String,
     provider: &'static str,
 ) -> Result<Option<(String,String)>, api::Failure> {
+    session_login_for(s, session, provider, None).await
+}
+
+/// `session_login` for a turn on `model`: a Fable model also honours each account's Fable cap.
+pub(crate) async fn session_login_for(
+    s: Server,
+    session: String,
+    provider: &'static str,
+    model: Option<&str>,
+) -> Result<Option<(String,String)>, api::Failure> {
     use rusqlite::OptionalExtension;
+    let fable = usage_caps::is_fable_model(model);
+    // An account held back only by a projection on an old reading is read again before anything is decided.
+    if provider == "claude" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+        usage_caps::reread_claude_near_line(&s, &session, fable).await;
+    }
     let key = session.clone();
     let home = s.home.clone();
     let counts = s.account_retries.clone();
@@ -408,7 +426,9 @@ pub(crate) async fn session_login(
             if let Some(id)=&bound{
                 let usage=claude_usage::latest(db,id)?;
                 let parked=settings_store::get(db,&format!("claude_limit_until/{id}"))?.and_then(|v|v.as_i64()).unwrap_or(0)>chrono::Utc::now().timestamp();
-                if parked || usage["session"]["utilization"].as_f64().unwrap_or(0.)>=0.95 || usage["weekly"]["utilization"].as_f64().unwrap_or(0.)>=1.{bound=None;}
+                // A usage cap the account has reached lets go of the chat too: it moves at this turn's start.
+                let capped=rows.iter().find(|a|a["id"]==id.as_str()).and_then(|a|usage_caps::block_for(db,"claude",a,chrono::Utc::now().timestamp_millis(),fable)).is_some();
+                if parked || capped || usage["session"]["utilization"].as_f64().unwrap_or(0.)>=0.95 || usage["weekly"]["utilization"].as_f64().unwrap_or(0.)>=1.{bound=None;}
             }
         }
         Ok((bound,!rows.is_empty()))
@@ -428,9 +448,8 @@ pub(crate) async fn session_login(
             .iter()
             .filter(|a| a["status"] == "active" && s.account_codex.refusal(a["id"].as_str().unwrap_or("")).is_none())
             .collect();
-        let guarded: Vec<&Value> = usable.iter().copied().filter(|a| a["dailyGuardEnabled"] != false).collect();
-        // The bound account's own quota check and every guarded account's read run together: one read per account at a
-        // time (`usage_of`), so the bound account, when guarded, is read once and both callers share it.
+        // The bound account's own quota check and every guarded or capped account's read run together: one read per
+        // account at a time (`usage_of`), so the bound account, when guarded, is read once and both callers share it.
         let record = bound.as_ref().and_then(|id| rows.iter().find(|a| a["id"] == id.as_str()));
         let (bound_usage, blocked) = tokio::join!(
             async {
@@ -439,7 +458,7 @@ pub(crate) async fn session_login(
                     None => None,
                 }
             },
-            codex_accounts::guard_blocked(&s, &guarded)
+            codex_accounts::guard_blocked(&s, &usable)
         );
         if bound_usage.is_some_and(|q| ["fiveHour", "sevenDay"].iter().any(|k| q[*k].as_f64().unwrap_or(0.) >= 1.)) {
             bound = None;
@@ -449,7 +468,12 @@ pub(crate) async fn session_login(
                 bound = None;
             }
             if bound.is_none() && blocked.len() == usable.len() {
-                return Err(api::bad(blocked[0].message.clone()));
+                // Every account held back by its own usage cap: the chat says so as such, with when each frees up.
+                let capped: Vec<(String, usage_caps::CapBlock)> = blocked.iter().filter_map(|b| b.cap.clone()).collect();
+                if capped.len() == blocked.len() {
+                    return Err(usage_caps::refusal("Codex", &capped, chrono::Utc::now().timestamp_millis()));
+                }
+                return Err(api::bad(blocked.iter().find(|b| b.cap.is_none()).unwrap_or(&blocked[0]).message.clone()));
             }
             exclude = blocked.into_iter().map(|b| b.id).collect();
         }
@@ -459,10 +483,24 @@ pub(crate) async fn session_login(
         None => {
             let picked = if provider == "codex" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
                 codex_accounts::select_excluding(&s, None, &exclude).await?
+            } else if provider == "claude" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+                claude_accounts::pick_for(s.clone(), fable).await?
             } else {
                 pick_account(s.clone(), provider).await?
             };
-            picked["id"].as_str().ok_or_else(|| api::bad("No account is available."))?.to_owned()
+            match picked["id"].as_str() {
+                Some(id) => id.to_owned(),
+                None if provider == "claude" => { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+                    // Nothing left to pick: when caps are why, the refusal names them, and nothing goes over them.
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let (capped, every) = api::db(s.clone(), move |db| usage_caps::claude_capped(db, now, fable)).await?;
+                    if capped.is_empty() {
+                        return Err(api::bad("No account is available."));
+                    }
+                    return Err(usage_caps::refusal_of("Claude", &capped, now, every));
+                }
+                None => return Err(api::bad("No account is available.")),
+            }
         }
     };
     let home = s.home.clone();
@@ -578,7 +616,8 @@ fn claude_can_serve(db: &rusqlite::Connection, home: &std::path::Path, a: &Value
     };
     let (five_hour, weekly) = claude_utilization(db, id)?;
     let at_cap = |u: f64| (u * 100.0).round() >= 100.0;
-    Ok(token_ok && !at_cap(five_hour) && !at_cap(weekly))
+    let capped = usage_caps::block_for(db, "claude", a, now * 1000, false).is_some();
+    Ok(token_ok && !capped && !at_cap(five_hour) && !at_cap(weekly))
 }
 
 /// The latest 5-hour and weekly use of an account (TS `getLatestSnapshotForAccount`), 0 when unknown.
@@ -594,6 +633,7 @@ fn claude_utilization(db: &rusqlite::Connection, id: &str) -> Result<(f64, f64),
 /// no Claude account set up (the CLI's own sign-in answers).
 pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) -> Result<Option<(String, String)>, PickRefusal> {
     let home = s.home.clone();
+    usage_caps::reread_claude_near_line(&s, "", false).await;
     let picked = api::db(s.clone(), move |db| {
         let rows = store::all(db, "claude")?;
         let now = chrono::Utc::now().timestamp();
@@ -621,6 +661,12 @@ pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) ->
             }
         }
         usable.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+        if usable.is_empty() {
+            let (capped, every) = usage_caps::claude_capped(db, now * 1000, false)?;
+            if !capped.is_empty() {
+                return Ok(Err(PickRefusal::new("NO_ACCOUNT", usage_caps::refusal_of("Claude", &capped, now * 1000, every).1)));
+            }
+        }
         Ok(usable.into_iter().next().map(|(_, _, _, id)| Some(id))
             .ok_or_else(|| PickRefusal::new("NO_ACCOUNT", "No Claude account can take a request right now")))
     })
@@ -675,8 +721,11 @@ pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> 
             let exclude: Vec<String> = blocked.iter().map(|b| b.id.clone()).collect();
             let picked = codex_accounts::select_one_shot(&s, &exclude).await.map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
             picked["id"].as_str().map(str::to_owned).ok_or_else(|| {
+                let capped: Vec<(String, usage_caps::CapBlock)> = blocked.iter().filter_map(|b| b.cap.clone()).collect();
                 if blocked.is_empty() {
                     PickRefusal::new("NO_ACCOUNT", "No Codex account can take a request right now")
+                } else if capped.len() == blocked.len() {
+                    PickRefusal::new("NO_ACCOUNT", usage_caps::refusal_message("Codex", &capped, chrono::Utc::now().timestamp_millis()))
                 } else {
                     PickRefusal::new("NO_ACCOUNT", "No Codex account is left under its daily guard or with quota")
                 }
@@ -1061,5 +1110,131 @@ mod one_shot_pick_tests {
             codex_one_shot_pick(server.clone(), None).await,
             Err(refusal("NO_ACCOUNT", "Every Codex account is signed out (c1, c2). Press \"Sign in again\" on their cards in Settings → Accounts → Codex."))
         );
+    }
+}
+
+#[cfg(test)]
+mod usage_cap_rotation_tests {
+    use super::*;
+
+    fn cap(server: &Server, provider: &str, id: &str, caps: Value) {
+        let db = server._db_anchor.lock().unwrap();
+        let mut a = store::account(&db, provider, id).unwrap().unwrap();
+        a["usageCaps"] = caps;
+        store::update(&db, provider, &a).unwrap();
+    }
+    fn bound(server: &Server, session: &str, provider: &str, id: &str) {
+        let db = server._db_anchor.lock().unwrap();
+        bind(&db, session, provider, id).unwrap();
+    }
+    fn usage(server: &Server, id: &str, usage: Value) {
+        let db = server._db_anchor.lock().unwrap();
+        db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)", rusqlite::params![id, usage.to_string()]).unwrap();
+    }
+
+    /// A chat on an account that reached its cap moves at its next turn; without the cap it would have stayed
+    /// (96 % weekly is under the router's own 100 %).
+    #[tokio::test]
+    async fn a_chat_on_a_capped_claude_account_moves_at_its_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        seed_claude_usage(&server, "a1", 0.10, 0.96);
+        seed_claude_usage(&server, "a2", 0.10, 0.10);
+        bound(&server, "s1", "claude", "a1");
+        assert_eq!(session_login(server.clone(), "s1".into(), "claude").await.unwrap().unwrap().0, "a1", "no cap: stays");
+        cap(&server, "claude", "a1", json!({"weekly":95}));
+        assert_eq!(session_login(server.clone(), "s1".into(), "claude").await.unwrap().unwrap().0, "a2");
+        assert_eq!(session_login(server.clone(), "s9".into(), "claude").await.unwrap().unwrap().0, "a2", "a new chat never gets a1");
+    }
+
+    /// With every account at its cap the turn is refused, naming each one; nothing goes over a cap.
+    #[tokio::test]
+    async fn every_claude_account_capped_refuses_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        seed_claude_usage(&server, "a1", 0.10, 0.96);
+        seed_claude_usage(&server, "a2", 0.60, 0.10);
+        cap(&server, "claude", "a1", json!({"weekly":95}));
+        cap(&server, "claude", "a2", json!({"session":50}));
+        let refused = session_login(server.clone(), "s1".into(), "claude").await.unwrap_err();
+        assert!(usage_caps::is_refusal(&refused), "{}", refused.1);
+        assert!(refused.1.starts_with("Every Claude account is at its usage cap.\n"), "{}", refused.1);
+        assert!(refused.1.contains("a1: weekly cap 95% (96% used") && refused.1.contains("a2: 5-hour cap 50% (60% used"), "{}", refused.1);
+        let one_shot = claude_one_shot_pick(server.clone(), None).await.unwrap_err();
+        assert_eq!(one_shot.code, "NO_ACCOUNT");
+        assert!(one_shot.message.starts_with("Every Claude account is at its usage cap."), "{}", one_shot.message);
+    }
+
+    /// An uncapped account keeps today's rule: past 95 % it is still used when nothing else has room.
+    #[tokio::test]
+    async fn an_uncapped_account_is_still_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        seed_claude_usage(&server, "a1", 0.97, 0.10);
+        seed_claude_usage(&server, "a2", 0.97, 0.10);
+        cap(&server, "claude", "a2", json!({"session":95}));
+        assert_eq!(session_login(server.clone(), "s1".into(), "claude").await.unwrap().unwrap().0, "a1");
+    }
+
+    /// A Fable cap holds back Fable turns only.
+    #[tokio::test]
+    async fn a_fable_cap_moves_only_a_fable_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        usage(&server, "a1", json!({"session":{"utilization":0.1},"weekly":{"utilization":0.3},"weeklyScoped":[{"label":"Fable","utilization":0.95}]}));
+        seed_claude_usage(&server, "a2", 0.10, 0.10);
+        cap(&server, "claude", "a1", json!({"fable":90}));
+        bound(&server, "s1", "claude", "a1");
+        let login = |model: &'static str| session_login_for(server.clone(), "s1".into(), "claude", Some(model));
+        assert_eq!(login("claude-opus-5-5").await.unwrap().unwrap().0, "a1");
+        assert_eq!(login("claude-fable-5-2").await.unwrap().unwrap().0, "a2");
+    }
+
+    fn weekly(used: f64) -> Value {
+        json!({"sevenDay":used,"weekly":{"utilization":used,"windowHours":168.0,"resetsAt":"2099-01-05T00:00:00Z"}})
+    }
+
+    /// Codex: a capped account is passed over, and with every account capped the turn is refused as such.
+    #[tokio::test]
+    async fn codex_rotation_honours_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        for id in ["c0", "c1"] {
+            seed_codex_account(&server, id, std::path::Path::new(&format!("/homes/{id}")));
+        }
+        server.account_codex.set_quota("c0", weekly(0.96));
+        server.account_codex.set_quota("c1", weekly(0.10));
+        cap(&server, "codex", "c0", json!({"weekly":95}));
+        for session in ["x1", "x2", "x3"] {
+            assert_eq!(session_login(server.clone(), session.into(), "codex").await.unwrap().unwrap().0, "c1", "{session}");
+        }
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await.unwrap().unwrap().0, "c1");
+        cap(&server, "codex", "c1", json!({"weekly":5}));
+        let refused = session_login(server.clone(), "x4".into(), "codex").await.unwrap_err();
+        assert!(usage_caps::is_refusal(&refused), "{}", refused.1);
+        assert!(refused.1.starts_with("Every Codex account is at its usage cap.\n"), "{}", refused.1);
+        let one_shot = codex_one_shot_pick(server.clone(), None).await.unwrap_err();
+        assert!(one_shot.message.starts_with("Every Codex account is at its usage cap."), "{}", one_shot.message);
+    }
+
+    /// The account list says what holds each account back, for the card.
+    #[tokio::test]
+    async fn the_claude_list_carries_cap_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        seed_claude_usage(&server, "a1", 0.10, 0.96);
+        cap(&server, "claude", "a1", json!({"weekly":95}));
+        let listed = claude_accounts::list(State(server.clone())).await.unwrap().0["data"].clone();
+        let state = &listed[0]["capState"]["blocked"];
+        assert_eq!((state["window"].as_str(), state["cap"].as_u64(), state["early"].as_bool()), (Some("weekly"), Some(95), Some(false)));
     }
 }

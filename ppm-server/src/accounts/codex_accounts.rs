@@ -1,4 +1,4 @@
-use super::{codex_daily_guard, store};
+use super::{codex_daily_guard, store, usage_caps};
 use crate::{api, chat::codex_usage, codex::Client, storage::platform_win, Server};
 use axum::{
     body::Bytes,
@@ -208,6 +208,17 @@ pub(super) async fn patch(
     raw: Bytes,
 ) -> api::Reply {
     let b = body(&raw);
+    if let Some(patch) = b.get("usageCaps").cloned() {
+        return api::db(s, move |db| {
+            let mut a = store::account(db, "codex", &id)?
+                .ok_or_else(|| error(StatusCode::NOT_FOUND, "Account not found"))?;
+            usage_caps::apply_patch(&mut a, &patch, false).map_err(bad)?;
+            store::update(db, "codex", &a)?;
+            a["capState"] = usage_caps::state_for(db, "codex", &a, chrono::Utc::now().timestamp_millis());
+            Ok(api::ok(a))
+        })
+        .await;
+    }
     let (k, v) = if let Some(status) = b.get("status") {
         if !matches!(status.as_str(), Some("active" | "disabled")) {
             return Err(bad("status must be active or disabled"));
@@ -216,7 +227,7 @@ pub(super) async fn patch(
     } else if b["dailyGuardEnabled"].is_boolean() {
         ("dailyGuardEnabled", b["dailyGuardEnabled"].clone())
     } else {
-        return Err(bad("status or dailyGuardEnabled is required"));
+        return Err(bad("status, dailyGuardEnabled or usageCaps is required"));
     };
     api::db(s, move |db| {
         let mut a = store::account(db, "codex", &id)?
@@ -708,23 +719,73 @@ pub(crate) async fn test_read(s: &Server, id: &str) -> Result<Value, String> {
 async fn usages_of(s: &Server, accounts: &[&Value]) -> Vec<Value> {
     futures_util::future::join_all(accounts.iter().map(|a| usage_of(s, a))).await
 }
-/// An account its daily guard holds back right now, with the refusal's words.
+/// An account its daily guard or one of its usage caps holds back right now, with the refusal's words. `cap` is set
+/// when a cap (not the guard) is why, with the label it is named by.
 pub(crate) struct GuardBlock {
     pub id: String,
     pub message: String,
+    pub cap: Option<(String, usage_caps::CapBlock)>,
 }
-/// TS `dailyGuardBlockedIds`: the accounts among `accounts` whose daily guard holds them back, in order.
+/// TS `dailyGuardBlockedIds`, plus the accounts their own usage caps hold back: in order, the guard named first when
+/// both apply. An account with neither a guard nor a cap is not read.
 pub(crate) async fn guard_blocked(s: &Server, accounts: &[&Value]) -> Vec<GuardBlock> {
     let now = s.account_codex.now_ms();
-    let guarded: Vec<&Value> = accounts.iter().copied().filter(|a| a["dailyGuardEnabled"] != false).collect();
-    let usages = usages_of(s, &guarded).await;
+    let watched: Vec<&Value> = accounts
+        .iter()
+        .copied()
+        .filter(|a| a["dailyGuardEnabled"] != false || usage_caps::Caps::of(a).any())
+        .collect();
+    let usages = usages_of(s, &watched).await;
+    let caps = cap_blocks(s, &watched).await;
     let mut blocked = Vec::new();
-    for (a, usage) in guarded.iter().zip(usages) {
-        if let Some(state) = codex_daily_guard::verdict(&usage, now).filter(|st| st.blocked) {
-            blocked.push(GuardBlock { id: a["id"].as_str().unwrap_or_default().to_owned(), message: codex_daily_guard::message(&state) });
+    for ((a, usage), cap) in watched.iter().zip(usages).zip(caps) {
+        let id = a["id"].as_str().unwrap_or_default().to_owned();
+        if a["dailyGuardEnabled"] != false {
+            if let Some(state) = codex_daily_guard::verdict(&usage, now).filter(|st| st.blocked) {
+                blocked.push(GuardBlock { id, message: codex_daily_guard::message(&state), cap: None });
+                continue;
+            }
+        }
+        if let Some(b) = cap {
+            let label = usage_caps::label_of(a);
+            let message = usage_caps::describe(&label, &b, chrono::Utc::now().timestamp_millis());
+            blocked.push(GuardBlock { id, message, cap: Some((label, b)) });
         }
     }
     blocked
+}
+/// What each of `accounts`' usage caps holds back, from the stored readings (which `usage_of` keeps current). An
+/// account held back only by a projection on an old reading is read again first, at most once a minute.
+async fn cap_blocks(s: &Server, accounts: &[&Value]) -> Vec<Option<usage_caps::CapBlock>> {
+    let records: Vec<Value> = accounts.iter().map(|a| (*a).clone()).collect();
+    if !records.iter().any(|a| usage_caps::Caps::of(a).any()) {
+        return vec![None; records.len()];
+    }
+    let read = |records: Vec<Value>| {
+        api::db(s.clone(), move |db| {
+            let db: &rusqlite::Connection = db;
+            let now = chrono::Utc::now().timestamp_millis();
+            Ok(records.iter().map(|a| usage_caps::block_for(db, "codex", a, now, false)).collect::<Vec<_>>())
+        })
+    };
+    let first = read(records.clone()).await.unwrap_or_else(|_| vec![None; records.len()]);
+    let due: Vec<String> = records
+        .iter()
+        .zip(&first)
+        .filter(|(_, b)| b.as_ref().is_some_and(usage_caps::reread_wanted))
+        .map(|(a, _)| a["id"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    if due.is_empty() {
+        return first;
+    }
+    // Side by side; an account another turn is re-reading right now is waited for, not read twice.
+    futures_util::future::join_all(due.iter().map(|id| {
+        usage_caps::reread_once("codex", id, async move {
+            super::codex_usage_cache::refresh(s, id).await;
+        })
+    }))
+    .await;
+    read(records.clone()).await.unwrap_or(first)
 }
 /// TS `dailyGuardError`: the refusal of a turn on a live chat whose account opted into pacing and is over its cap.
 pub(crate) async fn guard_refusal(s: &Server, a: &Value) -> Option<String> {
@@ -780,8 +841,14 @@ pub(crate) async fn select_excluding(s: &Server, rotate_from: Option<&str>, excl
             }
         })
         .collect();
-    let usages = usages_of(s, &eligible.iter().collect::<Vec<_>>()).await;
-    for (a, q) in eligible.into_iter().zip(usages) {
+    let refs = eligible.iter().collect::<Vec<_>>();
+    let usages = usages_of(s, &refs).await;
+    // An account at its own usage cap is never handed out, not even when nothing else is left.
+    let capped = cap_blocks(s, &refs).await;
+    for ((a, q), cap) in eligible.into_iter().zip(usages).zip(capped) {
+        if cap.is_some() {
+            continue;
+        }
         candidates.push((
             a,
             [q["fiveHour"].as_f64(),q["sevenDay"].as_f64()].into_iter().flatten().reduce(f64::max).unwrap_or(f64::INFINITY),
@@ -824,8 +891,13 @@ pub(crate) async fn select_one_shot(s: &Server, exclude: &[String]) -> Result<Va
             s.account_codex.refusal(id).is_none() && !exclude.iter().any(|x| x == id)
         })
         .collect();
-    let usages = usages_of(s, &eligible.iter().collect::<Vec<_>>()).await;
-    for (a, q) in eligible.into_iter().zip(usages) {
+    let refs = eligible.iter().collect::<Vec<_>>();
+    let usages = usages_of(s, &refs).await;
+    let capped = cap_blocks(s, &refs).await;
+    for ((a, q), cap) in eligible.into_iter().zip(usages).zip(capped) {
+        if cap.is_some() {
+            continue;
+        }
         candidates.push((
             a,
             [q["fiveHour"].as_f64(), q["sevenDay"].as_f64()]

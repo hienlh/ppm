@@ -11,7 +11,7 @@ import type { LimitBucket } from "../../../../types/chat";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { barColor, formatResetAt, formatResetTime, pctColor } from "./account-usage-format";
 
-export function AccountUsageBar({ label, pct, reset, resetsAt }: {
+export function AccountUsageBar({ label, pct, reset, resetsAt, cap }: {
   label: string;
   /** 0-100, the share used. Null renders the row with an em dash instead of a bar. */
   pct: number | null;
@@ -20,12 +20,18 @@ export function AccountUsageBar({ label, pct, reset, resetsAt }: {
   /** The same moment as an absolute timestamp, shown on hover. Optional: a caller holding
    *  only a percentage has no bucket to take it from. */
   resetsAt?: string | null;
+  /** The account's usage cap for this window (whole percent). Below 100 it is drawn as a tick on the bar. */
+  cap?: number;
 }) {
+  const capped = cap != null && cap < 100;
   const resetOn = formatResetAt(resetsAt);
   return (
     <div className="space-y-1" data-testid="account-usage-bar">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-text-primary">{label}</span>
+        <span className="text-xs font-medium text-text-primary">
+          {label}
+          {capped && <span className="ml-1 font-normal text-text-subtle tabular-nums">· cap {cap}%</span>}
+        </span>
         {reset && (
           // The relative figure stays on the card and the exact moment sits behind it: one
           // answers "can I keep going", the other "will it be back by three", and only the
@@ -41,11 +47,19 @@ export function AccountUsageBar({ label, pct, reset, resetsAt }: {
         )}
       </div>
       <div className="flex items-center gap-2">
-        <div className="flex-1 h-2 rounded-full bg-border overflow-hidden">
+        <div className="relative flex-1 h-2 rounded-full bg-border overflow-hidden">
           {pct != null && (
             <div
               className={`h-full rounded-full transition-all ${barColor(pct)}`}
               style={{ width: `${Math.min(pct, 100)}%` }}
+            />
+          )}
+          {capped && (
+            <div
+              aria-hidden
+              data-testid="usage-cap-tick"
+              className="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-text-primary"
+              style={{ left: `${cap}%` }}
             />
           )}
         </div>
@@ -58,7 +72,7 @@ export function AccountUsageBar({ label, pct, reset, resetsAt }: {
 }
 
 /** A Claude rate-limit bucket as a usage bar. Renders nothing when the bucket is absent. */
-export function AccountBucketRow({ label, bucket }: { label: string; bucket?: LimitBucket }) {
+export function AccountBucketRow({ label, bucket, cap }: { label: string; bucket?: LimitBucket; cap?: number }) {
   if (!bucket) return null;
   return (
     <AccountUsageBar
@@ -66,6 +80,7 @@ export function AccountBucketRow({ label, bucket }: { label: string; bucket?: Li
       pct={Math.round(bucket.utilization * 100)}
       reset={formatResetTime(bucket)}
       resetsAt={bucket.resetsAt}
+      cap={cap}
     />
   );
 }

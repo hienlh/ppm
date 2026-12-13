@@ -1,5 +1,6 @@
 /** State and requests for the Codex accounts pane, including cancellable login flows. */
 
+import type { CapState, UsageCaps } from "../../../../shared/account-usage-caps";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, getAuthToken } from "@/lib/api-client";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
@@ -11,6 +12,10 @@ export interface CodexAccount {
   id: string; label: string; type: string; planType?: string | null; status?: "active" | "disabled"; dailyGuardEnabled?: boolean;
   /** The server saw this account's login refused (revoked or expired). Live, not stored. */
   signedOut?: boolean;
+  /** The share of each quota window PPM may spend on this account (whole percent; unset = 100). */
+  usageCaps?: UsageCaps;
+  /** What the server says holds the account back now. */
+  capState?: CapState;
 }
 
 /** Why a signed-out Codex card is dimmed, and what the chip does when pressed. */
@@ -214,6 +219,12 @@ export function useCodexAccounts(onDone: () => void) {
       setToggling((prev) => { const n = new Set(prev); n.delete(id); return n; });
     }
   };
+  /** Throws with the server's message, which the caps dialog shows. The reload after it is not the save's
+   *  outcome, so a failed reload does not turn a saved change into an error. */
+  const saveCaps = async (id: string, caps: UsageCaps) => {
+    await api.patch(`/api/codex-accounts/${id}`, { usageCaps: caps });
+    void load();
+  };
   const changeStrategy = async (s: Strategy) => { setStrategy(s); try { await api.put("/api/codex-accounts/strategy", { strategy: s }); } catch { /* revert on reload */ } };
 
   const doExport = async () => {
@@ -259,6 +270,6 @@ export function useCodexAccounts(onDone: () => void) {
     load, addApiKey,
     startDevice: (reloginAccountId?: string) => startLogin("device", reloginAccountId),
     startBrowser: (reloginAccountId?: string) => startLogin("browser", reloginAccountId),
-    browser, loginStarting, callbackUrl, setCallbackUrl, submittingCallback, submitCallback, cancelLogin, remove, toggle, toggleDailyGuard, changeStrategy, doExport, doImport,
+    browser, loginStarting, callbackUrl, setCallbackUrl, submittingCallback, submitCallback, cancelLogin, remove, toggle, toggleDailyGuard, saveCaps, changeStrategy, doExport, doImport,
   };
 }

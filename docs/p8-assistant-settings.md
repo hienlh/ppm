@@ -78,7 +78,7 @@ A full audit of the Settings window is in `plans/reports/explore-261212-1615-rus
 | `settings_collab.rs` | The whole Session collaboration block, the automatic-message limits included. |
 | `settings_ai_more.rs` | New chat provider, resume recovery, Claude's built-in cron, the memory guard, next-message suggestions, and per provider the turn limit, budget, thinking budget, agent teams, 1M context, inherited MCP servers, additional instructions (always a card), Codex's context window settings. |
 | `settings_voice.rs` | The read-only `whisper` block of `settings_get area=voice`, the self-learning switches, Vietnamese fixes, project words, and reading answers aloud. |
-| `settings_accounts.rs` | Retries and cooldown parking, each account's name and on/off switch (a card), Codex's and Antigravity's rotation (a card), Codex's daily guard (a card when switched off). |
+| `settings_accounts.rs` | Retries and cooldown parking, each account's name and on/off switch (a card), Codex's and Antigravity's rotation (a card), Codex's daily guard (a card when switched off), each account's usage caps (`cap_session`, `cap_weekly`, Claude's `cap_fable` once the account reports Fable; lowering is direct, raising is a card). |
 | `settings_assistant_more.rs` | The provider new Assistant sessions start on, the main session, the folders managers may attach files from (a card when one is added), and per manager chat its Telegram detail (a card toward whole messages), its digest, and revoking its spec approvals (granting is `never`). |
 | `settings_misc.rs` | The PPM memory switch and where its search by meaning runs (a card toward an API), and the interface preferences kept on the server, sent through `PUT /api/settings/ui-prefs` with only `UI_PREF_WRITES`. |
 
