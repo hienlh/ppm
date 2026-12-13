@@ -611,6 +611,7 @@ async fn run() -> storage::Result<()> {
     learn::triggers::start((*root).clone());
     // ppm/154 phase C: each lesson's effect measured once a day (SQL only), retire cards when effects are on.
     learn::effects::start((*root).clone());
+    let shutdown_signals = ShutdownSignals::install(&root.home);
     assistant::startup::start((*root).clone());
     // Chats a manager handed work to that stopped where nothing will start them again: told to that manager.
     tasks::child_alerts::start((*root).clone());
@@ -700,71 +701,181 @@ async fn run() -> storage::Result<()> {
         },
     )
     .ok();
-    #[cfg(windows)]
-    {
-        use axum::serve::ListenerExt;
-        let listener = listener.tap_io(|stream| {
-            storage::platform_win::clear_socket_inherit(stream);
-        });
-        tokio::select! {
-            res = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            ) => {
-                shutdown_net.shutdown(&shutdown_home).await;
-                res?;
-            }
-            _ = server_shutdown_signal() => {
-                shutdown_net.shutdown(&shutdown_home).await;
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        tokio::select! {
-            res = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            ) => {
-                shutdown_net.shutdown(&shutdown_home).await;
-                res?;
-            }
-            _ = server_shutdown_signal() => {
-                shutdown_net.shutdown(&shutdown_home).await;
-            }
-        }
-    }
-    drop(endpoint_guard);
-    Ok(())
+    serve_until_shutdown(
+        listener,
+        app,
+        &root,
+        &shutdown_net,
+        &shutdown_home,
+        endpoint_guard,
+        _activity_guard,
+        shutdown_signals,
+    )
+    .await
 }
 
-async fn server_shutdown_signal() {
+async fn serve_until_shutdown(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    root: &Server,
+    shutdown_net: &network::NetworkState,
+    shutdown_home: &std::path::Path,
+    endpoint_guard: Option<ops::endpoint_file::EndpointGuard>,
+    activity_guard: Option<supervisor::recycle::ServerActivityGuard>,
+    shutdown_signals: ShutdownSignals,
+) -> storage::Result<()> {
+    let trigger = {
+        #[cfg(windows)]
+        {
+            use axum::serve::ListenerExt;
+            let listener = listener.tap_io(|stream| {
+                storage::platform_win::clear_socket_inherit(stream);
+            });
+            tokio::select! {
+                res = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                ) => {
+                    tokio::join!(
+                        assistant::startup::shutdown(root, "serve-exit"),
+                        shutdown_net.shutdown(shutdown_home),
+                    );
+                    drop(endpoint_guard);
+                    drop(activity_guard);
+                    res?;
+                    return Ok(());
+                }
+                trigger = shutdown_signals.wait() => trigger,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::select! {
+                res = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                ) => {
+                    tokio::join!(
+                        assistant::startup::shutdown(root, "serve-exit"),
+                        shutdown_net.shutdown(shutdown_home),
+                    );
+                    drop(endpoint_guard);
+                    drop(activity_guard);
+                    res?;
+                    return Ok(());
+                }
+                trigger = shutdown_signals.wait() => trigger,
+            }
+        }
+    };
+    // Unified graceful shutdown on SIGTERM/SIGINT/shutdown-file: the listening socket is already
+    // dropped above, and every teardown step runs to completion while the Tokio runtime is alive.
+    tokio::join!(
+        assistant::startup::shutdown(root, trigger),
+        shutdown_net.shutdown(shutdown_home),
+    );
+    drop(endpoint_guard);
+    drop(activity_guard);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    // Exit directly once graceful teardown finishes (matching TS `src/server/index.ts` and avoiding
+    // `#[tokio::main]` dropping the runtime while an in-flight `spawn_blocking` task is inside
+    // `Handle::block_on` with a timer, which shuts down the time driver first and panics that worker
+    // at `tokio/src/runtime/time/entry.rs` with "A Tokio 1.x context was found, but it is being shutdown.").
+    std::process::exit(0);
+}
+
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).ok();
-        let mut int = signal(SignalKind::interrupt()).ok();
-        tokio::select! {
-            _ = async {
-                if let Some(s) = term.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; }
-            } => {}
-            _ = async {
-                if let Some(s) = int.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; }
-            } => {}
+    term: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    int: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    home: std::path::PathBuf,
+    #[cfg(windows)]
+    sig_int: Option<tokio::signal::windows::CtrlC>,
+    #[cfg(windows)]
+    sig_break: Option<tokio::signal::windows::CtrlBreak>,
+    #[cfg(windows)]
+    sig_close: Option<tokio::signal::windows::CtrlClose>,
+    #[cfg(windows)]
+    sig_shutdown: Option<tokio::signal::windows::CtrlShutdown>,
+}
+
+impl ShutdownSignals {
+    fn install(_home: &std::path::Path) -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let term = signal(SignalKind::terminate()).ok();
+            let int = signal(SignalKind::interrupt()).ok();
+            if term.is_none() {
+                log_warn!("assistant-startup", "could not listen for SIGTERM; a stop will read as a crash");
+            }
+            Self { term, int }
+        }
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+            let sig_int = ctrl_c().ok();
+            let sig_break = ctrl_break().ok();
+            let sig_close = ctrl_close().ok();
+            let sig_shutdown = ctrl_shutdown().ok();
+            if sig_int.is_none() && sig_break.is_none() && sig_close.is_none() && sig_shutdown.is_none() {
+                log_warn!("assistant-startup", "could not install Windows console control handlers; relying on .server-shutdown polling");
+            }
+            Self {
+                home: _home.to_path_buf(),
+                sig_int,
+                sig_break,
+                sig_close,
+                sig_shutdown,
+            }
         }
     }
-    #[cfg(windows)]
-    {
-        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
-        let mut c = ctrl_c().ok();
-        let mut b = ctrl_break().ok();
-        let mut cl = ctrl_close().ok();
-        let mut sh = ctrl_shutdown().ok();
-        tokio::select! {
-            _ = async { if let Some(s) = c.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
-            _ = async { if let Some(s) = b.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
-            _ = async { if let Some(s) = cl.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
-            _ = async { if let Some(s) = sh.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+
+    async fn wait(mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = async {
+                    if let Some(s) = self.term.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; }
+                } => "SIGTERM",
+                _ = async {
+                    if let Some(s) = self.int.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; }
+                } => "SIGINT",
+            }
+        }
+        #[cfg(windows)]
+        {
+            let shutdown_file = self.home.join(".server-shutdown");
+            let mut poll = tokio::time::interval(std::time::Duration::from_millis(200));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    res = async { self.sig_int.as_mut().unwrap().recv().await }, if self.sig_int.is_some() => {
+                        if res.is_some() { return "SIGINT"; }
+                        self.sig_int = None;
+                    }
+                    res = async { self.sig_break.as_mut().unwrap().recv().await }, if self.sig_break.is_some() => {
+                        if res.is_some() { return "SIGTERM"; }
+                        self.sig_break = None;
+                    }
+                    res = async { self.sig_close.as_mut().unwrap().recv().await }, if self.sig_close.is_some() => {
+                        if res.is_some() { return "SIGTERM"; }
+                        self.sig_close = None;
+                    }
+                    res = async { self.sig_shutdown.as_mut().unwrap().recv().await }, if self.sig_shutdown.is_some() => {
+                        if res.is_some() { return "SIGTERM"; }
+                        self.sig_shutdown = None;
+                    }
+                    _ = poll.tick() => {
+                        if assistant::startup::take_shutdown_file(&shutdown_file) {
+                            return "shutdown file";
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2249,5 +2360,244 @@ mod card_file_view_tests {
                 assert!(String::from_utf8_lossy(&body).contains("Access denied"));
             }
         }
+    }
+}
+
+
+#[cfg(all(test, unix))]
+mod shutdown_panic_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const CHILD_HOME_ENV: &str = "PPM_TEST_P137_HOME";
+    const CHILD_MODE_ENV: &str = "PPM_TEST_P137_MODE";
+
+    #[test]
+    #[ignore = "child process for shutdown_panic_tests"]
+    fn shutdown_child() {
+        let Some(home) = std::env::var_os(CHILD_HOME_ENV) else { return };
+        let mode = std::env::var(CHILD_MODE_ENV).unwrap_or_default();
+        let home = std::path::PathBuf::from(home);
+        plog::use_records();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let res: storage::Result<()> = rt.block_on(async move {
+            let server = test_server(&home);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let endpoint_guard = ops::endpoint_file::publish_server_endpoint(
+                &server.home,
+                &ops::endpoint_file::PublishEndpointInfo {
+                    port,
+                    host: "127.0.0.1",
+                    db_file: "ppm-rs.db",
+                    version: ops::upgrade::VERSION,
+                    instance_id: &server.instance_id,
+                    hello_port: None,
+                },
+            )
+            .ok();
+            let app = Router::new().route("/health", get(|| async { "ok" }));
+            let shutdown_signals = ShutdownSignals::install(&server.home);
+            assistant::chat_control::install(server.clone());
+            assistant::startup::start(server.clone()).expect("assistant startup");
+            let _pty = server.terminals.create_marked(&home, home.clone()).expect("create test pty");
+            if mode == "locked_with_block_on" {
+                // Production had live PTY sessions (`terminal.sessions=22`) so `terminals.kill_all()`
+                // yields on its 500ms grace sleep right after `record_clean_stop`, plus an in-flight
+                // `spawn_blocking` task calling `Handle::current().block_on(sleep)` (like `specs::read::view`
+                // or `org::rules::managed_file::update`).
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(());
+                    tokio::runtime::Handle::current().block_on(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    });
+                });
+                let _ = rx.await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            println!("\nP137-READY");
+            let _ = std::io::stdout().flush();
+            let shutdown_net = server.network.clone();
+            let shutdown_home = (*server.home).clone();
+            serve_until_shutdown(
+                listener,
+                app,
+                &server,
+                &shutdown_net,
+                &shutdown_home,
+                endpoint_guard,
+                None,
+                shutdown_signals,
+            )
+            .await
+        });
+        res.unwrap();
+    }
+
+    fn spawn_child(home: &std::path::Path, mode: &str) -> std::process::Child {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shutdown_panic_tests::shutdown_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_HOME_ENV, home)
+            .env(CHILD_MODE_ENV, mode)
+            .env("PPM_RS_HOME", home)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn shutdown child");
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("read child stdout");
+            assert!(n > 0, "child exited before printing P137-READY");
+            if line.contains("P137-READY") {
+                break;
+            }
+        }
+        child
+    }
+
+    fn wait_child(child: &mut std::process::Child, timeout: Duration) -> (std::process::ExitStatus, String) {
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        let stderr_reader = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr_pipe.read_to_string(&mut s);
+            s
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(st) = child.try_wait().expect("try_wait child") {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let st = child.wait().expect("wait killed child");
+                let stderr = stderr_reader.join().unwrap_or_default();
+                panic!("child timed out after {timeout:?} (status={st:?}):\n{stderr}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let stderr = stderr_reader.join().unwrap_or_default();
+        (status, stderr)
+    }
+
+    fn read_run_log(home: &std::path::Path) -> Vec<assistant::restart_news::ServerRun> {
+        let db = storage::open(home).expect("open db");
+        let raw: Option<String> = db
+            .query_row("SELECT value FROM settings WHERE key='server_run_log'", [], |r| r.get(0))
+            .ok();
+        assistant::restart_news::parse_runs(raw.as_deref())
+    }
+
+    #[test]
+    fn sigterm_with_locked_db_and_inflight_block_on_never_panics_and_marks_unclean() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(dir.path(), "locked_with_block_on");
+        let pid = child.id();
+        let endpoint = ops::endpoint_file::endpoint_file_path("ppm-rs.db", pid, dir.path());
+        assert!(endpoint.exists(), "endpoint file should be published before SIGTERM");
+
+        // Hold the SQLite write lock across the entire shutdown so `server_run_log` hits `database is locked`.
+        let lock_conn = rusqlite::Connection::open(dir.path().join("ppm-rs.db")).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        unsafe {
+            assert_eq!(libc::kill(pid as libc::pid_t, libc::SIGTERM), 0);
+        }
+
+        let (status, stderr) = wait_child(&mut child, Duration::from_secs(15));
+        lock_conn.execute_batch("COMMIT;").unwrap();
+        drop(lock_conn);
+
+        assert!(
+            !stderr.contains("panicked"),
+            "shutdown must never panic when server_run_log hits a locked DB:\n{stderr}"
+        );
+        assert!(
+            status.success(),
+            "shutdown must exit 0 even when server_run_log could not be saved (status={status:?}):\n{stderr}"
+        );
+        assert!(
+            stderr.contains("could not save server_run_log: database is locked"),
+            "expected WARN when server_run_log could not be saved:\n{stderr}"
+        );
+        assert!(!endpoint.exists(), "endpoint file must be removed on clean shutdown");
+
+        // The run was left without stoppedAt, so the next start reads it as unclean (like TS).
+        let runs = read_run_log(dir.path());
+        assert_eq!(runs.len(), 1, "expected the initial run in server_run_log: {runs:?}");
+        assert_eq!(runs[0].stopped_at, None, "locked write must leave stoppedAt unset");
+        let next = assistant::restart_news::describe_start(
+            runs[0].started_at + 10_000,
+            ops::upgrade::VERSION,
+            None,
+            None,
+            runs.last(),
+            None,
+        );
+        assert_eq!(next["cleanStop"], serde_json::json!(false));
+        assert_eq!(next["kind"], serde_json::json!("crash"));
+    }
+
+    #[test]
+    fn sigterm_with_transient_db_write_lock_retries_via_busy_timeout_and_records_clean_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(dir.path(), "transient_lock");
+        let pid = child.id();
+        let endpoint = ops::endpoint_file::endpoint_file_path("ppm-rs.db", pid, dir.path());
+        assert!(endpoint.exists(), "endpoint file should be published before SIGTERM");
+
+        // Hold the SQLite write lock briefly (300ms < 5000ms busy_timeout), then release it.
+        let lock_conn = rusqlite::Connection::open(dir.path().join("ppm-rs.db")).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        unsafe {
+            assert_eq!(libc::kill(pid as libc::pid_t, libc::SIGTERM), 0);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        lock_conn.execute_batch("COMMIT;").unwrap();
+        drop(lock_conn);
+
+        let (status, stderr) = wait_child(&mut child, Duration::from_secs(10));
+        assert!(
+            !stderr.contains("panicked"),
+            "shutdown must never panic:\n{stderr}"
+        );
+        assert!(
+            status.success(),
+            "shutdown must exit 0 (status={status:?}):\n{stderr}"
+        );
+        assert!(!endpoint.exists(), "endpoint file must be removed on clean shutdown");
+
+        let runs = read_run_log(dir.path());
+        assert_eq!(runs.len(), 1, "expected one run in server_run_log: {runs:?}");
+        assert!(
+            runs[0].stopped_at.is_some(),
+            "transient lock (< busy_timeout) must be retried so stoppedAt is saved: {runs:?}"
+        );
+        assert_eq!(runs[0].stop_trigger.as_deref(), Some("SIGTERM"));
+        let next = assistant::restart_news::describe_start(
+            runs[0].started_at + 10_000,
+            ops::upgrade::VERSION,
+            None,
+            None,
+            runs.last(),
+            None,
+        );
+        assert_eq!(next["cleanStop"], serde_json::json!(true));
     }
 }
