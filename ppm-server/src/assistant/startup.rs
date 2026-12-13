@@ -947,9 +947,21 @@ pub fn stop() {
 /// and the memory host concurrently, before stopping command scopes and tearing down the Assistant
 /// wake services.
 pub(crate) async fn shutdown(s: &Server, trigger: &str) {
-    let s_stop = s.clone();
-    let trigger_owned = trigger.to_owned();
-    let _ = tokio::task::spawn_blocking(move || record_clean_stop(&s_stop, &trigger_owned)).await;
+    shutdown_inner(s, Some(trigger)).await;
+}
+
+/// Unclean teardown when the HTTP listener exits with an error: runs the same resource teardown as
+/// `shutdown`, but deliberately omits `record_clean_stop` so the next start reads this run as a crash.
+pub(crate) async fn shutdown_unclean(s: &Server) {
+    shutdown_inner(s, None).await;
+}
+
+async fn shutdown_inner(s: &Server, trigger: Option<&str>) {
+    if let Some(trigger) = trigger {
+        let s_stop = s.clone();
+        let trigger_owned = trigger.to_owned();
+        let _ = tokio::task::spawn_blocking(move || record_clean_stop(&s_stop, &trigger_owned)).await;
+    }
     tokio::join!(
         s.terminals.kill_all(),
         crate::schedules::stop(s),
