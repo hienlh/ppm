@@ -44,7 +44,10 @@
         },
         "decision": {
           "type": "string",
-          "enum": ["allow", "deny"],
+          "enum": [
+            "allow",
+            "deny"
+          ],
           "description": "Allow (or answer) the card, or deny (or skip) it."
         },
         "answersById": {
@@ -58,7 +61,12 @@
           "description": "A question card's answers."
         }
       },
-      "required": ["project", "sessionId", "requestId", "decision"],
+      "required": [
+        "project",
+        "sessionId",
+        "requestId",
+        "decision"
+      ],
       "additionalProperties": false
     },
     "annotations": {
@@ -92,7 +100,10 @@
           "description": "The id of an open card that replaces them, when one does."
         }
       },
-      "required": ["cards", "reason"],
+      "required": [
+        "cards",
+        "reason"
+      ],
       "additionalProperties": false
     },
     "annotations": {
@@ -124,6 +135,37 @@
     },
     "annotations": {
       "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "card_offer",
+    "title": "Put a card back in front of the user",
+    "description": "When the user tells you in words what to do about one of your waiting decision cards (\"bấm lùi đi\", \"ok cái thẻ deploy\"), never pass their words on as the answer and never answer the card yourself: a manager acts only on the user's own press. Send them the card itself with this tool: it goes to their Telegram with its real buttons and your `question` above it, asked in their language and naming the button you think they mean and what it does (\"Anh muốn bấm: Restore 1.4 (đưa bản 1.4 về ngay, site ngừng ~30 phút)?\"). One tap answers it. Find the card with chats_attention or card_lookup first. Fails when Telegram is not connected or the card shows no buttons there; then tell the user to press it in PPM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "card": {
+          "type": "string",
+          "description": "The card's id, or at least its first 4 characters."
+        },
+        "choice": {
+          "type": "string",
+          "description": "The id of the option you think the user means (`ok` for a card whose only button is OK)."
+        },
+        "question": {
+          "type": "string",
+          "description": "One line, at most 200 characters, in the user's language: which button you think they mean and what it does."
+        }
+      },
+      "required": [
+        "card"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
       "openWorldHint": false
     }
   },

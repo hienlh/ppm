@@ -92,9 +92,10 @@ pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 36] = [
     "mcp__ppm-sessions__session_schedule_set_enabled",
     "mcp__ppm-sessions__session_schedule_propose_script",
     "mcp__ppm-sessions__session_schedule_claim",
-    // REPORT_TO_ASSISTANT_TOOL + CARD_TOOLS (2)
+    // REPORT_TO_ASSISTANT_TOOL + CARD_TOOLS (3)
     "mcp__ppm-sessions__report_to_assistant",
     "mcp__ppm-sessions__report_withdraw",
+    "mcp__ppm-sessions__report_update",
     // OPEN_FOR_USER_TOOLS (1)
     "mcp__ppm-sessions__open_for_user",
     // VAULT_TOOLS (3)

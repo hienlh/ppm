@@ -636,12 +636,14 @@ impl Relay {
                     card_id: id.into(),
                     op: "ok".into(),
                     draft_sha256: card["payload"]["draft"]["sha256"].as_str().map(str::to_owned),
+                    rev: Some(card["payload"]["rev"].as_i64().unwrap_or(0)),
                     ..CardPress::default()
                 },
                 Op::Choose => CardPress {
                     card_id: id.into(),
                     op: "choose".into(),
                     option_id: b.option_id.clone(),
+                    rev: Some(card["payload"]["rev"].as_i64().unwrap_or(0)),
                     ..CardPress::default()
                 },
                 Op::Approve | Op::Revert => {
@@ -697,6 +699,38 @@ impl Relay {
             }
         }
         (html, rows, fallback_html)
+    }
+
+    /// Sends a card once more with its real buttons, `head_html` above it, under `reply_to` when given: how a reply in
+    /// words that only picked a button is answered (A4), and the Assistant's `card_offer`. The copy is recorded like any
+    /// other, so when the card ends its buttons go too. False (nothing sent) when the card shows no button on this chat
+    /// (a title-only project, a decision too long for the phone, a card that no longer waits).
+    pub fn offer(&self, chat: &str, card: &Value, head_html: &str, reply_to: Option<i64>, extra_row: Option<Value>) -> bool {
+        if card["status"] != "open" || !(self.recipients)().iter().any(|c| c == chat) {
+            return false;
+        }
+        let detail = (self.detail_of)(card);
+        let base = self.base_for(card);
+        let presses = format_manager_card(Self::view(card, base.as_deref()), detail).buttons.iter().any(|b| matches!(b.op, Op::Ok | Op::Choose));
+        if !presses {
+            return false;
+        }
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
+        let extras = self.task_extras.as_ref().and_then(|f| f(card));
+        let (html, mut rows, _) = self.message(chat, card, detail, url.as_deref(), base.as_deref(), extras.as_ref());
+        if let Some(row) = extra_row {
+            rows.push(row);
+        }
+        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        let (store, chat_s) = (self.store.clone(), chat.to_owned());
+        let mut opts = SendTaskOptions::new("card offered again");
+        opts.resend_once = false;
+        opts.on_sent = Some(Arc::new(move |message_id, _| store.add_ref(&id, &chat_s, message_id)));
+        let message = Message { html: format!("{head_html}
+
+{html}"), markup: Some(json!({"inline_keyboard": rows})), fallback_html: None, reply_to };
+        self.queue.enqueue(chat, send_message_task(&self.queue, chat, message, opts));
+        true
     }
 
     fn put_on_desk(
@@ -1283,6 +1317,36 @@ impl Sink for Relay {
         }
     }
 
+    /// A manager rewrote its open card (`report_update`): every copy is edited in place with fresh buttons for the new
+    /// version (the old ones are spent, so a press on what the user no longer sees cannot land), and one short line under
+    /// each copy says so, ringing as the card itself would.
+    fn updated(&self, card: &Value) {
+        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        let reachable = (self.recipients)();
+        let detail = (self.detail_of)(card);
+        let base = self.base_for(card);
+        let url = self.chat_link.as_ref().and_then(|f| f(card));
+        let rewritten = self.rewrite_card.as_ref().map(|f| f(card));
+        let shown = rewritten.as_ref().unwrap_or(card);
+        let extras = self.task_extras.as_ref().and_then(|f| f(card));
+        let line = updated_line_html(card);
+        let kind = card["kind"].as_str().unwrap_or_default().to_owned();
+        for (chat, message_id) in self.store.refs(&id) {
+            self.codes.drop_group(&group_of(&id, &chat));
+            if !reachable.contains(&chat) {
+                continue;
+            }
+            let (html, rows, _) = self.message(&chat, shown, detail, url.as_deref(), base.as_deref(), extras.as_ref());
+            let markup = (!rows.is_empty()).then(|| json!({"inline_keyboard": rows}));
+            self.queue.enqueue(&chat, edit_message_task(&chat, message_id, html, markup, SendTaskOptions::new("card updated"), false));
+            let mut opts = SendTaskOptions::new("card updated line");
+            let (silent, kind) = (self.silent.clone(), kind.clone());
+            opts.silent = Some(Arc::new(move || kind != "urgent" && silent()));
+            let msg = Message { html: line.clone(), markup: None, fallback_html: None, reply_to: Some(message_id) };
+            self.queue.enqueue(&chat, send_message_task(&self.queue, &chat, msg, opts));
+        }
+    }
+
     fn overdue(&self, card: &Value) {
         let chats = (self.recipients)();
         if chats.is_empty() {
@@ -1296,6 +1360,22 @@ impl Sink for Relay {
 }
 
 // ---- the server's own pieces -------------------------------------------------------------------------------------
+
+/// The one line under a card its manager rewrote: which card, and the reason the manager gave.
+pub fn updated_line_html(card: &Value) -> String {
+    let id = card["id"].as_str().unwrap_or_default();
+    let short: String = id.chars().take(8).collect();
+    let title = super::card_format::one_line(card["title"].as_str().unwrap_or(""));
+    let reason = card["payload"]["updateNote"].as_str().filter(|r| !r.trim().is_empty());
+    let mut html = format!("🔄 <b>Card {} updated</b>: {}", escape_html(&short), escape_html(&title));
+    if let Some(reason) = reason {
+        html.push_str(&format!("
+<i>{}</i>", escape_html(&super::card_format::one_line(reason))));
+    }
+    html.push_str("
+<i>The card above shows the new version; its old buttons no longer work.</i>");
+    html
+}
 
 fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()

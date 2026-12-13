@@ -14,7 +14,7 @@
 //! The card store, the clock and the forward are injected, so a test replays the pinned TS scenarios against fakes.
 use super::card_images::{validate_reply_images, ValidImage};
 use super::card_ok::{card_ok_offered, OK_CARD_KINDS};
-use super::telegram::card_format::{js_space, units};
+use super::telegram::card_format::{js_space, ok_does_text, ok_irreversible, one_line, units};
 use super::telegram::document_kind::{display_file_name, is_file_kind_label};
 use super::telegram::documents::{is_stored_telegram_file_path, SentFile};
 use super::telegram::ports::BoxFut;
@@ -477,6 +477,37 @@ fn press_refusal(card: &Value, now: i64, zone: Option<&str>, what: &str) -> Resu
     Ok(())
 }
 
+/// The error a press on a card rewritten since its buttons were drawn gets (`report_update`): the press named another
+/// version of the card, so it is refused rather than applied to words the user never saw.
+pub const CARD_CHANGED: &str = "This card was updated after you saw it; look at it again before you answer.";
+/// The error a first press on a button that cannot be undone gets: the surface asks again, repeating what it does.
+pub const CONFIRM_IRREVERSIBLE: &str = "confirm_irreversible";
+
+/// A press that names a version (`rev`) other than the card's own is refused. Absent: an older surface, taken as is.
+fn stale_press(card: &Value, body: &Value) -> Result<(), Fail> {
+    let Some(seen) = body.get("rev").and_then(Value::as_i64) else { return Ok(()) };
+    let now = card["payload"]["rev"].as_i64().unwrap_or(0);
+    if seen != now {
+        return Err(Fail { status: 409, error: CARD_CHANGED.into(), card: Some(card.clone()), question: None });
+    }
+    Ok(())
+}
+
+/// A button that cannot be undone acts only on a second, confirming press (`confirmed: true`). The first is refused
+/// with `CONFIRM_IRREVERSIBLE` and, as its question, what the button does: every surface asks with those words.
+fn unconfirmed(card: &Value, body: &Value, label: &str, does: Option<String>) -> Result<(), Fail> {
+    if body["confirmed"] == true {
+        return Ok(());
+    }
+    let does = does.map(|d| format!(" {}", one_line(&d))).unwrap_or_default();
+    Err(Fail {
+        status: 409,
+        error: CONFIRM_IRREVERSIBLE.into(),
+        card: Some(card.clone()),
+        question: Some(format!("This cannot be undone. “{}”:{does}", one_line(label))),
+    })
+}
+
 /// How the words went in, on the card this caller answered. Words that started or joined a turn reached the model; words
 /// queued behind the running turn live only in that chat's queue until the next turn opens with them, so the card stays
 /// `pending` until the reconciler sees that turn start, or opens the card again if it never does.
@@ -558,6 +589,10 @@ pub async fn ok_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor
     if card["payload"]["options"].as_array().is_some_and(|o| !o.is_empty()) {
         return Err(fail(400, "This card asks you to pick one of its choices, not for an OK."));
     }
+    stale_press(&card, body)?;
+    if ok_irreversible(&card) {
+        unconfirmed(&card, body, if card["payload"]["draft"].is_object() { "OK, send" } else { "OK" }, ok_does_text(&card))?;
+    }
     let draft = &card["payload"]["draft"];
     let has_draft = draft.is_object();
     let sent = body.get("draftSha256").filter(|v| !v.is_null());
@@ -595,6 +630,10 @@ pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &V
     let Some(option_id) = body["optionId"].as_str() else { return Err(fail(400, "optionId is required")) };
     let Some(option) = options.iter().find(|o| o["id"] == option_id) else { return Err(fail(400, "That is not one of this card's choices.")) };
     let label = option["label"].as_str().unwrap_or("").to_owned();
+    stale_press(&card, body)?;
+    if option["irreversible"] == true {
+        unconfirmed(&card, body, &label, option["description"].as_str().map(str::to_owned))?;
+    }
     let how = How { actor: actor.clone(), choice: Some((option_id.to_owned(), label.clone())), ..How::default() };
     let answer = json!({"choice":{"id":option_id,"label":label},"note":format!("Chose \"{label}\" {}", actor.where_())});
     answer_by_press(&card, answer, &choice_text(&label), how, Via::Forward, cards, env, forward).await

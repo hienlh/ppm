@@ -83,6 +83,8 @@ struct Running {
     task_followups: Option<Arc<dyn TaskFollowupSink>>,
     /// Called on final stop (when not immediately restarting) so open connect links resume polling.
     release_connect: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The relay that shows the Assistant's cards; absent without a server.
+    relay: Option<Arc<Relay>>,
 }
 
 struct Bridge {
@@ -441,7 +443,21 @@ impl Bridge {
             None => Arc::new(super::voice::NoVoice),
         },
         cards: Arc::new(match s {
-            Some(s) => CardReplies::new(Box::new(LiveActions(s.clone()))).with_uploads(super::documents::uploads_dir(&s.home)),
+            Some(s) => {
+                let pick_server = s.clone();
+                let pick: super::card_replies::Pick = Arc::new(move |card, text| {
+                    let s = pick_server.clone();
+                    Box::pin(async move { crate::assistant::card_reply_pick::pick(&s, card, text).await })
+                });
+                let slot = restore_slot.clone();
+                let offer: super::card_replies::Offer = Arc::new(move |chat, card, head, reply_to, row| {
+                    let relay = slot.lock().unwrap().clone();
+                    relay.is_some_and(|r| r.offer(chat, card, head, Some(reply_to), Some(row)))
+                });
+                CardReplies::new(Box::new(LiveActions(s.clone())))
+                    .with_uploads(super::documents::uploads_dir(&s.home))
+                    .with_reoffer(pick, offer)
+            }
             None => CardReplies::none(),
         }),
         scrubber: s.map(|s| s.vault.scrubber.clone()),
@@ -842,6 +858,7 @@ impl Bridge {
             followups,
             task_followups,
             release_connect,
+            relay: relay_ref.clone(),
         });
     }
 
@@ -1045,6 +1062,19 @@ pub fn chats_changed() {
     if let Some(gate) = gate {
         gate.catch_up();
     }
+}
+
+/// Sends an open card once more, with its real buttons and `head_html` above it, to every chat the bridge serves now
+/// (the Assistant's `card_offer`). The chats it went to; empty when the bridge is off or the card shows no button there.
+pub fn offer_card(card: &serde_json::Value, head_html: &str) -> Vec<String> {
+    let run = BRIDGE.run.lock().unwrap();
+    let Some(r) = run.as_ref() else { return Vec::new() };
+    let Some(relay) = r.relay.as_ref() else { return Vec::new() };
+    r.backend
+        .reachable_chat_ids()
+        .into_iter()
+        .filter(|chat| relay.offer(chat, card, head_html, None, None))
+        .collect()
 }
 
 /// A push for a bound session says nothing the phone was not just told (`recentlyTold` in TS).

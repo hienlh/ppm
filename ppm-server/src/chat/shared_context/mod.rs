@@ -612,11 +612,13 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                     let withdraw = ppm_tool_on(&ai_clone, "report_withdraw");
                     let rules = !entries::org_entry_carries_rules(db, &active_sid_db, org_on);
                     let rules_wait = crate::assistant::settings::ai_rule_changes_wait_for_approval(db);
-                    Some(entries::manager_context_entry(
+                    let glossary = crate::assistant::card_glossary::read_glossary(proj_path);
+                    Some(entries::manager_context_entry_with_glossary(
                         proj_name,
                         &approved,
                         &accepted,
                         entries::ManagerContextOpts { tasks, withdraw, rules, rules_wait, language: reply_language },
+                        glossary.as_deref(),
                     ))
                 } else {
                     None
@@ -1153,6 +1155,15 @@ mod tests {
             entries::ManagerContextOpts { tasks: false, withdraw: false, rules: false, rules_wait: true, language: None },
         );
         assert!(mgr_org.starts_with("PPM manager role for this chat"));
+        let with_glossary = entries::manager_context_entry_with_glossary(
+            "demo",
+            "- Rule A\n",
+            "- Rule A\n",
+            entries::ManagerContextOpts { tasks: false, withdraw: false, rules: true, rules_wait: false, language: None },
+            Some("**Rollback** = put the previous release back"),
+        );
+        assert!(with_glossary.ends_with("**Rollback** = put the previous release back"), "{with_glossary}");
+        assert!(with_glossary.contains("## Card glossary (.ppm/glossary.md"));
         assert!(mgr_org.contains("Every change waits for the user's approval on a card"));
         assert!(!mgr_org.contains("## Approved rules"));
 

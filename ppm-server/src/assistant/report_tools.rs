@@ -54,7 +54,15 @@ pub const CARD_OPTIONS_MAX: usize = 6;
 pub const CARD_OPTION_ID_MAX: usize = 32;
 pub const CARD_OPTION_LABEL_MAX: usize = 80;
 pub const CARD_OPTION_DESCRIPTION_MAX: usize = 200;
+/// What a button's `does` may say: one sentence with the consequence and its time, stored as the option's description
+/// (TS ppm/165 `CARD_OPTION_DOES_MAX`). The card's own `does` (what OK does) has the same limit.
+pub const CARD_OPTION_DOES_MAX: usize = 160;
 pub const URGENT_PER_MANAGER_PER_QUIET_WINDOW: i64 = 2;
+/// Urgent reports one manager may raise in `URGENT_WINDOW_MS`, at any hour: during an incident each "reminder" used to
+/// be a new urgent card, and the user had to read all of them to find the one still in force.
+pub const URGENT_PER_MANAGER_PER_WINDOW: i64 = 2;
+pub const URGENT_WINDOW_MS: i64 = 10 * 60_000;
+pub const DOES_EXAMPLE: &str = "e.g. \"Restores yesterday's database now; the site is down about 30 minutes.\"";
 /// Cards one `report_withdraw` or `card_withdraw` call names.
 pub const WITHDRAW_CARDS_MAX: usize = 50;
 /// Cards one report's `supersedes` names: a card replaces a few earlier ones, never a backlog.
@@ -138,7 +146,7 @@ fn cap(text: &str, max: usize) -> String {
     }
 }
 
-fn collapse_ws(text: &str) -> String {
+pub(super) fn collapse_ws(text: &str) -> String {
     text.split(js_space)
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -290,14 +298,14 @@ pub fn is_reporting_manager(db: &Connection, session_id: &str) -> rusqlite::Resu
 }
 
 #[derive(Clone)]
-struct ManagerRow {
-    session_id: String,
-    project_key: String,
-    project_path: String,
-    project_name: String,
+pub(super) struct ManagerRow {
+    pub(super) session_id: String,
+    pub(super) project_key: String,
+    pub(super) project_path: String,
+    pub(super) project_name: String,
 }
 
-fn manager_for_session(db: &Connection, session_id: &str) -> rusqlite::Result<Option<ManagerRow>> {
+pub(super) fn manager_for_session(db: &Connection, session_id: &str) -> rusqlite::Result<Option<ManagerRow>> {
     let row: Option<(String, String, String)> = db
         .query_row(
             "SELECT m.session_id, m.project_key, m.project_path FROM manager_chats m
@@ -514,12 +522,18 @@ fn options_error(args: &Map<String, Value>) -> Option<String> {
     for item in list {
         let Some(o) = item.as_object() else {
             return Some(
-                "Each of `options` is an object with `id`, `label` and an optional `description`."
+                "Each of `options` is an object with `id`, `label`, `does` and an optional `irreversible`."
                     .into(),
             );
         };
-        if o.keys().any(|k| k != "id" && k != "label" && k != "description") {
-            return Some("Each of `options` has only `id`, `label` and `description`.".into());
+        if o.keys().any(|k| !matches!(k.as_str(), "id" | "label" | "does" | "irreversible" | "description")) {
+            return Some("Each of `options` has only `id`, `label`, `does` and `irreversible` (or the older `description` in place of `does`).".into());
+        }
+        if o.contains_key("does") && o.contains_key("description") {
+            return Some("An option has `does` or `description`, not both: use `does`.".into());
+        }
+        if o.get("irreversible").is_some_and(|v| !v.is_boolean()) {
+            return Some("An option's `irreversible` is true or false.".into());
         }
         let Some(id) = o.get("id").and_then(Value::as_str).filter(|s| OPTION_ID_RE.is_match(s)) else {
             return Some(format!(
@@ -557,8 +571,66 @@ fn options_error(args: &Map<String, Value>) -> Option<String> {
                 ));
             }
         }
+        if let Some(does) = o.get("does") {
+            if !does.as_str().is_some_and(|s| !s.trim_matches(js_space).is_empty() && units(s) <= CARD_OPTION_DOES_MAX) {
+                return Some(format!(
+                    "An option's `does` is one sentence of at most {CARD_OPTION_DOES_MAX} characters saying what pressing it does and when."
+                ));
+            }
+        }
+        // Every button says what pressing it does: a short label alone ("Roll back now") has been read the wrong way round.
+        let said = o
+            .get("does")
+            .or_else(|| o.get("description"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !clean_card_body(s, CARD_OPTION_DESCRIPTION_MAX).is_empty());
+        if !said {
+            return Some(format!(
+                "Option `{id}` needs `does`: one sentence saying what pressing it does and when, {DOES_EXAMPLE} Set `irreversible: true` when it cannot be undone or touches production."
+            ));
+        }
     }
     None
+}
+
+/// The card's own `does` and `irreversible`: what its OK does. With `options` each option carries its own; with a `draft`
+/// OK sends it, so `does` may be left out. Any other decision card must say what its OK does.
+fn ok_does_error(args: &Map<String, Value>) -> Option<String> {
+    let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
+    let decision = kind == "needs_decision" || kind == "urgent";
+    let has_does = args.contains_key("does");
+    if !decision {
+        if has_does {
+            return Some("`does` goes only with needs_decision or urgent.".into());
+        }
+        if args.contains_key("irreversible") {
+            return Some("`irreversible` goes only with needs_decision or urgent.".into());
+        }
+        return None;
+    }
+    if args.get("irreversible").is_some_and(|v| !v.is_boolean()) {
+        return Some("`irreversible` is true or false.".into());
+    }
+    if args.contains_key("options") {
+        if has_does || args.contains_key("irreversible") {
+            return Some("With `options`, each option carries its own `does` and `irreversible`: leave them off the card.".into());
+        }
+        return None;
+    }
+    if let Some(does) = args.get("does") {
+        if !does.as_str().is_some_and(|s| !s.trim_matches(js_space).is_empty() && units(s) <= CARD_OPTION_DOES_MAX) {
+            return Some(format!(
+                "`does` is one sentence of at most {CARD_OPTION_DOES_MAX} characters saying what the user's OK does and when."
+            ));
+        }
+        return None;
+    }
+    if args.get("draft").is_some_and(Value::is_object) {
+        return None;
+    }
+    Some(format!(
+        "A decision card with no `options` needs `does`: one sentence saying what the user's OK does and when, {DOES_EXAMPLE} Set `irreversible: true` when it cannot be undone or touches production."
+    ))
 }
 
 /// Why the report's fields are refused, or `None`; checks fields already read by `normalize_report_args`.
@@ -578,6 +650,8 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         "chat",
         "supersedes",
         "task",
+        "does",
+        "irreversible",
     ];
     if let Some(extra) = args.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
         return Some(format!("Unknown field `{}`.", prefix(extra, 40)));
@@ -668,6 +742,9 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
             return Some(err);
         }
     }
+    if let Some(err) = ok_does_error(args) {
+        return Some(err);
+    }
     if let Some(chat) = args.get("chat") {
         if kind != "needs_decision" && kind != "urgent" {
             return Some("`chat` goes only with needs_decision or urgent.".into());
@@ -745,6 +822,8 @@ fn same_report_key(kind: &str, title: &str, body: &str, payload: &Value) -> Valu
         payload.get("images").cloned().unwrap_or(Value::Null),
         files.unwrap_or(Value::Null),
         payload["urgentCapped"] == true,
+        payload.get("does").cloned().unwrap_or(Value::Null),
+        payload["irreversible"] == true,
     ])
 }
 
@@ -933,13 +1012,13 @@ fn describe_open_cards(cards: &[Value], now: i64, limit: usize) -> String {
     }
 }
 
-fn owns_card_as_manager(project_key: &str, card: &Value) -> bool {
+pub(super) fn owns_card_as_manager(project_key: &str, card: &Value) -> bool {
     card["projectKey"].as_str() == Some(project_key)
         && card["sessionId"].as_str().is_some_and(|s| !s.is_empty())
         && card["payload"]["byAssistant"] != true
 }
 
-fn find_card_by_ref(db: &Connection, reference: &str) -> Result<Value, &'static str> {
+pub(super) fn find_card_by_ref(db: &Connection, reference: &str) -> Result<Value, &'static str> {
     let id = reference.trim_matches(js_space);
     if UUID_RE.is_match(id) {
         let found = card_store::read(db, &id.to_lowercase())
@@ -1289,6 +1368,96 @@ fn chat_card_for(
     }
 }
 
+/// The options of a report as the card stores them: labels cleaned, `does` kept as the description, `irreversible` only
+/// when true. Already checked by `options_error`.
+pub(super) fn stored_options(arr: &[Value]) -> Vec<Value> {
+        arr.iter()
+            .map(|item| {
+                let id = item["id"].as_str().unwrap_or("");
+                let label = clean_option_label(item["label"].as_str().unwrap_or(""));
+                let mut obj = json!({"id": id, "label": label});
+                // `does` is the name managers are taught; a card stores it as the option's description (TS ppm/165).
+                let said = match item.get("does").and_then(Value::as_str) {
+                    Some(does) => clean_card_body(&collapse_ws(does), CARD_OPTION_DOES_MAX),
+                    None => item.get("description").and_then(Value::as_str).map(|d| clean_card_body(d, CARD_OPTION_DESCRIPTION_MAX)).unwrap_or_default(),
+                };
+                if !said.is_empty() {
+                    obj["description"] = json!(said);
+                }
+                if item["irreversible"] == true {
+                    obj["irreversible"] = json!(true);
+                }
+                obj
+            })
+            .collect::<Vec<_>>()
+}
+
+/// Why one more urgent report from this manager is refused now, or `None`: `URGENT_PER_MANAGER_PER_WINDOW` were raised in
+/// the last `URGENT_WINDOW_MS`. The refusal names the newest of them still open, the card to update instead.
+fn urgent_cap_refusal(db: &Connection, session_id: &str, now: i64) -> rusqlite::Result<Option<String>> {
+    let since = now - URGENT_WINDOW_MS;
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM assistant_cards WHERE session_id=?1 AND kind='urgent' AND created_at>=?2",
+        params![session_id, since],
+        |r| r.get(0),
+    )?;
+    if count < URGENT_PER_MANAGER_PER_WINDOW {
+        return Ok(None);
+    }
+    let open: Option<(String, String)> = db
+        .query_row(
+            "SELECT id,title FROM assistant_cards WHERE session_id=?1 AND kind='urgent' AND status='open' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let minutes = URGENT_WINDOW_MS / 60_000;
+    let head = format!(
+        "Not filed: you raised {count} urgent cards in the last {minutes} minutes, and each new one makes the user read them all to find the one in force."
+    );
+    Ok(Some(match open {
+        Some((id, title)) => format!(
+            "{head} Update card {} (\"{}\") with `report_update` instead: it rewrites that card and rings once. If this one replaces earlier cards, file it with `supersedes` naming them.",
+            prefix(&id, 8),
+            prefix(&title, 60)
+        ),
+        None => format!("{head} Wait, or file it with `supersedes` naming the cards it replaces."),
+    }))
+}
+
+/// The Assistant's settings row (quiet hours, files, the button check), or null.
+pub(super) fn assistant_settings(db: &Connection) -> Value {
+    db.query_row("SELECT value FROM settings WHERE key='assistant'", [], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Runs the button check on a decision card's buttons (`card_button_check.rs`); the refusal to send back, if any. Fails
+/// open: a check that could not run files the card, logged.
+pub(super) async fn button_check_refusal(s: &Server, args: &Map<String, Value>, project_path: &str, assistant: &Value) -> Option<String> {
+    let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
+    if !(kind == "needs_decision" || kind == "urgent") || !super::card_button_check::enabled(assistant) {
+        return None;
+    }
+    let buttons = super::card_button_check::buttons_of(args)?;
+    let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+    let path = project_path.to_owned();
+    let glossary = tokio::task::spawn_blocking(move || super::card_glossary::read_glossary(&path)).await.ok().flatten();
+    match super::card_button_check::check(s, title, &buttons, glossary.as_deref()).await {
+        super::card_button_check::Verdict::Pass => None,
+        super::card_button_check::Verdict::Rewrite(lines) => Some(super::card_button_check::refusal_text(&lines)),
+        super::card_button_check::Verdict::Skipped(why) => {
+            if !why.contains("under test") {
+                log_warn!("assistant-cards", "button check did not run, card filed as written: {why}");
+            }
+            None
+        }
+    }
+}
+
 fn quiet_window_start(db: &Connection, now: i64) -> Option<i64> {
     let raw: Option<String> = db
         .query_row("SELECT value FROM settings WHERE key='assistant'", [], |r| r.get(0))
@@ -1339,14 +1508,14 @@ async fn call_report_inner(
 ) -> Result<Value, Failure> {
     let args = raw_args.as_object().map(normalize_report_args).unwrap_or_default();
     let sid = session_id.clone();
-    let (manager, allowed_dirs, ai) = api::db(s.clone(), move |db| {
+    let (manager, allowed_dirs, ai, assistant) = api::db(s.clone(), move |db| {
         let manager = manager_for_session(db, &sid)?;
         let dirs = report_file_dirs(db);
         let raw_ai: Option<String> = db
             .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
             .optional()?;
         let ai: Value = serde_json::from_str(raw_ai.as_deref().unwrap_or("{}"))?;
-        Ok((manager, dirs, ai))
+        Ok((manager, dirs, ai, assistant_settings(db)))
     })
     .await?;
 
@@ -1356,6 +1525,10 @@ async fn call_report_inner(
 
     if let Some(err) = field_error(&args) {
         return Ok(text_result(&err, true));
+    }
+
+    if let Some(refusal) = button_check_refusal(&s, &args, &caller.project_path, &assistant).await {
+        return Ok(text_result(&refusal, true));
     }
 
     let requested = args.get("kind").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -1739,6 +1912,13 @@ fn execute_report_tx(
                 note = Some("Quiet hours: this chat already raised its urgent reports for tonight, so this one waits as a decision for the morning.".into());
             }
         }
+        // At any hour: a third urgent card within ten minutes is refused, pointing at the card to update instead. A card
+        // that replaces earlier ones (`supersedes`) still goes: it takes their place rather than adding to them.
+        if kind == "urgent" && !args.contains_key("supersedes") {
+            if let Some(refusal) = urgent_cap_refusal(&tx, &caller.session_id, now)? {
+                return fail(refusal);
+            }
+        }
     }
 
     let mut images: Option<Vec<Value>> = None;
@@ -1808,22 +1988,7 @@ fn execute_report_tx(
         });
     }
 
-    let options = args.get("options").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .map(|item| {
-                let id = item["id"].as_str().unwrap_or("");
-                let label = clean_option_label(item["label"].as_str().unwrap_or(""));
-                let mut obj = json!({"id": id, "label": label});
-                if let Some(desc) = item.get("description").and_then(Value::as_str) {
-                    let cleaned = clean_card_body(desc, CARD_OPTION_DESCRIPTION_MAX);
-                    if !cleaned.is_empty() {
-                        obj["description"] = json!(cleaned);
-                    }
-                }
-                obj
-            })
-            .collect::<Vec<_>>()
-    });
+    let options = args.get("options").and_then(Value::as_array).map(|arr| stored_options(arr.as_slice()));
 
     let choices_in_text = options.is_none()
         && (kind == "needs_decision" || kind == "urgent")
@@ -1845,6 +2010,18 @@ fn execute_report_tx(
     }
     if let Some(ref opts) = options {
         payload.insert("options".into(), Value::Array(opts.clone()));
+    }
+    // What the card's OK does (no options): `ok_does_error` made sure a card with neither options nor a draft says it.
+    if options.is_none() {
+        if let Some(does) = args.get("does").and_then(Value::as_str) {
+            let does = clean_card_body(&collapse_ws(does), CARD_OPTION_DOES_MAX);
+            if !does.is_empty() {
+                payload.insert("does".into(), json!(does));
+            }
+        }
+        if args.get("irreversible") == Some(&json!(true)) {
+            payload.insert("irreversible".into(), json!(true));
+        }
     }
     if let Some(imgs) = images {
         payload.insert("images".into(), Value::Array(imgs));

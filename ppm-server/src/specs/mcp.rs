@@ -301,6 +301,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     is_manager && !is_assistant
                 } else if name == "report_withdraw" {
                     is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(&ai)
+                } else if name == crate::assistant::report_update::REPORT_UPDATE_TOOL {
+                    is_manager && !is_assistant && crate::assistant::settings_entries::ppm_tool_on(&ai, name)
                 } else if name == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL {
                     // A project's manager chat only, while the user has it on: the Assistant has `ui_open_tab`.
                     is_manager && !is_assistant && crate::collab::enabled(&ai, name)
@@ -338,7 +340,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     .into_response();
                 }
                 if !enabled(tool) {
-                    if sessions && (tool == "report_to_assistant" || (tool == "report_withdraw" && (!is_manager || is_assistant))) {
+                    if sessions && (tool == "report_to_assistant" || ((tool == "report_withdraw" || tool == crate::assistant::report_update::REPORT_UPDATE_TOOL) && (!is_manager || is_assistant))) {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
                     } else if sessions && tool == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL && crate::collab::enabled(&ai, tool) {
                         text_result(crate::assistant::open_for_user::NOT_A_MANAGER, true)
@@ -377,6 +379,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::assistant::report_tools::call_report(s, session, args).await
                         } else if tool == "report_withdraw" {
                             crate::assistant::report_tools::call_withdraw(s, session, args).await
+                        } else if tool == crate::assistant::report_update::REPORT_UPDATE_TOOL {
+                            crate::assistant::report_update::call_update(s, session, args).await
                         } else if tool == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL {
                             crate::assistant::open_for_user::call(s, project, session, args).await
                         } else if crate::collab::org_tools::is_org_tool(tool) {

@@ -12,9 +12,10 @@ use serde_json::Value;
 /// Kinds that may take the user's OK (`POST /cards/:id/ok`).
 pub const OK_CARD_KINDS: [&str; 2] = ["needs_decision", "urgent"];
 
-/// Whether the card's whole decision fits and shows nothing hidden. A choice's description says what pressing it does:
-/// it must hide nothing, but it does not count towards the fit, because a card too long for one message keeps its
-/// buttons and has its descriptions cut on Telegram instead.
+/// Whether the card's whole decision fits and shows nothing hidden. A choice's `does` (its description) says what
+/// pressing it does: it is part of the decision and is never cut. On a card with choices the decision is the title, each
+/// label and its `does`; the body is context, which Telegram cuts first when the card would not fit one message. On a
+/// card with OK the body, the draft and what OK `does` are all part of what OK approves.
 pub fn card_ok_offered(card: &Value) -> bool {
     let kind = card["kind"].as_str().unwrap_or("");
     if !OK_CARD_KINDS.contains(&kind) {
@@ -23,12 +24,19 @@ pub fn card_ok_offered(card: &Value) -> bool {
     let text = |v: &Value| v.as_str().unwrap_or("").to_owned();
     let draft = &card["payload"]["draft"];
     let options = card["payload"]["options"].as_array().cloned().unwrap_or_default();
-    let mut parts = vec![text(&card["title"]), text(&card["body"])];
+    let mut parts = vec![text(&card["title"])];
+    if options.is_empty() {
+        parts.push(text(&card["body"]));
+        parts.push(text(&card["payload"]["does"]));
+    }
     if draft.is_object() {
         parts.push(text(&draft["to"]));
         parts.push(text(&draft["text"]));
     }
-    parts.extend(options.iter().map(|o| text(&o["label"])));
+    for o in &options {
+        parts.push(text(&o["label"]));
+        parts.push(text(&o["description"]));
+    }
     let mut hidden = 0;
     let mut shown_length = 0;
     for part in &parts {
@@ -36,8 +44,9 @@ pub fn card_ok_offered(card: &Value) -> bool {
         hidden += n;
         shown_length += units(&shown);
     }
-    for option in &options {
-        hidden += redact_secrets(&text(&option["description"])).1;
+    if !options.is_empty() {
+        // Cut on Telegram, never hidden: a secret in the body still keeps the buttons off the phone.
+        hidden += redact_secrets(&text(&card["body"])).1;
     }
     let length: usize = parts.iter().map(|p| units(p)).sum();
     if hidden != 0 || length > REVIEW_FIT_MAX || shown_length > REVIEW_FIT_MAX {
@@ -140,6 +149,13 @@ mod tests {
     fn decision_cards_match_the_pinned_formatter() {
         let got = replay(include_str!("../../../tests/contracts/card-format-traces/decision-cards.json"));
         let want: Value = serde_json::from_str(include_str!("../../../tests/contracts/card-format-traces/decision-cards.golden.json")).unwrap();
+        // The corpus started as the pinned TypeScript formatter's output; a deliberate change to the Telegram copy
+        // (what every button does is never cut, 14/12/2026) is written back with this switch and reviewed as a diff.
+        if std::env::var_os("PPM_BLESS_CARD_GOLDEN").is_some() {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/contracts/card-format-traces/decision-cards.golden.json");
+            std::fs::write(path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+            return;
+        }
         for what in ["sizes", "ends", "texts", "cards"] {
             same(&got, &want, what);
         }

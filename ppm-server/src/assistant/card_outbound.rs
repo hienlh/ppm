@@ -25,6 +25,8 @@ pub trait Sink: Send + Sync {
     fn send(&self, cards: &[Value], header: Option<&str>);
     /// A card shown earlier stopped waiting: its copies lose their buttons and say how it ended.
     fn changed(&self, card: &Value);
+    /// A card shown earlier was rewritten by its manager while it still waits: its copies show the new version.
+    fn updated(&self, _card: &Value) {}
     /// A card sent earlier has stood unanswered past the overdue limit: one more message, with a sound.
     fn overdue(&self, _card: &Value) {}
     /// A card waiting on the user was held for the end of quiet hours: listed on the pinned desk now,
@@ -225,6 +227,20 @@ impl CardOutbound {
         }
     }
 
+    /// A card its manager rewrote (`report_update`): copies already on the phone are edited and rung once. One held for
+    /// quiet hours goes out in its new version when they end (the held list reads it then); one never sent waits too.
+    fn on_updated(self: &Arc<Self>, card: &Value) {
+        if !shown(&card["status"]) {
+            return self.on_changed(card);
+        }
+        if self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref() != Some("sent") {
+            return;
+        }
+        if let Some(sink) = self.ready_sink() {
+            sink.updated(card);
+        }
+    }
+
     /// Puts a held card waiting on the user on the pinned desk; a failure there never stops it being held.
     fn list_held(&self, card: &Value) {
         if !card["kind"].as_str().is_some_and(|k| super::card_store::WAITING_CARD_KINDS.contains(&k)) {
@@ -304,6 +320,7 @@ impl CardOutbound {
                 "shown" => gate.on_shown(card),
                 "overdue" => gate.on_overdue(card),
                 "restored" => gate.on_restored(card),
+                "updated" => gate.on_updated(card),
                 _ => gate.on_changed(card),
             }));
             self.st.lock().unwrap().off = Some(off);
