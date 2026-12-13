@@ -9,7 +9,11 @@
 //!
 //! - [`check_server_start`]: a server (`__serve__`, or the bare scratch server) does not open a database another live
 //!   server holds (an alive pid in `server-endpoint.<db>.<pid>.json`), unless this process was started by the
-//!   supervisor that owns the folder (its pid in `ppm.pid` or `status.json`'s `supervisorPid` is our parent). The CLI,
+//!   supervisor that owns the folder (its pid in `ppm.pid` or `status.json`'s `supervisorPid` is our parent). A pid
+//!   counts only while it is still the process that wrote the file (a process started after the file's write time is
+//!   a reused pid: Windows hard-kills the server and leaves its endpoint file behind), and a refused server waits up
+//!   to 10 s for the holder to finish shutting down (`ppm restart` without a supervisor). The `token` dev door, which
+//!   only prints the token of a running scratch server for the contract suites, is not asked. The CLI,
 //!   the supervisor, the edge and the server's own helper processes are not asked: as in TS, those entries are the
 //!   ones allowed to reach the real folder, and a CLI write goes through the live server anyway.
 //! - [`check_test_home`] (`cargo test` only): a unit test that takes the data folder from the environment must have
@@ -40,22 +44,38 @@ pub(crate) struct LiveHolders {
     pub supervisors: Vec<u32>,
 }
 
-/// Reads [`LiveHolders`] from `home`; `is_alive` decides whether a recorded pid still runs, `self_pid` is never counted.
-pub(crate) fn live_holders_with(home: &Path, db_file: &str, self_pid: u32, is_alive: impl Fn(u32) -> bool) -> LiveHolders {
-    let servers = crate::ops::endpoint_file::read_server_endpoints_with(db_file, home, &is_alive)
+/// When `file` was last written, in ms since the epoch: the moment the pid in it was recorded.
+fn written_ms(file: &Path) -> Option<i64> {
+    let modified = fs::metadata(file).ok()?.modified().ok()?;
+    let ms = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    i64::try_from(ms).ok()
+}
+
+/// Reads [`LiveHolders`] from `home`. `is_alive(pid, recorded_at)` decides whether a recorded pid is still the process
+/// that wrote the file at `recorded_at` (a pid the OS gave to a later process is not); `self_pid` is never counted.
+pub(crate) fn live_holders_with(
+    home: &Path,
+    db_file: &str,
+    self_pid: u32,
+    is_alive: impl Fn(u32, Option<i64>) -> bool,
+) -> LiveHolders {
+    let servers = crate::ops::endpoint_file::read_server_endpoints_with(db_file, home, |_| true)
         .into_iter()
-        .filter(|e| e.alive && e.endpoint.pid != self_pid)
+        .filter(|e| e.endpoint.pid != self_pid && is_alive(e.endpoint.pid, written_ms(&e.file)))
         .map(|e| e.endpoint.pid)
         .collect();
     let mut supervisors = Vec::new();
-    let from_pid_file = fs::read_to_string(home.join("ppm.pid")).ok().and_then(|s| s.trim().parse::<u32>().ok());
-    let from_status = fs::read_to_string(home.join("status.json"))
+    let pid_file = home.join("ppm.pid");
+    let status_file = home.join("status.json");
+    let from_pid_file = fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<u32>().ok());
+    let from_status = fs::read_to_string(&status_file)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.get("supervisorPid").and_then(|p| p.as_u64()))
         .and_then(|n| u32::try_from(n).ok());
-    for pid in [from_pid_file, from_status].into_iter().flatten() {
-        if pid != 0 && pid != self_pid && !supervisors.contains(&pid) && is_alive(pid) {
+    for (pid, file) in [(from_pid_file, &pid_file), (from_status, &status_file)] {
+        let Some(pid) = pid else { continue };
+        if pid != 0 && pid != self_pid && !supervisors.contains(&pid) && is_alive(pid, written_ms(file)) {
             supervisors.push(pid);
         }
     }
@@ -95,13 +115,23 @@ fn same(a: &Path, b: &Path) -> bool {
     real(a) == real(b)
 }
 
+/// How long a refused server waits for the holder to go away before giving up: `ppm restart` without a supervisor
+/// starts the new server after waiting 5 s for the old one, which may still be shutting down.
+const HOLDER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Refuses to start a server on `db_file` in `home` while another live PPM holds it (see the module docs).
 pub(crate) fn check_server_start(home: &Path, db_file: &str) -> Result<(), String> {
     if override_on() {
         return Ok(());
     }
-    let holders = live_holders_with(home, db_file, std::process::id(), crate::supervisor::is_pid_running);
     let parent = crate::platform::parent_pid().and_then(|p| u32::try_from(p).ok());
+    let read = || live_holders_with(home, db_file, std::process::id(), crate::supervisor::watchdog::is_live_recorded_pid);
+    let deadline = std::time::Instant::now() + HOLDER_EXIT_WAIT;
+    let mut holders = read();
+    while !server_may_open(&holders, parent) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        holders = read();
+    }
     if server_may_open(&holders, parent) {
         return Ok(());
     }
@@ -174,7 +204,7 @@ mod tests {
     #[test]
     fn a_folder_nobody_runs_in_is_open_to_any_server() {
         let dir = tempfile::tempdir().unwrap();
-        let holders = live_holders_with(dir.path(), "ppm-rs.db", 10, |_| true);
+        let holders = live_holders_with(dir.path(), "ppm-rs.db", 10, |_, _| true);
         assert_eq!(holders, LiveHolders::default());
         assert!(server_may_open(&holders, Some(1)));
     }
@@ -184,7 +214,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         publish(dir.path(), "ppm-rs.db", 4242);
         fs::write(dir.path().join("ppm.pid"), "4241").unwrap();
-        let holders = live_holders_with(dir.path(), "ppm-rs.db", 99720, |_| true);
+        let holders = live_holders_with(dir.path(), "ppm-rs.db", 99720, |_, _| true);
         assert_eq!(holders, LiveHolders { servers: vec![4242], supervisors: vec![4241] });
         // Started from a shell (the 13/12 case): refused.
         assert!(!server_may_open(&holders, Some(777)));
@@ -198,7 +228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         publish(dir.path(), "ppm-rs.db", 4242);
         fs::write(dir.path().join("status.json"), r#"{"supervisorPid":5000,"state":"running"}"#).unwrap();
-        let holders = live_holders_with(dir.path(), "ppm-rs.db", 1, |_| true);
+        let holders = live_holders_with(dir.path(), "ppm-rs.db", 1, |_, _| true);
         assert_eq!(holders.supervisors, vec![5000]);
         assert!(server_may_open(&holders, Some(5000)));
     }
@@ -210,15 +240,36 @@ mod tests {
         publish(dir.path(), "ppm.dev.db", 4343);
         fs::write(dir.path().join("ppm.pid"), "4241").unwrap();
         // Nothing alive: a crashed PPM's leftovers do not block a new server.
-        let none = live_holders_with(dir.path(), "ppm-rs.db", 1, |_| false);
+        let none = live_holders_with(dir.path(), "ppm-rs.db", 1, |_, _| false);
         assert_eq!(none, LiveHolders::default());
         assert!(server_may_open(&none, None));
         // A dev profile running in the same folder holds only its own database.
-        let other_db = live_holders_with(dir.path(), "ppm.prof.db", 1, |_| true);
+        let other_db = live_holders_with(dir.path(), "ppm.prof.db", 1, |_, _| true);
         assert!(other_db.servers.is_empty());
         // The endpoint this very process published is not another server.
-        let me = live_holders_with(dir.path(), "ppm-rs.db", 4242, |_| true);
+        let me = live_holders_with(dir.path(), "ppm-rs.db", 4242, |_, _| true);
         assert!(me.servers.is_empty());
+    }
+
+    #[test]
+    fn a_pid_the_os_gave_to_a_later_process_is_not_a_live_server() {
+        // Windows hard-kills the server, so its endpoint file stays; a process started after the file was written
+        // with the same pid must not block a new server.
+        let dir = tempfile::tempdir().unwrap();
+        publish(dir.path(), "ppm-rs.db", 4242);
+        fs::write(dir.path().join("ppm.pid"), "4241").unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let reused = |_: u32, recorded: Option<i64>| {
+            crate::supervisor::watchdog::is_recorded_process(true, Some(now + 3_600_000), recorded)
+        };
+        assert_eq!(live_holders_with(dir.path(), "ppm-rs.db", 1, reused), LiveHolders::default());
+        // The same pid started before the file was written is the one that wrote it.
+        let original = |_: u32, recorded: Option<i64>| {
+            assert!(recorded.is_some(), "the file's write time is passed on");
+            crate::supervisor::watchdog::is_recorded_process(true, Some(now - 60_000), recorded)
+        };
+        let holders = live_holders_with(dir.path(), "ppm-rs.db", 1, original);
+        assert_eq!(holders, LiveHolders { servers: vec![4242], supervisors: vec![4241] });
     }
 
     #[test]
