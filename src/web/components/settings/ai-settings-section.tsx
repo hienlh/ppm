@@ -25,7 +25,7 @@ import type { ModelOption } from "../../../types/chat";
 import { LOG_ONLY_IDLE_MINUTES, leftoverIdleMinutes, MAX_LEFTOVER_IDLE_MINUTES } from "../../../shared/leftover-processes";
 import { MemoryGuardSettingsFields } from "./memory-guard-settings";
 import { NextMessageSuggestionsSettings } from "./next-message-suggestions-settings";
-import type { ProviderProbeStatus } from "../../../providers/provider-probe";
+import type { ProviderProbeStatus } from "../../../shared/provider-probe-status";
 
 const PERMISSION_MODE_OPTIONS = [
   { value: "bypassPermissions", label: "Bypass permissions (default)" },

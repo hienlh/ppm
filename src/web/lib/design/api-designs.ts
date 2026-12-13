@@ -1,6 +1,5 @@
 import { api, projectUrl } from "@/lib/api-client";
-import type { DesignKind, DesignSnapshotInfo, DesignSummary, DesignSystemSummary } from "../../../shared/design-types";
-import type { RestoreResult } from "../../../services/design/design-restore.service";
+import type { DesignKind, DesignSnapshotInfo, DesignSummary, DesignSystemSummary, RestoreResult } from "../../../shared/design-types";
 
 /**
  * The design REST surface (`/api/project/:name/designs`) and the canvas's preview-token

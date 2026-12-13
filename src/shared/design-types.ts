@@ -59,6 +59,17 @@ export interface DesignSnapshotInfo {
   treeHash: string;
 }
 
+/** What restoring a design snapshot answers (`POST …/designs/:slug/history/:id/restore`). */
+export interface RestoreResult {
+  restored: string;
+  /**
+   * Snapshot holding the state from just before the restore, i.e. the one to restore to
+   * undo it: the new `pre-restore` snapshot, or the existing snapshot that already equalled
+   * the current state.
+   */
+  previousStateId: string;
+}
+
 /**
  * An "app" of the project: one declared design system under `designs/systems/<id>/`, or the
  * implicit `default` app backed by the legacy `designs/DESIGN.md` + `designs/tokens.css` +

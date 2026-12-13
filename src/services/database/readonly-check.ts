@@ -1,4 +1,4 @@
-import type { DialectName } from "./dialect.ts";
+import type { DialectName } from "../../shared/db-types.ts";
 import { splitSqlStatements, sqlCode, type SqlLexOptions } from "../../shared/split-sql-statements.ts";
 
 /** What a statement may start with and still be a read. A leading `(` opens `(SELECT …) UNION …`. */

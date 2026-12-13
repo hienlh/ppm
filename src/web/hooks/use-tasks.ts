@@ -1,7 +1,7 @@
 /** Fetch task state for a chat session from the BE (rebuilt from the full JSONL). */
 import { useState, useEffect, useRef } from "react";
 import { api } from "@/lib/api-client";
-import type { TaskItem } from "../../services/task-status-aggregator";
+import type { TaskItem } from "../../shared/claude-task-items";
 
 /**
  * Fetches `TaskItem[]` from `GET /chat/sessions/:id/tasks`. Re-fetches (debounced) whenever
