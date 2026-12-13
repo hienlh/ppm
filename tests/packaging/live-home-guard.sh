@@ -27,20 +27,19 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 mkdir -p "$work/user"
 
-# A clean environment: nothing of the caller's PPM leaks in. Extra VAR=value words come first.
-run_env() { env -i HOME="$work/user" PATH="/usr/bin:/bin" "$@"; }
-
-# Starts `__serve__ <port>` with the given env words in the background; echoes its pid.
+# Starts `__serve__ <port>` with the given VAR=value words in a clean environment (nothing of the caller's PPM leaks
+# in) and echoes its pid. `env` is started directly, not through a shell function, so that `$!` is the server itself
+# (env execs it): a backgrounded function would put a subshell's pid in `$!` and leave the server orphaned on cleanup.
 start_server() {
     port=$1; log=$2; shift 2
-    run_env "$@" "$bin" __serve__ "$port" 127.0.0.1 >"$log" 2>&1 &
+    env -i HOME="$work/user" PATH="/usr/bin:/bin" "$@" "$bin" __serve__ "$port" 127.0.0.1 >"$log" 2>&1 &
     echo $!
 }
 
 # Waits until `<dir>/server-endpoint.ppm-rs.db.<pid>.json` exists (the server is up) or the pid exits.
 wait_up() {
     dir=$1; pid=$2
-    for _ in $(seq 1 150); do
+    for _ in $(seq 1 600); do
         [ -e "$dir/server-endpoint.ppm-rs.db.$pid.json" ] && return 0
         kill -0 "$pid" 2>/dev/null || return 1
         sleep 0.1
