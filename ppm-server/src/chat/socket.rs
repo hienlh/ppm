@@ -5676,6 +5676,10 @@ impl Turn {
                 let _ = self.events.send(json!({"type":"done","sessionId":self.id,"resultSubtype":"success"}));
             }
         }
+        // An Antigravity chat's store is scrubbed when its turn ends (`execute_antigravity`): it has no Claude transcript.
+        if self.provider == Provider::Antigravity {
+            return;
+        }
         if let Ok(main_file) = super::history::transcript_path(&self.cwd.to_string_lossy(), &self.id) {
             self.server.vault.redactor.schedule_turn_ended(self.id.clone(), move || {
                 crate::vault::redactor::TranscriptRedactor::claude_files(&main_file)
@@ -10013,6 +10017,14 @@ impl Turn {
             }
         }
 
+        // A vault value handed to this chat is taken out of agy's own store (transcripts and conversation
+        // database) once the turn has settled, as Claude's and Codex's transcripts are (ppm/92).
+        {
+            let (conversation, dirs) = (live.acp_session_id.clone(), brain_dirs.clone());
+            self.server.vault.redactor.schedule_turn_ended(self.id.clone(), move || {
+                crate::vault::agy_store::agy_store_files(&conversation, &dirs)
+            });
+        }
         if keep_alive {
             let sys_dir = find_transcript_path(&live.acp_session_id, &brain_dirs)
                 .map(|loc| loc.brain_dir.join(&live.acp_session_id).join(".system_generated"))
