@@ -117,6 +117,10 @@ export interface OrgMemberView extends OrgMember, Omit<OrgChatInfo, "sessionId" 
 export interface OrgChildChat extends OrgChatInfo {
   /** The org chat (manager or member) that created it. */
   parentSessionId: string;
+  /** When it last did anything (its newest session-trace event, else its creation), ms; absent from older servers. */
+  lastActiveAt?: number | null;
+  /** Running, waiting on the user, scheduled, or active in the last 7 days; absent from older servers. */
+  inUse?: boolean;
 }
 
 export interface OrgProjectView {
@@ -126,10 +130,12 @@ export interface OrgProjectView {
   departments: OrgDepartment[];
   /** Active members first in creation order, then archived ones. */
   members: OrgMemberView[];
-  /** Up to {@link ORG_CHILDREN_LISTED} newest child chats per org chat. */
+  /** Up to {@link ORG_CHILDREN_LISTED} child chats per org chat: the ones in use first, then the newest. */
   children: OrgChildChat[];
   /** How many child chats each org chat has in all, keyed by its session id. */
   childCounts: Record<string, number>;
+  /** Of those, how many are in use (see {@link OrgChildChat.inUse}); absent from older servers. */
+  activeChildCounts?: Record<string, number>;
 }
 
 export interface OrgView {

@@ -5,7 +5,7 @@
  * so they cannot disagree about who sits where.
  */
 import {
-  type OrgChatInfo, type OrgChatState, type OrgDepartment, type OrgIcon, type OrgMemberView, type OrgView,
+  type OrgChatInfo, type OrgChatState, type OrgChildChat, type OrgDepartment, type OrgIcon, type OrgMemberView, type OrgView,
 } from "../../../shared/org";
 
 export const ASSISTANT_NODE_ID = "assistant";
@@ -36,10 +36,16 @@ export interface OrgNode {
   needs: number;
   /** Managers and agents reporting here. */
   reports: OrgNode[];
-  /** Chats this org chat started, newest first (up to the server's cap). */
+  /** Chats this org chat started, the ones in use first, then newest (up to the server's cap). */
   chats: OrgNode[];
   /** Chats it started beyond those listed. */
   moreChats: number;
+  /** Of every chat it started, how many are in use (running, waiting, scheduled or active this week). */
+  activeChats: number;
+  /** For a chat: whether it is in use. */
+  inUse: boolean;
+  /** For a chat: when it last did anything, ms. */
+  lastActiveAt: number | null;
 }
 
 export interface OrgTreeModel {
@@ -61,14 +67,18 @@ function blank(partial: Partial<OrgNode> & Pick<OrgNode, "id" | "kind" | "name">
   return {
     sessionId: null, providerId: null, projectName: null, subtitle: null, icon: null, state: "idle", schedules: 0,
     currentTask: null, archived: false, departmentId: null, member: null, parentId: null, needs: 0, reports: [], chats: [], moreChats: 0,
+    activeChats: 0, inUse: false, lastActiveAt: null,
     ...partial,
   };
 }
 
-function chatNode(info: OrgChatInfo, projectName: string, parentId: string): OrgNode {
+function chatNode(info: OrgChildChat, projectName: string, parentId: string): OrgNode {
   return blank({
     id: info.sessionId, kind: "chat", name: info.chatTitle?.trim() || "Chat", sessionId: info.sessionId, providerId: info.providerId,
     projectName, state: info.state, schedules: info.schedules, currentTask: info.currentTask, parentId,
+    // An older server sends no flag: what it can still tell is a chat that is busy or scheduled.
+    inUse: info.inUse ?? (info.state !== "idle" || info.schedules > 0),
+    lastActiveAt: typeof info.lastActiveAt === "number" ? info.lastActiveAt : null,
   });
 }
 
@@ -152,6 +162,7 @@ export function buildOrgTree(view: OrgView, opts: OrgTreeOptions = {}): OrgTreeM
     }
     for (const parent of placed.values()) {
       parent.moreChats = Math.max(0, (project.childCounts[parent.id] ?? 0) - (listedPerParent.get(parent.id) ?? 0));
+      parent.activeChats = project.activeChildCounts?.[parent.id] ?? parent.chats.filter((c) => c.inUse).length;
     }
   }
   countNeeds(root);
@@ -193,18 +204,55 @@ export function descendantIds(node: OrgNode): Set<string> {
   return out;
 }
 
-export interface OrgTreeCounts { members: number; working: number; needs: number }
+export interface OrgTreeCounts {
+  /** Managers and agents shown (the Assistant and chats are not "members"). */
+  members: number;
+  managers: number;
+  agents: number;
+  working: number;
+  needs: number;
+  /** Chats the members started that are in use; chats are not members. */
+  chatsInUse: number;
+}
 
-/** Managers and agents shown (the Assistant and chats are not "members"), and what they are doing. */
+/** Who is on the team shown, what they are doing, and how many of their chats are in use. */
 export function countTree(model: OrgTreeModel): OrgTreeCounts {
-  let members = 0;
+  let managers = 0;
+  let agents = 0;
   let working = 0;
+  let chatsInUse = 0;
   for (const n of model.nodes.values()) {
     if (n.kind === "chat" || n.kind === "assistant") continue;
-    members += 1;
+    if (n.kind === "manager") managers += 1;
+    else agents += 1;
     if (n.state === "working") working += 1;
+    chatsInUse += n.activeChats;
   }
-  return { members, working, needs: model.root.needs };
+  return { members: managers + agents, managers, agents, working, needs: model.root.needs, chatsInUse };
+}
+
+/** A node's chats split for display: the ones in use, and the older ones folded under "Show all". */
+export function splitChats(node: OrgNode): { inUse: OrgNode[]; older: OrgNode[]; total: number; notListed: number } {
+  const inUse = node.chats.filter((c) => c.inUse);
+  const older = node.chats.filter((c) => !c.inUse);
+  return { inUse, older, total: node.chats.length + node.moreChats, notListed: node.moreChats };
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/**
+ * "N agents · M chats" for a manager or an agent: the agents reporting straight to it and the chats
+ * it started that are in use, never added together; null for the Assistant and for a chat.
+ */
+export function nodeCountsText(node: OrgNode): string | null {
+  if (node.kind === "chat" || node.kind === "assistant") return null;
+  return `${plural(node.reports.length, "agent")} · ${plural(node.activeChats, "chat")}`;
+}
+
+/** What a folded chat list says: the chats in use when there are any, else how many older ones wait. */
+export function chatsPillText(node: OrgNode): string {
+  const total = node.chats.length + node.moreChats;
+  return node.activeChats > 0 ? `${plural(node.activeChats, "chat")} in use` : `${plural(total, "older chat")}`;
 }
 
 /** The projects a filter chip row offers, with how many members each has. */
