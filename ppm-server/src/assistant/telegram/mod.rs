@@ -37,6 +37,7 @@ pub(crate) mod read_lease;
 pub mod ports;
 pub mod question_wizard;
 pub mod questions;
+pub mod recent_sent;
 pub mod redact;
 pub mod reply_quote;
 pub mod send_queue;

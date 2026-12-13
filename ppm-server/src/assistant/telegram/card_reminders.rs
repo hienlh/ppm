@@ -300,10 +300,16 @@ impl CardReminders {
     }
 
     fn send(&self, chat_id: &str, cards: Vec<ReminderRequest>) {
+        // Remembered once sent, so a message the user writes under it without replying still names these cards.
+        let about: Vec<(i64, Option<String>)> = cards.iter().map(|c| (c.message_id, c.title.clone())).collect();
+        let chat_rec = chat_id.to_owned();
+        let on_sent: Arc<dyn Fn(i64, bool) + Send + Sync> =
+            Arc::new(move |message_id, _| super::recent_sent::record_reminder(&chat_rec, message_id, about.clone()));
         let desk = self.deps.desk_message.as_ref().and_then(|f| f(chat_id));
         if let Some(desk_id) = desk {
             let mut opts = SendTaskOptions::new(&format!("reminder for {} card(s)", cards.len()));
             opts.resend_once = false;
+            opts.on_sent = Some(on_sent);
             self.deps.queue.enqueue(
                 chat_id,
                 send_message_task(
@@ -324,6 +330,7 @@ impl CardReminders {
         // A reminder that may have arrived is not sent again: a duplicate costs more than a lost nudge.
         let mut opts = SendTaskOptions::new(&label);
         opts.resend_once = false;
+        opts.on_sent = Some(on_sent);
         self.deps.queue.enqueue(
             chat_id,
             send_message_task(&self.deps.queue, chat_id, Message { html, markup: None, fallback_html: None, reply_to }, opts),

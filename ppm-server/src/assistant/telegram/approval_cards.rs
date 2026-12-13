@@ -483,6 +483,7 @@ impl ApprovalCards {
             (self.clone(), card.clone(), chat.to_owned(), how.on_sent.clone(), request_id.clone(), group.clone(), key.clone());
         let (on_moved, on_retired) = (how.on_moved.clone(), how.on_retired.clone());
         opts.on_sent = Some(Arc::new(move |message_id, was_silent| {
+            super::recent_sent::record_approval(&chat_s, message_id, &rem_headline);
             let (done, moved, is_q) = {
                 let mut s = c.lock().unwrap();
                 s.message_id = Some(message_id);

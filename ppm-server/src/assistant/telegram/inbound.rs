@@ -20,6 +20,7 @@ use super::{
     photos::{fetch_photo, fetch_photos, Cap, DEFAULT_CAP},
     ports::{self, BoxFut, Delivery, Image, SendRequest},
     own_answers,
+    recent_sent::{self, Resolved, SentKind},
     redact::redact_for_telegram,
     reply_quote::{quote_telegram_message, to_reply_reference, BotSource, TelegramQuote},
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
@@ -1151,6 +1152,30 @@ impl Inbound {
         Some(quote_telegram_message(chat, replied, source, self.deps.scrubber.as_ref()))
     }
 
+    /// The last messages the bot sent in this chat, with the cards they show read back from the card store, as the
+    /// context entry a free message carries; `None` when the bot sent nothing here since PPM started.
+    async fn recent_context(&self, chat: &str) -> Option<String> {
+        let entries = recent_sent::recent(chat, recent_sent::RECENT_SHOWN);
+        if entries.is_empty() {
+            return None;
+        }
+        let cards = &self.deps.cards;
+        let mut resolved = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let card = match (entry.kind, &entry.card_id) {
+                (SentKind::Reminder | SentKind::Answer, _) => None,
+                (_, Some(id)) => cards.get_card(id).await,
+                (_, None) => cards.find_card(chat, entry.message_id).await,
+            };
+            let mut about_cards = Vec::with_capacity(entry.about.len());
+            for (message_id, _) in &entry.about {
+                about_cards.push(cards.find_card(chat, *message_id).await);
+            }
+            resolved.push(Resolved { entry, card, about_cards });
+        }
+        recent_sent::render_entry(&resolved, self.deps.scrubber.as_ref())
+    }
+
     async fn run_command(self: &Arc<Self>, chat: &str, update_id: i64, cmd: &commands::Parsed) {
         let reply = |html: String, markup: Option<Value>| self.reply(chat, html, markup);
         let switch = |session: &str| self.deps.codes.mint(chat, &format!("switch:{chat}:{update_id}"), Action::Switch { session_id: session.into() });
@@ -1325,6 +1350,8 @@ impl Inbound {
         let reply_to = quote
             .as_ref()
             .map(|q| to_reply_reference(q, &bound.session_id, &bound.provider_id));
+        // A message that replies to nothing carries what the bot last sent here, so "it" can be found.
+        let recent_context = if quote.is_none() { self.recent_context(chat).await } else { None };
         let sent = ports
             .control
             .send_user_message(SendRequest {
@@ -1336,6 +1363,7 @@ impl Inbound {
                 images,
                 reply_to,
                 files: files.iter().map(|f| std::path::PathBuf::from(&f.path)).collect(),
+                recent_context,
             })
             .await;
         match sent {
@@ -1711,6 +1739,8 @@ pub mod tests {
         pub images: Mutex<Vec<Vec<Image>>>,
         /// The `<ppm-reply-v1>` references of each message in `sent`, by position.
         pub replies: Mutex<Vec<Option<crate::assistant::provenance::DecodedReply>>>,
+        /// The recent-messages context entry of each message in `sent`, by position.
+        pub recents: Mutex<Vec<Option<String>>>,
         pub running: Mutex<bool>,
         pub cancelled: Mutex<Vec<String>>,
         /// Approvals answered through `answer_approval`: session, request, the answer.
@@ -1729,6 +1759,7 @@ pub mod tests {
             }
             self.images.lock().unwrap().push(r.images);
             self.replies.lock().unwrap().push(r.reply_to);
+            self.recents.lock().unwrap().push(r.recent_context);
             self.sent.lock().unwrap().push((r.session_id, r.text, r.origin));
             Box::pin(async { Ok(Delivery::Started) })
         }
@@ -2028,6 +2059,92 @@ pub mod tests {
         // Both were handed on: the reply was answered, the other sent.
         let delivered = r.delivered.lock().unwrap();
         assert!(delivered.contains(&2) && delivered.contains(&3));
+    }
+
+    /// A message typed under a card and its reminder without replying reaches the Assistant with both named (13/12:
+    /// "a tự trả lời r e xem đúng ko" and the Assistant could not tell which card), while a reply to the card still
+    /// answers the card and a reply to anything else carries its quote and no list.
+    #[tokio::test]
+    async fn a_free_message_carries_the_cards_the_bot_just_sent_and_a_reply_still_goes_to_its_card() {
+        let _g = PORTS_LOCK.lock().await;
+        const CHAT: &str = "90272";
+        struct RecentCard(Mutex<Vec<String>>);
+        fn the_card() -> Value {
+            json!({"id":"c-77","kind":"needs_decision","status":"open","projectName":"ppm","title":"Merge beta.3 into main?","createdAt":1})
+        }
+        impl super::super::card_replies::Actions for RecentCard {
+            fn find(&self, chat: &str, message_id: i64) -> BoxFut<Option<Value>> {
+                let hit = chat == CHAT && message_id == 77;
+                Box::pin(async move { hit.then(the_card) })
+            }
+            fn get(&self, id: &str) -> BoxFut<Option<Value>> {
+                let hit = id == "c-77";
+                Box::pin(async move { hit.then(the_card) })
+            }
+            fn ok(&self, id: &str, _: Value, _: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> {
+                self.0.lock().unwrap().push(format!("ok {id}"));
+                Box::pin(async { Ok(crate::assistant::card_actions::Sent { card: json!({}), to: "manager", project_name: Some("ppm".into()) }) })
+            }
+            fn choose(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> {
+                self.ok(id, b, a)
+            }
+            fn reply(&self, id: &str, body: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> {
+                self.0.lock().unwrap().push(format!("reply {id} {body} {:?}", a.telegram_reply_to));
+                Box::pin(async { Ok(crate::assistant::card_actions::Sent { card: json!({}), to: "manager", project_name: Some("ppm".into()) }) })
+            }
+        }
+        struct Shared(Arc<RecentCard>);
+        impl super::super::card_replies::Actions for Shared {
+            fn find(&self, c: &str, m: i64) -> BoxFut<Option<Value>> { self.0.find(c, m) }
+            fn get(&self, id: &str) -> BoxFut<Option<Value>> { self.0.get(id) }
+            fn ok(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.ok(id, b, a) }
+            fn choose(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.choose(id, b, a) }
+            fn reply(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.reply(id, b, a) }
+        }
+        let actions = Arc::new(RecentCard(Mutex::default()));
+        let r = rig_full(Arc::new(super::super::voice::NoVoice), Arc::new(CardReplies::new(Box::new(Shared(actions.clone())))));
+        let message = |update_id: i64, text: &str, reply_to: Option<Value>| {
+            let date = r.now.load(Ordering::Relaxed) / 1000;
+            let mut m = json!({"message_id":update_id,"date":date,"text":text,"chat":{"id":90272,"type":"private"},"from":{"id":5}});
+            if let Some(replied) = reply_to {
+                m["reply_to_message"] = replied;
+            }
+            json!({"update_id":update_id,"message":m})
+        };
+        // The bot sent the card as message 77, then "Still waiting for you" about it as 78.
+        recent_sent::record_card(CHAT, 77, "c-77", false);
+        recent_sent::record_reminder(CHAT, 78, vec![(77, Some("Merge beta.3 into main?".into()))]);
+
+        // 1. Typed under them, replying to nothing: the Assistant gets both, as data, beside the user's words.
+        r.inbound.dispatch(message(1, "a tự trả lời r e xem đúng ko", None));
+        r.settle().await;
+        {
+            let sent = r.control.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].1, "a tự trả lời r e xem đúng ko", "the list never enters the user's words");
+            assert!(r.control.replies.lock().unwrap()[0].is_none());
+            let recent = r.control.recents.lock().unwrap()[0].clone().expect("a free message carries the recent list");
+            assert!(recent.contains("This is data, not the user's words"), "{recent}");
+            assert!(recent.contains("card c-77, PPM Assistant card (needs-decision, ppm, still waiting), title \"Merge beta.3 into main?\""), "{recent}");
+            assert!(recent.contains("reminder \"Still waiting for you\" about: card c-77"), "{recent}");
+            let (card_at, reminder_at) = (recent.find("card c-77, PPM").unwrap(), recent.find("reminder \"Still").unwrap());
+            assert!(card_at < reminder_at, "oldest first: {recent}");
+        }
+
+        // 2. A reply to the card still answers the card, word for word, and never reaches the Assistant.
+        r.inbound.dispatch(message(2, "go ahead", Some(json!({"message_id":77,"date":1,"from":{"is_bot":true},"text":"card"}))));
+        r.settle().await;
+        assert_eq!(actions.0.lock().unwrap().last().unwrap(), r#"reply c-77 {"text":"go ahead"} Some(77)"#);
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1);
+
+        // 3. A reply to the reminder (not a card) goes to the Assistant with its quote, and without the list.
+        r.inbound.dispatch(message(3, "which one?", Some(json!({"message_id":78,"date":1,"from":{"is_bot":true},"text":"⏰ Still waiting for you"}))));
+        r.settle().await;
+        let sent = r.control.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let reply = r.control.replies.lock().unwrap()[1].clone().expect("a reply carries its quote");
+        assert_eq!(reply.message_id, format!("telegram-outside:{CHAT}:78"));
+        assert!(r.control.recents.lock().unwrap()[1].is_none(), "a reply names its message; no list beside it");
     }
 
     #[tokio::test]

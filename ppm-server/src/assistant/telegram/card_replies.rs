@@ -204,6 +204,11 @@ impl CardReplies {
         self.actions.find(chat, message_id).await
     }
 
+    /// The card with this id, as the card store has it now.
+    pub async fn get_card(&self, id: &str) -> Option<Value> {
+        self.actions.get(id).await
+    }
+
     pub fn none() -> Self {
         Self::new(Box::new(NoActions))
     }

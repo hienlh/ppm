@@ -361,6 +361,9 @@ pub(crate) struct TurnInput<'a> {
     pub is_design: bool,
     pub is_extension_bound: bool,
     pub from_telegram: bool,
+    /// What the bot last sent in the Telegram chat this message came from, carried only by a message that replied to
+    /// nothing (`assistant/telegram/recent_sent.rs`): a per-turn entry, never snapshotted.
+    pub telegram_recent: Option<&'a str>,
     pub wake_context: Option<&'a str>,
     pub ui_summary: Option<&'a Value>,
 }
@@ -530,6 +533,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     // 3. Assistant UI summary & channel entry.
     let mut ui: Option<String> = None;
     let mut channel_entry: Option<String> = None;
+    let mut telegram_recent: Option<String> = None;
     if is_assistant && input.wake_context.is_some() {
         channel_entry = input.wake_context.map(str::to_owned);
     } else if is_assistant && input.from_telegram {
@@ -537,6 +541,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         server.shared_context.note_channel(&key, Channel::Telegram);
         if !slash {
             channel_entry = Some(entries::TELEGRAM_CHANNEL_CONTEXT_ENTRY.to_owned());
+            telegram_recent = input.telegram_recent.filter(|t| !t.trim().is_empty()).map(str::to_owned);
         }
     } else if is_assistant && !slash {
         if let Some(rendered) = input.ui_summary.and_then(entries::ui_summary_context_entry) {
@@ -792,7 +797,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
 
     // Exact reference entry order (`chat.service.ts:708`):
     // managerEntry, orgEntry, delegatedEntry, taskNews, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes,
-    // specBlock, languageReminder
+    // specBlock, languageReminder; the Telegram recent-messages entry (Rust only) follows the channel entry it belongs to.
     let shared_context = join_entries(&[
         manager_entry.clone(),
         org_entry.clone(),
@@ -801,6 +806,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         shared.clone(),
         ui.clone(),
         channel_entry,
+        telegram_recent,
         managers_entry.clone(),
         notebook_entry.clone(),
         card_notes,
@@ -842,6 +848,45 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    fn assistant_turn<'a>(path: &'a Path, message: &'a str, from_telegram: bool, recent: &'a str) -> TurnInput<'a> {
+        TurnInput {
+            provider_id: "claude",
+            session_id: "assistant-telegram-recent-1",
+            project: crate::assistant::sessions::PROJECT,
+            project_path: path,
+            message,
+            origin: Some(if from_telegram { "telegram" } else { "ws" }),
+            is_design: false,
+            is_extension_bound: false,
+            from_telegram,
+            telegram_recent: Some(recent),
+            wake_context: None,
+            ui_summary: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_telegram_turn_of_the_assistant_carries_the_recent_messages_after_its_channel_entry() {
+        let r = crate::tasks::child_alerts::target_tests::rig();
+        let path = Path::new(&r.path);
+        let recent = "Recent messages PPM sent in this Telegram chat, oldest first.\n- 2026-12-13T16:58:02.000Z: card c-1";
+        let ctx = prepare_for_turn(&r.server, assistant_turn(path, "a tự trả lời r e xem đúng ko", true, recent))
+            .await
+            .shared_context
+            .unwrap_or_default();
+        let channel = ctx.find("Channel: this message was sent from Telegram").expect("the channel entry");
+        let listed = ctx.find(recent).unwrap_or_else(|| panic!("the recent list: {ctx}"));
+        assert!(channel < listed, "{ctx}");
+        // Never snapshotted: the next free message carries its own list again.
+        let again = prepare_for_turn(&r.server, assistant_turn(path, "and this?", true, recent)).await.shared_context.unwrap_or_default();
+        assert!(again.contains(recent), "{again}");
+        // A slash command carries none, and neither does a message typed in PPM.
+        let slash = prepare_for_turn(&r.server, assistant_turn(path, "/compact", true, recent)).await.shared_context.unwrap_or_default();
+        assert!(!slash.contains(recent), "{slash}");
+        let typed = prepare_for_turn(&r.server, assistant_turn(path, "check it", false, recent)).await.shared_context.unwrap_or_default();
+        assert!(!typed.contains(recent), "{typed}");
+    }
 
     #[test]
     fn wrapping_and_adding_context_neutralize_closing_tag_without_double_wrapping() {
