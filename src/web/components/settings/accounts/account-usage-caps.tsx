@@ -11,13 +11,27 @@ import { Gauge } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import {
-  capChipText, capHeldBackText, capSummary, type CapState, type CapWindow, type UsageCaps,
+  capChipText, capHeldBackText, capSummary, capUncheckedLines, type CapState, type CapWindow, type UsageCaps,
 } from "../../../../shared/account-usage-caps";
 import { AccountHint } from "./account-hint";
 
-/** "Cap reached · 95%" beside the name while the account is held back. */
+/**
+ * "Cap reached · 95%" beside the name while the account is held back, or "Cap not checked" when a
+ * cap has no usage figure to be checked against (the account keeps serving).
+ */
 export function CapReachedChip({ state }: { state?: CapState | null }) {
   const block = state?.blocked ?? state?.fableBlocked ?? null;
+  const unchecked = capUncheckedLines(state);
+  if (!block && unchecked.length > 0) {
+    return (
+      <AccountHint
+        className="shrink-0 rounded-full border border-warning/40 bg-warning/10 px-1.5 py-px text-[10px] font-medium text-warning"
+        hint={unchecked.join(" ")}
+      >
+        <span data-testid="cap-unchecked-chip">Cap not checked</span>
+      </AccountHint>
+    );
+  }
   if (!block) return null;
   const fableOnly = !state?.blocked;
   return (
@@ -42,8 +56,9 @@ export function AccountUsageCapsRow({ caps, state, windows, onEdit }: {
   onEdit?: () => void;
 }) {
   const block = state?.blocked ?? state?.fableBlocked ?? null;
+  const unchecked = capUncheckedLines(state);
   const summary = capSummary(caps, windows);
-  if (!block && !onEdit) return null;
+  if (!block && unchecked.length === 0 && !onEdit) return null;
   return (
     <div className="space-y-1" data-testid="account-usage-caps">
       {block && (
@@ -51,6 +66,11 @@ export function AccountUsageCapsRow({ caps, state, windows, onEdit }: {
           {capHeldBackText(block, !state?.blocked)}
         </p>
       )}
+      {unchecked.map((line) => (
+        <p key={line} className="text-xs leading-snug text-warning" data-testid="cap-unchecked">
+          {line}
+        </p>
+      ))}
       {onEdit && (
         <div className="flex min-w-0 items-center gap-2">
           <Gauge className="size-3.5 shrink-0 text-text-subtle" aria-hidden />

@@ -24,7 +24,7 @@ import { AccountProfilePanel } from "./account-profile-panel";
 import { AccountDeleteConfirm } from "./account-delete-confirm";
 import { AccountRenameDialog } from "./account-rename-dialog";
 import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
-import type { CapWindow, UsageCaps } from "../../../../shared/account-usage-caps";
+import { claudeCapWindows, type CapWindow, type UsageCaps } from "../../../../shared/account-usage-caps";
 import { AccountCard } from "./account-card";
 import { ClaudeFableUsageLine } from "./claude-fable-usage-line";
 import { ClaudeLimitResetsButton } from "./claude-limit-resets-button";
@@ -163,13 +163,14 @@ export function ClaudeAccountsSection() {
                   id: entry.accountId,
                   name: entry.accountLabel ?? entry.accountId.slice(0, 8),
                   caps: accountMap.get(entry.accountId)?.usageCaps,
-                  windows: entry.usage.weeklyScoped?.some((b) => b.label.trim().toLowerCase() === "fable")
-                    ? ["session", "weekly", "fable"] : ["session", "weekly"],
+                  windows: claudeCapWindows(entry.usage, accountMap.get(entry.accountId)?.usageCaps),
                 })}
                 onReauth={() => { setSignInAgainFor({ id: entry.accountId, label: entry.accountLabel ?? entry.accountId.slice(0, 8) }); setDialog("add"); }}
                 flash={flashIds.has(entry.accountId)}
                 afterBuckets={<ClaudeFableUsageLine usage={entry.usage} />}
-                resetCreditAction={(
+                // A reading from a message's headers (a 1-year token) cannot list free resets, so
+                // "Free resets · 0" would be a guess: the section is left out instead.
+                resetCreditAction={entry.usage.source === "rateLimitHeaders" ? undefined : (
                   <ClaudeLimitResetsButton
                     account={{ id: entry.accountId, label: entry.accountLabel ?? entry.accountId.slice(0, 8) }}
                     resets={entry.usage.limitResets}
