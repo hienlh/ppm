@@ -50,6 +50,11 @@ impl ContextMeter {
         }
     }
 
+    /// The last measured context, whole tokens (`lastContextTokens`).
+    pub(crate) fn tokens(&self) -> Option<i64> {
+        self.tokens.map(|t| t as i64)
+    }
+
     /// The CLI's `init` names its model: true once per CLI and model, when its window should be asked for.
     pub(crate) fn should_ask(&mut self, model: Option<&str>) -> bool {
         if self.asked.as_ref().is_some_and(|m| m.as_deref() == model) {
