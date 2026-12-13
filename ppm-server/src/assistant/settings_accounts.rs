@@ -6,6 +6,9 @@
 //! they always ask with a card. Switching a daily guard off lets an account be spent past its daily share, so that
 //! direction asks too. A name, the retry count and cooldown parking are direct. Signing in, adding, removing,
 //! exporting and importing accounts stay refused (`accounts.sign_in`).
+//!
+//! Usage caps (5-hour, weekly, and Claude's Fable weekly) protect an account someone lent: lowering one is direct,
+//! raising one asks, since it lets PPM spend more of that account.
 use super::settings_catalog::{Entry, Spec, WriteCall};
 use super::settings_entries::{put, Base};
 use rusqlite::Connection;
@@ -18,6 +21,45 @@ const STRATEGY_LABELS: &[(&str, &str)] = &[("round-robin", "Take turns"), ("fill
 
 fn patch(path: String, body: Value) -> WriteCall {
     WriteCall { method: "PATCH", path, body }
+}
+/// A cap goes up: more of a lent account may be spent.
+fn raised(before: &Value, after: &Value) -> bool {
+    after.as_i64().unwrap_or(100) > before.as_i64().unwrap_or(100)
+}
+fn cap_spec() -> Spec {
+    Spec::Int { min: 1, max: 100, unit: Some("%") }
+}
+/// One cap entry: `window` is `session`, `weekly` or `fable`; `route` the account's PATCH path.
+fn cap_entry(provider: &'static str, id: &str, name: &str, window: &'static str, title: &str, route: String) -> Entry {
+    let (read_id, record_provider) = (id.to_owned(), provider);
+    Base::direct(format!("accounts.{provider}.{id}.cap_{window}"), CATEGORY, format!("Accounts → {} → {name} → {title} cap", if provider == "codex" { "Codex" } else { "Claude" }), cap_spec()) // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+        .with(
+            move |db| {
+                let record = crate::accounts::store::account(db, record_provider, &read_id).ok().flatten().unwrap_or(Value::Null);
+                let caps = crate::accounts::usage_caps::Caps::of(&record);
+                json!(match window { "session" => caps.session, "weekly" => caps.weekly, _ => caps.fable })
+            },
+            move |_, v| {
+                let mut caps = serde_json::Map::new();
+                caps.insert(window.to_owned(), v.clone());
+                patch(route.clone(), json!({"usageCaps": Value::Object(caps)}))
+            },
+        )
+        .when(raised, "when it raises the cap")
+        .reason("It lets PPM spend more of this account")
+}
+/// Whether the account's last reading names this window: a Fable cap only for an account that reports Fable, a Codex
+/// 5-hour cap unless the account is known to have only a weekly window.
+fn claude_has_fable(db: &Connection, id: &str) -> bool {
+    crate::accounts::claude_usage_latest(db, id).ok().is_some_and(|u| {
+        u["weeklyScoped"].as_array().is_some_and(|b| b.iter().any(|b| b["label"].as_str().is_some_and(|l| l.eq_ignore_ascii_case("fable"))))
+    })
+}
+fn codex_has_session(db: &Connection, id: &str) -> bool {
+    match crate::accounts::usage_caps::codex_samples(db, id).ok().and_then(|s| s.into_iter().next()) {
+        Some(s) => s.session.is_some() || s.weekly.is_none(),
+        None => true,
+    }
 }
 fn status_body(v: &Value) -> Value {
     json!({"status": if v == &json!(true) { "active" } else { "disabled" }})
@@ -58,6 +100,11 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
                 .with(move |db| json!(claude_field(db, &r2, "status") != "disabled"), move |_, v| patch(format!("/api/accounts/{w2}"), status_body(v)))
                 .reason(CHARGED),
         );
+        out.push(cap_entry("claude", &id, &name, "session", "5-hour", format!("/api/accounts/{id}")));
+        out.push(cap_entry("claude", &id, &name, "weekly", "Weekly", format!("/api/accounts/{id}")));
+        if claude_has_fable(db, &id) {
+            out.push(cap_entry("claude", &id, &name, "fable", "Fable weekly", format!("/api/accounts/{id}")));
+        }
     }
     for a in crate::accounts::store::all(db, "codex").unwrap_or_default() {
         let Some(id) = a["id"].as_str().map(str::to_owned) else { continue };
@@ -74,6 +121,10 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
                 .when(|_, after| after == &json!(false), "when it switches the guard off")
                 .reason("It lets the account be spent past its daily share"),
         );
+        if codex_has_session(db, &id) {
+            out.push(cap_entry("codex", &id, &name, "session", "5-hour", format!("/api/codex-accounts/{id}")));
+        }
+        out.push(cap_entry("codex", &id, &name, "weekly", "Weekly", format!("/api/codex-accounts/{id}")));
     }
     for (id, name) in antigravity_accounts(db) {
         let (r, w) = (id.clone(), id.clone());
@@ -156,6 +207,30 @@ mod tests {
         assert_eq!((entry(&db, "accounts.codex.strategy").read)(&db), json!("round-robin"));
         assert_eq!((entry(&db, "accounts.max_retry").write)(&db, &json!(3)).body, json!({"maxRetry":3}));
         assert!(matches!(lookup(&db, "accounts.claude.c-2.enabled"), Lookup::Unknown));
+    }
+
+    #[test]
+    fn a_usage_cap_is_lowered_directly_and_raising_one_asks() {
+        let db = scratch();
+        db.execute_batch(
+            "CREATE TABLE managed_usage(id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, usage TEXT NOT NULL);
+             UPDATE managed_accounts SET metadata='{\"id\":\"c-1\",\"label\":\"Work\",\"status\":\"active\",\"usageCaps\":{\"weekly\":95}}' WHERE id='c-1';",
+        )
+        .unwrap();
+        let weekly = entry(&db, "accounts.claude.c-1.cap_weekly");
+        assert_eq!(weekly.label, "Accounts → Claude → Work → Weekly cap");
+        assert_eq!((weekly.read)(&db), json!(95));
+        assert_eq!((entry(&db, "accounts.claude.c-1.cap_session").read)(&db), json!(100));
+        assert_eq!((weekly.write)(&db, &json!(90)), WriteCall { method: "PATCH", path: "/api/accounts/c-1".into(), body: json!({"usageCaps":{"weekly":90}}) });
+        assert_eq!(change_tier(&weekly, &json!(95), &json!(90)), Tier::Direct);
+        assert_eq!(change_tier(&weekly, &json!(95), &json!(100)), Tier::Card);
+        assert!(matches!(lookup(&db, "accounts.claude.c-1.cap_fable"), Lookup::Unknown), "no Fable bucket read yet");
+        db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('c-1','{\"weeklyScoped\":[{\"label\":\"Fable\",\"utilization\":0.2}]}')", []).unwrap();
+        assert_eq!((entry(&db, "accounts.claude.c-1.cap_fable").read)(&db), json!(100));
+        let codex = entry(&db, "accounts.codex.x-1.cap_session");
+        assert_eq!((codex.write)(&db, &json!(80)).path, "/api/codex-accounts/x-1");
+        assert_eq!(change_tier(&codex, &json!(80), &json!(85)), Tier::Card);
+        assert!(matches!(lookup(&db, "accounts.codex.x-1.cap_fable"), Lookup::Unknown));
     }
 
     #[test]

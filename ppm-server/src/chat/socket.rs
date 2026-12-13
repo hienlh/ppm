@@ -5899,6 +5899,16 @@ impl Turn {
             });
         }
     }
+    /// Every account is at its own usage cap: the turn is refused before a CLI starts, with a stop the chat keeps
+    /// across a reload (`error_accounts_capped`) naming each account and when it frees up. Nothing goes over a cap.
+    async fn refuse_capped(&mut self,message:String,session:String)->io::Result<()> {
+        let subtype=crate::accounts::usage_caps::STOP_SUBTYPE;
+        self.last_error=Some(message.clone());
+        self.emit(json!({"type":"error","message":message}));
+        self.record_provider_stop(&message,Some(subtype)).await?;
+        self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
+        Ok(())
+    }
     async fn record_provider_stop(&self,message:&str,subtype:Option<&str>)->io::Result<()> {
         let mut stop=json!({"message":message,"at":jiff::Timestamp::now().as_millisecond()});
         if let Some(subtype)=subtype {stop["subtype"]=json!(subtype);}
@@ -6131,7 +6141,11 @@ impl Turn {
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
             restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools,worktree:worktree_request.as_deref()}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
-        let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
+        let mut account=match crate::accounts::session_login_for(self.server.clone(),self.id.clone(),"claude",Some(effective_model.as_str())).await{
+            Ok(account)=>account,
+            Err(e) if crate::accounts::usage_caps::is_refusal(&e)=>{let session=self.id.clone();return self.refuse_capped(e.1,session).await;}
+            Err(e)=>return Err(io::Error::other(e.1)),
+        };
         if let Some((account_id,_))=account.as_ref().filter(|_|opened_run){
             // A new stream picks its account as the reference's does, and its trace says so: routing, the token check, the account.
             let lookup=account_id.clone();
@@ -8364,7 +8378,11 @@ impl Turn {
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
         let tab_access=if tabs_on && !design && !extension && self.project!="__assistant__"{Some(crate::tab_tools::Access::remote(&self.server,&self.id))}else{None};
         if let Some(access)=&tab_access{params["config"]["mcp_servers.ppm_tabs"]=access.thread_config();}
-        let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
+        let mut account=match crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await{
+            Ok(account)=>account,
+            Err(e) if crate::accounts::usage_caps::is_refusal(&e)=>{let session=thread.clone().unwrap_or_else(||self.id.clone());return self.refuse_capped(e.1,session).await;}
+            Err(e)=>return Err(io::Error::other(e.1)),
+        };
         let home=account.as_ref().map(|(_,home)|home.clone());
         if let (Some(dir),Some(id))=(&home,&thread){
             let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
