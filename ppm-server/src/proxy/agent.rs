@@ -104,11 +104,18 @@ pub async fn list_provider_models(s: &Server, provider_id: &str) -> Response {
             format!("Unknown provider \"{provider_id}\""),
         );
     }
+    // TS `CodexProvider.loadModels` starts its app-server in `process.cwd()`; no project is involved here.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| s.home.to_path_buf());
+    provider_models_response(s, provider_id, &cwd).await
+}
+
+async fn provider_models_response(s: &Server, provider_id: &str, cwd: &Path) -> Response {
     // TS `provider.listModels()`; a model is `{ value, label }` for every provider.
     let raw: Vec<Value> = match provider_id {
         "claude" => serde_json::from_str(include_str!("../basic/claude-models.json")).unwrap_or_default(),
         "cursor" => crate::cursor::list_models().await,
         "antigravity" => crate::antigravity::models::fetch_models_live(s, None).await,
+        "codex" => crate::chat::codex_catalog::model_rows(s, cwd).await,
         _ => vec![],
     };
     let models: Vec<Value> = raw
@@ -1859,6 +1866,215 @@ mod sdk_bridge_tests {
         assert_eq!((k["env"]["CLAUDE_CODE_OAUTH_TOKEN"].clone(), k["env"]["ANTHROPIC_BASE_URL"].clone()), (json!(""), json!("")));
         let s = sdk_bridge_options("opus", Some("Be terse."), "t", true);
         assert_eq!((s["systemPrompt"].clone(), s["includePartialMessages"].clone()), (json!("Be terse."), json!(true)));
+    }
+}
+
+#[cfg(test)]
+mod codex_models_tests {
+    use super::*;
+    use crate::accounts::{codex_login_for_listing, CodexListingLogin};
+    use crate::chat::codex_catalog::Loaded;
+    use axum::body::to_bytes;
+    use axum::http::header;
+
+    async fn read_json_response(resp: Response) -> (StatusCode, Option<String>, Option<String>, Value) {
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let acao = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap();
+        (status, content_type, acao, body)
+    }
+
+    fn seed_codex_account(s: &Server, id: &str, home: &str, daily_guard_enabled: bool) {
+        let db = s._db_anchor.lock().unwrap();
+        let acct = json!({
+            "id": id,
+            "label": id,
+            "type": "chatgpt",
+            "home": home,
+            "status": "active",
+            "dailyGuardEnabled": daily_guard_enabled,
+        });
+        db.execute(
+            "INSERT INTO managed_accounts(provider,id,metadata,credentials) VALUES('codex',?1,?2,'')",
+            rusqlite::params![id, acct.to_string()],
+        )
+        .unwrap();
+    }
+
+    async fn wait_refresh_idle(s: &Server) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while s.codex_models.has_pending() {
+            assert!(tokio::time::Instant::now() < deadline, "background model refresh did not settle");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// ppm/128: `GET /proxy/codex/v1/models` reads the shared `codex_catalog` cache (`model_rows`) and returns
+    /// TS's OpenAI list shape `{ object: "list", data: [{ id, object: "model", owned_by: "codex" }] }`.
+    #[tokio::test]
+    async fn codex_proxy_models_returns_cached_catalog_in_openai_list_shape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let seeded = vec![
+            json!({"value": "gpt-5.4", "label": "GPT-5.4", "isDefault": true}),
+            json!({"value": "gpt-5.3-codex", "label": "GPT-5.3-Codex"}),
+        ];
+        s.codex_models
+            .list(move || async move { Loaded::Read(seeded) })
+            .await;
+
+        let expected = json!({
+            "object": "list",
+            "data": [
+                { "id": "gpt-5.4", "object": "model", "owned_by": "codex" },
+                { "id": "gpt-5.3-codex", "object": "model", "owned_by": "codex" }
+            ]
+        });
+
+        let (status, ct, acao, body) =
+            read_json_response(provider_models_response(&s, "codex", tmp.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ct.as_deref(), Some("application/json"));
+        assert_eq!(acao.as_deref(), Some("*"));
+        assert_eq!(body, expected);
+
+        // When codex is installed on this host, also exercise the full HTTP route `/proxy/codex/v1/models`.
+        if is_proxyable_provider("codex") {
+            use axum::http::Request;
+            use tower::ServiceExt;
+            {
+                let db = s._db_anchor.lock().unwrap();
+                db.execute(
+                    "INSERT INTO config(key,value) VALUES('proxy_enabled','true'),('proxy_auth_key','test-key') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [],
+                )
+                .unwrap();
+            }
+            let app = super::super::routes().with_state(s.clone());
+            let req = Request::builder()
+                .method("GET")
+                .uri("/proxy/codex/v1/models")
+                .header("authorization", "Bearer test-key")
+                .body(Body::empty())
+                .unwrap();
+            let (status, ct, acao, body) = read_json_response(app.oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(ct.as_deref(), Some("application/json"));
+            assert_eq!(acao.as_deref(), Some("*"));
+            assert_eq!(body, expected);
+        }
+    }
+
+    /// ppm/128: when `codex_login_for_listing` is `None` (all enabled accounts signed out, or all held back by
+    /// their daily guard), TS answers `200 { object: "list", data: [] }` with no cached list, and keeps/returns
+    /// the last cached list when one exists without spawning an app-server.
+    #[tokio::test]
+    async fn codex_proxy_models_when_listing_login_is_none_matches_ts() {
+        // Case 1: every enabled account is signed out.
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        seed_codex_account(&s, "c0", "/homes/c0", false);
+        s.account_codex.refuse("c0", None);
+        assert_eq!(codex_login_for_listing(&s).await.unwrap(), CodexListingLogin::None);
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", tmp.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "object": "list", "data": [] }));
+
+        // With a stale cached list, login `None` keeps and answers that list (TS `this.modelsCache.models`).
+        let kept = vec![json!({"value": "gpt-5.4", "label": "GPT-5.4"})];
+        s.codex_models
+            .list(move || async move { Loaded::Read(kept) })
+            .await;
+        s.codex_models.expire();
+
+        let expected = json!({
+            "object": "list",
+            "data": [{ "id": "gpt-5.4", "object": "model", "owned_by": "codex" }]
+        });
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", tmp.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+        wait_refresh_idle(&s).await;
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", tmp.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected, "stale list stands after login-none refresh");
+        wait_refresh_idle(&s).await;
+
+        // Case 2: every enabled account is held back by its daily guard (Monday 2026-12-07 10:00Z, 30% > 20%).
+        let tmp2 = tempfile::tempdir().unwrap();
+        let s2 = crate::test_server(tmp2.path());
+        s2.account_codex.set_clock(1_796_637_600_000);
+        seed_codex_account(&s2, "c1", "/homes/c1", true);
+        s2.account_codex.set_quota(
+            "c1",
+            json!({"sevenDay": 0.3, "weekly": {"utilization": 0.3, "windowHours": 168.0, "resetsAt": "2026-12-14T00:00:00Z"}}),
+        );
+        assert_eq!(codex_login_for_listing(&s2).await.unwrap(), CodexListingLogin::None);
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s2, "codex", tmp2.path()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "object": "list", "data": [] }));
+    }
+
+    /// ppm/128: a failed or empty catalog read still answers 200 OpenAI list shape, empty when nothing is cached
+    /// and the kept list when a stale cache exists (matching TS `CodexProvider.loadModels`).
+    #[tokio::test]
+    async fn codex_proxy_models_empty_and_failed_reads_match_ts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        // A nonexistent cwd guarantees `read_models` fails immediately before running any external CLI.
+        let missing_cwd = tmp.path().join("no-such-dir");
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", &missing_cwd).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "object": "list", "data": [] }));
+
+        // An empty read is not cached and answers `[]`.
+        assert!(s.codex_models.list(|| async { Loaded::Read(vec![]) }).await.is_empty());
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", &missing_cwd).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "object": "list", "data": [] }));
+
+        // With a stale cached list, a failed read preserves it.
+        let kept = vec![json!({"value": "gpt-5.3-codex", "label": "GPT-5.3-Codex"})];
+        s.codex_models
+            .list(move || async move { Loaded::Read(kept) })
+            .await;
+        s.codex_models.expire();
+
+        let expected = json!({
+            "object": "list",
+            "data": [{ "id": "gpt-5.3-codex", "object": "model", "owned_by": "codex" }]
+        });
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", &missing_cwd).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+        wait_refresh_idle(&s).await;
+
+        let (status, _, _, body) =
+            read_json_response(provider_models_response(&s, "codex", &missing_cwd).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected, "stale list stands after failed refresh");
+        wait_refresh_idle(&s).await;
     }
 }
 
