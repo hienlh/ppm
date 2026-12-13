@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { AlertCircle, History, KeyRound, MessageSquarePlus, Play } from "@/lib/icons";
 import {
-  describeTurnStop, isCliSignedOutStop, isSessionMissingStop, sessionMissingRecoveryOff, SESSION_MISSING_HEAD, type TurnStop,
+  describeTurnStop, isAccountsCappedStop, isCliSignedOutStop, isSessionMissingStop, sessionMissingRecoveryOff, SESSION_MISSING_HEAD, type TurnStop,
 } from "../../../shared/turn-stop";
 
 /** What the Continue button sends — the wording PPM's own retry uses for a turn cut short. */
@@ -70,20 +70,22 @@ export function TurnStopBar({ stop, onContinue, onNewChat, onOpenAccounts, onOpe
   }
   const { title, detail } = describeTurnStop(stop);
   const signedOut = isCliSignedOutStop(stop);
+  // Signed out, or every account at its usage cap: either way the fix is in Settings → Accounts.
+  const capped = isAccountsCappedStop(stop);
   return (
     <div
       role="status"
       data-testid="turn-stop-bar"
-      data-stop-kind={signedOut ? "signed-out" : "error"}
+      data-stop-kind={signedOut ? "signed-out" : capped ? "accounts-capped" : "error"}
       className="flex shrink-0 flex-wrap items-center gap-2 border-t border-error/20 bg-error/10 px-2 py-1.5 text-xs max-md:text-sm"
     >
       <AlertCircle className="size-3.5 shrink-0 text-error" />
       <div className="min-w-0 flex-[1_1_14rem] leading-snug">
         <p className="font-medium text-error">{title}</p>
-        {detail && <p className="line-clamp-2 break-words text-text-secondary max-md:line-clamp-3">{detail}</p>}
+        {detail && <p className={`${capped ? "" : "line-clamp-2 max-md:line-clamp-3 "}break-words text-text-secondary`}>{detail}</p>}
       </div>
       <div className="flex shrink-0 gap-1.5 max-md:w-full">
-        {signedOut && onOpenAccounts && (
+        {(signedOut || capped) && onOpenAccounts && (
           <button type="button" className={PLAIN} onClick={onOpenAccounts}>
             <KeyRound className="size-3.5" />
             Accounts

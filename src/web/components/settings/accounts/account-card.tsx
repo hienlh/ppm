@@ -30,6 +30,8 @@ import type { DailyGuardState } from "../../../../shared/codex-daily-guard.ts";
 import type { ReactNode } from "react";
 import type { ResetCredits } from "../../../../types/chat";
 import { ResetCreditsChip, ScopedBucketRows } from "./account-usage-extras";
+import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
+import { capOf, type CapState, type CapWindow, type UsageCaps } from "../../../../shared/account-usage-caps";
 
 export interface AccountCardProps {
   entry: AccountUsageEntry;
@@ -87,6 +89,12 @@ export interface AccountCardProps {
   staleUsageHint?: string | null;
   /** The usage rows, when the provider lays its quota out its own way (Antigravity). */
   bucketRows?: ReactNode;
+  /** The account's usage caps: drawn as ticks on the bars and named under them. */
+  usageCaps?: UsageCaps | null;
+  /** What the server says holds the account back now; shows the "Cap reached" chip. */
+  capState?: CapState | null;
+  /** Edit the caps. Only Settings passes it. */
+  onEditCaps?: () => void;
 }
 
 // Fixed widths so a row scrolls instead of squeezing. Two of them: a read-only card holds a
@@ -98,7 +106,7 @@ export function AccountCard({
   entry, isActive, accountInfo, onToggle, toggling, onDelete, onRename, onExport, onViewProfile, flash,
   onSelect, unselectableReason, selecting, planLabel, dailyGuard, onDailyGuardToggle, dailyGuardToggling,
   reauthHint, onReauth, resetCredits, resetCreditAction, afterBuckets, layout = "list",
-  usageSourceName = "Anthropic", staleUsageHint, bucketRows,
+  usageSourceName = "Anthropic", staleUsageHint, bucketRows, usageCaps, capState, onEditCaps,
 }: AccountCardProps) {
   const { usage } = entry;
   const hasBuckets = usage.session || usage.weekly || usage.weeklyOpus || usage.weeklySonnet || usage.weeklyScoped?.length;
@@ -139,6 +147,9 @@ export function AccountCard({
     : needsReauth
       ? "Sign in again to use this account"
       : unselectableReason ?? null;
+  // The windows a cap can be set on: the ones this account reports, Fable only when it has a Fable bar.
+  const capWindows: CapWindow[] = ["session", "weekly"];
+  if (usage.weeklyScoped?.some((b) => b.label.trim().toLowerCase() === "fable")) capWindows.push("fable");
 
   const layoutClass = layout === "list"
     ? ""
@@ -222,6 +233,7 @@ export function AccountCard({
             API key
           </AccountHint>
         )}
+        <CapReachedChip state={capState} />
         {planLabel && (
           <AccountHint
             className="text-[10px] uppercase tracking-wide text-text-subtle shrink-0"
@@ -308,11 +320,11 @@ export function AccountCard({
         <div className="space-y-2">
           {bucketRows ?? (
             <>
-              <AccountBucketRow label="5-Hour Session" bucket={usage.session} />
-              <AccountBucketRow label="Weekly" bucket={usage.weekly} />
+              <AccountBucketRow label="5-Hour Session" bucket={usage.session} cap={capOf(usageCaps, "session")} />
+              <AccountBucketRow label="Weekly" bucket={usage.weekly} cap={capOf(usageCaps, "weekly")} />
               <AccountBucketRow label="Weekly (Opus)" bucket={usage.weeklyOpus} />
               <AccountBucketRow label="Weekly (Sonnet)" bucket={usage.weeklySonnet} />
-              <ScopedBucketRows buckets={usage.weeklyScoped} />
+              <ScopedBucketRows buckets={usage.weeklyScoped} fableCap={capOf(usageCaps, "fable")} />
             </>
           )}
           {afterBuckets}
@@ -322,6 +334,8 @@ export function AccountCard({
           {entry.isOAuth ? "No usage data yet" : "Usage tracking not available for API keys"}
         </p>
       )}
+
+      <AccountUsageCapsRow caps={usageCaps} state={capState} windows={capWindows} onEdit={onEditCaps} />
 
       {dailyGuard && (
         <div className={`flex min-h-12 items-center justify-between gap-3 rounded-md border px-2.5 py-1.5 ${

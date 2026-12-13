@@ -1,3 +1,4 @@
+import type { CapState, UsageCaps } from "../../shared/account-usage-caps";
 import { api } from "./api-client";
 import { clearChatPreparationCache } from "./chat-preparation-cache";
 import { writeChatPreparationSettings } from "./chat-preference-local-cache";
@@ -51,6 +52,10 @@ export interface AccountInfo {
   reauthRequired: boolean;
   /** When the sign-in stops working, server-reported where available. Null when unknown. */
   grantExpiresAt: number | null;
+  /** The share of each quota window PPM may spend on this account (whole percent; unset = 100). */
+  usageCaps?: UsageCaps;
+  /** What the server says holds the account back now. */
+  capState?: CapState;
 }
 
 export interface VerifyResult {
@@ -113,7 +118,7 @@ export function deleteAccount(id: string): Promise<void> {
   return api.del(`/api/accounts/${id}`);
 }
 
-export function patchAccount(id: string, updates: { status?: string; label?: string }): Promise<AccountInfo | null> {
+export function patchAccount(id: string, updates: { status?: string; label?: string; usageCaps?: UsageCaps }): Promise<AccountInfo | null> {
   return api.patch<AccountInfo | null>(`/api/accounts/${id}`, updates);
 }
 
