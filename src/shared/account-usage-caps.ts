@@ -30,12 +30,27 @@ export interface CapBlock {
   message: string;
 }
 
+/**
+ * A cap below 100 the newest reading has no figure for (none read yet, every read failing, or a
+ * reading without that window). The server keeps the account serving and says so here.
+ */
+export interface CapUnchecked {
+  window: CapWindow;
+  cap: number;
+  /** "no usage has been read yet" / "its last usage reading has no Fable weekly figure". */
+  reason: string;
+  /** The whole sentence, with the account's name: what the Assistant and refusals say. */
+  message: string;
+}
+
 /** `capState` on an account from the list routes. */
 export interface CapState {
   /** Held back from every turn. */
   blocked: CapBlock | null;
   /** Held back from Fable turns only. */
   fableBlocked: CapBlock | null;
+  /** Caps PPM cannot check right now. Absent from servers older than this field. */
+  unchecked?: CapUnchecked[];
 }
 
 export const CAP_PRESETS = [80, 90, 95, 100] as const;
@@ -92,6 +107,16 @@ function formatBack(iso: string, now: number): string {
   if (Number.isNaN(at.getTime())) return "soon";
   const time = at.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
   return at.getTime() - now < 20 * 3_600_000 ? time : `${at.toLocaleDateString(undefined, { weekday: "short" })} ${time}`;
+}
+
+/**
+ * "Weekly cap 95% not checked: no usage has been read yet. PPM may spend past it." for each cap
+ * the server cannot check. The server's own `message` leads with the account's name, which the
+ * card already shows above it.
+ */
+export function capUncheckedLines(state: CapState | null | undefined): string[] {
+  return (state?.unchecked ?? []).map((u) =>
+    `${CAP_WINDOW_LABEL[u.window]} cap ${u.cap}% not checked: ${u.reason}. PPM may spend past it.`);
 }
 
 /** The reason a chat may not switch onto this account, or null. */

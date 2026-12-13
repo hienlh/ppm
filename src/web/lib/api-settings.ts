@@ -145,7 +145,15 @@ export interface AccountUsageEntry {
     weeklyScoped?: import("../../types/chat").ScopedLimitBucket[];
     /** Free limit resets the account holds. */
     limitResets?: import("../../types/chat").ClaudeLimitResets;
+    /**
+     * `"rateLimitHeaders"`: read from a one-token message's rate-limit headers, because the token
+     * (a 1-year `claude setup-token` one) may not read the usage endpoint. Only the 5-hour and
+     * weekly windows are then known.
+     */
+    source?: string;
   };
+  /** Why the last usage read failed, while none has succeeded since (kept in the server's memory). */
+  usageError?: { message: string; at: string };
 }
 
 export function verifyAccount(id: string): Promise<VerifyResult> {

@@ -82,6 +82,43 @@ describe("account card", () => {
     await unmount();
   });
 
+  it("warns about a cap with no figure to check it against, and does not call it reached", async () => {
+    const unchecked = [{ window: "fable" as const, cap: 90, reason: "its last usage reading has no Fable weekly figure",
+      message: "Lan: Fable weekly cap 90% is not checked: its last usage reading has no Fable weekly figure, so PPM may spend past it." }];
+    const state = { blocked: null, fableBlocked: null, unchecked };
+    expect(caps.capUncheckedLines(state)).toEqual([
+      "Fable weekly cap 90% not checked: its last usage reading has no Fable weekly figure. PPM may spend past it.",
+    ]);
+    expect(caps.capUncheckedLines({ blocked: null, fableBlocked: null })).toEqual([]);
+    const { container, unmount } = await mount(
+      <div>
+        <CapReachedChip state={state} />
+        <AccountUsageCapsRow caps={{ fable: 90 }} state={state} windows={["session", "weekly"]} />
+      </div>,
+    );
+    expect(container.querySelector('[data-testid="cap-unchecked-chip"]')?.textContent).toBe("Cap not checked");
+    expect(container.querySelector('[data-testid="cap-reached-chip"]')).toBeNull();
+    expect(container.querySelector('[data-testid="cap-unchecked"]')?.textContent).toContain("Fable weekly cap 90% not checked");
+    await unmount();
+  });
+
+  it("says when usage came from a message's headers, and why a read failed", async () => {
+    const { AccountCard } = await import("../../src/web/components/settings/accounts/account-card");
+    const read = { accountId: "t1", accountLabel: "Setup token", accountStatus: "active", isOAuth: true,
+      usage: { lastFetchedAt: "2026-12-14T00:00:00.000Z", source: "rateLimitHeaders", session: { utilization: 0.42, resetsAt: "", resetsInMinutes: 0, resetsInHours: null, windowHours: 5 } } };
+    const one = await mount(<AccountCard entry={read as never} isActive={false} />);
+    expect(one.container.querySelector('[data-testid="usage-from-headers"]')?.textContent).toContain("1-year token");
+    expect(one.container.querySelector('[data-testid="usage-read-error"]')).toBeNull();
+    await one.unmount();
+    const failed = { accountId: "t2", accountLabel: "Broken", accountStatus: "active", isOAuth: true, usage: {},
+      usageError: { message: "Usage via message returned 401 with no rate-limit headers", at: "2026-12-14T00:00:00Z" } };
+    const two = await mount(<AccountCard entry={failed as never} isActive={false} />);
+    expect(two.container.querySelector('[data-testid="usage-read-error"]')?.textContent)
+      .toBe("Usage could not be read: Usage via message returned 401 with no rate-limit headers");
+    expect(two.container.textContent).not.toContain("No usage data yet");
+    await two.unmount();
+  });
+
   it("draws a tick on the bar at the cap, and none at 100", async () => {
     const { container, unmount } = await mount(
       <div>

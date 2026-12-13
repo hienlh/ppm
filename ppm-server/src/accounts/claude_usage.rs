@@ -21,12 +21,17 @@ async fn access(s: Server, id: String) -> Result<(Value, Value), api::Failure> {
     .await
 }
 pub(super) async fn inference(token: &str) -> bool {
+    inference_at(ANTHROPIC, token).await
+}
+/// Whether the token can call the model (TS `canRunInference`): `count_tokens` authenticates as a message does and
+/// costs no quota.
+pub(super) async fn inference_at(base: &str, token: &str) -> bool {
     let bearer = format!("Bearer {token}");
     let body =
         json!({"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}).to_string();
     http::send(
         "POST",
-        "https://api.anthropic.com/v1/messages/count_tokens",
+        &format!("{base}/v1/messages/count_tokens"),
         &[
             ("Authorization", &bearer),
             ("Content-Type", "application/json"),
@@ -262,13 +267,34 @@ pub(crate) async fn access_token(s: Server, id: String) -> Option<String> {
     access(s, id).await.ok().and_then(|(_, t)| t["accessToken"].as_str().map(str::to_owned))
 }
 
+/// Why an account's last usage read failed, by account id, until a read succeeds. Kept in memory only: the card shows
+/// it in place of empty bars, and a restart reads again within one sweep.
+fn read_errors() -> std::sync::MutexGuard<'static, HashMap<String, Value>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Value>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+/// `{message, at}` of the account's last failed usage read, while no read has succeeded since.
+pub(crate) fn read_error(id: &str) -> Option<Value> {
+    read_errors().get(id).cloned()
+}
+
 pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure> {
-    let (_, t) = access(s.clone(), id.clone()).await?;
+    let (a, t) = access(s.clone(), id.clone()).await?;
     let token = t["accessToken"].as_str().unwrap_or_default();
     if !token.starts_with("sk-ant-oat") {
         return Ok(json!({}));
     }
-    let (usage, now) = fetch_for_token(token).await?;
+    let (usage, now) = match fetch_for_token(token).await {
+        Ok(read) => read,
+        Err(e) => {
+            // Every caller but the reset route drops this error, so it is said here: once in the log, and on the card.
+            let label = a["label"].as_str().filter(|l| !l.trim().is_empty()).or(a["email"].as_str()).unwrap_or(&id);
+            log_warn!("usage", "{label}: usage not read: {}", e.1);
+            read_errors().insert(id.clone(), json!({"message": e.1, "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)}));
+            return Err(e);
+        }
+    };
+    read_errors().remove(&id);
     cooldowns().remove(cooldown_key(token)); // TS `fetchClaudeAccountUsage`: cleared on success
     let result = usage.clone();
     api::db(s,move|db|{
@@ -279,12 +305,39 @@ pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure>
     Ok(result)
 }
 
-/// One usage read for a token (TS `fetchUsageForToken`, without its 403 fallback): the answer and when it was read.
+/// Where every usage read goes. Tests point the `_at` functions at a local fake instead.
+const ANTHROPIC: &str = "https://api.anthropic.com";
+/// TS `HEADER_PROBE_MODEL`: the cheapest model, since reading usage from a message's headers is a real request billed
+/// to the account (about ten input tokens and one output token).
+const HEADER_PROBE_MODEL: &str = "claude-haiku-4-5";
+/// What a stored reading taken from a message's rate-limit headers carries in `source`: only the 5-hour and weekly
+/// windows are there, never the per-model limits (Fable) or the free limit resets.
+pub(crate) const SOURCE_RATE_LIMIT_HEADERS: &str = "rateLimitHeaders";
+
+/// TS `isMissingScopeResponse`: Anthropic refused because the token lacks a scope, not because it is bad. A token from
+/// `claude setup-token` is valid for a year but carries only `user:inference`, so the profile and usage reads answer
+/// 403 `permission_error` ("OAuth token does not meet scope requirement user:profile") while the same token runs chats.
+/// A revoked or made-up token is a 401 instead, so this never vouches for one on its own.
+pub(crate) fn is_missing_scope(status: u16, body: &[u8]) -> bool {
+    status == 403 && String::from_utf8_lossy(body).to_lowercase().contains("scope requirement")
+}
+
+/// One window as the card and the caps read it: utilization 0–1, its reset, and how long until it.
+fn bucket_json(utilization: f64, resets: &str, hours: i64, now: chrono::DateTime<chrono::Utc>) -> Value {
+    let mins = ((epoch(resets).unwrap_or(0) - now.timestamp_millis()).max(0) + 59999) / 60000;
+    json!({"utilization":utilization,"resetsAt":resets,"resetsInMinutes":(hours==5).then_some(mins),"resetsInHours":(hours>5).then_some((mins as f64/60.*100.).round()/100.),"windowHours":hours})
+}
+
+/// One usage read for a token (TS `fetchUsageForToken`): the answer and when it was read.
 pub(crate) async fn fetch_for_token(token: &str) -> Result<(Value, chrono::DateTime<chrono::Utc>), api::Failure> {
+    fetch_at(ANTHROPIC, token).await
+}
+
+async fn fetch_at(base: &str, token: &str) -> Result<(Value, chrono::DateTime<chrono::Utc>), api::Failure> {
     let headers = usage_headers(token);
     let (r, retry_after) = http::send_reading_header(
         "GET",
-        "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1",
+        &format!("{base}/api/oauth/usage?cedar_ember=1&skip_spend=1"),
         &header_refs(&headers),
         10,
         "retry-after",
@@ -293,6 +346,10 @@ pub(crate) async fn fetch_for_token(token: &str) -> Result<(Value, chrono::DateT
     .map_err(api::bad)?;
     if r.status == 429 {
         return Err(api::bad(cool_down(token, &retry_after, "Usage API")));
+    }
+    // A `claude setup-token` token may not read the usage endpoint; a message's headers carry the same two windows.
+    if is_missing_scope(r.status, &r.body) {
+        return fetch_from_rate_limit_headers(base, token).await;
     }
     if r.status != 200 {
         return Err(api::bad(format!("Usage API returned {}", r.status)));
@@ -311,9 +368,7 @@ pub(crate) async fn fetch_for_token(token: &str) -> Result<(Value, chrono::DateT
         if !b.is_object() {
             continue;
         }
-        let resets = b["resets_at"].as_str().unwrap_or("");
-        let mins = ((epoch(resets).unwrap_or(0) - now.timestamp_millis()).max(0) + 59999) / 60000;
-        usage[target] = json!({"utilization":b["utilization"].as_f64().unwrap_or(0.)/100.,"resetsAt":resets,"resetsInMinutes":(hours==5).then_some(mins),"resetsInHours":(hours>5).then_some((mins as f64/60.*100.).round()/100.),"windowHours":hours});
+        usage[target] = bucket_json(b["utilization"].as_f64().unwrap_or(0.) / 100., b["resets_at"].as_str().unwrap_or(""), hours, now);
     }
     let scoped = super::claude_fable::scoped_buckets(&raw, now.timestamp_millis());
     if !scoped.is_empty() {
@@ -323,6 +378,81 @@ pub(crate) async fn fetch_for_token(token: &str) -> Result<(Value, chrono::DateT
         usage["limitResets"] = v
     }
     Ok((usage, now))
+}
+
+/// The `anthropic-ratelimit-unified-*` headers read off a message, in this order, then `retry-after`.
+const RATE_LIMIT_HEADERS: [&str; 5] = [
+    "anthropic-ratelimit-unified-5h-utilization",
+    "anthropic-ratelimit-unified-5h-reset",
+    "anthropic-ratelimit-unified-7d-utilization",
+    "anthropic-ratelimit-unified-7d-reset",
+    "retry-after",
+];
+
+/// TS `fetchUsageFromRateLimitHeaders`: usage for a token that may not read the usage endpoint. Every message answer
+/// carries the 5-hour and 7-day figures in its `anthropic-ratelimit-unified-*` headers (Claude Code's own status line
+/// reads them there), so a one-token Haiku message reads them back. Unlike the usage endpoint this spends a little of
+/// the account's limit, which is why it is the fallback only, and why the cap re-read leaves such an account alone
+/// (`usage_caps::reread_claude_near_line`): it is read by the sweep (every 5 minutes), a Settings refresh (30 s apart at
+/// the most) and right after it is added, as in TS.
+async fn fetch_from_rate_limit_headers(base: &str, token: &str) -> Result<(Value, chrono::DateTime<chrono::Utc>), api::Failure> {
+    let bearer = format!("Bearer {token}");
+    let body = json!({"model": HEADER_PROBE_MODEL, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}).to_string();
+    let (r, values) = http::send_reading_headers(
+        "POST",
+        &format!("{base}/v1/messages"),
+        &[
+            ("content-type", "application/json"),
+            ("Authorization", &bearer),
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "oauth-2025-04-20"),
+            ("User-Agent", "claude-code/1.0"),
+        ],
+        Some(http::Body::Text(&body)),
+        10,
+        &RATE_LIMIT_HEADERS,
+    )
+    .await
+    .map_err(api::bad)?;
+    let now = chrono::Utc::now();
+    // A refused message still reports the windows it was refused for, which is the reading an exhausted account most
+    // needs, so the headers are read whatever the status.
+    match usage_from_rate_limit_headers(&values, now) {
+        Some(usage) => Ok((usage, now)),
+        None if r.status == 429 => Err(api::bad(cool_down(token, values.get(4).map_or("", String::as_str), "Usage via message"))),
+        None => Err(api::bad(format!("Usage via message returned {} with no rate-limit headers", r.status))),
+    }
+}
+
+/// The reading in `RATE_LIMIT_HEADERS`' values: utilization arrives as 0–1, the reset as epoch seconds. None when
+/// neither window is there.
+fn usage_from_rate_limit_headers(values: &[String], now: chrono::DateTime<chrono::Utc>) -> Option<Value> {
+    let window = |util: &str, reset: &str, hours: i64| {
+        let u: f64 = util.trim().parse().ok().filter(|u: &f64| u.is_finite())?;
+        let resets = reset
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|s| *s > 0)
+            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .unwrap_or_default();
+        Some(bucket_json(u, &resets, hours, now))
+    };
+    let at = |i: usize| values.get(i).map_or("", String::as_str);
+    let session = window(at(0), at(1), 5);
+    let weekly = window(at(2), at(3), 168);
+    if session.is_none() && weekly.is_none() {
+        return None;
+    }
+    let mut usage = json!({"lastFetchedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true), "source": SOURCE_RATE_LIMIT_HEADERS});
+    if let Some(b) = session {
+        usage["session"] = b;
+    }
+    if let Some(b) = weekly {
+        usage["weekly"] = b;
+    }
+    Some(usage)
 }
 
 /// TS `getLegacyAccessToken`: the Claude CLI's own login, from the macOS Keychain or
@@ -361,7 +491,9 @@ pub(super) async fn all(State(s): State<Server>, Query(q): Query<HashMap<String,
     }
     let home = s.home.clone();
     api::db(s,move|db|{let mut rows=Vec::new();for a in store::all(db,"claude")?{let id=a["id"].as_str().unwrap_or("");let t=store::tokens(db,&home,"claude",id)?.unwrap_or_default();
-    rows.push(json!({"accountId":id,"accountLabel":a["label"],"accountStatus":a["status"],"isOAuth":t["accessToken"].as_str().is_some_and(|v|v.starts_with("sk-ant-oat")),"usage":latest(db,id)?}));}Ok(api::ok(json!(rows)))}).await
+    let mut row=json!({"accountId":id,"accountLabel":a["label"],"accountStatus":a["status"],"isOAuth":t["accessToken"].as_str().is_some_and(|v|v.starts_with("sk-ant-oat")),"usage":latest(db,id)?});
+    if let Some(e)=read_error(id){row["usageError"]=e}
+    rows.push(row);}Ok(api::ok(json!(rows)))}).await
 }
 pub(super) async fn history(
     State(s): State<Server>,
@@ -572,6 +704,10 @@ mod tests {
         assert!(cooling_down(token).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "claude_usage_setup_token_tests.rs"]
+mod setup_token_tests;
 
 #[cfg(test)]
 mod legacy_login_tests {

@@ -47,6 +47,7 @@ fn cap_entry(provider: &'static str, id: &str, name: &str, window: &'static str,
         )
         .when(raised, "when it raises the cap")
         .reason("It lets PPM spend more of this account")
+        .noted("A cap the account's last usage reading has no figure for is not checked; the account's Usage reading says so.")
 }
 /// Whether the account's last reading names this window: a Fable cap only for an account that reports Fable, a Codex
 /// 5-hour cap unless the account is known to have only a weekly window.
@@ -61,6 +62,55 @@ fn codex_has_session(db: &Connection, id: &str) -> bool {
         None => true,
     }
 }
+/// A read-only row: what the account card says about this account's usage reading and the caps it cannot check.
+/// PPM reads usage from the provider itself, so there is nothing to set.
+fn usage_status_entry(provider: &'static str, id: &str, name: &str, read: fn(&Connection, &str) -> String) -> Entry {
+    let read_id = id.to_owned();
+    let route = format!("/api/{}/{id}", if provider == "codex" { "codex-accounts" } else { "accounts" }); // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+    Base::direct(format!("accounts.{provider}.{id}.usage_status"), CATEGORY, format!("Accounts → {} → {name} → Usage reading", if provider == "codex" { "Codex" } else { "Claude" }), Spec::Text { max_length: 2000, multiline: true }) // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+        .with(move |db| json!(read(db, &read_id)), move |_, _| patch(route.clone(), json!({})))
+        .never(|_| Some("Read only: PPM reads an account's usage from the provider itself."))
+}
+/// The cap lines of `capState.unchecked`, one per window PPM cannot check.
+fn unchecked_lines(state: &Value) -> Vec<String> {
+    state["unchecked"].as_array().into_iter().flatten().filter_map(|u| u["message"].as_str().map(str::to_owned)).collect()
+}
+fn percent(bucket: &Value) -> Option<String> {
+    bucket["utilization"].as_f64().map(|u| format!("{}%", (u * 100.0).round()))
+}
+/// Claude: when usage was last read and from where, why the last read failed, and the caps it cannot check.
+pub(crate) fn claude_usage_status(db: &Connection, id: &str) -> String {
+    let usage = crate::accounts::claude_usage_latest(db, id).unwrap_or_default();
+    let mut lines = Vec::new();
+    match usage["lastFetchedAt"].as_str() {
+        None => lines.push("No usage reading yet.".to_owned()),
+        Some(at) => {
+            let windows: Vec<String> = [("5-hour", &usage["session"]), ("weekly", &usage["weekly"])]
+                .into_iter()
+                .filter_map(|(label, b)| percent(b).map(|p| format!("{label} {p}")))
+                .collect();
+            lines.push(format!("Last read {at}: {}.", if windows.is_empty() { "no figures".to_owned() } else { windows.join(", ") }));
+            if usage["source"] == crate::accounts::claude_usage::SOURCE_RATE_LIMIT_HEADERS {
+                lines.push(HEADERS_NOTE.to_owned());
+            }
+        }
+    }
+    if let Some(e) = crate::accounts::claude_usage::read_error(id) {
+        lines.push(format!("The last read failed ({}): {}", e["at"].as_str().unwrap_or("?"), e["message"].as_str().unwrap_or("unknown error")));
+    }
+    let record = crate::accounts::store::account(db, "claude", id).ok().flatten().unwrap_or(Value::Null);
+    lines.extend(unchecked_lines(&crate::accounts::usage_caps::state_for(db, "claude", &record, chrono::Utc::now().timestamp_millis())));
+    lines.join("\n")
+}
+/// Codex: the caps it cannot check, if any.
+fn codex_usage_status(db: &Connection, id: &str) -> String {
+    let record = crate::accounts::store::account(db, "codex", id).ok().flatten().unwrap_or(Value::Null);
+    let lines = unchecked_lines(&crate::accounts::usage_caps::state_for(db, "codex", &record, chrono::Utc::now().timestamp_millis()));
+    if lines.is_empty() { "Every usage cap set is checked against the last reading.".into() } else { lines.join("\n") }
+}
+/// What the card says under the bars of an account read from a message's headers.
+pub(crate) const HEADERS_NOTE: &str = "Read from a message's rate-limit headers: this account's token (a 1-year `claude setup-token` token) may not read Anthropic's usage endpoint, so only the 5-hour and weekly windows are known — no Fable or per-model limit, no free limit resets. Each read sends a one-token Haiku message, which spends a little of the account.";
+
 fn status_body(v: &Value) -> Value {
     json!({"status": if v == &json!(true) { "active" } else { "disabled" }})
 }
@@ -105,6 +155,7 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
         if claude_has_fable(db, &id) {
             out.push(cap_entry("claude", &id, &name, "fable", "Fable weekly", format!("/api/accounts/{id}")));
         }
+        out.push(usage_status_entry("claude", &id, &name, claude_usage_status));
     }
     for a in crate::accounts::store::all(db, "codex").unwrap_or_default() {
         let Some(id) = a["id"].as_str().map(str::to_owned) else { continue };
@@ -125,6 +176,7 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
             out.push(cap_entry("codex", &id, &name, "session", "5-hour", format!("/api/codex-accounts/{id}")));
         }
         out.push(cap_entry("codex", &id, &name, "weekly", "Weekly", format!("/api/codex-accounts/{id}")));
+        out.push(usage_status_entry("codex", &id, &name, codex_usage_status));
     }
     for (id, name) in antigravity_accounts(db) {
         let (r, w) = (id.clone(), id.clone());
@@ -231,6 +283,33 @@ mod tests {
         assert_eq!((codex.write)(&db, &json!(80)).path, "/api/codex-accounts/x-1");
         assert_eq!(change_tier(&codex, &json!(80), &json!(85)), Tier::Card);
         assert!(matches!(lookup(&db, "accounts.codex.x-1.cap_fable"), Lookup::Unknown));
+    }
+
+    /// What the card says about an account's usage reading is the Assistant's to read too, and nothing it can set.
+    #[test]
+    fn each_account_s_usage_reading_is_read_only_and_says_how_it_was_read() {
+        let db = scratch();
+        let none = entry(&db, "accounts.claude.c-1.usage_status");
+        assert_eq!(none.label, "Accounts → Claude → Work → Usage reading");
+        assert_eq!((none.read)(&db), json!("No usage reading yet."));
+        db.execute_batch(
+            r#"CREATE TABLE managed_usage(id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, usage TEXT NOT NULL);
+             UPDATE managed_accounts SET metadata='{"id":"c-1","label":"Work","status":"active","usageCaps":{"weekly":95,"fable":90}}' WHERE id='c-1';
+             INSERT INTO managed_usage(account_id,usage) VALUES('c-1','{"lastFetchedAt":"2026-12-14T00:00:00.000Z","source":"rateLimitHeaders","session":{"utilization":0.42},"weekly":{"utilization":0.1}}');"#,
+        )
+        .unwrap();
+        let e = entry(&db, "accounts.claude.c-1.usage_status");
+        let text = (e.read)(&db);
+        let text = text.as_str().unwrap();
+        assert!(text.starts_with("Last read 2026-12-14T00:00:00.000Z: 5-hour 42%, weekly 10%."), "{text}");
+        assert!(text.contains(HEADERS_NOTE), "{text}");
+        assert!(text.contains("Work: Fable weekly cap 90% is not checked"), "{text}");
+        assert!(!text.contains("weekly cap 95%"), "the weekly cap has a figure: {text}");
+        assert!((e.never.unwrap())(&json!("anything")).is_some(), "read only");
+        let codex = entry(&db, "accounts.codex.x-1.usage_status");
+        assert_eq!(codex.label, "Accounts → Codex → Plus → Usage reading");
+        assert_eq!((codex.read)(&db), json!("Every usage cap set is checked against the last reading."));
+        assert!(entry(&db, "accounts.claude.c-1.cap_weekly").note.is_some());
     }
 
     #[test]

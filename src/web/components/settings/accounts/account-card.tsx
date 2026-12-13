@@ -97,6 +97,9 @@ export interface AccountCardProps {
   onEditCaps?: () => void;
 }
 
+/** `usage.source` of a reading taken from a message's rate-limit headers (`claude_usage.rs`). */
+const HEADERS_SOURCE = "rateLimitHeaders";
+
 // Fixed widths so a row scrolls instead of squeezing. Two of them: a read-only card holds a
 // name and its bars, but a card that also carries view/export/toggle/delete needs room for
 // five controls beside the name, and at the read-only width that header wraps.
@@ -328,7 +331,24 @@ export function AccountCard({
             </>
           )}
           {afterBuckets}
+          {usage.source === HEADERS_SOURCE && (
+            <AccountHint
+              className="block text-[11px] leading-snug text-text-subtle"
+              hint="This token (a 1-year `claude setup-token` token) may not read Anthropic's usage endpoint, so PPM reads the 5-hour and weekly figures from the headers of a one-token Haiku message instead. That spends a tiny part of the account at each read (every 5 minutes, and when you refresh). Fable, per-model limits and free limit resets cannot be read this way."
+            >
+              <span data-testid="usage-from-headers">1-year token: only 5-hour and weekly usage can be read. No Fable figure.</span>
+            </AccountHint>
+          )}
+          {entry.usageError && (
+            <p className="text-[11px] leading-snug text-warning" data-testid="usage-read-error">
+              Last usage read failed: {entry.usageError.message}
+            </p>
+          )}
         </div>
+      ) : entry.usageError ? (
+        <p className="text-xs leading-snug text-warning" data-testid="usage-read-error">
+          Usage could not be read: {entry.usageError.message}
+        </p>
       ) : (
         <p className="text-xs text-text-subtle">
           {entry.isOAuth ? "No usage data yet" : "Usage tracking not available for API keys"}

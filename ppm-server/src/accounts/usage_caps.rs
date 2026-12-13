@@ -324,15 +324,42 @@ fn block_json(b: &CapBlock, label: &str, now_ms: i64) -> Value {
     })
 }
 
-/// `capState` for the account card: what holds it back for every turn, and what holds it back for Fable turns only.
+/// The windows capped below 100 that the newest reading has no figure for: no reading at all (none read yet, or every
+/// read failing), or a reading without that window (one taken from a message's rate-limit headers, for a 1-year
+/// `claude setup-token` token, has no Fable figure). PPM cannot tell whether the account is past such a cap, so it
+/// keeps serving rather than shut a working account out on a read failure, and says so on the card and to the Assistant.
+pub(crate) fn unchecked(caps: &Caps, newest: Option<&Sample>) -> Vec<Window> {
+    [Window::Session, Window::Weekly, Window::Fable]
+        .into_iter()
+        .filter(|w| caps.get(*w) < 100 && newest.and_then(|s| s.bucket(*w)).is_none())
+        .collect()
+}
+
+/// Why a cap is not checked: "no usage has been read yet" / "its last usage reading has no weekly figure".
+pub(crate) fn unchecked_reason(w: Window, read_at_all: bool) -> String {
+    if read_at_all { format!("its last usage reading has no {} figure", w.label()) } else { "no usage has been read yet".into() }
+}
+
+/// "Lan: weekly cap 95% is not checked: no usage has been read yet, so PPM may spend past it."
+pub(crate) fn unchecked_message(label: &str, w: Window, cap: u8, read_at_all: bool) -> String {
+    format!("{label}: {} cap {cap}% is not checked: {}, so PPM may spend past it.", w.label(), unchecked_reason(w, read_at_all))
+}
+
+/// `capState` for the account card: what holds it back for every turn, what holds it back for Fable turns only, and
+/// the caps it cannot check (`unchecked`).
 pub(crate) fn state_json(record: &Value, newest: Option<&Sample>, history: &[Sample], now_ms: i64) -> Value {
     let caps = Caps::of(record);
     let label = record["label"].as_str().or(record["email"].as_str()).unwrap_or("This account");
     let all = verdict(&caps, newest, history, now_ms, false);
     let fable = if all.is_none() { verdict(&caps, newest, history, now_ms, true).filter(|b| b.window == Window::Fable) } else { None };
+    let unchecked: Vec<Value> = unchecked(&caps, newest)
+        .into_iter()
+        .map(|w| json!({"window": w.key(), "cap": caps.get(w), "reason": unchecked_reason(w, newest.is_some()), "message": unchecked_message(label, w, caps.get(w), newest.is_some())}))
+        .collect();
     json!({
         "blocked": all.as_ref().map(|b| block_json(b, label, now_ms)),
         "fableBlocked": fable.as_ref().map(|b| block_json(b, label, now_ms)),
+        "unchecked": unchecked,
     })
 }
 
@@ -398,7 +425,7 @@ pub(crate) fn block_for(db: &Connection, provider: &str, record: &Value, now_ms:
 /// `capState` of `record` from its stored readings.
 pub(crate) fn state_for(db: &Connection, provider: &str, record: &Value, now_ms: i64) -> Value {
     if !Caps::of(record).any() {
-        return json!({"blocked": null, "fableBlocked": null});
+        return json!({"blocked": null, "fableBlocked": null, "unchecked": []});
     }
     let s = samples(db, provider, record["id"].as_str().unwrap_or_default());
     state_json(record, s.first(), s.get(1..).unwrap_or(&[]), now_ms)
@@ -454,7 +481,14 @@ pub(crate) async fn reread_claude_near_line(s: &crate::Server, session: &str, fa
         if bound.as_ref().is_some_and(|id| blocks.iter().any(|(b, block)| b == id && block.is_none())) {
             return Ok(Vec::new());
         }
-        Ok(blocks.into_iter().filter(|(_, b)| b.as_ref().is_some_and(reread_wanted)).map(|(id, _)| id).collect::<Vec<_>>())
+        // An account read from a message's rate-limit headers spends a little of its limit on every read, so it is
+        // read only as often as TS reads it (the sweep, a Settings refresh), never again here.
+        Ok(blocks
+            .into_iter()
+            .filter(|(_, b)| b.as_ref().is_some_and(reread_wanted))
+            .filter(|(id, _)| !read_from_headers(db, id))
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>())
     })
     .await
     .unwrap_or_default();
@@ -470,6 +504,11 @@ pub(crate) async fn reread_claude_near_line(s: &crate::Server, session: &str, fa
         .await
     }))
     .await;
+}
+
+/// Whether the account's newest reading came from a message's rate-limit headers (a 1-year token).
+fn read_from_headers(db: &Connection, id: &str) -> bool {
+    super::claude_usage::latest(db, id).is_ok_and(|u| u["source"] == super::claude_usage::SOURCE_RATE_LIMIT_HEADERS)
 }
 
 /// The Claude accounts that could serve but for their caps, labelled, for a refusal (empty when caps are not why),
@@ -591,6 +630,29 @@ mod tests {
         let state = state_json(&json!({"label":"Lan","usageCaps":{"fable":95}}), Some(&newest), &[], 100 * MIN);
         assert!(state["blocked"].is_null());
         assert_eq!(state["fableBlocked"]["window"], "fable");
+    }
+
+    /// A cap with no figure to check it against keeps the account serving, and says so: never as if under the cap.
+    #[test]
+    fn a_cap_with_no_reading_is_reported_unchecked() {
+        let record = json!({"label":"Lan","usageCaps":{"session":95,"fable":90}});
+        let none = state_json(&record, None, &[], 100 * MIN);
+        assert!(none["blocked"].is_null());
+        let u = none["unchecked"].as_array().unwrap();
+        assert_eq!(u.iter().map(|v| v["window"].as_str().unwrap()).collect::<Vec<_>>(), ["session", "fable"]);
+        assert_eq!(u[0]["cap"], 95);
+        assert_eq!(u[0]["message"], "Lan: 5-hour cap 95% is not checked: no usage has been read yet, so PPM may spend past it.");
+        // A reading from a message's headers: 5-hour and weekly, no Fable. Only the Fable cap stays unchecked.
+        let headers_only = s(100, 0.2, 0.3);
+        let state = state_json(&record, Some(&headers_only), &[], 100 * MIN);
+        let u = state["unchecked"].as_array().unwrap();
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0]["message"], "Lan: Fable weekly cap 90% is not checked: its last usage reading has no Fable weekly figure, so PPM may spend past it.");
+        // An uncapped window is never unchecked, and a reading that names every capped window leaves nothing.
+        assert!(unchecked(&caps(100, 100), None).is_empty());
+        assert!(unchecked(&caps(95, 95), Some(&headers_only)).is_empty());
+        // Unchecked is a warning, not a block: no verdict holds the account back for it.
+        assert!(verdict(&Caps::of(&record), Some(&headers_only), &[], 100 * MIN, true).is_none());
     }
 
     #[test]
