@@ -7,6 +7,9 @@
 #   systemctl --user daemon-reload
 #   # Note: leave ~/.ppm-rs absent before cutover; `import-snapshot` builds it in
 #   # ~/.ppm-rs.importing-* under ~/.ppm-rs.lock and publishes it atomically by rename.
+#   # `StateDirectory=ppm-rs/work` creates `%S/ppm-rs/work` (`~/.local/state/ppm-rs/work`, 0700)
+#   # automatically before entering `WorkingDirectory=%S/ppm-rs/work`, keeping the server's cwd
+#   # (an extension allowed root, docs/gaps.md G19) outside both the live release and `~/.ppm-rs`.
 #
 # Optional host drop-ins live in ~/.config/systemd/user/ppm-rs.service.d/*.conf
 # (mirroring ppm.service.d/, e.g. ANDROID_EMULATOR_ENABLED — never commit values
@@ -26,7 +29,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/.local/share/ppm-rs-release/current
+StateDirectory=ppm-rs/work
+StateDirectoryMode=0700
+WorkingDirectory=%S/ppm-rs/work
 ExecStart=%h/.local/share/ppm-rs-release/current/ppm-server __serve__ 3210 0.0.0.0
 Restart=on-failure
 RestartSec=3

@@ -333,11 +333,28 @@ fn within(root: &Path, target: &Path) -> bool {
     rest.next().is_none_or(|first| !first.as_os_str().to_string_lossy().starts_with(".."))
 }
 
+/// The roots `safe_path` allows: the server's working folder (TS parity), `<home>/extensions`, and every
+/// registered project.
+fn allowed_roots(cwd: &Path, home: &Path, projects: &[String]) -> Vec<PathBuf> {
+    let mut roots = vec![cwd.to_path_buf(), resolve_lexical(cwd, &home.join("extensions").to_string_lossy())];
+    roots.extend(projects.iter().map(|p| resolve_lexical(cwd, p)));
+    roots
+}
+
+fn check_safe_path(cwd: &Path, home: &Path, projects: &[String], shown: &str) -> Result<PathBuf, String> {
+    let resolved = resolve_lexical(cwd, shown);
+    let roots = allowed_roots(cwd, home, projects);
+    if roots.iter().any(|root| within(root, &resolved)) {
+        Ok(resolved)
+    } else {
+        Err(format!("Path outside allowed scope: {shown}"))
+    }
+}
+
 /// TS `assertSafePath`: the process's working folder, the extensions folder and every registered project.
 pub(super) async fn safe_path(server: &Server, raw: &Value) -> Result<PathBuf, String> {
     let shown = raw.as_str().ok_or("The \"paths[0]\" argument must be of type string")?.to_owned();
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let resolved = resolve_lexical(&cwd, &shown);
     let projects = crate::api::db(server.clone(), |db| {
         let mut stmt = db.prepare("SELECT path FROM projects")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
@@ -345,13 +362,12 @@ pub(super) async fn safe_path(server: &Server, raw: &Value) -> Result<PathBuf, S
     })
     .await
     .map_err(|e| e.1)?;
-    let mut roots = vec![cwd.clone(), resolve_lexical(&cwd, &server.home.join("extensions").to_string_lossy())];
-    roots.extend(projects.iter().map(|p| resolve_lexical(&cwd, p)));
-    if roots.iter().any(|root| within(root, &resolved)) {
-        Ok(resolved)
-    } else {
-        server.ext_bridge.refusal("fs", &format!("fs access denied path={shown}"));
-        Err(format!("Path outside allowed scope: {shown}"))
+    match check_safe_path(&cwd, &server.home, &projects, &shown) {
+        Ok(resolved) => Ok(resolved),
+        Err(err) => {
+            server.ext_bridge.refusal("fs", &format!("fs access denied path={shown}"));
+            Err(err)
+        }
     }
 }
 
@@ -864,5 +880,51 @@ mod tests {
         let _ = asker.await;
         assert_eq!(seen.recv().await.unwrap()["type"], "inputbox:dismiss");
         assert!(bridge.0.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn extension_roots_exclude_release_and_data_dir_when_cwd_is_work_dir() {
+        let home = Path::new("/home/u/.ppm-rs");
+        let release_current = Path::new("/home/u/.local/share/ppm-rs-release/current");
+        let release_sha = Path::new("/home/u/.local/share/ppm-rs-release/30c20b9b");
+        let projects = vec!["/home/u/Projects/demo".to_owned()];
+
+        for work_dir in [Path::new("/home/u/.local/state/ppm-rs/work"), Path::new("/home/u/.ppm-rs/work")] {
+            let roots = allowed_roots(work_dir, home, &projects);
+            assert!(roots.contains(&work_dir.to_path_buf()), "cwd stays an allowed root (TS parity)");
+            assert!(roots.contains(&home.join("extensions")));
+            assert!(roots.contains(&PathBuf::from("/home/u/Projects/demo")));
+            assert!(!roots.iter().any(|r| within(r, release_current) || within(r, release_sha)));
+            assert!(!roots.iter().any(|r| within(r, home)));
+
+            for blocked in [
+                "/home/u/.local/share/ppm-rs-release/current/dist/web/index.html",
+                "/home/u/.local/share/ppm-rs-release/30c20b9b/web/index.html",
+                "/home/u/.local/share/ppm-rs-release/30c20b9b/ppm",
+                "/home/u/.ppm-rs/ppm-rs.db",
+                "../ppm-rs.db",
+            ] {
+                assert!(
+                    check_safe_path(work_dir, home, &projects, blocked)
+                        .unwrap_err()
+                        .starts_with("Path outside allowed scope:"),
+                    "{blocked} must be refused when cwd={}",
+                    work_dir.display()
+                );
+            }
+
+            assert_eq!(
+                check_safe_path(work_dir, home, &projects, "scratch.txt").unwrap(),
+                work_dir.join("scratch.txt")
+            );
+            assert_eq!(
+                check_safe_path(work_dir, home, &projects, "/home/u/.ppm-rs/extensions/ext/index.js").unwrap(),
+                PathBuf::from("/home/u/.ppm-rs/extensions/ext/index.js")
+            );
+            assert_eq!(
+                check_safe_path(work_dir, home, &projects, "/home/u/Projects/demo/README.md").unwrap(),
+                PathBuf::from("/home/u/Projects/demo/README.md")
+            );
+        }
     }
 }

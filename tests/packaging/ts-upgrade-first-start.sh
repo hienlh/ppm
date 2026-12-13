@@ -167,6 +167,8 @@ with open(sys.argv[2], \"ab\", buffering=0) as f:
         || { cat $H/.ppm/ts-handover.json; fail "A: the takeover was not recorded"; }
       unit=$H/.config/systemd/user/ppm.service
       grep -qx "ExecStart=$bin __supervise__ $PORT 127.0.0.1" $unit || { cat $unit; fail "A: the unit was not pointed at this binary"; }
+      grep -qx "WorkingDirectory=$H/.ppm/work" $unit || { cat $unit; fail "A: the unit does not point WorkingDirectory to $H/.ppm/work"; }
+      [ -d $H/.ppm/work ] || fail "A: $H/.ppm/work was not created"
       ! grep -q supervisor.ts $unit || fail "A: the unit still names the TS entry"
       grep -q "Autostart entry $unit ran PPM 0.27" $H/.ppm/ppm.log || fail "A: no autostart line in ppm.log"
       grep -qx "systemctl --user daemon-reload" /scratch/calls.log || fail "A: no daemon-reload"

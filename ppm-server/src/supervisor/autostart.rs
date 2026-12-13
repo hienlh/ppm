@@ -120,6 +120,13 @@ pub fn default_data_dir(user_home: &Path) -> PathBuf {
     user_home.join(home_dir_name())
 }
 
+/// Dedicated empty working directory for service-managed runs (`<data_dir>/work`), keeping the server's
+/// `process.cwd()` (an extension allowed root, `docs/gaps.md` G19) outside both any release folder and the
+/// data root (`ppm-rs.db`, keys, vault).
+pub fn default_work_dir(user_home: &Path) -> PathBuf {
+    default_data_dir(user_home).join("work")
+}
+
 fn home_dir_name() -> &'static str {
     match storage::home_kind() {
         storage::HomeKind::RsHome => ".ppm-rs",
@@ -395,6 +402,7 @@ pub fn generate_plist(
 ) -> String {
     let cmd = build_exec_command(exe_path, config);
     let data_dir = default_data_dir(user_home);
+    let work_dir = default_work_dir(user_home);
     let log_path = data_dir.join("ppm-launchd.log");
     let program_args = cmd
         .iter()
@@ -403,7 +411,7 @@ pub fn generate_plist(
         .join("\n");
     let path_val = escape_xml(&build_launchd_path(shell_path));
     let log_str = escape_xml(&log_path.to_string_lossy());
-    let work_str = escape_xml(&data_dir.to_string_lossy());
+    let work_str = escape_xml(&work_dir.to_string_lossy());
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -464,7 +472,7 @@ pub fn generate_systemd_service(
     // Inside `Environment="…"` systemd reads `\` and `"` as escapes and `%` as a specifier.
     let path = build_systemd_path(user_home, path_env).replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
     let env_path = format!("Environment=\"PATH={path}\"");
-    let work_dir = default_data_dir(user_home);
+    let work_dir = default_work_dir(user_home);
     let work_str = work_dir.to_string_lossy();
 
     format!(
@@ -565,15 +573,16 @@ pub fn get_windows_user_id_from(
 }
 
 /// Generate Windows Task Scheduler XML (At-logon scoped to user + PT2M watchdog repetition,
-/// ExecutionTimeLimit=PT5M, Priority=5).
+/// ExecutionTimeLimit=PT5M, Priority=5), running inside the dedicated empty `work_dir` (`docs/gaps.md` G19).
 ///
 /// A run only starts wscript, which starts the watchdog without waiting and exits, so a run still going after 5
 /// minutes is stuck (a dialog in wscript): Task Scheduler stops it and the next check runs. TS 0.27 writes PT0S (no
 /// limit), under which one stuck run blocked every later check for good. The action runs the JScript launcher
 /// (`generate_js_launcher`) with the engine named and errors kept quiet: `wscript.exe //B //Nologo //E:JScript`.
-pub fn generate_task_xml(launcher_path: &str, user_id: &str) -> String {
+pub fn generate_task_xml(launcher_path: &str, user_id: &str, work_dir: &str) -> String {
     let user = escape_xml(user_id);
     let launcher = escape_xml(launcher_path);
+    let work = escape_xml(work_dir);
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -625,6 +634,7 @@ pub fn generate_task_xml(launcher_path: &str, user_id: &str) -> String {
     <Exec>
       <Command>wscript.exe</Command>
       <Arguments>//B //Nologo //E:JScript "{launcher}"</Arguments>
+      <WorkingDirectory>{work}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
@@ -819,6 +829,7 @@ fn enable_macos(
     if let Some(parent) = plist_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    storage::platform_win::create_private_dir_all(&default_work_dir(user_home))?;
     let shell_path = env::var("PATH").ok();
     fs::write(
         &plist_path,
@@ -914,6 +925,7 @@ fn enable_linux(
     if let Some(parent) = service_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    storage::platform_win::create_private_dir_all(&default_work_dir(user_home))?;
     let path_env = env::var("PATH").ok();
     fs::write(
         &service_path,
@@ -1065,17 +1077,20 @@ fn enable_windows(
 ) -> storage::Result<String> {
     let launcher_path = get_launcher_path(user_home);
     let xml_path = get_task_xml_path(user_home);
+    let work_dir = default_work_dir(user_home);
     if let Some(parent) = launcher_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    storage::platform_win::create_private_dir_all(&work_dir)?;
     let launcher_str = launcher_path.to_string_lossy().into_owned();
     let xml_str = xml_path.to_string_lossy().into_owned();
+    let work_str = work_dir.to_string_lossy().into_owned();
 
     // Windows Script Host reads a file without a BOM in the ANSI code page: a path with a character outside it
     // (`C:\Users\Hiền`, `O’Brien`) reached wscript mangled and the task never started PPM, silently (TS ppm/236).
     fs::write(&launcher_path, encode_utf16le_bom(&generate_js_launcher(&build_watchdog_command(exe_path))))?;
     // Task Scheduler requires UTF-16LE with BOM (0xFF 0xFE).
-    let xml = generate_task_xml(&launcher_str, &get_current_windows_user_id());
+    let xml = generate_task_xml(&launcher_str, &get_current_windows_user_id(), &work_str);
     fs::write(&xml_path, encode_utf16le_bom(&xml))?;
 
     let create_cmd = build_schtasks_create_command(&xml_str);
@@ -1849,7 +1864,7 @@ mod tests {
         );
         assert_eq!(get_windows_user_id_from(Some("alice"), None, None), "alice");
 
-        let xml = generate_task_xml(r"C:\a&b\run-ppm.js", r"MYPC\alice");
+        let xml = generate_task_xml(r"C:\a&b\run-ppm.js", r"MYPC\alice", r"C:\a&b\work");
         assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
         assert!(xml.contains(r"<UserId>MYPC\alice</UserId>"));
         assert!(xml.contains("<Interval>PT2M</Interval>"));
@@ -1861,6 +1876,7 @@ mod tests {
         assert!(xml.contains("<Command>wscript.exe</Command>"));
         // The engine is named (the .js association may be an editor) and errors stay quiet (no box left waiting).
         assert!(xml.contains(r#"<Arguments>//B //Nologo //E:JScript "C:\a&amp;b\run-ppm.js"</Arguments>"#));
+        assert!(xml.contains(r"<WorkingDirectory>C:\a&amp;b\work</WorkingDirectory>"));
 
         let encoded = encode_utf16le_bom(&xml);
         assert_eq!(&encoded[..2], &[0xFF, 0xFE]);
@@ -1951,5 +1967,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stale_windows_task_config(dir.path()), None);
+    }
+
+    #[test]
+    fn service_units_use_a_dedicated_work_directory_outside_release_and_data_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = default_data_dir(dir.path());
+        let expected_work = data_dir.join("work");
+        let exe = Path::new("/opt/ppm/ppm-server");
+
+        let unit = generate_systemd_service(&sample_cfg(), dir.path(), exe, None);
+        assert!(
+            unit.contains(&format!("WorkingDirectory={}\n", expected_work.to_string_lossy())),
+            "systemd unit must point WorkingDirectory to <data_dir>/work:\n{unit}"
+        );
+
+        let plist = generate_plist(&sample_cfg(), dir.path(), exe, Some("/usr/bin"));
+        assert!(
+            plist.contains(&format!(
+                "<key>WorkingDirectory</key>\n    <string>{}</string>",
+                escape_xml(&expected_work.to_string_lossy())
+            )),
+            "launchd plist must point WorkingDirectory to <data_dir>/work:\n{plist}"
+        );
+
+        let xml = generate_task_xml(
+            &data_dir.join("run-ppm.vbs").to_string_lossy(),
+            r"MYPC\alice",
+            &expected_work.to_string_lossy(),
+        );
+        assert!(
+            xml.contains(&format!("<WorkingDirectory>{}</WorkingDirectory>", escape_xml(&expected_work.to_string_lossy()))),
+            "Windows task XML must set <WorkingDirectory> to <data_dir>/work:\n{xml}"
+        );
+
+        let rs_unit = include_str!("../../../scripts/ppm-rs.service");
+        let work_line = rs_unit
+            .lines()
+            .find(|l| l.starts_with("WorkingDirectory="))
+            .expect("scripts/ppm-rs.service must declare WorkingDirectory=");
+        assert!(!work_line.contains("ppm-rs-release"), "live unit still runs inside release dir: {work_line}");
+        assert!(rs_unit.contains("StateDirectory=ppm-rs/work\n"), "live unit must declare StateDirectory=ppm-rs/work");
+        assert!(rs_unit.contains("StateDirectoryMode=0700\n"), "live unit must declare StateDirectoryMode=0700");
+        assert_eq!(work_line, "WorkingDirectory=%S/ppm-rs/work");
     }
 }
