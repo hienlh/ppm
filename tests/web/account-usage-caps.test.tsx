@@ -98,7 +98,10 @@ describe("account card", () => {
 });
 
 describe("caps dialog", () => {
+  // The phone's bottom sheet: the desktop dialog is Radix, which needs a MutationObserver this DOM does not have; the
+  // e2e opens that one in a real browser.
   it("sends whole numbers for the windows shown and refuses anything else", async () => {
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
     const sent: unknown[] = [];
     const { unmount } = await mount(
       <AccountUsageCapsDialog accountName="Lan" caps={{ weekly: 90 }} windows={["session", "weekly"]}
@@ -123,6 +126,7 @@ describe("caps dialog", () => {
     expect(save().disabled).toBe(true);
     expect(form.textContent).toContain("Enter a whole number from 1 to 100");
     await unmount();
+    Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
   });
 });
 
