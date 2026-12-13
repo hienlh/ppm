@@ -1,7 +1,7 @@
 /**
  * PPM Tasks: the shapes every side of the task store shares (server service, REST, AI tools, web,
  * Telegram). Named `ppm-tasks` because `TaskItem`/`TaskStatus` already mean Claude's own Task*
- * tools (`task-status-aggregator.ts`, `use-tasks.ts`).
+ * tools (`claude-task-items.ts`, `use-tasks.ts`).
  */
 
 /** The four groups every per-project status belongs to, so all-projects views can merge projects. */

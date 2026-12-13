@@ -6,7 +6,7 @@
 import { useState, useMemo } from "react";
 import { ChevronDown, ChevronRight, ListTodo } from "@/lib/icons";
 import type { ChatMessage } from "../../../types/chat";
-import type { TaskItem, TaskStatus } from "../../../services/task-status-aggregator";
+import type { TaskItem, TaskStatus } from "../../../shared/claude-task-items";
 import { useTasks } from "@/hooks/use-tasks";
 
 const TASK_TOOLS = new Set(["TaskCreate", "TaskUpdate", "TaskStop"]);
