@@ -13,7 +13,7 @@
 use super::{session, task_reminder};
 use crate::{api, Server};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Map};
 
 /// 364 days: the cron has no year, so anything later would fire early (as for reminders).
 const MAX_AHEAD_MS: i64 = 364 * 24 * 60 * 60_000;
@@ -26,6 +26,8 @@ pub(crate) struct Changes {
     pub removed: usize,
     /// `(task ref, label, why)` of each time that could not be scheduled.
     pub failed: Vec<(String, String, String)>,
+    /// `(project name, task id)` of each task whose schedules changed, so open task pages read them again.
+    pub touched: Vec<(String, String)>,
 }
 
 impl Changes {
@@ -100,10 +102,20 @@ pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> 
                     WHERE t.id IS NULL OR t.deleted_at IS NOT NULL OR s.base_group='closed'";
     changes.removed += db.execute(&format!("DELETE FROM schedules WHERE milestone_id IN ({finished})"), [])?;
     db.execute(&format!("UPDATE task_milestones SET schedule_id=NULL,scheduled_at=NULL WHERE scheduled_at IS NOT NULL AND id IN ({finished})"), [])?;
-    db.execute(
-        "UPDATE task_milestones SET schedule_id=NULL WHERE schedule_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM schedules s WHERE s.id=task_milestones.schedule_id)",
-        [],
-    )?;
+    // A schedule deleted in the Schedules window: its time no longer names it (and is not scheduled again).
+    let lost: Vec<String> = db
+        .prepare(
+            "UPDATE task_milestones SET schedule_id=NULL WHERE schedule_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM schedules s WHERE s.id=task_milestones.schedule_id)
+             RETURNING task_id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for task_id in lost {
+        let key: Option<String> = db.query_row("SELECT project_key FROM tasks WHERE id=?", [&task_id], |r| r.get(0)).optional()?;
+        if let Some(key) = key {
+            changes.touched.push((task_reminder::project_name(db, &key), task_id));
+        }
+    }
     let pending: Vec<Pending> = db
         .prepare(
             "SELECT id,task_id,kind,label,at_local,timezone,schedule_id,scheduled_at FROM task_milestones
@@ -137,6 +149,7 @@ pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> 
             }
             db.execute("DELETE FROM schedules WHERE id=?", [schedule])?;
             changes.removed += 1;
+            changes.touched.push((project.clone(), m.task_id.clone()));
         } else if m.scheduled_at.is_some() {
             continue;
         }
@@ -167,6 +180,7 @@ pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> 
                 db.execute("UPDATE schedules SET milestone_id=? WHERE id=?", params![m.id, id])?;
                 db.execute("UPDATE task_milestones SET schedule_id=?,scheduled_at=? WHERE id=?", params![id, now, m.id])?;
                 changes.created.push((reference, m.label, id));
+                changes.touched.push((project.clone(), m.task_id.clone()));
             }
             Err(e) => changes.failed.push((reference, m.label, failure_text(e))),
         }
@@ -196,13 +210,21 @@ pub(crate) async fn run(s: &Server) {
                 super::announce(s);
                 s.schedules.rearm();
             }
+            // The page showing the task reads its milestones' schedules again (a second pass then finds nothing to do).
+            let mut touched = changes.touched;
+            touched.sort();
+            touched.dedup();
+            for (project, task_id) in touched {
+                let _ = s.events.send(json!({"type":"tasks:changed","project":project,"taskIds":[task_id]}).to_string());
+            }
         }
         Err(e) => plog!(Warn, "scheduler", "", "could not schedule task times: {}", e.1),
     }
 }
 
-/// After any task write: reminders of finished tasks go, and the task times get their schedules. Bursts of events
-/// are folded into one pass.
+/// After any task write or schedule change: reminders of finished tasks go, and the task times get their schedules.
+/// Bursts of events are folded into one pass; a pass that changes nothing announces nothing, so the two events cannot
+/// keep each other going.
 pub(crate) async fn follow_task_writes(s: Server) {
     let mut rx = s.events.subscribe();
     loop {
@@ -211,7 +233,7 @@ pub(crate) async fn follow_task_writes(s: Server) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => String::from("\"tasks:changed\""),
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         };
-        if !event.contains("\"tasks:changed\"") {
+        if !event.contains("\"tasks:changed\"") && !event.contains("\"schedules:changed\"") {
             continue;
         }
         while rx.try_recv().is_ok() {}
@@ -281,11 +303,14 @@ mod tests {
         assert!(rows[1].4.starts_with("Due: nx/464"), "{}", rows[1].4);
         let bound: String = db.query_row("SELECT task_id FROM schedules WHERE id=?", [rows[0].0], |r| r.get(0)).unwrap();
         assert_eq!(bound, "t1");
+        assert_eq!(first.touched.len(), 2);
         assert_eq!(reconcile(&db, now).unwrap(), Changes::default(), "a second pass changes nothing");
 
-        // The user deletes one: not put back.
+        // The user deletes one: not put back, and the task's page is told.
         db.execute("DELETE FROM schedules WHERE milestone_id='m1'", []).unwrap();
-        assert!(reconcile(&db, now).unwrap().created.is_empty());
+        let after_delete = reconcile(&db, now).unwrap();
+        assert!(after_delete.created.is_empty());
+        assert_eq!(after_delete.touched, vec![("nx".to_owned(), "t1".to_owned())]);
         let sid: Option<i64> = db.query_row("SELECT schedule_id FROM task_milestones WHERE id='m1'", [], |r| r.get(0)).unwrap();
         assert_eq!(sid, None, "its milestone no longer names it");
 
