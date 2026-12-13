@@ -13,13 +13,14 @@ use serde_json::{ser::PrettyFormatter, Serializer, Value};
 
 pub(crate) const ORG_RULES_PROPOSE_TOOL: &str = "org_rules_propose";
 pub(crate) const ORG_MEMBER_UPDATE_TOOL: &str = "org_member_update";
+pub(crate) use super::org_member_add::ORG_MEMBER_ADD_TOOL;
 pub(crate) const ORG_OFF_MESSAGE: &str =
     "The agent org chart is turned off in PPM, so this did nothing. The user turns it on in the tour's new-features step.";
 
 const ORG_DEFAULT_ICON: &str = "bot";
 
 pub(crate) fn is_org_tool(name: &str) -> bool {
-    matches!(name, ORG_RULES_PROPOSE_TOOL | ORG_MEMBER_UPDATE_TOOL)
+    matches!(name, ORG_RULES_PROPOSE_TOOL | ORG_MEMBER_UPDATE_TOOL | ORG_MEMBER_ADD_TOOL)
 }
 
 /// Whether an org session tool is offered to `session_id` (`collab-org-tool-gate.ts:orgToolOnFor`).
@@ -34,7 +35,7 @@ pub(crate) fn tool_on_for(
         return Ok(false);
     }
     if is_assistant || super::is_assistant_session(db, session_id)? {
-        return Ok(tool == ORG_MEMBER_UPDATE_TOOL);
+        return Ok(matches!(tool, ORG_MEMBER_UPDATE_TOOL | ORG_MEMBER_ADD_TOOL));
     }
     crate::org::is_org_chat(db, session_id)
 }
@@ -50,11 +51,11 @@ fn json_1space(value: &Value) -> String {
     String::from_utf8(buf).expect("serde_json outputs valid UTF-8")
 }
 
-fn json_result(value: Value, is_error: bool) -> Value {
+pub(super) fn json_result(value: Value, is_error: bool) -> Value {
     text_result(&json_1space(&value), is_error)
 }
 
-fn fail(message: &str) -> Value {
+pub(super) fn fail(message: &str) -> Value {
     text_result(message, true)
 }
 
@@ -78,6 +79,8 @@ pub(crate) async fn call(
     let args = if args.is_object() { args } else { json!({}) };
     if tool == ORG_RULES_PROPOSE_TOOL {
         call_rules_propose(s, project, caller, args).await
+    } else if tool == ORG_MEMBER_ADD_TOOL {
+        super::org_member_add::call(s, project, caller, args).await
     } else {
         call_member_update(s, project, caller, args).await
     }
@@ -234,7 +237,7 @@ fn name_of(
     Ok(format!("Session {}", id.chars().take(8).collect::<String>()))
 }
 
-fn department_arg(
+pub(super) fn department_arg(
     db: &Connection,
     project_key: &str,
     project_name: &str,
@@ -290,7 +293,7 @@ enum Updated {
 
 /// The chat that made a change, in words for the note: its agent title, never its chat title (the
 /// note reaches Telegram, where a "title" project hides chat titles).
-fn caller_name(
+pub(super) fn caller_name(
     db: &Connection,
     caller_canon: &str,
     is_assistant: bool,
@@ -629,8 +632,11 @@ mod tests {
         assert!(!tool_on_for(&db, ORG_MEMBER_UPDATE_TOOL, "ord-1", false).unwrap());
         assert!(!tool_on_for(&db, ORG_RULES_PROPOSE_TOOL, "ord-1", false).unwrap());
 
-        // Assistant -> org_member_update only.
+        // Assistant -> org_member_update and org_member_add, never org_rules_propose.
         assert!(tool_on_for(&db, ORG_MEMBER_UPDATE_TOOL, "asst-1", true).unwrap());
+        assert!(tool_on_for(&db, ORG_MEMBER_ADD_TOOL, "asst-1", true).unwrap());
+        assert!(tool_on_for(&db, ORG_MEMBER_ADD_TOOL, "mgr-1", false).unwrap());
+        assert!(!tool_on_for(&db, ORG_MEMBER_ADD_TOOL, "ord-1", false).unwrap());
         assert!(!tool_on_for(&db, ORG_RULES_PROPOSE_TOOL, "asst-1", true).unwrap());
 
         // Manager and active agent -> both tools.

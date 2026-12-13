@@ -10,10 +10,12 @@
 
 /** Proposes lines for one layer of the caller's rules. Never the global layer. */
 export const ORG_RULES_PROPOSE_TOOL = "org_rules_propose";
-/** Changes an agent's title, icon, superior or department, once the user allows it on a card. */
+/** Changes an agent's title, icon, superior or department; the user is told on a card afterwards. */
 export const ORG_MEMBER_UPDATE_TOOL = "org_member_update";
+/** Makes an existing chat an agent (title, icon, superior, department, starting rules); the user is told on a card. */
+export const ORG_MEMBER_ADD_TOOL = "org_member_add";
 
-export const ORG_SESSION_TOOLS = [ORG_RULES_PROPOSE_TOOL, ORG_MEMBER_UPDATE_TOOL] as const;
+export const ORG_SESSION_TOOLS = [ORG_RULES_PROPOSE_TOOL, ORG_MEMBER_UPDATE_TOOL, ORG_MEMBER_ADD_TOOL] as const;
 export type OrgSessionTool = (typeof ORG_SESSION_TOOLS)[number];
 
 export const isOrgSessionTool = (name: unknown): name is OrgSessionTool =>

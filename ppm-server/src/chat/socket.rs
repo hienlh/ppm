@@ -3907,6 +3907,19 @@ pub(crate) async fn wake_for_memory(
     provider_id: String,
     text: String,
 ) -> Result<bool, api::Failure> {
+    deliver_system_note(s, project, session, provider_id, text).await
+}
+
+/// Puts a note from PPM itself into a chat as a system turn, behind any running turn
+/// (`priority: "later"`): the memory wake, and the note a chat gets when it is made an agent.
+/// Answers whether it was queued behind a turn (false: it started one).
+pub(crate) async fn deliver_system_note(
+    s: Server,
+    project: String,
+    session: String,
+    provider_id: String,
+    text: String,
+) -> Result<bool, api::Failure> {
     let policy = if project == "__assistant__" {
         OpenPolicy::Any
     } else {

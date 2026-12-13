@@ -1279,6 +1279,88 @@
     }
   },
   {
+    "name": "org_member_add",
+    "title": "Make a chat an agent of the team",
+    "description": "Give an existing chat of a project a lasting role on the team: it becomes an agent with a title, an icon, a superior and optionally a department, and gets its own rules layer. Use it for a chat that does one job over time (a Slack or mail manager), not for one-off work. The change applies at once, without asking; the user is told afterwards on a card that names your chat, and can remove the role on the chart. Starting `rules` go into the agent's own layer the way a new agent's do: while the user asks to approve every rule change an AI makes (the default), they wait for the user on a card and nothing of them is in force; the answer says which. PPM tells the chat its new role. You may call it if you are the project's manager chat, the chat that opened that chat, or the PPM Assistant; an agent that opened the chat may place it only under itself or someone who reports to it. The chat must be of a registered project (yours, unless you are the Assistant), not already an agent, not a design chat, and the project may have at most 20 agents.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string",
+          "description": "The id of the chat to make an agent."
+        },
+        "title": {
+          "type": "string",
+          "description": "The agent's job in a few words, one line of at most 60 characters (\"Slack manager\")."
+        },
+        "icon": {
+          "type": "string",
+          "enum": [
+            "bot",
+            "users",
+            "user-round",
+            "brain",
+            "sparkles",
+            "zap",
+            "git-pull-request",
+            "git-branch",
+            "git-merge",
+            "arrow-up-circle",
+            "cloud-upload",
+            "bug",
+            "flask-conical",
+            "code",
+            "terminal",
+            "database",
+            "wrench",
+            "send",
+            "message-circle",
+            "hash",
+            "bell",
+            "calendar-clock",
+            "list-todo",
+            "clipboard-list",
+            "file-text",
+            "search",
+            "shield-check",
+            "globe",
+            "palette",
+            "monitor-smartphone",
+            "ticket",
+            "lightbulb",
+            "gauge"
+          ],
+          "description": "The agent's icon; bot when left out."
+        },
+        "superior": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The session id of whom it reports to. Leave it out for the chat that opened it (when that is the manager or an agent), else the project's manager; null for the project's manager."
+        },
+        "department": {
+          "type": "string",
+          "description": "The name of one of the project's departments; leave it out for none."
+        },
+        "rules": {
+          "type": "string",
+          "description": "Rules the agent starts with in its own layer, one per line (at most 4 KB)."
+        }
+      },
+      "required": [
+        "session",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "session_set_mode",
     "description": "Change one chat's permission mode. Only the PPM Assistant (any project) and a project's manager chat (its own project) may call it. Modes, least to most permissive: plan, default (ask before edits), acceptEdits (edit without asking), bypassPermissions (run every tool without asking). Making a chat stricter happens at once. Giving it more rights shows the user a card and waits for their answer; you cannot allow it yourself, so say why in `reason`. Bypass is asked once per project: after the user allows it, other chats of that project move to Bypass without a card. The new mode applies at once, to a turn already running too: a Claude chat runs its next step in it; a Codex chat is paused between two steps, once no command or write it knows of is running, and PPM continues it in the new mode (while it runs a spawned agent, only after that agent finishes). `takes_effect` in the result says which happened.",
     "inputSchema": {

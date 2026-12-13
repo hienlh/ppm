@@ -112,6 +112,129 @@ pub(super) fn superior(
     Ok(Some(target))
 }
 
+/// The most a new agent's own starting rules may hold, in UTF-8 bytes (one layer's size).
+pub(crate) const STARTING_RULES_MAX_BYTES: usize = 4096;
+
+/// `rules` as a request gives it: absent, null or blank is no rules; otherwise text of at most
+/// `STARTING_RULES_MAX_BYTES`, trimmed as JS `trim` does.
+pub(crate) fn starting_rules_arg(v: &Value) -> Result<Option<String>, Failure> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let text = v
+        .as_str()
+        .ok_or_else(|| api::bad("rules must be text: the agent's own rules, one per line"))?;
+    if text.len() > STARTING_RULES_MAX_BYTES {
+        return Err(api::bad("rules may be at most 4 KB: a layer of rules holds no more"));
+    }
+    let trimmed = super::rules::propose::es_trim(text);
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+/// The chat `sid` names, checked as one that may become an agent of project `name`: its canonical
+/// id and provider. Refuses Assistant sessions, design chats, PPM's own chats, another project's
+/// chats, and chats that already hold a role.
+pub(crate) fn promotable_chat(db: &Connection, name: &str, sid: &str) -> Result<(String, String), Failure> {
+    let facts: Option<(String, Option<String>, bool)> = db
+        .query_row(
+            "SELECT s.id,s.project,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id)
+               FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id
+              WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
+            [sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (row_id, owner, design) = facts.ok_or_else(|| missing(format!("No chat with that id in {name}")))?;
+    let owner = owner.unwrap_or_else(|| "__assistant__".into());
+    if owner == "__assistant__" {
+        return Err(api::bad("A PPM Assistant session cannot be an agent"));
+    }
+    if design {
+        return Err(api::bad("A design chat cannot be an agent"));
+    }
+    if owner != name {
+        return Err(api::bad(format!("That chat belongs to another project, not {name}")));
+    }
+    let id = canonical(db, sid)?;
+    if row(db, &id).is_ok() {
+        return Err(conflict("That chat is already an agent"));
+    }
+    Ok((id, crate::basic::sessions::row_provider(db, &row_id).to_owned()))
+}
+
+/// The chat that opened `id` (`create_session`), by the id it goes by; None when nobody did.
+pub(crate) fn spawner_of(db: &Connection, id: &str) -> Result<Option<String>, Failure> {
+    let parent: Option<String> = db
+        .query_row(
+            "SELECT p.parent FROM chat_spawns p JOIN chat_sessions s ON s.id=p.child LEFT JOIN codex_sessions c ON c.id=s.id
+              WHERE s.id=?1 OR c.thread_id=?1 ORDER BY p.rowid DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    parent.map(|p| canonical(db, &p)).transpose()
+}
+
+/// The project's manager chat, by the id it goes by.
+pub(crate) fn manager_of(db: &Connection, key: &str) -> Result<Option<String>, Failure> {
+    db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [key], |r| r.get::<_, String>(0))
+        .optional()?
+        .map(|m| canonical(db, &m))
+        .transpose()
+}
+
+/// Whom a chat made an agent reports to when nobody said: the org chat that opened it (the
+/// project's manager or one of its active agents), else the project's manager, else nobody (the PPM
+/// Assistant). Never a choice `superior` would refuse.
+pub(crate) fn default_superior(db: &Connection, key: &str, id: &str) -> Result<Option<String>, Failure> {
+    let manager = manager_of(db, key)?;
+    if let Some(parent) = spawner_of(db, id)? {
+        let is_org = manager.as_deref() == Some(parent.as_str())
+            || row_optional(db, &parent)?.is_some_and(|m| m["projectKey"] == key && m["archivedAt"].is_null());
+        if is_org && superior(db, key, id, Some(parent.clone())).is_ok() {
+            return Ok(Some(parent));
+        }
+    }
+    Ok(manager.filter(|m| m != id))
+}
+
+/// What a chat becoming an agent is given. `superior`: `None` asks for `default_superior`;
+/// `Some(None)` is no superior (the project's manager, read by the chart); `Some(Some(id))` that chat.
+pub(crate) struct Promotion {
+    pub title: String,
+    pub icon: String,
+    pub superior: Option<Option<String>>,
+    pub department: Option<String>,
+    /// `user`, `session` (an AI chat) or `assistant`.
+    pub created_by_kind: &'static str,
+    pub created_by_session: Option<String>,
+}
+
+/// Inserts `id` as an agent of project `key` after the checks every way in makes (capacity,
+/// superior, department) and answers its row. The caller owns the transaction.
+pub(crate) fn insert_member(
+    db: &Connection,
+    name: &str,
+    key: &str,
+    id: &str,
+    provider: &str,
+    p: &Promotion,
+) -> Result<Value, Failure> {
+    capacity(db, key, name)?;
+    let asked = match &p.superior {
+        Some(s) => s.clone(),
+        None => default_superior(db, key, id)?,
+    };
+    let up = superior(db, key, id, asked)?;
+    let dept = department(db, key, p.department.clone())?;
+    let now = jiff::Timestamp::now().as_millisecond();
+    db.execute(
+        "INSERT INTO org_members VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)",
+        params![id, provider, key, p.title, p.icon, up, dept, p.created_by_kind, p.created_by_session, now, now],
+    )?;
+    row(db, id)
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MemberUpdateInput {
     pub title: Option<Value>,
@@ -237,6 +360,7 @@ async fn create(s: Server, b: Value, new_chat: bool) -> Result<(StatusCode, Json
             "The first message may be at most 20000 characters",
         ));
     }
+    let rules = starting_rules_arg(&b["rules"])?;
     let project_name = name.clone();
     let member=api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;require(&tx)?;
@@ -246,19 +370,21 @@ async fn create(s: Server, b: Value, new_chat: bool) -> Result<(StatusCode, Json
             let provider=b["providerId"].as_str().unwrap();
             (crate::chat::sessions::insert_session(&tx,&name,&title,provider=="codex")?.0,provider.to_string())
         }else{
-            let sid=b["sessionId"].as_str().unwrap();
-            let facts:Option<(String,bool,bool)>=tx.query_row("SELECT s.project,c.id IS NOT NULL,EXISTS(SELECT 1 FROM session_designs WHERE session_id=s.id) FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",[sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-            let (owner,codex,design)=facts.ok_or_else(||missing(format!("No chat with that id in {name}")))?;
-            if owner=="__assistant__"{return Err(api::bad("A PPM Assistant session cannot be an agent"));}
-            if design{return Err(api::bad("A design chat cannot be an agent"));}
-            if owner!=name{return Err(api::bad(format!("That chat belongs to another project, not {name}")));}
-            (canonical(&tx,sid)?,if codex{"codex"}else{"claude"}.into())
+            promotable_chat(&tx,&name,b["sessionId"].as_str().unwrap())?
         };
-        if row(&tx,&id).is_ok(){return Err(conflict("That chat is already an agent"));}
-        capacity(&tx,&key,&name)?;
-        let now=jiff::Timestamp::now().as_millisecond();
-        tx.execute("INSERT INTO org_members VALUES(?,?,?,?,?,?,?,'user',NULL,?,?,NULL)",params![id,provider,key,label(&b["title"],60,TITLE)?,icon(&b["icon"])?,superior(&tx,&key,&id,up)?,department(&tx,&key,dept)?,now,now])?;
+        // A new chat has nobody who opened it: no superior still means the project's manager. An existing chat
+        // with none given reports to whoever opened it (`insert_member` resolves `default_superior`).
+        let superior_asked=if new_chat{Some(up)}else{up.map(Some)};
+        insert_member(&tx,&name,&key,&id,&provider,&Promotion{
+            title:label(&b["title"],60,TITLE)?,icon:icon(&b["icon"])?.to_owned(),superior:superior_asked,department:dept,
+            created_by_kind:"user",created_by_session:None,
+        })?;
         if new_chat{tx.execute("INSERT OR REPLACE INTO session_titles(session_id,title) VALUES(?,?)",params![id,label(&b["title"],60,TITLE)?])?;}
+        // The user's own starting rules: in force at once, recorded as the user's edit.
+        if let Some(text)=&rules{
+            super::rules::write::check_limits(&tx,"self",&id,text,"")?;
+            super::rules::write::write_user_layer_tx(&tx,"self",&id,text,"user_edit",jiff::Timestamp::now().as_millisecond())?;
+        }
         let member=row(&tx,&id)?;tx.commit()?;Ok(member)
     }).await?;
     changed(&s, std::slice::from_ref(&project_name));
@@ -375,7 +501,7 @@ pub(crate) fn lifecycle_tx(db: &mut Connection, id: &str, action: &str) -> Resul
     Ok((data,name))
 }
 
-pub(super) const ICONS: &[&str] = &[
+pub(crate) const ICONS: &[&str] = &[
     "bot",
     "users",
     "user-round",
@@ -410,3 +536,150 @@ pub(super) const ICONS: &[&str] = &[
     "lightbulb",
     "gauge",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    fn seed(server: &Server) {
+        let c = crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap();
+        c.execute_batch(
+            "INSERT INTO projects(path,name,sort_order) VALUES('/p/a','a',0);
+             INSERT INTO settings(key,value) VALUES('agent_org','{\"enabled\":true}');
+             INSERT INTO chat_sessions(id,project,title,created) VALUES
+               ('mgr','a','QL a','2026-01-01T00:00:00Z'),('ag','a','Ops','2026-01-01T00:00:00Z'),
+               ('c-mgr','a','QL Slack','2026-01-01T00:00:00Z'),('c-ag','a','Sub','2026-01-01T00:00:00Z'),
+               ('c-none','a','Plain','2026-01-01T00:00:00Z');
+             INSERT INTO chat_spawns(child,parent) VALUES('c-mgr','mgr'),('c-ag','ag');
+             INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+               VALUES('/p/a','/p/a','mgr','claude','user',1);
+             INSERT INTO org_members(session_id,provider_id,project_key,title,icon,superior_session_id,department_id,created_by_kind,created_by_session,created_at,updated_at,archived_at)
+               VALUES('ag','claude','/p/a','Ops','bot','mgr',NULL,'user',NULL,1,1,NULL);",
+        )
+        .unwrap();
+    }
+
+    async fn post(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn open(server: &Server) -> crate::storage::Db {
+        crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap()
+    }
+
+    fn superior_of(server: &Server, id: &str) -> Option<String> {
+        open(server)
+            .query_row("SELECT superior_session_id FROM org_members WHERE session_id=?", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_chat_made_an_agent_with_no_superior_reports_to_whoever_opened_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        seed(&server);
+        let app = routes().with_state(server.clone());
+        let (status, _) = post(&app, "/api/org/members", json!({"project":"a","sessionId":"c-ag","title":"Helper","superiorSessionId":null})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(superior_of(&server, "c-ag").as_deref(), Some("ag"), "opened by the agent: reports to it");
+        let (status, _) = post(&app, "/api/org/members", json!({"project":"a","sessionId":"c-mgr","title":"Slack"})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(superior_of(&server, "c-mgr").as_deref(), Some("mgr"));
+        let (status, _) = post(&app, "/api/org/members", json!({"project":"a","sessionId":"c-none","title":"Plain"})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(superior_of(&server, "c-none").as_deref(), Some("mgr"), "opened by nobody: the manager, said outright");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_superior_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        seed(&server);
+        let app = routes().with_state(server.clone());
+        let (status, _) = post(&app, "/api/org/members", json!({"project":"a","sessionId":"c-mgr","title":"Slack","superiorSessionId":"ag"})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(superior_of(&server, "c-mgr").as_deref(), Some("ag"));
+    }
+
+    #[tokio::test]
+    async fn post_members_writes_the_users_rules_into_the_agents_own_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        seed(&server);
+        let app = routes().with_state(server.clone());
+        let (status, _) = post(&app, "/api/org/members", json!({"project":"a","sessionId":"c-mgr","title":"Slack","rules":"  - Answer within a day\n"})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let c = open(&server);
+        let (accepted, approved): (String, String) = c
+            .query_row("SELECT accepted,approved FROM org_rules WHERE scope_kind='self' AND scope_id='c-mgr'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(accepted, "- Answer within a day");
+        assert_eq!(approved, accepted);
+        let (change, actor): (String, String) = c
+            .query_row("SELECT change,actor FROM org_rules_history WHERE scope_kind='self' AND scope_id='c-mgr'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((change.as_str(), actor.as_str()), ("user_edit", "user"));
+    }
+
+    #[tokio::test]
+    async fn bad_rules_are_refused_and_no_agent_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        seed(&server);
+        let app = routes().with_state(server.clone());
+        let (status, _) = post(&app, "/api/org/members", json!({"project":"a","sessionId":"c-mgr","title":"Slack","rules":"x".repeat(4097)})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = post(&app, "/api/org/members", json!({"project":"a","sessionId":"c-mgr","title":"Slack","rules":5})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(row_optional(&open(&server), "c-mgr").unwrap().is_none());
+    }
+
+    #[test]
+    fn blank_rules_are_no_rules() {
+        assert_eq!(starting_rules_arg(&Value::Null).unwrap(), None);
+        assert_eq!(starting_rules_arg(&json!("\u{FEFF} \n")).unwrap(), None);
+        assert_eq!(starting_rules_arg(&json!(" - Be brief ")).unwrap().as_deref(), Some("- Be brief"));
+    }
+
+    #[tokio::test]
+    async fn the_chart_lists_the_newest_child_chats_first_with_how_many_are_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        seed(&server);
+        let c = open(&server);
+        // 25 more chats opened by the manager, oldest first; the last five were created just now.
+        let now = jiff::Timestamp::now();
+        for i in 0..25 {
+            let created = if i >= 20 { now.to_string() } else { format!("2025-01-{:02}T00:00:00Z", i + 1) };
+            c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'a',?1,?2)", params![format!("old-{i:02}"), created]).unwrap();
+            c.execute("INSERT INTO chat_spawns(child,parent) VALUES(?,'mgr')", [format!("old-{i:02}")]).unwrap();
+        }
+        let view = super::super::view_in_db(&c, &server, None).unwrap();
+        let project = &view["projects"][0];
+        assert_eq!(project["childCounts"]["mgr"], 26);
+        assert_eq!(project["activeChildCounts"]["mgr"], 5, "only the five created this week are in use");
+        let children = project["children"].as_array().unwrap();
+        let listed: Vec<&str> = children
+            .iter()
+            .filter(|c| c["parentSessionId"] == "mgr")
+            .map(|c| c["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed.len(), 20);
+        assert_eq!(&listed[..5], ["old-24", "old-23", "old-22", "old-21", "old-20"], "in use first, newest first");
+        assert!(!listed.contains(&"old-00"), "the oldest are the ones left out");
+        let first = children.iter().find(|c| c["sessionId"] == "old-24").unwrap();
+        assert_eq!(first["inUse"], true);
+        assert!(first["lastActiveAt"].is_i64());
+    }
+}

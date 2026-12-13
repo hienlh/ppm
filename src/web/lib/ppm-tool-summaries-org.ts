@@ -1,7 +1,7 @@
 /**
  * The header line of the agent org chart's tools, read from the call's arguments and from what
- * they answer (`collab-org-tools.ts`, `assistant-org-tools.ts`): `org_rules_propose`,
- * `org_member_update` and the PPM Assistant's `org_overview`.
+ * they answer (`collab-org-tools.ts`, `assistant-org-tools.ts`, `org_member_add.rs`): `org_rules_propose`,
+ * `org_member_update`, `org_member_add` and the PPM Assistant's `org_overview`.
  *
  * Everything comes from an AI or from a tool's output, so every field is checked; a plain-text
  * refusal (which is how the tools say no) has no JSON in it and gives a line from the input alone.
@@ -66,6 +66,29 @@ function memberUpdate(ctx: PpmToolContext): PpmToolSummary {
   };
 }
 
+const RULES_BADGE: Record<string, string> = { waiting_for_user: "rules wait for the user", not_saved: "rules not saved" };
+
+function memberAdd(ctx: PpmToolContext): PpmToolSummary {
+  const answer = jsonAnswer(ctx.text);
+  const agent = isObj(answer?.agent) ? answer.agent : null;
+  const sessionId = str(agent?.session) ?? str(ctx.args.session);
+  const session = sessionId ? { sessionId } : undefined;
+  if (answer?.added === true && agent) {
+    const reports = str(agent.reportsTo);
+    return {
+      label: "Made a chat an agent",
+      detail: joinParts(str(agent.title) && `“${oneLine(str(agent.title)!, 50)}”`, reports && `reports to ${oneLine(reports, 40)}`),
+      badge: RULES_BADGE[str(agent.rules) ?? ""],
+      ...(session ? { session } : {}),
+    };
+  }
+  return {
+    label: labelFor(ctx, "Make a chat an agent", "Made a chat an agent"),
+    detail: str(ctx.args.title) && `“${oneLine(str(ctx.args.title)!, 50)}”`,
+    ...(session ? { session } : {}),
+  };
+}
+
 /** One agent line of the overview: `<n>. <title> · <state> · session <id>`. */
 const AGENT_LINE = /^\s*(?:└ )?\d+\. .+ · session \S+/;
 
@@ -85,6 +108,7 @@ export function orgToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
   switch (ctx.tool) {
     case "org_rules_propose": return propose(ctx);
     case "org_member_update": return memberUpdate(ctx);
+    case "org_member_add": return memberAdd(ctx);
     case "org_overview": return overview(ctx);
     default: return null;
   }

@@ -17,6 +17,8 @@ export interface AddMemberBody {
   icon?: OrgIcon;
   superiorSessionId?: string | null;
   departmentId?: string | null;
+  /** The agent's own starting rules, one per line (at most 4 KB); in force at once as the user's. */
+  rules?: string;
 }
 
 export interface CreateAgentBody {
@@ -27,6 +29,7 @@ export interface CreateAgentBody {
   superiorSessionId?: string | null;
   departmentId?: string | null;
   firstMessage?: string;
+  rules?: string;
 }
 
 /** What `POST /agents` answers: the new chat, and whether its first message went out. */
