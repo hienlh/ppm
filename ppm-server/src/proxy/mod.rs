@@ -248,7 +248,7 @@ async fn post_messages(State(s): State<Server>, headers: HeaderMap, body: Bytes)
     }
     let text = String::from_utf8_lossy(&body).into_owned();
     let caller = caller_meta(&headers);
-    let Some(account) = pick_claude_account(&s).await else {
+    let Some(account) = pick_claude_account(&s, parse_model(&text).as_deref()).await else {
         insert_proxy_request(&s, "/v1/messages", parse_model(&text), None, None, &caller, "error", None).await;
         return json_response(
             StatusCode::UNAUTHORIZED,
@@ -299,7 +299,7 @@ async fn post_count_tokens(State(s): State<Server>, headers: HeaderMap, body: By
     }
     let text = String::from_utf8_lossy(&body).into_owned();
     let caller = caller_meta(&headers);
-    let Some(account) = pick_claude_account(&s).await else {
+    let Some(account) = pick_claude_account(&s, parse_model(&text).as_deref()).await else {
         insert_proxy_request(
             &s,
             "/v1/messages/count_tokens",
@@ -339,7 +339,7 @@ async fn post_chat_completions(
     }
     let text = String::from_utf8_lossy(&body).into_owned();
     let caller = caller_meta(&headers);
-    let Some(account) = pick_claude_account(&s).await else {
+    let Some(account) = pick_claude_account(&s, parse_model(&text).as_deref()).await else {
         insert_proxy_request(
             &s,
             "/v1/chat/completions",

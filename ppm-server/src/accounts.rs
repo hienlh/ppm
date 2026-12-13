@@ -267,6 +267,14 @@ pub(crate) fn bind(
     Ok(())
 }
 
+/// `pick_account` for a request on `model`: for Claude, a Fable model also honours each account's Fable cap.
+pub(crate) async fn pick_account_for(s: Server, provider: &str, model: Option<&str>) -> Result<Value, api::Failure> {
+    if provider == "claude" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+        return claude_accounts::pick_for(s, usage_caps::is_fable_model(model)).await;
+    }
+    pick_account(s, provider).await
+}
+
 pub(crate) async fn pick_account(s: Server, provider: &str) -> Result<Value, api::Failure> {
     let reply = match provider {
         "claude" => claude_accounts::pick(State(s)).await?,
@@ -526,14 +534,26 @@ pub(crate) async fn session_login_for(
 /// environment credentials), else picks via the configured account router and ensures a
 /// fresh access token.
 pub(crate) async fn claude_one_shot_login(s: Server) -> Result<Option<(String, String)>, String> {
+    claude_one_shot_login_for(s, None).await
+}
+
+/// `claude_one_shot_login` for a call on `model`: a Fable model also honours each account's Fable cap.
+pub(crate) async fn claude_one_shot_login_for(s: Server, model: Option<&str>) -> Result<Option<(String, String)>, String> {
+    let fable = usage_caps::is_fable_model(model);
     let managed = api::db(s.clone(), |db| Ok(!store::all(db, "claude")?.is_empty()))
         .await
         .map_err(|e| e.1)?;
     if !managed {
         return Ok(None);
     }
-    let picked = pick_account(s.clone(), "claude").await.map_err(|e| e.1)?;
+    usage_caps::reread_claude_near_line(&s, "", fable).await;
+    let picked = claude_accounts::pick_for(s.clone(), fable).await.map_err(|e| e.1)?;
     let Some(id) = picked["id"].as_str().map(str::to_owned) else {
+        let now = chrono::Utc::now().timestamp_millis();
+        let (capped, every) = api::db(s.clone(), move |db| usage_caps::claude_capped(db, now, fable)).await.map_err(|e| e.1)?;
+        if !capped.is_empty() {
+            return Err(usage_caps::refusal_of("Claude", &capped, now, every).1);
+        }
         return Err("No Claude account can take a request right now".into());
     };
     let token = claude_fresh_token(s, id.clone()).await?;
@@ -600,7 +620,7 @@ impl PickRefusal {
 }
 
 /// TS `accountSelector.canServe`: switched on, holding a token it can authenticate with, and not at a cap.
-fn claude_can_serve(db: &rusqlite::Connection, home: &std::path::Path, a: &Value, now: i64, cooldown_on: bool) -> Result<bool, api::Failure> {
+fn claude_can_serve(db: &rusqlite::Connection, home: &std::path::Path, a: &Value, now: i64, cooldown_on: bool, fable: bool) -> Result<bool, api::Failure> {
     let selectable = a["status"] == "active" || (!cooldown_on && a["status"] == "cooldown");
     if !selectable || a["reauthRequired"] == true {
         return Ok(false);
@@ -616,7 +636,7 @@ fn claude_can_serve(db: &rusqlite::Connection, home: &std::path::Path, a: &Value
     };
     let (five_hour, weekly) = claude_utilization(db, id)?;
     let at_cap = |u: f64| (u * 100.0).round() >= 100.0;
-    let capped = usage_caps::block_for(db, "claude", a, now * 1000, false).is_some();
+    let capped = usage_caps::block_for(db, "claude", a, now * 1000, fable).is_some();
     Ok(token_ok && !capped && !at_cap(five_hour) && !at_cap(weekly))
 }
 
@@ -632,8 +652,14 @@ fn claude_utilization(db: &rusqlite::Connection, id: &str) -> Result<(f64, f64),
 /// serve now, else the usable account with the lowest 5-hour use, then weekly use, then the oldest. `Ok(None)` with
 /// no Claude account set up (the CLI's own sign-in answers).
 pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) -> Result<Option<(String, String)>, PickRefusal> {
+    claude_one_shot_pick_for(s, explicit, None).await
+}
+
+/// `claude_one_shot_pick` for a call on `model`: a Fable model also honours each account's Fable cap.
+pub(crate) async fn claude_one_shot_pick_for(s: Server, explicit: Option<String>, model: Option<&str>) -> Result<Option<(String, String)>, PickRefusal> {
+    let fable = usage_caps::is_fable_model(model);
     let home = s.home.clone();
-    usage_caps::reread_claude_near_line(&s, "", false).await;
+    usage_caps::reread_claude_near_line(&s, "", fable).await;
     let picked = api::db(s.clone(), move |db| {
         let rows = store::all(db, "claude")?;
         let now = chrono::Utc::now().timestamp();
@@ -645,7 +671,7 @@ pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) ->
             if named["status"] == "disabled" {
                 return Ok(Err(PickRefusal::new("BAD_REQUEST", "accountId does not name an active Claude account")));
             }
-            if claude_can_serve(db, &home, named, now, cooldown_on)? {
+            if claude_can_serve(db, &home, named, now, cooldown_on, fable)? {
                 return Ok(Ok(Some(explicit.clone())));
             }
         }
@@ -654,7 +680,7 @@ pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) ->
         }
         let mut usable = Vec::new();
         for a in &rows {
-            if claude_can_serve(db, &home, a, now, cooldown_on)? {
+            if claude_can_serve(db, &home, a, now, cooldown_on, fable)? {
                 let id = a["id"].as_str().unwrap_or_default().to_owned();
                 let (five_hour, weekly) = claude_utilization(db, &id)?;
                 usable.push((five_hour, weekly, a["createdAt"].as_i64().unwrap_or(0), id));
@@ -662,7 +688,7 @@ pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) ->
         }
         usable.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         if usable.is_empty() {
-            let (capped, every) = usage_caps::claude_capped(db, now * 1000, false)?;
+            let (capped, every) = usage_caps::claude_capped(db, now * 1000, fable)?;
             if !capped.is_empty() {
                 return Ok(Err(PickRefusal::new("NO_ACCOUNT", usage_caps::refusal_of("Claude", &capped, now * 1000, every).1)));
             }
@@ -1200,6 +1226,23 @@ mod usage_cap_rotation_tests {
 
     fn weekly(used: f64) -> Value {
         json!({"sevenDay":used,"weekly":{"utilization":used,"windowHours":168.0,"resetsAt":"2099-01-05T00:00:00Z"}})
+    }
+
+    /// One-shots and the proxy's router pick honour a Fable cap when the call names a Fable model, and only then.
+    #[tokio::test]
+    async fn one_shots_and_the_router_honour_a_fable_cap_for_a_fable_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        usage(&server, "a1", json!({"session":{"utilization":0.1},"weekly":{"utilization":0.3},"weeklyScoped":[{"label":"Fable","utilization":0.95}]}));
+        cap(&server, "claude", "a1", json!({"fable":90}));
+        assert_eq!(claude_one_shot_pick_for(server.clone(), None, Some("claude-haiku-4-5")).await.unwrap().unwrap().0, "a1");
+        let refused = claude_one_shot_pick_for(server.clone(), None, Some("claude-fable-5-2")).await.unwrap_err();
+        assert!(refused.message.starts_with("Every Claude account is at its usage cap."), "{}", refused.message);
+        assert_eq!(pick_account_for(server.clone(), "claude", Some("claude-opus-5-5")).await.unwrap()["id"], "a1");
+        assert!(pick_account_for(server.clone(), "claude", Some("claude-fable-5-2")).await.unwrap().is_null());
+        let login = claude_one_shot_login_for(server.clone(), Some("claude-fable-5-2")).await.unwrap_err();
+        assert!(login.starts_with("Every Claude account is at its usage cap."), "{login}");
     }
 
     /// Codex: a capped account is passed over, and with every account capped the turn is refused as such.
