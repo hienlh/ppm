@@ -24,9 +24,23 @@ done
 scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/web"
-# Reads origin/main 7b6a99815: `rule_changes_need_approval` (TS 58c315db3) and the later feature intros are after b22b8718. local/test 62d8b6e2b has the first
-# but not the intros; the two intros only local/test has are left out of ppm-rs's list in the contract. PPM_TS_REF overrides.
-git -C "$reference" archive "${PPM_TS_REF:-7b6a998155a3209f06d26b929e75a5e5352ba5f3}" src packages package.json | tar -x -C "$scratch/source"
+# Dedicated TS ref (62d8b6e2b + ported R/K/P/S commits): carries both local/test's intros + spec_review and the later
+# origin/main feature intros, so the contract compares TS == Rust without exceptions. PPM_TS_REF overrides.
+ts_archive_repo="$reference"
+if [ -n "${PPM_TS_REF:-}" ]; then
+    ts_ref="$PPM_TS_REF"
+    if ! git -C "$ts_archive_repo" cat-file -e "$ts_ref^{commit}" 2>/dev/null; then
+        ts_ref_repo=${PPM_TS_REF_REPO:-"${XDG_CACHE_HOME:-$HOME/.cache}/ppm-rs-ts-ref"}
+        if [ -d "$ts_ref_repo/.git" ] && git -C "$ts_ref_repo" cat-file -e "$ts_ref^{commit}" 2>/dev/null; then
+            ts_archive_repo="$ts_ref_repo"
+        fi
+    fi
+else
+    ts_ref_repo=${PPM_TS_REF_REPO:-"${XDG_CACHE_HOME:-$HOME/.cache}/ppm-rs-ts-ref"}
+    ts_ref=$("$repo/scripts/build-ts-ref.sh" --ts "$reference" --out "$ts_ref_repo" --print-sha)
+    ts_archive_repo="$ts_ref_repo"
+fi
+git -C "$ts_archive_repo" archive "$ts_ref" src packages package.json | tar -x -C "$scratch/source"
 "$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
