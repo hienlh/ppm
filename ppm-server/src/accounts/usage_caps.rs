@@ -9,7 +9,7 @@
 //! A reading can be minutes old (the sweep runs every 5 minutes, longer under a 429), and a turn started now spends
 //! before PPM sees it. So for a cap below 100 the decision is made on a projection: the last reading plus the recent
 //! rate of rise over the reading's age and one more sweep interval. When only the projection crosses the cap
-//! (`early`), the caller re-reads that one account before refusing (`reread_due`).
+//! (`early`), the caller re-reads that one account before refusing (`reread_once`).
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashMap;
