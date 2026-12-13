@@ -190,7 +190,10 @@ So, today:
 - **A native HIEN-PC build is Windows only**, through `scripts\release-windows.ps1`. It refuses to start below 24 GB
   of free commit, which is the 14 GB peak plus the 10 GB floor. It also runs the build inside a Windows job object
   capped at 18 GB, so a build that grows past the cap fails instead of starving PPM and the chats. In practice that
-  means at night, or with the Docker VM stopped. It is not faster than the Mac's cross-build; it frees the Mac.
+  means at night, or with the Docker VM stopped. It is not faster than the Mac's cross-build; it frees the Mac. Its
+  first end-to-end run was waited for from 21:40 UK on 2026-12-12 to 05:40 UK the next morning: free commit never
+  passed 14.4 GB, so it has not run yet. Only the job-object cap was tested on its own (a 200 MB child ran and a
+  400 MB child was refused under a 300 MB cap).
 - **Releases stay on the Mac** (anh, 2026-12-12): darwin one architecture after the other, `release-fast` for test and
   hotfix builds. Only a machine with the memory for a second fat-LTO link beside the Mac's would shorten a release
   further; a 32 GB Mac can try `PPM_DARWIN_PARALLEL=1`, which was not measured here.
