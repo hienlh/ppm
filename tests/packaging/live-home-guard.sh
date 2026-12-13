@@ -22,7 +22,7 @@ bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
 # realpath: macOS /tmp is a link, and ppm-rs refuses a PPM_RS_HOME reached through one.
 work=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/ppm-live-guard.XXXXXX")" && pwd -P)
 pids=()
-cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; sleep 0.5; rm -rf "$work"; }
+cleanup() { for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null; done; sleep 0.5; rm -rf "$work"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 mkdir -p "$work/user"
@@ -67,10 +67,10 @@ expect_starts() {
     while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
     [ $# -gt 0 ] && shift
     untouched=("$@")
-    pid=$(start_server "$port" "$work/$name.log" "${envs[@]}"); pids+=("$pid")
+    pid=$(start_server "$port" "$work/$name.log" ${envs[@]+"${envs[@]}"}); pids+=("$pid")
     wait_up "$expect" "$pid" || fail "$name: server did not come up in $expect: $(tail -5 "$work/$name.log")"
     [ -e "$expect/ppm-rs.db" ] || fail "$name: no ppm-rs.db in $expect"
-    for d in "${untouched[@]}"; do
+    for d in ${untouched[@]+"${untouched[@]}"}; do
         [ -z "$(ls -A "$d" 2>/dev/null)" ] || fail "$name: $d was written: $(ls -A "$d")"
     done
     stop "$pid"
