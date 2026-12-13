@@ -151,8 +151,28 @@ export interface CardImage {
 export interface CardOption {
   id: string;
   label: string;
+  /** What pressing it does and when (the manager's `does`), shown whole on every surface. */
   description?: string;
+  /** Pressing it touches production or cannot be undone: it warns and acts only on a second press. */
+  irreversible?: boolean;
 }
+
+/** What a button's `does` may say: one sentence with the consequence and its time. */
+export const CARD_OPTION_DOES_MAX = 160;
+/** How the server's question for a button that cannot be undone starts (`card_actions.rs`). */
+export const IRREVERSIBLE_QUESTION_PREFIX = "This cannot be undone.";
+/** The refusal a first press on such a button gets: the surface asks again with the question. */
+export const CONFIRM_IRREVERSIBLE = "confirm_irreversible";
+
+/** What a decision card's OK does, when it says: its own `does`, or sending its draft. */
+export function okDoes(payload: Pick<AssistantCardPayload, "does" | "draft">): string | undefined {
+  if (payload.does?.trim()) return payload.does.trim();
+  return payload.draft ? `Sends this message to ${payload.draft.to}.` : undefined;
+}
+
+/** Whether a decision card's OK cannot be undone (a card with choices marks each choice instead). */
+export const okIrreversible = (payload: Pick<AssistantCardPayload, "irreversible" | "options">): boolean =>
+  payload.irreversible === true && !(payload.options?.length);
 
 /** Fewest and most choices one card offers, and how long their parts may be. */
 export const CARD_OPTIONS_MIN = 2;
@@ -195,6 +215,18 @@ export interface AssistantCardPayload {
    * draft: the button the user presses is the whole answer.
    */
   options?: CardOption[];
+  /** Decision cards with no choices: what the OK does and when. */
+  does?: string;
+  /** Decision cards with no choices: the OK cannot be undone, so it asks again before it acts. */
+  irreversible?: boolean;
+  /**
+   * How many times the manager rewrote the card in place (`report_update`); absent = never. A press
+   * names the version it was drawn for, and one on an older version is refused.
+   */
+  rev?: number;
+  /** When the manager last rewrote the card, and why (shown under it). */
+  updatedAt?: number;
+  updateNote?: string;
   /** Digest cards before the digest was put together by PPM: one manager's items. */
   items?: string[];
   /** Rules notes: a button opens the agent org chart's Rules screen for this project. */

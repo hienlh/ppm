@@ -183,6 +183,10 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Withdraw stale cards",
     note: "A manager chat takes back its cards a newer card replaced or you handled elsewhere (the Assistant too, when you ask it), saying why. Restore brings one back.",
   },
+  report_update: {
+    label: "Update cards in place",
+    note: "A manager chat rewrites one of its decision cards still waiting on you instead of sending another (a new status during an incident). Its old buttons stop working and you are told once.",
+  },
   memory_wait: {
     label: "Wait for memory",
     note: "A chat that needs more free memory for a heavy job ends its turn and is woken once that much is free. PPM frees the chat's Claude process while it waits.",
@@ -308,7 +312,7 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
   },
   {
     title: "Cards",
-    intro: "The cards in “Waiting on you”. PPM never closes a card that waits on you by itself; with this on, the card's own manager may.",
+    intro: "The cards in “Waiting on you”. PPM never closes a card that waits on you by itself; with withdrawal on, the card's own manager may.",
     tools: CARD_TOOLS,
   },
   {

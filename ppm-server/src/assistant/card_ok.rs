@@ -153,7 +153,12 @@ mod tests {
         // (what every button does is never cut, 14/12/2026) is written back with this switch and reviewed as a diff.
         if std::env::var_os("PPM_BLESS_CARD_GOLDEN").is_some() {
             let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/contracts/card-format-traces/decision-cards.golden.json");
-            std::fs::write(path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+            // The corpus's own layout (one-space indent), so a blessed change diffs as what changed.
+            let mut out = Vec::new();
+            let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b" "));
+            serde::Serialize::serialize(&got, &mut ser).unwrap();
+            out.extend_from_slice(b"\n\n");
+            std::fs::write(path, out).unwrap();
             return;
         }
         for what in ["sizes", "ends", "texts", "cards"] {

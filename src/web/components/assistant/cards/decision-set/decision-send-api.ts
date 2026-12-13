@@ -7,8 +7,8 @@ import { routeVoice } from "@/lib/card-voice-reply";
 import { learnFromSentTranscript } from "@/lib/voice-learn-after-send";
 
 export const decisionSendApi: DecisionSendApi = {
-  ok: (id, sha) => okAssistantCard(id, sha),
-  choose: (id, optionId) => chooseAssistantCardOption(id, optionId),
+  ok: (id, sha, rev, confirmed) => okAssistantCard(id, sha, { rev, confirmed }),
+  choose: (id, optionId, rev, confirmed) => chooseAssistantCardOption(id, optionId, { rev, confirmed }),
   reply: async (id, text, confirmAge, images, voice) => {
     const sent = await replyToAssistantCard(id, text, false, images, { confirmAge, ...(voice ? { voice: routeVoice(voice) } : {}) });
     // A transcript the user corrected in the field teaches PPM the words, as the composer's does.

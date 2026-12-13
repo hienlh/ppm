@@ -478,7 +478,8 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
                 lines.push(format!("⚠️ {}", escape_html(TOO_LONG_NOTE)));
             }
         }
-        if full && options.is_empty() {
+        // Said only beside an OK the user can press: without one the line would describe a button that is not there.
+        if full && options.is_empty() && view.ok_offered {
             if let Some(does) = ok_does_text(card) {
                 let mark = if ok_irreversible(card) { format!("{IRREVERSIBLE_MARK} ") } else { String::new() };
                 let warn = if ok_irreversible(card) { " <i>(cannot be undone: asks again)</i>" } else { "" };
