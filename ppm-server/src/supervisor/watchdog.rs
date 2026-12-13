@@ -677,9 +677,18 @@ fn spawn_detached_supervisor(
     let minimal = status.get("minimalMode").and_then(Value::as_bool) == Some(true)
         || auto_cfg.as_ref().is_some_and(|c| c.minimal);
 
+    let work_dir = super::prepare_supervisor_work_dir(
+        home,
+        crate::app_files::has_self_contained_files(),
+        env::current_dir().ok().as_deref(),
+    )?;
+
     let exe = env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.args(["__supervise__", &port.to_string(), &host]);
+    if let Some(ref dir) = work_dir {
+        cmd.current_dir(dir);
+    }
     if let Some(ref p) = profile {
         if !p.is_empty() {
             cmd.arg(p);
@@ -774,6 +783,16 @@ pub fn run_ensure_supervisor_with(
         HoldResult::Busy { .. } => return Ok(EnsureAction::None { reason: "starting".into() }),
         held => held,
     };
+    // Recreate `<home>/work` with owner-only permissions if it was removed (ppm/138 nit (a)):
+    // Windows runs `__ensure_supervisor__` every 2 minutes from Task Scheduler, healing a
+    // deleted work folder before any supervisor/server start.
+    if let Err(e) = super::autostart::ensure_work_dir(home) {
+        watchdog_log(
+            home,
+            "WARN",
+            &format!("Could not ensure work directory under {} ({e})", home.display()),
+        );
+    }
     let status = read_status(home);
     let has_status = status.is_object() && !status.as_object().is_none_or(|m| m.is_empty());
     let written = status_written_at(home);
@@ -1317,6 +1336,56 @@ mod tests {
         let expected = r#"{"healthy":{"commit":{"freeMB":24000,"limitMB":40000},"exhausted":false,"description":"23.4 of 39.1 GB free"},"exhaustedMb":{"commit":{"freeMB":1500,"limitMB":40000},"exhausted":true,"description":"1.5 of 39.1 GB free"},"exhaustedShare":{"commit":{"freeMB":4000,"limitMB":102400},"exhausted":true,"description":"3.9 of 100.0 GB free"},"missing":{"commit":null,"exhausted":false,"description":null}}"#;
         for _ in 0..20 {
             assert_eq!(eval_commit_json(raw).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn ensure_supervisor_recreates_deleted_work_dir_with_private_permissions() {
+        use crate::supervisor::process_lock::tests::{kill_hard, spawn_holder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let work = home.join("work");
+
+        // Simulate a working directory previously created by `autostart enable`, then deleted.
+        storage::platform_win::create_private_dir_all(&work).unwrap();
+        fs::remove_dir_all(&work).unwrap();
+        assert!(!work.exists());
+
+        // Fast path: supervisor is alive (holds its instance lock).
+        fs::write(
+            home.join("status.json"),
+            r#"{"state":"running","supervisorPid":999999,"profile":"p138b"}"#,
+        )
+        .unwrap();
+        let db_file = storage::db_file_name(Some("p138b")).unwrap();
+        let (supervisor, lock_status) = spawn_holder(&instance_locks::supervisor_lock_path(home, &db_file));
+        assert_eq!(lock_status, "held");
+        let mut never = |_: &Path, _: usize| panic!("unexpected notify");
+        let res = run_ensure_supervisor_with(home, &mut never).unwrap();
+        kill_hard(supervisor);
+        assert_eq!(res, EnsureAction::None { reason: "running".into() });
+        assert!(work.is_dir(), "expected __ensure_supervisor__ to recreate {}", work.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&work).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "recreated work dir must be private (0700), got {mode:o}");
+        }
+
+        // Delete again and verify the stopped ("not-wanted") path also heals it.
+        fs::remove_dir_all(&work).unwrap();
+        fs::write(home.join("status.json"), r#"{"state":"stopped"}"#).unwrap();
+        assert_eq!(
+            run_ensure_supervisor_with(home, &mut never).unwrap(),
+            EnsureAction::None { reason: "not-wanted".into() }
+        );
+        assert!(work.is_dir(), "expected stopped watchdog pass to recreate {}", work.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&work).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "recreated work dir must be private (0700), got {mode:o}");
         }
     }
 }

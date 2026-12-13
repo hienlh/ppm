@@ -91,6 +91,27 @@ pub(crate) fn installed_app_dir() -> Option<PathBuf> {
     installed_app(exe_dir())
 }
 
+/// True when `current_exe()` (or a debug compile-time checkout) holds the web UI or extension-host
+/// files beside itself, so the server does not rely on the caller's working directory to find them.
+pub(crate) fn has_self_contained_files() -> bool {
+    has_self_contained_files_for(exe_dir(), dev_checkout().as_deref())
+}
+
+fn has_self_contained_files_for(exe_dir: Option<&Path>, dev_checkout: Option<&Path>) -> bool {
+    let has_files = |d: &Path| {
+        d.join("web/index.html").is_file()
+            || d.join(DEV_WEB).join("index.html").is_file()
+            || d.join("app").join(EXT_HOST_JS).is_file()
+            || d.join(EXT_HOST_TS).is_file()
+    };
+    exe_dir.is_some_and(has_files) || dev_checkout.is_some_and(has_files)
+}
+
+/// True when `cwd` itself looks like a checkout holding `dist/web/index.html` or the extension host.
+pub(crate) fn cwd_provides_app_files(cwd: &Path) -> bool {
+    cwd.join(DEV_WEB).join("index.html").is_file() || cwd.join(EXT_HOST_TS).is_file()
+}
+
 /// The folder the extension host runs in and the shipped extensions' relative folders
 /// (`packages/ext-git-graph`) are read from:
 /// - `<exe dir>/app`: an npm install or staged release folder;
