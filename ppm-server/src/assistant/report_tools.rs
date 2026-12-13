@@ -2511,8 +2511,8 @@ mod tests {
         assert!(field_error(&norm(json!({"kind":"done","title":"x","draft":"Hi","draft_to":"Jim"}))).is_some());
 
         // A blank `supersedes` or a blank lone `draft_to` is read as left out.
-        assert!(field_error(&norm(json!({"kind":"urgent","title":"Now","supersedes":" "}))).is_none());
-        assert!(field_error(&norm(json!({"kind":"urgent","title":"Later","draft_to":""}))).is_none());
+        assert!(field_error(&norm(json!({"kind":"urgent","title":"Now","does":"Restarts the API now.","supersedes":" "}))).is_none());
+        assert!(field_error(&norm(json!({"kind":"urgent","title":"Later","does":"Restarts the API now.","draft_to":""}))).is_none());
         // A string `supersedes` becomes its list.
         assert_eq!(norm(json!({"kind":"urgent","title":"t","supersedes":"916285e9, a9d096cb"}))["supersedes"], json!(["916285e9","a9d096cb"]));
     }
@@ -2522,13 +2522,92 @@ mod tests {
         assert!(field_error(json!({"kind":"digest","title":"x","body":"y","items":[]}).as_object().unwrap())
             .unwrap()
             .contains("`body` does not go with digest"));
-        assert!(field_error(json!({"kind":"needs_decision","title":"x","options":[{"id":"a","label":"One"}]}).as_object().unwrap())
+        assert!(field_error(json!({"kind":"needs_decision","title":"x","options":[{"id":"a","label":"One","does":"Does one."}]}).as_object().unwrap())
             .unwrap()
             .contains("2 to 6 choices"));
         assert!(field_error(json!({"kind":"needs_decision","title":"x","draft":{"to":"a","text":"b"},"options":[{"id":"a","label":"One"},{"id":"b","label":"Two"}]}).as_object().unwrap())
             .unwrap()
             .contains("do not go together"));
-        assert!(field_error(json!({"kind":"needs_decision","title":"Ship?","options":[{"id":"ship","label":"Ship now"},{"id":"wait","label":"Wait"}]}).as_object().unwrap()).is_none());
+        assert!(field_error(json!({"kind":"needs_decision","title":"Ship?","options":[{"id":"ship","label":"Ship now","does":"Merges and releases tonight."},{"id":"wait","label":"Wait","description":"Keeps the branch open until review."}]}).as_object().unwrap()).is_none());
+    }
+
+    /// Every button says what pressing it does: each option's `does` (or the older `description`), and a card with no
+    /// options says what its OK does unless OK sends a draft.
+    #[test]
+    fn every_button_says_what_it_does() {
+        let err = |v: Value| field_error(v.as_object().unwrap()).unwrap_or_else(|| "filed".into());
+        let two = |a: Value, b: Value| json!({"kind":"urgent","title":"Site down","options":[a, b]});
+        let back = json!({"id":"back","label":"Restore 1.4","does":"Puts 1.4 back now; down ~30 min","irreversible":true});
+        assert_eq!(err(two(back.clone(), json!({"id":"wait","label":"Patch 1.5","does":"Keeps 1.5; patch by 20:00"}))), "filed");
+        assert!(err(two(back.clone(), json!({"id":"wait","label":"Patch 1.5"}))).contains("Option `wait` needs `does`"));
+        assert!(err(two(back.clone(), json!({"id":"wait","label":"Patch 1.5","does":"  "}))).contains("`does` is one sentence"));
+        assert!(err(two(back.clone(), json!({"id":"wait","label":"Patch 1.5","does":"x".repeat(161)}))).contains("at most 160"));
+        assert!(err(two(back.clone(), json!({"id":"wait","label":"Patch 1.5","does":"a","description":"b"}))).contains("not both"));
+        assert!(err(two(back.clone(), json!({"id":"wait","label":"Patch 1.5","does":"a","irreversible":"yes"}))).contains("true or false"));
+        assert!(err(two(back.clone(), json!({"id":"wait","label":"Patch 1.5","does":"a","risk":"high"}))).contains("has only"));
+        // A card with no options: its OK says what it does, unless OK sends a draft.
+        assert!(err(json!({"kind":"needs_decision","title":"Merge #12?"})).contains("needs `does`"));
+        assert_eq!(err(json!({"kind":"needs_decision","title":"Merge #12?","does":"Merges #12 into main now."})), "filed");
+        assert_eq!(err(json!({"kind":"needs_decision","title":"Reply?","draft":{"to":"Jim","text":"Hi"}})), "filed");
+        assert_eq!(err(json!({"kind":"urgent","title":"Drop bucket?","does":"Deletes the old bucket now; it cannot be restored.","irreversible":true})), "filed");
+        assert!(err(json!({"kind":"urgent","title":"x","does":"y","irreversible":1})).contains("true or false"));
+        assert!(err(json!({"kind":"done","title":"Shipped","does":"x"})).contains("`does` goes only"));
+        assert!(err(json!({"kind":"failed","title":"Broke","irreversible":true})).contains("`irreversible` goes only"));
+        let mut both = two(back.clone(), json!({"id":"wait","label":"Patch 1.5","does":"a"}));
+        both["does"] = json!("Card-level");
+        assert!(err(both).contains("each option carries its own"));
+    }
+
+    #[test]
+    fn a_card_stores_what_each_button_does_and_which_cannot_be_undone() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let mut conn = Connection::open(&db_path).unwrap();
+        let file = |conn: &mut Connection, raw: Value| {
+            let args = normalize_report_args(raw.as_object().unwrap());
+            assert_eq!(field_error(&args), None);
+            let requested = args["kind"].as_str().unwrap().to_owned();
+            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+            assert!(out.ok, "{}", out.body);
+            let id: String = serde_json::from_str::<Value>(&out.body).unwrap()["cardId"].as_str().unwrap().to_owned();
+            card_store::read(conn, &id).unwrap().unwrap()
+        };
+        let card = file(&mut conn, json!({"kind":"needs_decision","title":"Which way?","options":[
+            {"id":"back","label":"Restore 1.4","does":"  Puts 1.4 back now;\n down ~30 min ","irreversible":true},
+            {"id":"wait","label":"Patch 1.5","description":"Keeps 1.5; patch by 20:00","irreversible":false}]}));
+        assert_eq!(card["payload"]["options"][0], json!({"id":"back","label":"Restore 1.4","description":"Puts 1.4 back now; down ~30 min","irreversible":true}));
+        assert_eq!(card["payload"]["options"][1], json!({"id":"wait","label":"Patch 1.5","description":"Keeps 1.5; patch by 20:00"}));
+        assert!(card["payload"].get("does").is_none());
+        let ok = file(&mut conn, json!({"kind":"needs_decision","title":"Drop the old bucket?","does":"Deletes it now; it cannot be restored.","irreversible":true}));
+        assert_eq!(ok["payload"]["does"], "Deletes it now; it cannot be restored.");
+        assert_eq!(ok["payload"]["irreversible"], true);
+        assert_eq!(ok["okOffered"], true);
+    }
+
+    /// At any hour, a third urgent card within ten minutes is refused and names the card to update; one that
+    /// supersedes earlier cards still goes, and cards older than ten minutes do not count.
+    #[test]
+    fn a_third_urgent_card_in_ten_minutes_is_refused_pointing_at_the_card_to_update() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let mut conn = Connection::open(&db_path).unwrap();
+        let now = 1_765_000_000_000;
+        seed_card(&conn, "11111111-1111-4111-8111-111111111111", "urgent", &caller.project_key, &caller.session_id, "Old alarm", "open", None, now - 11 * 60_000);
+        seed_card(&conn, "22222222-2222-4222-8222-222222222222", "urgent", &caller.project_key, &caller.session_id, "Site down", "open", None, now - 5 * 60_000);
+        let file = |conn: &mut Connection, raw: Value| {
+            let args = normalize_report_args(raw.as_object().unwrap());
+            assert_eq!(field_error(&args), None);
+            execute_report_tx(conn, &home, &caller, &args, "urgent", &[], true, None, now, &HashMap::new()).unwrap()
+        };
+        let second = file(&mut conn, json!({"kind":"urgent","title":"Still down","does":"Restarts the API now."}));
+        assert!(second.ok, "{}", second.body);
+        let third = file(&mut conn, json!({"kind":"urgent","title":"REMINDER: still down","does":"Restarts the API now."}));
+        assert!(!third.ok);
+        assert!(third.body.contains("2 urgent cards in the last 10 minutes"), "{}", third.body);
+        assert!(third.body.contains("`report_update`"), "{}", third.body);
+        let newest: String = serde_json::from_str::<Value>(&second.body).unwrap()["cardId"].as_str().unwrap()[..8].to_owned();
+        assert!(third.body.contains(&format!("Update card {newest}")), "{}", third.body);
+        let replacing = file(&mut conn, json!({"kind":"urgent","title":"Down: new plan","does":"Restores 1.4 now.","supersedes":"22222222"}));
+        assert!(replacing.ok, "a card that replaces earlier ones still goes: {}", replacing.body);
+        assert_eq!(URGENT_PER_MANAGER_PER_WINDOW, 2);
     }
 
     #[test]

@@ -707,6 +707,47 @@ mod tests {
         assert!(out.html.contains(TOO_LONG_NOTE));
     }
 
+    /// What a button does is never cut: a card too long for one message loses its body first (to a preview, then
+    /// entirely), keeping every label, its `does` and its button. One that cannot be undone carries the warning mark.
+    #[test]
+    fn what_a_button_does_is_never_cut_the_body_goes_first() {
+        let does = |c: char| format!("{} then the site is down about thirty minutes", c.to_string().repeat(100));
+        let options: Vec<Value> = ['a', 'b', 'c', 'd', 'e', 'f']
+            .iter()
+            .enumerate()
+            .map(|(i, c)| json!({"id": format!("o{i}"), "label": format!("Choice {i}"), "description": does(*c), "irreversible": i == 0}))
+            .collect();
+        let card = json!({"kind":"urgent","title":"Which way?","body":"Context line. ".repeat(140),"payload":{"options":options}});
+        let out = format_manager_card(view(&card, true), Detail::Full);
+        assert!(visible_length(&out.html) <= TELEGRAM_CARD_ROOM, "{}", visible_length(&out.html));
+        for c in ['a', 'b', 'c', 'd', 'e', 'f'] {
+            assert!(out.html.contains(&escape_html(&does(c))), "does of {c} is whole");
+        }
+        assert!(out.html.contains(BODY_CUT_NOTE));
+        assert_eq!(out.buttons.len(), 6);
+        assert_eq!(out.buttons[0].text, "⚠️ 1. Choice 0");
+        assert_eq!(out.buttons[1].text, "2. Choice 1");
+        assert!(out.html.contains("⚠️ <b>1. Choice 0</b>: ") && out.html.contains("(cannot be undone: asks again)"));
+        // A short card keeps its body whole.
+        let short = json!({"kind":"urgent","title":"Which way?","body":"Two ways.","payload":{"options":[options[0].clone(), options[1].clone()]}});
+        let whole = format_manager_card(view(&short, true), Detail::Full);
+        assert!(whole.html.contains("Two ways.") && !whole.html.contains(BODY_CUT_NOTE));
+    }
+
+    #[test]
+    fn an_ok_says_what_it_does_and_warns_when_it_cannot_be_undone() {
+        let card = json!({"kind":"needs_decision","title":"Drop the old bucket?","body":"","payload":{"does":"Deletes it now; it cannot be restored.","irreversible":true}});
+        let out = format_manager_card(view(&card, true), Detail::Full);
+        assert!(out.html.contains("⚠️ <b>OK:</b> Deletes it now; it cannot be restored. <i>(cannot be undone: asks again)</i>"), "{}", out.html);
+        assert_eq!(out.buttons[0].text, "⚠️ OK");
+        let draft = json!({"kind":"needs_decision","title":"Reply?","body":"","payload":{"draft":{"to":"Jim","text":"Hi","sha256":"0"}}});
+        let out = format_manager_card(view(&draft, true), Detail::Full);
+        assert!(out.html.contains("<b>OK:</b> Sends this message to Jim."));
+        assert_eq!(out.buttons[0].text, "OK, send");
+        assert_eq!(ok_does_text(&json!({"payload":{}})), None);
+        assert!(!ok_irreversible(&json!({"payload":{"irreversible":true,"options":[{"id":"a"}]}})));
+    }
+
     #[test]
     fn title_detail_keeps_the_body_and_the_buttons_off_the_phone() {
         let card = json!({"kind":"needs_decision","title":"x","body":"secret plan","payload":{}});
