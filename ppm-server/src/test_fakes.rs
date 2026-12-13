@@ -21,11 +21,11 @@ pub(crate) fn write_fake(path: &Path, source: &str) {
     write_fake_mode(path, source, 0o755);
 }
 
-/// [`write_fake`] with the given mode bits. A mode without an execute bit writes the file as it is and runs nothing:
-/// such a fake exists to be refused.
+/// [`write_fake`] with the given mode bits. A mode that does not let its owner (the test) run the file writes it as it
+/// is and runs nothing: such a fake exists to be refused.
 pub(crate) fn write_fake_mode(path: &Path, source: &str, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
-    if mode & 0o111 == 0 {
+    if mode & 0o100 == 0 {
         std::fs::write(path, source).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         return;
@@ -91,6 +91,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("fake");
         write_fake_mode(&fake, "#!/bin/sh\nexit 1\n", 0o644);
+        assert_eq!(std::fs::read_to_string(&fake).unwrap(), "#!/bin/sh\nexit 1\n");
+        // Runnable by other users only: the test cannot run it either.
+        write_fake_mode(&fake, "#!/bin/sh\nexit 1\n", 0o611);
         assert_eq!(std::fs::read_to_string(&fake).unwrap(), "#!/bin/sh\nexit 1\n");
     }
 }
