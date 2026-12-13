@@ -76,9 +76,10 @@ Scope, as the PM set it (2026-12-05, after the inventory's Q1/Q4 came back open)
 
 - **D-a, C13, D-b, D-d**: moved to chat turns by ppm/25 (`docs/design/sdk-host-turns-b.md`); none of them reaches
   the one-shot code any more.
-- **Usage, outside the switch's reach:** `claude_usage.rs` has no 403 fallback to the rate-limit headers of a
-  one-token message (TS `fetchUsageFromRateLimitHeaders`), no `weeklyScoped`, no 429 cooldown per token, and TS caches
-  the legacy token for a while. These hold for managed accounts too and are older than this step.
+- **Usage, outside the switch's reach:** TS caches the legacy token for a while; Rust reads it each time. The other
+  gaps noted here have since been closed: `weeklyScoped` and the per-token 429 cooldown, and (ppm/278) the 403 fallback
+  to the rate-limit headers of a one-token message (TS `fetchUsageFromRateLimitHeaders`) that a 1-year
+  `claude setup-token` token needs, since it may not read `/api/oauth/usage`.
 - **The one-shot's result**: Rust reads usage from the result frame, TS sums the assistant messages' usage. Both
   paths, both switch positions. (A schema that fails, `error_max_structured_output_retries`, is `BAD_JSON` as in TS
   since ppm/26: `claude::ONE_SHOT_BAD_JSON`, and the extension shim retries it once as TS `runWithSchema` does.)
