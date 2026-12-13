@@ -101,6 +101,22 @@ pub(crate) fn unicode_keysym(cp: u32) -> u64 {
     }
 }
 
+/// `XK_Return` and `XK_Tab`.
+pub(crate) const XK_RETURN: u64 = 0xff0d;
+pub(crate) const XK_TAB: u64 = 0xff09;
+
+/// The keysym typed for a character. A line break and a tab are sent as the Return and Tab keys:
+/// their Unicode keysyms (`0x0100000a`, `0x01000009`) mean nothing to X clients, so a multi-line
+/// paste typed through the no-clipboard fallback would otherwise lose every line break. This is
+/// a Rust deviation: TS sends the Unicode keysyms (`docs/deviations.md`).
+pub(crate) fn char_keysym(ch: char) -> u64 {
+    match ch {
+        '\n' | '\r' => XK_RETURN,
+        '\t' => XK_TAB,
+        _ => unicode_keysym(ch as u32),
+    }
+}
+
 fn tap(x: &mut impl XTextOps, keycode: u32, shift: bool) {
     if shift {
         x.key(SHIFT_KEYCODE, true);
@@ -125,8 +141,13 @@ pub(crate) fn type_text(x: &mut impl XTextOps, text: &str) {
     // `None` = not looked up yet; `Some(None)` = the keymap has no free keycode.
     let mut scratch: Option<Option<u32>> = None;
 
-    for ch in text.chars() {
-        let keysym = unicode_keysym(ch as u32);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // A Windows line break (`\r\n`) is one Return, not two.
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        let keysym = char_keysym(ch);
         if let Some(&(keycode, shift)) = index.get(&keysym) {
             tap(x, keycode, shift);
             continue;
@@ -419,6 +440,64 @@ mod tests {
         let mut x = fake(Some(full));
         type_text(&mut x, "日a");
         assert_eq!(x.calls, vec![Call::Key(8, true), Call::Key(8, false), Call::Flush]);
+    }
+
+    /// Keycodes 8..=11: a/A, Return, Tab, empty.
+    fn mapping_with_return_and_tab() -> KeyboardMapping {
+        KeyboardMapping {
+            min_keycode: 8,
+            per_code: 2,
+            keysyms: vec![0x61, 0x41, XK_RETURN, 0, XK_TAB, 0, 0, 0],
+        }
+    }
+
+    #[test]
+    fn line_breaks_and_tabs_are_the_return_and_tab_keys() {
+        assert_eq!(char_keysym('\n'), XK_RETURN);
+        assert_eq!(char_keysym('\r'), XK_RETURN);
+        assert_eq!(char_keysym('\t'), XK_TAB);
+        assert_eq!(char_keysym('a'), 0x61);
+        assert_eq!(char_keysym('ệ'), 0x0100_1ec7);
+
+        let mut x = fake(Some(mapping_with_return_and_tab()));
+        type_text(&mut x, "a\n\ta");
+        assert_eq!(
+            x.calls,
+            vec![
+                Call::Key(8, true),
+                Call::Key(8, false),
+                Call::Flush,
+                Call::Key(9, true),
+                Call::Key(9, false),
+                Call::Flush,
+                Call::Key(10, true),
+                Call::Key(10, false),
+                Call::Flush,
+                Call::Key(8, true),
+                Call::Key(8, false),
+                Call::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_windows_line_break_is_one_return_and_a_lone_cr_is_one_too() {
+        let returns = |text: &str| {
+            let mut x = fake(Some(mapping_with_return_and_tab()));
+            type_text(&mut x, text);
+            x.calls.iter().filter(|c| **c == Call::Key(9, true)).count()
+        };
+        assert_eq!(returns("a\r\nb\r\n"), 2);
+        assert_eq!(returns("a\rb"), 1);
+        assert_eq!(returns("\r\r\n"), 2);
+    }
+
+    #[test]
+    fn a_keymap_without_return_borrows_a_keycode_for_it() {
+        let mut x = fake(Some(us_mapping()));
+        type_text(&mut x, "\n");
+        assert_eq!(x.calls.first(), Some(&Call::Map(14, XK_RETURN)));
+        assert_eq!(x.calls.last(), Some(&Call::Map(14, 0)));
     }
 
     #[test]
