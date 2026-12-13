@@ -606,10 +606,11 @@ await until("both server turns held", () => existsSync("/scratch/warm-holding-sr
 const srvChats = await both((s) => openChat(s, "warm", srv[s.name]));
 const srvGreeting = await both(async (s) => {
   const g = states(srvChats[s.name])[0];
-  // `aiApproved` is left out: this suite's TS (b22b8718) predates it. `runOutcome` is ppm-rs only (ppm/154's run
-  // scorecard, `docs/deviations.md`): TS has no scorecard, so its greeting never carries the key. `nextStep` is ppm-rs only
-  // too (ppm/155's next-step box): it is sent even when null, because the browser keeps its box while a greeting leaves the key out.
-  const unrelated = new Set(["serverTime", "aiApproved", "runOutcome", "nextStep"]);
+  // `aiApproved` and `suggestion` are left out: this suite's TS (b22b8718) predates them (next-message suggestions are
+  // ported from main, `p89-p`). `runOutcome` is ppm-rs only (ppm/154's run scorecard, `docs/deviations.md`): TS has no
+  // scorecard, so its greeting never carries the key. `nextStep` is ppm-rs only too (ppm/155's next-step box): it is sent
+  // even when null, because the browser keeps its box while a greeting leaves the key out.
+  const unrelated = new Set(["serverTime", "aiApproved", "suggestion", "runOutcome", "nextStep"]);
   return { keys: Object.keys(g).filter((k) => !unrelated.has(k)).sort(), mcpNeedsAuth: g.mcpNeedsAuth ?? null, thinking: g.thinking ?? null };
 });
 writeFileSync("/scratch/warm-release-srv", "");
@@ -637,7 +638,10 @@ const g12Phases = await both(async (s) => {
   }
   return out;
 });
-assert.deepEqual(g12Phases.rs, g12Phases.ts, `the phases of a turn: rs ${JSON.stringify(g12Phases.rs)} vs ts ${JSON.stringify(g12Phases.ts)}`);
+// Only up to `thinking` is compared: the fixture answers in one assistant frame with no text_delta, which TS reads as its
+// first text (`streaming`) and ppm-rs, which streams from text_delta alone, does not (gaps.md G12 h, kept difference).
+assert.deepEqual(g12Phases.rs.slice(0, 3), g12Phases.ts.slice(0, 3), `the phases before the first frame: rs ${JSON.stringify(g12Phases.rs)} vs ts ${JSON.stringify(g12Phases.ts)}`);
+assert.equal(g12Phases.rs.at(-1), "idle", JSON.stringify(g12Phases.rs));
 assert.deepEqual(g12Phases.ts.slice(0, 3), ["initializing", "connecting", "thinking"], JSON.stringify(g12Phases.ts));
 const g12Facts = (g, sentId) => ({
   phase: g.phase,
