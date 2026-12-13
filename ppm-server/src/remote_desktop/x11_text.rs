@@ -145,6 +145,104 @@ pub(crate) fn type_text(x: &mut impl XTextOps, text: &str) {
     }
 }
 
+/// [`XTextOps`] over libX11/libXtst function pointers on one open display. `backend.rs` fills it
+/// from its dlopen'd `X11Api`; it holds bare pointers so the same adapter can run in a harness
+/// against Xvfb without the rest of the server.
+#[cfg(target_os = "linux")]
+pub(crate) mod xlib {
+    use std::os::raw::{c_int, c_uint, c_ulong, c_void};
+
+    use super::{KeyboardMapping, XTextOps};
+
+    pub(crate) type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub(crate) type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    pub(crate) type XTestFakeKeyEventFn = unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int;
+    pub(crate) type XDisplayKeycodesFn = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
+    /// `first_keycode` is a `KeyCode` (unsigned char), or `unsigned int` under
+    /// `NeedWidePrototypes`; a keycode is always < 256, so passing it widened reads the same
+    /// under either declaration.
+    pub(crate) type XGetKeyboardMappingFn = unsafe extern "C" fn(*mut c_void, c_uint, c_int, *mut c_int) -> *mut c_ulong;
+    pub(crate) type XChangeKeyboardMappingFn =
+        unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_ulong, c_int) -> c_int;
+    pub(crate) type XFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    /// Every call is skipped once `is_lost` says the display took an I/O error: there is no
+    /// safe call left on it (see `LOST_DISPLAYS` in `backend.rs`).
+    pub(crate) struct XlibText {
+        pub dpy: *mut c_void,
+        pub is_lost: fn(*mut c_void) -> bool,
+        pub flush: XFlushFn,
+        pub sync: XSyncFn,
+        pub key: XTestFakeKeyEventFn,
+        pub display_keycodes: XDisplayKeycodesFn,
+        pub get_mapping: XGetKeyboardMappingFn,
+        pub change_mapping: XChangeKeyboardMappingFn,
+        pub free: XFreeFn,
+    }
+
+    impl XTextOps for XlibText {
+        fn keyboard_mapping(&mut self) -> Option<KeyboardMapping> {
+            if (self.is_lost)(self.dpy) {
+                return None;
+            }
+            unsafe {
+                let (mut min, mut max): (c_int, c_int) = (0, 0);
+                (self.display_keycodes)(self.dpy, &mut min, &mut max);
+                let count = max - min + 1;
+                if min <= 0 || count <= 0 {
+                    return None;
+                }
+                let mut per: c_int = 0;
+                let syms = (self.get_mapping)(self.dpy, min as c_uint, count, &mut per);
+                if syms.is_null() {
+                    return None;
+                }
+                let keysyms = if per > 0 {
+                    std::slice::from_raw_parts(syms, count as usize * per as usize)
+                        .iter()
+                        .map(|&k| k as u64)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (self.free)(syms.cast());
+                Some(KeyboardMapping { min_keycode: min as u32, per_code: per.max(0) as usize, keysyms })
+            }
+        }
+
+        fn set_single_keysym(&mut self, keycode: u32, keysym: u64) {
+            if (self.is_lost)(self.dpy) {
+                return;
+            }
+            let mut ks = keysym as c_ulong;
+            unsafe {
+                (self.change_mapping)(self.dpy, keycode as c_int, 1, &mut ks, 1);
+                (self.sync)(self.dpy, 0);
+            }
+        }
+
+        fn key(&mut self, keycode: u32, down: bool) {
+            if !(self.is_lost)(self.dpy) {
+                unsafe {
+                    (self.key)(self.dpy, keycode, c_int::from(down), 0);
+                }
+            }
+        }
+
+        fn flush(&mut self) {
+            if !(self.is_lost)(self.dpy) {
+                unsafe {
+                    (self.flush)(self.dpy);
+                }
+            }
+        }
+
+        fn settle(&mut self, ms: u64) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

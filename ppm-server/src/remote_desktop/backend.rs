@@ -564,6 +564,9 @@ pub trait HostBackend: Send + Sync {
 #[cfg(target_os = "linux")]
 mod linux_real {
     use super::super::host::HostMode;
+    use super::super::x11_text::xlib::{
+        XChangeKeyboardMappingFn, XDisplayKeycodesFn, XFreeFn, XGetKeyboardMappingFn, XlibText,
+    };
     use super::*;
     use std::{
         collections::HashMap,
@@ -628,12 +631,6 @@ mod linux_real {
     type XGrabPointerFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_uint, c_int, c_int, c_ulong, c_ulong, c_ulong) -> c_int;
     type XUngrabKeyboardFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
     type XUngrabPointerFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
-    type XDisplayKeycodesFn = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
-    /// `first_keycode` is a `KeyCode` (unsigned char), or `unsigned int` under `NeedWidePrototypes`;
-    /// a keycode is always < 256, so passing it widened reads the same under either declaration.
-    type XGetKeyboardMappingFn = unsafe extern "C" fn(*mut c_void, c_uint, c_int, *mut c_int) -> *mut c_ulong;
-    type XChangeKeyboardMappingFn = unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_ulong, c_int) -> c_int;
-    type XFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
     type XTestQueryExtensionFn = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, *mut c_int, *mut c_int) -> c_int;
     type XTestFakeMotionEventFn = unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_ulong) -> c_int;
@@ -1017,85 +1014,6 @@ mod linux_real {
         res
     }
 
-    /// libX11/libXtst behind `x11_text::XTextOps`, on one open display. Every call is skipped
-    /// once the display has taken an I/O error: there is no safe call left on it.
-    struct XlibText {
-        dpy: *mut c_void,
-        flush: XFlushFn,
-        sync: XSyncFn,
-        key_fn: XTestFakeKeyEventFn,
-        display_keycodes: XDisplayKeycodesFn,
-        get_mapping: XGetKeyboardMappingFn,
-        change_mapping: XChangeKeyboardMappingFn,
-        x_free: XFreeFn,
-    }
-
-    impl super::super::x11_text::XTextOps for XlibText {
-        fn keyboard_mapping(&mut self) -> Option<super::super::x11_text::KeyboardMapping> {
-            if display_lost(self.dpy) {
-                return None;
-            }
-            unsafe {
-                let (mut min, mut max) = (0 as c_int, 0 as c_int);
-                (self.display_keycodes)(self.dpy, &mut min, &mut max);
-                let count = max - min + 1;
-                if min <= 0 || count <= 0 {
-                    return None;
-                }
-                let mut per: c_int = 0;
-                let syms = (self.get_mapping)(self.dpy, min as c_uint, count, &mut per);
-                if syms.is_null() {
-                    return None;
-                }
-                let keysyms = if per > 0 {
-                    std::slice::from_raw_parts(syms, count as usize * per as usize)
-                        .iter()
-                        .map(|&k| k as u64)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (self.x_free)(syms.cast());
-                Some(super::super::x11_text::KeyboardMapping {
-                    min_keycode: min as u32,
-                    per_code: per.max(0) as usize,
-                    keysyms,
-                })
-            }
-        }
-
-        fn set_single_keysym(&mut self, keycode: u32, keysym: u64) {
-            if display_lost(self.dpy) {
-                return;
-            }
-            let mut ks = keysym as c_ulong;
-            unsafe {
-                (self.change_mapping)(self.dpy, keycode as c_int, 1, &mut ks, 1);
-                (self.sync)(self.dpy, 0);
-            }
-        }
-
-        fn key(&mut self, keycode: u32, down: bool) {
-            if !display_lost(self.dpy) {
-                unsafe {
-                    (self.key_fn)(self.dpy, keycode, if down { 1 } else { 0 }, 0);
-                }
-            }
-        }
-
-        fn flush(&mut self) {
-            if !display_lost(self.dpy) {
-                unsafe {
-                    (self.flush)(self.dpy);
-                }
-            }
-        }
-
-        fn settle(&mut self, ms: u64) {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-        }
-    }
-
     /// One string at a time, process-wide. The scratch keycode search is deterministic, so two
     /// overlapping strings would borrow the same keycode, and whichever finished first would
     /// unbind it under the other: that one taps a key bound to nothing, or types the first
@@ -1127,13 +1045,14 @@ mod linux_real {
             };
             let mut ops = XlibText {
                 dpy,
+                is_lost: display_lost,
                 flush: api.flush,
                 sync: api.sync,
-                key_fn,
+                key: key_fn,
                 display_keycodes,
                 get_mapping,
                 change_mapping,
-                x_free,
+                free: x_free,
             };
             super::super::x11_text::type_text(&mut ops, text);
             Ok(true)
