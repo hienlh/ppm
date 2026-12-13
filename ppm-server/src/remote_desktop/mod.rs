@@ -22,6 +22,8 @@ pub(crate) mod win32_session_row;
 pub(crate) mod win32_helper;
 #[cfg(any(windows, test))]
 pub(crate) mod win32_host;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod x11_text;
 
 use crate::{api, bootstrap::choices, Server};
 use axum::{

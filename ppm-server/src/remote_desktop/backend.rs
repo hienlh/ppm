@@ -28,7 +28,7 @@ use tokio::process::Command;
 // Evdev key map (`remote-desktop-evdev-key-map.ts`)
 // -----------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub const X11_KEYCODE_OFFSET: u32 = 8;
 #[cfg(target_os = "linux")]
 pub const MODIFIER_EVDEV_CODES: &[u16] = &[42, 54, 29, 97, 56, 100, 125, 126];
@@ -564,6 +564,9 @@ pub trait HostBackend: Send + Sync {
 #[cfg(target_os = "linux")]
 mod linux_real {
     use super::super::host::HostMode;
+    use super::super::x11_text::xlib::{
+        XChangeKeyboardMappingFn, XDisplayKeycodesFn, XFreeFn, XGetKeyboardMappingFn, XlibText,
+    };
     use super::*;
     use std::{
         collections::HashMap,
@@ -773,6 +776,10 @@ mod linux_real {
         grab_pointer: XGrabPointerFn,
         ungrab_keyboard: XUngrabKeyboardFn,
         ungrab_pointer: XUngrabPointerFn,
+        display_keycodes: Option<XDisplayKeycodesFn>,
+        get_keyboard_mapping: Option<XGetKeyboardMappingFn>,
+        change_keyboard_mapping: Option<XChangeKeyboardMappingFn>,
+        x_free: Option<XFreeFn>,
         xtest_query: Option<XTestQueryExtensionFn>,
         xtest_motion: Option<XTestFakeMotionEventFn>,
         xtest_button: Option<XTestFakeButtonEventFn>,
@@ -828,6 +835,10 @@ mod linux_real {
                     grab_pointer: sym(x11, "XGrabPointer")?,
                     ungrab_keyboard: sym(x11, "XUngrabKeyboard")?,
                     ungrab_pointer: sym(x11, "XUngrabPointer")?,
+                    display_keycodes: sym(x11, "XDisplayKeycodes"),
+                    get_keyboard_mapping: sym(x11, "XGetKeyboardMapping"),
+                    change_keyboard_mapping: sym(x11, "XChangeKeyboardMapping"),
+                    x_free: sym(x11, "XFree"),
                     xtest_query: sym(xtst, "XTestQueryExtension"),
                     xtest_motion: sym(xtst, "XTestFakeMotionEvent"),
                     xtest_button: sym(xtst, "XTestFakeButtonEvent"),
@@ -995,6 +1006,55 @@ mod linux_real {
                 key_fn(dpy, evdev as u32 + X11_KEYCODE_OFFSET, if down { 1 } else { 0 }, 0);
                 (api.flush)(dpy);
             }
+            Ok(true)
+        })();
+        unsafe {
+            api.close_display(dpy);
+        }
+        res
+    }
+
+    /// One string at a time, process-wide. The scratch keycode search is deterministic, so two
+    /// overlapping strings would borrow the same keycode, and whichever finished first would
+    /// unbind it under the other: that one taps a key bound to nothing, or types the first
+    /// one's character. The phone keyboard sends a `text` per keystroke plus one at
+    /// `compositionend`, and the slow path is exactly the Vietnamese/CJK input where those
+    /// arrive fastest (TS chains a promise queue for the same reason).
+    static TEXT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Types `text` on the X11 host. Blocks for ~24 ms per character outside the keymap
+    /// (`x11_text::REMAP_SETTLE_MS` twice), so callers run it off the async runtime.
+    pub fn x11_inject_text(display: &str, text: &str) -> Result<bool, String> {
+        let _serial = TEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api = X11Api::load().ok_or_else(|| "libX11 is not available".to_string())?;
+        let (dpy, _screen, _root, has_xtest) = api
+            .open_display_handle(display)
+            .ok_or_else(|| format!("cannot open X11 display {display}"))?;
+        let res = (|| {
+            if !has_xtest {
+                return Err("the X server has no XTEST extension (install libXtst)".to_string());
+            }
+            let (Some(key_fn), Some(display_keycodes), Some(get_mapping), Some(change_mapping), Some(x_free)) = (
+                api.xtest_key,
+                api.display_keycodes,
+                api.get_keyboard_mapping,
+                api.change_keyboard_mapping,
+                api.x_free,
+            ) else {
+                return Err("libX11/libXtst keyboard functions unavailable".to_string());
+            };
+            let mut ops = XlibText {
+                dpy,
+                is_lost: display_lost,
+                flush: api.flush,
+                sync: api.sync,
+                key: key_fn,
+                display_keycodes,
+                get_mapping,
+                change_mapping,
+                free: x_free,
+            };
+            super::super::x11_text::type_text(&mut ops, text);
             Ok(true)
         })();
         unsafe {
@@ -2169,6 +2229,10 @@ mod linux_real {
         Err("input injection unavailable on this platform".into())
     }
     #[cfg(not(windows))]
+    pub fn x11_inject_text(_: &str, _: &str) -> Result<bool, String> {
+        Err("input injection unavailable on this platform".into())
+    }
+    #[cfg(not(windows))]
     pub fn x11_release_all_modifiers(_: &str) -> Result<(), String> {
         Ok(())
     }
@@ -2381,10 +2445,24 @@ impl HostBackend for SystemHostBackend {
             super::win32_input::inject_text(text)
         }
         #[cfg(not(windows))]
-        {
-            let _ = text;
-            // X11/Wayland text injection falls back to per-key or clipboard on the client.
-            Ok(false)
+        match detect_linux_session() {
+            Some(LinuxSession::X11 { display: d, .. }) => linux_real::x11_inject_text(&d, text),
+            // uinput carries key codes, not characters: the layout that turns a code into a
+            // character lives in the compositor, so there is no text path on Wayland (TS
+            // `remote-desktop-input-uinput.ts` has no `text()` either). `false` tells the caller
+            // nothing was typed; the client keeps its per-key events, so a phone keyboard that
+            // reports no key codes (most Android IMEs) cannot type on a Wayland host.
+            Some(LinuxSession::Wayland { .. }) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    log_info!(
+                        "remote-desktop",
+                        "text input dropped: a Wayland host takes key codes only (uinput has no text path)"
+                    );
+                });
+                Ok(false)
+            }
+            None => Err("no graphical session for input injection".into()),
         }
     }
 
