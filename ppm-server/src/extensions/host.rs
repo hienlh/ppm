@@ -408,9 +408,7 @@ mod completion_tests {
         crate::accounts::seed_codex_account(&server, "c1", &home);
         let log = dir.path().join("codex-env");
         let fake = dir.path().join("fake-codex.sh");
-        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > {log:?}\nexit 1\n")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&fake, &format!("#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > {log:?}\nexit 1\n"));
         let codex = |extra: Value| { let mut r = request(extra); r["provider"] = json!("codex"); r["model"] = json!(""); r };
 
         let _ = run_completion_with_clis(&server, Path::new("/nonexistent-claude"), Some(fake.as_os_str()), &codex(json!({}))).await;

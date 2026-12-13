@@ -74,6 +74,8 @@ pub(crate) mod memory_guard;
 mod smart_approval;
 #[cfg(test)]
 mod test_alloc;
+#[cfg(all(test, unix))]
+mod test_fakes;
 #[cfg(test)]
 mod provider_lint;
 #[cfg(any(windows, test))]

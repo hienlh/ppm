@@ -896,7 +896,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn capture_with_fake_cdp_browser_verifies_pipe_port_fallback_fetch_guard_redirect_and_deadline() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("proj");
@@ -925,9 +924,7 @@ mod tests {
 
         let fetch_log = dir.path().join("fetch.log");
         let fake_browser = dir.path().join("fake-browser.py");
-        std::fs::write(
-            &fake_browser,
-            r#"#!/usr/bin/python3
+        crate::test_fakes::write_fake(&fake_browser, &r#"#!/usr/bin/python3
 import base64, hashlib, json, os, re, socket, struct, sys, threading, time, urllib.request
 from pathlib import Path
 
@@ -1123,12 +1120,7 @@ elif mode == "port":
     conn.close()
     srv.close()
 "#
-            .replace("__FETCH_LOG__", &format!("{:?}", fetch_log.to_str().unwrap())),
-        )
-        .unwrap();
-        let mut perm = std::fs::metadata(&fake_browser).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&fake_browser, perm).unwrap();
+            .replace("__FETCH_LOG__", &format!("{:?}", fetch_log.to_str().unwrap())));
 
         let base = format!("http://127.0.0.1:{}", addr.port());
         // 1. Capture 2 variants over pipe transport; verify scrollHeight clamp (5200 -> 4000) & files on disk.
@@ -1203,17 +1195,10 @@ elif mode == "port":
 
         // 4. Pipe rejection falls back cleanly to --remote-debugging-port=0 WebSocket transport!
         let fake_port_only = dir.path().join("fake-port-only.sh");
-        std::fs::write(
-            &fake_port_only,
-            format!(
+        crate::test_fakes::write_fake(&fake_port_only, &format!(
                 "#!/bin/sh\nFAKE_REJECT_PIPE=1 exec {:?} \"$@\"\n",
                 fake_browser.to_str().unwrap()
-            ),
-        )
-        .unwrap();
-        let mut perm2 = std::fs::metadata(&fake_port_only).unwrap().permissions();
-        perm2.set_mode(0o755);
-        std::fs::set_permissions(&fake_port_only, perm2).unwrap();
+            ));
         let port_shots = capture_design_shots_with(
             &server,
             proj.to_str().unwrap(),

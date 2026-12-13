@@ -184,9 +184,7 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let p = dir.join(name);
         let marker = dir.join(format!("ran-{tag}"));
-        std::fs::write(&p, format!("#!/bin/sh\ntouch '{}'\necho codex-cli {tag}\n", marker.display())).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        crate::test_fakes::write_fake_mode(&p, &format!("#!/bin/sh\ntouch '{}'\necho codex-cli {tag}\n", marker.display()), mode);
         p
     }
 
@@ -294,9 +292,7 @@ mod tests {
         let ok = exe(tmp.path(), "codex", "9.9.9", 0o755);
         assert_eq!(version(&ok), "codex-cli 9.9.9");
         let quiet = tmp.path().join("quiet");
-        std::fs::write(&quiet, "#!/bin/sh\nexit 0\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&quiet, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&quiet, "#!/bin/sh\nexit 0\n");
         assert_eq!(version(&quiet), "--version printed nothing");
     }
 }

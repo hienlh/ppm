@@ -1048,7 +1048,6 @@ mod tests {
     #[cfg(unix)] // the fake app-server is a shell script
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn create_session_names_a_codex_thread_with_thread_name_set() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let proj = dir.path().join("proj");
@@ -1057,8 +1056,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let cli = cli_dir.join("fake-codex.py");
-        std::fs::write(&cli, include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py")).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&cli, &include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py"));
         crate::chat::socket::set_test_cli(&proj, cli.as_os_str());
         let server = crate::test_server(&home);
         let caller_id = "33333333-3333-4333-8333-333333333333";
@@ -1117,7 +1115,6 @@ mod tests {
     #[cfg(unix)] // the fake app-server is a shell script
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_name_given_between_turns_reaches_codex_when_the_next_turn_starts() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let proj = dir.path().join("proj");
@@ -1126,8 +1123,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let cli = cli_dir.join("fake-codex.py");
-        std::fs::write(&cli, include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py")).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&cli, &include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py"));
         crate::chat::socket::set_test_cli(&proj, cli.as_os_str());
         let server = crate::test_server(&home);
         let caller_id = "44444444-4444-4444-8444-444444444444";

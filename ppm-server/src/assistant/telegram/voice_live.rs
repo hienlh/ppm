@@ -612,8 +612,6 @@ impl VoiceDeps for LiveVoice {
 mod tests {
     use super::*;
     use serde_json::json;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     fn wav(seconds: f64) -> Vec<u8> {
         let data = (seconds * 32_000.0) as u32;
@@ -634,8 +632,7 @@ mod tests {
     #[cfg(unix)]
     fn script(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     /// An install in a scratch folder: a fake `whisper-cli` that records its arguments and prints `said`, the models, and

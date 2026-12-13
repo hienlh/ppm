@@ -6,7 +6,6 @@
 //! as it came.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 /// Answers `initialize`, takes the prompt, runs the frames `turn` lists, then stays alive on its input like a parked CLI.
 fn fake_cli(turn: &str) -> String {
@@ -73,8 +72,7 @@ async fn run_turn(cli: &str, host_turns: bool) -> Rig {
     let dir = tmp.path().join("cli");
     std::fs::create_dir_all(&dir).unwrap();
     let cli_path = dir.join("fake-claude.py");
-    std::fs::write(&cli_path, cli).unwrap();
-    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_fakes::write_fake(&cli_path, &cli);
 
     let sid = uuid::Uuid::new_v4().to_string();
     let (events_tx, events_rx) = broadcast::channel(256);

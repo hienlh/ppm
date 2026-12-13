@@ -310,16 +310,29 @@ mod tests {
             model_path
         };
 
+        // Whisper's lock is one for the whole process, and other tests transcribing hold it: an uninstall that meets
+        // it held is refused with "try again in a moment". Do what the message says, so the status read is about the
+        // body sent and not about whichever test runs at the same moment.
         let send = |body: &'static [u8]| {
             let app = app.clone();
             async move {
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/api/speech/uninstall")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap();
-                app.oneshot(req).await.unwrap().status()
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    let req = Request::builder()
+                        .method("POST")
+                        .uri("/api/speech/uninstall")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap();
+                    let res = app.clone().oneshot(req).await.unwrap();
+                    let status = res.status();
+                    let text = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+                    let busy = String::from_utf8_lossy(&text).contains("Whisper is running; try again in a moment");
+                    if !busy || std::time::Instant::now() > deadline {
+                        return status;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
             }
         };
 

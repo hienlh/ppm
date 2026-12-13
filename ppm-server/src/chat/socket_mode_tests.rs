@@ -5,7 +5,6 @@
 
 use super::*;
 use crate::chat::live_mode::{LiveSwitch, TakesEffect};
-use std::os::unix::fs::PermissionsExt;
 
 /// The fake CLI: after the handshake and the prompt, each step asks PreToolUse through its `callback` (`approve-write`
 /// unless named) and waits for the answer. While it waits it answers PPM's own control requests the way the CLI does: the
@@ -140,8 +139,7 @@ async fn add_chat(server: &Server, sid: &str) {
 async fn run_with_switch(server: &Server, proj: &std::path::Path, dir: &std::path::Path, sid: &str, mode: &str, to: &str, door: Door, cfg: Value, opts: Opts) -> Outcome {
     std::fs::create_dir_all(dir).unwrap();
     let cli_path = dir.join("fake-claude.py");
-    std::fs::write(&cli_path, FAKE_CLI).unwrap();
-    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_fakes::write_fake(&cli_path, &FAKE_CLI);
     std::fs::write(dir.join("cfg.json"), cfg.to_string()).unwrap();
     add_chat(server, sid).await;
 

@@ -847,20 +847,11 @@ mod tests {
         let counter = home.join("help-count");
         std::fs::write(&gate, "1").unwrap();
         let cli = bin_dir.join("whisper-cli");
-        std::fs::write(
-            &cli,
-            format!(
+        crate::test_fakes::write_fake(&cli, &format!(
                 "#!/bin/sh\necho x >> '{}'\nwhile [ -f '{}' ]; do sleep 0.02; done\nexit 0\n",
                 counter.display(),
                 gate.display()
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            ));
         let base_model = model_by_id(DEFAULT_MODEL_ID).unwrap();
         std::fs::File::create(model_dir.join(base_model.file))
             .unwrap()
@@ -939,8 +930,7 @@ mod tests {
         std::fs::create_dir_all(&model_dir).unwrap();
 
         let cli = bin_dir.join("whisper-cli");
-        std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&cli, "#!/bin/sh\nexit 0\n");
         let base_model = model_by_id(DEFAULT_MODEL_ID).unwrap();
         std::fs::File::create(model_dir.join(base_model.file))
             .unwrap()

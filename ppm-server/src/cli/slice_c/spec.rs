@@ -597,6 +597,34 @@ mod tests {
         handle.abort();
     }
 
+    /// The live-server test checks what PPM answers, not the loopback transport. On the busy Mac a full run has seen
+    /// a connection to the scratch server reset now and then (`Connection reset by peer`) after an earlier request
+    /// went through; the cause was not found. A reset task stays reset, so a request whose connection was reset is
+    /// sent again, at most three times.
+    fn connection_was_reset(err: &str) -> bool {
+        err.contains("did not answer (Connection reset by peer")
+    }
+
+    async fn reset_on_live_server(client: &mut CliClient, project: &str, slug: &str, task_id: &str) -> Result<String, String> {
+        for _ in 0..3 {
+            match reset_task_via_client(client, project, slug, task_id).await {
+                Err(e) if connection_was_reset(&e) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                other => return other,
+            }
+        }
+        reset_task_via_client(client, project, slug, task_id).await
+    }
+
+    async fn get_on_live_server(client: &mut CliClient, path: &str) -> Value {
+        for _ in 0..3 {
+            match client.request("GET", path, None, DEFAULT_TIMEOUT).await {
+                Err(e) if connection_was_reset(&e.to_string()) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                other => return other.unwrap(),
+            }
+        }
+        client.request("GET", path, None, DEFAULT_TIMEOUT).await.unwrap()
+    }
+
     #[tokio::test]
     async fn reset_task_via_client_resets_live_spec_task_and_rejects_bad_ids() {
         let tmp = tempfile::tempdir().unwrap();
@@ -691,50 +719,44 @@ mod tests {
 
         // Non-numeric, path-like, empty, and out-of-range task ids all fail clearly and leave task 1 running.
         assert_eq!(
-            reset_task_via_client(&mut client, "demo", slug, "bad")
+            reset_on_live_server(&mut client, "demo", slug, "bad")
                 .await
                 .unwrap_err(),
             "Unknown task"
         );
         assert_eq!(
-            reset_task_via_client(&mut client, "demo", slug, "..")
+            reset_on_live_server(&mut client, "demo", slug, "..")
                 .await
                 .unwrap_err(),
             "Unknown task"
         );
         assert_eq!(
-            reset_task_via_client(&mut client, "demo", slug, "")
+            reset_on_live_server(&mut client, "demo", slug, "")
                 .await
                 .unwrap_err(),
             "Unknown task"
         );
         assert_eq!(
-            reset_task_via_client(&mut client, "demo", slug, "99")
+            reset_on_live_server(&mut client, "demo", slug, "99")
                 .await
                 .unwrap_err(),
             "Unknown task: 99"
         );
         assert_eq!(
-            reset_task_via_client(&mut client, "demo", "no-such", "1")
+            reset_on_live_server(&mut client, "demo", "no-such", "1")
                 .await
                 .unwrap_err(),
             "Spec not found: no-such"
         );
-        let still_running: Value = client
-            .request("GET", &format!("/project/demo/specs/{slug}"), None, DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        let still_running: Value = get_on_live_server(&mut client, &format!("/project/demo/specs/{slug}")).await;
         assert_eq!(still_running["tasks"][0]["status"], "running");
 
         // Valid reset clears task 1 back to not started (`todo`) and persists on disk.
-        let msg = reset_task_via_client(&mut client, "demo", slug, "1")
+        let msg = reset_on_live_server(&mut client, "demo", slug, "1")
             .await
             .unwrap();
         assert_eq!(msg, "Task 1 is back to not started.");
-        let after: Value = client
-            .request("GET", &format!("/project/demo/specs/{slug}"), None, DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        let after: Value = get_on_live_server(&mut client, &format!("/project/demo/specs/{slug}")).await;
         assert_eq!(after["tasks"][0]["status"], "todo");
         assert!(after["tasks"][0]["run"].is_null());
         let saved: Value =
@@ -743,7 +765,7 @@ mod tests {
 
         // Repeated reset on an already not-started task still succeeds.
         assert_eq!(
-            reset_task_via_client(&mut client, "demo", slug, "1")
+            reset_on_live_server(&mut client, "demo", slug, "1")
                 .await
                 .unwrap(),
             "Task 1 is back to not started."
