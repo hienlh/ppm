@@ -7,6 +7,7 @@ import { describe, expect, it } from "bun:test";
 import {
   MILESTONE_LIMITS, milestoneInputError, milestoneInputs, milestoneWakeText, taskTimeLabel, wallClockLabel,
   withMilestoneAdded, withMilestoneRemoved, zoneCity, type TaskMilestone,
+  milestoneScheduleIds,
 } from "../../src/shared/ppm-tasks-timed";
 import { localMomentToEpoch, parseLocalMoment } from "../../src/shared/task-reminder";
 
@@ -95,5 +96,13 @@ describe("milestoneInputError", () => {
   });
   it("refuses an eleventh milestone", () => {
     expect(milestoneInputError(ok, MILESTONE_LIMITS.count)).toContain("at most 10");
+  });
+});
+
+describe("milestoneScheduleIds", () => {
+  it("lists the wake-ups of milestones that have one, so the reminders list leaves them out", () => {
+    const m = (id: string, scheduleId: number | null) => ({ id, label: id, at: "2026-12-12T19:00", timezone: "UTC", atMs: 0, scheduleId });
+    expect(milestoneScheduleIds([m("a", 3), m("b", null), m("c", 9)])).toEqual([3, 9]);
+    expect(milestoneScheduleIds(undefined)).toEqual([]);
   });
 });

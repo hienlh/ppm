@@ -15,6 +15,7 @@ import type { TaskDetailResponse, TaskProjectSettings } from "../../../shared/pp
 import { TaskDetailHeader } from "./task-detail-header";
 import { TaskResultCard } from "./task-result-card";
 import { TaskRemindersCard } from "./task-reminders-card";
+import { milestoneScheduleIds } from "../../../shared/ppm-tasks-timed";
 import { TaskMilestonesCard } from "./task-milestones-card";
 import { TaskWakeWarningsBanner } from "./task-wake-warnings-banner";
 import { TaskNotesCard } from "./task-notes-card";
@@ -99,7 +100,7 @@ export function TaskDetailDesktop({ detail, settings, preview }: TaskDetailViewP
               onChoose={(optionId) => { setDeciding(true); void write.decide(task, optionId).finally(() => setDeciding(false)); }}
               onEditOptions={(decision) => patch({ decision })} />
           )}
-          <TaskRemindersCard taskId={task.id} />
+          <TaskRemindersCard taskId={task.id} exclude={milestoneScheduleIds(task.milestones)} />
           <TaskMilestonesCard milestones={task.milestones} onSave={(milestones) => patch({ milestones })} />
           <TaskResultCard task={task} onSave={(result) => patch({ result })} />
           <TaskNotesCard task={task} onSave={patch} />

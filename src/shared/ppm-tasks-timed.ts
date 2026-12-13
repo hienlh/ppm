@@ -65,6 +65,11 @@ export function withMilestoneRemoved(milestones: readonly TaskMilestone[] | unde
   return milestoneInputs((milestones ?? []).filter((m) => m.id !== id));
 }
 
+/** The schedules that wake a chat for the task's milestones (the Milestones card shows them, so the reminders do not). */
+export function milestoneScheduleIds(milestones: readonly TaskMilestone[] | undefined): number[] {
+  return (milestones ?? []).flatMap((m) => (m.scheduleId !== null ? [m.scheduleId] : []));
+}
+
 /** What a milestone's row says about waking a chat. */
 export function milestoneWakeText(m: Pick<TaskMilestone, "atMs" | "scheduleId">, now: number): string {
   if (m.atMs <= now) return "passed";

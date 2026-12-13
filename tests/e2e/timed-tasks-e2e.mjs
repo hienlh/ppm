@@ -157,6 +157,9 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   }
   assert.match(await card.innerText(), /F0b[\s\S]*no wake-up/);
   assert.match(await card.innerText(), /Go\/no-go[\s\S]*wakes the chat at that time/);
+  // The milestones' wake-ups are listed in their card, not again as reminders: only the due time's stays there.
+  await page.locator("[data-task-reminder]").first().waitFor({ timeout: 10_000 });
+  assert.equal(await page.locator("[data-task-reminder]").count(), 1, "only the due time's reminder");
   await page.waitForTimeout(400);
   await page.screenshot({ path: join(out, `task-milestones-${device}.png`) });
   await card.scrollIntoViewIfNeeded();
@@ -176,6 +179,9 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   await limitsList.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
   await page.screenshot({ path: join(out, `settings-pair-limits-${device}.png`) });
+  const limitsBlock = page.locator('div:has(> section[aria-label="Pairs"])').last();
+  assert.match(await limitsBlock.innerText(), /DR window ↔ QL Nxsys[\s\S]*7 used in this window/);
+  await limitsBlock.screenshot({ path: join(out, `settings-pair-limits-block-${device}.png`) });
   await ctx.close();
   console.log(`[ok] ${device}`);
 }

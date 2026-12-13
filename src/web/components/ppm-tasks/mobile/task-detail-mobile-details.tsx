@@ -27,6 +27,7 @@ import { TaskSnoozeBadge } from "../kit/task-snooze-badge";
 import { TaskSnoozeButton } from "../task-snooze-menu";
 import { TaskRemindButton } from "../task-reminder-button";
 import { TaskRemindersCard } from "../task-reminders-card";
+import { milestoneScheduleIds } from "../../../../shared/ppm-tasks-timed";
 import { TaskMilestonesCard } from "../task-milestones-card";
 import { TaskWakeWarningsBanner } from "../task-wake-warnings-banner";
 
@@ -124,7 +125,7 @@ export function TaskDetailMobileDetails(p: TaskDetailMobileDetailsProps) {
         <TaskSnoozeButton task={task} onSnooze={(patch) => p.onPatch(patch)} />
         <TaskRemindButton task={task} />
       </div>
-      <TaskRemindersCard taskId={task.id} />
+      <TaskRemindersCard taskId={task.id} exclude={milestoneScheduleIds(task.milestones)} />
       <TaskMilestonesCard milestones={task.milestones} onSave={(milestones) => p.onPatch({ milestones })} />
       {(task.type === "decision" || task.decision) && (
         <TaskDecisionMobile task={task} busy={p.deciding} onChoose={p.onDecide} onEditOptions={(decision) => p.onPatch({ decision })} />
