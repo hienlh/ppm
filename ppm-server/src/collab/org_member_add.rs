@@ -306,7 +306,7 @@ mod tests {
 
     /// A project `a` at `/p/a` with the chart on, manager `mgr`, agent `ag` under it, and chats:
     /// `c-mgr` opened by the manager, `c-ag` opened by the agent, `c-plain` opened by nobody.
-    fn fixture() -> (tempfile::TempDir, Connection) {
+    fn fixture() -> (tempfile::TempDir, crate::storage::Db) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::storage::open(dir.path()).unwrap();
         db.execute_batch(

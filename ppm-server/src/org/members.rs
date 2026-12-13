@@ -574,7 +574,7 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    fn open(server: &Server) -> Connection {
+    fn open(server: &Server) -> crate::storage::Db {
         crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap()
     }
 
