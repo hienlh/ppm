@@ -2032,7 +2032,11 @@ mod tests {
         assert_eq!(NpmInstall::Bun { root: root.clone() }.command("x").0, root.join("bin/bun"));
     }
 
-    /// A stand-in npm in `<prefix>/bin` that runs `script` (sh) after recording its arguments.
+    /// A stand-in npm in `<prefix>/bin` that runs `script` (sh) after recording its arguments. It is run once, untimed,
+    /// before any test times it: macOS checks a freshly written executable on its first run, one file at a time across
+    /// the machine, and under a full test run that check alone outlasted the install limit below, which then stopped
+    /// the fake before its script had started. The warm-up run passes `--ppm-warm-up` only, which the line after the
+    /// shebang answers by exiting before anything is recorded.
     #[cfg(unix)]
     fn fake_npm_install(dir: &Path, script: &str) -> (NpmInstall, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -2046,10 +2050,16 @@ mod tests {
         let manifest = pkg.join("package.json");
         fs::write(
             &npm,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nM='{}'\n{script}\n", dir.join("args").display(), manifest.display()),
+            format!(
+                "#!/bin/sh\n[ \"$*\" = --ppm-warm-up ] && exit 0\nprintf '%s\\n' \"$@\" > '{}'\nM='{}'\n{script}\n",
+                dir.join("args").display(),
+                manifest.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+        let warm = std::process::Command::new(&npm).arg("--ppm-warm-up").stdin(std::process::Stdio::null()).status().unwrap();
+        assert!(warm.success(), "the fake npm's warm-up run failed: {warm}");
         let exe = pkg.join("ppm");
         assert_eq!(npm_install_for(&exe, "@hienlh/ppm", "linux-x64"), Some(NpmInstall::Npm { prefix: prefix.clone() }));
         (NpmInstall::Npm { prefix }, exe)
