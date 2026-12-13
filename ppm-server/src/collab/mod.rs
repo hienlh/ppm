@@ -1,5 +1,6 @@
 pub(crate) mod assistant_guards;
 pub(crate) mod org_tools;
+pub(crate) mod org_member_add;
 pub(crate) mod schedules;
 pub(crate) mod set_mode;
 pub(crate) mod unread;

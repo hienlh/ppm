@@ -9,15 +9,18 @@ import { Field, FIELD_CONTROL } from "./org-sheet";
 /** `null` is the "Default" option; the select needs a string for it. */
 const DEFAULT = "";
 
-export function SuperiorField({ model, project, selfId, isManager, value, onChange }: {
+export function SuperiorField({ model, project, selfId, isManager, value, onChange, defaultHint }: {
   model: OrgTreeModel;
   project: string;
   selfId?: string | null;
   isManager?: boolean;
   value: string | null;
   onChange: (v: string | null) => void;
+  /** What "Default" means here when it is not the plain one (an existing chat reports to whoever opened it). */
+  defaultHint?: string;
 }) {
-  const choices = validSuperiors(model, { projectName: project, selfId, isManager });
+  const choices = validSuperiors(model, { projectName: project, selfId, isManager })
+    .map((c) => (c.value === null && defaultHint ? { ...c, hint: defaultHint } : c));
   const known = choices.some((c) => c.value === value);
   const current = choices.find((c) => c.value === value);
   return (

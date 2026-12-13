@@ -259,7 +259,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 } else {
                     HashMap::new()
                 };
-                let (org_member_update_on, org_rules_propose_on) = if sessions {
+                let (org_member_update_on, org_rules_propose_on, org_member_add_on) = if sessions {
                     let org_sid = crate::org::members::canonical(db, &canonical_lookup)?;
                     (
                         crate::collab::org_tools::tool_on_for(
@@ -274,14 +274,20 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             &org_sid,
                             is_assistant,
                         )?,
+                        crate::collab::org_tools::tool_on_for(
+                            db,
+                            crate::collab::org_tools::ORG_MEMBER_ADD_TOOL,
+                            &org_sid,
+                            is_assistant,
+                        )?,
                     )
                 } else {
-                    (false, false)
+                    (false, false, false)
                 };
-                Ok((ai, bound, is_manager, task_tools_off, org_member_update_on, org_rules_propose_on))
+                Ok((ai, bound, is_manager, task_tools_off, org_member_update_on, org_rules_propose_on, org_member_add_on))
             })
             .await;
-            let Ok((ai, bound, is_manager, task_tools_off, org_member_update_on, org_rules_propose_on)) = settings else {
+            let Ok((ai, bound, is_manager, task_tools_off, org_member_update_on, org_rules_propose_on, org_member_add_on)) = settings else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
             let enabled=|name:&str| if sessions {
@@ -289,6 +295,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     org_member_update_on
                 } else if name == crate::collab::org_tools::ORG_RULES_PROPOSE_TOOL {
                     org_rules_propose_on
+                } else if name == crate::collab::org_tools::ORG_MEMBER_ADD_TOOL {
+                    org_member_add_on
                 } else if name == "report_to_assistant" {
                     is_manager && !is_assistant
                 } else if name == "report_withdraw" {

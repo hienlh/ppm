@@ -78,12 +78,8 @@ import_ext/assistant.rs|sql-other-chat-providers-read|import_sessions_and_main|1
 memory_guard/waits.rs|sql-marker-exists|call_memory_wait_tool|2|ppm/70: route through basic::sessions::row_provider
 notifications/dispatcher.rs|sql-marker-exists|provider_of|1|ppm/70: route through basic::sessions::row_provider
 notifications/dispatcher.rs|sql-other-chat-providers-read|provider_of|1|ppm/70: route through basic::sessions::row_provider
-org/members.rs|bool-to-provider|create|1|ppm/70: route through basic::sessions::row_provider
 org/members.rs|provider-matches-two-way|create|1|ppm/70: route through basic::sessions::row_provider
 org/members.rs|provider-two-way-compare|create|1|ppm/70: route through basic::sessions::row_provider
-org/members.rs|sql-marker-left-join-null-test|create|1|ppm/70: route through basic::sessions::row_provider
-org/view.rs|bool-to-provider|children|1|ppm/70: route through basic::sessions::row_provider
-org/view.rs|sql-marker-exists|children|1|ppm/70: route through basic::sessions::row_provider
 proxy/agent.rs|provider-two-way-compare|forward_agent_chat|2|ppm/70: route through basic::sessions::row_provider
 proxy/agent.rs|provider-two-way-compare|forward_agent_messages|2|ppm/70: route through basic::sessions::row_provider
 proxy/agent.rs|provider-two-way-compare|list_provider_models|1|ppm/70: route through basic::sessions::row_provider

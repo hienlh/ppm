@@ -19,6 +19,8 @@ pub(crate) struct OrgFieldChange {
 pub(crate) enum OrgChangeKind {
     AgentCreated,
     AgentChanged,
+    /// An existing chat given a lasting role (`org_member_add`).
+    AgentPromoted,
 }
 
 pub(crate) struct OrgChange {
@@ -51,6 +53,10 @@ pub(crate) fn note_of(e: &OrgChange) -> (String, String, Value) {
         OrgChangeKind::AgentChanged => (
             format!("{who} changed the agent \"{agent}\""),
             "Done without asking you. To undo it, change it back on the chart.",
+        ),
+        OrgChangeKind::AgentPromoted => (
+            format!("{who} made a chat the agent \"{agent}\""),
+            "Done without asking you. To undo it, remove the role on the chart; the chat stays as it is.",
         ),
     };
     let body = match &e.warning {
@@ -171,6 +177,17 @@ mod tests {
         assert_eq!(title, "PPM Assistant changed the agent \"Mail manager\"");
         assert_eq!(body, "Done without asking you. To undo it, change it back on the chart.");
         assert!(payload.get("added").is_none());
+    }
+
+    #[test]
+    fn a_promoted_chat_says_who_made_it_an_agent_and_how_to_undo_it() {
+        let mut e = created();
+        e.kind = OrgChangeKind::AgentPromoted;
+        e.warning = None;
+        let (title, body, payload) = note_of(&e);
+        assert_eq!(title, "PPM Assistant made a chat the agent \"Mail manager\"");
+        assert_eq!(body, "Done without asking you. To undo it, remove the role on the chart; the chat stays as it is.");
+        assert_eq!(payload["added"], json!(["- one", "- two"]));
     }
 
     #[test]

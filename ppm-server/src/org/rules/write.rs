@@ -24,7 +24,7 @@ pub(super) fn layer_max_bytes(db: &Connection, kind: &str, id: &str) -> Result<u
     })
 }
 
-pub(super) fn check_limits(db: &Connection, kind: &str, id: &str, text: &str, base: &str) -> Result<(), Failure> {
+pub(in crate::org) fn check_limits(db: &Connection, kind: &str, id: &str, text: &str, base: &str) -> Result<(), Failure> {
     let kb = |n: usize| format!("{:.1} KB", n as f64 / 1024.0);
     let max = layer_max_bytes(db, kind, id)?;
     if text.len() > max && text.len() > base.len() {
@@ -130,6 +130,18 @@ fn clean(text:&str,limit:usize)->String{
     guard::clean_card_body(text, limit)
 }
 
+/// Writes a layer other than a managed project's as the user's own text (`user_edit`, `approved`),
+/// or drops what waited on it (`declined`), with its history row. The caller checked the limits.
+pub(crate) fn write_user_layer_tx(tx:&rusqlite::Transaction<'_>,kind:&str,id:&str,text:&str,change:&str,now:i64)->Result<(),Failure>{
+    if change=="declined" {
+        tx.execute("UPDATE org_rules SET pending_hash=NULL,proposed=NULL,updated_at=?3 WHERE scope_kind=?1 AND scope_id=?2",params![kind,id,now])?;
+    }else{
+        tx.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,approved_at,updated_at) VALUES(?1,?2,?3,?3,?4,?4) ON CONFLICT(scope_kind,scope_id) DO UPDATE SET approved=excluded.approved,accepted=excluded.accepted,approved_at=excluded.approved_at,updated_at=excluded.updated_at,pending_hash=NULL,proposed=NULL",params![kind,id,text,now])?;
+    }
+    tx.execute("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES(?,?,?,?,'user',?)",params![kind,id,text,change,now])?;
+    tx.execute("DELETE FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 AND id NOT IN (SELECT id FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 ORDER BY at DESC,id DESC LIMIT 200)",params![kind,id])?;
+    Ok(())
+}
 async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,site:Option<String>) -> Reply {
     let lock_key = if let Some(name) = &project {
         let n = name.clone();
@@ -213,13 +225,7 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
             };
             guard::write_project_rules_tx(&tx, &id, &next, change, "user", text, now)?;
         } else {
-            if change=="declined" {
-                tx.execute("UPDATE org_rules SET pending_hash=NULL,proposed=NULL,updated_at=?3 WHERE scope_kind=?1 AND scope_id=?2",params![kind,id,now])?;
-            }else{
-                tx.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,approved_at,updated_at) VALUES(?1,?2,?3,?3,?4,?4) ON CONFLICT(scope_kind,scope_id) DO UPDATE SET approved=excluded.approved,accepted=excluded.accepted,approved_at=excluded.approved_at,updated_at=excluded.updated_at,pending_hash=NULL,proposed=NULL",params![kind,id,text,now])?;
-            }
-            tx.execute("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES(?,?,?,?,'user',?)",params![kind,id,text,change,now])?;
-            tx.execute("DELETE FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 AND id NOT IN (SELECT id FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 ORDER BY at DESC,id DESC LIMIT 200)",params![kind,id])?;
+            write_user_layer_tx(&tx,kind,&id,text,change,now)?;
         }
         let response=if project.is_some(){json!({"rules":manager_rules_view(&tx,&id)?})}else{json!({"layer":layer::view(&tx,kind,&id)?})};
         let mut cards=Vec::new();

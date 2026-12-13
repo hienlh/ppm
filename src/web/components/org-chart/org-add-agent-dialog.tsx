@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { EMPTY_SESSIONS, useSessionListStore } from "@/stores/session-list-store";
 import { useProjectStore } from "@/stores/project-store";
 import { ORG_DEFAULT_ICON, ORG_TITLE_MAX, type OrgIcon } from "../../../shared/org";
+import { ORG_ROLE_RULES_MAX_BYTES } from "../../../shared/org-tools";
 import { OrgIconPicker } from "./org-icon-picker";
 import { DepartmentField, SuperiorField } from "./org-reporting-fields";
 import { Field, FIELD_AREA, FIELD_CONTROL, OrgSheet, OrgSheetFooter } from "./org-sheet";
@@ -62,6 +63,7 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
   const [superior, setSuperior] = useState<string | null>(seed.superiorSessionId ?? null);
   const [department, setDepartment] = useState<string | null>(null);
   const [firstMessage, setFirstMessage] = useState("");
+  const [rules, setRules] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -82,7 +84,9 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
   useEffect(() => { if (source === "existing" && chosen && !titleTouched) setTitle(chosen.title.slice(0, ORG_TITLE_MAX)); }, [source, chosen, titleTouched]);
 
   const titleOk = title.trim().length > 0 && [...title.trim()].length <= ORG_TITLE_MAX;
-  const ready = !!project && titleOk && (source === "new" ? !!providerId : !!chatId);
+  const rulesBytes = new TextEncoder().encode(rules).length;
+  const rulesOk = rulesBytes <= ORG_ROLE_RULES_MAX_BYTES;
+  const ready = !!project && titleOk && rulesOk && (source === "new" ? !!providerId : !!chatId);
 
   const submit = async () => {
     if (!ready || busy) return;
@@ -90,7 +94,10 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
     setError(null);
     try {
       // The manager stays where it is: under the Assistant, in no department.
-      const common = { project, title: title.trim(), icon, superiorSessionId: seed.manager ? null : superior, departmentId: seed.manager ? null : department };
+      const common = {
+        project, title: title.trim(), icon, superiorSessionId: seed.manager ? null : superior, departmentId: seed.manager ? null : department,
+        ...(!seed.manager && rules.trim() ? { rules: rules.trim() } : {}),
+      };
       if (source === "existing") {
         await addOrgMember({ ...common, sessionId: chatId, providerId: chosen?.providerId ?? seed.providerId });
       } else {
@@ -160,8 +167,18 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
             placeholder="Review PR agent" onChange={(e) => { setTitle(e.target.value); setTitleTouched(true); }} />
         </Field>
         <Field label="Icon"><OrgIconPicker value={icon} onChange={setIcon} /></Field>
-        {project && !seed.manager && <SuperiorField model={model} project={project} value={superior} onChange={setSuperior} />}
+        {project && !seed.manager && (
+          <SuperiorField model={model} project={project} value={superior} onChange={setSuperior}
+            defaultHint={source === "existing" ? "The chat that opened it, else the project's manager chat" : undefined} />
+        )}
         {project && !seed.manager && <DepartmentField model={model} project={project} value={department} onChange={setDepartment} />}
+        {!seed.manager && (
+          <Field label="Starting rules" htmlFor="org-rules"
+            hint={rulesOk ? "Optional. The agent's own rules, one per line; in force at once." : `Too long: ${rulesBytes} bytes of ${ORG_ROLE_RULES_MAX_BYTES} at most.`}>
+            <textarea id="org-rules" data-org-field="rules" className={FIELD_AREA} value={rules} placeholder="- Answer Slack threads within a day"
+              onChange={(e) => setRules(e.target.value)} />
+          </Field>
+        )}
         {source === "new" && (
           <Field label="First message" htmlFor="org-first" hint="Optional. Sent to the new chat as its first task.">
             <textarea id="org-first" data-org-field="first-message" className={FIELD_AREA} value={firstMessage} onChange={(e) => setFirstMessage(e.target.value)} />
