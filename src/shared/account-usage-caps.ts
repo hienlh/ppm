@@ -71,6 +71,19 @@ export function hasAnyCap(caps: UsageCaps | null | undefined, windows: CapWindow
   return windows.some((w) => capOf(caps, w) < 100);
 }
 
+/**
+ * The windows a Claude account's caps are shown and edited for: 5-hour and weekly, and Fable when
+ * the account reports a Fable bar or already has a Fable cap (one set before its reading lost the
+ * Fable figure must stay visible, and removable).
+ */
+export function claudeCapWindows(
+  usage: { weeklyScoped?: { label: string }[] } | null | undefined,
+  caps: UsageCaps | null | undefined,
+): CapWindow[] {
+  const fable = usage?.weeklyScoped?.some((b) => b.label.trim().toLowerCase() === "fable") || capOf(caps, "fable") < 100;
+  return fable ? ["session", "weekly", "fable"] : ["session", "weekly"];
+}
+
 /** "" when the text is a valid cap, else why not. Mirrors the server, which is what enforces it. */
 export function capInputError(text: string): string {
   const t = text.trim();

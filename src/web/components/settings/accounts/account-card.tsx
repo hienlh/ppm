@@ -31,7 +31,7 @@ import type { ReactNode } from "react";
 import type { ResetCredits } from "../../../../types/chat";
 import { ResetCreditsChip, ScopedBucketRows } from "./account-usage-extras";
 import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
-import { capOf, type CapState, type CapWindow, type UsageCaps } from "../../../../shared/account-usage-caps";
+import { capOf, claudeCapWindows, type CapState, type CapWindow, type UsageCaps } from "../../../../shared/account-usage-caps";
 
 export interface AccountCardProps {
   entry: AccountUsageEntry;
@@ -150,9 +150,8 @@ export function AccountCard({
     : needsReauth
       ? "Sign in again to use this account"
       : unselectableReason ?? null;
-  // The windows a cap can be set on: the ones this account reports, Fable only when it has a Fable bar.
-  const capWindows: CapWindow[] = ["session", "weekly"];
-  if (usage.weeklyScoped?.some((b) => b.label.trim().toLowerCase() === "fable")) capWindows.push("fable");
+  // The windows a cap can be set on: the ones this account reports, Fable when it has a Fable bar or a Fable cap.
+  const capWindows: CapWindow[] = claudeCapWindows(usage, usageCaps);
 
   const layoutClass = layout === "list"
     ? ""

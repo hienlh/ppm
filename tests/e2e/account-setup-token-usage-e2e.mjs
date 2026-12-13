@@ -129,6 +129,9 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   assert.match(await kimCard.locator('[data-testid="usage-read-error"]').innerText(), /^Usage could not be read: /);
   assert.match(await kimCard.locator('[data-testid="cap-unchecked"]').innerText(), /^Weekly cap 95% not checked: no usage has been read yet\./);
   assert.equal(await kimCard.getByText("No usage data yet").count(), 0, "the reason replaces the empty-state line");
+  // Free resets cannot be read from headers, so none is claimed; the Fable cap set earlier stays listed and editable.
+  assert.equal(await tamCard.getByText(/free resets/i).count(), 0, "no resets section on a header reading");
+  assert.match(await tamCard.locator('[data-testid="account-usage-caps"]').innerText(), /Usage caps Weekly 95% · Fable weekly 90%/);
 
   // Button heights follow design-guidelines §3: 28px on a desktop, 26px on a phone.
   const h = (await tamCard.getByRole("button", { name: "Edit" }).boundingBox())?.height;

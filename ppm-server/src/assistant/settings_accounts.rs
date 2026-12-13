@@ -152,7 +152,9 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
         );
         out.push(cap_entry("claude", &id, &name, "session", "5-hour", format!("/api/accounts/{id}")));
         out.push(cap_entry("claude", &id, &name, "weekly", "Weekly", format!("/api/accounts/{id}")));
-        if claude_has_fable(db, &id) {
+        // A Fable cap set before the account's reading lost its Fable figure (a 1-year token's has none) stays
+        // readable and removable, as on the card.
+        if claude_has_fable(db, &id) || crate::accounts::usage_caps::Caps::of(&a).fable < 100 {
             out.push(cap_entry("claude", &id, &name, "fable", "Fable weekly", format!("/api/accounts/{id}")));
         }
         out.push(usage_status_entry("claude", &id, &name, claude_usage_status));
@@ -310,6 +312,7 @@ mod tests {
         assert_eq!(codex.label, "Accounts → Codex → Plus → Usage reading");
         assert_eq!((codex.read)(&db), json!("Every usage cap set is checked against the last reading."));
         assert!(entry(&db, "accounts.claude.c-1.cap_weekly").note.is_some());
+        assert_eq!((entry(&db, "accounts.claude.c-1.cap_fable").read)(&db), json!(90), "a Fable cap with no Fable figure stays listed");
     }
 
     #[test]

@@ -90,6 +90,10 @@ describe("account card", () => {
       "Fable weekly cap 90% not checked: its last usage reading has no Fable weekly figure. PPM may spend past it.",
     ]);
     expect(caps.capUncheckedLines({ blocked: null, fableBlocked: null })).toEqual([]);
+    // A Fable cap stays editable once the reading has no Fable bar.
+    expect(caps.claudeCapWindows({}, { fable: 90 })).toEqual(["session", "weekly", "fable"]);
+    expect(caps.claudeCapWindows({ weeklyScoped: [{ label: "Fable" }] }, {})).toEqual(["session", "weekly", "fable"]);
+    expect(caps.claudeCapWindows({}, {})).toEqual(["session", "weekly"]);
     const { container, unmount } = await mount(
       <div>
         <CapReachedChip state={state} />
