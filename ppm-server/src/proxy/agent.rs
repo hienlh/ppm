@@ -967,6 +967,12 @@ async fn stream_openai_from_claude(
     sse_response(Body::from_stream(stream))
 }
 
+/// The folder chat the proxy opens in its workspace. The one place this file builds `OpenPolicy::Folder`
+/// (`folder_policy_is_built_only_there` counts such lines).
+fn proxy_folder(cwd: &Path) -> crate::chat::socket::OpenPolicy {
+    crate::chat::socket::OpenPolicy::Folder(cwd.to_path_buf())
+}
+
 /// D-d's message: plan mode, the request's model, no PPM tools, and the prompt as the client sent it.
 fn agent_request(prompt: &str, model: Option<&str>) -> crate::chat::internal_turn::Request {
     use crate::chat::internal_turn::{Origin, Request};
@@ -994,7 +1000,7 @@ async fn agent_chat_turn(
     use crate::chat::internal_turn::{self, Limits};
     let cwd = proxy_workspace(&s.home);
     let session = uuid::Uuid::new_v4().to_string();
-    let folder = crate::chat::socket::OpenPolicy::Folder(cwd.clone());
+    let folder = proxy_folder(&cwd);
     let chat = crate::chat::socket::open_in_folder_for(s.clone(), session.clone(), folder, "Agent proxy".into(), provider)
         .await
         .map_err(|e| e.1)?;
@@ -1977,7 +1983,7 @@ send({"type": "result", "subtype": "success"})
     async fn the_actor_opener_refuses_codex_and_unknown_providers_without_rows() {
         let tmp = tempfile::tempdir().unwrap();
         let s = crate::test_server(tmp.path().join("home"));
-        let folder = crate::chat::socket::OpenPolicy::Folder(proxy_workspace(&s.home));
+        let folder = proxy_folder(&proxy_workspace(&s.home));
         for provider in ["codex", "mock", "nope"] {
             let id = uuid::Uuid::new_v4().to_string();
             assert!(crate::chat::socket::open_in_folder_for(s.clone(), id, folder.clone(), "x".into(), provider).await.is_err(), "{provider}");
