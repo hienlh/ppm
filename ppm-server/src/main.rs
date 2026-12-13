@@ -1859,7 +1859,10 @@ mod router_fallback_tests {
                 let (other, _, other_text) = send_body(&app, Method::PATCH, &format!("{prefix}9371"), json, "{}").await;
                 assert_eq!(status, other, "PATCH {uri}: {text}");
                 assert_ne!(text, "404 Not Found", "PATCH {uri}");
-                assert_eq!(text.replace(name, "9371"), other_text, "PATCH {uri}");
+                // An answer that names the id names `name` where the other names 9371. Replacing every `name` in the
+                // text is not enough on its own: an answer that only happens to contain the word ("label, status or
+                // usageCaps required" for `usage`) would be rewritten into one neither handler gave.
+                assert!(text == other_text || text.replace(name, "9371") == other_text, "PATCH {uri}: {text} / {other_text}");
             }
         }
         // The routes that were already PATCH keep their own handler.
