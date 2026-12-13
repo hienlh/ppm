@@ -70,6 +70,7 @@ impl Approvals {
         request_id: &str,
         approved: bool,
         remember: bool,
+        until_task_closes: bool,
         by: &'static str,
     ) -> bool {
         if !matches!(by, "telegram" | "assistant_card") {
@@ -94,7 +95,9 @@ impl Approvals {
             }
             store.remove(request_id).unwrap()
         };
-        let decision = if approved { "allow_once" } else { "deny" };
+        // "Allow until <task> closes" is the pair-limit card's `allow_session`, and only a card that offered it takes it.
+        let until_task = approved && until_task_closes && entry.allow_session && entry.input["kind"] == "pair_limit" && entry.input["task"].is_object();
+        let decision = if until_task { "allow_session" } else if approved { "allow_once" } else { "deny" };
         if entry.answer.send(Ok(decision.into())).is_err() {
             return false;
         }
@@ -482,5 +485,29 @@ mod tests {
         assert!(body.get("replacedBy").is_none());
         let unknown = answer(State(s.clone()), Path("not-a-card".into()), press()).await;
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Telegram's "Allow until <task> closes" settles a pair-limit card that offered it as `allow_session`; on any other
+    /// card, or one that did not offer it, the same press is a plain Allow.
+    #[tokio::test]
+    async fn a_telegram_press_can_allow_a_pair_until_its_task_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let _chat = s.chats.insert_test_handle(&s, "proj", proj.clone(), "mgr-1", "thinking");
+        let with_task = json!({"kind":"pair_limit","targetSessionId":"t1","targetTitle":"DR","sent":20,"limit":20,"grant":20,"task":{"id":"t-1","ref":"nx/464","title":"DR"}});
+        for (input, offered, until, expect) in [
+            (with_task.clone(), true, true, "allow_session"),
+            (with_task.clone(), true, false, "allow_once"),
+            (json!({"kind":"pair_limit","targetSessionId":"t1","targetTitle":"DR","sent":20,"limit":20,"grant":20}), false, true, "allow_once"),
+        ] {
+            let s2 = s.clone();
+            let task = tokio::spawn(async move { request(&s2, "proj", "mgr-1", input, offered).await });
+            let id = first_pending(&s, "mgr-1").await;
+            assert!(!s.collab_approvals.settle_from_server(&s, &["mgr-1"], &id, true, false, until, "assistant"), "never an AI");
+            assert!(s.collab_approvals.settle_from_server(&s, &["mgr-1"], &id, true, false, until, "telegram"));
+            assert_eq!(task.await.unwrap(), Outcome::Allowed(expect.into()), "offered={offered} until={until}");
+        }
     }
 }

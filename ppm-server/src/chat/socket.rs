@@ -1227,6 +1227,7 @@ impl Chats {
         }
         let approved = answer["approved"] == true;
         let remember = answer["remember"] == true;
+        let until_task_closes = answer["untilTaskCloses"] == true;
         if server.collab_approvals.has(request_id) {
             let state_sid = handle.state.lock().unwrap()["sessionId"]
                 .as_str()
@@ -1245,7 +1246,7 @@ impl Chats {
             return Some(
                 if server
                     .collab_approvals
-                    .settle_from_server(server, &ids, request_id, approved, remember, by)
+                    .settle_from_server(server, &ids, request_id, approved, remember, until_task_closes, by)
                 {
                     "answered"
                 } else {

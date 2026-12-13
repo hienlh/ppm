@@ -220,6 +220,16 @@ fn title_for_card(raw: &str) -> String {
     truncate_text(&redact_for_telegram(if flat.is_empty() { "Untitled" } else { &flat }), CARD_TITLE_MAX)
 }
 
+/// The task a pair-limit card offers "Allow until <task> closes" for, as its reference (`ppm/270`).
+fn until_task_ref(card: &Value) -> Option<String> {
+    let input = &card["input"];
+    (card["tool"] == "ppm:session_collab" && input["kind"] == "pair_limit")
+        .then(|| input["task"]["ref"].as_str())
+        .flatten()
+        .filter(|r| !r.is_empty() && r.chars().count() <= 40)
+        .map(str::to_owned)
+}
+
 fn markup(rows: &[Value]) -> Value {
     json!({"inline_keyboard": rows})
 }
@@ -434,6 +444,11 @@ impl ApprovalCards {
             }
             buttons.push(button("Deny", &mint(Press::op("deny"))));
             shown.rows = vec![Value::Array(buttons)];
+            // Two chats at their limit of automatic messages while they work on one task: the user can let them run until
+            // that task closes, as in PPM.
+            if let Some(reference) = until_task_ref(card).filter(|_| formatted.allow) {
+                shown.rows.push(Value::Array(vec![button(&format!("Allow until {reference} closes"), &mint(Press::op("allow_task")))]));
+            }
             if remember.is_some() {
                 shown.rows.push(Value::Array(vec![button("Allow & remember", &mint(Press::op("allow_remember")))]));
             }
@@ -675,7 +690,7 @@ impl ApprovalCards {
         // Any other button on the card (a choice, Back, Next, Send) ends a wait for words to it: the next message must not
         // answer a question the user has just answered, or left, with a button.
         self.0.armed.end_card(&key, if has_wizard && op != "send" { WaitEnded::Moved } else { WaitEnded::Ended });
-        if has_wizard && !["send", "allow", "allow_remember", "deny"].contains(&op) {
+        if has_wizard && !["send", "allow", "allow_remember", "allow_task", "deny"].contains(&op) {
             return self.step(&card, &p.press);
         }
         if ["toggle", "next", "back"].contains(&op) {
@@ -690,6 +705,7 @@ impl ApprovalCards {
         let answer = match op {
             "allow" | "deny" => json!({"approved": op == "allow"}),
             "allow_remember" => json!({"approved": true, "remember": true}),
+            "allow_task" => json!({"approved": true, "untilTaskCloses": true}),
             _ => {
                 let (questions, selection) = {
                     let s = card.lock().unwrap();
@@ -715,6 +731,7 @@ impl ApprovalCards {
             "deny" => "Denied.",
             "allow" => "Allowed.",
             "allow_remember" => "Allowed. PPM will approve this kind by itself from now on.",
+            "allow_task" => "Allowed until the task closes.",
             _ => "Answer sent.",
         }
         .into()
@@ -1235,6 +1252,31 @@ mod tests {
         fn answered(&self) -> Vec<(String, String, Value, String)> {
             self.control.answered.lock().unwrap().clone()
         }
+    }
+
+    fn pair_limit(id: &str, task: Option<Value>) -> Value {
+        let mut input = json!({"kind":"pair_limit","targetSessionId":"t1","targetTitle":"DR window","sent":20,"limit":20,"grant":20,"windowMinutes":60});
+        if let Some(task) = task {
+            input["task"] = task;
+        }
+        json!({"requestId": id, "tool": "ppm:session_collab", "input": input, "isQuestion": false})
+    }
+
+    #[tokio::test]
+    async fn a_pair_limit_card_linked_to_a_task_offers_allow_until_it_closes() {
+        let r = rig();
+        r.cards.shown("5", "s1", &pair_limit("r1", Some(json!({"id":"t-1","ref":"nxsys/464","title":"DR window 1"}))));
+        r.settle().await;
+        let buttons = r.sent_buttons(0);
+        assert_eq!(buttons.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Allow", "Deny", "Allow until nxsys/464 closes"]);
+        assert_eq!(r.press(&Rig::code(&buttons, "Allow until nxsys/464 closes")).await, "Allowed until the task closes.");
+        assert_eq!(r.answered(), [("s1".into(), "r1".into(), json!({"approved": true, "untilTaskCloses": true}), "telegram".into())]);
+        assert_eq!(r.press(&Rig::code(&buttons, "Allow")).await, "This button is no longer valid.", "one answer per card");
+
+        // No task linking the pair: Allow and Deny only.
+        r.cards.shown("5", "s1", &pair_limit("r2", None));
+        r.settle().await;
+        assert_eq!(r.sent_buttons(1).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Allow", "Deny"]);
     }
 
     #[tokio::test]
