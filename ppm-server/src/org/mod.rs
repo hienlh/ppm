@@ -86,6 +86,10 @@ fn label(v: &Value, max: usize, error: &str) -> Result<String, Failure> {
     }
     Ok(text)
 }
+/// An agent title as the chart stores it (one line, at most 60 characters); None when unusable.
+pub(crate) fn clean_title(text: &str) -> Option<String> {
+    label(&json!(text), 60, "").ok()
+}
 pub(crate) fn enabled(db: &Connection) -> Result<bool, Failure> {
     Ok(db.query_row("SELECT coalesce((SELECT json_extract(value,'$.enabled') FROM settings WHERE key='agent_org'),0)",[],|r|r.get(0))?)
 }
@@ -331,6 +335,8 @@ async fn delete_department(State(s): State<Server>, Path(id): Path<String>) -> R
 pub(crate) fn view_in_db(db: &Connection, s: &Server, project_filter: Option<&str>) -> Result<Value, Failure> {
     let on = enabled(db)?;
     let mut projects = Vec::new();
+    // Read only for when each child chat last did anything; a chart without it still draws.
+    let trace = if on { crate::session_trace::open(&s.home).ok() } else { None };
     if on {
         let mut query = db.prepare("SELECT k FROM (SELECT project_key AS k FROM manager_chats UNION SELECT project_key FROM org_members UNION SELECT project_key FROM org_departments WHERE archived_at IS NULL) LEFT JOIN projects p ON p.path=k ORDER BY coalesce(p.sort_order,2147483647),k")?;
         for path in query.query_map([], |r| r.get::<_, String>(0))? {
@@ -350,8 +356,8 @@ pub(crate) fn view_in_db(db: &Connection, s: &Server, project_filter: Option<&st
                 departments.push(row);
             }
             let (manager, members) = view::people(db, s, &key, &name)?;
-            let (children, counts) = view::children(db, s, &name, &manager, &members)?;
-            projects.push(json!({"name":name,"path":key,"departments":departments,"members":members,"manager":manager,"children":children,"childCounts":counts}));
+            let (children, counts, active) = view::children(db, s, &name, &manager, &members, trace.as_ref())?;
+            projects.push(json!({"name":name,"path":key,"departments":departments,"members":members,"manager":manager,"children":children,"childCounts":counts,"activeChildCounts":active}));
         }
     }
     Ok(json!({"enabled":on,"assistant":{"sessionId":crate::assistant::sessions::main_id(db)?},"projects":projects}))

@@ -19,6 +19,8 @@ struct TeamRow {
     state: String,
     depth: usize,
     child_chats: u64,
+    /// Of `child_chats`, those running, waiting on the user, scheduled or active this week; None when the chart did not say.
+    child_chats_in_use: Option<u64>,
     schedules: u64,
     current_task: Option<(String, String)>,
     department_name: Option<String>,
@@ -170,6 +172,7 @@ fn project_rows(project: &Value) -> Vec<TeamRow> {
             state: info["state"].as_str().unwrap_or("idle").to_owned(),
             depth,
             child_chats: project["childCounts"][sid].as_u64().unwrap_or(0),
+            child_chats_in_use: project["activeChildCounts"][sid].as_u64(),
             schedules: info["schedules"].as_u64().unwrap_or(0),
             current_task,
             department_name: dept_name(member.and_then(|m| m["departmentId"].as_str())),
@@ -280,7 +283,12 @@ fn row_lines(row: &TeamRow, n: usize, full: bool, rules: u64) -> Vec<String> {
     }
     facts.push(format!("{rules} rule line{}", if rules == 1 { "" } else { "s" }));
     if row.child_chats > 0 {
-        facts.push(format!("{} chat{} it started", row.child_chats, if row.child_chats == 1 { "" } else { "s" }));
+        // Chats it started are one-off work, never agents: say so, and how many are still in use.
+        let started = format!("{} chat{} it started", row.child_chats, if row.child_chats == 1 { "" } else { "s" });
+        facts.push(match row.child_chats_in_use {
+            Some(in_use) => format!("{started}, {in_use} in use (chats, not agents)"),
+            None => started,
+        });
     }
     lines.push(format!("{pad}{}", facts.join(" · ")));
     if full {
