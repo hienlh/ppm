@@ -917,6 +917,24 @@ pub(crate) async fn read_one_shot(
     }
 }
 
+/// Writes a python test fake standing in for the Claude CLI, makes it executable and runs it once before any test times
+/// it. macOS assesses every new executable on its first run, one file at a time across the machine: measured on the
+/// release Mac, a fresh script's first start took 220-390 ms and a second start of the same file 35 ms. A fake spawned
+/// fresh inside a sub-second deadline therefore raced every other test writing a fake at the same moment, and lost.
+/// The warm-up run passes `--ppm-warm-up` only, which the line put after the shebang answers by exiting before the
+/// fake's own code runs (so it logs no start and reads no stdin).
+#[cfg(all(test, unix))]
+pub(crate) fn write_python_fake(path: &Path, source: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let (shebang, body) = source.split_once('\n').expect("a fake starts with its shebang line");
+    assert!(shebang.starts_with("#!") && shebang.contains("python3"), "a python fake: {shebang}");
+    let guard = "import sys as _ppm_sys\nif _ppm_sys.argv[1:] == [\"--ppm-warm-up\"]: _ppm_sys.exit(0)\n";
+    std::fs::write(path, format!("{shebang}\n{guard}{body}")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let warm = std::process::Command::new(path).arg("--ppm-warm-up").stdin(std::process::Stdio::null()).status().unwrap();
+    assert!(warm.success(), "the fake's warm-up run failed: {warm}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1067,7 +1085,7 @@ for line in sys.stdin:
     async fn initialize_gives_up_on_a_cli_that_never_answers_or_floods_and_scrubs_its_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        write_python_fake(&cli, r#"#!/usr/bin/env python3
 import json, sys
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1089,9 +1107,7 @@ for line in sys.stdin:
     elif mode == "secret":
         error = "Invalid key sk-ant-api03-" + "A" * 40 + "\nAuthorization: Bearer abcdefghijklmnopqrstu\n" + "y" * 1000
         send({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": error}})
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let start = |mode: &str| (Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap(), json!({"subtype":"initialize","mode":mode}));
 
         for mode in ["silent", "wrong-id"] {
@@ -1134,7 +1150,7 @@ for line in sys.stdin:
     async fn initialize_does_not_count_a_running_startup_hook_until_its_allowance_is_used_up() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        write_python_fake(&cli, r#"#!/usr/bin/env python3
 import json, sys, time
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1169,9 +1185,7 @@ for line in sys.stdin:
         hook("hook_started", "SessionStart", "h1")
     elif mode == "other-hook":
         hook("hook_started", "PreToolUse", "h2")
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let start = |mode: &str| (Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap(), json!({"subtype":"initialize","mode":mode}));
         let limit = Duration::from_millis(700);
 
@@ -1232,15 +1246,13 @@ for line in sys.stdin:
     async fn initialize_out_of_time_stops_at_the_next_frame_even_with_frames_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        std::fs::write(&cli, r#"#!/usr/bin/env python3
+        write_python_fake(&cli, r#"#!/usr/bin/env python3
 import sys
 sys.stdout.write('{"type":"system","subtype":"x"}\n' * 1001)
 sys.stdout.flush()
 for line in sys.stdin:
     pass
-"#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         let mut conn = Connection::spawn(&cli, dir.path(), &CliLogin::default(), &[]).unwrap();
         // 1001 × 32 bytes fits in the pipe, so every read below is ready at once.
         tokio::time::sleep(Duration::from_secs(1)).await;
