@@ -769,17 +769,22 @@ async fn cap_blocks(s: &Server, accounts: &[&Value]) -> Vec<Option<usage_caps::C
         })
     };
     let first = read(records.clone()).await.unwrap_or_else(|_| vec![None; records.len()]);
-    let mut again = false;
-    for (a, b) in records.iter().zip(&first) {
-        let id = a["id"].as_str().unwrap_or_default();
-        if b.as_ref().is_some_and(|b| usage_caps::reread_due("codex", id, b)) {
-            super::codex_usage_cache::refresh(s, id).await;
-            again = true;
-        }
-    }
-    if !again {
+    let due: Vec<String> = records
+        .iter()
+        .zip(&first)
+        .filter(|(_, b)| b.as_ref().is_some_and(usage_caps::reread_wanted))
+        .map(|(a, _)| a["id"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    if due.is_empty() {
         return first;
     }
+    // Side by side; an account another turn is re-reading right now is waited for, not read twice.
+    futures_util::future::join_all(due.iter().map(|id| {
+        usage_caps::reread_once("codex", id, async move {
+            super::codex_usage_cache::refresh(s, id).await;
+        })
+    }))
+    .await;
     read(records.clone()).await.unwrap_or(first)
 }
 /// TS `dailyGuardError`: the refusal of a turn on a live chat whose account opted into pacing and is over its cap.

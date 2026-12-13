@@ -110,9 +110,10 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
 pub(super) async fn pick_for(s: Server, fable: bool) -> Result<Value, api::Failure> {
     Ok(choose(s, true, Vec::new(), fable).await?.0["data"].clone())
 }
-/// The strategy's pick among the accounts not in `exclude`, consumed like `pick`: null when none is left.
-pub(super) async fn pick_excluding(s: Server, exclude: Vec<String>) -> Result<Value, api::Failure> {
-    Ok(choose(s, true, exclude, false).await?.0["data"].clone())
+/// The strategy's pick among the accounts not in `exclude`, consumed like `pick`: null when none is left. `fable`: the
+/// turn runs on a Fable model, so each account's Fable cap counts too.
+pub(super) async fn pick_excluding(s: Server, exclude: Vec<String>, fable: bool) -> Result<Value, api::Failure> {
+    Ok(choose(s, true, exclude, fable).await?.0["data"].clone())
 }
 
 async fn verify(token: &str) -> Value {

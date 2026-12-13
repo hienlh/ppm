@@ -152,13 +152,14 @@ fn with_caps(mut row: Value, a: &Value, key: &str) -> Value {
     }
     row
 }
-/// The caps a backup row carries, applied onto `a` when they are valid; anything else leaves `a` as it was.
+/// The caps a backup row carries, applied onto `a` one window at a time: a value this account cannot take (a Fable cap
+/// on a Codex row, 150) is skipped and the others still restored.
 fn restore_caps(a: &mut Value, caps: &Value, fable_allowed: bool) {
-    if caps.is_object() {
-        let mut copy = a.clone();
-        if super::usage_caps::apply_patch(&mut copy, caps, fable_allowed).is_ok() {
-            *a = copy;
-        }
+    let Some(map) = caps.as_object() else { return };
+    for (k, v) in map {
+        let mut one = serde_json::Map::new();
+        one.insert(k.clone(), v.clone());
+        let _ = super::usage_caps::apply_patch(a, &Value::Object(one), fable_allowed);
     }
 }
 async fn refresh_selected(s: &Server, ids: Value) -> Result<(), api::Failure> {

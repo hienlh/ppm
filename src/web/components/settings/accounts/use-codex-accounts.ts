@@ -219,10 +219,11 @@ export function useCodexAccounts(onDone: () => void) {
       setToggling((prev) => { const n = new Set(prev); n.delete(id); return n; });
     }
   };
-  /** Throws with the server's message, which the caps dialog shows. */
+  /** Throws with the server's message, which the caps dialog shows. The reload after it is not the save's
+   *  outcome, so a failed reload does not turn a saved change into an error. */
   const saveCaps = async (id: string, caps: UsageCaps) => {
     await api.patch(`/api/codex-accounts/${id}`, { usageCaps: caps });
-    await load();
+    void load();
   };
   const changeStrategy = async (s: Strategy) => { setStrategy(s); try { await api.put("/api/codex-accounts/strategy", { strategy: s }); } catch { /* revert on reload */ } };
 

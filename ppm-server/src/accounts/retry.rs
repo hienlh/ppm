@@ -332,8 +332,9 @@ pub(crate) async fn switch(
     exclude: Vec<String>,
     current: String,
     reason: &'static str,
+    fable: bool,
 ) -> Result<Option<(String, String, Value)>, api::Failure> {
-    let picked = super::claude_accounts::pick_excluding(s.clone(), exclude).await?;
+    let picked = super::claude_accounts::pick_excluding(s.clone(), exclude, fable).await?;
     let Some(id) = picked["id"].as_str().filter(|id| *id != current).map(str::to_owned) else {
         return Ok(None);
     };

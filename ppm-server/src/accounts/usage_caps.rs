@@ -13,7 +13,8 @@
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// One sweep interval: how long a turn started now runs before PPM would see its effect.
 const LOOK_AHEAD_MIN: f64 = 5.0;
@@ -24,6 +25,9 @@ const RATE_MIN_GAP_MS: i64 = 2 * 60_000;
 /// With no rate, a reading older than this is padded by `FLAT_MARGIN` points.
 const FLAT_MARGIN_AFTER_MIN: f64 = 10.0;
 const FLAT_MARGIN: f64 = 3.0;
+/// A rate is not carried over a reading older than this: past it (reads failing, a 429 cooldown) the flat margin
+/// applies instead, so a busy hour cannot project an idle account over its cap for ever.
+const RATE_MAX_AGE_MIN: f64 = 30.0;
 /// A reset time this close to another names the same window.
 const SAME_WINDOW_MS: i64 = 90_000;
 /// How often one account may be re-read because it sits near its cap.
@@ -215,9 +219,9 @@ fn window_block(w: Window, cap: u8, newest: &Sample, history: &[Sample], now_ms:
     let cap_f = f64::from(cap);
     let r = rate(w, newest, history);
     let projected = match r {
-        Some(r) => used + r * (age_min + LOOK_AHEAD_MIN),
-        None if age_min > FLAT_MARGIN_AFTER_MIN => used + FLAT_MARGIN,
-        None => used,
+        Some(r) if age_min <= RATE_MAX_AGE_MIN => used + r * (age_min + LOOK_AHEAD_MIN),
+        _ if age_min > FLAT_MARGIN_AFTER_MIN => used + FLAT_MARGIN,
+        _ => used,
     };
     // Whole percent, as the bars show it: 94.6 % reads as 95 and is at a 95 cap.
     let reached = used.round() >= cap_f;
@@ -228,7 +232,8 @@ fn window_block(w: Window, cap: u8, newest: &Sample, history: &[Sample], now_ms:
 }
 
 /// What holds the account back, if anything: of the windows over their cap, the one that resets last (the account
-/// is free only once every one of them is). The Fable window counts only for a Fable turn.
+/// is free only once every one of them is), a window whose reading has reached its cap named before one that is only
+/// projected to. The Fable window counts only for a Fable turn.
 pub(crate) fn verdict(caps: &Caps, newest: Option<&Sample>, history: &[Sample], now_ms: i64, fable_turn: bool) -> Option<CapBlock> {
     let newest = newest?;
     if !caps.any() {
@@ -238,7 +243,7 @@ pub(crate) fn verdict(caps: &Caps, newest: Option<&Sample>, history: &[Sample], 
     windows
         .iter()
         .filter_map(|w| window_block(*w, caps.get(*w), newest, history, now_ms))
-        .max_by_key(|b| b.resets_ms.unwrap_or(i64::MAX))
+        .max_by_key(|b| (!b.early, b.resets_ms.unwrap_or(i64::MAX)))
 }
 
 /// "back 21:40" / "back Mon 07:00", in the server's local time.
@@ -265,9 +270,21 @@ pub(crate) fn describe(label: &str, b: &CapBlock, now_ms: i64) -> String {
 
 /// The refusal when no account of `provider` is under its caps. Its first line is the turn-stop bar's headline.
 pub(crate) fn refusal_message(provider: &str, blocked: &[(String, CapBlock)], now_ms: i64) -> String {
-    let lines: Vec<String> = blocked.iter().map(|(label, b)| describe(label, b, now_ms)).collect();
-    format!("Every {provider} account is at its usage cap.\n{}. Raise a cap in Settings → Accounts, or wait.", lines.join("; "))
+    refusal_text(provider, blocked, now_ms, true)
 }
+
+/// `every`: the capped accounts are all there are. Otherwise the rest are paused or signed out, and the headline says
+/// so rather than claim every account is capped.
+fn refusal_text(provider: &str, blocked: &[(String, CapBlock)], now_ms: i64, every: bool) -> String {
+    let lines: Vec<String> = blocked.iter().map(|(label, b)| describe(label, b, now_ms)).collect();
+    let head = if every {
+        format!("Every {provider} account is at its usage cap.")
+    } else {
+        format!("No {provider} account can take this turn: {} {PARTIAL_HEAD}", if blocked.len() == 1 { "one is at its usage cap and" } else { "some are at their usage cap and" })
+    };
+    format!("{head}\n{}. Raise a cap in Settings → Accounts, or wait.", lines.join("; "))
+}
+const PARTIAL_HEAD: &str = "the others are paused or signed out.";
 
 /// The status a refused turn carries: the chat shows `error_accounts_capped` for it.
 pub(crate) const REFUSAL_STATUS: axum::http::StatusCode = axum::http::StatusCode::CONFLICT;
@@ -277,8 +294,13 @@ pub(crate) fn refusal(provider: &str, blocked: &[(String, CapBlock)], now_ms: i6
     crate::api::Failure(REFUSAL_STATUS, refusal_message(provider, blocked, now_ms))
 }
 
+/// `refusal` when some accounts are capped and the others cannot serve for another reason (`every` false).
+pub(crate) fn refusal_of(provider: &str, blocked: &[(String, CapBlock)], now_ms: i64, every: bool) -> crate::api::Failure {
+    crate::api::Failure(REFUSAL_STATUS, refusal_text(provider, blocked, now_ms, every))
+}
+
 pub(crate) fn is_refusal(f: &crate::api::Failure) -> bool {
-    f.0 == REFUSAL_STATUS && f.1.contains("account is at its usage cap.")
+    f.0 == REFUSAL_STATUS && (f.1.contains("account is at its usage cap.") || f.1.contains(PARTIAL_HEAD))
 }
 
 fn block_json(b: &CapBlock, label: &str, now_ms: i64) -> Value {
@@ -378,66 +400,83 @@ pub(crate) fn label_of(record: &Value) -> String {
 
 // ---- Re-reading an account near its cap --------------------------------------------------------------------------
 
-static REREAD: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(Default::default);
+/// Per account: when it was last re-read near its cap. The lock is held for the read, so a second turn wanting the
+/// same account waits for that read and then decides on its answer rather than on the old reading.
+type RereadSlot = Arc<tokio::sync::Mutex<Option<std::time::Instant>>>;
+static REREAD: LazyLock<Mutex<HashMap<String, RereadSlot>>> = LazyLock::new(Default::default);
 
-/// Whether `block` came from the projection on a reading old enough to be worth refreshing, and the account has not
-/// been re-read in the last minute. Claims the slot when it answers true.
-pub(crate) fn reread_due(provider: &str, id: &str, block: &CapBlock) -> bool {
-    if !block.early || block.age_min * 60_000.0 < REREAD_AFTER_MS as f64 {
+/// Whether `block` came from the projection on a reading old enough that a fresh one could change the answer.
+pub(crate) fn reread_wanted(block: &CapBlock) -> bool {
+    block.early && block.age_min * 60_000.0 >= REREAD_AFTER_MS as f64
+}
+
+/// Runs `read` for this account unless it was re-read in the last minute; a caller arriving while a read runs waits
+/// for it. True when this call read.
+pub(crate) async fn reread_once(provider: &str, id: &str, read: impl Future<Output = ()>) -> bool {
+    let slot = REREAD.lock().unwrap().entry(format!("{provider}/{id}")).or_default().clone();
+    let mut last = slot.lock().await;
+    if last.is_some_and(|at| at.elapsed() < REREAD_GAP) {
         return false;
     }
-    let mut map = REREAD.lock().unwrap();
-    let key = format!("{provider}/{id}");
-    if map.get(&key).is_some_and(|at| at.elapsed() < REREAD_GAP) {
-        return false;
-    }
-    map.insert(key, std::time::Instant::now());
+    read.await;
+    *last = Some(std::time::Instant::now());
     true
 }
 
-/// Re-reads every Claude account that is held back only by a projection on an old reading, so the pick that follows
-/// decides on fresh numbers. A token cooling down after a 429 is not asked.
-pub(crate) async fn reread_claude_near_line(s: &crate::Server, fable_turn: bool) {
+/// Re-reads, side by side, the Claude accounts held back only by a projection on an old reading, so the pick that
+/// follows decides on fresh numbers. Nothing is read when `session` is on an account no cap holds back: that chat
+/// stays where it is and no pick depends on the others. A token cooling down after a 429 is not asked.
+pub(crate) async fn reread_claude_near_line(s: &crate::Server, session: &str, fable_turn: bool) {
     let now = chrono::Utc::now().timestamp_millis();
+    let session = session.to_owned();
     let due = crate::api::db(s.clone(), move |db| {
-        let mut due = Vec::new();
-        for a in super::store::all(db, "claude")? {
-            if a["status"] == "disabled" || a["reauthRequired"] == true {
-                continue;
-            }
-            let id = a["id"].as_str().unwrap_or_default().to_owned();
-            if let Some(b) = block_for(db, "claude", &a, now, fable_turn) {
-                if reread_due("claude", &id, &b) {
-                    due.push(id);
-                }
-            }
+        use rusqlite::OptionalExtension;
+        let rows = super::store::all(db, "claude")?;
+        let bound: Option<String> = db
+            .query_row("SELECT account FROM managed_session_accounts WHERE provider='claude' AND session=?1", [&session], |r| r.get(0))
+            .optional()?;
+        let blocks: Vec<(String, Option<CapBlock>)> = rows
+            .iter()
+            .filter(|a| a["status"] != "disabled" && a["reauthRequired"] != true)
+            .map(|a| (a["id"].as_str().unwrap_or_default().to_owned(), block_for(db, "claude", a, now, fable_turn)))
+            .collect();
+        if bound.as_ref().is_some_and(|id| blocks.iter().any(|(b, block)| b == id && block.is_none())) {
+            return Ok(Vec::new());
         }
-        Ok(due)
+        Ok(blocks.into_iter().filter(|(_, b)| b.as_ref().is_some_and(reread_wanted)).map(|(id, _)| id).collect::<Vec<_>>())
     })
     .await
     .unwrap_or_default();
-    for id in due {
-        if let Some(token) = super::claude_usage::access_token(s.clone(), id.clone()).await {
-            if super::claude_usage::cooling_down(&token).is_some() {
-                continue;
+    futures_util::future::join_all(due.into_iter().map(|id| async move {
+        reread_once("claude", &id, async {
+            if let Some(token) = super::claude_usage::access_token(s.clone(), id.clone()).await {
+                if super::claude_usage::cooling_down(&token).is_some() {
+                    return;
+                }
             }
-        }
-        let _ = super::claude_usage::sample(s.clone(), id).await;
-    }
+            let _ = super::claude_usage::sample(s.clone(), id.clone()).await;
+        })
+        .await
+    }))
+    .await;
 }
 
-/// The Claude accounts that could serve but for their caps, labelled, for a refusal. Empty when caps are not why.
-pub(crate) fn claude_capped(db: &Connection, now_ms: i64, fable_turn: bool) -> Result<Vec<(String, CapBlock)>, crate::api::Failure> {
+/// The Claude accounts that could serve but for their caps, labelled, for a refusal (empty when caps are not why),
+/// and whether they are every account still switched on and signed in.
+pub(crate) fn claude_capped(db: &Connection, now_ms: i64, fable_turn: bool) -> Result<(Vec<(String, CapBlock)>, bool), crate::api::Failure> {
     let mut out = Vec::new();
+    let mut usable = 0;
     for a in super::store::all(db, "claude")? {
         if a["status"] == "disabled" || a["reauthRequired"] == true {
             continue;
         }
+        usable += 1;
         if let Some(b) = block_for(db, "claude", &a, now_ms, fable_turn) {
             out.push((label_of(&a), b));
         }
     }
-    Ok(out)
+    let every = out.len() == usable;
+    Ok((out, every))
 }
 
 #[cfg(test)]
@@ -573,15 +612,57 @@ mod tests {
     }
 
     #[test]
-    fn a_reread_is_claimed_once_a_minute_and_only_for_an_early_block_on_an_old_reading() {
+    fn a_reread_is_wanted_only_for_an_early_block_on_an_old_reading() {
         let mut b = CapBlock { window: Window::Weekly, cap: 95, used: 91.0, projected: 96.0, rate: Some(0.6), age_min: 4.0, resets_ms: None, early: true };
-        assert!(reread_due("claude", "reread-test", &b));
-        assert!(!reread_due("claude", "reread-test", &b), "claimed");
+        assert!(reread_wanted(&b));
         b.age_min = 0.5;
-        assert!(!reread_due("claude", "reread-test-2", &b), "fresh");
+        assert!(!reread_wanted(&b), "fresh");
         b.age_min = 4.0;
         b.early = false;
-        assert!(!reread_due("claude", "reread-test-3", &b), "reading itself is over: re-reading cannot help");
+        assert!(!reread_wanted(&b), "the reading itself is over: re-reading cannot help");
+    }
+
+    /// Two turns wanting the same account at once: one reads, the other waits for that read and does not read again.
+    #[tokio::test]
+    async fn concurrent_rereads_of_one_account_share_the_read() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = |reads: Arc<std::sync::atomic::AtomicUsize>| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (a, b) = tokio::join!(reread_once("claude", "share-test", read(reads.clone())), reread_once("claude", "share-test", read(reads.clone())));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(a != b, "exactly one of them read");
+        assert!(!reread_once("claude", "share-test", read(reads.clone())).await, "read a moment ago");
+    }
+
+    #[test]
+    fn an_old_reading_does_not_carry_its_rate_for_ever() {
+        let history = [s(91, 0.1, 0.40)];
+        let newest = s(96, 0.1, 0.50);
+        // 2 points a minute, read 2 hours ago: carried over, that is 500 % ; capped, it is the flat margin.
+        let b = verdict(&caps(100, 95), Some(&newest), &history, 216 * MIN, false);
+        assert!(b.is_none(), "{b:?}");
+    }
+
+    #[test]
+    fn a_reached_cap_is_named_before_one_only_projected() {
+        let mut newest = s(100, 0.99, 0.90);
+        newest.session = Some(Bucket { util: 0.99, resets_ms: Some(200 * MIN) });
+        newest.weekly = Some(Bucket { util: 0.94, resets_ms: Some(5_000 * MIN) });
+        let before = Sample { at_ms: 91 * MIN, session: Some(Bucket { util: 0.5, resets_ms: Some(200 * MIN) }), weekly: Some(Bucket { util: 0.88, resets_ms: Some(5_000 * MIN) }), fable: None };
+        let weekly_alone = verdict(&caps(100, 95), Some(&newest), &[before.clone()], 104 * MIN, false).unwrap();
+        assert!(weekly_alone.early, "the weekly window is only projected over its cap");
+        let b = verdict(&caps(95, 95), Some(&newest), &[before], 104 * MIN, false).unwrap();
+        assert_eq!((b.window, b.early), (Window::Session, false));
+    }
+
+    #[test]
+    fn a_partial_refusal_does_not_claim_every_account() {
+        let b = verdict(&caps(100, 95), Some(&s(100, 0.1, 0.96)), &[], 100 * MIN, false).unwrap();
+        let f = refusal_of("Claude", &[("Lan".into(), b)], 100 * MIN, false);
+        assert!(is_refusal(&f));
+        assert!(f.1.starts_with("No Claude account can take this turn: one is at its usage cap and the others are paused or signed out.\nLan:"), "{}", f.1);
     }
 
     #[test]

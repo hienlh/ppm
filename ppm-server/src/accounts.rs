@@ -412,7 +412,7 @@ pub(crate) async fn session_login_for(
     let fable = usage_caps::is_fable_model(model);
     // An account held back only by a projection on an old reading is read again before anything is decided.
     if provider == "claude" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
-        usage_caps::reread_claude_near_line(&s, fable).await;
+        usage_caps::reread_claude_near_line(&s, &session, fable).await;
     }
     let key = session.clone();
     let home = s.home.clone();
@@ -493,11 +493,11 @@ pub(crate) async fn session_login_for(
                 None if provider == "claude" => { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
                     // Nothing left to pick: when caps are why, the refusal names them, and nothing goes over them.
                     let now = chrono::Utc::now().timestamp_millis();
-                    let capped = api::db(s.clone(), move |db| usage_caps::claude_capped(db, now, fable)).await?;
+                    let (capped, every) = api::db(s.clone(), move |db| usage_caps::claude_capped(db, now, fable)).await?;
                     if capped.is_empty() {
                         return Err(api::bad("No account is available."));
                     }
-                    return Err(usage_caps::refusal("Claude", &capped, now));
+                    return Err(usage_caps::refusal_of("Claude", &capped, now, every));
                 }
                 None => return Err(api::bad("No account is available.")),
             }
@@ -633,7 +633,7 @@ fn claude_utilization(db: &rusqlite::Connection, id: &str) -> Result<(f64, f64),
 /// no Claude account set up (the CLI's own sign-in answers).
 pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) -> Result<Option<(String, String)>, PickRefusal> {
     let home = s.home.clone();
-    usage_caps::reread_claude_near_line(&s, false).await;
+    usage_caps::reread_claude_near_line(&s, "", false).await;
     let picked = api::db(s.clone(), move |db| {
         let rows = store::all(db, "claude")?;
         let now = chrono::Utc::now().timestamp();
@@ -662,9 +662,9 @@ pub(crate) async fn claude_one_shot_pick(s: Server, explicit: Option<String>) ->
         }
         usable.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         if usable.is_empty() {
-            let capped = usage_caps::claude_capped(db, now * 1000, false)?;
+            let (capped, every) = usage_caps::claude_capped(db, now * 1000, false)?;
             if !capped.is_empty() {
-                return Ok(Err(PickRefusal::new("NO_ACCOUNT", usage_caps::refusal_message("Claude", &capped, now * 1000))));
+                return Ok(Err(PickRefusal::new("NO_ACCOUNT", usage_caps::refusal_of("Claude", &capped, now * 1000, every).1)));
             }
         }
         Ok(usable.into_iter().next().map(|(_, _, _, id)| Some(id))

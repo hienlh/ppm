@@ -6146,6 +6146,8 @@ impl Turn {
             Err(e) if crate::accounts::usage_caps::is_refusal(&e)=>{let session=self.id.clone();return self.refuse_capped(e.1,session).await;}
             Err(e)=>return Err(io::Error::other(e.1)),
         };
+        // A retry on another account honours its Fable cap too when this turn runs on Fable.
+        let fable_turn=crate::accounts::usage_caps::is_fable_model(Some(effective_model.as_str()));
         if let Some((account_id,_))=account.as_ref().filter(|_|opened_run){
             // A new stream picks its account as the reference's does, and its trace says so: routing, the token check, the account.
             let lookup=account_id.clone();
@@ -6904,7 +6906,7 @@ impl Turn {
                             use crate::accounts::retry::{self,Failure};
                             // Another account takes the turn at once: the same message is sent again on it.
                             macro_rules! switch_to {($exclude:expr,$reason:expr)=>{
-                                if let Some((next,token,event))=retry::switch(self.server.clone(),self.id.clone(),$exclude,id.clone(),$reason).await.map_err(|e|io::Error::other(e.1))?{
+                                if let Some((next,token,event))=retry::switch(self.server.clone(),self.id.clone(),$exclude,id.clone(),$reason,fable_turn).await.map_err(|e|io::Error::other(e.1))?{
                                     login.token=Some(token.clone());account=Some((next,token));
                                     self.emit(event);retry_at=Some(tokio::time::Instant::now());true
                                 }else{false}
