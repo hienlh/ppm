@@ -8,7 +8,7 @@ import type { HTMLAttributes } from "react";
 import { ChevronUp, FolderTree, MessageSquare } from "@/lib/icons";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
-import { groupReports, type OrgNode, type OrgTreeModel } from "@/lib/org/org-tree";
+import { chatsPillText, groupReports, type OrgNode, type OrgTreeModel } from "@/lib/org/org-tree";
 import { OrgNodeCard } from "./org-node-card";
 import "./org-chart-tree.css";
 
@@ -30,12 +30,12 @@ const PILL = cn(
   "inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-full border border-dashed border-border bg-panel px-2.5 text-[11px] text-text-3 hover:bg-surface-hover hover:text-text-2",
 );
 
-function ChatsPill({ owner, count, needs, open, onToggle }: { owner: string; count: number; needs: boolean; open: boolean; onToggle: () => void }) {
+function ChatsPill({ owner, label, needs, open, onToggle }: { owner: string; label: string; needs: boolean; open: boolean; onToggle: () => void }) {
   return (
     <li>
       <button type="button" data-org-chats-pill={owner} aria-expanded={open} onClick={onToggle} className={PILL}>
         {open ? <ChevronUp aria-hidden className="size-3" /> : <MessageSquare aria-hidden className="size-3" />}
-        {open ? "Hide chats" : `${count} chat${count === 1 ? "" : "s"}`}
+        {open ? "Hide chats" : label}
         {needs && !open && <span className="size-[7px] rounded-full bg-error" />}
       </button>
     </li>
@@ -68,7 +68,7 @@ function Item({ node, ...p }: TreeProps & { node: OrgNode }) {
             <li><span data-org-more-chats="" className="inline-flex h-[22px] items-center whitespace-nowrap rounded-full border border-dashed border-border px-2 text-[10.5px] text-text-3">+{node.moreChats} more</span></li>
           )}
           {chatCount > 0 && (
-            <ChatsPill owner={node.id} count={chatCount} needs={node.chats.some((c) => c.state === "needs")} open={open} onToggle={() => p.onToggleChats(node.id)} />
+            <ChatsPill owner={node.id} label={chatsPillText(node)} needs={node.chats.some((c) => c.state === "needs")} open={open} onToggle={() => p.onToggleChats(node.id)} />
           )}
         </ul>
       )}

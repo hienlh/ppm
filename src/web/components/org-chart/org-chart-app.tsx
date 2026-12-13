@@ -14,6 +14,9 @@ import { api } from "@/lib/api-client";
 import { orgErrorText } from "@/lib/org/org-api";
 import { buildOrgTree, countTree, projectChips } from "@/lib/org/org-tree";
 import { useOrgFeed, useOrgStore } from "@/stores/org-store";
+import { useOrgLayoutStore } from "@/stores/org-layout-store";
+import { defaultExpanded, resolveOrgLayout } from "@/lib/org/org-layout";
+import { OrgTreeOutline } from "./org-tree-outline";
 import { OrgAddAgentDialog } from "./org-add-agent-dialog";
 import { OrgChartToolbar } from "./org-chart-toolbar";
 import type { OrgDialog } from "./org-dialog-types";
@@ -93,6 +96,21 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
     [view, full, effectiveProject, showArchived],
   );
   const agentIds = useMemo(() => new Set(view?.projects.flatMap((p) => p.members.map((m) => m.sessionId)) ?? []), [view]);
+  const layoutPref = useOrgLayoutStore((s) => s.pref);
+  const setLayoutPref = useOrgLayoutStore((s) => s.setPref);
+  const layoutView = shown ? resolveOrgLayout(layoutPref, shown, phone) : phone ? "vertical" : "horizontal";
+  // Which rows of the vertical tree are open: the default set until the reader folds or unfolds one.
+  const [expandedFor, setExpandedFor] = useState<{ key: string; ids: ReadonlySet<string> } | null>(null);
+  const expandKey = `${effectiveProject ?? "*"}|${showArchived}`;
+  const expanded = useMemo(
+    () => (expandedFor?.key === expandKey ? expandedFor.ids : shown ? defaultExpanded(shown) : new Set<string>()),
+    [expandedFor, expandKey, shown],
+  );
+  const toggleExpanded = (id: string) => {
+    const next = new Set(expanded);
+    if (!next.delete(id)) next.add(id);
+    setExpandedFor({ key: expandKey, ids: next });
+  };
   const reparent = useOrgReparent(shown);
   const selected = selectedId && shown ? shown.nodes.get(selectedId) ?? null : null;
 
@@ -128,10 +146,27 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
         </Notice>
       );
     }
-    if (phone) {
+    if (layoutView === "levels") {
       return (
         <OrgPhoneLevels model={shown} path={path} onPath={setPath} openChats={openChats} onToggleChats={toggleChats}
           onDetail={setSelectedId} onDialog={setDialog} actions={actions} />
+      );
+    }
+    if (layoutView === "vertical") {
+      const outline = (
+        <OrgTreeOutline model={shown} expanded={expanded} onToggleExpanded={toggleExpanded} selectedId={selectedId}
+          onSelect={setSelectedId} onDialog={setDialog} />
+      );
+      if (phone) return outline;
+      return (
+        <div className="flex min-h-0 flex-1 border-t border-border">
+          {outline}
+          {selected && (
+            <aside data-org-panel="" className="w-[340px] shrink-0 overflow-y-auto border-l border-border bg-bg p-3.5">
+              <OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={setDialog} onSelect={setSelectedId} onViewMergedRules={viewMergedRules} />
+            </aside>
+          )}
+        </div>
       );
     }
     return (
@@ -168,6 +203,9 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
           showArchived={showArchived}
           onShowArchived={setShowArchived}
           counts={countTree(shown)}
+          layoutPref={layoutPref}
+          layoutView={layoutView}
+          onLayout={setLayoutPref}
           onAdd={() => setDialog({ kind: "add", project: effectiveProject ?? undefined })}
           onDepartments={() => setDialog({ kind: "departments", project: effectiveProject ?? view.projects[0]?.name ?? "" })}
         />

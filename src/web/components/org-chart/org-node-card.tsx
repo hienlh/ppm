@@ -5,7 +5,7 @@
  */
 import { CalendarClock, ListTodo } from "@/lib/icons";
 import { cn } from "@/lib/utils";
-import type { OrgNode } from "@/lib/org/org-tree";
+import { nodeCountsText, type OrgNode } from "@/lib/org/org-tree";
 import { OrgAvatar, StateLine } from "./org-node-parts";
 import type { NodeDragProps } from "./org-tree-view";
 
@@ -23,6 +23,7 @@ export function OrgNodeCard({ node, selected, onSelect, dragProps, className }: 
 }) {
   const chat = node.kind === "chat";
   const needs = nodeNeeds(node);
+  const counts = nodeCountsText(node);
   // `draggable` sits on a wrapper, not on the button: Firefox does not start a drag from a button.
   const { className: dropClass, ...wrapper } = dragProps ?? {};
   return (
@@ -64,6 +65,13 @@ export function OrgNodeCard({ node, selected, onSelect, dragProps, className }: 
           </span>
         )}
       </span>
+      {counts && (
+        <span data-org-counts={node.id} className="flex items-center gap-1 border-t border-dashed border-border pt-1.5 text-[10.5px] text-text-3">
+          <span className={cn(node.reports.length > 0 && "font-semibold text-accent-2")}>{counts.split(" · ")[0]}</span>
+          <span aria-hidden>·</span>
+          <span>{counts.split(" · ")[1]}</span>
+        </span>
+      )}
       {needs > 0 && (
         <span
           data-org-needs={needs}

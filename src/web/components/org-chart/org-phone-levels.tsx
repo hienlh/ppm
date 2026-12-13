@@ -9,7 +9,7 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { ICON_BUTTON, PRIMARY_BUTTON, TEXT_BUTTON } from "@/components/schedules/schedules-ui";
 import { ascend, descend, hasLevelBelow, levelAt } from "@/lib/org/org-levels";
-import type { OrgNode, OrgTreeModel } from "@/lib/org/org-tree";
+import { chatsPillText, type OrgNode, type OrgTreeModel } from "@/lib/org/org-tree";
 import type { OrgDialog } from "./org-dialog-types";
 import { nodeNeeds } from "./org-node-card";
 import { KindBadge, OrgAvatar, StateLine } from "./org-node-parts";
@@ -30,7 +30,7 @@ function Row({ node, onGo, onDetail }: { node: OrgNode; onGo: () => void; onDeta
           <span className="mt-1 flex min-w-0 items-center gap-2">
             <StateLine node={node} />
             {node.schedules > 0 && <span className="inline-flex items-center gap-0.5 text-[10.5px] text-text-3"><CalendarClock aria-hidden className="size-3" />{node.schedules}</span>}
-            {node.kind !== "chat" && chatCount > 0 && <span className="inline-flex items-center gap-0.5 text-[10.5px] text-text-3"><MessageSquare aria-hidden className="size-3" />{chatCount}</span>}
+            {node.kind !== "chat" && chatCount > 0 && <span className="inline-flex items-center gap-0.5 text-[10.5px] text-text-3" title="Chats in use"><MessageSquare aria-hidden className="size-3" />{node.activeChats}</span>}
           </span>
         </span>
         {needs > 0 && <span aria-label={`${needs} waiting on you`} className="grid h-[17px] min-w-[17px] place-items-center rounded-full bg-error px-1 text-[10px] font-bold text-white">{needs}</span>}
@@ -101,7 +101,7 @@ export function OrgPhoneLevels({ model, path, onPath, openChats, onToggleChats, 
       </section>
 
       <div className="flex items-center gap-2">
-        <h3 className="text-[10.5px] font-semibold uppercase tracking-wider text-text-3">Reports · {total}</h3>
+        <h3 className="text-[10.5px] font-semibold uppercase tracking-wider text-text-3">{current.kind === "assistant" ? "Reports" : "Agents"} · {total}</h3>
       </div>
 
       {total === 0 && chatCount === 0 && <p className="py-6 text-center text-xs text-text-3">Nothing reports to {current.name} yet.</p>}
@@ -116,7 +116,7 @@ export function OrgPhoneLevels({ model, path, onPath, openChats, onToggleChats, 
           <button type="button" data-org-chats-pill={current.id} aria-expanded={chatsOpen} onClick={() => onToggleChats(current.id)}
             className={cn(TEXT_BUTTON, "mt-1 self-start border-dashed text-text-2")}>
             {chatsOpen ? <ChevronUp /> : <MessageSquare />}
-            {chatsOpen ? "Hide chats" : `${chatCount} chat${chatCount === 1 ? "" : "s"}`}
+            {chatsOpen ? "Hide chats" : chatsPillText(current)}
             {!chatsOpen && current.chats.some((c) => c.state === "needs") && <span className="size-[7px] rounded-full bg-error" />}
           </button>
         )}
