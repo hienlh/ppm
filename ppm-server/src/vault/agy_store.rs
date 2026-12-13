@@ -1,24 +1,31 @@
-//! Post-turn scrub of Antigravity's own store (ppm/92).
+//! Post-turn scrub of Antigravity's own store (ppm/92, ppm/129).
 //!
-//! An agy conversation lives in two places under a store root (`<root>/brain` is a brain dir):
+//! An agy conversation lives in three places under a store root (`<root>/brain` is a brain dir):
 //! - `<root>/brain/<id>/.system_generated/logs/transcript.jsonl`, `transcript_full.jsonl` and their
 //!   `chunks/*/*.jsonl` copies: rewritten line by line like a Claude transcript (`redactor.rs`).
 //! - `<root>/conversations/<id>.db`: SQLite (WAL) whose rows hold protobuf blobs (`steps.step_payload`,
-//!   `gen_metadata.data`, …). Scrubbed here, through SQLite's own locking (agy may hold it open), never
-//!   by renaming a copy over it: an open SQLite connection keeps writing to the old inode and its WAL
-//!   would no longer match the new file.
+//!   `gen_metadata.data`, …).
+//! - `<root>/conversation_summaries.db`: per-store SQLite (`conversation_summaries` table plus the
+//!   standalone FTS5 search index `conversations_fts` with `title`, `user_body`, `agent_body`, …).
+//!
+//! Both databases are scrubbed here through SQLite's own locking (agy may hold them open), never
+//! by renaming a copy over them: an open SQLite connection keeps writing to the old inode and its WAL
+//! would no longer match the new file.
 //!
 //! A protobuf blob keeps its length: each non-whitespace byte of a match becomes a byte of
 //! `[vault:<name>]` (then `#`), and only bytes inside a length-delimited payload that does not itself
 //! parse as a message (a string, bytes, packed numbers) may change. No length prefix moves, so the blob
-//! stays valid without its schema; a match that touches framing is left alone and reported. Then the
+//! stays valid without its schema; a match that touches framing is left alone and reported. Standalone
+//! FTS5 virtual tables (`conversations_fts`) have their indexed text columns updated through FTS5 and
+//! then `INSERT INTO <fts>(<fts>) VALUES('optimize')` merges away old index segments. Then the
 //! database is vacuumed (old copies agy left in free pages) and its WAL truncated, and the raw bytes of
-//! the file and its WAL are scanned again. See docs/deviations.md → "Antigravity store scrub".
+//! the file and its WAL/journal are scanned again. See docs/deviations.md → "Antigravity store scrub".
 use super::redactor::{compile_items, mentions, rewrite_strings, RedactItem, RedactOutcome};
 use regex::bytes::Regex as BytesRegex;
 use rusqlite::{types::Value as SqlValue, Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -58,6 +65,7 @@ pub fn agy_store_files(conversation_id: &str, brain_dirs: &[PathBuf]) -> Vec<Pat
         }
         if let Some(root) = brain.parent() {
             push_file(&mut out, root.join("conversations").join(format!("{conversation_id}.db")));
+            push_file(&mut out, root.join("conversation_summaries.db"));
         }
     }
     out
@@ -120,14 +128,16 @@ fn file_mentions(path: &Path, items: &[ByteItem]) -> io::Result<bool> {
     }
 }
 
-fn wal_path(path: &Path) -> PathBuf {
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
-    s.push("-wal");
+    s.push(suffix);
     PathBuf::from(s)
 }
 
 fn store_mentions(path: &Path, items: &[ByteItem]) -> io::Result<bool> {
-    Ok(file_mentions(path, items)? || file_mentions(&wal_path(path), items)?)
+    Ok(file_mentions(path, items)?
+        || file_mentions(&sidecar_path(path, "-wal"), items)?
+        || file_mentions(&sidecar_path(path, "-journal"), items)?)
 }
 
 fn varint(b: &[u8]) -> Option<(u64, usize)> {
@@ -258,21 +268,290 @@ fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+fn split_sql_word(s: &str) -> Option<(&str, &str)> {
+    let end = s
+        .char_indices()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    (end > 0).then(|| (&s[..end], &s[end..]))
+}
+
+fn take_sql_ident(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    let first = s.chars().next()?;
+    match first {
+        '"' | '`' | '\'' => {
+            let mut out = String::new();
+            let mut chars = s[first.len_utf8()..].char_indices().peekable();
+            while let Some((i, c)) = chars.next() {
+                if c == first {
+                    if let Some(&(_, next)) = chars.peek() {
+                        if next == first {
+                            chars.next();
+                            out.push(first);
+                            continue;
+                        }
+                    }
+                    return Some((out, &s[first.len_utf8() + i + c.len_utf8()..]));
+                }
+                out.push(c);
+            }
+            None
+        }
+        '[' => {
+            let close = s[1..].find(']')?;
+            Some((s[1..1 + close].to_owned(), &s[2 + close..]))
+        }
+        _ => {
+            let end = s
+                .char_indices()
+                .find(|&(_, c)| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '=' | '.'))
+                .map(|(i, _)| i)
+                .unwrap_or(s.len());
+            (end > 0).then(|| (s[..end].to_owned(), &s[end..]))
+        }
+    }
+}
+
+fn extract_paren_body(s: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if q == '[' {
+                if c == ']' {
+                    quote = None;
+                }
+            } else if c == q {
+                if chars.peek().is_some_and(|&(_, next)| next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' | '[' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_sql_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if q == '[' {
+                if c == ']' {
+                    quote = None;
+                }
+            } else if c == q {
+                if chars.peek().is_some_and(|&(_, next)| next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' | '[' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn find_unquoted_eq(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if q == '[' {
+                if c == ']' {
+                    quote = None;
+                }
+            } else if c == q {
+                if chars.peek().is_some_and(|&(_, next)| next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' | '[' => quote = Some(c),
+            '=' => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses a standalone `CREATE VIRTUAL TABLE ... USING fts5(...)` DDL, returning the lowercase
+/// names of any `UNINDEXED` columns. Returns `None` for non-FTS5 virtual tables and for
+/// contentless / external-content FTS5 tables (`content=...`), which cannot be `UPDATE`d directly.
+fn parse_fts5_unindexed(sql: &str) -> Option<HashSet<String>> {
+    let mut rest = sql.trim_start();
+    for kw in ["CREATE", "VIRTUAL", "TABLE"] {
+        let (tok, after) = split_sql_word(rest)?;
+        if !tok.eq_ignore_ascii_case(kw) {
+            return None;
+        }
+        rest = after.trim_start();
+    }
+    if let Some((tok, after)) = split_sql_word(rest) {
+        if tok.eq_ignore_ascii_case("IF") {
+            let (t2, a2) = split_sql_word(after.trim_start())?;
+            let (t3, a3) = split_sql_word(a2.trim_start())?;
+            if t2.eq_ignore_ascii_case("NOT") && t3.eq_ignore_ascii_case("EXISTS") {
+                rest = a3.trim_start();
+            }
+        }
+    }
+    let (_, after_name) = take_sql_ident(rest)?;
+    rest = after_name.trim_start();
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let (_, after_tbl) = take_sql_ident(after_dot.trim_start())?;
+        rest = after_tbl.trim_start();
+    }
+    let (using_kw, after_using) = split_sql_word(rest)?;
+    if !using_kw.eq_ignore_ascii_case("USING") {
+        return None;
+    }
+    let (module, after_mod) = split_sql_word(after_using.trim_start())?;
+    if !module.eq_ignore_ascii_case("fts5") {
+        return None;
+    }
+    let open = after_mod.trim_start().strip_prefix('(')?;
+    let body = extract_paren_body(open)?;
+
+    let mut unindexed = HashSet::new();
+    for raw_arg in split_sql_args(body) {
+        let arg = raw_arg.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if let Some(eq) = find_unquoted_eq(arg) {
+            let key_raw = arg[..eq].trim();
+            let key = take_sql_ident(key_raw)
+                .map(|(k, _)| k)
+                .unwrap_or_else(|| key_raw.to_owned());
+            if key.eq_ignore_ascii_case("content") {
+                return None;
+            }
+            continue;
+        }
+        let Some((col, tail)) = take_sql_ident(arg) else {
+            continue;
+        };
+        if tail.split_whitespace().any(|w| w.eq_ignore_ascii_case("UNINDEXED")) {
+            unindexed.insert(col.to_ascii_lowercase());
+        }
+    }
+    Some(unindexed)
+}
+
+fn scrub_fts5_table(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    unindexed: &HashSet<String>,
+    items: &[RedactItem],
+    rows: &mut usize,
+    left: &mut usize,
+) -> rusqlite::Result<()> {
+    let t = quote_ident(table);
+    let cols: Vec<String> = tx
+        .prepare("SELECT name FROM pragma_table_info(?1)")?
+        .query_map([table], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?
+        .into_iter()
+        .filter(|c| !unindexed.contains(&c.to_ascii_lowercase()))
+        .collect();
+    if cols.is_empty() {
+        return Ok(());
+    }
+    let quoted_cols: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
+    let ids: Vec<i64> = tx
+        .prepare(&format!("SELECT rowid FROM {t}"))?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let select_sql = format!("SELECT {} FROM {t} WHERE rowid=?1", quoted_cols.join(", "));
+    let mut select_stmt = tx.prepare(&select_sql)?;
+    for id in ids {
+        let values: Vec<SqlValue> = select_stmt.query_row([id], |r| {
+            (0..cols.len()).map(|i| r.get(i)).collect()
+        })?;
+        let mut set_clauses = Vec::new();
+        let mut params = Vec::new();
+        for (qcol, val) in quoted_cols.iter().zip(values) {
+            if let SqlValue::Text(s) = val {
+                let (out, l) = scrub_text(&s, items);
+                *left += usize::from(l);
+                if let Some(new_s) = out {
+                    params.push(SqlValue::Text(new_s));
+                    set_clauses.push(format!("{qcol}=?{}", params.len()));
+                }
+            }
+        }
+        if !set_clauses.is_empty() {
+            params.push(SqlValue::Integer(id));
+            let update_sql = format!(
+                "UPDATE {t} SET {} WHERE rowid=?{}",
+                set_clauses.join(", "),
+                params.len()
+            );
+            tx.execute(&update_sql, rusqlite::params_from_iter(params))?;
+            *rows += 1;
+        }
+    }
+    Ok(())
+}
+
 struct Scrubbed {
     rows: usize,
     left: usize,
     wal_busy: bool,
 }
 
-fn scrub_rows(path: &Path, items: &[RedactItem], bytes: &[ByteItem]) -> rusqlite::Result<Scrubbed> {
+fn scrub_rows(
+    path: &Path,
+    items: &[RedactItem],
+    bytes: &[ByteItem],
+    busy_timeout: Duration,
+) -> rusqlite::Result<Scrubbed> {
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(Duration::from_secs(2))?;
+    conn.busy_timeout(busy_timeout)?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     let mut rows = 0;
     let mut left = 0;
+    let mut fts5_tables: Vec<String> = Vec::new();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let tables: Vec<(String, String)> = tx
         .prepare("SELECT name, coalesce(sql,'') FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'")?
@@ -280,15 +559,21 @@ fn scrub_rows(path: &Path, items: &[RedactItem], bytes: &[ByteItem]) -> rusqlite
         .collect::<Result<_, _>>()?;
     let virtual_tables: Vec<String> = tables
         .iter()
-        .filter(|(_, sql)| sql.to_ascii_uppercase().starts_with("CREATE VIRTUAL"))
+        .filter(|(_, sql)| sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL"))
         .map(|(n, _)| format!("{n}_"))
         .collect();
     for (table, sql) in &tables {
-        let upper = sql.to_ascii_uppercase();
-        // A virtual table, its shadow tables and a WITHOUT ROWID table are not rewritten here; whatever
-        // they hold is still seen by the raw scan afterwards and reported.
-        if upper.starts_with("CREATE VIRTUAL")
-            || upper.contains("WITHOUT ROWID")
+        let upper = sql.trim_start().to_ascii_uppercase();
+        if upper.starts_with("CREATE VIRTUAL") {
+            if let Some(unindexed) = parse_fts5_unindexed(sql) {
+                scrub_fts5_table(&tx, table, &unindexed, items, &mut rows, &mut left)?;
+                fts5_tables.push(table.clone());
+            }
+            continue;
+        }
+        // Shadow tables of virtual tables and WITHOUT ROWID tables are not rewritten directly;
+        // whatever they hold is still seen by the raw scan afterwards and reported.
+        if upper.contains("WITHOUT ROWID")
             || virtual_tables.iter().any(|v| table.starts_with(v.as_str()))
         {
             continue;
@@ -326,8 +611,13 @@ fn scrub_rows(path: &Path, items: &[RedactItem], bytes: &[ByteItem]) -> rusqlite
             }
         }
     }
+    // Merge FTS5 segments so deleted terms are purged from *_data / *_idx before VACUUM.
+    for table in &fts5_tables {
+        let t = quote_ident(table);
+        tx.execute(&format!("INSERT INTO {t}({t}) VALUES('optimize')"), [])?;
+    }
     tx.commit()?;
-    // Old copies of a row (agy rewrites a step as it streams) sit in free pages and freeblocks.
+    // Old copies of a row (agy rewrites a step as it streams) and old FTS5 segments sit in free pages and freeblocks.
     conn.execute_batch("VACUUM")?;
     let wal_busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))? != 0;
     Ok(Scrubbed { rows, left, wal_busy })
@@ -337,10 +627,18 @@ fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(f, _) if matches!(f.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
 }
 
-/// Scrubs one `conversations/<id>.db`. `Clean` when neither the file nor its WAL holds a value;
-/// `Busy` when agy held a lock (the redactor tries again); `Incomplete` when a value is still in the
-/// file's bytes afterwards.
+/// Scrubs one Antigravity SQLite database (`conversations/<id>.db` or `conversation_summaries.db`).
+/// `Clean` when neither the file nor its WAL/journal holds a value; `Busy` when agy held a lock
+/// (the redactor tries again); `Incomplete` when a value is still in the file's bytes afterwards.
 pub fn scrub_conversation_db(path: &Path, values: &[(String, String)]) -> RedactOutcome {
+    scrub_conversation_db_with_timeout(path, values, Duration::from_secs(2))
+}
+
+pub(super) fn scrub_conversation_db_with_timeout(
+    path: &Path,
+    values: &[(String, String)],
+    busy_timeout: Duration,
+) -> RedactOutcome {
     let items = compile_items(values);
     if items.is_empty() {
         return RedactOutcome::Clean;
@@ -360,7 +658,7 @@ pub fn scrub_conversation_db(path: &Path, values: &[(String, String)]) -> Redact
         Ok(true) => {}
         Err(_) => return RedactOutcome::Busy,
     }
-    let scrubbed = match scrub_rows(path, &items, &bytes) {
+    let scrubbed = match scrub_rows(path, &items, &bytes, busy_timeout) {
         Ok(s) => s,
         Err(e) if is_busy(&e) => return RedactOutcome::Busy,
         Err(e) => {
@@ -385,9 +683,15 @@ mod tests {
 
     const CANARY: &str = "AGY-CANARY-7f3a91c2";
     const NAME: &str = "Agy canary";
+    const TOKEN_CANARY: &str = "AGYUNBROKENSECRET998877";
+    const TOKEN_NAME: &str = "Agy token";
 
     fn vals() -> Vec<(String, String)> {
         vec![(NAME.into(), CANARY.into())]
+    }
+
+    fn both_vals() -> Vec<(String, String)> {
+        vec![(NAME.into(), CANARY.into()), (TOKEN_NAME.into(), TOKEN_CANARY.into())]
     }
 
     // A minimal protobuf writer for the fixtures.
@@ -579,6 +883,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id = "11111111-2222-4333-8444-555555555555";
         let (db, _agy) = fake_store(dir.path(), id);
+        let summaries = dir.path().join("conversation_summaries.db");
+        let _sum = seed_summaries_db(&summaries, id, "WAL");
         let files = agy_store_files(id, &[dir.path().join("brain"), dir.path().join("missing").join("brain")]);
         let logs = dir.path().join("brain").join(id).join(".system_generated").join("logs");
         assert_eq!(
@@ -587,7 +893,8 @@ mod tests {
                 logs.join("transcript.jsonl"),
                 logs.join("transcript_full.jsonl"),
                 logs.join("chunks").join("transcript").join("00000000.jsonl"),
-                db
+                db,
+                summaries
             ]
         );
         assert!(agy_store_files("../etc", &[dir.path().join("brain")]).is_empty());
@@ -643,24 +950,28 @@ mod tests {
     }
 
     /// A fake agy turn: the vault value is noted for the chat, the turn ends, and the redactor's own
-    /// schedule (settle, stability check, retries) scrubs every store file.
+    /// schedule (settle, stability check, retries) scrubs every store file including conversation_summaries.db.
     #[tokio::test]
     async fn a_fake_agy_turn_leaves_no_canary_in_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let id = "11111111-2222-4333-8444-555555555555";
         let (db, agy) = fake_store(dir.path(), id);
+        let summaries = dir.path().join("conversation_summaries.db");
+        let agy_sum = seed_summaries_db(&summaries, id, "WAL");
         let brain_dirs = vec![dir.path().join("brain")];
         let redactor = TranscriptRedactor::default();
-        redactor.note("ppm-chat-1", &vals());
+        redactor.note("ppm-chat-1", &both_vals());
         let (conv, dirs) = (id.to_owned(), brain_dirs.clone());
         redactor.schedule_turn_ended("ppm-chat-1".into(), move || agy_store_files(&conv, &dirs));
 
         let files = agy_store_files(id, &brain_dirs);
-        assert_eq!(files.len(), 4);
+        assert_eq!(files.len(), 5);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let jsonl_clean = files[..3].iter().all(|f| !fs::read_to_string(f).unwrap().contains(CANARY));
-            if jsonl_clean && !raw_store_holds(&db) {
+            let sum_clean = !raw_db_and_sidecars_contain_ci(&summaries, CANARY)
+                && !raw_db_and_sidecars_contain_ci(&summaries, TOKEN_CANARY);
+            if jsonl_clean && !raw_store_holds(&db) && sum_clean {
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "the store was not scrubbed in time");
@@ -671,6 +982,246 @@ mod tests {
         }
         let check: String = agy.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
         assert_eq!(check, "ok");
+        let sum_check: String = agy_sum.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(sum_check, "ok");
+        agy_sum
+            .execute("INSERT INTO conversations_fts(conversations_fts) VALUES('integrity-check')", [])
+            .expect("FTS5 integrity-check passes after scheduled turn scrub");
+    }
+
+    #[test]
+    fn parse_fts5_unindexed_distinguishes_standalone_unindexed_and_external_tables() {
+        let agy_sql = "CREATE VIRTUAL TABLE conversations_fts USING fts5(\n\
+            \tconversation_id UNINDEXED,\n\
+            \tuser_step_byte_offsets UNINDEXED,\n\
+            \ttitle,\n\
+            \tuser_body,\n\
+            \tagent_body,\n\
+            \ttokenize = 'unicode61 remove_diacritics 2',\n\
+            \tprefix = '1 2 3'\n\
+        )";
+        let unindexed = parse_fts5_unindexed(agy_sql).expect("standalone fts5");
+        assert!(unindexed.contains("conversation_id"));
+        assert!(unindexed.contains("user_step_byte_offsets"));
+        assert!(!unindexed.contains("title"));
+        assert!(!unindexed.contains("user_body"));
+        assert!(!unindexed.contains("agent_body"));
+
+        let quoted = r#"CREATE VIRTUAL TABLE "my fts" USING FTS5("id col" UNINDEXED, `body`, tokenize='ascii')"#;
+        let q = parse_fts5_unindexed(quoted).expect("quoted fts5");
+        assert!(q.contains("id col"));
+        assert!(!q.contains("body"));
+
+        assert!(parse_fts5_unindexed("CREATE VIRTUAL TABLE x USING fts5(body, content='')").is_none());
+        assert!(parse_fts5_unindexed("CREATE VIRTUAL TABLE x USING fts5(body, content='docs')").is_none());
+        assert!(parse_fts5_unindexed("CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)").is_none());
+        assert!(parse_fts5_unindexed("CREATE TABLE regular(id INTEGER PRIMARY KEY, body TEXT)").is_none());
+    }
+
+    fn summaries_schema(conn: &Connection, journal_mode: &str) {
+        conn.execute_batch(&format!(
+            "PRAGMA auto_vacuum=INCREMENTAL;
+             PRAGMA journal_mode={journal_mode};
+             CREATE TABLE `conversation_summaries` (
+                 `conversation_id` text,
+                 `title` text NOT NULL DEFAULT \"\",
+                 `preview` text NOT NULL DEFAULT \"\",
+                 `step_count` integer NOT NULL DEFAULT 0,
+                 `last_modified_time` datetime NOT NULL DEFAULT '2026-12-13T00:00:00Z',
+                 `workspace_uris` text NOT NULL DEFAULT '[]',
+                 `raw_summary` blob,
+                 PRIMARY KEY (`conversation_id`)
+             );
+             CREATE TABLE conversation_parents (
+                 conversation_id TEXT PRIMARY KEY,
+                 parent_id TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE VIRTUAL TABLE conversations_fts USING fts5(
+                 conversation_id UNINDEXED,
+                 chunk_index UNINDEXED,
+                 chunk_first_step UNINDEXED,
+                 chunk_last_step UNINDEXED,
+                 last_modified_time UNINDEXED,
+                 step_count UNINDEXED,
+                 last_step_created_at UNINDEXED,
+                 archived UNINDEXED,
+                 user_step_byte_offsets UNINDEXED,
+                 agent_step_byte_offsets UNINDEXED,
+                 title,
+                 workspace,
+                 project,
+                 user_body,
+                 agent_body,
+                 tokenize = 'unicode61 remove_diacritics 2',
+                 prefix = '1 2 3'
+             );
+             CREATE TABLE search_schema_version (version INTEGER PRIMARY KEY);"
+        ))
+        .unwrap();
+    }
+
+    fn seed_summaries_db(path: &Path, id: &str, journal_mode: &str) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        summaries_schema(&conn, journal_mode);
+        // Multiple filler transactions create several FTS5 segments.
+        for i in 0..4 {
+            conn.execute(
+                "INSERT INTO conversations_fts(conversation_id, chunk_index, title, workspace, project, user_body, agent_body)
+                 VALUES (?1, 0, ?2, '/ws', 'ppm', ?3, ?4)",
+                rusqlite::params![format!("other-{i}"), format!("Filler {i}"), format!("pad {} {}", i, "x".repeat(2000)), format!("reply {i}")],
+            )
+            .unwrap();
+        }
+        // An earlier big row holding TOKEN_CANARY that agy overwrote without secure_delete leaves
+        // bytes on a freelist page AND in an old FTS5 segment.
+        conn.execute(
+            "INSERT INTO conversations_fts(conversation_id, chunk_index, title, workspace, project, user_body, agent_body)
+             VALUES ('stale-conv', 0, 'Old title', '/ws', 'ppm', ?1, 'done')",
+            [format!("stale {TOKEN_CANARY} {}", "z".repeat(8000))],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversations_fts SET user_body='overwritten' WHERE conversation_id='stale-conv'",
+            [],
+        )
+        .unwrap();
+        // Live row holding both canaries across title, user_body and agent_body, plus UNINDEXED blob offsets.
+        conn.execute(
+            "INSERT INTO conversations_fts(
+                 conversation_id, chunk_index, chunk_first_step, chunk_last_step,
+                 last_modified_time, step_count, last_step_created_at, archived,
+                 user_step_byte_offsets, agent_step_byte_offsets,
+                 title, workspace, project, user_body, agent_body
+             ) VALUES (?1, 0, 0, 2, 1765000000, 3, 1765000000, 0, ?2, ?3, ?4, '/ws', 'ppm', ?5, ?6)",
+            rusqlite::params![
+                id,
+                b"[[0,0]]".as_slice(),
+                b"[[1,12]]".as_slice(),
+                format!("Title with {CANARY} keptword"),
+                format!("User asks about {CANARY} and {TOKEN_CANARY} keptword"),
+                format!("Agent replies {TOKEN_CANARY} and {CANARY} keptword")
+            ],
+        )
+        .unwrap();
+        // Update once more so FTS5 has an extra segment with a delete tombstone too.
+        conn.execute(
+            "UPDATE conversations_fts SET agent_body=?1 WHERE conversation_id=?2",
+            rusqlite::params![format!("Agent final {TOKEN_CANARY} and {CANARY} keptword"), id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries(conversation_id, title, preview, raw_summary) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                id,
+                format!("Summary {CANARY}"),
+                format!("Preview {TOKEN_CANARY}"),
+                step_blob(CANARY)
+            ],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO conversation_parents VALUES (?1, 'parent-0')", [id]).unwrap();
+        conn.execute("INSERT INTO search_schema_version VALUES (3)", []).unwrap();
+        conn
+    }
+
+    fn raw_db_and_sidecars_contain_ci(path: &Path, needle: &str) -> bool {
+        let lower = needle.to_ascii_lowercase().into_bytes();
+        let mut paths = vec![path.to_path_buf()];
+        for suffix in ["-wal", "-journal"] {
+            let mut s = path.as_os_str().to_owned();
+            s.push(suffix);
+            paths.push(PathBuf::from(s));
+        }
+        for p in paths {
+            let Ok(bytes) = fs::read(&p) else { continue };
+            let lowered: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+            if lowered.windows(lower.len()).any(|w| w == lower.as_slice()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn conversation_summaries_fts5_is_scrubbed_including_segments_and_free_pages() {
+        for mode in ["WAL", "DELETE"] {
+            let dir = tempfile::tempdir().unwrap();
+            let id = "11111111-2222-4333-8444-555555555555";
+            fs::create_dir_all(dir.path().join("brain")).unwrap();
+            let summaries = dir.path().join("conversation_summaries.db");
+            let agy = seed_summaries_db(&summaries, id, mode);
+
+            let files = agy_store_files(id, &[dir.path().join("brain")]);
+            assert!(
+                files.contains(&summaries),
+                "mode {mode}: agy_store_files must include conversation_summaries.db, got {files:?}"
+            );
+            assert!(raw_db_and_sidecars_contain_ci(&summaries, CANARY));
+            assert!(raw_db_and_sidecars_contain_ci(&summaries, TOKEN_CANARY));
+
+            assert_eq!(
+                scrub_conversation_db(&summaries, &both_vals()),
+                RedactOutcome::Changed,
+                "mode {mode}: scrub should succeed cleanly"
+            );
+            assert!(
+                !raw_db_and_sidecars_contain_ci(&summaries, CANARY),
+                "mode {mode}: raw bytes still contain CANARY"
+            );
+            assert!(
+                !raw_db_and_sidecars_contain_ci(&summaries, TOKEN_CANARY),
+                "mode {mode}: raw bytes still contain TOKEN_CANARY (old FTS5 segment or free page)"
+            );
+            assert_eq!(scrub_conversation_db(&summaries, &both_vals()), RedactOutcome::Clean);
+
+            // Open agy connection stays healthy: integrity_check, FTS5 integrity-check, FTS5 MATCH, writes.
+            let check: String = agy.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            assert_eq!(check, "ok", "mode {mode}");
+            agy.execute("INSERT INTO conversations_fts(conversations_fts) VALUES('integrity-check')", [])
+                .expect("FTS5 integrity-check passes");
+            let hits: i64 = agy
+                .query_row(
+                    "SELECT count(*) FROM conversations_fts WHERE conversations_fts MATCH ?1",
+                    [TOKEN_CANARY],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(hits, 0, "mode {mode}: FTS5 MATCH must not find scrubbed token");
+
+            let (conv_id, uoff, aoff, title, ubody, abody): (String, Vec<u8>, Vec<u8>, String, String, String) = agy
+                .query_row(
+                    "SELECT conversation_id, user_step_byte_offsets, agent_step_byte_offsets, title, user_body, agent_body
+                     FROM conversations_fts WHERE conversations_fts MATCH 'keptword'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .unwrap();
+            assert_eq!(conv_id, id);
+            assert_eq!(uoff, b"[[0,0]]");
+            assert_eq!(aoff, b"[[1,12]]");
+            assert_eq!(title, format!("Title with [vault:{NAME}] keptword"));
+            assert_eq!(ubody, format!("User asks about [vault:{NAME}] and [vault:{TOKEN_NAME}] keptword"));
+            assert_eq!(abody, format!("Agent final [vault:{TOKEN_NAME}] and [vault:{NAME}] keptword"));
+
+            let (stitle, spreview, sraw): (String, String, Vec<u8>) = agy
+                .query_row(
+                    "SELECT title, preview, raw_summary FROM conversation_summaries WHERE conversation_id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(stitle, format!("Summary [vault:{NAME}]"));
+            assert_eq!(spreview, format!("Preview [vault:{TOKEN_NAME}]"));
+            assert_eq!(sraw.len(), step_blob(CANARY).len());
+            decode(&sraw);
+
+            agy.execute(
+                "INSERT INTO conversations_fts(conversation_id, chunk_index, title, workspace, project, user_body, agent_body)
+                 VALUES ('after-scrub', 0, 'Fresh', '/ws', 'ppm', 'still writable', 'ok')",
+                [],
+            )
+            .unwrap();
+        }
     }
 
     /// Survey of a real store (read-only, never written): every blob of every conversation database

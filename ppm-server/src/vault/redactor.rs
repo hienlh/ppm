@@ -311,14 +311,30 @@ pub(crate) fn redact_jsonl_file_with_limit(
     }
 }
 
-/// One file of a provider's store: an Antigravity conversation database (`conversations/<id>.db`) is
-/// scrubbed through SQLite (`agy_store.rs`), anything else is a JSONL transcript.
-fn redact_store_file(path: &Path, values: &[(String, String)]) -> RedactOutcome {
-    if path.extension().and_then(|e| e.to_str()) == Some("db") {
-        super::agy_store::scrub_conversation_db(path, values)
+fn is_db_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("db")
+}
+
+/// One file of a provider's store: an Antigravity SQLite database (`conversations/<id>.db`,
+/// `conversation_summaries.db`) is scrubbed through SQLite (`agy_store.rs`), anything else is a
+/// JSONL transcript.
+fn redact_store_file_with(
+    path: &Path,
+    values: &[(String, String)],
+    scrub_db: impl Fn(&Path, &[(String, String)]) -> RedactOutcome,
+) -> RedactOutcome {
+    if is_db_file(path) {
+        scrub_db(path, values)
     } else {
         redact_jsonl_file(path, values)
     }
+}
+
+fn db_busy_warning(path: &Path, tries: usize) -> String {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("db");
+    format!(
+        "agy store {name}: still busy after {tries} tries; an issued vault value may remain in the file or its WAL"
+    )
 }
 
 #[derive(Clone)]
@@ -446,6 +462,82 @@ impl TranscriptRedactor {
         out
     }
 
+    /// One settle + retry pass over `collect_files`. Logs a `WARN` naming any `.db` file still
+    /// `Busy` (or changing) after all `max_tries` attempts (never including any secret value), and
+    /// returns the warning messages emitted.
+    async fn redact_pass<F, D>(
+        &self,
+        session_id: &str,
+        collect_files: &F,
+        settle: Duration,
+        stable: Duration,
+        max_tries: usize,
+        scrub_db: D,
+    ) -> Vec<String>
+    where
+        F: Fn() -> Vec<PathBuf> + Send + Sync,
+        D: Fn(&Path, &[(String, String)]) -> RedactOutcome + Send + Sync + Copy + 'static,
+    {
+        let mut warnings = Vec::new();
+        tokio::time::sleep(settle).await;
+        for attempt in 0..max_tries {
+            let values = self.values_for(session_id);
+            if values.is_empty() {
+                break;
+            }
+            let files = collect_files();
+            if files.is_empty() {
+                break;
+            }
+            let mut all_done = true;
+            let mut busy_dbs: Vec<PathBuf> = Vec::new();
+            for file in files {
+                if !file.exists() {
+                    continue;
+                }
+                let Ok(a) = fs::metadata(&file) else {
+                    continue;
+                };
+                tokio::time::sleep(stable).await;
+                let Ok(b) = fs::metadata(&file) else {
+                    continue;
+                };
+                if a.len() != b.len() || a.modified().ok() != b.modified().ok() {
+                    all_done = false;
+                    if is_db_file(&file) && !busy_dbs.contains(&file) {
+                        busy_dbs.push(file);
+                    }
+                    continue;
+                }
+                let vals = values.clone();
+                let f = file.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || redact_store_file_with(&f, &vals, scrub_db))
+                        .await
+                        .ok();
+                if res == Some(RedactOutcome::Busy) {
+                    all_done = false;
+                    if is_db_file(&file) && !busy_dbs.contains(&file) {
+                        busy_dbs.push(file);
+                    }
+                }
+            }
+            if all_done {
+                break;
+            }
+            if attempt + 1 == max_tries {
+                for db in busy_dbs {
+                    let msg = db_busy_warning(&db, max_tries);
+                    log_warn!("vault", "{msg}");
+                    warnings.push(msg);
+                }
+                break;
+            }
+            tokio::time::sleep(stable).await;
+        }
+        warnings
+    }
+
     /// Redacts the transcript files produced by `collect_files` after settling + stability check,
     /// matching TS `transcript-redactor.ts` (`SETTLE_MS=3000`, `STABLE_MS=1000`, `MAX_TRIES=8`).
     pub fn schedule_turn_ended<F>(&self, session_id: String, collect_files: F)
@@ -466,46 +558,16 @@ impl TranscriptRedactor {
         let me = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_millis(SETTLE_MS)).await;
-                for attempt in 0..MAX_TRIES {
-                    let values = me.values_for(&session_id);
-                    if values.is_empty() {
-                        break;
-                    }
-                    let files = collect_files();
-                    if files.is_empty() {
-                        break;
-                    }
-                    let mut all_done = true;
-                    for file in files {
-                        if !file.exists() {
-                            continue;
-                        }
-                        let Ok(a) = fs::metadata(&file) else {
-                            continue;
-                        };
-                        tokio::time::sleep(Duration::from_millis(STABLE_MS)).await;
-                        let Ok(b) = fs::metadata(&file) else {
-                            continue;
-                        };
-                        if a.len() != b.len() || a.modified().ok() != b.modified().ok() {
-                            all_done = false;
-                            continue;
-                        }
-                        let vals = values.clone();
-                        let f = file.clone();
-                        let res = tokio::task::spawn_blocking(move || redact_store_file(&f, &vals))
-                            .await
-                            .ok();
-                        if res == Some(RedactOutcome::Busy) {
-                            all_done = false;
-                        }
-                    }
-                    if all_done || attempt + 1 == MAX_TRIES {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(STABLE_MS)).await;
-                }
+                let _ = me
+                    .redact_pass(
+                        &session_id,
+                        &collect_files,
+                        Duration::from_millis(SETTLE_MS),
+                        Duration::from_millis(STABLE_MS),
+                        MAX_TRIES,
+                        super::agy_store::scrub_conversation_db,
+                    )
+                    .await;
                 let run_again = me.again.lock().unwrap().remove(&session_id);
                 if !run_again {
                     me.working.lock().unwrap().remove(&session_id);
@@ -656,5 +718,134 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".vault-"))
             .collect();
         assert!(temps.is_empty(), "leftover temp files: {temps:?}");
+    }
+
+    #[tokio::test]
+    async fn db_still_busy_after_max_tries_logs_warn_naming_file_without_secret() {
+        use rusqlite::Connection;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "AGY-BUSY-SECRET-9f8e7d6c";
+        let conv_db = dir.path().join("11111111-2222-4333-8444-555555555555.db");
+        let sum_db = dir.path().join("conversation_summaries.db");
+
+        // Create two real SQLite DBs containing the secret and lock both with BEGIN IMMEDIATE.
+        let c1 = Connection::open(&conv_db).unwrap();
+        c1.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE steps(idx INTEGER PRIMARY KEY, note TEXT);
+             INSERT INTO steps VALUES(1, 'leaked AGY-BUSY-SECRET-9f8e7d6c');
+             BEGIN IMMEDIATE;",
+        )
+        .unwrap();
+
+        let c2 = Connection::open(&sum_db).unwrap();
+        c2.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, title, user_body, agent_body);
+             INSERT INTO conversations_fts VALUES('c1', 'T', 'user AGY-BUSY-SECRET-9f8e7d6c', 'ok');
+             BEGIN IMMEDIATE;",
+        )
+        .unwrap();
+
+        let redactor = TranscriptRedactor::default();
+        redactor.note("s-busy", &[("Busy secret".into(), secret.into())]);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let files_list = vec![conv_db.clone(), sum_db.clone()];
+        let warnings = redactor
+            .redact_pass(
+                "s-busy",
+                &move || {
+                    calls_ref.fetch_add(1, AtomicOrdering::SeqCst);
+                    files_list.clone()
+                },
+                Duration::ZERO,
+                Duration::from_millis(5),
+                MAX_TRIES,
+                |p, v| super::super::agy_store::scrub_conversation_db_with_timeout(p, v, Duration::from_millis(10)),
+            )
+            .await;
+
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), MAX_TRIES, "must retry all {MAX_TRIES} attempts");
+        assert_eq!(warnings.len(), 2, "expected one WARN per still-busy .db: {warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("11111111-2222-4333-8444-555555555555.db")),
+            "must name conversation db: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("conversation_summaries.db")),
+            "must name summaries db: {warnings:?}"
+        );
+        for w in &warnings {
+            assert!(w.contains("8"), "must note 8 tries: {w}");
+            assert!(!w.contains(secret), "WARN must never leak secret: {w}");
+            assert!(!w.to_ascii_lowercase().contains(&secret.to_ascii_lowercase()), "WARN must never leak secret: {w}");
+        }
+
+        // Transient Busy: unlocked before the final try -> scrubs cleanly with 0 warnings.
+        c2.execute_batch("ROLLBACK").unwrap();
+        let c1_holder = Arc::new(Mutex::new(Some(c1)));
+        let c1_for_collect = c1_holder.clone();
+        let attempt_num = Arc::new(AtomicUsize::new(0));
+        let attempt_ref = attempt_num.clone();
+        let files_list2 = vec![conv_db.clone(), sum_db.clone()];
+        let warnings_transient = redactor
+            .redact_pass(
+                "s-busy",
+                &move || {
+                    let n = attempt_ref.fetch_add(1, AtomicOrdering::SeqCst);
+                    if n == 2 {
+                        if let Some(conn) = c1_for_collect.lock().unwrap().take() {
+                            conn.execute_batch("ROLLBACK").unwrap();
+                        }
+                    }
+                    files_list2.clone()
+                },
+                Duration::ZERO,
+                Duration::from_millis(5),
+                MAX_TRIES,
+                |p, v| super::super::agy_store::scrub_conversation_db_with_timeout(p, v, Duration::from_millis(10)),
+            )
+            .await;
+        assert!(warnings_transient.is_empty(), "transient busy must not warn: {warnings_transient:?}");
+        assert_eq!(attempt_num.load(AtomicOrdering::SeqCst), 3, "stops as soon as all files succeed");
+        assert_eq!(super::super::agy_store::scrub_conversation_db(&conv_db, &[("Busy secret".into(), secret.into())]), RedactOutcome::Clean);
+        assert_eq!(super::super::agy_store::scrub_conversation_db(&sum_db, &[("Busy secret".into(), secret.into())]), RedactOutcome::Clean);
+
+        // A WAL reader holding a read snapshot keeps wal_checkpoint(TRUNCATE) / VACUUM Busy
+        // across all 8 tries, which also logs a WARN naming the file without the secret.
+        let wal_db = dir.path().join("wal-reader-summaries.db");
+        let writer = Connection::open(&wal_db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, title, user_body, agent_body);
+                 INSERT INTO conversations_fts VALUES('c2', 'T', 'user AGY-BUSY-SECRET-9f8e7d6c', 'ok');",
+            )
+            .unwrap();
+        let reader = Connection::open(&wal_db).unwrap();
+        reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let _: i64 = reader.query_row("SELECT count(*) FROM conversations_fts", [], |r| r.get(0)).unwrap();
+
+        let wal_list = vec![wal_db.clone()];
+        let warnings_wal = redactor
+            .redact_pass(
+                "s-busy",
+                &move || wal_list.clone(),
+                Duration::ZERO,
+                Duration::from_millis(5),
+                MAX_TRIES,
+                |p, v| super::super::agy_store::scrub_conversation_db_with_timeout(p, v, Duration::from_millis(10)),
+            )
+            .await;
+        assert_eq!(warnings_wal.len(), 1, "expected WARN for WAL-reader busy db: {warnings_wal:?}");
+        assert!(warnings_wal[0].contains("wal-reader-summaries.db"), "{warnings_wal:?}");
+        assert!(!warnings_wal[0].contains(secret), "WARN must never leak secret: {warnings_wal:?}");
+        reader.execute_batch("ROLLBACK").unwrap();
+        drop(reader);
+        drop(writer);
     }
 }
