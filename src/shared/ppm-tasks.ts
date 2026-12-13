@@ -23,6 +23,8 @@ export const IMPORTANCES: readonly Importance[] = ["must", "should", "nice"];
 export * from "./ppm-tasks-history.ts";
 export * from "./ppm-tasks-config.ts";
 export * from "./ppm-tasks-snooze.ts";
+export * from "./ppm-tasks-timed.ts";
+import type { TaskDueAt, TaskMilestone, TaskMilestoneInput, TaskTimeInput } from "./ppm-tasks-timed.ts";
 
 /** Known task types. The column takes any string so the list can grow; writes are checked against this. */
 export const TASK_TYPES = ["task", "decision", "reply"] as const;
@@ -114,6 +116,10 @@ export interface Task {
   notes: string | null;
   /** `YYYY-MM-DD`. */
   dueDate: string | null;
+  /** The due time on its own zone's clock; absent from answers of an older server. */
+  dueAt?: TaskDueAt | null;
+  /** Times along the way, sorted by `atMs`; absent from answers of an older server. */
+  milestones?: TaskMilestone[];
   tags: string[];
   assigneeMemberId: string | null;
   waitingOnMemberId: string | null;
@@ -206,6 +212,10 @@ export interface TaskPatch {
   nextStep?: string | null;
   notes?: string | null;
   dueDate?: string | null;
+  /** Also sets `dueDate` to its local date unless the same write sets `dueDate`. */
+  dueAt?: TaskTimeInput | null;
+  /** Replaces the whole list (max 10); an unchanged milestone keeps its schedule. */
+  milestones?: TaskMilestoneInput[];
   tags?: string[];
   assigneeMemberId?: string | null;
   waitingOnMemberId?: string | null;

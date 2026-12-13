@@ -13,12 +13,16 @@ import { useSchedulesFeed, useSchedulesOverviewStore } from "@/stores/schedules-
 import { nextRunLabel } from "@/lib/schedules/schedules-view";
 import { scheduleAttention } from "../../../shared/schedule-attention";
 
-export function TaskRemindersCard({ taskId, className }: { taskId: string; className?: string }) {
+/**
+ * `exclude`: schedules shown elsewhere on the page, i.e. the wake-ups of the task's milestones, which the Milestones
+ * card lists under their own names.
+ */
+export function TaskRemindersCard({ taskId, exclude, className }: { taskId: string; exclude?: readonly number[]; className?: string }) {
   useSchedulesFeed();
   const list = useSchedulesOverviewStore((s) => s.list);
   const now = useSchedulesOverviewStore((s) => s.now);
   const actions = useScheduleActions();
-  const reminders = list.filter((s) => s.task_id === taskId);
+  const reminders = list.filter((s) => s.task_id === taskId && !exclude?.includes(s.id));
   if (reminders.length === 0) return null;
   return (
     <div data-task-reminders="" className={cn("flex flex-col gap-1.5", className)}>

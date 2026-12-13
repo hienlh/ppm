@@ -20,7 +20,8 @@ mod script_routes;
 pub(crate) mod secrets;
 pub(crate) mod session;
 pub(crate) mod store;
-mod task_reminder;
+pub(crate) mod task_milestones;
+pub(crate) mod task_reminder;
 pub(crate) mod view;
 
 use crate::{api, Server};

@@ -38,6 +38,7 @@ fn arg_name(field: &str) -> &str {
         "nextStep" => "next_step",
         "notes" => "notes",
         "dueDate" => "due_date",
+        "dueAt" => "due_at",
         "tags" => "tags",
         "assigneeMemberId" => "assignee",
         "waitingOnMemberId" => "waiting_on",

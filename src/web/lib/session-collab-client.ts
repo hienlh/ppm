@@ -12,6 +12,7 @@ import { openChatSession } from "./open-chat-session";
 import { openTurnRef } from "./open-turn-ref";
 import { isAssistantProject } from "../../shared/assistant-project";
 import type { SessionCollabAnswer, SessionLink, SessionLinkRelation } from "../../shared/session-collab";
+import type { SessionCollabPairLimits } from "../../shared/session-collab-settings";
 
 const MAX_DATE_MS = 8.64e15;
 const RELATIONS: ReadonlySet<string> = new Set<SessionLinkRelation>(["parent", "child", "messaged"]);
@@ -116,4 +117,14 @@ export function providerLabel(providerId: string | undefined): string {
   if (providerId === "claude") return "Claude";
   if (providerId === "codex") return "Codex";
   return providerId || "AI";
+}
+
+/** Settings → Session collaboration's list: the window, the global limit and every per-project and per-pair one. */
+export async function fetchPairLimits(signal?: AbortSignal): Promise<SessionCollabPairLimits> {
+  const body = await api.get<SessionCollabPairLimits>("/api/sessions-collab/pair-limits", signal ? { signal } : undefined);
+  return {
+    ...body,
+    projects: Array.isArray(body?.projects) ? body.projects : [],
+    pairs: Array.isArray(body?.pairs) ? body.pairs : [],
+  };
 }

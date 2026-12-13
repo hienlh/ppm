@@ -889,6 +889,7 @@ fn patch_from(
     if let Some(v) = a.get("due_date") {
         out.push(("dueDate".into(), v.clone()));
     }
+    out.extend(super::milestones::mcp_body_fields(a));
     if let Some(v) = a.get("tags") {
         out.push(("tags".into(), v.clone()));
     }

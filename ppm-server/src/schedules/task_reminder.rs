@@ -51,7 +51,7 @@ fn get_task(db: &Connection, id: &str) -> rusqlite::Result<Option<Task>> {
 }
 
 /// `taskProjectName`: the registered project the task store key belongs to, else its folder's name.
-fn project_name(db: &Connection, key: &str) -> String {
+pub(crate) fn project_name(db: &Connection, key: &str) -> String {
     let path: String = db
         .query_row("SELECT project_path FROM task_projects WHERE project_key=?", [key], |r| r.get(0))
         .optional()
@@ -159,7 +159,7 @@ pub async fn after_task_write(State(s): State<Server>, req: Request, next: Next)
 }
 
 /// `parseLocalMoment`: `2026-11-17T18:30` as its parts.
-fn parse_moment(v: &Value) -> Option<(i32, u32, u32, u32, u32)> {
+pub(crate) fn parse_moment(v: &Value) -> Option<(i32, u32, u32, u32, u32)> {
     let text = v.as_str()?.trim();
     let b = text.as_bytes();
     let digits = |r: std::ops::Range<usize>| b.get(r.clone()).filter(|d| d.iter().all(u8::is_ascii_digit)).and_then(|_| text[r].parse::<u32>().ok());
@@ -175,7 +175,7 @@ fn parse_moment(v: &Value) -> Option<(i32, u32, u32, u32, u32)> {
 }
 
 /// `localMomentText`: `2026-11-17T18:30` as the clock in `zone` reads `at`.
-fn moment_text(at: chrono::DateTime<chrono::Utc>, zone: &jiff::tz::TimeZone) -> String {
+pub(crate) fn moment_text(at: chrono::DateTime<chrono::Utc>, zone: &jiff::tz::TimeZone) -> String {
     let local = jiff::Timestamp::from_second(at.timestamp()).map(|t| t.to_zoned(zone.clone()).datetime());
     match local {
         Ok(d) => format!("{:04}-{:02}-{:02}T{:02}:{:02}", d.year(), d.month(), d.day(), d.hour(), d.minute()),
@@ -184,7 +184,7 @@ fn moment_text(at: chrono::DateTime<chrono::Utc>, zone: &jiff::tz::TimeZone) -> 
 }
 
 /// `localMomentToEpoch`: two passes of "what does the zone read at my guess".
-fn moment_to_epoch(m: (i32, u32, u32, u32, u32), zone: &jiff::tz::TimeZone) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn moment_to_epoch(m: (i32, u32, u32, u32, u32), zone: &jiff::tz::TimeZone) -> Option<chrono::DateTime<chrono::Utc>> {
     let wall = |(y, mo, d, h, mi): (i32, u32, u32, u32, u32)| chrono::NaiveDate::from_ymd_opt(y, mo, d).and_then(|d| d.and_hms_opt(h, mi, 0)).map(|t| t.and_utc().timestamp());
     let target = wall(m)?;
     let mut guess = target;

@@ -11,6 +11,7 @@ import { useState } from "react";
 import { ShieldAlert } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { answerCollabApproval, providerLabel } from "@/lib/session-collab-client";
+import { answerLabel, pairLimitCountText } from "@/lib/session-collab-card-text";
 import {
   sessionCollabAnswersFor, type SessionCollabAnswer, type SessionCollabApprovalInput,
 } from "../../../shared/session-collab";
@@ -35,11 +36,7 @@ export function lengthLabel(text: string): string {
   return `${chars.toLocaleString("en-US")} character${chars === 1 ? "" : "s"}${lines > 1 ? `, ${lines.toLocaleString("en-US")} lines` : ""}`;
 }
 
-export function answerLabel(input: SessionCollabApprovalInput, answer: SessionCollabAnswer): string {
-  if (answer === "deny") return "Deny";
-  if (answer === "allow_session") return "Allow for this session";
-  return input.kind === "pair_limit" ? `Allow ${input.grant} more` : "Allow once";
-}
+export { answerLabel } from "@/lib/session-collab-card-text";
 
 /** What creating a manager chat lets the Assistant do from then on, stated before the user allows it. */
 export const MANAGER_CREATE_CONSEQUENCE = "After this, PPM Assistant can message this chat without asking, also while you are away.";
@@ -204,8 +201,10 @@ function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
   if (input.kind === "pair_limit") {
     return (
       <p className="text-xs text-text-primary">
-        This session and <span className="font-medium">{input.targetTitle}</span> have sent each other {input.sent} of {input.limit} automatic
-        messages since you last wrote in either. Allowing lets them send {input.grant} more.
+        This session and <span className="font-medium">{input.targetTitle}</span> {pairLimitCountText(input)} Allowing lets them send {input.grant} more.
+        {input.task && (
+          <> The task <span className="font-medium">{input.task.ref}</span> {input.task.title} links them: allowing until it closes lets these two message each other without asking until the task is closed.</>
+        )}
       </p>
     );
   }

@@ -1320,7 +1320,19 @@ fn report_file_dirs(db: &Connection) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) async fn call_report(
+/// `report_to_assistant`, with one log line saying what came of it (filed, held, merged, refused).
+pub(crate) async fn call_report(s: Server, session_id: String, raw_args: Value) -> Result<Value, Failure> {
+    let kind = raw_args["kind"].as_str().unwrap_or("?").to_owned();
+    let out = call_report_inner(s, session_id.clone(), raw_args).await;
+    match &out {
+        Ok(v) if v["isError"] == true => plog!(Info, "assistant-cards", &session_id, "report_to_assistant kind={kind} refused: {}", crate::mcp_http::outcome_line(v)),
+        Ok(v) => plog!(Info, "assistant-cards", &session_id, "report_to_assistant kind={kind}: {}", crate::mcp_http::outcome_line(v)),
+        Err(e) => plog!(Warn, "assistant-cards", &session_id, "report_to_assistant kind={kind} failed: {}", e.1),
+    }
+    out
+}
+
+async fn call_report_inner(
     s: Server,
     session_id: String,
     raw_args: Value,

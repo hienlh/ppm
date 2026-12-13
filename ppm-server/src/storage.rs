@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -475,6 +475,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS collab_directions(sender TEXT NOT NULL,target TEXT NOT NULL,asked_at INTEGER,approved_mode TEXT,PRIMARY KEY(sender,target));
         CREATE TABLE IF NOT EXISTS collab_create_grants(session TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS collab_budget(first TEXT NOT NULL,second TEXT NOT NULL,used INTEGER NOT NULL DEFAULT 0,extra INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(first,second));
+        CREATE TABLE IF NOT EXISTS collab_pair_task_grants(first TEXT NOT NULL,second TEXT NOT NULL,task_id TEXT NOT NULL,granted_at INTEGER NOT NULL,PRIMARY KEY(first,second,task_id));
         CREATE TABLE IF NOT EXISTS chat_pairs(first TEXT NOT NULL,second TEXT NOT NULL,last_at INTEGER NOT NULL,CHECK(first<second),PRIMARY KEY(first,second));
         CREATE TABLE IF NOT EXISTS chat_drafts(project_path TEXT NOT NULL,session_id TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,voice TEXT,updated_at TEXT NOT NULL,PRIMARY KEY(project_path,session_id));
         CREATE TABLE IF NOT EXISTS slash_recents(project TEXT NOT NULL,name TEXT NOT NULL,used INTEGER NOT NULL,PRIMARY KEY(project,name));
@@ -573,6 +574,14 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     // it is in the chat. Older runs keep NULL and open the chat at its end.
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('schedule_runs') WHERE name='turn_id')", [], |r| r.get::<_, bool>(0))? {
         db.execute("ALTER TABLE schedule_runs ADD COLUMN turn_id TEXT", [])?;
+    }
+    // The task time a schedule wakes a chat for (`schedules::task_milestones`): removed when that time changes.
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('schedules') WHERE name='milestone_id')", [], |r| r.get::<_, bool>(0))? {
+        db.execute("ALTER TABLE schedules ADD COLUMN milestone_id TEXT", [])?;
+    }
+    // Pair-limit counts run per time window (`collab::pair_limit`): a row from before starts a new window.
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('collab_budget') WHERE name='window_start')", [], |r| r.get::<_, bool>(0))? {
+        db.execute("ALTER TABLE collab_budget ADD COLUMN window_start INTEGER NOT NULL DEFAULT 0", [])?;
     }
     // TS `setSessionThinking` upserts for any id, with no chat row required: the first build of this table
     // referenced `chat_sessions`, so a database created then is rebuilt without that reference (ppm/31).

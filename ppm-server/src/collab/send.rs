@@ -187,6 +187,23 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
         design,
     })
 }
+/// Whether `chat` runs with no more permissions than `than` (both chats of one project). A message from `than` to a chat
+/// with more would need the user's card, so anything PPM starts in `chat` on `than`'s behalf must not go there either.
+/// Any doubt (an unknown chat, an unreadable setting) answers false.
+pub(crate) fn no_more_rights(db: &Connection, chat: &str, than: &str) -> bool {
+    let Ok(ai) = crate::chat::prepare::config(db) else { return false };
+    let project: Option<String> = db
+        .query_row("SELECT s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1", [than], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let Some(project) = project else { return false };
+    match (session(db, &project, chat, &ai), session(db, &project, than, &ai)) {
+        (Ok(a), Ok(b)) => rank(&a.mode) <= rank(&b.mode),
+        _ => false,
+    }
+}
+
 fn rank(mode: &str) -> u8 {
     match mode {
         "plan" => 0,
@@ -249,7 +266,19 @@ pub(super) fn envelope_for(project: &str, sender: &Session, message: &str, desig
     format!("{message}\n\n<ppm-from-session-v1>\n{header}\n{meta}\n</ppm-from-session-v1>")
 }
 
-pub(crate) async fn call(
+/// `send_to_session`, with one log line saying what came of it (delivered, held behind a card, refused).
+pub(crate) async fn call(s: Server, project: String, caller: String, args: Value) -> Result<Value, Failure> {
+    let target = args["session_id"].as_str().unwrap_or("").to_owned();
+    let out = call_inner(s, project, caller.clone(), args).await;
+    match &out {
+        Ok(v) if v["isError"] == true => plog!(Info, "collab", &caller, "send_to_session to {target} refused: {}", crate::mcp_http::outcome_line(v)),
+        Ok(v) => plog!(Info, "collab", &caller, "send_to_session to {target} delivered ({})", v["structuredContent"]["delivered"].as_str().or_else(|| v["delivered"].as_str()).unwrap_or("ok")),
+        Err(e) => plog!(Warn, "collab", &caller, "send_to_session to {target} failed: {}", e.1),
+    }
+    out
+}
+
+async fn call_inner(
     s: Server,
     project: String,
     caller: String,
@@ -270,7 +299,7 @@ pub(crate) async fn call(
     let scope = project.clone();
     let target_lookup = target.clone();
     let waits = s.collab_waits.clone();
-    let (from, to, (limit, pair_limit), minutes, replying, allowed, is_manager) = api::db(s.clone(), move |db| {
+    let (from, to, (limit, pair_limit, window), minutes, replying, allowed, is_manager) = api::db(s.clone(), move |db| {
         let ai = crate::chat::prepare::config(db)?;
         let from = resolve_caller(db, &scope, &caller, &ai)?;
         if !valid(&target_lookup) {
@@ -296,7 +325,7 @@ pub(crate) async fn call(
         };
         let is_manager = is_assistant && is_project_manager(db, &to.project_path, &to.original, &to.id, cfg!(windows))?;
         let pair = super::pair_limit::resolve(&ai, &to.project, &from.original, &to.original);
-        Ok((from, to, (super::collab_setting(&ai, "maxAutoMessagesPerPair"), pair), super::collab_setting(&ai, "waitTimeoutMinutes") as u64, replying, allowed, is_manager))
+        Ok((from, to, (super::collab_setting(&ai, "maxAutoMessagesPerPair"), pair, super::pair_limit::window_minutes(&ai)), super::collab_setting(&ai, "waitTimeoutMinutes") as u64, replying, allowed, is_manager))
     })
     .await?;
     let key = if from.original < to.original {
@@ -307,6 +336,10 @@ pub(crate) async fn call(
     let unattended = is_assistant && is_unattended_assistant(&s, &from.original, &from.id);
     let mut manager_body_claim = None;
     let mut manager_budget_claim = None;
+    // Whether this message took one from the pair's count (given back if it is not delivered), or spent a card answer's
+    // credit instead (given back the same way).
+    let mut counted = false;
+    let mut card_credit = false;
     if is_assistant {
         if is_manager {
             let restart_text = restart_news_text_for(&from.id, &to.project);
@@ -358,29 +391,68 @@ pub(crate) async fn call(
             }
         }
         let mut grant = 0;
-        // No limit for this pair (switched off, or 0 for its project or pair): counted all the same, never stopped.
-        if pair_limit.is_none() {
-            let ids = key.clone();
+        let now = jiff::Timestamp::now().as_millisecond();
+        let (ids, granted) = (key.clone(), key.clone());
+        let task_grant = pair_limit.is_some()
+            && api::db(s.clone(), move |db| Ok(super::pair_limit::task_grant_open(db, &granted[0], &granted[1])?)).await?;
+        counted = true;
+        // No limit for this pair (switched off, 0 for its project or pair, or allowed until its task closes): counted
+        // all the same, never stopped.
+        if pair_limit.is_none() || task_grant {
             api::db(s.clone(), move |db| {
-                db.execute("INSERT INTO collab_budget(first,second,used) VALUES(?1,?2,1) ON CONFLICT(first,second) DO UPDATE SET used=used+1", params![ids[0], ids[1]])?;
+                super::pair_limit::roll_window(db, &ids[0], &ids[1], now, window)?;
+                db.execute("UPDATE collab_budget SET used=used+1 WHERE first=?1 AND second=?2", params![ids[0], ids[1]])?;
                 Ok(())
             })
             .await?;
         }
         let limit = pair_limit.unwrap_or(0);
-        while pair_limit.is_some() {
+        while pair_limit.is_some() && !task_grant {
             let ids = key.clone();
             let count=api::db(s.clone(),move|db|{
                 let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute("INSERT OR IGNORE INTO collab_budget(first,second) VALUES(?,?)",params![ids[0],ids[1]])?;
+                super::pair_limit::roll_window(&tx,&ids[0],&ids[1],jiff::Timestamp::now().as_millisecond(),window)?;
                 let used=tx.query_row("SELECT used FROM collab_budget WHERE first=? AND second=?",params![ids[0],ids[1]],|r|r.get::<_,i64>(0))?;
                 let reserved=tx.execute("UPDATE collab_budget SET used=used+1,extra=extra+?3 WHERE first=?1 AND second=?2 AND used<?4+extra+?3",params![ids[0],ids[1],grant,limit])?==1;
                 tx.commit()?;Ok(if reserved{None}else{Some(used)})
             }).await?;
             let Some(used) = count else { break };
-            let card = json!({"kind":"pair_limit","targetSessionId":to.id,"targetTitle":to.title,"sent":used,"limit":limit,"grant":limit});
-            if let Err(reason) = approvals::ask(&s, &project, &from.original, card, false).await {
-                return Ok(text_result(&format!("Your session and \"{}\" reached their limit of {limit} automatic messages. {reason}",to.title),true));
+            // At the limit: a message forwarding the user's own answer on a card goes through all the same, uncounted.
+            if grant == 0 && super::pair_limit::take_card_answer_credit(&[&from.id, &from.original], jiff::Timestamp::now().as_millisecond()) {
+                counted = false;
+                card_credit = true;
+                plog!(Info, "collab", &from.original, "send_to_session forwards the user's card answer: not counted toward the pair limit with {}", to.original);
+                break;
+            }
+            let pair_ids = [from.id.clone(), from.original.clone(), to.id.clone(), to.original.clone()];
+            let task = api::db(s.clone(), move |db| {
+                let refs: Vec<&str> = pair_ids.iter().map(String::as_str).collect();
+                Ok(super::pair_limit::linked_task(db, &refs)?)
+            })
+            .await?;
+            let mut card = json!({"kind":"pair_limit","targetSessionId":to.id,"targetTitle":to.title,"sent":used,"limit":limit,"grant":limit,"windowMinutes":window});
+            if let Some((id, reference, title)) = &task {
+                card["task"] = json!({"id":id,"ref":reference,"title":title});
+            }
+            plog!(Info, "collab", &from.original, "send_to_session held: pair limit {used}/{limit} in {window} min reached with {}", to.original);
+            match approvals::ask(&s, &project, &from.original, card, task.is_some()).await {
+                Err(reason) => {
+                    return Ok(text_result(&format!("Your session and \"{}\" reached their limit of {limit} automatic messages in {window} minutes. {reason}",to.title),true));
+                }
+                Ok(answer) if answer == "allow_session" => {
+                    if let Some((task_id, _, _)) = task {
+                        let ids = key.clone();
+                        api::db(s.clone(), move |db| {
+                            let now = jiff::Timestamp::now().as_millisecond();
+                            super::pair_limit::grant_until_task_closes(db, &ids[0], &ids[1], &task_id, now)?;
+                            db.execute("UPDATE collab_budget SET used=used+1 WHERE first=?1 AND second=?2", params![ids[0], ids[1]])?;
+                            Ok(())
+                        })
+                        .await?;
+                        break;
+                    }
+                }
+                Ok(_) => {}
             }
             grant = limit.max(1);
         }
@@ -478,7 +550,10 @@ pub(crate) async fn call(
             v
         }
         Err(e) => {
-            if !is_assistant {
+            if card_credit {
+                super::pair_limit::note_card_answer(&[&from.id, &from.original], jiff::Timestamp::now().as_millisecond());
+            }
+            if !is_assistant && counted {
                 api::db(s.clone(), move |db| {
                     db.execute(
                         "UPDATE collab_budget SET used=max(used-1,0) WHERE first=? AND second=?",

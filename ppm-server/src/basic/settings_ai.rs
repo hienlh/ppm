@@ -574,7 +574,8 @@ pub(crate) fn ensure_codex_config_entry_db(
             "maxDepth": 3,
             "maxAutoMessagesPerPair": 20,
             "maxRunningSpawned": 5,
-            "waitTimeoutMinutes": 10
+            "waitTimeoutMinutes": 10,
+            "pairLimitWindowMinutes": 60
         }
     });
     if let Some(raw) = tx

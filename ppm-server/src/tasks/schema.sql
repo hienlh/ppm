@@ -161,3 +161,22 @@ CREATE INDEX IF NOT EXISTS idx_task_history_project ON task_history(project_key,
 CREATE INDEX IF NOT EXISTS idx_task_history_at ON task_history(at);
 
 CREATE INDEX IF NOT EXISTS idx_tasks_snoozed ON tasks(project_key) WHERE snoozed_until IS NOT NULL OR snooze_until_change = 1;
+
+-- A task's due time (`kind` 'due', at most one) and milestones: wall-clock moments in a zone. Each future one gets a
+-- one-off session schedule bound to the task (`schedules.milestone_id`, `schedule_id` while it exists); `scheduled_at` records that it was made once,
+-- so a schedule the user deletes is not put back (the task then warns that nothing wakes a chat).
+CREATE TABLE IF NOT EXISTS task_milestones (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('due','milestone')),
+    label TEXT NOT NULL,
+    at_local TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    schedule_id INTEGER,
+    schedule_target TEXT,
+    scheduled_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+CREATE INDEX IF NOT EXISTS idx_task_milestones_task ON task_milestones(task_id);
+CREATE INDEX IF NOT EXISTS idx_task_milestones_at ON task_milestones(at_ms);

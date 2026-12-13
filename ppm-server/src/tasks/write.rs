@@ -42,6 +42,14 @@ pub(super) fn apply(
         } else {
             &current[k]
         };
+        if let Some(due) = match k.as_str() { "dueAt" => Some(true), "milestones" => Some(false), _ => None } {
+            if super::milestones::comparable(v, due) == super::milestones::comparable(before, due) {
+                continue;
+            }
+            changes.push(json!({"field":k,"before":before,"after":v}));
+            super::milestones::write(db, id, v, due, now)?;
+            continue;
+        }
         if v == before {
             continue;
         }

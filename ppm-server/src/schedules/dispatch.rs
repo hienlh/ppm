@@ -420,10 +420,14 @@ fn ensure_watcher(s: &Server, session: &str, chat: &DeliveryChat) {
 }
 
 async fn on_turn_started(s: &Server, session: &str, client: Option<&str>, turn_id: Option<&str>) {
+    let mut delivered = None;
     let (begin_now, record) = {
         let mut g = s.schedules.dispatch().0.lock().unwrap();
         match (g.flights.get_mut(session), client) {
             (Some(f), Some(c)) if f.client == c => {
+                if !f.opened {
+                    delivered = Some((f.schedule["id"].clone(), f.schedule["name"].as_str().unwrap_or("").to_owned()));
+                }
                 f.opened = true;
                 let mut record = None;
                 if let Some(t) = turn_id.filter(|t| !t.is_empty() && f.turn_id.is_none()) {
@@ -436,6 +440,9 @@ async fn on_turn_started(s: &Server, session: &str, client: Option<&str>, turn_i
             _ => (false, None),
         }
     };
+    if let Some((id, name)) = delivered {
+        plog!(Info, "scheduler", "", "session={session}: schedule {id} ({name}) delivered; its turn {} started", turn_id.unwrap_or("?"));
+    }
     if let Some((run, turn)) = record {
         if let Err(e) = api::db(s.clone(), move |db| Ok(store::set_run_turn(db, run, &turn)?)).await {
             log_warn!("scheduler", "could not record the turn of run {run}: {}", e.1);

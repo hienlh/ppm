@@ -160,6 +160,8 @@ pub async fn serve(s: Server) {
         plog!(Error, "scheduler", "", "Scheduler start failed: {}", e.1);
     }
     super::task_reminder::sweep(&s).await;
+    super::task_milestones::run(&s).await;
+    tokio::spawn(super::task_milestones::follow_task_writes(s.clone()));
     let wakes = s.schedules.dispatch().start();
     tokio::spawn(super::dispatch::run(s.clone(), wakes));
     if let Some(ports) = crate::assistant::telegram::ports::get() {

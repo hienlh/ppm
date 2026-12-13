@@ -60,7 +60,15 @@ fn refusal(
             } else {
                 &task[field]
             };
-            if current != &change["after"] {
+            // A task's times carry what the server adds (row ids, schedule ids), so they are compared as the write does.
+            let moved = match field {
+                "dueAt" | "milestones" => {
+                    let due = field == "dueAt";
+                    super::milestones::comparable(current, due) != super::milestones::comparable(&change["after"], due)
+                }
+                _ => current != &change["after"],
+            };
+            if moved {
                 return Ok(Some(format!("{field} changed since")));
             }
         }
@@ -235,4 +243,27 @@ pub(super) async fn undo(State(s): State<Server>, Path(history): Path<i64>) -> R
         Ok((StatusCode::OK, api::ok(json!({"task":task,"managerPrompt":manager}))))
     })
     .await
+}
+
+#[cfg(test)]
+mod times_undo_tests {
+    use super::*;
+
+    /// An AI's change to a task's times stays undoable after the server added its row and schedule ids.
+    #[test]
+    fn a_change_to_a_tasks_times_is_not_seen_as_changed_since_by_the_ids_the_server_adds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        db.execute("INSERT INTO task_projects(project_key,project_path,enabled) VALUES('/p','/p',1)", []).unwrap();
+        let due_after = super::super::milestones::normalize_due(&json!({"at":"2026-12-12T19:00","timezone":"UTC"})).unwrap();
+        let ms_after = super::super::milestones::normalize_milestones(&json!([{"label":"F0b","at":"2026-12-12T19:00","timezone":"UTC"}])).unwrap();
+        let h = json!({"taskId":"t1","projectKey":"/p","kind":"updated","actor":{"kind":"manager"},"at":0,"undoneBy":null,
+            "changes":[{"field":"dueAt","before":null,"after":due_after},{"field":"milestones","before":[],"after":ms_after}]});
+        let mut task = json!({"id":"t1","deletedAt":null,
+            "dueAt":{"at":"2026-12-12T19:00","timezone":"UTC","atMs":1,"scheduleId":4},
+            "milestones":[{"id":"m1","label":"F0b","at":"2026-12-12T19:00","timezone":"UTC","atMs":1,"scheduleId":null}]});
+        assert_eq!(refusal(&db, &task, &h, 1).unwrap(), None);
+        task["milestones"][0]["at"] = json!("2026-12-12T20:00");
+        assert_eq!(refusal(&db, &task, &h, 1).unwrap().as_deref(), Some("milestones changed since"));
+    }
 }

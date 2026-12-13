@@ -433,7 +433,7 @@ export function ToolsSettingsSection() {
             ))}
           </div>
           {group.tools === SESSION_COLLAB_TOOLS && (
-            <SessionCollabSettingsControls stored={settings.session_collab} onChange={(patch) => void changeCollab(patch)} />
+            <SessionCollabSettingsControls stored={settings.session_collab} onChange={changeCollab} />
           )}
           {group.tools === SESSION_SCHEDULE_TOOLS && (
             <div className="rounded-lg border border-border">

@@ -6,6 +6,7 @@ mod history;
 mod input;
 mod lifecycle;
 pub(crate) mod list;
+pub(crate) mod milestones;
 pub(crate) mod mcp_create;
 mod mcp_format;
 mod member_name;
