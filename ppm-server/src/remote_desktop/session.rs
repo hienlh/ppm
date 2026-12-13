@@ -1363,7 +1363,7 @@ impl RemoteDesktopSession {
                         let _ = self.backend.inject_key(code, false);
                     }
                 } else if text.encode_utf16().count() <= MAX_TEXT_CHARS {
-                    let _ = self.backend.inject_text(text);
+                    self.type_text(text).await;
                 }
             }
             "clipboardRead" => {
@@ -1447,7 +1447,7 @@ impl RemoteDesktopSession {
                 if text.is_empty() || text.encode_utf16().count() > MAX_TEXT_CHARS {
                     return;
                 }
-                let _ = self.backend.inject_text(text);
+                self.type_text(text).await;
             }
             "releaseAll" => {
                 if !self.backend.input_available() {
@@ -1561,6 +1561,16 @@ impl RemoteDesktopSession {
                 "original": orig,
             }));
         }
+    }
+
+    /// Typing blocks on an X11 host: each character outside the keymap borrows a keycode and
+    /// waits for clients to see the remap (~24 ms), so 1,024 of them take ~25 s. It runs on the
+    /// blocking pool rather than a runtime worker, and is awaited so text keeps its order against
+    /// the socket's next message, as TS awaits `injectText`.
+    async fn type_text(&self, text: &str) {
+        let backend = self.backend.clone();
+        let text = text.to_string();
+        let _ = tokio::task::spawn_blocking(move || backend.inject_text(&text)).await;
     }
 
     fn release_held_keys(&self) {
