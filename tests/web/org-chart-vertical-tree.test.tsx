@@ -63,6 +63,9 @@ it("counts agents apart from chats, and only the chats in use", () => {
   expect(nodeCountsText(nx)).toBe("0 agents · 2 chats");
   expect(nodeCountsText(model.nodes.get("m-ppm")!)).toBe("2 agents · 0 chats");
   expect(nodeCountsText(model.root)).toBeNull();
+  // An agent with no agents under it and no chat in use says nothing rather than "0 agents · 0 chats".
+  expect(nodeCountsText(model.nodes.get("a-test")!)).toBeNull();
+  expect(nodeCountsText(model.nodes.get("m-tr")!)).toBeNull();
   expect(chatsPillText(nx)).toBe("2 chats in use");
   const split = splitChats(nx);
   expect(split.inUse.map((c) => c.id)).toEqual(["c-slack", "c-mail"]);
@@ -116,5 +119,8 @@ it("leaves a node without agents or chats nothing to unfold", async () => {
     <OrgTreeOutline model={model} expanded={defaultExpanded(model)} onToggleExpanded={() => {}} selectedId={null} onSelect={() => {}} onDialog={() => {}} />,
   );
   expect(view.container.querySelector('[data-org-toggle-row="m-tr"]')).toBeNull();
+  expect(view.container.querySelector('[data-org-counts="m-tr"]')).toBeNull();
+  expect(view.container.querySelector('[data-org-counts="a-test"]')).toBeNull();
+  expect(view.container.querySelector('[data-org-counts="m-ppm"]')!.textContent).toBe("2 agents · 0 chats");
   expect(view.container.querySelector('[data-org-toggle-row="m-nx"]')).not.toBeNull();
 });

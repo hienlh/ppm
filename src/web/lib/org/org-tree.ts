@@ -242,10 +242,12 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 /**
  * "N agents · M chats" for a manager or an agent: the agents reporting straight to it and the chats
- * it started that are in use, never added together; null for the Assistant and for a chat.
+ * it started that are in use, never added together; null for the Assistant, for a chat, and when
+ * both are 0 (a line saying "0 agents · 0 chats" tells the reader nothing).
  */
 export function nodeCountsText(node: OrgNode): string | null {
   if (node.kind === "chat" || node.kind === "assistant") return null;
+  if (node.reports.length === 0 && node.activeChats === 0) return null;
   return `${plural(node.reports.length, "agent")} · ${plural(node.activeChats, "chat")}`;
 }
 
