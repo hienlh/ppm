@@ -204,7 +204,14 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// The data folder and its kind, from the environment (`data_home_path` without recording the kind).
 pub fn resolve_data_home() -> Result<(PathBuf, HomeKind)> {
-    resolve_data_home_from(env::var_os("PPM_RS_HOME"), env::var_os("PPM_HOME"), &user_home()?)
+    let (rs_home, ppm_home) = (env::var_os("PPM_RS_HOME"), env::var_os("PPM_HOME"));
+    let resolved = resolve_data_home_from(rs_home.clone(), ppm_home.clone(), &user_home()?)?;
+    // Under `cargo test` the folder must be a scratch one the run named, never the user's real or live one.
+    #[cfg(test)]
+    crate::live_home_guard::check_test_home(&resolved.0, rs_home.as_ref(), ppm_home.as_ref())?;
+    #[cfg(not(test))]
+    let _ = (rs_home, ppm_home);
+    Ok(resolved)
 }
 
 /// `resolve_data_home` from the two variables' values and the user's (canonical) home folder.

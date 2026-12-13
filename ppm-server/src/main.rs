@@ -47,6 +47,7 @@ mod git;
 mod import;
 mod import_ext;
 mod storage;
+mod live_home_guard;
 mod protected;
 mod design_comments;
 mod design_crud;
@@ -363,6 +364,8 @@ async fn run() -> storage::Result<()> {
 
     let effective_profile = storage::active_profile_resolved()?;
     let db_file = storage::db_file_name(effective_profile.as_deref())?;
+    // A server started by hand must not join a live PPM's database (an inherited PPM_RS_HOME beats a script's PPM_HOME).
+    live_home_guard::check_server_start(&home, &db_file)?;
     let db = storage::open_db_file(&home, &db_file, None)?;
     let token: String = db.query_row("SELECT token FROM auth", [], |r| r.get(0))?;
     if args.get(1).map(String::as_str) == Some("token") && cli::unknown_command::dev_doors_on() {
