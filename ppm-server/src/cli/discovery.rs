@@ -252,32 +252,44 @@ mod tests {
         assert!(matches!(d1, Discovery::Refused(ref m) if m.contains("Something is listening on port")));
 
         drop(listener);
+        // Cases 2 and 3 ask about a port nothing listens on. A freed port can be given to another test binding port 0
+        // before discovery probes it (a full run saw exactly that: "Something is listening on port …"); that answer is
+        // about the other test, so such a case is asked again on another freed port, at most five times.
+        let on_a_closed_port = |supervisor_status: Option<serde_json::Value>| {
+            let dir = dir.path().to_path_buf();
+            async move {
+                let mut answer = None;
+                for _ in 0..5 {
+                    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = probe.local_addr().unwrap().port();
+                    drop(probe);
+                    let d = discover_server(&DiscoveryInput {
+                        db_file: "ppm-rs.db",
+                        profile: None,
+                        token: "tok",
+                        config_port: port,
+                        strict_instance: None,
+                        preferred_instance: None,
+                        dir: &dir,
+                        supervisor_status: supervisor_status.clone(),
+                    })
+                    .await;
+                    let taken = matches!(d, Discovery::Refused(ref m) if m.contains("Something is listening on port"));
+                    answer = Some(d);
+                    if !taken {
+                        break;
+                    }
+                }
+                answer.unwrap()
+            }
+        };
+
         // 2. Free port, live supervisor pid (self) matching profile -> Refused
-        let d2 = discover_server(&DiscoveryInput {
-            db_file: "ppm-rs.db",
-            profile: None,
-            token: "tok",
-            config_port: occupied,
-            strict_instance: None,
-            preferred_instance: None,
-            dir: dir.path(),
-            supervisor_status: Some(serde_json::json!({ "supervisorPid": std::process::id() })),
-        })
-        .await;
-        assert!(matches!(d2, Discovery::Refused(ref m) if m.contains("A supervised PPM")));
+        let d2 = on_a_closed_port(Some(serde_json::json!({ "supervisorPid": std::process::id() }))).await;
+        assert!(matches!(d2, Discovery::Refused(ref m) if m.contains("A supervised PPM")), "{d2:?}");
 
         // 3. Free port, no supervisor -> None
-        let d3 = discover_server(&DiscoveryInput {
-            db_file: "ppm-rs.db",
-            profile: None,
-            token: "tok",
-            config_port: occupied,
-            strict_instance: None,
-            preferred_instance: None,
-            dir: dir.path(),
-            supervisor_status: None,
-        })
-        .await;
+        let d3 = on_a_closed_port(None).await;
         assert_eq!(d3, Discovery::None);
     }
 
