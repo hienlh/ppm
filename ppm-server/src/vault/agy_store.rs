@@ -1,4 +1,4 @@
-//! Post-turn scrub of Antigravity's own store (ppm/92, ppm/129).
+//! Post-turn scrub of Antigravity's own store (ppm/92, ppm/129, ppm/139).
 //!
 //! An agy conversation lives in three places under a store root (`<root>/brain` is a brain dir):
 //! - `<root>/brain/<id>/.system_generated/logs/transcript.jsonl`, `transcript_full.jsonl` and their
@@ -16,10 +16,14 @@
 //! `[vault:<name>]` (then `#`), and only bytes inside a length-delimited payload that does not itself
 //! parse as a message (a string, bytes, packed numbers) may change. No length prefix moves, so the blob
 //! stays valid without its schema; a match that touches framing is left alone and reported. Standalone
-//! FTS5 virtual tables (`conversations_fts`) have their indexed text columns updated through FTS5 and
-//! then `INSERT INTO <fts>(<fts>) VALUES('optimize')` merges away old index segments. Then the
-//! database is vacuumed (old copies agy left in free pages) and its WAL truncated, and the raw bytes of
-//! the file and its WAL/journal are scanned again. See docs/deviations.md → "Antigravity store scrub".
+//! FTS5 virtual tables (`conversations_fts`) have their indexed text columns updated through FTS5 —
+//! preserving exact UTF-8 byte lengths when the table carries `*_byte_offsets` step-offset columns so
+//! offsets into `user_body`/`agent_body` never shift — and then `INSERT INTO <fts>(<fts>) VALUES('optimize')`
+//! merges away old index segments (external-content FTS5 tables run `'rebuild'` after their content
+//! table is scrubbed; contentless FTS5 tables report `Incomplete`). Then the database is vacuumed when
+//! rows or the main file held a value (skipped when only the WAL held it and checkpointing leaves the
+//! main file clean) and its WAL truncated, and the raw bytes of the file and its WAL/journal are
+//! scanned again. See docs/deviations.md → "Antigravity store scrub".
 use super::redactor::{compile_items, mentions, rewrite_strings, RedactItem, RedactOutcome};
 use regex::bytes::Regex as BytesRegex;
 use rusqlite::{types::Value as SqlValue, Connection, ErrorCode, OpenFlags, TransactionBehavior};
@@ -134,10 +138,13 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn store_mentions(path: &Path, items: &[ByteItem]) -> io::Result<bool> {
-    Ok(file_mentions(path, items)?
-        || file_mentions(&sidecar_path(path, "-wal"), items)?
+fn sidecars_mention(path: &Path, items: &[ByteItem]) -> io::Result<bool> {
+    Ok(file_mentions(&sidecar_path(path, "-wal"), items)?
         || file_mentions(&sidecar_path(path, "-journal"), items)?)
+}
+
+fn store_mentions(path: &Path, items: &[ByteItem]) -> io::Result<bool> {
+    Ok(file_mentions(path, items)? || sidecars_mention(path, items)?)
 }
 
 fn varint(b: &[u8]) -> Option<(u64, usize)> {
@@ -260,6 +267,60 @@ fn scrub_text(text: &str, items: &[RedactItem]) -> (Option<String>, bool) {
             s
         }
     };
+    let left = mentions(&out, items);
+    ((out != text).then_some(out), left)
+}
+
+/// Byte-length-preserving text replacement for FTS5 tables that carry `*_byte_offsets` columns
+/// pointing into `user_body`/`agent_body` (ppm/139). Each matched UTF-8 span keeps its exact byte
+/// count using ASCII `marker` (`[vault:<clean>]` padded with `#`, or `[vault]#…`, or `###`), while
+/// keeping `\n`/`\r` line boundaries at their original byte offsets.
+fn scrub_text_same_len(text: &str, items: &[RedactItem]) -> (Option<String>, bool) {
+    if !mentions(text, items) {
+        return (None, false);
+    }
+    let mut out = text.to_owned();
+    for it in items {
+        let clean: String = it
+            .name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+            .collect();
+        let tag = format!("[vault:{clean}]").into_bytes();
+        for p in &it.patterns {
+            let ranges: Vec<_> = p.find_iter(&out).map(|m| m.range()).collect();
+            if ranges.is_empty() {
+                continue;
+            }
+            let mut next = String::with_capacity(out.len());
+            let mut cursor = 0usize;
+            for r in ranges {
+                next.push_str(&out[cursor..r.start]);
+                let matched = &out[r.start..r.end];
+                let non_nl_bytes: usize = matched
+                    .chars()
+                    .filter(|&c| c != '\n' && c != '\r')
+                    .map(char::len_utf8)
+                    .sum();
+                let mark = marker(&tag, non_nl_bytes);
+                let mut mi = 0usize;
+                for ch in matched.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        next.push(ch);
+                    } else {
+                        let n = ch.len_utf8();
+                        // `mark` is pure ASCII, so every byte slice is valid UTF-8 of length `n`.
+                        next.push_str(std::str::from_utf8(&mark[mi..mi + n]).unwrap());
+                        mi += n;
+                    }
+                }
+                cursor = r.end;
+            }
+            next.push_str(&out[cursor..]);
+            debug_assert_eq!(next.len(), out.len());
+            out = next;
+        }
+    }
     let left = mentions(&out, items);
     ((out != text).then_some(out), left)
 }
@@ -411,10 +472,19 @@ fn find_unquoted_eq(s: &str) -> Option<usize> {
     None
 }
 
-/// Parses a standalone `CREATE VIRTUAL TABLE ... USING fts5(...)` DDL, returning the lowercase
-/// names of any `UNINDEXED` columns. Returns `None` for non-FTS5 virtual tables and for
-/// contentless / external-content FTS5 tables (`content=...`), which cannot be `UPDATE`d directly.
-fn parse_fts5_unindexed(sql: &str) -> Option<HashSet<String>> {
+#[derive(Debug, PartialEq, Eq)]
+enum Fts5Kind {
+    /// Standalone contentful FTS5 table (no `content=` option). Holds lowercase `UNINDEXED` column names.
+    Standalone(HashSet<String>),
+    /// External-content FTS5 table (`content='other_table'`). Rebuilt via `'rebuild'` after regular tables are scrubbed.
+    ExternalContent,
+    /// Contentless FTS5 table (`content=''`). Cannot be updated or rebuilt; forces `Incomplete`.
+    Contentless,
+}
+
+/// Parses a `CREATE VIRTUAL TABLE ... USING fts5(...)` DDL, classifying standalone, external-content
+/// (`content='tbl'`) and contentless (`content=''`) tables. Returns `None` for non-FTS5 tables.
+fn parse_fts5_table(sql: &str) -> Option<Fts5Kind> {
     let mut rest = sql.trim_start();
     for kw in ["CREATE", "VIRTUAL", "TABLE"] {
         let (tok, after) = split_sql_word(rest)?;
@@ -450,6 +520,7 @@ fn parse_fts5_unindexed(sql: &str) -> Option<HashSet<String>> {
     let body = extract_paren_body(open)?;
 
     let mut unindexed = HashSet::new();
+    let mut content_option: Option<bool> = None; // Some(true) = external content, Some(false) = contentless
     for raw_arg in split_sql_args(body) {
         let arg = raw_arg.trim();
         if arg.is_empty() {
@@ -461,7 +532,11 @@ fn parse_fts5_unindexed(sql: &str) -> Option<HashSet<String>> {
                 .map(|(k, _)| k)
                 .unwrap_or_else(|| key_raw.to_owned());
             if key.eq_ignore_ascii_case("content") {
-                return None;
+                let val_raw = arg[eq + 1..].trim();
+                let val = take_sql_ident(val_raw)
+                    .map(|(v, _)| v)
+                    .unwrap_or_else(|| val_raw.to_owned());
+                content_option = Some(!val.is_empty());
             }
             continue;
         }
@@ -472,7 +547,11 @@ fn parse_fts5_unindexed(sql: &str) -> Option<HashSet<String>> {
             unindexed.insert(col.to_ascii_lowercase());
         }
     }
-    Some(unindexed)
+    match content_option {
+        Some(true) => Some(Fts5Kind::ExternalContent),
+        Some(false) => Some(Fts5Kind::Contentless),
+        None => Some(Fts5Kind::Standalone(unindexed)),
+    }
 }
 
 fn scrub_fts5_table(
@@ -484,10 +563,14 @@ fn scrub_fts5_table(
     left: &mut usize,
 ) -> rusqlite::Result<()> {
     let t = quote_ident(table);
-    let cols: Vec<String> = tx
+    let all_cols: Vec<String> = tx
         .prepare("SELECT name FROM pragma_table_info(?1)")?
         .query_map([table], |r| r.get(0))?
-        .collect::<Result<Vec<String>, _>>()?
+        .collect::<Result<Vec<String>, _>>()?;
+    let preserve_len = all_cols
+        .iter()
+        .any(|c| c.to_ascii_lowercase().ends_with("_byte_offsets"));
+    let cols: Vec<String> = all_cols
         .into_iter()
         .filter(|c| !unindexed.contains(&c.to_ascii_lowercase()))
         .collect();
@@ -509,7 +592,11 @@ fn scrub_fts5_table(
         let mut params = Vec::new();
         for (qcol, val) in quoted_cols.iter().zip(values) {
             if let SqlValue::Text(s) = val {
-                let (out, l) = scrub_text(&s, items);
+                let (out, l) = if preserve_len {
+                    scrub_text_same_len(&s, items)
+                } else {
+                    scrub_text(&s, items)
+                };
                 *left += usize::from(l);
                 if let Some(new_s) = out {
                     params.push(SqlValue::Text(new_s));
@@ -535,6 +622,8 @@ struct Scrubbed {
     rows: usize,
     left: usize,
     wal_busy: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    vacuumed: bool,
 }
 
 fn scrub_rows(
@@ -542,6 +631,7 @@ fn scrub_rows(
     items: &[RedactItem],
     bytes: &[ByteItem],
     busy_timeout: Duration,
+    main_has: bool,
 ) -> rusqlite::Result<Scrubbed> {
     let mut conn = Connection::open_with_flags(
         path,
@@ -551,7 +641,8 @@ fn scrub_rows(
     conn.pragma_update(None, "secure_delete", "ON")?;
     let mut rows = 0;
     let mut left = 0;
-    let mut fts5_tables: Vec<String> = Vec::new();
+    let mut fts5_optimize: Vec<String> = Vec::new();
+    let mut fts5_rebuild: Vec<String> = Vec::new();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let tables: Vec<(String, String)> = tx
         .prepare("SELECT name, coalesce(sql,'') FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'")?
@@ -565,9 +656,20 @@ fn scrub_rows(
     for (table, sql) in &tables {
         let upper = sql.trim_start().to_ascii_uppercase();
         if upper.starts_with("CREATE VIRTUAL") {
-            if let Some(unindexed) = parse_fts5_unindexed(sql) {
-                scrub_fts5_table(&tx, table, &unindexed, items, &mut rows, &mut left)?;
-                fts5_tables.push(table.clone());
+            match parse_fts5_table(sql) {
+                Some(Fts5Kind::Standalone(unindexed)) => {
+                    scrub_fts5_table(&tx, table, &unindexed, items, &mut rows, &mut left)?;
+                    fts5_optimize.push(table.clone());
+                }
+                Some(Fts5Kind::ExternalContent) => {
+                    // Rebuild after all regular tables (including the backing content table) are scrubbed.
+                    fts5_rebuild.push(table.clone());
+                }
+                Some(Fts5Kind::Contentless) => {
+                    // Contentless FTS5 cannot be updated or rebuilt; report Incomplete.
+                    left += 1;
+                }
+                None => {}
             }
             continue;
         }
@@ -611,16 +713,35 @@ fn scrub_rows(
             }
         }
     }
-    // Merge FTS5 segments so deleted terms are purged from *_data / *_idx before VACUUM.
-    for table in &fts5_tables {
+    // Merge standalone FTS5 segments and rebuild external-content FTS5 tables before VACUUM.
+    for table in &fts5_optimize {
         let t = quote_ident(table);
         tx.execute(&format!("INSERT INTO {t}({t}) VALUES('optimize')"), [])?;
     }
+    for table in &fts5_rebuild {
+        let t = quote_ident(table);
+        tx.execute(&format!("INSERT INTO {t}({t}) VALUES('rebuild')"), [])?;
+    }
     tx.commit()?;
-    // Old copies of a row (agy rewrites a step as it streams) and old FTS5 segments sit in free pages and freeblocks.
-    conn.execute_batch("VACUUM")?;
-    let wal_busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))? != 0;
-    Ok(Scrubbed { rows, left, wal_busy })
+    // Old copies of a row (agy rewrites a step as it streams) and old FTS5 segments sit in free pages
+    // and freeblocks. When rows and the main file are already clean and only the WAL held the value,
+    // truncate the WAL directly and fall back to VACUUM only if checkpointing moved dirty bytes into
+    // the main file.
+    let mut vacuumed = false;
+    let mut wal_busy;
+    if main_has || rows > 0 {
+        conn.execute_batch("VACUUM")?;
+        vacuumed = true;
+        wal_busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))? != 0;
+    } else {
+        wal_busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))? != 0;
+        if !wal_busy && file_mentions(path, bytes).unwrap_or(true) {
+            conn.execute_batch("VACUUM")?;
+            vacuumed = true;
+            wal_busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))? != 0;
+        }
+    }
+    Ok(Scrubbed { rows, left, wal_busy, vacuumed })
 }
 
 fn is_busy(e: &rusqlite::Error) -> bool {
@@ -653,12 +774,18 @@ pub(super) fn scrub_conversation_db_with_timeout(
         }
         Err(_) => return RedactOutcome::Missing,
     }
-    match store_mentions(path, &bytes) {
-        Ok(false) => return RedactOutcome::Clean,
-        Ok(true) => {}
+    let main_has = match file_mentions(path, &bytes) {
+        Ok(v) => v,
         Err(_) => return RedactOutcome::Busy,
+    };
+    let sidecar_has = match sidecars_mention(path, &bytes) {
+        Ok(v) => v,
+        Err(_) => return RedactOutcome::Busy,
+    };
+    if !main_has && !sidecar_has {
+        return RedactOutcome::Clean;
     }
-    let scrubbed = match scrub_rows(path, &items, &bytes, busy_timeout) {
+    let scrubbed = match scrub_rows(path, &items, &bytes, busy_timeout, main_has) {
         Ok(s) => s,
         Err(e) if is_busy(&e) => return RedactOutcome::Busy,
         Err(e) => {
@@ -990,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_fts5_unindexed_distinguishes_standalone_unindexed_and_external_tables() {
+    fn parse_fts5_table_distinguishes_standalone_external_and_contentless() {
         let agy_sql = "CREATE VIRTUAL TABLE conversations_fts USING fts5(\n\
             \tconversation_id UNINDEXED,\n\
             \tuser_step_byte_offsets UNINDEXED,\n\
@@ -1000,7 +1127,9 @@ mod tests {
             \ttokenize = 'unicode61 remove_diacritics 2',\n\
             \tprefix = '1 2 3'\n\
         )";
-        let unindexed = parse_fts5_unindexed(agy_sql).expect("standalone fts5");
+        let Fts5Kind::Standalone(unindexed) = parse_fts5_table(agy_sql).expect("standalone fts5") else {
+            panic!("expected standalone fts5");
+        };
         assert!(unindexed.contains("conversation_id"));
         assert!(unindexed.contains("user_step_byte_offsets"));
         assert!(!unindexed.contains("title"));
@@ -1008,14 +1137,22 @@ mod tests {
         assert!(!unindexed.contains("agent_body"));
 
         let quoted = r#"CREATE VIRTUAL TABLE "my fts" USING FTS5("id col" UNINDEXED, `body`, tokenize='ascii')"#;
-        let q = parse_fts5_unindexed(quoted).expect("quoted fts5");
+        let Fts5Kind::Standalone(q) = parse_fts5_table(quoted).expect("quoted fts5") else {
+            panic!("expected standalone quoted fts5");
+        };
         assert!(q.contains("id col"));
         assert!(!q.contains("body"));
 
-        assert!(parse_fts5_unindexed("CREATE VIRTUAL TABLE x USING fts5(body, content='')").is_none());
-        assert!(parse_fts5_unindexed("CREATE VIRTUAL TABLE x USING fts5(body, content='docs')").is_none());
-        assert!(parse_fts5_unindexed("CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)").is_none());
-        assert!(parse_fts5_unindexed("CREATE TABLE regular(id INTEGER PRIMARY KEY, body TEXT)").is_none());
+        assert_eq!(
+            parse_fts5_table("CREATE VIRTUAL TABLE x USING fts5(body, content='')"),
+            Some(Fts5Kind::Contentless)
+        );
+        assert_eq!(
+            parse_fts5_table("CREATE VIRTUAL TABLE x USING fts5(body, content='docs', content_rowid='id')"),
+            Some(Fts5Kind::ExternalContent)
+        );
+        assert!(parse_fts5_table("CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)").is_none());
+        assert!(parse_fts5_table("CREATE TABLE regular(id INTEGER PRIMARY KEY, body TEXT)").is_none());
     }
 
     fn summaries_schema(conn: &Connection, journal_mode: &str) {
@@ -1199,9 +1336,14 @@ mod tests {
             assert_eq!(conv_id, id);
             assert_eq!(uoff, b"[[0,0]]");
             assert_eq!(aoff, b"[[1,12]]");
-            assert_eq!(title, format!("Title with [vault:{NAME}] keptword"));
-            assert_eq!(ubody, format!("User asks about [vault:{NAME}] and [vault:{TOKEN_NAME}] keptword"));
-            assert_eq!(abody, format!("Agent final [vault:{TOKEN_NAME}] and [vault:{NAME}] keptword"));
+            // conversations_fts has *_byte_offsets columns, so replacements keep the exact byte length.
+            let canary_tag = format!("[vault:{NAME}]#");
+            let token_tag = format!("[vault:{TOKEN_NAME}]######");
+            assert_eq!(canary_tag.len(), CANARY.len());
+            assert_eq!(token_tag.len(), TOKEN_CANARY.len());
+            assert_eq!(title, format!("Title with {canary_tag} keptword"));
+            assert_eq!(ubody, format!("User asks about {canary_tag} and {token_tag} keptword"));
+            assert_eq!(abody, format!("Agent final {token_tag} and {canary_tag} keptword"));
 
             let (stitle, spreview, sraw): (String, String, Vec<u8>) = agy
                 .query_row(
@@ -1222,6 +1364,209 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn fts_step_byte_offsets_and_body_byte_lengths_survive_scrub() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "22222222-3333-4444-8555-666666666666";
+        let summaries = dir.path().join("conversation_summaries.db");
+        let agy = Connection::open(&summaries).unwrap();
+        summaries_schema(&agy, "WAL");
+
+        // Cover: secret longer than tag (pads with '#'), secret shorter than tag (cut to [vault]# or ###),
+        // multi-byte UTF-8 secrets (Vietnamese diacritic + 4-byte emojis) and multi-byte surrounding text.
+        let utf8_secret = "CaféSecret9988"; // 14 chars, 15 UTF-8 bytes
+        let emoji_secret = "🔑🔐🔒ab7"; // 6 chars, 15 UTF-8 bytes
+        let short8 = "S9K2M4P7"; // 8 bytes (< tag len -> "[vault]#")
+        let short5 = "Q7W8Z"; // 5 bytes (< 7 -> "#####")
+        let secrets = vec![
+            ("Agy token".to_owned(), TOKEN_CANARY.to_owned()),
+            ("Cafe".to_owned(), utf8_secret.to_owned()),
+            ("Very long vault item name".to_owned(), short8.to_owned()),
+            ("Tiny".to_owned(), short5.to_owned()),
+            ("Emoji".to_owned(), emoji_secret.to_owned()),
+        ];
+
+        let u_s0 = format!("Bước 0: đọc mã {utf8_secret} rồi tiếp\n");
+        let u_s4 = format!("Bước 4: mã ngắn {short8} và {short5}\n");
+        let u_s9 = "Bước 9: giữ nguyên mốc bước này keptstep";
+        let u_off4 = u_s0.len();
+        let u_off9 = u_off4 + u_s4.len();
+        let orig_user_body = format!("{u_s0}{u_s4}{u_s9}");
+        let u_offsets = serde_json::to_vec(&serde_json::json!([[0, 0], [4, u_off4], [9, u_off9]])).unwrap();
+
+        let a_s1 = "\n";
+        let a_s5 = format!("Kết quả: {TOKEN_CANARY} và {emoji_secret}\n");
+        let a_s22 = "Bước 22: mốc sau bí mật keptagent";
+        let a_off5 = a_s1.len();
+        let a_off22 = a_off5 + a_s5.len();
+        let orig_agent_body = format!("{a_s1}{a_s5}{a_s22}");
+        let a_offsets = serde_json::to_vec(&serde_json::json!([[1, 0], [5, a_off5], [22, a_off22]])).unwrap();
+
+        let orig_title = format!("Tiêu đề {short8} kepttitle");
+        agy.execute(
+            "INSERT INTO conversations_fts(
+                 conversation_id, chunk_index, chunk_first_step, chunk_last_step,
+                 last_modified_time, step_count, last_step_created_at, archived,
+                 user_step_byte_offsets, agent_step_byte_offsets,
+                 title, workspace, project, user_body, agent_body
+             ) VALUES (?1, 0, 0, 22, 1765000000, 23, 1765000000, 0, ?2, ?3, ?4, '/ws', 'ppm', ?5, ?6)",
+            rusqlite::params![id, u_offsets, a_offsets, orig_title, orig_user_body, orig_agent_body],
+        )
+        .unwrap();
+
+        assert_eq!(scrub_conversation_db(&summaries, &secrets), RedactOutcome::Changed);
+
+        // Secrets gone from raw bytes (case-insensitive, including diacritic-folded FTS5 token).
+        for needle in [TOKEN_CANARY, utf8_secret, "cafesecret9988", emoji_secret, short8, short5] {
+            assert!(
+                !raw_db_and_sidecars_contain_ci(&summaries, needle),
+                "raw bytes still contain {needle}"
+            );
+        }
+
+        // FTS5 integrity & MATCH = 0 for every scrubbed secret.
+        let check: String = agy.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok");
+        agy.execute("INSERT INTO conversations_fts(conversations_fts) VALUES('integrity-check')", [])
+            .expect("FTS5 integrity-check passes");
+        for term in [TOKEN_CANARY, "CafeSecret9988", short8, short5] {
+            let hits: i64 = agy
+                .query_row(
+                    "SELECT count(*) FROM conversations_fts WHERE conversations_fts MATCH ?1",
+                    [term],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(hits, 0, "FTS5 MATCH still found {term}");
+        }
+
+        let (title, ubody, abody, uoff_raw, aoff_raw): (String, String, String, Vec<u8>, Vec<u8>) = agy
+            .query_row(
+                "SELECT title, user_body, agent_body, user_step_byte_offsets, agent_step_byte_offsets
+                 FROM conversations_fts WHERE conversations_fts MATCH 'keptstep'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+
+        // Exact BYTE lengths preserved for title, user_body and agent_body.
+        assert_eq!(title.len(), orig_title.len(), "title byte length shifted: {title:?}");
+        assert_eq!(ubody.len(), orig_user_body.len(), "user_body byte length shifted: {ubody:?}");
+        assert_eq!(abody.len(), orig_agent_body.len(), "agent_body byte length shifted: {abody:?}");
+
+        // Stored step byte offsets still land on the exact same step starts.
+        let u_pairs: Vec<[usize; 2]> = serde_json::from_slice(&uoff_raw).unwrap();
+        assert!(ubody[u_pairs[0][1]..].starts_with("Bước 0: đọc mã [vault:Cafe]###"));
+        assert!(ubody[u_pairs[1][1]..].starts_with("Bước 4: mã ngắn [vault]# và #####\n"));
+        assert_eq!(&ubody[u_pairs[2][1]..], u_s9);
+
+        let a_pairs: Vec<[usize; 2]> = serde_json::from_slice(&aoff_raw).unwrap();
+        assert_eq!(a_pairs[0][1], 0);
+        assert!(abody[a_pairs[1][1]..].starts_with("Kết quả: [vault:Agy token]###### và [vault:Emoji]##\n"));
+        assert_eq!(&abody[a_pairs[2][1]..], a_s22);
+    }
+
+    #[test]
+    fn external_content_fts5_is_rebuilt_and_contentless_fts5_returns_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let vals = vec![(TOKEN_NAME.to_owned(), TOKEN_CANARY.to_owned())];
+
+        // 1. External-content FTS5 (`content='docs'`): scrub content table, then rebuild FTS5.
+        let ext_db = dir.path().join("external_fts.db");
+        let conn = Connection::open(&ext_db).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+             CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, content='docs', content_rowid='id');
+             INSERT INTO docs VALUES(1, 'Keep', 'Secret {TOKEN_CANARY} keptext');
+             INSERT INTO docs_fts(docs_fts) VALUES('rebuild');"
+        ))
+        .unwrap();
+        assert_eq!(scrub_conversation_db(&ext_db, &vals), RedactOutcome::Changed);
+        assert!(!raw_db_and_sidecars_contain_ci(&ext_db, TOKEN_CANARY));
+        conn.execute("INSERT INTO docs_fts(docs_fts) VALUES('integrity-check')", [])
+            .expect("external-content FTS5 integrity-check passes");
+        let hits: i64 = conn
+            .query_row("SELECT count(*) FROM docs_fts WHERE docs_fts MATCH ?1", [TOKEN_CANARY], |r| r.get(0))
+            .unwrap();
+        assert_eq!(hits, 0);
+        let body: String = conn
+            .query_row("SELECT body FROM docs_fts WHERE docs_fts MATCH 'keptext'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, format!("Secret [vault:{TOKEN_NAME}] keptext"));
+        drop(conn);
+
+        // 2. Contentless FTS5 (`content=''`): cannot be updated or rebuilt -> Incomplete.
+        let cl_db = dir.path().join("contentless_fts.db");
+        let conn = Connection::open(&cl_db).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE ghost_fts USING fts5(body, content='');
+             INSERT INTO ghost_fts(rowid, body) VALUES(1, 'Hidden {TOKEN_CANARY}');"
+        ))
+        .unwrap();
+        assert_eq!(scrub_conversation_db(&cl_db, &vals), RedactOutcome::Incomplete);
+        drop(conn);
+    }
+
+    #[test]
+    fn wal_only_secret_skips_vacuum_when_rows_are_already_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let vals = vec![(TOKEN_NAME.to_owned(), TOKEN_CANARY.to_owned())];
+        let items = compile_items(&vals);
+        let bytes = byte_items(&items);
+
+        // 1. Secret written and then overwritten inside the WAL only: main .db and live rows are clean.
+        let db = dir.path().join("wal_only.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             PRAGMA secure_delete=ON;
+             CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO notes VALUES(1, 'baseline');",
+        )
+        .unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap();
+        // Write secret to WAL, then overwrite it with clean text (stays only in older WAL frames).
+        conn.execute("UPDATE notes SET body=?1 WHERE id=1", [format!("temp {TOKEN_CANARY}")]).unwrap();
+        conn.execute("UPDATE notes SET body='clean again' WHERE id=1", []).unwrap();
+
+        assert!(!file_mentions(&db, &bytes).unwrap(), "main .db must not contain the secret");
+        assert!(sidecars_mention(&db, &bytes).unwrap(), "WAL must contain the old frame");
+
+        let scrubbed = scrub_rows(&db, &items, &bytes, Duration::from_secs(2), false).unwrap();
+        assert_eq!(scrubbed.rows, 0);
+        assert!(!scrubbed.wal_busy);
+        assert!(!scrubbed.vacuumed, "must skip VACUUM when rows and main .db are already clean");
+        assert!(!raw_db_and_sidecars_contain_ci(&db, TOKEN_CANARY));
+        assert_eq!(scrub_conversation_db(&db, &vals), RedactOutcome::Clean);
+        drop(conn);
+
+        // 2. Large overflow page freed in WAL without secure_delete: checkpointing lands dirty free
+        //    page in main .db, so the fallback VACUUM still wipes it cleanly.
+        let db2 = dir.path().join("wal_freepage.db");
+        let conn2 = Connection::open(&db2).unwrap();
+        conn2
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 PRAGMA secure_delete=OFF;
+                 CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT);
+                 INSERT INTO notes VALUES(1, 'baseline');",
+            )
+            .unwrap();
+        conn2.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap();
+        conn2
+            .execute("UPDATE notes SET body=?1 WHERE id=1", [format!("big {TOKEN_CANARY} {}", "x".repeat(12000))])
+            .unwrap();
+        conn2.execute("UPDATE notes SET body='tiny' WHERE id=1", []).unwrap();
+        assert!(!file_mentions(&db2, &bytes).unwrap());
+        assert!(sidecars_mention(&db2, &bytes).unwrap());
+
+        assert_eq!(scrub_conversation_db(&db2, &vals), RedactOutcome::Changed);
+        assert!(!raw_db_and_sidecars_contain_ci(&db2, TOKEN_CANARY));
+        drop(conn2);
     }
 
     /// Survey of a real store (read-only, never written): every blob of every conversation database
