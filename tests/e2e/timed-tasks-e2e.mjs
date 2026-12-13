@@ -179,7 +179,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   await limitsList.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
   await page.screenshot({ path: join(out, `settings-pair-limits-${device}.png`) });
-  const limitsBlock = page.locator('div:has(> section[aria-label="Pairs"])').last();
+  const limitsBlock = page.locator('section[aria-label="Pairs"]').last().locator("xpath=..");
   assert.match(await limitsBlock.innerText(), /DR window ↔ QL Nxsys[\s\S]*7 used in this window/);
   await limitsBlock.screenshot({ path: join(out, `settings-pair-limits-block-${device}.png`) });
   await ctx.close();
