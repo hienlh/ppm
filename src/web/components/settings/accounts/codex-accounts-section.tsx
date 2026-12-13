@@ -31,6 +31,14 @@ import { CodexResetCreditButton } from "./codex-reset-credit-button";
 import { AccountHint } from "./account-hint";
 import { codexPlanLabel } from "../../../../shared/codex-plan-label.ts";
 import { dailyGuardState } from "../../../../shared/codex-daily-guard.ts";
+import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
+import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
+import type { CapWindow } from "../../../../shared/account-usage-caps";
+
+/** A Codex account's cap windows: a plan with only a weekly quota has no 5-hour cap to set. */
+function codexCapWindows(u: { session?: unknown; weekly?: unknown }): CapWindow[] {
+  return u.session == null && u.weekly != null ? ["weekly"] : ["session", "weekly"];
+}
 
 /** Codex multi-account management, separate from Claude accounts because codex auth is owned
  *  by the app-server per CODEX_HOME. Added by API key, browser login, or ChatGPT device code. */
@@ -39,6 +47,8 @@ export function CodexAccountsSection() {
   const c = useCodexAccounts(() => setDialog(null));
   /** The signed-out account whose "Sign in again" chip was pressed. */
   const [signInAgain, setSignInAgain] = useState<CodexAccount | null>(null);
+  /** The account whose caps are being edited, with the windows it has. */
+  const [capsFor, setCapsFor] = useState<{ account: CodexAccount; windows: CapWindow[] } | null>(null);
 
   return (
     <div className="space-y-4">
@@ -111,6 +121,7 @@ export function CodexAccountsSection() {
                     <span className="text-[10px] uppercase tracking-wide text-text-subtle border border-border rounded px-1 shrink-0">
                       {a.type}
                     </span>
+                    <CapReachedChip state={a.capState} />
                     {codexPlanLabel(a.planType) && <span className="text-[10px] text-text-subtle shrink-0">{codexPlanLabel(a.planType)}</span>}
                     {/* Same control the Claude card uses, in the same place, so the two
                         sub-tabs read as one screen rather than two designs. */}
@@ -135,7 +146,13 @@ export function CodexAccountsSection() {
                       <TooltipContent side="top">Remove account</TooltipContent>
                     </Tooltip>
                   </div>
-                  <CodexUsageRows usage={u} />
+                  <CodexUsageRows usage={u} caps={a.usageCaps} />
+                  <AccountUsageCapsRow
+                    caps={a.usageCaps}
+                    state={a.capState}
+                    windows={codexCapWindows(u)}
+                    onEdit={() => setCapsFor({ account: a, windows: codexCapWindows(u) })}
+                  />
                   {u.session == null && (() => {
                     const guard = dailyGuardState(u.weekly);
                     return guard ? (
@@ -219,6 +236,19 @@ export function CodexAccountsSection() {
         onImport={(f) => void c.doImport(f)}
         error={c.err}
       />
+      {capsFor && (
+        <AccountUsageCapsDialog
+          accountName={capsFor.account.label}
+          caps={capsFor.account.usageCaps}
+          windows={capsFor.windows}
+          onSave={async (caps) => {
+            await c.saveCaps(capsFor.account.id, caps);
+            setCapsFor(null);
+            c.setMsg(`Usage caps saved for ${capsFor.account.label}.`);
+          }}
+          onCancel={() => setCapsFor(null)}
+        />
+      )}
       {signInAgain && (
         <CodexSignInAgainDialog account={signInAgain} onClose={() => setSignInAgain(null)} onDone={() => void c.load()} />
       )}

@@ -235,7 +235,18 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
         }
         // TS: `getSessionProvider(id) ?? "claude"`.
         let provider=known(c,&home,&id)?.map_or("claude",|k|k.provider);
-        crate::accounts::bind(c,&id,provider,body["accountId"].as_str().unwrap_or_default())?;
+        let account_id=body["accountId"].as_str().unwrap_or_default();
+        // A switch onto an account at its own usage cap is refused: the chat's next turn would only move it away again.
+        if let Some(record)=crate::accounts::store::account(c,provider,account_id)? {
+            let caps=crate::accounts::usage_caps::block_for(c,provider,&record,chrono::Utc::now().timestamp_millis(),false);
+            if let Some(b)=caps {
+                let label=crate::accounts::usage_caps::label_of(&record);
+                let why=if b.early {format!("{label} is close to its {}% {} cap and likely to reach it before the next usage reading",b.cap,b.window.label())}
+                    else {format!("{label} is at its {}% {} cap",b.cap,b.window.label())};
+                return Err(Failure(crate::accounts::usage_caps::REFUSAL_STATUS,why));
+            }
+        }
+        crate::accounts::bind(c,&id,provider,account_id)?;
         Ok(crate::api::ok(json!({"accountId":body["accountId"]})))
     })
     .await

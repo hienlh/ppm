@@ -143,7 +143,24 @@ fn read_auth(home:&Path,id:&str)->Option<String>{
     Some(raw)
 }
 fn portable(a: &Value, t: &Value, refresh: bool) -> Value {
-    json!({"id":a["id"],"label":a["label"],"email":a["email"],"access_token":t["accessToken"],"refresh_token":if refresh{t["refreshToken"].clone()}else{json!("")},"expires_at":a["expiresAt"],"status":a["status"],"cooldown_until":a["cooldownUntil"],"priority":a["priority"],"total_requests":a["totalRequests"],"last_used_at":a["lastUsedAt"],"created_at":a["createdAt"],"profile_json":a.get("profileData").filter(|v|!v.is_null()).map(Value::to_string),"granted_at":a["grantedAt"],"refresh_expires_at":a["refreshExpiresAt"],"reauth_required":i32::from(a["reauthRequired"]==true),"last_refresh_attempt_at":null})
+    with_caps(json!({"id":a["id"],"label":a["label"],"email":a["email"],"access_token":t["accessToken"],"refresh_token":if refresh{t["refreshToken"].clone()}else{json!("")},"expires_at":a["expiresAt"],"status":a["status"],"cooldown_until":a["cooldownUntil"],"priority":a["priority"],"total_requests":a["totalRequests"],"last_used_at":a["lastUsedAt"],"created_at":a["createdAt"],"profile_json":a.get("profileData").filter(|v|!v.is_null()).map(Value::to_string),"granted_at":a["grantedAt"],"refresh_expires_at":a["refreshExpiresAt"],"reauth_required":i32::from(a["reauthRequired"]==true),"last_refresh_attempt_at":null}), a, "usage_caps")
+}
+/// An account's usage caps travel with it, under `key`, only when it has any: a backup without them stays as it was.
+fn with_caps(mut row: Value, a: &Value, key: &str) -> Value {
+    if a["usageCaps"].is_object() {
+        row[key] = a["usageCaps"].clone();
+    }
+    row
+}
+/// The caps a backup row carries, applied onto `a` one window at a time: a value this account cannot take (a Fable cap
+/// on a Codex row, 150) is skipped and the others still restored.
+fn restore_caps(a: &mut Value, caps: &Value, fable_allowed: bool) {
+    let Some(map) = caps.as_object() else { return };
+    for (k, v) in map {
+        let mut one = serde_json::Map::new();
+        one.insert(k.clone(), v.clone());
+        let _ = super::usage_caps::apply_patch(a, &Value::Object(one), fable_allowed);
+    }
 }
 async fn refresh_selected(s: &Server, ids: Value) -> Result<(), api::Failure> {
     let home = s.home.clone();
@@ -210,7 +227,7 @@ async fn export_with(
             let id=a["id"].as_str().unwrap_or_default();
             let t=store::tokens(db,&home,provider,id)?.unwrap_or_default();
             if provider=="claude"{rows.push(portable(&a,&t,body["includeRefreshToken"]==true))}else{ // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
-                rows.push(json!({"id":id,"label":a["label"],"type":a["type"],"planType":a["planType"],"dailyGuardEnabled":a["dailyGuardEnabled"],"authJson":read_auth(&home,id),"creds":t}));
+                rows.push(with_caps(json!({"id":id,"label":a["label"],"type":a["type"],"planType":a["planType"],"dailyGuardEnabled":a["dailyGuardEnabled"],"authJson":read_auth(&home,id),"creds":t}),&a,"usageCaps"));
             }
         }
         let (data,filename)=if provider=="claude"{(json!(rows),"ppm-accounts-backup.json")}else{(json!({"magic":"ppm-codex-accounts-backup","accounts":rows}),"ppm-codex-accounts-backup.json")}; // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
@@ -293,6 +310,7 @@ async fn import_with(
                     crate::platform::atomic_replace_file_at(&directory,"auth.json",raw.as_bytes(),Some(0o600),false).map_err(|e|api::bad(e.to_string()))?;
                 }
                 let a=json!({"id":id,"label":row["label"].as_str().filter(|v|!v.is_empty()).unwrap_or("Imported"),"type":row["type"],"home":dir,"planType":row["planType"],"dailyGuardEnabled":row["dailyGuardEnabled"]!=false,"status":"active","addedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
+                let mut a=a;restore_caps(&mut a,&row["usageCaps"],false);
                 store::save(db,&home,provider,&a,&row["creds"])?;
                 imported+=1;
             }
@@ -312,6 +330,7 @@ async fn import_with(
             }else{
                 json!({"id":id,"label":row["label"],"email":row["email"],"expiresAt":row["expires_at"],"status":match row["status"].as_str(){Some("cooldown")=>"cooldown",Some("disabled")=>"disabled",_=>"active"},"cooldownUntil":row["cooldown_until"],"priority":row["priority"].as_i64().unwrap_or(0),"totalRequests":row["total_requests"].as_i64().unwrap_or(0),"lastUsedAt":row["last_used_at"],"profileData":row["profile_json"].as_str().and_then(|v|serde_json::from_str::<Value>(v).ok()),"createdAt":chrono::Utc::now().timestamp(),"grantedAt":row["granted_at"],"refreshExpiresAt":row["refresh_expires_at"],"reauthRequired":false})
             };
+            let mut a=a;restore_caps(&mut a,&row["usage_caps"],true);
             store::save(db,&home,provider,&a,&json!({"accessToken":access,"refreshToken":refresh}))?;
             if !refresh.is_empty() && a["status"]!="disabled"{refresh_ids.push(a["id"].as_str().unwrap_or_default().to_owned());}
             imported+=1;

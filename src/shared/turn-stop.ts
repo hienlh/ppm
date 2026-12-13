@@ -36,6 +36,9 @@ export const isSessionMissingMessage = (text: string): boolean => text.startsWit
 /** The stop came with recovery switched off, so turning it on would have saved this chat. */
 export const sessionMissingRecoveryOff = (stop: TurnStop): boolean => stop.message.includes(RECOVERY_OFF_MARK);
 
+/** Every account was at its own usage cap, so the turn was refused before it started (`usage_caps.rs`). */
+export const isAccountsCappedStop = (stop: TurnStop): boolean => stop.subtype === "error_accounts_capped";
+
 /** A Claude CLI running on its own sign-in, signed out (`cliSignedOutMessage`). */
 export const isCliSignedOutStop = (stop: TurnStop): boolean => stop.message.startsWith("Claude Code on this computer is signed out.");
 
@@ -44,6 +47,10 @@ export function describeTurnStop(stop: TurnStop): { title: string; detail: strin
   if (isSessionMissingStop(stop)) {
     const [, ...rest] = stop.message.split("\n").map((line) => line.trim()).filter(Boolean);
     return { title: SESSION_MISSING_HEAD, detail: rest.length > 0 ? rest.join(" ") : null };
+  }
+  if (isAccountsCappedStop(stop)) {
+    const [first, ...rest] = stop.message.split("\n").map((line) => line.trim()).filter(Boolean);
+    return { title: (first ?? "Every account is at its usage cap").replace(/\.$/, ""), detail: rest.length > 0 ? rest.join(" ") : null };
   }
   if (stop.subtype === "error_max_turns") {
     const limit = /maximum number of turns \((\d+)\)/i.exec(stop.message)?.[1];
