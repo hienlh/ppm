@@ -47,7 +47,18 @@ struct Row {
 
 impl Row {
     fn read(&self) -> Option<String> {
-        open(&self.s).ok()?.query_row("SELECT value FROM settings WHERE key=?", [self.key], |r| r.get(0)).optional().ok().flatten()
+        let loaded = open(&self.s).and_then(|db| {
+            db.query_row("SELECT value FROM settings WHERE key=?", [self.key], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())
+        });
+        match loaded {
+            Ok(v) => v,
+            Err(e) => {
+                log_warn!("assistant-startup", "could not read {}: {e}", self.key);
+                None
+            }
+        }
     }
     fn write(&self, json: &str) {
         let saved = open(&self.s).and_then(|db| {
@@ -907,7 +918,6 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         }
     });
 
-    stop_on_signals(s.clone());
     let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure]) });
     *STARTED.lock().unwrap() = Some(started.clone());
     Some(started)
@@ -930,93 +940,34 @@ pub fn stop() {
     started.watch.stop();
 }
 
-/// Clean shutdown sequence shared by Unix signal handlers and Windows console/shutdown-file handlers:
-/// writes the clean stop row first, stops always-on script schedules (`scheduler-core.ts::stop`),
-/// stops the Telegram bridge, and tears down the Assistant wake services.
+/// Clean shutdown sequence invoked by `main.rs`'s unified signal handler (Unix SIGTERM/SIGINT,
+/// Windows console control events and `.server-shutdown` file): writes the clean stop row first
+/// (matching TS `noteServerStop`, on a blocking thread so `busy_timeout` never stalls async tasks),
+/// then stops PTYs, always-on script schedules (`scheduler-core.ts::stop`), the Telegram bridge,
+/// and the memory host concurrently, before stopping command scopes and tearing down the Assistant
+/// wake services.
 pub(crate) async fn shutdown(s: &Server, trigger: &str) {
-    record_clean_stop(s, trigger);
-    s.terminals.kill_all().await;
-    crate::schedules::stop(s).await;
-    super::telegram::bridge::stop().await;
-    s.memory_host.stop().await;
+    let s_stop = s.clone();
+    let trigger_owned = trigger.to_owned();
+    let _ = tokio::task::spawn_blocking(move || record_clean_stop(&s_stop, &trigger_owned)).await;
+    tokio::join!(
+        s.terminals.kill_all(),
+        crate::schedules::stop(s),
+        super::telegram::bridge::stop(),
+        s.memory_host.stop(),
+    );
     crate::chat_session_processes::stop_command_scopes_sync();
     stop();
 }
 
-/// SIGTERM and SIGINT end the process the way the reference's shutdown does: the stop is written to the run log first
-/// (`noteServerStop`), so the next start reads as a restart and not a crash. SIGKILL, a power cut and a panic leave no
-/// stop behind, which is exactly how the next start tells them apart.
-#[cfg(unix)]
-fn stop_on_signals(s: Server) {
-    use tokio::signal::unix::{signal, SignalKind};
-    tokio::spawn(async move {
-        let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
-            log_warn!("assistant-startup", "could not listen for SIGTERM; a stop will read as a crash");
-            return;
-        };
-        let trigger = tokio::select! { _ = term.recv() => "SIGTERM", _ = int.recv() => "SIGINT" };
-        shutdown(&s, trigger).await;
-        std::process::exit(0);
-    });
-}
-
 #[cfg(any(windows, test))]
-fn take_shutdown_file(path: &std::path::Path) -> bool {
+pub(crate) fn take_shutdown_file(path: &std::path::Path) -> bool {
     if path.exists() {
         let _ = std::fs::remove_file(path);
         true
     } else {
         false
     }
-}
-
-/// On Windows, SIGTERM maps to TerminateProcess and never fires graceful handlers. Listen for
-/// console control events (`ctrl_c`/`ctrl_break`/`ctrl_close`/`ctrl_shutdown`) and poll
-/// `<ppm-home>/.server-shutdown` every 200ms just like `src/server/index.ts`.
-#[cfg(windows)]
-fn stop_on_signals(s: Server) {
-    use std::time::Duration;
-    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
-    tokio::spawn(async move {
-        let mut sig_int = ctrl_c().ok();
-        let mut sig_break = ctrl_break().ok();
-        let mut sig_close = ctrl_close().ok();
-        let mut sig_shutdown = ctrl_shutdown().ok();
-        if sig_int.is_none() && sig_break.is_none() && sig_close.is_none() && sig_shutdown.is_none() {
-            log_warn!("assistant-startup", "could not install Windows console control handlers; relying on .server-shutdown polling");
-        }
-        let shutdown_file = s.home.join(".server-shutdown");
-        let mut poll = tokio::time::interval(Duration::from_millis(200));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        let trigger = loop {
-            tokio::select! {
-                res = async { sig_int.as_mut().unwrap().recv().await }, if sig_int.is_some() => {
-                    if res.is_some() { break "SIGINT"; }
-                    sig_int = None;
-                }
-                res = async { sig_break.as_mut().unwrap().recv().await }, if sig_break.is_some() => {
-                    if res.is_some() { break "SIGTERM"; }
-                    sig_break = None;
-                }
-                res = async { sig_close.as_mut().unwrap().recv().await }, if sig_close.is_some() => {
-                    if res.is_some() { break "SIGTERM"; }
-                    sig_close = None;
-                }
-                res = async { sig_shutdown.as_mut().unwrap().recv().await }, if sig_shutdown.is_some() => {
-                    if res.is_some() { break "SIGTERM"; }
-                    sig_shutdown = None;
-                }
-                _ = poll.tick() => {
-                    if take_shutdown_file(&shutdown_file) {
-                        break "shutdown file";
-                    }
-                }
-            }
-        };
-        shutdown(&s, trigger).await;
-        std::process::exit(0);
-    });
 }
 
 /// A clean stop of this run (the reference's `noteServerStop`); a supervised stop is also told by the supervisor's
@@ -1085,5 +1036,44 @@ mod tests {
         assert!(!server.schedules.always().is_shut_down());
         shutdown(&server, "SIGTERM").await;
         assert!(server.schedules.always().is_shut_down());
+    }
+
+    #[test]
+    fn record_server_stop_retries_transient_db_lock_and_ignores_sustained_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let store = row(&server, restart_news::SERVER_RUN_LOG_ROW);
+        let first = restart_news::record_server_start(&store, 1_000, 42, VERSION, None, |_| None);
+        assert_eq!(first.run.started_at, 1_000);
+
+        // 1) Transient write lock (200ms < 5s busy_timeout): SQLite retries and saves stoppedAt.
+        let lock_conn = Connection::open(dir.path().join("ppm-rs.db")).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            lock_conn.execute_batch("COMMIT;").unwrap();
+        });
+        restart_news::record_server_stop(&store, 1_000, 1_500, "SIGTERM");
+        releaser.join().unwrap();
+        let runs = restart_news::parse_runs(store.read().as_deref());
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].stopped_at, Some(1_500));
+        assert_eq!(runs[0].stop_trigger.as_deref(), Some("SIGTERM"));
+
+        // 2) Sustained write lock (> 5s busy_timeout): logs WARN, never panics, leaves second run unclean.
+        let second = restart_news::record_server_start(&store, 2_000, 43, VERSION, None, |_| None);
+        assert_eq!(second.run.started_at, 2_000);
+        let held = Connection::open(dir.path().join("ppm-rs.db")).unwrap();
+        held.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        restart_news::record_server_stop(&store, 2_000, 2_500, "SIGTERM");
+        held.execute_batch("COMMIT;").unwrap();
+        drop(held);
+
+        let runs = restart_news::parse_runs(store.read().as_deref());
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].stopped_at, None);
+        let third = restart_news::describe_start(3_000, VERSION, None, runs.last(), None);
+        assert_eq!(third["cleanStop"], json!(false));
+        assert_eq!(third["kind"], json!("crash"));
     }
 }
