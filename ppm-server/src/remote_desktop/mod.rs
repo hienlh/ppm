@@ -987,7 +987,6 @@ mod tests {
 
     #[cfg(unix)]
     fn write_fake_gst(dir: &std::path::Path, argv_log: &std::path::Path) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-gst-launch.sh");
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\ntrap 'exit 0' INT TERM\nprintf '\\000\\000\\000\\001\\147\\102\\300\\037\\215\\150\\000\\000\\000\\001\\150\\316\\070\\200\\000\\000\\000\\001\\145\\210\\204\\000\\021\\042\\000\\000\\000\\001\\147\\102\\300\\037\\215\\150\\000\\000\\000\\001\\150\\316\\070\\200\\000\\000\\000\\001\\145\\210\\204\\000\\021\\042\\000\\000\\000\\001'\nwhile true; do sleep 0.05; done\n",

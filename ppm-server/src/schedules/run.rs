@@ -629,7 +629,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_prompt_schedule_starts_resumes_rotates_and_handles_errors_and_timeouts() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -864,7 +863,6 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_prompt_schedule_sets_user_mcp_servers_to_ask_and_declines_their_calls() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -1027,7 +1025,6 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_prompt_schedule_times_out_during_init_or_thread_start_without_turn_start() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -1254,7 +1251,6 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn cursor_and_antigravity_prompt_schedules_resume_handle_errors_and_timeout() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -1509,7 +1505,6 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_prompt_schedule_persists_opening_title_over_transcript_prompt_and_across_rotation() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");

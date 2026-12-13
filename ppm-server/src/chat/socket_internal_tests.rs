@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::chat::internal_turn::{self, Origin, Request};
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 /// A CLI that stays up across turns. Each user message runs `steps.json` as PreToolUse hooks (request ids suffixed with

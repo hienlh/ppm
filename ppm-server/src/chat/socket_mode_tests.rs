@@ -5,7 +5,6 @@
 
 use super::*;
 use crate::chat::live_mode::{LiveSwitch, TakesEffect};
-use std::os::unix::fs::PermissionsExt;
 
 /// The fake CLI: after the handshake and the prompt, each step asks PreToolUse through its `callback` (`approve-write`
 /// unless named) and waits for the answer. While it waits it answers PPM's own control requests the way the CLI does: the

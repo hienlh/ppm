@@ -8,7 +8,6 @@
 //!   TS does: `done` only on a Claude CLI that has not finished a turn yet, then idle (gaps.md G17).
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 /// Claude (stream-json) with the CLI's own queue: pushes during a turn wait and then run together.

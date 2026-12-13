@@ -749,7 +749,6 @@ mod tests {
     #[cfg(unix)]
     impl FakeCli {
         async fn start() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(dir.path().join("ppm")).unwrap();

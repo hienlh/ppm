@@ -6,7 +6,6 @@
 //! as it came.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 /// Answers `initialize`, takes the prompt, runs the frames `turn` lists, then stays alive on its input like a parked CLI.
 fn fake_cli(turn: &str) -> String {

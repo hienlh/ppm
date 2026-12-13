@@ -4,7 +4,6 @@
 //! at the end of the chain.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 /// Answers `initialize` and every control request, then plays one script per user message, picked by a token in it.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3

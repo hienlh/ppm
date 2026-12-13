@@ -388,7 +388,6 @@ mod tests {
     /// A stand-in for `codex app-server`: logs every frame it is sent and answers the three calls a fork makes.
     #[cfg(unix)]
     fn fake_codex(dir: &std::path::Path, turns: usize, mode: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let log = dir.join("rpc.jsonl");
         let script = dir.join("fake-codex.py");
         crate::test_fakes::write_fake(&script, &format!(

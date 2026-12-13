@@ -851,7 +851,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn real_subprocess_probe_parses_version_stderr_and_timeout() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
 
         let ok_bin = dir.path().join("codex-ok");

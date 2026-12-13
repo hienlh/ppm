@@ -6,7 +6,6 @@
 use super::socket::{open_for_delivery, set_test_cli, DeliveryChat};
 use crate::Server;
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 

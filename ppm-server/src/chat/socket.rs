@@ -11021,6 +11021,21 @@ async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
         .unwrap();
     let broken_stdin = exited_child.stdin.take().unwrap();
     let _ = exited_child.wait().await;
+    // The child exiting is not yet "no reader": a process another test spawned at the same moment holds a copy of the
+    // pipe's read end until its exec finishes, and on macOS that exec waits out the first-run check of a fresh
+    // executable (hundreds of ms under a full run). Until that copy closes, a write lands in the pipe and succeeds.
+    // So wait until a probe write itself fails; the probe's bytes go nowhere either way.
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::fd::AsFd as _;
+        let mut probe = std::fs::File::from(broken_stdin.as_fd().try_clone_to_owned().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while probe.write(b"\n").is_ok() {
+            assert!(std::time::Instant::now() < deadline, "the exited child's stdin still has a reader after 10s");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
     let tok2 = match cards.lock().unwrap().claim(&state.lock().unwrap(), "req-acp") {
         ClaimOutcome::Claimed { token, .. } => token,
         other => panic!("expected Claimed after release_dispatch, got {other:?}"),
@@ -14860,7 +14875,6 @@ async fn a_failed_forced_decline_stops_claude_and_codex_but_antigravity_answers_
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn design_policy_ignores_remembered_approvals_across_pre_tool_use_and_can_use_tool() {
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
     let proj_dir = tmp.path().join("demo");

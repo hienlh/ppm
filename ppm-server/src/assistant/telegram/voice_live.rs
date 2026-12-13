@@ -612,8 +612,6 @@ impl VoiceDeps for LiveVoice {
 mod tests {
     use super::*;
     use serde_json::json;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     fn wav(seconds: f64) -> Vec<u8> {
         let data = (seconds * 32_000.0) as u32;

@@ -308,7 +308,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_schedule_falls_back_to_claude_passing_effort_and_cost_usd() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let server = crate::test_server(dir.path());

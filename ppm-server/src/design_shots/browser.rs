@@ -1186,7 +1186,6 @@ mod cross_platform_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     async fn wait_for_marker(path: &Path) -> serde_json::Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

@@ -2,7 +2,6 @@
 //! a card, what the card shows, the judge's verdicts and marks, and what the trace keeps.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 /// The fake CLI: after the handshake and the prompt, each step optionally streams a `tool_use`, then
 /// asks PreToolUse through its `callback` (`approve-write` unless named); every answer is appended to

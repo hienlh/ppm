@@ -695,7 +695,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_tunnel_respects_restarting_marker_and_kills_child_normally() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -741,7 +740,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pending_startup_cancel_and_shutdown_reap_child_and_publish_no_url() {
-        use std::os::unix::fs::PermissionsExt;
 
         async fn wait_for_pid_file(path: &Path) -> u32 {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -862,7 +860,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pre_spawn_shutdown_interleaving_never_spawns_late_or_leaks_unregistered_child() {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicU32, Ordering};
 
         let install_fake = |home: &Path| {
@@ -992,7 +989,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_waits_for_retiring_cancelled_and_superseded_children_to_be_reaped() {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicU32, Ordering};
 
         let install_withholding_fake = |home: &Path| {

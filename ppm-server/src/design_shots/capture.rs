@@ -896,7 +896,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn capture_with_fake_cdp_browser_verifies_pipe_port_fallback_fetch_guard_redirect_and_deadline() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("proj");

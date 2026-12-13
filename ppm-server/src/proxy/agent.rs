@@ -1817,7 +1817,6 @@ mod sdk_bridge_tests {
 #[cfg(all(test, unix))]
 mod agent_chat_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, sys

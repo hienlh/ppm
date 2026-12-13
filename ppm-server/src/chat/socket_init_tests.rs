@@ -3,7 +3,6 @@
 //! never fail the turn, and reach the turn loop as the SDK streams them.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 /// Writes a title change and an orphaned task's notice, then answers `initialize`, takes the prompt and finishes.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3

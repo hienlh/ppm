@@ -192,7 +192,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_default_provider_drafts_commit_message_via_fake_app_server() {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
         let dir = tempfile::tempdir().unwrap();

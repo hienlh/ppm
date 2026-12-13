@@ -1048,7 +1048,6 @@ mod tests {
     #[cfg(unix)] // the fake app-server is a shell script
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn create_session_names_a_codex_thread_with_thread_name_set() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let proj = dir.path().join("proj");
@@ -1116,7 +1115,6 @@ mod tests {
     #[cfg(unix)] // the fake app-server is a shell script
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_name_given_between_turns_reaches_codex_when_the_next_turn_starts() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let proj = dir.path().join("proj");
