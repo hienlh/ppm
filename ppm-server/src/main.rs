@@ -371,12 +371,15 @@ async fn run() -> storage::Result<()> {
 
     let effective_profile = storage::active_profile_resolved()?;
     let db_file = storage::db_file_name(effective_profile.as_deref())?;
+    let token_door = args.get(1).map(String::as_str) == Some("token") && cli::unknown_command::dev_doors_on();
     // A server started by hand must not join a live PPM's database (an inherited PPM_RS_HOME beats a script's PPM_HOME).
-    live_home_guard::check_server_start(&home, &db_file)?;
+    // The `token` dev door only prints the token, and contract suites ask a running scratch server for it.
+    if !token_door {
+        live_home_guard::check_server_start(&home, &db_file)?;
+    }
     // The port is taken BEFORE the database is opened (and migrated): a CLI that finds the port refused and no
     // endpoint file writes the database itself, so a server still migrating with its port free would be written
     // under. Bound first, the port reads as held (connects queue in the backlog) until the endpoint is published.
-    let token_door = args.get(1).map(String::as_str) == Some("token") && cli::unknown_command::dev_doors_on();
     let bound = if token_door { None } else { Some(tokio::net::TcpListener::bind(bind_addr).await?) };
     let db = storage::open_db_file(&home, &db_file, None)?;
     let token: String = db.query_row("SELECT token FROM auth", [], |r| r.get(0))?;

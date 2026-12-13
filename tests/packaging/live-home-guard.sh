@@ -47,11 +47,11 @@ wait_up() {
     return 1
 }
 
-# Waits up to 10 s for a pid to exit; echoes `exited` or `running`. (Started inside `$(...)`, it is not this shell's
+# Waits up to 30 s for a pid to exit (a refused server first waits 10 s for the holder to go); echoes `exited` or `running`. (Started inside `$(...)`, it is not this shell's
 # child, so `wait` cannot reap it: the log says why it stopped.)
 wait_exit() {
     pid=$1
-    for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    for _ in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
     if kill -0 "$pid" 2>/dev/null; then echo running; else echo exited; fi
 }
 
