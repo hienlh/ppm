@@ -311,12 +311,13 @@ async function testLinux() {
     // after the system folders, the rest of the caller's PATH (here the fake OS tools' folder).
     const tsPathLine = 'Environment="PATH=/tools:/usr/local/bin:/usr/bin:/bin"';
     const rsPathLine = `Environment="PATH=/tools:<HOME>/.local/bin:/usr/local/bin:/usr/bin:/bin:${rsBin}"`;
-    // Documented deviation (ppm/138, G19): Rust runs the service in a dedicated `<DATA_DIR>/work` (created on enable)
-    // instead of `<DATA_DIR>`, so an extension's working-folder root never exposes `ppm-rs.db` or its keys.
-    const rsForParity = rsNorm.replace(rsPathLine, tsPathLine).replace("WorkingDirectory=<DATA_DIR>/work\n", "WorkingDirectory=<DATA_DIR>\n");
+    // Documented deviation (ppm/138, G19): Rust runs the service in a dedicated `-<DATA_DIR>/work` (created on enable;
+    // `-` makes a deleted work dir non-fatal, `run_supervisor` recreates and enters it) instead of `<DATA_DIR>`, so an
+    // extension's working-folder root never exposes `ppm-rs.db` or its keys.
+    const rsForParity = rsNorm.replace(rsPathLine, tsPathLine).replace("WorkingDirectory=-<DATA_DIR>/work\n", "WorkingDirectory=<DATA_DIR>\n");
     assert(
       tsNorm === rsForParity &&
-        rsNorm.includes("WorkingDirectory=<DATA_DIR>/work\n") &&
+        rsNorm.includes("WorkingDirectory=-<DATA_DIR>/work\n") &&
         existsSync(join(rsHome, ".ppm/work")) &&
         rsNorm.includes("Type=notify") &&
         rsNorm.includes("NotifyAccess=all") &&
@@ -499,14 +500,10 @@ async function testDarwin() {
   if (existsSync(tsPlist) && existsSync(rsPlist)) {
     const tsNorm = normalizeText(readFileSync(tsPlist, "utf-8"), tsHome, ".ppm").replaceAll(tsBin, "<BIN>");
     const rsNorm = normalizeText(readFileSync(rsPlist, "utf-8"), rsHome, ".ppm").replaceAll(rsBin, "<BIN>");
-    // Documented deviation (ppm/138, G19): WorkingDirectory is `<DATA_DIR>/work` (logs stay in `<DATA_DIR>`).
-    const rsForParity = rsNorm.replace(
-      "<key>WorkingDirectory</key>\n    <string><DATA_DIR>/work</string>",
-      "<key>WorkingDirectory</key>\n    <string><DATA_DIR></string>",
-    );
+    // Plist keeps `<DATA_DIR>` (launchd has no non-fatal WorkingDirectory fallback; `run_supervisor`
+    // immediately recreates and chdirs into `<DATA_DIR>/work` before spawning `__serve__`, ppm/138 nit (a)).
     assert(
-      tsNorm === rsForParity &&
-        rsNorm.includes("<key>WorkingDirectory</key>\n    <string><DATA_DIR>/work</string>") &&
+      tsNorm === rsNorm &&
         existsSync(join(rsHome, ".ppm/work")) &&
         rsNorm.includes("<string>com.hienlh.ppm</string>") &&
         rsNorm.includes("<key>RunAtLoad</key>\n    <true/>") &&
@@ -516,11 +513,11 @@ async function testDarwin() {
         rsNorm.includes("<string><DATA_DIR>/ppm-launchd.log</string>") &&
         rsNorm.includes("<key>ThrottleInterval</key>\n    <integer>10</integer>") &&
         rsNorm.includes("/opt/homebrew/bin:/custom/bin:/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin"),
-      "darwin plist: TS == Rust normalized byte-for-byte parity (with dedicated <DATA_DIR>/work)",
+      "darwin plist: TS == Rust normalized byte-for-byte parity",
       `\n--- TS ---\n${tsNorm}\n--- RS ---\n${rsNorm}`,
     );
   } else {
-    fail("darwin plist: TS == Rust normalized byte-for-byte parity (with dedicated <DATA_DIR>/work)", "plist missing");
+    fail("darwin plist: TS == Rust normalized byte-for-byte parity", "plist missing");
   }
 
   // Status parity: loaded vs unloaded (enabled stays true when plist exists even if unloaded!)
@@ -672,16 +669,15 @@ async function testWindows() {
     const rsLimit = "<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>";
     const tsArgs = '<Arguments>"<DATA_DIR>/run-ppm.vbs"</Arguments>';
     const rsArgs = '<Arguments>//B //Nologo //E:JScript "<DATA_DIR>/run-ppm.js"</Arguments>';
-    // Documented deviation (ppm/138, G19): Rust sets `<WorkingDirectory><DATA_DIR>/work</WorkingDirectory>` in `<Exec>`.
-    const rsNoWork = rsNorm.replace("      <WorkingDirectory><DATA_DIR>/work</WorkingDirectory>\n", "");
+    // The task XML omits `<WorkingDirectory>` (Task Scheduler hard-fails CreateProcess with 0x8007010B when it is
+    // missing; `__ensure_supervisor__` and `run_supervisor` recreate and enter `<DATA_DIR>/work`, ppm/138 nit a).
     assert(
       tsDec.hasBom &&
         rsDec.hasBom &&
         tsNorm.includes("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") &&
         tsNorm.includes(tsArgs) &&
-        tsNorm.replace("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", rsLimit).replace(tsArgs, rsArgs) === rsNoWork &&
-        rsNorm.includes("<WorkingDirectory><DATA_DIR>/work</WorkingDirectory>") &&
-        existsSync(join(rsHome, ".ppm/work")) &&
+        tsNorm.replace("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", rsLimit).replace(tsArgs, rsArgs) === rsNorm &&
+        !rsNorm.includes("<WorkingDirectory>") &&
         rsNorm.includes(rsLimit) &&
         rsNorm.startsWith('<?xml version="1.0" encoding="UTF-16"?>') &&
         rsNorm.includes("<Priority>5</Priority>") &&
@@ -691,11 +687,11 @@ async function testWindows() {
         rsNorm.includes("<RunLevel>LeastPrivilege</RunLevel>") &&
         rsNorm.includes("<Command>wscript.exe</Command>") &&
         rsNorm.includes(rsArgs),
-      "win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the action, run limit and <DATA_DIR>/work",
+      "win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the action and run limit",
       `tsBom=${tsDec.hasBom} rsBom=${rsDec.hasBom}\n--- TS ---\n${tsNorm}\n--- RS ---\n${rsNorm}`,
     );
   } else {
-    fail("win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the action, run limit and <DATA_DIR>/work", "XML missing");
+    fail("win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the action and run limit", "XML missing");
   }
 
   // schtasks /Create + legacy reg delete sequence + taskVersion (TS 2, Rust 3)
