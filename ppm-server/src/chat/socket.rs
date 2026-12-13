@@ -10955,6 +10955,36 @@ async fn ws_handoff_aborted_during_actor_shutdown_leaves_card_open_and_unclaimed
     assert!(persisted["answer"].is_null());
 }
 
+/// The stdin of a child that has exited, for a test whose write must fail. The child exiting is not yet "no reader": a
+/// process another test spawned at the same moment holds a copy of the pipe's read end until its exec finishes, and on
+/// macOS that exec waits out the first-run check of a fresh executable (hundreds of ms under a full run). Until that
+/// copy closes a write lands in the pipe and succeeds, so this waits until a probe write itself fails; the probe's
+/// bytes go nowhere either way.
+#[cfg(test)]
+async fn stdin_of_an_exited_child() -> tokio::process::ChildStdin {
+    let mut child = tokio::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let _ = child.wait().await;
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::fd::AsFd as _;
+        let mut probe = std::fs::File::from(stdin.as_fd().try_clone_to_owned().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while probe.write(b"\n").is_ok() {
+            assert!(std::time::Instant::now() < deadline, "the exited child's stdin still has a reader after 10s");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    stdin
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
@@ -11012,30 +11042,7 @@ async fn acp_failed_permission_write_leaves_card_open_and_unanswered() {
     assert!(persisted["answer"].is_null());
 
     // Case 2: real broken-pipe ChildStdin (child exits immediately before write) also fails cleanly and releases dispatch.
-    let mut exited_child = tokio::process::Command::new("sh")
-        .args(["-c", "exit 0"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let broken_stdin = exited_child.stdin.take().unwrap();
-    let _ = exited_child.wait().await;
-    // The child exiting is not yet "no reader": a process another test spawned at the same moment holds a copy of the
-    // pipe's read end until its exec finishes, and on macOS that exec waits out the first-run check of a fresh
-    // executable (hundreds of ms under a full run). Until that copy closes, a write lands in the pipe and succeeds.
-    // So wait until a probe write itself fails; the probe's bytes go nowhere either way.
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::fd::AsFd as _;
-        let mut probe = std::fs::File::from(broken_stdin.as_fd().try_clone_to_owned().unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while probe.write(b"\n").is_ok() {
-            assert!(std::time::Instant::now() < deadline, "the exited child's stdin still has a reader after 10s");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
+    let broken_stdin = stdin_of_an_exited_child().await;
     let tok2 = match cards.lock().unwrap().claim(&state.lock().unwrap(), "req-acp") {
         ClaimOutcome::Claimed { token, .. } => token,
         other => panic!("expected Claimed after release_dispatch, got {other:?}"),
@@ -11290,15 +11297,7 @@ async fn http_card_answer_carries_actor_ack_for_failed_write_queued_delete_stale
             },
         );
 
-        let mut exited_child = tokio::process::Command::new("sh")
-            .args(["-c", "exit 0"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let broken_stdin = exited_child.stdin.take().unwrap();
-        let _ = exited_child.wait().await;
+        let broken_stdin = stdin_of_an_exited_child().await;
         let broken_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(Some(broken_stdin), false);
 
         let cards_actor = cards.clone();
@@ -12029,15 +12028,7 @@ async fn http_card_answer_concurrent_loser_and_failed_winner_keep_db_card_open()
             },
         );
 
-        let mut exited_child = tokio::process::Command::new("sh")
-            .args(["-c", "exit 0"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let broken_stdin = exited_child.stdin.take().unwrap();
-        let _ = exited_child.wait().await;
+        let broken_stdin = stdin_of_an_exited_child().await;
         let broken_rpc = crate::antigravity::acp::AcpRpc::from_stdin_for_test(Some(broken_stdin), false);
 
         let mut live_child = tokio::process::Command::new("cat")
