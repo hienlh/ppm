@@ -187,13 +187,9 @@ So, today:
   with the Mac to itself (beta.2: 127 minutes wall clock, including a 7-minute wait for another chat's build).
   `release-darwin.sh` keeps both architectures in one run and sequential by default.
 - **No release builds in Docker on HIEN-PC.** Docker Desktop's VM there is 8 GB and is shared with other containers.
-- **A native HIEN-PC build is Windows only**, through `scripts\release-windows.ps1`. It refuses to start below 24 GB
-  of free commit, which is the 14 GB peak plus the 10 GB floor. It also runs the build inside a Windows job object
-  capped at 18 GB, so a build that grows past the cap fails instead of starving PPM and the chats. In practice that
-  means at night, or with the Docker VM stopped. It is not faster than the Mac's cross-build; it frees the Mac. Its
-  first end-to-end run was waited for from 21:40 UK on 2026-12-12 to 05:40 UK the next morning: free commit never
-  passed 14.4 GB, so it has not run yet. Only the job-object cap was tested on its own (a 200 MB child ran and a
-  400 MB child was refused under a 300 MB cap).
+- **A native Windows build on HIEN-PC needs ~14 GB and never had the headroom; Windows stays cross-built on the Mac**
+  (`docs/windows-switch.md`). From 21:40 UK on 2026-12-12 to 05:40 UK the next morning, free commit never passed
+  14.4 GB, against the 24 GB a native build needs (its 14 GB plus the PC's 10 GB floor).
 - **Releases stay on the Mac** (anh, 2026-12-12): darwin one architecture after the other, `release-fast` for test and
   hotfix builds. Only a machine with the memory for a second fat-LTO link beside the Mac's would shorten a release
   further; a 32 GB Mac can try `PPM_DARWIN_PARALLEL=1`, which was not measured here.
@@ -207,9 +203,6 @@ So, today:
   refuses, and `PPM_DARWIN_PARALLEL=1` to build both architectures at once on a Mac with the memory for it (off by
   default; each architecture now has its own target directory, `<dir>-arm64` and `<dir>-x64`, because cargo locks a
   target directory).
-- `scripts/release-windows.ps1` builds win32-x64 natively on the Windows PC (`-Setup` installs rustc 1.100.1,
-  zig 0.17.1 and cargo-zigbuild 0.24.1 under `D:\ppm-build`, with checksums verified). It builds from a worktree of
-  the ref, checks `ppm.exe --version`, and writes `ppm-rs-win32-x64.tar.gz` with its `.sha256`.
 
 ### Before and after
 
@@ -223,7 +216,7 @@ Times in minutes, all measured (beta.1 on 2026-12-11, everything else on 2026-12
 | web + pack + dry-run | 2–3 | unchanged |
 | **Release, wall clock** | **139** (beta.1), **127** (beta.2) | ~115 when the Mac is free; shorter only with a second machine that has the memory |
 | Test build of a release target (darwin-arm64) | 42.6 (`--release`, fat LTO) | **6.6** (`release-fast`) |
-| win32-x64 hotfix/test build | Mac cross, same settings by environment: median 10.4, range 6.2–23.7 over 11 builds (the long ones shared the Mac) | unchanged on the Mac; or HIEN-PC native **12.0** (`-j 8`, 14 GB peak), which leaves the Mac free |
+| win32-x64 hotfix/test build | Mac cross, same settings by environment: median 10.4, range 6.2–23.7 over 11 builds (the long ones shared the Mac) | unchanged on the Mac (HIEN-PC native measured 12.0 with a 14 GB peak, and has no room for it) |
 
 ## Testing the pipeline without GitHub
 

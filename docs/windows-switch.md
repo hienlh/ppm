@@ -59,8 +59,8 @@ cargo +1.100.1 build --locked --profile release-fast -j 4 --target x86_64-pc-win
 (`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`); a branch older than the profile still needs
 those two variables and `--release`.
 
-Or on the PC itself, natively: `scripts\release-windows.ps1 <ref>` (once `-Setup`). It needs about 24 GB of free
-commit, because ppm-server's rustc alone takes about 14 GB on Windows; see `docs/release-ci.md`, "Two machines".
+Not on the PC itself: a native Windows build of ppm-server takes about 14 GB, which the PC does not have to spare
+(`docs/release-ci.md`, "Two machines and build speed").
 
 Assembling it (`$v` is the version the binaries were built from):
 
