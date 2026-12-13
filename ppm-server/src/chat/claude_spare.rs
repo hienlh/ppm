@@ -444,7 +444,9 @@ mod tests {
         cli: std::path::PathBuf,
     }
 
-    /// A CLI that logs its start and then waits on stdin; `die` makes it exit. Warmed up once by
+    /// A CLI that logs its start and then waits on stdin; `die` makes it exit. Its stdin closing does not: dropping a
+    /// `Connection` closes that pipe as well as killing the child, so a fake that ended at EOF would look killed even
+    /// with the kill gone, and "its CLI killed" below would test nothing. Warmed up once by
     /// [`crate::claude::write_python_fake`], so the spare limits below time the fake, not macOS's first-run check of it.
     fn fake() -> Fake {
         let dir = tempfile::tempdir().unwrap();
@@ -459,6 +461,7 @@ if "--die-soon" in sys.argv:
 for line in sys.stdin:
     if json.loads(line).get("request", {}).get("subtype") == "die":
         sys.exit(0)
+time.sleep(60)
 "#);
         Fake { dir, cli }
     }
@@ -489,13 +492,13 @@ for line in sys.stdin:
                 Ok(Parked::new(conn, super::super::claude_warm::Keep::new(), owned, Vec::new(), Instant::now(), 1000))
             })
         }
-        /// Whether the CLI started under `session` has gone (exited or reaped; a zombie counts as gone).
+        /// Whether the CLI started under `session` has gone (exited or reaped; a zombie counts as gone). Asked through
+        /// [`crate::platform::PinnedProcess::open`], which answers on every platform: reading `/proc` instead answered
+        /// "gone" on macOS for every process, so there these checks passed whether the CLI was killed or not.
         fn gone(&self, session: &str) -> bool {
             let Ok(pid) = std::fs::read_to_string(self.dir.path().join(format!("pid-{session}"))) else { return false };
-            match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
-                Err(_) => true,
-                Ok(stat) => stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')),
-            }
+            let pid = pid.trim().parse::<u32>().ok().and_then(crate::platform::ProcessId::from_u32).expect("the fake wrote its pid");
+            crate::platform::PinnedProcess::open(pid).is_none()
         }
         fn starts(&self) -> Vec<String> {
             std::fs::read_to_string(self.dir.path().join("starts")).unwrap_or_default().lines().map(str::to_owned).collect()
