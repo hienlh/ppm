@@ -689,65 +689,105 @@ async fn serve_until_shutdown(
     activity_guard: Option<supervisor::recycle::ServerActivityGuard>,
     shutdown_signals: ShutdownSignals,
 ) -> storage::Result<()> {
-    let trigger = {
-        #[cfg(windows)]
-        {
-            use axum::serve::ListenerExt;
-            let listener = listener.tap_io(|stream| {
-                storage::platform_win::clear_socket_inherit(stream);
-            });
-            tokio::select! {
-                res = axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                ) => {
-                    tokio::join!(
-                        assistant::startup::shutdown(root, "serve-exit"),
-                        shutdown_net.shutdown(shutdown_home),
-                    );
-                    drop(endpoint_guard);
-                    drop(activity_guard);
-                    res?;
-                    return Ok(());
-                }
-                trigger = shutdown_signals.wait() => trigger,
-            }
+    #[cfg(windows)]
+    {
+        use axum::serve::ListenerExt;
+        let listener = listener.tap_io(|stream| {
+            storage::platform_win::clear_socket_inherit(stream);
+        });
+        let serve = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        );
+        finish_serve_or_signal(
+            serve,
+            root,
+            shutdown_net,
+            shutdown_home,
+            endpoint_guard,
+            activity_guard,
+            shutdown_signals,
+        )
+        .await
+    }
+    #[cfg(not(windows))]
+    {
+        let serve = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        );
+        finish_serve_or_signal(
+            serve,
+            root,
+            shutdown_net,
+            shutdown_home,
+            endpoint_guard,
+            activity_guard,
+            shutdown_signals,
+        )
+        .await
+    }
+}
+
+async fn finish_serve_or_signal<F>(
+    serve: F,
+    root: &Server,
+    shutdown_net: &network::NetworkState,
+    shutdown_home: &std::path::Path,
+    endpoint_guard: Option<ops::endpoint_file::EndpointGuard>,
+    activity_guard: Option<supervisor::recycle::ServerActivityGuard>,
+    shutdown_signals: ShutdownSignals,
+) -> storage::Result<()>
+where
+    F: std::future::IntoFuture<Output = std::io::Result<()>>,
+{
+    enum Outcome {
+        Signal(&'static str),
+        ServeOk,
+        ServeErr(std::io::Error),
+    }
+    let outcome = tokio::select! {
+        res = serve => match res {
+            Ok(()) => Outcome::ServeOk,
+            Err(e) => Outcome::ServeErr(e),
+        },
+        trigger = shutdown_signals.wait() => Outcome::Signal(trigger),
+    };
+    // Unified teardown while the Tokio runtime is still alive. A listener `Err` deliberately skips
+    // `record_clean_stop` so the next start reports a crash, then exits with code 1.
+    let exit_code = match outcome {
+        Outcome::Signal(trigger) => {
+            tokio::join!(
+                assistant::startup::shutdown(root, trigger),
+                shutdown_net.shutdown(shutdown_home),
+            );
+            0
         }
-        #[cfg(not(windows))]
-        {
-            tokio::select! {
-                res = axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                ) => {
-                    tokio::join!(
-                        assistant::startup::shutdown(root, "serve-exit"),
-                        shutdown_net.shutdown(shutdown_home),
-                    );
-                    drop(endpoint_guard);
-                    drop(activity_guard);
-                    res?;
-                    return Ok(());
-                }
-                trigger = shutdown_signals.wait() => trigger,
-            }
+        Outcome::ServeOk => {
+            tokio::join!(
+                assistant::startup::shutdown(root, "serve-exit"),
+                shutdown_net.shutdown(shutdown_home),
+            );
+            0
+        }
+        Outcome::ServeErr(e) => {
+            log_warn!("server", "HTTP listener exited with error: {e}");
+            tokio::join!(
+                assistant::startup::shutdown_unclean(root),
+                shutdown_net.shutdown(shutdown_home),
+            );
+            1
         }
     };
-    // Unified graceful shutdown on SIGTERM/SIGINT/shutdown-file: the listening socket is already
-    // dropped above, and every teardown step runs to completion while the Tokio runtime is alive.
-    tokio::join!(
-        assistant::startup::shutdown(root, trigger),
-        shutdown_net.shutdown(shutdown_home),
-    );
     drop(endpoint_guard);
     drop(activity_guard);
     let _ = std::io::Write::flush(&mut std::io::stdout());
     let _ = std::io::Write::flush(&mut std::io::stderr());
-    // Exit directly once graceful teardown finishes (matching TS `src/server/index.ts` and avoiding
+    // Exit directly once teardown finishes (matching TS `src/server/index.ts` and avoiding
     // `#[tokio::main]` dropping the runtime while an in-flight `spawn_blocking` task is inside
     // `Handle::block_on` with a timer, which shuts down the time driver first and panics that worker
     // at `tokio/src/runtime/time/entry.rs` with "A Tokio 1.x context was found, but it is being shutdown.").
-    std::process::exit(0);
+    std::process::exit(exit_code);
 }
 
 struct ShutdownSignals {
@@ -2270,7 +2310,7 @@ mod shutdown_panic_tests {
             assistant::chat_control::install(server.clone());
             assistant::startup::start(server.clone()).expect("assistant startup");
             let _pty = server.terminals.create_marked(&home, home.clone()).expect("create test pty");
-            if mode == "locked_with_block_on" {
+            if mode == "locked_with_block_on" || mode == "serve_err" {
                 // Production had live PTY sessions (`terminal.sessions=22`) so `terminals.kill_all()`
                 // yields on its 500ms grace sleep right after `record_clean_stop`, plus an in-flight
                 // `spawn_blocking` task calling `Handle::current().block_on(sleep)` (like `specs::read::view`
@@ -2285,21 +2325,40 @@ mod shutdown_panic_tests {
                 let _ = rx.await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            if mode == "serve_err" {
+                assert!(
+                    endpoint_guard.as_ref().and_then(|g| g.path()).is_some_and(|p| p.exists()),
+                    "endpoint file must exist before listener error"
+                );
+            }
             println!("\nP137-READY");
             let _ = std::io::stdout().flush();
             let shutdown_net = server.network.clone();
             let shutdown_home = (*server.home).clone();
-            serve_until_shutdown(
-                listener,
-                app,
-                &server,
-                &shutdown_net,
-                &shutdown_home,
-                endpoint_guard,
-                None,
-                shutdown_signals,
-            )
-            .await
+            if mode == "serve_err" {
+                finish_serve_or_signal(
+                    async { Err(std::io::Error::other("simulated listener error")) },
+                    &server,
+                    &shutdown_net,
+                    &shutdown_home,
+                    endpoint_guard,
+                    None,
+                    shutdown_signals,
+                )
+                .await
+            } else {
+                serve_until_shutdown(
+                    listener,
+                    app,
+                    &server,
+                    &shutdown_net,
+                    &shutdown_home,
+                    endpoint_guard,
+                    None,
+                    shutdown_signals,
+                )
+                .await
+            }
         });
         res.unwrap();
     }
@@ -2460,5 +2519,44 @@ mod shutdown_panic_tests {
             None,
         );
         assert_eq!(next["cleanStop"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn serve_error_exits_1_without_clean_stop_or_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(dir.path(), "serve_err");
+        let pid = child.id();
+        let endpoint = ops::endpoint_file::endpoint_file_path("ppm-rs.db", pid, dir.path());
+
+        let (status, stderr) = wait_child(&mut child, Duration::from_secs(10));
+        assert!(
+            !stderr.contains("panicked"),
+            "listener error teardown must never panic:\n{stderr}"
+        );
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "listener error must exit with code 1 (status={status:?}):\n{stderr}"
+        );
+        assert!(
+            stderr.contains("simulated listener error"),
+            "listener error should be logged:\n{stderr}"
+        );
+        assert!(!endpoint.exists(), "endpoint file must be removed during error teardown");
+
+        // No stoppedAt written: next start must classify this exit as a crash, not a clean stop.
+        let runs = read_run_log(dir.path());
+        assert_eq!(runs.len(), 1, "expected one run in server_run_log: {runs:?}");
+        assert_eq!(runs[0].stopped_at, None, "listener Err must not write stoppedAt");
+        assert_eq!(runs[0].stop_trigger, None, "listener Err must not write stopTrigger");
+        let next = assistant::restart_news::describe_start(
+            runs[0].started_at + 10_000,
+            ops::upgrade::VERSION,
+            None,
+            runs.last(),
+            None,
+        );
+        assert_eq!(next["cleanStop"], serde_json::json!(false));
+        assert_eq!(next["kind"], serde_json::json!("crash"));
     }
 }
