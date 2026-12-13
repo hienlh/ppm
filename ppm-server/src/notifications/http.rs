@@ -69,7 +69,7 @@ pub async fn send_capped(
     follow: bool,
     max_bytes: u64,
 ) -> Result<Reply, String> {
-    Ok(send_inner(method, url, headers, body, timeout_seconds, follow, max_bytes, None).await?.0)
+    Ok(send_inner(method, url, headers, body, timeout_seconds, follow, max_bytes, &[]).await?.0)
 }
 
 /// `send` that also reads one response header (empty when absent), for an answer whose header matters (`retry-after`).
@@ -80,7 +80,21 @@ pub async fn send_reading_header(
     timeout_seconds: u64,
     header: &str,
 ) -> Result<(Reply, String), String> {
-    send_inner(method, url, headers, None, timeout_seconds, false, 4 * 1024 * 1024, Some(header)).await
+    let (reply, mut values) = send_inner(method, url, headers, None, timeout_seconds, false, 4 * 1024 * 1024, &[header]).await?;
+    Ok((reply, values.pop().unwrap_or_default()))
+}
+
+/// `send` that also reads several response headers, in the order named (each empty when absent): an answer whose
+/// headers carry the reading itself (Anthropic's `anthropic-ratelimit-unified-*`).
+pub async fn send_reading_headers(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<Body<'_>>,
+    timeout_seconds: u64,
+    names: &[&str],
+) -> Result<(Reply, Vec<String>), String> {
+    send_inner(method, url, headers, body, timeout_seconds, false, 4 * 1024 * 1024, names).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -92,15 +106,17 @@ async fn send_inner(
     timeout_seconds: u64,
     follow: bool,
     max_bytes: u64,
-    read_header: Option<&str>,
-) -> Result<(Reply, String), String> {
-    if read_header.is_some_and(|h| !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+    read_headers: &[&str],
+) -> Result<(Reply, Vec<String>), String> {
+    if read_headers.iter().any(|h| h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
         return Err("Invalid header".into());
     }
-    let write_out = match read_header {
-        Some(h) => format!("\n%header{{{h}}}\n%{{http_code}}"),
-        None => "\n%{http_code}".to_owned(),
-    };
+    // One line per header asked for, then the status: read back from the end, so a body with new lines in it is fine.
+    let mut write_out = String::new();
+    for h in read_headers {
+        write_out.push_str(&format!("\n%header{{{h}}}"));
+    }
+    write_out.push_str("\n%{http_code}");
     // `request = "HEAD"` leaves curl waiting for `Content-Length` body bytes (exit 18 / timeout);
     // `head` sets CURLOPT_NOBODY and `no-include` suppresses response headers from stdout.
     let mut config = if method.eq_ignore_ascii_case("HEAD") {
@@ -174,18 +190,20 @@ async fn send_inner(
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .ok_or("Malformed answer")?;
-    let (end, header) = if read_header.is_some() {
-        let at = out.stdout[..split].iter().rposition(|b| *b == b'\n').ok_or("Malformed answer")?;
-        (at, String::from_utf8_lossy(&out.stdout[at + 1..split]).trim().to_owned())
-    } else {
-        (split, String::new())
-    };
+    let mut end = split;
+    let mut values = Vec::with_capacity(read_headers.len());
+    for _ in read_headers {
+        let at = out.stdout[..end].iter().rposition(|b| *b == b'\n').ok_or("Malformed answer")?;
+        values.push(String::from_utf8_lossy(&out.stdout[at + 1..end]).trim().to_owned());
+        end = at;
+    }
+    values.reverse();
     Ok((
         Reply {
             status,
             body: out.stdout[..end].to_vec(),
         },
-        header,
+        values,
     ))
 }
 

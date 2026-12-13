@@ -117,6 +117,11 @@ pub(super) async fn pick_excluding(s: Server, exclude: Vec<String>, fable: bool)
 }
 
 async fn verify(token: &str) -> Value {
+    verify_at("https://api.anthropic.com", token).await
+}
+
+/// `verify` against `base` (tests point it at a local fake).
+pub(super) async fn verify_at(base: &str, token: &str) -> Value {
     if token.starts_with("sk-ant-oat") {
         let bearer = format!("Bearer {token}");
         let headers = [
@@ -127,7 +132,7 @@ async fn verify(token: &str) -> Value {
         ];
         if let Ok(r) = http::send(
             "GET",
-            "https://api.anthropic.com/api/oauth/profile",
+            &format!("{base}/api/oauth/profile"),
             &headers,
             None,
             10,
@@ -137,6 +142,15 @@ async fn verify(token: &str) -> Value {
         {
             if r.status == 429 {
                 return json!({"valid":true,"authMethod":"oauth_token"});
+            }
+            // TS `verifyToken`: a `claude setup-token` token (valid a year, scope `user:inference` only) has no profile
+            // to read but runs chats, which a free `count_tokens` call proves.
+            if super::claude_usage::is_missing_scope(r.status, &r.body) {
+                return if super::claude_usage::inference_at(base, token).await {
+                    json!({"valid":true,"authMethod":"oauth_token","inferenceOnly":true})
+                } else {
+                    json!({"valid":false})
+                };
             }
             if r.status == 200 {
                 if let Ok(p) = serde_json::from_slice::<Value>(&r.body) {
