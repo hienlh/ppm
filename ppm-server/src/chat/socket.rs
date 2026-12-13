@@ -1931,6 +1931,9 @@ fn live_mode_of(project: &str, mode: &str) -> String {
     if project == "__assistant__" { "default".into() } else { mode.to_owned() }
 }
 
+/// How many `turn_started` bindings a chat keeps for late joiners (TS `MAX_TURN_BINDINGS`).
+const MAX_TURN_BINDINGS: usize = 50;
+
 #[derive(Default)]
 struct Preview {
     /// TS `entry.effortStatus`: what the chat's Claude CLI last said about the effort it sends, asked at each turn's
@@ -2024,6 +2027,10 @@ struct Preview {
     claude_live: Option<Arc<super::live_mode::LiveMode>>,
     /// What the chat's context is measured by, for `done`'s `contextWindowPct`; kept across turns.
     context: super::context_meter::ContextMeter,
+    /// The chat's last completed turn as this process saw it, for `promptCache` in a greeting (TS `lastTurn*`).
+    last_turn: super::prompt_cache::LastTurn,
+    /// The last 50 `turn_started` bindings a late joiner needs to name its own messages' turns (TS `entry.turnBindings`).
+    turn_bindings: Vec<Value>,
     /// The chat's last request and a person's last words, which Smart's judge reads.
     requests: super::smart::LastRequests,
     /// The sockets waiting for their `queue_take_back` answer, which TS sends the asking socket alone (`_replyId`).
@@ -4183,6 +4190,26 @@ async fn add_effort_status(server: &Server, h: &Handle, state: &mut Value) {
     state["effortStatus"] = status;
 }
 
+/// What a chat the server already holds adds to its greeting, and to `ready`/`resync` (TS `ws/chat.ts`): whether its prompt
+/// cache is still warm (a Claude chat only, as only that provider states a window) and the turns it started, which name a
+/// tab's own messages.
+async fn add_entry_facts(server: &Server, h: &Handle, state: &mut Value) {
+    state["turnBindings"] = json!(h.preview.lock().unwrap().turn_bindings);
+    state["promptCache"] = if h.provider == Provider::Claude {
+        let session = state["sessionId"].as_str().unwrap_or_default().to_owned();
+        let (last, home) = (h.preview.lock().unwrap().last_turn.clone(), server.home.clone());
+        api::db(server.clone(), move |db| {
+            let persisted = if last.has_turn() { None } else { super::prompt_cache::read_persisted(db, &session)? };
+            let declared = super::prompt_cache::declared_ttl_ms(db, &home, &session);
+            Ok(super::prompt_cache::snapshot(declared, &last, persisted.as_ref()))
+        })
+        .await
+        .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+}
+
 /// TS `sendTurnEvents` for a chat that is not idle, read under the state lock the events are numbered under.
 fn turn_events_snapshot(h: &Handle) -> Option<Value> {
     let state = h.state.lock().unwrap();
@@ -4236,6 +4263,11 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
     enrich_initial_state(&server, &mut initial, h.provider, assistant).await;
     if reconnect {
         add_effort_status(&server, &h, &mut initial).await;
+        // TS's greeting of an existing entry always sends the queue, empty or not.
+        if initial.get("queue").is_none() {
+            initial["queue"] = json!([]);
+        }
+        add_entry_facts(&server, &h, &mut initial).await;
     }
     if ws
         .send(Message::Text(initial.to_string().into()))
@@ -4446,6 +4478,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             let mut state=h.state.lock().unwrap().clone();
                             enrich_initial_state(&server,&mut state,h.provider,assistant).await;
                             add_effort_status(&server,&h,&mut state).await;
+                            add_entry_facts(&server,&h,&mut state).await;
                             let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
                             for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","aiApproved","turnBindings","boundPermissionMode"]{
                                 if let Some(value)=state.get(key){reply[key]=value.clone();}
@@ -5492,7 +5525,18 @@ impl Turn {
         }
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {
-            Some("turn_started") => self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned),
+            Some("turn_started") => {
+                let mut p=self.preview.lock().unwrap();
+                p.turn_id=event["turnId"].as_str().map(str::to_owned);
+                // TS `rememberTurnBinding`: a turn a chat's own consumer sees (never an internal one, which TS runs outside
+                // the entry), 50 kept.
+                if let (Some(turn),false)=(event["turnId"].as_str(),p.origin==Some(crate::assistant::full_mode::TurnOrigin::Internal)){
+                    let mut binding=json!({"turnId":turn});
+                    if let Some(client)=event["clientMessageId"].as_str(){binding["clientMessageId"]=json!(client);}
+                    p.turn_bindings.push(binding);
+                    if p.turn_bindings.len()>MAX_TURN_BINDINGS{let extra=p.turn_bindings.len()-MAX_TURN_BINDINGS;p.turn_bindings.drain(..extra);}
+                }
+            }
             Some("phase_changed") => {
                 if s["phase"] == event["phase"] { return; }
                 let was_idle = s["phase"] == "idle";
@@ -5547,6 +5591,10 @@ impl Turn {
                         preview.origin == Some(crate::assistant::full_mode::TurnOrigin::Internal),
                     )
                 };
+                if !internal {
+                    // The cache was just written: that is what its retention window is measured from.
+                    self.preview.lock().unwrap().last_turn.done(&event, jiff::Timestamp::now().as_millisecond());
+                }
                 let turn_stop = s.get("turnStop").filter(|v| !v.is_null()).cloned();
                 let due = {
                     let preview = self.preview.lock().unwrap();
@@ -5801,6 +5849,10 @@ impl Turn {
         let client = msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg, false).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
+        // TS: `initializing`, then `connecting` as the consumer starts — through the CLI's start and until its first system
+        // frame, with a beat every 5 s carrying the elapsed seconds (`connect_heartbeat.rs`).
+        self.emit(json!({"type":"phase_changed","phase":"connecting"}));
+        let mut connecting=Some(super::connect_heartbeat::Heartbeat::start(self.events.clone(),self.state.clone()));
         let id=self.id.clone();
         if self.project==super::internal::PROJECT {
             // Registration may have moved this internal chat into a project since its last turn (`Chats::rehome`).
@@ -6017,6 +6069,9 @@ impl Turn {
         if reused && extension_access.is_some() {
             self.server.ext_tokens.set_turn_origin(&self.id,if msg["_extension"].is_string(){"extension"}else{"ws"});
         }
+        // When the chat was compacted, while that still invalidates its cache: set at the boundary, cleared by the next
+        // top-level API call, which caches the new prefix (TS `compactedAt`).
+        let mut compacted_at=None::<i64>;
         let mut warm_window=adopted.as_ref().map_or_else(super::claude_warm::WarmWindow::new,|p|super::claude_warm::WarmWindow::of(p.started(),Some(p.cache_ttl_ms)));
         let (mut conn,mut warm_keep)=match adopted {
             Some(parked)=>(parked.conn,Some(parked.keep)),
@@ -6091,7 +6146,6 @@ impl Turn {
         // (when its `init` arrives); the trace writes it there. Through the host, the hook itself does.
         let mut trace_turn_started=(!host_turns).then(||json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":client}));
         let mut last_assistant_uuid=None::<String>;
-        self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
         // An API error the CLI closed with a `success` result still ended the turn in error (TS `turnEndedInError`):
         // the result then reads `error_during_execution`. Reset at every result, so a steered turn starts clean.
@@ -6690,6 +6744,16 @@ impl Turn {
                     Err(e)=>return Err(e),
                 };
                     if !matches!(f["type"].as_str(),Some("control_request"|"control_response")){self.trace.lock().unwrap().heard();}
+                    // The turn's first frame ends `connecting`: any system frame (init, a hook, a status) moves it to
+                    // `thinking` while a turn is in flight (TS: a system event promotes it only off `idle`, so a CLI's
+                    // between-turns chatter never strands the chat non-idle); the first content frame does as well.
+                    if connecting.is_some()
+                        && matches!(f["type"].as_str(),Some("system"|"assistant"|"stream_event"|"user"|"result"))
+                        && f["parent_tool_use_id"].as_str().is_none_or(str::is_empty)
+                    {
+                        connecting=None;
+                        if self.state.lock().unwrap()["phase"]!="idle"{self.emit(json!({"type":"phase_changed","phase":"thinking"}));}
+                    }
                     // A turn with no PPM account (the CLI's own sign-in, a key) still waits out a rate limit or a server
                     // error 15/30/60 s, as TS does whatever the account; there is just no account to switch to or mark.
                     let unaccounted_wait=account.is_none() && f["type"]=="assistant"
@@ -6859,6 +6923,7 @@ impl Turn {
                         self.emit(json!({"type":"system","subtype":"compacting"}));
                     }
                     Some("system") if f["subtype"]=="compact_boundary"=>{
+                        compacted_at=Some(jiff::Timestamp::now().as_millisecond());
                         self.emit(json!({"type":"system","subtype":"compact_done"}));
                     }
                     Some("system") if f["subtype"]=="init"=>{
@@ -7406,7 +7471,11 @@ impl Turn {
                         }
                         if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
-                        if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);self.preview.lock().unwrap().context.saw_call(&f);}
+                        if kind=="assistant" && parent_id.is_none(){
+                            warm_window.saw(&f);self.preview.lock().unwrap().context.saw_call(&f);
+                            // A call that carried an input side ran against the post-compaction prefix and cached it.
+                            if super::context_meter::context_tokens(&f["message"]["usage"]).is_some(){compacted_at=None;}
+                        }
                         // An API error the account path above did not take (`billing_error`, `invalid_request`, a
                         // refusal, anything on a turn with no PPM account): TS shows its hint and ends the turn in
                         // error, and skips the frame's own text.
@@ -7491,8 +7560,14 @@ impl Turn {
                         let turn_usage = {
                             // The turn's token split, kept for the session's usage list and attached to `done`.
                             let (id, result, turn_cold) = (self.id.clone(), f.clone(), cold_reason.take());
+                            // `lastContextTokens`, `lastCacheTtlMs` and `compactedAt` of TS's query, which `done` carries.
+                            let extra = crate::basic::turn_usage::Extra {
+                                context_tokens: self.preview.lock().unwrap().context.tokens(),
+                                cache_ttl_ms: warm_window.reported(),
+                                compacted_at,
+                            };
                             api::db(self.server.clone(), move |db| {
-                                Ok(crate::basic::turn_usage::record(db, &id, &result, turn_cold.as_deref())?)
+                                Ok(crate::basic::turn_usage::record(db, &id, &result, turn_cold.as_deref(), extra)?)
                             })
                             .await
                             .ok()
@@ -15152,6 +15227,10 @@ mod send_now_tests;
 #[cfg(all(test, unix))]
 #[path = "live_mode_tests.rs"]
 mod live_mode_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_phase_tests.rs"]
+mod phase_tests;
 
 /// What a background task's end says about it (`chat.ts`): its command as the bar shows it, at most 80 UTF-16 units,
 /// else its task id. A character the 80th unit would cut in half is left out: TS keeps its lone first half, which a

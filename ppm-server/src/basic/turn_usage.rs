@@ -14,6 +14,16 @@ pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/sessions/{id}/usage", get(list))
 }
 
+/// What a turn's `done` also carries beside the token split (TS `buildTurnUsage`'s options): the context the last API call
+/// held, the cache window the API reported, and when the chat was compacted if no call has re-cached since. Absent when the
+/// turn measured none.
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct Extra {
+    pub(crate) context_tokens: Option<i64>,
+    pub(crate) cache_ttl_ms: Option<i64>,
+    pub(crate) compacted_at: Option<i64>,
+}
+
 /// Keeps the turn's split of tokens from the result's `modelUsage`: summed over the models, labelled by the one
 /// holding the largest prefix. A result with no usage records nothing.
 pub(crate) fn record(
@@ -21,6 +31,7 @@ pub(crate) fn record(
     session: &str,
     result: &Value,
     cold_reason: Option<&str>,
+    extra: Extra,
 ) -> rusqlite::Result<Option<Value>> {
     let usage = if result["modelUsage"].is_object() { &result["modelUsage"] } else { &result["model_usage"] };
     let Some(models) = usage.as_object().filter(|m| !m.is_empty()) else { return Ok(None) };
@@ -43,8 +54,8 @@ pub(crate) fn record(
     let cold_reason = cold_reason.filter(|r| !r.is_empty());
     let cold_start: i64 = if cold_reason.is_some() { 1 } else { 0 };
     c.execute(
-        "INSERT INTO turn_usage(session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-        rusqlite::params![session, model, input, output, read, write, window, cost, cold_start, cold_reason],
+        "INSERT INTO turn_usage(session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason, context_tokens, cache_ttl_ms, compacted_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        rusqlite::params![session, model, input, output, read, write, window, cost, cold_start, cold_reason, extra.context_tokens, extra.cache_ttl_ms, extra.compacted_at],
     )?;
     let prefix = input + read + write;
     let mut out = json!({
@@ -60,6 +71,11 @@ pub(crate) fn record(
     });
     if let Some(reason) = cold_reason {
         out["coldReason"] = json!(reason);
+    }
+    for (key, value) in [("contextTokens", extra.context_tokens), ("cacheTtlMs", extra.cache_ttl_ms), ("compactedAt", extra.compacted_at)] {
+        if let Some(v) = value {
+            out[key] = json!(v);
+        }
     }
     Ok(Some(out))
 }

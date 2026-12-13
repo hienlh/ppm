@@ -248,6 +248,10 @@ impl WarmWindow {
     pub(crate) fn of(started: Instant, reported: Option<i64>) -> Self {
         Self { started, reported }
     }
+    /// The window the API reported, if any (`lastCacheTtlMs`).
+    pub(crate) fn reported(&self) -> Option<i64> {
+        self.reported
+    }
     /// The turn replaced its CLI.
     pub(crate) fn respawned(&mut self) {
         *self = Self::new();
