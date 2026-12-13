@@ -1,6 +1,7 @@
 #!/bin/sh
 # Paired "PPM has new features" (ppm/89 Batch 1a) contract runner inside a private bwrap namespace.
-# Reference pin: TS 62d8b6e2b (PPM_TS_REF overrides). Each scenario starts both servers on empty homes of its own;
+# Reference pin: dedicated TS ref built by scripts/build-ts-ref.sh (62d8b6e2b + ported origin/main R/K/P/S commits;
+# PPM_TS_REF overrides, PPM_TS_REF_REPO sets its cache dir). Each scenario starts both servers on empty homes of its own;
 # no provider is ever asked anything.
 #   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8531] [PPM_TS_PORT=8533] tests/contracts/run-p89-feature-intros.sh
 set -eu
@@ -22,9 +23,22 @@ scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$scratch"' EXIT
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" \
     "$scratch/home" "$scratch/reference" "$scratch/rust" "$scratch/web"
-# 62d8b6e2b (local/test on main 677f457df): archived from the local checkout, never fetched.
-ts_ref=${PPM_TS_REF:-62d8b6e2b}
-git -C "$reference" archive "$ts_ref" src packages package.json | tar -x -C "$scratch/source"
+# Dedicated TS ref (62d8b6e2b + ported R/K/P/S commits), built read-only from $reference into $ts_ref_repo.
+ts_archive_repo="$reference"
+if [ -n "${PPM_TS_REF:-}" ]; then
+    ts_ref="$PPM_TS_REF"
+    if ! git -C "$ts_archive_repo" cat-file -e "$ts_ref^{commit}" 2>/dev/null; then
+        ts_ref_repo=${PPM_TS_REF_REPO:-"${XDG_CACHE_HOME:-$HOME/.cache}/ppm-rs-ts-ref"}
+        if [ -d "$ts_ref_repo/.git" ] && git -C "$ts_ref_repo" cat-file -e "$ts_ref^{commit}" 2>/dev/null; then
+            ts_archive_repo="$ts_ref_repo"
+        fi
+    fi
+else
+    ts_ref_repo=${PPM_TS_REF_REPO:-"${XDG_CACHE_HOME:-$HOME/.cache}/ppm-rs-ts-ref"}
+    ts_ref=$("$repo/scripts/build-ts-ref.sh" --ts "$reference" --out "$ts_ref_repo" --print-sha)
+    ts_archive_repo="$ts_ref_repo"
+fi
+git -C "$ts_archive_repo" archive "$ts_ref" src packages package.json | tar -x -C "$scratch/source"
 "$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 

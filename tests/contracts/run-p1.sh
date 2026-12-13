@@ -67,17 +67,33 @@ case "$suite" in p8-org) default_ts_ref=b29023558e65c00e8d37662b9763a580e5009de6
 case "$suite" in basic-tab-drafts) default_ts_ref=ab4cd705c2bbae9a922227997e0dbf144ad7d5b2 ;; esac
 # basic-usage-refresh reads ppm/51 (Settings' refresh button asks Anthropic: GET /api/accounts/usage?refresh=1), on ~/Projects/ppm only.
 case "$suite" in basic-usage-refresh) default_ts_ref=b1376c2b442d8d8a2123225cbaf2ba4680a2e06a ;; esac
-# p1 reads ppm/89 1a: a new install settles every feature intro (`via: "install"`), `tunnelRunning` in the named-tunnel status;
-# local/test 62d8b6e2b = main 677f457df plus our commits, archived from the local checkout, never fetched.
-case "$suite" in p1) default_ts_ref=62d8b6e2b763845bdf0d4aaa6c7f339f6fc6a124 ;; esac
+# Suites whose checks cover origin/main commits ported after local/test 62d8b6e2b (R tasks/cards/git-409, K devBuild,
+# P next-message-suggestions, S open_for_user/reply-language) read a dedicated TS reference built from 62d8b6e2b + those
+# commits by scripts/build-ts-ref.sh (read-only on $reference). PPM_TS_REF overrides; PPM_TS_REF_REPO sets the cache dir.
+ts_archive_repo="$reference"
+case "$suite" in
+    p1|p8-ppm-task-tools|p10-upgrade|p8-route-parity|p5-voice-settings|p8-assistant-settings)
+        if [ -z "${PPM_TS_REF:-}" ]; then
+            ts_ref_repo=${PPM_TS_REF_REPO:-"${XDG_CACHE_HOME:-$HOME/.cache}/ppm-rs-ts-ref"}
+            default_ts_ref=$("$repo/scripts/build-ts-ref.sh" --ts "$reference" --out "$ts_ref_repo" --print-sha)
+            ts_archive_repo="$ts_ref_repo"
+        fi
+        ;;
+esac
 ts_ref=${PPM_TS_REF:-$default_ts_ref}
+if [ -n "${PPM_TS_REF:-}" ] && ! git -C "$ts_archive_repo" cat-file -e "$ts_ref^{commit}" 2>/dev/null; then
+    ts_ref_repo=${PPM_TS_REF_REPO:-"${XDG_CACHE_HOME:-$HOME/.cache}/ppm-rs-ts-ref"}
+    if [ -d "$ts_ref_repo/.git" ] && git -C "$ts_ref_repo" cat-file -e "$ts_ref^{commit}" 2>/dev/null; then
+        ts_archive_repo="$ts_ref_repo"
+    fi
+fi
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/reference"
-git -C "$reference" archive "$ts_ref" src packages package.json | tar -x -C "$scratch/source"
+git -C "$ts_archive_repo" archive "$ts_ref" src packages package.json | tar -x -C "$scratch/source"
 "$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 if [ "$suite" = p8-permission-policy ]; then
     git -C "$reference" archive "$ts_ref" tests/unit/services/readonly-shell | tar -x -C "$scratch/source"
