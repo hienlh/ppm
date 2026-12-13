@@ -346,6 +346,13 @@ pub(crate) fn copy_file_if_missing(src: &Path, dst: &Path, private: bool) -> Res
 /// symlinks. Uses `std::fs::copy` (kernel `copy_file_range` / Btrfs CoW
 /// reflink) so large account/cache files never buffer into RAM. Never modifies
 /// `src`. Returns count of copied files.
+///
+/// A symlink is kept only when it is safe and still useful: its target text is
+/// relative and it resolves to something that exists *inside* the copied tree
+/// (a shared library's `libX.so.1 -> libX.so.1.2.3`, an npm `.bin/tsc ->
+/// ../typescript/bin/tsc`). On Unix it is recreated as a symlink with the same
+/// target text; on Windows the target file is copied instead. Absolute links,
+/// links leaving the tree and dangling links are skipped.
 pub(crate) fn copy_dir_recursive(
     src: &Path,
     dst: &Path,
@@ -359,6 +366,28 @@ pub(crate) fn copy_dir_recursive(
     if platform_win::is_symlink_or_reparse(&meta) || !meta.is_dir() {
         return Ok(0);
     }
+    let root = fs::canonicalize(src)?;
+    copy_dir_inner(src, dst, private_dirs, &root)
+}
+
+/// The target of the symlink `link`, when it may be carried into the copy: relative text, and the real path it
+/// resolves to exists, is a regular file and lies inside `root`. `None` otherwise.
+fn symlink_target_inside(link: &Path, root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let target = fs::read_link(link).ok()?;
+    if !target
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir | std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let real = fs::canonicalize(link).ok()?;
+    if !real.starts_with(root) || !fs::metadata(&real).ok()?.is_file() {
+        return None;
+    }
+    Some((target, real))
+}
+
+fn copy_dir_inner(src: &Path, dst: &Path, private_dirs: bool, root: &Path) -> Result<usize> {
     if private_dirs {
         platform_win::create_private_dir_all(dst)?;
     } else {
@@ -369,12 +398,33 @@ pub(crate) fn copy_dir_recursive(
         let entry = entry?;
         let child_src = entry.path();
         let child_meta = fs::symlink_metadata(&child_src)?;
+        let child_dst = dst.join(entry.file_name());
         if platform_win::is_symlink_or_reparse(&child_meta) {
+            let Some((target, real)) = symlink_target_inside(&child_src, root) else {
+                continue;
+            };
+            if let Ok(dst_meta) = fs::symlink_metadata(&child_dst) {
+                // Only a stale symlink of ours is replaced; a real file or directory is never clobbered.
+                if !platform_win::is_symlink_or_reparse(&dst_meta) {
+                    continue;
+                }
+                fs::remove_file(&child_dst)?;
+            }
+            #[cfg(unix)]
+            {
+                let _ = &real;
+                std::os::unix::fs::symlink(&target, &child_dst)?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = &target;
+                fs::copy(&real, &child_dst)?;
+            }
+            copied += 1;
             continue;
         }
-        let child_dst = dst.join(entry.file_name());
         if child_meta.is_dir() {
-            copied += copy_dir_recursive(&child_src, &child_dst, private_dirs)?;
+            copied += copy_dir_inner(&child_src, &child_dst, private_dirs, root)?;
         } else if child_meta.is_file() {
             if let Ok(dst_meta) = fs::symlink_metadata(&child_dst) {
                 if platform_win::is_symlink_or_reparse(&dst_meta) {
@@ -2208,6 +2258,93 @@ mod tests {
         let n = copy_dir_recursive(&src.join("codex-accounts"), &dst.join("codex-accounts"), true).unwrap();
         assert_eq!(n, 1);
         assert!(dst.join("codex-accounts/a1/auth.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_recreates_relative_symlinks_that_stay_inside_the_tree() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src/whisper");
+        let dst = tmp.path().join("dst/whisper");
+        fs::create_dir_all(src.join("bin/v1")).unwrap();
+        fs::create_dir_all(src.join("node_modules/typescript/bin")).unwrap();
+        fs::create_dir_all(src.join("node_modules/.bin")).unwrap();
+        fs::write(src.join("bin/v1/libwhisper.so.1.9.4"), b"lib").unwrap();
+        fs::write(src.join("node_modules/typescript/bin/tsc"), b"tsc").unwrap();
+        // a chain, as in a shared library's soname links
+        symlink("libwhisper.so.1.9.4", src.join("bin/v1/libwhisper.so.1")).unwrap();
+        symlink("libwhisper.so.1", src.join("bin/v1/libwhisper.so")).unwrap();
+        // up and over, as npm's .bin
+        symlink("../typescript/bin/tsc", src.join("node_modules/.bin/tsc")).unwrap();
+
+        let n = copy_dir_recursive(&src, &dst, false).unwrap();
+        assert_eq!(n, 5);
+        for (link, target) in [
+            ("bin/v1/libwhisper.so.1", "libwhisper.so.1.9.4"),
+            ("bin/v1/libwhisper.so", "libwhisper.so.1"),
+            ("node_modules/.bin/tsc", "../typescript/bin/tsc"),
+        ] {
+            let p = dst.join(link);
+            assert!(fs::symlink_metadata(&p).unwrap().file_type().is_symlink(), "{link} is a symlink");
+            assert_eq!(fs::read_link(&p).unwrap(), Path::new(target));
+        }
+        assert_eq!(fs::read(dst.join("bin/v1/libwhisper.so")).unwrap(), b"lib");
+        assert_eq!(fs::read(dst.join("node_modules/.bin/tsc")).unwrap(), b"tsc");
+        // the source is untouched
+        assert_eq!(fs::read_link(src.join("bin/v1/libwhisper.so")).unwrap(), Path::new("libwhisper.so.1"));
+
+        // a second run over the same destination succeeds and changes nothing
+        assert_eq!(copy_dir_recursive(&src, &dst, false).unwrap(), 5);
+        assert_eq!(fs::read(dst.join("bin/v1/libwhisper.so")).unwrap(), b"lib");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_skips_unsafe_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), b"secret").unwrap();
+        let src = tmp.path().join("src/tree");
+        let dst = tmp.path().join("dst/tree");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("real"), b"real").unwrap();
+        symlink(outside.join("secret"), src.join("absolute")).unwrap();
+        symlink("../../../outside/secret", src.join("sub/escapes")).unwrap();
+        symlink("missing", src.join("dangling")).unwrap();
+        symlink("sub", src.join("to-dir")).unwrap();
+        // a link inside the tree whose chain ends outside it
+        symlink("escapes-via", src.join("chain")).unwrap();
+        symlink(outside.join("secret"), src.join("escapes-via")).unwrap();
+        // a directory link that leads outside, then a name under it
+        symlink(&outside, src.join("outdir")).unwrap();
+        symlink("outdir/secret", src.join("via-outdir")).unwrap();
+
+        let n = copy_dir_recursive(&src, &dst, false).unwrap();
+        assert_eq!(n, 1, "only the regular file is copied");
+        assert_eq!(fs::read(dst.join("real")).unwrap(), b"real");
+        for name in ["absolute", "sub/escapes", "dangling", "to-dir", "chain", "escapes-via", "outdir", "via-outdir"] {
+            assert!(fs::symlink_metadata(dst.join(name)).is_err(), "{name} was not carried over");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_never_replaces_a_real_file_with_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a"), b"a").unwrap();
+        symlink("a", src.join("b")).unwrap();
+        fs::write(dst.join("b"), b"mine").unwrap();
+        copy_dir_recursive(&src, &dst, false).unwrap();
+        assert_eq!(fs::read(dst.join("b")).unwrap(), b"mine");
+        assert!(!fs::symlink_metadata(dst.join("b")).unwrap().file_type().is_symlink());
     }
 
     #[test]
