@@ -1176,14 +1176,22 @@ mod tests {
             .unwrap();
         let names = cli_dir.join("names.jsonl");
         let mut asked: Vec<Value> = Vec::new();
+        let mut requests = String::new();
+        // Until the name was asked for and the turn it belongs to has started: the name is logged before that turn's
+        // `turn/start`, and under a loaded test run reading the log as soon as the name appeared found only the first
+        // turn's `turn/start`, which made the order below look wrong.
+        let started_after_name = |log: &str| {
+            let lines: Vec<&str> = log.lines().collect();
+            lines.iter().rposition(|l| *l == "thread/name/set").is_some_and(|n| lines[n..].contains(&"turn/start"))
+        };
         for _ in 0..200 {
             asked = std::fs::read_to_string(&names).unwrap_or_default().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect();
-            if asked.iter().any(|a| a["name"] == "Late name") {
+            requests = std::fs::read_to_string(cli_dir.join("requests.log")).unwrap_or_default();
+            if asked.iter().any(|a| a["name"] == "Late name") && started_after_name(&requests) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        let requests = std::fs::read_to_string(cli_dir.join("requests.log")).unwrap_or_default();
         assert_eq!(asked.iter().filter(|a| a["name"] == "Late name").count(), 1, "named once, by the next turn; asked {asked:?}, requests {requests:?}");
         // Before `turn/start` of that turn, right after the thread was resumed.
         let lines: Vec<&str> = requests.lines().collect();
