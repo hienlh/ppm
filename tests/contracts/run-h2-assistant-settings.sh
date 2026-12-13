@@ -24,7 +24,9 @@ done
 scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/web"
-git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
+# Reads origin/main 7b6a99815: `rule_changes_need_approval` (TS 58c315db3) and the later feature intros are after b22b8718. local/test 62d8b6e2b has the first
+# but not the intros; the two intros only local/test has are left out of ppm-rs's list in the contract. PPM_TS_REF overrides.
+git -C "$reference" archive "${PPM_TS_REF:-7b6a998155a3209f06d26b929e75a5e5352ba5f3}" src packages package.json | tar -x -C "$scratch/source"
 "$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
