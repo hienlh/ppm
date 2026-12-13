@@ -501,7 +501,7 @@ verify_binary_record() {
     fi
     # The recorded source tree must be the tree on disk now (covering uncommitted work too);
     # a different HEAD alone is only a note.
-    actual_tree=$(cd "$repo" && git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+    actual_tree=$(cd "$repo" && git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk ppm-sdk-host | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
     rec_tree=$(awk -F= '/^tree_sha256=/ && !f {print $2; f=1}' "$record")
     if [ -z "$rec_tree" ] || [ "$actual_tree" != "$rec_tree" ]; then
         echo "binary was built from a different source tree than the one on disk" >&2

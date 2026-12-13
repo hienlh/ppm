@@ -93,7 +93,16 @@ for (const [port, home, file, query] of [
     }});
     try {
         const base = endpoint.url.origin;
-        const success = await probe({source:"api",api_model:"fixture-e5-small",api_url:base+"/v1/"});
+        const another = {source:"api",api_model:"fixture-e5-small",api_url:base+"/v1/"};
+        let success;
+        if(port===RS_PORT){
+            // Deliberate difference (docs/deviations.md, ppm/88): the saved key belongs to the saved URL, so testing another URL
+            // without a key of its own is refused and nothing is sent; TS sends the saved key to whatever URL the request names.
+            // The same URL with the key typed again is probed as in TS, with that key.
+            assert.deepEqual(await probe(another),[400,{ok:false,error:"Enter the API key to test another URL: the saved key is only sent to the saved URL"}]);
+            assert.equal(received,undefined);
+            success = await probe({...another,api_key:marker});
+        } else success = await probe(another);
         assert.equal(success[1].data.ok,true,JSON.stringify(success));
         assert.equal(success[1].data.dims,3);
         assert.deepEqual(received,{path:"/v1/embeddings",usedStored:true,body:{model:"fixture-e5-small",input:["query: PPM keeps memories that every provider can read."]}});

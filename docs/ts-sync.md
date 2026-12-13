@@ -27,6 +27,15 @@ How this was shown on `de7258c3` (2026-12-11, logs in `~/.cache/ppm-merger/p112s
 
 Cherry-picking S's TS commits onto `62d8b6e2b` conflicts at `400dbbd78` (7 files), so there is no local reference with S until the next local/test rebase. When local/test moves past `1824e9b41`, move both pins to it and delete this section.
 
+### Paired suites that were red on base, ppm/120 (`p120-pair-reds`, 2026-12-13)
+
+- `p10-antigravity-chat`: green again on `95c5f413` (15 pass, 0 fail). `list_tabs`, `close_tabs` and `ppm_logs_search` are Rust-only and the step sets them on ppm-rs alone (`056a83e7`, ppm/80); nothing to change.
+- `p8-memory`: the embedding probe is `POST /api/memory/embedding/test` with another `api_url` and no key. Since ppm/88 (`4b9e119f`) ppm-rs refuses it (400) where TS sends the saved key to that URL. A deliberate difference (see `docs/deviations.md`), so the contract now expects the 400 on ppm-rs and probes with the key typed on both.
+- `p8-telegram-bridge`: not a missing port. ppm-rs already follows TS main (`1aad36382`, `f5b0bc1c2`, `c0b73a8ec`): a card file's caption has no link of its own, the card's message carries the one link. `b22b8718` is older than that, so the suite now reads origin/main `7b6a99815` (`run-p8-telegram.sh`, per contract; the others still read `b22b8718`). local/test `62d8b6e2b` has `f5b0bc1c2` only and is still red on it (step at `p8-telegram-bridge.mjs:307`).
+- `run-p8-telegram.sh`, `run-h2-*.sh`, `run-full-gate.sh` and `test-run-full-gate.sh` hashed the source tree without `ppm-sdk-host`, `scripts/locked-cargo.sh` with it, so every fresh build was refused ("built from a different source tree"). They all use the build's list now.
+- `p8-telegram-path-links` (not in the ppm/120 list) was red the same way: ppm-rs quotes the manager's answer to a card reply in a blockquote like TS main, `b22b8718` does not. It reads `7b6a99815` now (`run-p1.sh`); green.
+- Still red, not in the ppm/120 list: `run-h2-assistant-settings.sh` against `b22b8718` (step 8, `rule_changes_need_approval` is in ppm-rs only, like the p1 reds above). Fix is a newer pin for that runner, not a port. `p8-telegram-cards` is green (run it with `run-p1.sh`, not `run-p8-telegram.sh`).
+
 ## How a sync runs
 
 1. **TS**: rebase local/test onto origin/main (kit in `~/.local/share/ppm-rebase/runs/<date>/`, brief in `BRIEF.md`). Check suites against a clean main baseline, then switch.
