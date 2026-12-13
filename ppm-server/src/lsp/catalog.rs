@@ -226,3 +226,44 @@ pub fn routes() -> Router<Server> {
         .route("/api/lsp/servers", get(global))
         .route("/api/project/{name}/lsp/status", get(project))
 }
+
+#[cfg(test)]
+mod imported_install_tests {
+    use super::*;
+
+    /// An install imported from the TS app has every package and its `package.json` but no `node_modules/.bin`
+    /// (the import used to drop symlinks). A global install is found through `package_command`, which reads the
+    /// package's own `bin`, never through `.bin`, so those servers still start.
+    #[test]
+    fn a_server_in_an_imported_install_is_found_without_node_modules_bin() {
+        if on_path("bun").is_none() {
+            eprintln!("skipped: bun is not on PATH");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("lsp-servers");
+        let modules = root.join("node_modules");
+        let packages = [
+            ("typescript-language-server", r#"{"bin":{"typescript-language-server":"lib/cli.mjs"}}"#, "lib/cli.mjs"),
+            ("pyright", r#"{"bin":{"pyright":"index.js","pyright-langserver":"langserver.index.js"}}"#, "langserver.index.js"),
+            ("vscode-langservers-extracted", r#"{"bin":{"vscode-json-language-server":"bin/vscode-json-language-server"}}"#, "bin/vscode-json-language-server"),
+            ("yaml-language-server", r#"{"bin":"bin/yaml-language-server"}"#, "bin/yaml-language-server"),
+        ];
+        for (name, manifest, entry) in packages {
+            let dir = modules.join(name);
+            std::fs::create_dir_all(dir.join(entry).parent().unwrap()).unwrap();
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            std::fs::write(dir.join(entry), b"").unwrap();
+        }
+        assert!(!modules.join(".bin").exists());
+        for (name, bin) in [
+            ("typescript-language-server", "typescript-language-server"),
+            ("pyright", "pyright-langserver"),
+            ("vscode-langservers-extracted", "vscode-json-language-server"),
+            ("yaml-language-server", "yaml-language-server"),
+        ] {
+            assert!(package_command(&root, name, bin).is_some(), "{bin} is found without .bin");
+        }
+        assert!(package_command(&root, "pyright", "no-such-bin").is_none());
+    }
+}
