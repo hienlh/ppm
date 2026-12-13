@@ -37,7 +37,7 @@ Env variable **names** only (never store values in repo files):
 | Setting | Live `ppm.service` | Cutover `ppm-rs.service` |
 |---|---|---|
 | Mode | `Type=notify`, `__supervise__ 3210 0.0.0.0`, `Restart=always` | `Type=simple`, `__serve__ 3210 0.0.0.0`, `Restart=on-failure` |
-| `WorkingDirectory` | `%h/.ppm` | `%h/.local/share/ppm-rs-release/current` (required for relative `dist/web`, `scripts/extension-host`, `packages/ext-git-graph`) |
+| `WorkingDirectory` | `%h/.ppm` | `%S/ppm-rs/work` (`~/.local/state/ppm-rs/work`, auto-created `0700` via `StateDirectory=ppm-rs/work`; `app_files.rs` finds `web/`, `app/`, and scripts from `current_exe()` so extensions cannot reach the live release or `~/.ppm-rs`) |
 | `LimitCORE` | `0` (via `ppm.service.d/no-coredump.conf`) | `0` (baked into `ppm-rs.service` — prevents multi-GB core dumps freezing the desktop) |
 | `PATH` | Set in unit | `%h/.bun/bin:%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin` (finds `bun`, `claude`, `codex`, `agy`, `node`, `git`, `rg`, `sqlite3`, `tailscale`) |
 | `PPM_RS_HOME` | n/a | `%h/.ppm-rs` (`UnsetEnvironment=PPM_RS_PORT`) |
