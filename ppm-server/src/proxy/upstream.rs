@@ -33,8 +33,9 @@ impl ProxyAccount {
     }
 }
 
-pub async fn pick_claude_account(s: &Server) -> Option<ProxyAccount> {
-    let picked = crate::accounts::pick_account(s.clone(), "claude")
+/// `model`: the request's, so a Fable request honours each account's Fable cap.
+pub async fn pick_claude_account(s: &Server, model: Option<&str>) -> Option<ProxyAccount> {
+    let picked = crate::accounts::pick_account_for(s.clone(), "claude", model)
         .await
         .ok()?;
     let id = picked["id"].as_str()?.to_string();

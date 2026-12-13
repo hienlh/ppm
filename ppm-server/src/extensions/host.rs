@@ -309,7 +309,7 @@ async fn run_completion_with_clis(server: &crate::Server, claude_cli: &Path, cod
         let home = picked.as_ref().map(|(_, home)| Path::new(home));
         (crate::codex::extension_completion_with_cli(&cli,&cwd,home,request).await, picked.as_ref().map(|(id, _)| id.clone()))
     } else {
-        let picked = match crate::accounts::claude_one_shot_pick(server.clone(), explicit).await {
+        let picked = match crate::accounts::claude_one_shot_pick_for(server.clone(), explicit, request["model"].as_str()).await {
             Ok(picked) => picked,
             Err(e) => return failure(e.code,&e.message),
         };

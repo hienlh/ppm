@@ -5954,6 +5954,19 @@ impl Turn {
         self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
         Ok(())
     }
+    /// The cap holding back the Claude account this CLI runs on, if any, after re-reading it when only a projection on
+    /// an old reading says so. Nothing more may start on this CLI then: a queued message waits for a fresh turn (which
+    /// moves to another account) and a turn the CLI would open by itself is stopped.
+    async fn account_capped(&self,account:Option<&str>,fable:bool)->Option<(String,crate::accounts::usage_caps::CapBlock)> {
+        let id=account.filter(|id|!id.is_empty())?.to_owned();
+        crate::accounts::usage_caps::reread_claude_near_line(&self.server,&self.id,fable).await;
+        api::db(self.server.clone(),move|db|{
+            let now=chrono::Utc::now().timestamp_millis();
+            Ok(crate::accounts::store::account(db,"claude",&id)?.and_then(|a|{
+                crate::accounts::usage_caps::block_for(db,"claude",&a,now,fable).map(|b|(crate::accounts::usage_caps::label_of(&a),b))
+            }))
+        }).await.ok().flatten()
+    }
     async fn record_provider_stop(&self,message:&str,subtype:Option<&str>)->io::Result<()> {
         let mut stop=json!({"message":message,"at":jiff::Timestamp::now().as_millisecond()});
         if let Some(subtype)=subtype {stop["subtype"]=json!(subtype);}
@@ -6900,6 +6913,10 @@ impl Turn {
                             if retry_at.is_some() || (!typed && !pending.is_empty()) || (!ended && !typed && !matches!(prio, Some(MessagePriority::Now | MessagePriority::Next))) {continue;}
                         }
                         let expedite = self.queue_ready() && !ended && prio == Some(MessagePriority::Now);
+                        // A CLI on an account now at its usage cap takes nothing more: a queued message waits for a turn
+                        // of its own, which `session_login` starts on another account.
+                        let capped_cli = self.unsteered(&steered).is_some()
+                            && self.account_capped(account.as_ref().map(|(id,_)|id.as_str()),fable_turn).await.is_some();
                         // By id, not by position: after Send now, entries a Stop paused stand ahead of ones already pushed.
                         while let Some(at)=self.unsteered(&steered){
                             let Some(steer_id)=self.queue[at].1["id"].as_str().map(str::to_owned) else {break};
@@ -6917,7 +6934,7 @@ impl Turn {
                             let owners_differ = is_extension_turn || candidate["_extension"].is_string();
                             // Other picks than the chat's were let in only with nothing left in this CLI: it goes first.
                             let own_picks = candidate["_picksDiffer"] == true;
-                            if requested!=chat_mode_now || (!ended && owners_differ) || (ended && own_picks) {break;}
+                            if requested!=chat_mode_now || capped_cli || (!ended && owners_differ) || (ended && own_picks) {break;}
                             let next=candidate.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             self.trace_message(&next);
@@ -7151,7 +7168,35 @@ impl Turn {
                                 }
                                 self.emit(json!({"type":"subagent_status","toolUseId":uid,"status":status}));
                             }
-                            if ended {turn=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;}
+                            if ended {
+                                // The CLI is about to answer this notification in a turn of its own, on the account it was
+                                // started with. That turn cannot move to another account, so on an account now at its
+                                // usage cap it is stopped before it spends, as the chat's release does (`release_idle`).
+                                if let Some((label,block))=self.account_capped(account.as_ref().map(|(id,_)|id.as_str()),fable_turn).await {
+                                    let message=crate::accounts::usage_caps::followup_stopped_message(&label,&block,chrono::Utc::now().timestamp_millis());
+                                    let subtype=crate::accounts::usage_caps::STOP_SUBTYPE;
+                                    log_warn!("chat","session={} stopped the CLI's follow-up turn: account at its usage cap",self.id);
+                                    if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
+                                    self.last_error=Some(message.clone());
+                                    self.emit(json!({"type":"error","message":message}));
+                                    self.record_provider_stop(&message,Some(subtype)).await?;
+                                    conn.cancel().await?;
+                                    {
+                                        let mut p=self.preview.lock().unwrap();
+                                        p.running_tasks.clear();
+                                        p.background_followup_active=false;
+                                        p.warm=false;
+                                        p.teardown_reason=Some("account_capped".into());
+                                    }
+                                    if let Some(spy)=nested_spy.as_mut(){
+                                        for child in spy.stop_all(){self.emit(child);}
+                                    }
+                                    let session=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+                                    self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
+                                    return Ok(());
+                                }
+                                turn=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;
+                            }
                         }
                     }
                     // Every live background task, replacing the last list (a level, not an edge): the footer's Tasks tab.
