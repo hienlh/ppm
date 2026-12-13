@@ -40,6 +40,9 @@ pub struct SendRequest {
     /// Files the bridge saved that this message names: the session it reaches may read them unasked
     /// (`sent_file_grants.rs`), granted just before the send and taken back if it fails.
     pub files: Vec<std::path::PathBuf>,
+    /// For a message that replies to nothing: what the bot last sent in that chat (`recent_sent.rs`),
+    /// handed to the turn as a context entry marked as data, never as the user's words.
+    pub recent_context: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

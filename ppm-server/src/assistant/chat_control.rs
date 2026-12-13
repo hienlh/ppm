@@ -163,15 +163,20 @@ impl ChatControl for Control {
             if !request.files.is_empty() {
                 server.sent_file_grants.grant(&grant_to, &request.files, &uploads);
             }
+            let mut message = json!({
+                "type": "message",
+                "clientMessageId": uuid::Uuid::new_v4().to_string(),
+                "content": content,
+                "images": images,
+                "priority": "next",
+                "_fromTelegram": request.origin == "telegram",
+            });
+            // What the bot last sent in that Telegram chat: a context entry of this turn, not part of the message.
+            if let Some(recent) = request.recent_context.filter(|r| request.origin == "telegram" && !r.trim().is_empty()) {
+                message["_telegramRecent"] = Value::String(recent);
+            }
             let queued = chat
-                .submit(json!({
-                    "type": "message",
-                    "clientMessageId": uuid::Uuid::new_v4().to_string(),
-                    "content": content,
-                    "images": images,
-                    "priority": "next",
-                    "_fromTelegram": request.origin == "telegram",
-                }))
+                .submit(message)
                 .map_err(|e| {
                     if !request.files.is_empty() {
                         server.sent_file_grants.revoke(&grant_to, &request.files);

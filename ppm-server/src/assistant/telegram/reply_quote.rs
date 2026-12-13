@@ -73,7 +73,7 @@ fn scrub(text: &str, scrubber: Option<&TurnSecretScrubber>) -> String {
 
 /// Old content made safe to quote: no vault value an AI read lately, hidden characters shown,
 /// no PPM block or tag can form, no fake user-words header.
-fn defuse(text: &str, scrubber: Option<&TurnSecretScrubber>) -> String {
+pub(super) fn defuse(text: &str, scrubber: Option<&TurnSecretScrubber>) -> String {
     let scrubbed = scrub(text, scrubber);
     let revealed = escape_hidden_characters(&scrubbed);
     let broken = neutralize_block_markers(&revealed);
@@ -100,7 +100,7 @@ fn utf16_len(text: &str) -> usize {
 /// One line, for a label taken from the message (a file name, a card title).
 /// Scrubs raw metadata before whitespace folding and truncation so a vault value straddling the
 /// cutoff (or containing multi-space/newline whitespace) can never leave a raw prefix behind.
-fn one_line(s: &str, max: usize, scrubber: Option<&TurnSecretScrubber>) -> String {
+pub(super) fn one_line(s: &str, max: usize, scrubber: Option<&TurnSecretScrubber>) -> String {
     let scrubbed = scrub(s, scrubber);
     let line = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
     if utf16_len(&line) > max {
@@ -271,7 +271,7 @@ pub fn attachment_of(m: &Value, scrubber: Option<&TurnSecretScrubber>) -> Option
     None
 }
 
-fn card_label(card: &Value, scrubber: Option<&TurnSecretScrubber>) -> String {
+pub(super) fn card_label(card: &Value, scrubber: Option<&TurnSecretScrubber>) -> String {
     let kind = card["kind"].as_str().unwrap_or("");
     let project = card["projectName"]
         .as_str()
@@ -282,7 +282,7 @@ fn card_label(card: &Value, scrubber: Option<&TurnSecretScrubber>) -> String {
     format!("PPM Assistant card ({}{project}, {status})", kind_name(kind))
 }
 
-fn format_iso_ms(ms: i64) -> String {
+pub(super) fn format_iso_ms(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms)
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
         .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")

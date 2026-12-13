@@ -178,7 +178,7 @@ impl ForwardEnv for Live {
                 super::telegram::reply_quote::card_reply_reference(&card, &session_id, &provider_id, Some(&scrubber))
             });
             p.control
-                .send_user_message(SendRequest { session_id, text, origin: "telegram", provider_id, images, reply_to, files })
+                .send_user_message(SendRequest { session_id, text, origin: "telegram", provider_id, images, reply_to, files, recent_context: None })
                 .await
                 .map(|_| ())
         })

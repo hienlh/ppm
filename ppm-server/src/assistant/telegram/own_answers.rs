@@ -45,6 +45,11 @@ impl AnswerTurn {
         self.0.lock().unwrap().session_id = to.to_owned();
     }
 
+    /// Names this turn among others while it lives: every page of one answer shares it.
+    pub fn key(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     pub fn snapshot(&self) -> AnswerSnapshot {
         let g = self.0.lock().unwrap();
         AnswerSnapshot { session_id: g.session_id.clone(), trusted: g.trusted }

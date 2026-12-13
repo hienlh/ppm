@@ -97,6 +97,7 @@ mod tests {
             is_design: false,
             is_extension_bound: false,
             from_telegram: false,
+            telegram_recent: None,
             wake_context: None,
             ui_summary: None,
         }

@@ -512,6 +512,7 @@ impl Inner {
             show_tool_calls: Arc::new(move || backend.show_tool_calls()),
             on_delivered: None,
             on_message: Some(Arc::new(move |msg_id| {
+                super::recent_sent::record_answer(&chat_for_msg, msg_id, turn_for_msg.key());
                 record_answer_message(&chat_for_msg, msg_id, turn_for_msg.clone());
             })),
             on_final,

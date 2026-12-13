@@ -1344,6 +1344,8 @@ impl RelayStore for LiveStore {
     }
 
     fn move_ref(&self, card_id: &str, chat: &str, old_id: i64, new_id: i64) {
+        super::recent_sent::moved(chat, old_id, new_id);
+        super::recent_sent::record_card(chat, new_id, card_id, false);
         self.edit_refs(card_id, "record where it moved", true, |refs| {
             refs.retain(|r| !same_message(r, chat, old_id) && !same_message(r, chat, new_id));
             refs.push(json!({"chatId": chat, "messageId": new_id}));
@@ -1352,6 +1354,7 @@ impl RelayStore for LiveStore {
     }
 
     fn drop_ref(&self, card_id: &str, chat: &str, message_id: i64) {
+        super::recent_sent::forget(chat, message_id);
         self.edit_refs(card_id, "forget a deleted message", false, |refs| refs.retain(|r| !same_message(r, chat, message_id)));
     }
 
@@ -1396,6 +1399,7 @@ impl LiveStore {
     /// Records a message of the card; `follow_up` marks the manager's answer to a reply, which is kept apart from the
     /// card's own copies and is never one to answer under.
     pub fn record(&self, card_id: &str, chat: &str, message_id: i64, follow_up: bool) {
+        super::recent_sent::record_card(chat, message_id, card_id, follow_up);
         self.edit_refs(card_id, "record its message", true, |refs| {
             refs.retain(|r| !same_message(r, chat, message_id));
             refs.push(if follow_up { json!({"chatId": chat, "messageId": message_id, "followUp": true}) } else { json!({"chatId": chat, "messageId": message_id}) });
