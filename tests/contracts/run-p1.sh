@@ -67,6 +67,8 @@ case "$suite" in basic-chat|basic-settings-access) default_ts_ref=2541da62147da9
 # (/api/settings/ai/providers/claude/models; the extension API's ai.listModels):
 # the same TS change (ppm/235) on top of 76b70b9d1, ~/Projects/ppm feat/p235-ts-models-p10.
 case "$suite" in p10-settings|p7-http) default_ts_ref=5e20b64f0ff85c0f9f8c51c518dc4f7ec2fdaf6c ;; esac
+# p8-telegram-path-links reads origin/main 7b6a99815: the follow-up answer is quoted in a blockquote since TS e42bc1e86 and later, which b22b8718 predates (ppm/120).
+case "$suite" in p8-telegram-path-links) default_ts_ref=7b6a998155a3209f06d26b929e75a5e5352ba5f3 ;; esac
 # The shell change tracker's suite reads d9655127, the ref G1 (docs/gaps.md) was ported from.
 case "$suite" in basic-provider-shell-capture) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;; esac
 # p8-org reads ppm/8 (option A: the project layer is the manager's own rules, reaching the manager chat alone),

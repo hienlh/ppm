@@ -15,7 +15,7 @@ record="$(dirname "$binary")/ppm-server.build"
 [ -x "$binary" ] && [ -f "$record" ] || { echo "no private binary or build record" >&2; exit 1; }
 [ "$(sha256sum <"$binary" | cut -d' ' -f1)" = "$(sed -n 's/^binary_sha256=//p' "$record")" ] || { echo "binary does not match its build record" >&2; exit 1; }
 # The recorded source tree must be the tree on disk now (this covers uncommitted work too); a different HEAD alone is only a note.
-tree=$(cd "$repo" && git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+tree=$(cd "$repo" && git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk ppm-sdk-host | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
 [ "$tree" = "$(sed -n 's/^tree_sha256=//p' "$record")" ] || { echo "binary was built from a different source tree than the one on disk" >&2; exit 1; }
 [ "$(sed -n 's/^head=//p' "$record")" = "$(git -C "$repo" rev-parse HEAD)" ] || echo "note: build record names another HEAD (the source tree matches)" >&2
 rust_port=${PORT_RUST:-8333}
@@ -26,7 +26,14 @@ done
 scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/web"
-git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
+# The TS the suite compares against: b22b8718, except the bridge, whose card files read what main changed after it (a file's caption has no
+# link of its own, a card's files go in groups, "Bring the card down here"; TS f5b0bc1c2, 1aad36382, c0b73a8ec): origin/main 7b6a99815.
+# local/test 62d8b6e2b has f5b0bc1c2 but not the others, so it is not enough. PPM_TS_REF overrides.
+case "${PPM_CONTRACT:-p8-telegram-settings}" in
+    p8-telegram-bridge) default_ts_ref=7b6a998155a3209f06d26b929e75a5e5352ba5f3 ;;
+    *) default_ts_ref=b22b8718a85105537545ea20077409a2586a75a9 ;;
+esac
+git -C "$reference" archive "${PPM_TS_REF:-$default_ts_ref}" src packages package.json | tar -x -C "$scratch/source"
 "$repo/tests/contracts/reference-version.sh" "$binary" "$scratch/source/package.json"
 echo '<!doctype html>' >"$scratch/web/index.html"
 # The Web Push peer speaks HTTPS, and both servers verify it against this one certificate (no verification is switched off).
