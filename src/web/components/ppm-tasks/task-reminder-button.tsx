@@ -15,19 +15,10 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { useSchedulesOverviewStore } from "@/stores/schedules-overview-store";
+import { deviceZone, zoneOptionLabel, zoneOptions } from "@/lib/ppm-tasks/time-zones";
 import { localMomentText, REMINDER_NOTE_MAX, reminderChoices } from "../../../shared/task-reminder";
 import type { TaskDto } from "../../../shared/ppm-tasks-api";
 import type { ScheduleOverview } from "../../../types/scheduler";
-
-const deviceZone = (): string => {
-  try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return "UTC"; }
-};
-
-function zoneOptions(current: string): string[] {
-  let all: string[] = [];
-  try { all = (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf?.("timeZone") ?? []; } catch { /* old browser */ }
-  return all.includes(current) ? all : [current, ...all];
-}
 
 const ROW = "flex min-h-7 max-md:min-h-[26px] w-full items-center gap-2.5 rounded-md px-2 py-1 text-left text-[13px] text-text hover:bg-surface-hover disabled:opacity-45 max-md:text-[15px]";
 const FIELD = cn("min-w-0 rounded-md border border-border bg-surface px-2 text-[13px] text-text outline-none focus:border-ring", TEXT_CONTROL_HEIGHT);
@@ -70,7 +61,7 @@ function RemindOptions({ task, onDone }: { task: Pick<TaskDto, "id">; onDone: ()
           <input type="datetime-local" aria-label="Remind at" value={at} min={localMomentText(new Date(), zone)} onChange={(e) => setAt(e.target.value)} className={cn(FIELD, "flex-1")} />
         </div>
         <select aria-label="Time zone" value={zone} onChange={(e) => setZone(e.target.value)} className={FIELD}>
-          {zones.map((z) => <option key={z} value={z}>{z === deviceZone() ? `${z} (this device)` : z}</option>)}
+          {zones.map((z) => <option key={z} value={z}>{zoneOptionLabel(z)}</option>)}
         </select>
         <input type="text" aria-label="Note" placeholder="Note for the manager (optional)" maxLength={REMINDER_NOTE_MAX} value={note} onChange={(e) => setNote(e.target.value)} className={FIELD} />
         <button type="submit" disabled={busy || !at} data-remind-save=""

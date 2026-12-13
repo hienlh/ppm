@@ -62,9 +62,10 @@ pub(super) async fn read(State(s): State<Server>, Path(id): Path<String>) -> Rep
         let children = list::related(&tx, &chats, None, Some(&id), false)?;
         let states = link_states(&tx, &chats, &task)?;
         let site = jira_site(&tx, task["project"].as_str().unwrap_or_default())?;
+        let warnings = super::milestones::warnings(&tx, &id, jiff::Timestamp::now().as_millisecond())?;
         Ok((
             StatusCode::OK,
-            api::ok(json!({"task":task,"children":children,"linkStates":states,"jiraSite":site})),
+            api::ok(json!({"task":task,"children":children,"linkStates":states,"jiraSite":site,"wakeWarnings":warnings})),
         ))
     })
     .await

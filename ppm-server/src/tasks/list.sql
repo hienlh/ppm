@@ -36,6 +36,10 @@ SELECT json_object(
     'fields',json(coalesce(fields_json,'{}')),
     'links',json((SELECT json_group_array(json_object('kind',kind,'ref',ref,'label',label)) FROM
                  (SELECT kind,ref,label FROM task_links WHERE task_id=visible.id ORDER BY position,added_at))),
+    'dueAt',json((SELECT json_object('at',at_local,'timezone',timezone,'atMs',at_ms,'scheduleId',schedule_id) FROM task_milestones
+             WHERE task_id=visible.id AND kind='due' LIMIT 1)),
+    'milestones',json((SELECT json_group_array(json_object('id',id,'label',label,'at',at_local,'timezone',timezone,'atMs',at_ms,'scheduleId',schedule_id)) FROM
+                 (SELECT id,label,at_local,timezone,at_ms,schedule_id FROM task_milestones WHERE task_id=visible.id AND kind='milestone' ORDER BY at_ms,label))),
     'result',CASE WHEN result_text IS NOT NULL THEN json_object('text',result_text,'at',coalesce(result_at,updated_at),'by',coalesce(result_by,'')) END,
     'handedOffAt',handed_off_at,'snoozedUntil',snoozed_until,'snoozeUntilChange',json(iif(snooze_until_change,'true','false')),
     'snoozedAt',snoozed_at,'resurfacedAt',resurfaced_at,'revision',revision,'createdAt',created_at,

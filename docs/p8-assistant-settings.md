@@ -48,6 +48,10 @@ tools::unchanged_answer() -> Value
 - Writes go through `settings_route::in_process`, which calls the real pane routers in-process with no auth layer. **The allowlist (`SETTINGS_ROUTES`) is the boundary**: exact method and path, a body that is a JSON object of at most 1 MiB, and `config-key` limited to `log_level` and `auth.enabled`. Anything else, the password, access token, vault, MCP servers, keybindings, UI preferences included, is a 403 `route_not_allowed`. A listed route this build does not serve answers 501.
 - Tool names, definitions and the card readers belong to the MCP endpoint's owner (`settings_get`, `settings_set`, `settings_history`, `settings_undo`).
 
+### Rule: every new setting gets a catalog row
+
+A setting added to PPM gets `settings_get`/`settings_set` rows here in the same change, each with its protection level: a change that loosens a limit (raising a number, shortening a window, switching a check off) asks with a card even in Full mode; one that tightens it is direct in Full mode; every change is in the change log and can be undone. Only what `settings_refused.rs` lists is left out. `every_session_collab_setting_has_a_catalog_row` (`settings_collab.rs`) enforces it for `ai.session_collab`.
+
 ### What a tool may not touch
 
 `settings_refused.rs` is the reference's refused list: the password, tokens, ports, hosts, bot tokens, ntfy server, Firebase, provider API keys and commands, MCP servers, the settings switch itself, tunnels, the vault, remembered approvals, account sign-ins. A refused key wins over any entry. A secret is answered as `{secret:true,set:bool}` plus a link to its pane, never its value.
@@ -60,11 +64,14 @@ The TypeScript catalog has neither; they were added on Rust for the Assistant (p
 |---|---|---|---|
 | `collab.pair_limit_on` | on/off | `PUT /api/settings/ai` `session_collab.pairLimitOn` | Off always asks; on needs no card in Full mode. |
 | `collab.max_auto_messages_per_pair` | 1..200 | `session_collab.maxAutoMessagesPerPair` | Raising always asks; lowering needs no card in Full mode. |
+| `collab.pair_limit_window_minutes` | 5..1440 | `session_collab.pairLimitWindowMinutes` | Shortening always asks (more messages get through); lengthening needs no card in Full mode. |
 | `collab.projects.<project>.max_auto_messages_per_pair` | 0..200 or `null` | `session_collab.projectPairLimits` | Asks whenever what applies afterwards is looser. |
 | `collab.pairs.<id>\|<id>.max_auto_messages_per_pair` | 0..200 or `null` | `session_collab.pairLimits` | As above, measured against the pair's project. |
 | `approvals.rules.<rule id>` | on while the rule exists | `DELETE /api/approval-rules/:id`, `POST /api/approval-rules/:id/restore` | Removing needs no card in Full mode; putting one back always asks. |
 
-- A pair's limit is its own number, else its project's, else the global one; 0 means no limit, and with the switch off nothing is limited (`collab::pair_limit::resolve`). Messages are still counted while unlimited. The PPM Assistant's own messages to managers keep their separate budget, and the Tasks wake budget still reads the global number only.
+- A pair's limit is its own number, else its project's, else the global one; 0 means no limit, and with the switch off nothing is limited (`collab::pair_limit::resolve`). Messages are still counted while unlimited.
+- The count runs per window (`pairLimitWindowMinutes`, default 60): it starts with a pair's first message and starts again once the window has passed (`roll_window`). Until ppm/270 it counted over the pair's whole life. Two kinds of message never wait on it: the one message a chat sends after the user's OK or option on a card reached it (within 30 minutes, `note_card_answer`), and every message of a pair the user allowed "until the task closes" on the limit card (`collab_pair_task_grants`, offered when an open task's working chat is one of the two).
+- The same numbers are set by hand in Settings → Tools → Session collaboration (`GET /api/sessions-collab/pair-limits` lists them) and by `ppm ai set session_collab.pairLimits.<id>|<id> <n|null>`, `…projectPairLimits.<project> <n|null>` and `…pairLimitWindowMinutes <n>`. The PPM Assistant's own messages to managers keep their separate budget, and the Tasks wake budget still reads the global number only.
 - Pair rows list every pair with a number set plus the 100 pairs that talked most recently. `null` ("Same as …") drops a project's or pair's number; an undo back to `null` is allowed (`Spec::OptionalInt`).
 - A removed rule is copied to `approval_rules_removed` for 90 days, whoever removed it, so an undo can put it back with its use count. Restoring never overwrites a rule made since for the same request (409). No tool makes a rule: `remembered_approvals` (the switch, new rules) and `hard_limits_in_bypass` stay refused.
 - The route allowlist takes exactly those two rule routes, with a rule id of 36 hex digits and dashes.

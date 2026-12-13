@@ -514,6 +514,7 @@ pub(crate) async fn call(
                 body.insert(dst.into(), v.clone());
             }
         }
+        body.extend(super::milestones::mcp_body_fields(a));
 
         let mut resolved_status_group: Option<String> = None;
         if let Some(raw_status) = a.get("status") {

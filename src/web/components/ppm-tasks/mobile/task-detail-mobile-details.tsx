@@ -27,6 +27,8 @@ import { TaskSnoozeBadge } from "../kit/task-snooze-badge";
 import { TaskSnoozeButton } from "../task-snooze-menu";
 import { TaskRemindButton } from "../task-reminder-button";
 import { TaskRemindersCard } from "../task-reminders-card";
+import { TaskMilestonesCard } from "../task-milestones-card";
+import { TaskWakeWarningsBanner } from "../task-wake-warnings-banner";
 
 export interface TaskDetailMobileDetailsProps {
   detail: TaskDetailResponse;
@@ -34,7 +36,8 @@ export interface TaskDetailMobileDetailsProps {
   deciding: boolean;
   /** Changes written while the user was away (unattended Assistant turns), not undone. */
   awayChanges: number;
-  onPatch(patch: TaskPatch & { decision?: { question?: string | null; options: string[] } }): void;
+  /** May answer the write: `null` when it did not land. */
+  onPatch(patch: TaskPatch & { decision?: { question?: string | null; options: string[] } }): unknown;
   onDecide(optionId: string): void;
   onOpenChat(sessionId: string): void;
   /** The working session block's Open chat: the chat opens with this task as a chip. */
@@ -101,6 +104,7 @@ export function TaskDetailMobileDetails(p: TaskDetailMobileDetailsProps) {
 
   return (
     <div className={cn("space-y-3 px-4 pb-6 pt-3", THUMB_CARDS)}>
+      <TaskWakeWarningsBanner warnings={p.detail.wakeWarnings} />
       {p.awayChanges > 0 && (
         <button type="button" onClick={p.onShowActivity} data-task-away=""
           className="flex min-h-11 w-full items-center gap-2 rounded-lg bg-warning/12 px-3 text-left text-sm text-text">
@@ -121,6 +125,7 @@ export function TaskDetailMobileDetails(p: TaskDetailMobileDetailsProps) {
         <TaskRemindButton task={task} />
       </div>
       <TaskRemindersCard taskId={task.id} />
+      <TaskMilestonesCard milestones={task.milestones} onSave={(milestones) => p.onPatch({ milestones })} />
       {(task.type === "decision" || task.decision) && (
         <TaskDecisionMobile task={task} busy={p.deciding} onChoose={p.onDecide} onEditOptions={(decision) => p.onPatch({ decision })} />
       )}

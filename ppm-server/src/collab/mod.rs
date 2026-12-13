@@ -51,7 +51,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
 pub fn routes() -> Router<Server> {
-    Router::new().route("/api/project/{project}/chat/sessions/{id}/stop-waiting",post(waits::stop)).route("/api/sessions-collab/approvals/{id}",post(approvals::answer)).route("/api/sessions-collab/deferred",axum::routing::get(deferred_live::list)).route(
+    Router::new().route("/api/project/{project}/chat/sessions/{id}/stop-waiting",post(waits::stop)).route("/api/sessions-collab/pair-limits",axum::routing::get(pair_limit::overview)).route("/api/sessions-collab/approvals/{id}",post(approvals::answer)).route("/api/sessions-collab/deferred",axum::routing::get(deferred_live::list)).route(
         "/api/project/{project}/chat/sessions/{id}/stop-children",
         post(stop_children),
     )
@@ -312,6 +312,11 @@ pub(crate) fn enabled(ai:&serde_json::Value, name:&str)->bool{
 
 pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session","design_screenshot"].iter().any(|name|enabled(ai,name))}
 
+/// Every key `ai.session_collab` holds besides the two limit maps. `PUT /api/settings/ai` refuses any other, and each
+/// has a row in the Assistant's settings catalog (`assistant::settings_collab`, enforced by its tests).
+pub(crate) const SETTING_KEYS: &[&str] =
+    &["askBeforeCreate", "pairLimitOn", "maxDepth", "maxAutoMessagesPerPair", "pairLimitWindowMinutes", "maxRunningSpawned", "waitTimeoutMinutes"];
+
 /// A number of `ai.session_collab` as the reference's `resolveSessionCollabSettings` reads it: a finite number rounded
 /// (half up, as `Math.round`) and held to its range, anything else its default. Saving clamps too, but a value stored
 /// before that or written by hand (`ppm config set`) must not give a wait of hours or a depth of 50.
@@ -321,6 +326,7 @@ pub(crate) fn collab_setting(ai: &serde_json::Value, key: &str) -> i64 {
         "maxAutoMessagesPerPair" => (1, 200, 20),
         "maxRunningSpawned" => (1, 20, 5),
         "waitTimeoutMinutes" => (1, 60, 10),
+        "pairLimitWindowMinutes" => (5, 1440, 60),
         _ => unreachable!("ai.session_collab has no number named {key}"),
     };
     match ai["session_collab"][key].as_f64().filter(|n| n.is_finite()) {

@@ -15,6 +15,8 @@ import type { TaskDetailResponse, TaskProjectSettings } from "../../../shared/pp
 import { TaskDetailHeader } from "./task-detail-header";
 import { TaskResultCard } from "./task-result-card";
 import { TaskRemindersCard } from "./task-reminders-card";
+import { TaskMilestonesCard } from "./task-milestones-card";
+import { TaskWakeWarningsBanner } from "./task-wake-warnings-banner";
 import { TaskNotesCard } from "./task-notes-card";
 import { TaskDecisionCard } from "./task-decision-card";
 import { TaskLinksCard } from "./task-links-card";
@@ -86,6 +88,7 @@ export function TaskDetailDesktop({ detail, settings, preview }: TaskDetailViewP
       onFocusCapture={(e) => { if ((e.target as HTMLElement).matches("textarea, input")) keepTaskTab(task.id); }}>
       <div className="h-full overflow-y-auto @[760px]:grid @[760px]:grid-cols-[minmax(0,1fr)_300px] @[760px]:overflow-hidden">
         <main className="min-w-0 space-y-3 px-5 py-4 @[760px]:overflow-y-auto">
+          <TaskWakeWarningsBanner warnings={detail.wakeWarnings} />
           <TaskDetailHeader task={task} members={settings?.members} preview={preview} hasManager={!!manager}
             onRename={(title) => patch({ title })} onAskManager={askManager}
             onMarkDone={() => void run(task.id, () => actions.close(task, { closedAs: "done" }))}
@@ -97,6 +100,7 @@ export function TaskDetailDesktop({ detail, settings, preview }: TaskDetailViewP
               onEditOptions={(decision) => patch({ decision })} />
           )}
           <TaskRemindersCard taskId={task.id} />
+          <TaskMilestonesCard milestones={task.milestones} onSave={(milestones) => patch({ milestones })} />
           <TaskResultCard task={task} onSave={(result) => patch({ result })} />
           <TaskNotesCard task={task} onSave={patch} />
           <TaskLinksCard task={task} linkStates={linkStates} jiraSite={detail.jiraSite} onOpenChat={openChat}

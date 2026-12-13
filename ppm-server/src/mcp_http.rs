@@ -10,6 +10,13 @@ use serde_json::{json, Value};
 pub(crate) fn err(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
+/// The first line of a tool answer's text, cut to 200 characters, for a log line.
+pub(crate) fn outcome_line(result: &Value) -> String {
+    let text = result["content"][0]["text"].as_str().unwrap_or("");
+    let line = text.lines().next().unwrap_or("");
+    if line.chars().count() > 200 { format!("{}…", line.chars().take(199).collect::<String>()) } else { line.to_owned() }
+}
+
 pub(crate) fn text_result(text: &str, failed: bool) -> Value {
     let mut v = json!({"content":[{"type":"text","text":text}]});
     if failed {

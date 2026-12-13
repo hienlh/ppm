@@ -142,7 +142,7 @@ fn config_with_availability(
 ) -> Result<Value, api::Failure> {
     let mut result = json!({"default_provider":"claude","new_chat_provider_mode":"follow-focus","share_provider_context":true,
         "providers":{"claude":{"type":"agent-sdk","model":"claude-opus-5-5","effort":"high","max_turns":1000,"permission_mode":"acceptEdits","inherit_claude_mcp":true}},
-        "session_collab":{"askBeforeCreate":true,"maxDepth":3,"maxAutoMessagesPerPair":20,"maxRunningSpawned":5,"waitTimeoutMinutes":10}});
+        "session_collab":{"askBeforeCreate":true,"maxDepth":3,"maxAutoMessagesPerPair":20,"maxRunningSpawned":5,"waitTimeoutMinutes":10,"pairLimitWindowMinutes":60}});
     if let Some(raw) = db
         .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
             r.get::<_, String>(0)
@@ -365,6 +365,9 @@ fn apply_changes(
                     .as_object_mut()
                     .ok_or_else(|| api::bad("session_collab must be an object"))?
                 {
+                    if !crate::collab::SETTING_KEYS.contains(&k.as_str()) {
+                        return Err(api::bad(format!("session_collab has no setting named \"{k}\"")));
+                    }
                     if k == "askBeforeCreate" || k == "pairLimitOn" {
                         if !v.is_boolean() {
                             return Err(api::bad(format!(
@@ -373,11 +376,12 @@ fn apply_changes(
                         }
                         continue;
                     }
-                    let upper = match k.as_str() {
-                        "maxDepth" => 5,
-                        "maxAutoMessagesPerPair" => 200,
-                        "maxRunningSpawned" => 20,
-                        "waitTimeoutMinutes" => 60,
+                    let (lower, upper) = match k.as_str() {
+                        "maxDepth" => (1, 5),
+                        "maxAutoMessagesPerPair" => (1, 200),
+                        "maxRunningSpawned" => (1, 20),
+                        "waitTimeoutMinutes" => (1, 60),
+                        "pairLimitWindowMinutes" => (5, 1440),
                         _ => {
                             return Err(api::bad(format!(
                                 "session_collab has no setting named \"{k}\""
@@ -387,7 +391,7 @@ fn apply_changes(
                     let n = v
                         .as_f64()
                         .ok_or_else(|| api::bad(format!("session_collab.{k} must be a number")))?;
-                    *v = json!((n.round() as i64).clamp(1, upper));
+                    *v = json!((n.round() as i64).clamp(lower, upper));
                 }
             }
             "ppm_tools" => {

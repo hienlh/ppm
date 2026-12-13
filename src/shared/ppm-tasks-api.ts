@@ -7,6 +7,7 @@ import type {
   ChildCheckState, FieldDef, HistoryEntry, LinkState, TaskMember, TaskStatusDef, TaskView,
 } from "./ppm-tasks.ts";
 import type { SessionDelivery } from "./session-collab.ts";
+import type { TaskWakeWarning } from "./ppm-tasks-timed.ts";
 
 /** A chat's live state as a task shows it (the server's `SessionLinkState`). */
 export interface TaskSessionState {
@@ -84,6 +85,11 @@ export interface TaskDetailResponse {
    * project has no Jira config. Missing from answers of an older server.
    */
   jiraSite?: string | null;
+  /**
+   * The task's due time or milestones in the next 24 h that no schedule wakes a chat for in the
+   * hour before them. Missing from answers of an older server.
+   */
+  wakeWarnings?: TaskWakeWarning[];
 }
 
 /** Every write answers with the task as it now stands. */

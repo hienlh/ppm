@@ -23,6 +23,10 @@ const MANAGER_DELEGATE_WITHOUT_WAITING_RULE: &str = "Hand work to a child chat w
 /// CLI and MCP servers for the whole wait; `memory_wait` ends the turn instead and PPM wakes the chat.
 const MANAGER_MEMORY_WAIT_RULE: &str = "When a chat (yours or a child) must wait for free memory before a heavy job, it calls `memory_wait` with the GB it needs and ends its turn; PPM frees its process meanwhile and wakes it with a message. Never tell a chat to watch, poll or loop until memory is free: a chat with background work keeps its ~1.2 GB process for the whole wait.";
 
+/// A manager once told the user "from 19:00 the cards will come one by one" with nothing set to start a turn at 19:00, and
+/// a DR window was missed: a time promised in words has to have a schedule behind it.
+const MANAGER_TIMED_PROMISE_RULE: &str = "Never promise the user something \"at HH:MM\" (a card, a check, a step) without a wake-up schedule at that time: nothing starts your turn by itself. Put the time on the task (`due_at`, or `milestones` for several), which makes PPM schedule a wake-up, or create one with `session_schedule_create` (task …). PPM Tasks news warns when a time in the next day has none.";
+
 const MANAGER_TASKS_BLOCK: &str = "\
 PPM Tasks is on for this project: the project's task list lives in PPM's store, which the user sees in PPM and on Telegram. Read and change it only with the `ppm_task_*` tools (not your own TaskCreate/TaskList to-do list); it replaces any board you kept in files.
 You decide yourself whether to create, close or re-prioritise tasks; every change is recorded in history under your name and the user can undo it. Always pass `reason`, and the `revision` you last read.
@@ -63,6 +67,7 @@ pub(crate) fn build_manager_block(
         "When a child chat waits on an approval or a question, do not report it: PPM already puts that card in front of the user (Waiting on you, and Telegram), where they answer it. If you report a decision about it anyway, name the chat in `chat`; PPM then files nothing and returns that card's id.".into(),
         MANAGER_DELEGATE_WITHOUT_WAITING_RULE.into(),
         MANAGER_MEMORY_WAIT_RULE.into(),
+        MANAGER_TIMED_PROMISE_RULE.into(),
         MANAGER_USER_ACTION_RULE.into(),
         MANAGER_CARD_REPLY_RULE.into(),
         "Send an OK'd draft byte-identical to the draft, or report again.".into(),

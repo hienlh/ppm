@@ -101,6 +101,20 @@ pub(super) fn normalize_with_actor(
             out.push((k.into(), v.clone()));
         }
     }
+    if let Some(v) = b.get("dueAt") {
+        let due = super::milestones::normalize_due(v).map_err(api::bad)?;
+        // A due time is also the task's due date (which raises its urgency), unless the body names another.
+        if b.get("dueDate").is_none() {
+            if let Some(day) = super::milestones::due_date_of(&due) {
+                out.retain(|(k, _)| k != "dueDate");
+                out.push(("dueDate".into(), json!(day)));
+            }
+        }
+        out.push(("dueAt".into(), due));
+    }
+    if let Some(v) = b.get("milestones") {
+        out.push(("milestones".into(), super::milestones::normalize_milestones(v).map_err(api::bad)?));
+    }
     if let Some(v) = b.get("snoozeUntilChange") {
         if !v.is_boolean() {
             return Err(api::bad("snoozeUntilChange must be true or false"));

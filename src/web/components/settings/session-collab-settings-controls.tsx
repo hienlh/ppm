@@ -1,6 +1,7 @@
 /**
  * Settings → Tools → Session collaboration, below the three tool switches: whether an AI asks
- * before creating a session, and the four limits (`ai.session_collab`). Each number is clamped to
+ * before creating a session, the limits and the window messages per pair are counted in
+ * (`ai.session_collab`), and the limits of single projects and pairs. Each number is clamped to
  * the range the server enforces before it is sent, so what the field shows is what is saved.
  */
 import { useEffect, useId, useState } from "react";
@@ -10,17 +11,20 @@ import {
   type SessionCollabNumericSetting, type SessionCollabSettings,
 } from "../../../shared/session-collab-settings";
 import { SwitchRow } from "./settings-rows";
+import { SessionCollabPairLimitsList } from "./session-collab-pair-limits-list";
 
 const NUMBERS: Array<{ key: SessionCollabNumericSetting; label: string; note: string; unit?: string }> = [
   { key: "maxDepth", label: "How deep", note: "Sessions created by created sessions, counted from one you started." },
-  { key: "maxAutoMessagesPerPair", label: "Messages per pair", note: "Sent between two sessions before you are asked. Writing in either starts the count again." },
+  { key: "maxAutoMessagesPerPair", label: "Messages per pair", note: "Sent between two sessions within the count window before you are asked." },
+  { key: "pairLimitWindowMinutes", label: "Count window", note: "Messages per pair are counted from a pair's first message for this long, then the count starts again.", unit: "min" },
   { key: "maxRunningSpawned", label: "Running at once", note: "AI-created sessions of one project working at the same time." },
   { key: "waitTimeoutMinutes", label: "Longest wait", note: "How long a session waits for a reply before going on.", unit: "min" },
 ];
 
 export function SessionCollabSettingsControls({ stored, onChange }: {
   stored: Partial<SessionCollabSettings> | undefined;
-  onChange: (patch: Partial<SessionCollabSettings>) => void;
+  /** Saves; the pair limits list waits for it before reading the limits again. */
+  onChange: (patch: Partial<SessionCollabSettings>) => unknown;
 }) {
   const settings = resolveSessionCollabSettings(stored);
   return (
@@ -34,6 +38,8 @@ export function SessionCollabSettingsControls({ stored, onChange }: {
       {NUMBERS.map((n) => (
         <NumberRow key={n.key} setting={n} value={settings[n.key]} onCommit={(v) => onChange({ [n.key]: v })} />
       ))}
+      <SessionCollabPairLimitsList reloadKey={`${settings.maxAutoMessagesPerPair}:${settings.pairLimitWindowMinutes}`}
+        onSave={async (patch) => { await onChange(patch); }} />
     </div>
   );
 }

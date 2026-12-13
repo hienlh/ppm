@@ -565,6 +565,19 @@ pub(crate) fn plan_ai_setting_write(
         let v = typed(Some(ConfigValueType::Boolean))?;
         return Ok((json!({ "ppm_tools": { tool: v.clone() } }), v));
     }
+    // One project's or one pair's limit: `session_collab.projectPairLimits.<project>` (a name may hold dots) or
+    // `session_collab.pairLimits.<id>|<id>`, a number 0..200 (0 = no limit) or `null` to drop it.
+    if parts.len() >= 3 && parts[0] == "session_collab" && matches!(parts[1], "projectPairLimits" | "pairLimits") {
+        let (map, name) = (parts[1], parts[2..].join("."));
+        let v = if js_trim(raw) == "null" {
+            Value::Null
+        } else {
+            coerce_config_value(None, raw, Some(ConfigValueType::Number)).map_err(|e| format!("\"{full}\" {e}, or null"))?
+        };
+        // Checked here so a bad key or number is refused before anything is sent.
+        crate::collab::pair_limit::patch_overrides(map, &current["session_collab"][map], &json!({ name.clone(): v.clone() }))?;
+        return Ok((json!({ "session_collab": { map: { name: v.clone() } } }), v));
+    }
     if parts.len() == 2 && parts[0] == "session_collab" {
         let field = parts[1];
         let v = typed(None)?;
@@ -1043,6 +1056,18 @@ mod tests {
         let (body, val) = plan_ai_setting_write("ppm_tools.open_url", "false", &current, false).unwrap();
         assert_eq!(body, json!({ "ppm_tools": { "open_url": false } }));
         assert_eq!(val, json!(false));
+
+        // One pair's or project's limit, and the window.
+        let (body, val) =
+            plan_ai_setting_write("session_collab.pairLimits.b|a", "0", &current, false).unwrap();
+        assert_eq!(body, json!({ "session_collab": { "pairLimits": { "b|a": 0 } } }));
+        assert_eq!(val, json!(0));
+        let (body, _) =
+            plan_ai_setting_write("ai.session_collab.projectPairLimits.my.app", "null", &current, false).unwrap();
+        assert_eq!(body, json!({ "session_collab": { "projectPairLimits": { "my.app": null } } }), "a project name keeps its dots");
+        assert!(plan_ai_setting_write("session_collab.pairLimits.lonely", "5", &current, false).is_err());
+        assert!(plan_ai_setting_write("session_collab.pairLimits.a|b", "lots", &current, false).is_err());
+        assert!(plan_ai_setting_write("session_collab.pairLimits.a|b", "5", &current, true).is_err(), "never from an AI chat");
 
         let (body, val) =
             plan_ai_setting_write("session_collab.maxDepth", "4", &current, false).unwrap();

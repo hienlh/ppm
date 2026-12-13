@@ -1,7 +1,7 @@
 /**
  * Every property of a task, editable in place (variant-3 screen 02, right column): the working
  * session, status (the project's own statuses; a closed one closes the task), type, urgency (with
- * why the due date raised it), importance, due, assignee and its linked accounts, waiting on and
+ * why the due date raised it), importance, due date and due time, assignee and its linked accounts, waiting on and
  * since when, project, parent, tags, custom fields, and who created it and where it sits in its cell.
  */
 import { cn } from "@/lib/utils";
@@ -17,6 +17,7 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { TaskCustomFields } from "./task-custom-fields";
 import { TaskTagsEditor } from "./task-tags-editor";
 import { TaskDateInput } from "./task-date-input";
+import { TaskDueTimeField } from "./task-due-time-field";
 import { PROP_SELECT, TaskImportanceField, TaskMemberField, TaskProp, TaskStatusField, TaskUrgencyField, taskPeople } from "./task-property-fields";
 
 const sel = PROP_SELECT;
@@ -60,6 +61,9 @@ export function TaskPropertiesPanel({ task, settings, onPatch, onStatus, onOpenT
       <TaskImportanceField task={task} onPatch={onPatch} />
       <Prop label="Due">
         <TaskDateInput label="Due date" className={sel} value={task.dueDate} onSave={(dueDate) => onPatch({ dueDate })} />
+      </Prop>
+      <Prop label="Due time">
+        <TaskDueTimeField dueAt={task.dueAt} onSave={(dueAt) => onPatch({ dueAt })} />
       </Prop>
       <TaskMemberField label="Assignee" value={task.assigneeMemberId} people={people} onChange={(assigneeMemberId) => onPatch({ assigneeMemberId })}>
         {accounts && <p className="truncate text-xs text-text-3" title={accounts}>{accounts}</p>}

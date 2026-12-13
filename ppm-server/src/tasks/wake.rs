@@ -287,11 +287,17 @@ pub(crate) fn manager_turn_news_entry(
     }
     lines.extend(news.links.iter().map(|l| one_line(&link_line(l))));
     lines.retain(|l| !l.is_empty());
-    if lines.is_empty() {
+    // Times in the next day nothing wakes a chat for: repeated every turn while they hold, ahead of the news.
+    let warnings: Vec<String> = super::milestones::project_warning_lines(db, &project_key, &project_name, now)?
+        .iter()
+        .map(|l| one_line(l))
+        .collect();
+    if lines.is_empty() && warnings.is_empty() {
         // The manager's own changes are not news: skipped at once, so they are not read again.
         advance(db, &project_key, news.cursor)?;
         return Ok(None);
     }
+    lines.splice(0..0, warnings);
     let mut shown: Vec<String> = lines.iter().take(MAX_TURN_NEWS_LINES).cloned().collect();
     if lines.len() > MAX_TURN_NEWS_LINES {
         let more = lines.len() - MAX_TURN_NEWS_LINES;

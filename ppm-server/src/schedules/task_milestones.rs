@@ -1,0 +1,327 @@
+//! The one-off session schedule behind each future time a task carries (`tasks::milestones`): its due time and its
+//! milestones. Each wakes the chat working on the task, else the project's manager chat, at that moment, so a time
+//! written on a task always has something to start a turn then. A schedule is bound to its task (`task_id`, so closing
+//! the task deletes it with the task's reminders) and to its milestone row (`milestone_id`).
+//!
+//! `reconcile` is idempotent and runs at boot and after every `tasks:changed` event, whichever path wrote the task
+//! (the task page, an AI tool, Telegram, an undo):
+//! - a schedule whose milestone row is gone (the time changed or was removed) is deleted;
+//! - a closed or deleted task's milestones forget their schedule, so reopening the task schedules them again;
+//! - a pending schedule aimed at a chat that is no longer the task's is moved to the right chat;
+//! - a future time never scheduled gets its schedule. One the user deleted afterwards is not put back: the task then
+//!   warns that nothing wakes a chat before it (`tasks::milestones::warnings`).
+use super::{session, task_reminder};
+use crate::{api, Server};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
+
+/// 364 days: the cron has no year, so anything later would fire early (as for reminders).
+const MAX_AHEAD_MS: i64 = 364 * 24 * 60 * 60_000;
+const NAME_UNITS: usize = 100;
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Changes {
+    /// `(task ref, label, schedule id)` of each schedule made.
+    pub created: Vec<(String, String, i64)>,
+    pub removed: usize,
+    /// `(task ref, label, why)` of each time that could not be scheduled.
+    pub failed: Vec<(String, String, String)>,
+}
+
+impl Changes {
+    fn any(&self) -> bool {
+        !self.created.is_empty() || self.removed > 0
+    }
+}
+
+struct Pending {
+    id: String,
+    task_id: String,
+    kind: String,
+    label: String,
+    at: String,
+    timezone: String,
+    schedule_id: Option<i64>,
+    scheduled_at: Option<i64>,
+}
+
+struct TaskRow {
+    number: i64,
+    title: String,
+    project_key: String,
+    working: Option<String>,
+}
+
+fn task_row(db: &Connection, id: &str) -> rusqlite::Result<Option<TaskRow>> {
+    db.query_row(
+        "SELECT t.number,t.title,t.project_key,t.working_session_id FROM tasks t
+         JOIN task_statuses s ON s.id=t.status_id JOIN task_projects p ON p.project_key=t.project_key
+         WHERE t.id=? AND t.deleted_at IS NULL AND s.base_group<>'closed' AND p.enabled=1",
+        [id],
+        |r| Ok(TaskRow { number: r.get(0)?, title: r.get(1)?, project_key: r.get(2)?, working: r.get(3)? }),
+    )
+    .optional()
+}
+
+/// The chat a task's times wake: the one working on it, else the project's manager chat (each only if it can take a
+/// session schedule); its current id.
+fn target_for(db: &Connection, task: &TaskRow) -> rusqlite::Result<Option<String>> {
+    let manager: Option<String> = db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [&task.project_key], |r| r.get(0)).optional()?;
+    Ok(task.working.iter().chain(manager.iter()).find_map(|chat| session::resolve_target(db, chat).ok().map(|t| t.session_id)))
+}
+
+fn utf16_cap(text: &str, max: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() > max {
+        format!("{}…", String::from_utf16_lossy(&units[..max - 1]))
+    } else {
+        text.to_owned()
+    }
+}
+
+fn prompt_of(reference: &str, title: &str, label: &str, at: &str, zone: &str, due: bool) -> String {
+    let what = if due { "is due".to_owned() } else { format!("reaches its milestone \"{label}\"") };
+    [
+        format!("Task {reference} \"{title}\" {what} now ({} {zone}). PPM woke you from the time written on the task.", at.replace('T', " ")),
+        format!("Look at where {reference} stands (ppm_task_get) and do what this time calls for."),
+        "If the next step needs the user's OK or a decision, ask for it now: report_to_assistant from the manager chat, or send_to_session to the manager chat from any other chat. Nothing else will start that step.".to_owned(),
+    ]
+    .join("\n")
+}
+
+/// Brings the milestone schedules in line with the task store (see the module doc).
+pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> {
+    let mut changes = Changes::default();
+    changes.removed += db.execute(
+        "DELETE FROM schedules WHERE milestone_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM task_milestones m WHERE m.id=schedules.milestone_id)",
+        [],
+    )?;
+    let finished = "SELECT m.id FROM task_milestones m LEFT JOIN tasks t ON t.id=m.task_id LEFT JOIN task_statuses s ON s.id=t.status_id
+                    WHERE t.id IS NULL OR t.deleted_at IS NOT NULL OR s.base_group='closed'";
+    changes.removed += db.execute(&format!("DELETE FROM schedules WHERE milestone_id IN ({finished})"), [])?;
+    db.execute(&format!("UPDATE task_milestones SET schedule_id=NULL,scheduled_at=NULL WHERE scheduled_at IS NOT NULL AND id IN ({finished})"), [])?;
+    db.execute(
+        "UPDATE task_milestones SET schedule_id=NULL WHERE schedule_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM schedules s WHERE s.id=task_milestones.schedule_id)",
+        [],
+    )?;
+    let pending: Vec<Pending> = db
+        .prepare(
+            "SELECT id,task_id,kind,label,at_local,timezone,schedule_id,scheduled_at FROM task_milestones
+             WHERE at_ms>?1 AND at_ms<=?2 ORDER BY at_ms",
+        )?
+        .query_map(params![now, now + MAX_AHEAD_MS], |r| {
+            Ok(Pending {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                kind: r.get(2)?,
+                label: r.get(3)?,
+                at: r.get(4)?,
+                timezone: r.get(5)?,
+                schedule_id: r.get(6)?,
+                scheduled_at: r.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for m in pending {
+        let Some(task) = task_row(db, &m.task_id)? else { continue };
+        let target = target_for(db, &task)?;
+        let project = task_reminder::project_name(db, &task.project_key);
+        let reference = format!("{project}/{}", task.number);
+        if let Some(schedule) = m.schedule_id {
+            // Not fired yet and aimed at a chat that no longer works on the task: moved by making it again.
+            let current: Option<(Option<String>, Option<String>)> =
+                db.query_row("SELECT target_session_id,last_run_at FROM schedules WHERE id=?", [schedule], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let moved = matches!(&current, Some((aimed, None)) if target.is_some() && aimed != &target);
+            if !moved {
+                continue;
+            }
+            db.execute("DELETE FROM schedules WHERE id=?", [schedule])?;
+            changes.removed += 1;
+        } else if m.scheduled_at.is_some() {
+            continue;
+        }
+        let Some(target) = target else {
+            changes.failed.push((reference, m.label, "the project has no manager chat and nobody works on the task".into()));
+            continue;
+        };
+        let zone = match jiff::tz::TimeZone::get(&m.timezone) {
+            Ok(z) => z,
+            Err(e) => {
+                changes.failed.push((reference, m.label, e.to_string()));
+                continue;
+            }
+        };
+        let Some((_, month, day, hour, minute)) = task_reminder::parse_moment(&json!(m.at)) else { continue };
+        let due = m.kind == "due";
+        let mut body = Map::new();
+        body.insert("target_session_id".into(), json!(target));
+        body.insert("cron_expr".into(), json!(format!("{minute} {hour} {day} {month} *")));
+        body.insert("timezone".into(), json!(zone.iana_name().unwrap_or(&m.timezone)));
+        body.insert("recurring".into(), json!(false));
+        let label = if due { "Due" } else { m.label.as_str() };
+        body.insert("name".into(), json!(utf16_cap(&format!("{label}: {reference} {}", task.title), NAME_UNITS)));
+        body.insert("prompt".into(), json!(prompt_of(&reference, &task.title, &m.label, &m.at, &m.timezone, due)));
+        body.insert("task_id".into(), json!(m.task_id));
+        match session::create(db, &body) {
+            Ok(id) => {
+                db.execute("UPDATE schedules SET milestone_id=? WHERE id=?", params![m.id, id])?;
+                db.execute("UPDATE task_milestones SET schedule_id=?,scheduled_at=? WHERE id=?", params![id, now, m.id])?;
+                changes.created.push((reference, m.label, id));
+            }
+            Err(e) => changes.failed.push((reference, m.label, failure_text(e))),
+        }
+    }
+    Ok(changes)
+}
+
+fn failure_text(e: session::Error) -> String {
+    match e {
+        session::Error::Edit(problems) => problems.join("; "),
+        session::Error::Refused { message, .. } => message,
+    }
+}
+
+/// Runs `reconcile` and tells open Schedules windows and the scheduler when anything changed.
+pub(crate) async fn run(s: &Server) {
+    let now = jiff::Timestamp::now().as_millisecond();
+    match api::db(s.clone(), move |db| Ok(reconcile(db, now)?)).await {
+        Ok(changes) => {
+            for (reference, label, id) in &changes.created {
+                plog!(Info, "scheduler", "", "task {reference} time \"{label}\": schedule #{id} will wake its chat");
+            }
+            for (reference, label, why) in &changes.failed {
+                plog!(Warn, "scheduler", "", "task {reference} time \"{label}\" has no wake-up schedule: {why}");
+            }
+            if changes.any() {
+                super::announce(s);
+                s.schedules.rearm();
+            }
+        }
+        Err(e) => plog!(Warn, "scheduler", "", "could not schedule task times: {}", e.1),
+    }
+}
+
+/// After any task write: reminders of finished tasks go, and the task times get their schedules. Bursts of events
+/// are folded into one pass.
+pub(crate) async fn follow_task_writes(s: Server) {
+    let mut rx = s.events.subscribe();
+    loop {
+        let event = match rx.recv().await {
+            Ok(e) => e,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => String::from("\"tasks:changed\""),
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        };
+        if !event.contains("\"tasks:changed\"") {
+            continue;
+        }
+        while rx.try_recv().is_ok() {}
+        task_reminder::sweep(&s).await;
+        run(&s).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHAT: &str = "00000000-0000-4000-8000-0000000000c1";
+    const MGR: &str = "00000000-0000-4000-8000-0000000000c2";
+
+    fn scratch() -> (tempfile::TempDir, crate::storage::Db, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        let proj = dir.path().to_string_lossy().into_owned();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('nx',?,0)", [&proj]).unwrap();
+        for (id, title) in [(CHAT, "DR"), (MGR, "QL")] {
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'nx',?,'2026-12-01')", params![id, title]).unwrap();
+        }
+        db.execute("INSERT INTO task_projects(project_key,project_path,enabled) VALUES(?1,?1,1)", [&proj]).unwrap();
+        db.execute("INSERT INTO task_statuses(id,project_key,name,base_group) VALUES('open',?1,'To do','not_started'),('done',?1,'Done','closed')", [&proj]).unwrap();
+        db.execute(
+            "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,working_session_id,created_at,updated_at) VALUES('t1',?,464,'DR window','open','now','must',?,0,0)",
+            params![proj, CHAT],
+        )
+        .unwrap();
+        (dir, db, proj)
+    }
+
+    fn add(db: &Connection, id: &str, kind: &str, label: &str, at_ms: i64) {
+        let at = chrono::DateTime::from_timestamp_millis(at_ms).unwrap().format("%Y-%m-%dT%H:%M").to_string();
+        db.execute(
+            "INSERT INTO task_milestones(id,task_id,kind,label,at_local,timezone,at_ms,created_at) VALUES(?,'t1',?,?,?,'UTC',?,0)",
+            params![id, kind, label, at, at_ms],
+        )
+        .unwrap();
+    }
+
+    fn schedules(db: &Connection) -> Vec<(i64, String, String, Option<String>, String)> {
+        db.prepare("SELECT id,target_session_id,cron_expr,milestone_id,name FROM schedules ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn each_future_time_gets_one_schedule_for_the_working_chat() {
+        let (_dir, db, _) = scratch();
+        let now = jiff::Timestamp::now().as_millisecond();
+        let hour = 3_600_000;
+        add(&db, "m1", "milestone", "F0b", (now / 60_000 + 120) * 60_000);
+        add(&db, "m2", "due", "Due", (now / 60_000 + 240) * 60_000);
+        add(&db, "m3", "milestone", "Past", now - hour);
+        let first = reconcile(&db, now).unwrap();
+        assert_eq!(first.created.len(), 2, "{first:?}");
+        assert!(first.failed.is_empty());
+        let rows = schedules(&db);
+        assert!(rows.iter().all(|r| r.1 == CHAT), "aimed at the working chat");
+        assert_eq!(rows[0].3.as_deref(), Some("m1"));
+        assert!(rows[0].4.starts_with("F0b: nx/464"), "{}", rows[0].4);
+        assert!(rows[1].4.starts_with("Due: nx/464"), "{}", rows[1].4);
+        let bound: String = db.query_row("SELECT task_id FROM schedules WHERE id=?", [rows[0].0], |r| r.get(0)).unwrap();
+        assert_eq!(bound, "t1");
+        assert_eq!(reconcile(&db, now).unwrap(), Changes::default(), "a second pass changes nothing");
+
+        // The user deletes one: not put back.
+        db.execute("DELETE FROM schedules WHERE milestone_id='m1'", []).unwrap();
+        assert!(reconcile(&db, now).unwrap().created.is_empty());
+        let sid: Option<i64> = db.query_row("SELECT schedule_id FROM task_milestones WHERE id='m1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(sid, None, "its milestone no longer names it");
+
+        // The time changes: the row is replaced, the old schedule removed, a new one made.
+        db.execute("DELETE FROM task_milestones WHERE id='m2'", []).unwrap();
+        add(&db, "m4", "due", "Due", (now / 60_000 + 300) * 60_000);
+        let moved = reconcile(&db, now).unwrap();
+        assert_eq!((moved.removed, moved.created.len()), (1, 1), "{moved:?}");
+
+        // Nobody works on it any more: the pending schedule moves to the manager chat.
+        db.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) SELECT project_key,project_key,?,'claude','user',0 FROM tasks WHERE id='t1'",
+            [MGR],
+        )
+        .unwrap();
+        db.execute("UPDATE tasks SET working_session_id=NULL WHERE id='t1'", []).unwrap();
+        reconcile(&db, now).unwrap();
+        assert!(schedules(&db).iter().all(|r| r.1 == MGR), "{:?}", schedules(&db));
+
+        // Closing the task deletes its schedules; reopening it schedules the times again.
+        db.execute("UPDATE tasks SET status_id='done' WHERE id='t1'", []).unwrap();
+        reconcile(&db, now).unwrap();
+        assert!(schedules(&db).is_empty());
+        db.execute("UPDATE tasks SET status_id='open' WHERE id='t1'", []).unwrap();
+        assert_eq!(reconcile(&db, now).unwrap().created.len(), 2, "m1 and m4 again");
+    }
+
+    #[test]
+    fn a_task_with_no_chat_to_wake_reports_why() {
+        let (_dir, db, _) = scratch();
+        db.execute("UPDATE tasks SET working_session_id=NULL", []).unwrap();
+        let now = jiff::Timestamp::now().as_millisecond();
+        add(&db, "m1", "milestone", "go/no-go", now + 7_200_000);
+        let out = reconcile(&db, now).unwrap();
+        assert!(out.created.is_empty());
+        assert_eq!(out.failed.len(), 1);
+        assert!(out.failed[0].2.contains("no manager chat"), "{:?}", out.failed);
+    }
+}

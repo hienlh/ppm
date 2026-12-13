@@ -20,8 +20,6 @@ const OPENS_CHATS: &str = "It lets chats open and run more chats without asking 
 fn raised(before: &Value, after: &Value) -> bool {
     matches!((before.as_i64(), after.as_i64()), (Some(b), Some(a)) if a > b)
 }
-/// Pairs listed besides the ones with a number set: the most recent that have talked.
-const MAX_LISTED_PAIRS: i64 = 100;
 const TITLE_CHARS: usize = 40;
 
 /// A project's or pair's number as a limit: `null` takes `inherited`, 0 is no limit.
@@ -71,6 +69,14 @@ pub(super) fn collab_rows(db: &Connection) -> Vec<Entry> {
             .when(|before, after| matches!((before.as_i64(), after.as_i64()), (Some(b), Some(a)) if a > b), "when it raises the number")
             .reason(LOOSER)
             .noted("Applies to every pair whose project or pair has no number of its own."),
+        Base::direct("collab.pair_limit_window_minutes", CATEGORY, format!("{PREFIX}Window the per-pair count runs over"), Spec::Int { min: 5, max: 1440, unit: Some("minutes") })
+            .with(
+                |db| json!(pair_limit::window_minutes(&ai(db))),
+                |_, v| put("/api/settings/ai", json!({"session_collab":{"pairLimitWindowMinutes":v}})),
+            )
+            .when(|before, after| matches!((before.as_i64(), after.as_i64()), (Some(b), Some(a)) if a < b), "when it shortens the window")
+            .reason(LOOSER)
+            .noted("A pair's count starts again once this much time has passed since its first message; a shorter window lets more messages through."),
         Base::direct("collab.ask_before_create", CATEGORY, format!("{PREFIX}Ask before a chat opens another chat"), Spec::Boolean)
             .with(
                 |db| json!(ai(db)["session_collab"]["askBeforeCreate"] != false),
@@ -107,7 +113,7 @@ pub(super) fn collab_rows(db: &Connection) -> Vec<Entry> {
                 .reason(LOOSER),
         );
     }
-    for (key, project, title_a, title_b) in listed_pairs(db, &settings) {
+    for (key, project, title_a, title_b) in pair_limit::listed_pairs(db, &settings) {
         let inherited = pair_limit::project_override(&settings, &project).map(|n| (n > 0).then_some(n)).unwrap_or(global_now);
         let (read_key, write_key) = (key.clone(), key.clone());
         out.push(
@@ -126,39 +132,6 @@ pub(super) fn collab_rows(db: &Connection) -> Vec<Entry> {
         );
     }
     out
-}
-
-/// `(pair key, project, title, title)` for every pair with a number set, then the most recent pairs that have talked.
-fn listed_pairs(db: &Connection, settings: &Value) -> Vec<(String, String, String, String)> {
-    let mut keys: Vec<String> = settings["session_collab"]["pairLimits"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-    let talked: Vec<String> = db
-        .prepare("SELECT first || '|' || second FROM collab_budget ORDER BY rowid DESC LIMIT ?1")
-        .and_then(|mut st| st.query_map([MAX_LISTED_PAIRS], |r| r.get::<_, String>(0))?.collect())
-        .unwrap_or_default();
-    for k in talked {
-        if !keys.contains(&k) {
-            keys.push(k);
-        }
-    }
-    keys.into_iter()
-        .filter_map(|key| {
-            let (a, b) = key.split_once('|')?;
-            let (pa, ta) = session_row(db, a);
-            let (pb, tb) = session_row(db, b);
-            Some((key.clone(), pa.or(pb).unwrap_or_default(), ta, tb))
-        })
-        .collect()
-}
-
-/// A session's project and title, or its id when the session is gone.
-fn session_row(db: &Connection, id: &str) -> (Option<String>, String) {
-    db.query_row(
-        "SELECT c.project, coalesce(t.title, c.title) FROM chat_sessions c LEFT JOIN session_titles t ON t.session_id=c.id WHERE c.id=?1",
-        [id],
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
-    )
-    .map(|(p, t)| (p, t.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| id.to_owned())))
-    .unwrap_or_else(|_| (None, id.to_owned()))
 }
 
 #[cfg(test)]
@@ -207,6 +180,25 @@ mod tests {
         assert!(matches!(lookup(&db, "collab.pairs.x|y.max_auto_messages_per_pair"), Lookup::Unknown), "a pair that never talked is not listed");
     }
 
+    /// Project rule: a setting the Settings pane offers is one the Assistant can read and change, with a protection level.
+    #[test]
+    fn every_session_collab_setting_has_a_catalog_row() {
+        let db = scratch(json!({}));
+        let row_for = |key: &str| match key {
+            "pairLimitOn" => "collab.pair_limit_on",
+            "maxAutoMessagesPerPair" => "collab.max_auto_messages_per_pair",
+            "pairLimitWindowMinutes" => "collab.pair_limit_window_minutes",
+            "askBeforeCreate" => "collab.ask_before_create",
+            "maxDepth" => "collab.max_depth",
+            "maxRunningSpawned" => "collab.max_running_spawned",
+            "waitTimeoutMinutes" => "collab.wait_timeout_minutes",
+            other => panic!("ai.session_collab.{other} has no settings_get/settings_set row: add one to collab_rows"),
+        };
+        for key in crate::collab::SETTING_KEYS {
+            assert!(matches!(lookup(&db, row_for(key)), Lookup::Setting(_)), "{key}");
+        }
+    }
+
     #[test]
     fn loosening_asks_with_a_card_and_tightening_does_not() {
         let db = scratch(json!({"session_collab":{"maxAutoMessagesPerPair":20,"projectPairLimits":{"web":5}}}));
@@ -238,6 +230,12 @@ mod tests {
             assert_eq!(change_tier(&e, &json!(2), &json!(3)), Tier::Card, "{key}");
             assert_eq!(change_tier(&e, &json!(3), &json!(2)), Tier::Direct, "{key}");
         }
+        // The count window: a shorter one lets more messages through, so it asks; a longer one does not.
+        let window = entry(&db, "collab.pair_limit_window_minutes");
+        assert_eq!((window.read)(&db), json!(60));
+        assert_eq!((window.write)(&db, &json!(120)).body, json!({"session_collab":{"pairLimitWindowMinutes":120}}));
+        assert_eq!(change_tier(&window, &json!(60), &json!(30)), Tier::Card);
+        assert_eq!(change_tier(&window, &json!(60), &json!(120)), Tier::Direct);
         let wait = entry(&db, "collab.wait_timeout_minutes");
         assert_eq!((wait.read)(&db), json!(10));
         assert_eq!(change_tier(&wait, &json!(10), &json!(60)), Tier::Direct);

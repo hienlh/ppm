@@ -5688,7 +5688,10 @@ impl Turn {
         }
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {
-            Some("turn_started") => self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned),
+            Some("turn_started") => {
+                plog!(Info, "chat", &self.id, "turn started turn={} message={}", event["turnId"].as_str().unwrap_or("?"), event["clientMessageId"].as_str().unwrap_or("-"));
+                self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned)
+            }
             Some("phase_changed") => {
                 if s["phase"] == event["phase"] { return; }
                 let was_idle = s["phase"] == "idle";

@@ -694,6 +694,23 @@
         "next_step": { "type": ["string", "null"], "maxLength": 2000, "description": "The very next concrete step." },
         "notes": { "type": ["string", "null"], "maxLength": 16000, "description": "Longer notes." },
         "due_date": { "type": ["string", "null"], "description": "YYYY-MM-DD, or null to clear." },
+        "due_at": { "type": ["string", "null"], "description": "A due time, YYYY-MM-DDTHH:MM in `timezone`, or null to clear. PPM wakes the chat working on the task (else the manager chat) at that time with a one-off schedule bound to the task, and sets due_date to its day. Use it, or `milestones`, whenever you tell the user something will happen at a time." },
+        "timezone": { "type": "string", "description": "IANA time zone (Europe/London) for due_at and milestones without their own. Default: the PPM host's zone." },
+        "milestones": {
+          "type": "array",
+          "maxItems": 10,
+          "description": "Timed checkpoints of the task; replaces the whole list ([] clears it). Each future one gets a one-off schedule that wakes the chat working on the task (else the manager chat) at that time; it is removed when the task closes.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": { "type": "string", "maxLength": 80, "description": "What happens then (\"16:00 go/no-go\", \"F0b\")." },
+              "at": { "type": "string", "description": "YYYY-MM-DDTHH:MM in its timezone." },
+              "timezone": { "type": "string", "description": "IANA time zone; default the call's `timezone`." }
+            },
+            "required": ["label", "at"],
+            "additionalProperties": false
+          }
+        },
         "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 20 },
         "assignee": { "type": ["string", "null"], "description": "A member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null." },
         "waiting_on": { "type": ["string", "null"], "description": "Who the task waits on: a member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null. A person, never a chat: the chat doing the work is working_session." },
@@ -751,6 +768,23 @@
         "next_step": { "type": ["string", "null"], "maxLength": 2000, "description": "The very next concrete step." },
         "notes": { "type": ["string", "null"], "maxLength": 16000, "description": "Longer notes." },
         "due_date": { "type": ["string", "null"], "description": "YYYY-MM-DD, or null to clear." },
+        "due_at": { "type": ["string", "null"], "description": "A due time, YYYY-MM-DDTHH:MM in `timezone`, or null to clear. PPM wakes the chat working on the task (else the manager chat) at that time with a one-off schedule bound to the task, and sets due_date to its day. Use it, or `milestones`, whenever you tell the user something will happen at a time." },
+        "timezone": { "type": "string", "description": "IANA time zone (Europe/London) for due_at and milestones without their own. Default: the PPM host's zone." },
+        "milestones": {
+          "type": "array",
+          "maxItems": 10,
+          "description": "Timed checkpoints of the task; replaces the whole list ([] clears it). Each future one gets a one-off schedule that wakes the chat working on the task (else the manager chat) at that time; it is removed when the task closes.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": { "type": "string", "maxLength": 80, "description": "What happens then (\"16:00 go/no-go\", \"F0b\")." },
+              "at": { "type": "string", "description": "YYYY-MM-DDTHH:MM in its timezone." },
+              "timezone": { "type": "string", "description": "IANA time zone; default the call's `timezone`." }
+            },
+            "required": ["label", "at"],
+            "additionalProperties": false
+          }
+        },
         "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 20 },
         "assignee": { "type": ["string", "null"], "description": "A member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null." },
         "waiting_on": { "type": ["string", "null"], "description": "Who the task waits on: a member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null. A person, never a chat: the chat doing the work is working_session." },

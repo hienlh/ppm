@@ -549,7 +549,7 @@ where
             super::record_spawn(&tx,&id,&parent_id,&scope)?;
             let pair=if id<parent_id{[&id,&parent_id]}else{[&parent_id,&id]};
             tx.execute("INSERT INTO chat_pairs(first,second,last_at) VALUES(?,?,?)",params![pair[0],pair[1],jiff::Timestamp::now().as_millisecond()])?;
-            tx.execute("INSERT INTO collab_budget(first,second,used) VALUES(?,?,1)",params![pair[0],pair[1]])?;
+            tx.execute("INSERT INTO collab_budget(first,second,used,window_start) VALUES(?,?,1,?)",params![pair[0],pair[1],jiff::Timestamp::now().as_millisecond()])?;
         }
         if let Some(role)=approved_role {role.insert(&tx,&scope,&id,&row_provider)?;}
         tx.commit()?;Ok(())

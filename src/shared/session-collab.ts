@@ -128,11 +128,15 @@ export interface SessionCollabPairLimitApproval {
   kind: "pair_limit";
   targetSessionId: string;
   targetTitle: string;
-  /** Messages sent automatically between the two since the user last wrote in either. */
+  /** Messages sent automatically between the two within the count window. */
   sent: number;
   limit: number;
   /** How many more messages allowing grants. */
   grant: number;
+  /** The window `sent` is counted in, in minutes; absent from an older server. */
+  windowMinutes?: number;
+  /** The task linking the two chats: allowing for the session then lasts until it closes. */
+  task?: { id: string; ref: string; title: string };
 }
 
 /**
@@ -257,7 +261,8 @@ export interface SessionCollabApprovalRequest {
  * The user's answer. `allow_session` on a create card lets this session create without asking
  * again, and on an escalation card lets this sender message this target without asking again
  * (until a restart, or the target becoming more permissive); a pair-limit card offers
- * `allow_once` (grants `grant` more messages) and `deny` only.
+ * `allow_once` (grants `grant` more messages) and `deny`, plus `allow_session` (no limit for the
+ * pair until the task linking them closes) when a task links them.
  */
 export const SESSION_COLLAB_ANSWERS = ["allow_once", "allow_session", "deny"] as const;
 export type SessionCollabAnswer = (typeof SESSION_COLLAB_ANSWERS)[number];
@@ -284,13 +289,16 @@ const ONCE_OR_DENY: readonly SessionCollabAnswer[] = ["allow_once", "deny"];
 /**
  * The answers a card offers. A pair-limit card and every card the PPM Assistant asks (a message,
  * a create) are answered one at a time: allowing the Assistant "for this session" would let it
- * write into chats unasked from then on.
+ * write into chats unasked from then on. A pair-limit card whose two chats a task links may also
+ * be allowed until that task closes (the card's `task`; the bare kind cannot say, so it answers
+ * one at a time).
  */
 export function sessionCollabAnswersFor(card: SessionCollabApprovalKind | SessionCollabApprovalInput): readonly SessionCollabAnswer[] {
   if (typeof card === "string") {
     return card === "pair_limit" || card === "message" || card === "schedule" || card === "org" || card === "mode" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
   }
-  if (card.kind === "pair_limit" || card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "mode" || card.kind === "spec_manager") return ONCE_OR_DENY;
+  if (card.kind === "pair_limit") return card.task ? SESSION_COLLAB_ANSWERS : ONCE_OR_DENY;
+  if (card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "mode" || card.kind === "spec_manager") return ONCE_OR_DENY;
   return card.kind === "create" && (card.askedBy === "assistant" || !!card.moreRightsThanCreator) ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
 }
 
