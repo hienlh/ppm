@@ -297,25 +297,54 @@ fn share_connector_log_path(home: &Path) -> PathBuf {
     home.join("cloudflared-share.log")
 }
 
+/// cloudflared prints this ERR on every start with PPM's deliberately empty config file, the runs that connect
+/// included, so naming it as the reason a run failed hid the real one.
+const BENIGN_EMPTY_CONFIG: &str = "was empty";
+/// How many of cloudflared's last lines a failure carries.
+const FAILURE_TAIL_LINES: usize = 3;
+
 fn last_share_connector_error(log_path: &Path, offset: u64) -> String {
     let Ok(bytes) = fs::read(log_path) else {
         return String::new();
     };
     let start = (offset as usize).min(bytes.len());
-    let text = String::from_utf8_lossy(&bytes[start..]);
-    let Some(line) = text.lines().rev().find(|l| l.contains(" ERR ")) else {
-        return String::new();
-    };
-    let after = line
-        .split_once(" ERR ")
-        .map(|(_, rhs)| rhs)
-        .unwrap_or(line)
-        .trim();
-    if after.is_empty() {
+    connector_failure_tail(&String::from_utf8_lossy(&bytes[start..]))
+}
+
+/// The last lines cloudflared wrote before it gave up, without their timestamp and without the empty-config notice,
+/// joined: what a failed run says about why.
+fn connector_failure_tail(text: &str) -> String {
+    let mut tail: Vec<String> = text
+        .lines()
+        .rev()
+        .map(|l| {
+            // `2026-12-12T15:29:05Z ERR message` → `ERR message`
+            let l = l.trim();
+            match l.split_once(' ') {
+                Some((stamp, rest)) if stamp.len() >= 20 && stamp.ends_with('Z') && stamp.as_bytes()[4] == b'-' => rest.trim(),
+                _ => l,
+            }
+            .to_owned()
+        })
+        .filter(|l| !l.is_empty() && !(l.starts_with("ERR ") && l.contains(BENIGN_EMPTY_CONFIG)))
+        .take(FAILURE_TAIL_LINES)
+        .collect();
+    if tail.is_empty() {
         return String::new();
     }
-    let clipped: String = after.chars().take(200).collect();
+    tail.reverse();
+    let clipped: String = tail.join(" | ").chars().take(400).collect();
     format!(" \u{2014} {clipped}")
+}
+
+/// A connector run that failed once is retried at once and nearly always connects; only failing again in a row is
+/// worth a warning.
+fn connector_failure_level(failures_in_a_row: u32) -> &'static str {
+    if failures_in_a_row <= 1 {
+        "INFO"
+    } else {
+        "WARN"
+    }
 }
 
 fn connector_backoff_ms(failures: u32, base_override_ms: Option<u64>) -> u64 {
@@ -449,7 +478,7 @@ impl ShareConnector {
             };
             let delay = connector_backoff_ms(failures, backoff_base_override);
             sup.log(
-                "WARN",
+                connector_failure_level(failures),
                 &format!(
                     "[share-host] Share host connector ({}) {reason} \u{2014} starting again in {}s",
                     plan.label,
@@ -1228,6 +1257,32 @@ impl ShareHostController {
 mod tests {
     use super::*;
     use crate::network::tunnel_service::resolve_tunnel_config;
+
+    #[test]
+    fn a_failed_connector_names_cloudflareds_last_lines_not_the_empty_config_notice() {
+        // What the share connector's log held when a run failed: the empty-config ERR every run prints, then the
+        // real reason.
+        let log = "2026-12-12T15:29:02Z ERR Configuration file C:\\Users\\x\\.ppm\\cloudflared-quick.yml was empty\n\
+                   2026-12-12T15:29:02Z INF Requesting new quick Tunnel on trycloudflare.com...\n\
+                   2026-12-12T15:29:03Z ERR Error unmarshaling QuickTunnel response: error code: 1015\n\
+                   2026-12-12T15:29:03Z ERR failed to request quick Tunnel\n";
+        assert_eq!(
+            connector_failure_tail(log),
+            " \u{2014} INF Requesting new quick Tunnel on trycloudflare.com... | ERR Error unmarshaling QuickTunnel response: error code: 1015 | ERR failed to request quick Tunnel"
+        );
+        // A run that only printed the notice says nothing rather than blame it.
+        assert_eq!(connector_failure_tail("2026-12-12T15:29:02Z ERR Configuration file x.yml was empty\n\n"), "");
+        assert_eq!(connector_failure_tail(""), "");
+        // A line without cloudflared's timestamp is kept as it is.
+        assert_eq!(connector_failure_tail("panic: boom\n"), " \u{2014} panic: boom");
+    }
+
+    #[test]
+    fn only_a_second_failure_in_a_row_is_a_warning() {
+        assert_eq!(connector_failure_level(1), "INFO");
+        assert_eq!(connector_failure_level(2), "WARN");
+        assert_eq!(connector_failure_level(7), "WARN");
+    }
 
     #[test]
     fn plan_share_host_and_ppm_connector_routes_match_ts_invariants() {
