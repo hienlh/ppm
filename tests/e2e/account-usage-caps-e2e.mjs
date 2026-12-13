@@ -12,10 +12,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createCipheriv, randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-const out = resolve(process.argv[2] ?? assert.fail("out dir"));
+// The real path: the server refuses a data folder reached through a symlink (macOS's /tmp is one).
+mkdirSync(resolve(process.argv[2] ?? assert.fail("out dir")), { recursive: true });
+const out = realpathSync(resolve(process.argv[2]));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
 const port = Number(need("PORT"));
 assert.ok(port % 2 === 1 && ![3210, 8080, 8081, 8291, 3291].includes(port), "an odd scratch port");
