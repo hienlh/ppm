@@ -1030,11 +1030,24 @@ pub fn stop() {
 /// and the memory host concurrently, before stopping command scopes and tearing down the Assistant
 /// wake services.
 pub(crate) async fn shutdown(s: &Server, trigger: &str) {
-    let s_stop = s.clone();
-    let trigger_owned = trigger.to_owned();
-    let _ = tokio::task::spawn_blocking(move || record_clean_stop(&s_stop, &trigger_owned)).await;
-    // Before any chat goes: the list of AI messages still waiting behind a card is brought up to date for the next start
-    // (it is kept on disk as it changes, so a kill leaves it too). On a blocking thread too: it writes the database.
+    shutdown_inner(s, Some(trigger)).await;
+}
+
+/// Unclean teardown when the HTTP listener exits with an error: runs the same resource teardown as
+/// `shutdown`, but deliberately omits `record_clean_stop` so the next start reads this run as a crash.
+pub(crate) async fn shutdown_unclean(s: &Server) {
+    shutdown_inner(s, None).await;
+}
+
+async fn shutdown_inner(s: &Server, trigger: Option<&str>) {
+    if let Some(trigger) = trigger {
+        let s_stop = s.clone();
+        let trigger_owned = trigger.to_owned();
+        let _ = tokio::task::spawn_blocking(move || record_clean_stop(&s_stop, &trigger_owned)).await;
+    }
+    // Before any chat goes, clean stop or not: the list of AI messages still waiting behind a card is brought up to date
+    // for the next start (it is kept on disk as it changes, so a kill leaves it too). On a blocking thread: it writes the
+    // database.
     let s_cards = s.clone();
     let _ = tokio::task::spawn_blocking(move || crate::chat::messages_behind_cards::record_on_shutdown(&s_cards)).await;
     tokio::join!(
