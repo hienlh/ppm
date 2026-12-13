@@ -288,8 +288,10 @@ pub(crate) fn manager_turn_news_entry(
     lines.extend(news.links.iter().map(|l| one_line(&link_line(l))));
     lines.retain(|l| !l.is_empty());
     // Times in the next day nothing wakes a chat for: repeated every turn while they hold, ahead of the news.
+    // At most five, so they never push the news itself out of the entry's line cap.
     let warnings: Vec<String> = super::milestones::project_warning_lines(db, &project_key, &project_name, now)?
         .iter()
+        .take(5)
         .map(|l| one_line(l))
         .collect();
     if lines.is_empty() && warnings.is_empty() {

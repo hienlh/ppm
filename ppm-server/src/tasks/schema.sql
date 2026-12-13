@@ -174,6 +174,7 @@ CREATE TABLE IF NOT EXISTS task_milestones (
     timezone TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
     schedule_id INTEGER,
+    schedule_target TEXT,
     scheduled_at INTEGER,
     created_at INTEGER NOT NULL
   );

@@ -187,6 +187,23 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
         design,
     })
 }
+/// Whether `chat` runs with no more permissions than `than` (both chats of one project). A message from `than` to a chat
+/// with more would need the user's card, so anything PPM starts in `chat` on `than`'s behalf must not go there either.
+/// Any doubt (an unknown chat, an unreadable setting) answers false.
+pub(crate) fn no_more_rights(db: &Connection, chat: &str, than: &str) -> bool {
+    let Ok(ai) = crate::chat::prepare::config(db) else { return false };
+    let project: Option<String> = db
+        .query_row("SELECT s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1", [than], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let Some(project) = project else { return false };
+    match (session(db, &project, chat, &ai), session(db, &project, than, &ai)) {
+        (Ok(a), Ok(b)) => rank(&a.mode) <= rank(&b.mode),
+        _ => false,
+    }
+}
+
 fn rank(mode: &str) -> u8 {
     match mode {
         "plan" => 0,
@@ -319,8 +336,10 @@ async fn call_inner(
     let unattended = is_assistant && is_unattended_assistant(&s, &from.original, &from.id);
     let mut manager_body_claim = None;
     let mut manager_budget_claim = None;
-    // Whether this message took one from the pair's count (given back if it is not delivered).
+    // Whether this message took one from the pair's count (given back if it is not delivered), or spent a card answer's
+    // credit instead (given back the same way).
     let mut counted = false;
+    let mut card_credit = false;
     if is_assistant {
         if is_manager {
             let restart_text = restart_news_text_for(&from.id, &to.project);
@@ -373,16 +392,13 @@ async fn call_inner(
         }
         let mut grant = 0;
         let now = jiff::Timestamp::now().as_millisecond();
-        // Forwarding the user's own answer on a card never waits on the limit, and is not counted.
-        let card_answer = super::pair_limit::take_card_answer_credit(&[&from.id, &from.original], now);
         let (ids, granted) = (key.clone(), key.clone());
-        let task_grant = !card_answer
-            && pair_limit.is_some()
+        let task_grant = pair_limit.is_some()
             && api::db(s.clone(), move |db| Ok(super::pair_limit::task_grant_open(db, &granted[0], &granted[1])?)).await?;
-        counted = !card_answer;
+        counted = true;
         // No limit for this pair (switched off, 0 for its project or pair, or allowed until its task closes): counted
         // all the same, never stopped.
-        if counted && (pair_limit.is_none() || task_grant) {
+        if pair_limit.is_none() || task_grant {
             api::db(s.clone(), move |db| {
                 super::pair_limit::roll_window(db, &ids[0], &ids[1], now, window)?;
                 db.execute("UPDATE collab_budget SET used=used+1 WHERE first=?1 AND second=?2", params![ids[0], ids[1]])?;
@@ -391,7 +407,7 @@ async fn call_inner(
             .await?;
         }
         let limit = pair_limit.unwrap_or(0);
-        while counted && pair_limit.is_some() && !task_grant {
+        while pair_limit.is_some() && !task_grant {
             let ids = key.clone();
             let count=api::db(s.clone(),move|db|{
                 let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -401,6 +417,13 @@ async fn call_inner(
                 tx.commit()?;Ok(if reserved{None}else{Some(used)})
             }).await?;
             let Some(used) = count else { break };
+            // At the limit: a message forwarding the user's own answer on a card goes through all the same, uncounted.
+            if grant == 0 && super::pair_limit::take_card_answer_credit(&[&from.id, &from.original], jiff::Timestamp::now().as_millisecond()) {
+                counted = false;
+                card_credit = true;
+                plog!(Info, "collab", &from.original, "send_to_session forwards the user's card answer: not counted toward the pair limit with {}", to.original);
+                break;
+            }
             let pair_ids = [from.id.clone(), from.original.clone(), to.id.clone(), to.original.clone()];
             let task = api::db(s.clone(), move |db| {
                 let refs: Vec<&str> = pair_ids.iter().map(String::as_str).collect();
@@ -527,6 +550,9 @@ async fn call_inner(
             v
         }
         Err(e) => {
+            if card_credit {
+                super::pair_limit::note_card_answer(&[&from.id, &from.original], jiff::Timestamp::now().as_millisecond());
+            }
             if !is_assistant && counted {
                 api::db(s.clone(), move |db| {
                     db.execute(

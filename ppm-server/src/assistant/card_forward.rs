@@ -172,9 +172,10 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
         });
     }
     env.user_wrote(&delivered.session_id);
-    // The manager passing this OK or choice on to the chat doing the work is not an automatic message: it does not
-    // count toward that pair's limit (`collab::pair_limit`).
-    if how.ok || how.choice.is_some() {
+    // The manager passing this OK or choice on a decision card to the chat doing the work is not an automatic message:
+    // it is let through that pair's limit once (`collab::pair_limit`). Other cards (rules, budget) are not decisions
+    // anyone forwards.
+    if (how.ok || how.choice.is_some()) && matches!(kind, "approval" | "question") {
         crate::collab::pair_limit::note_card_answer(&[&delivered.session_id, &target.session_id], env.now());
     }
     // Where the user wrote from (a PPM tab, a Telegram chat), so a manager's `open_for_user` opens on that device; an

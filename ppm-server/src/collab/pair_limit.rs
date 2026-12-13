@@ -14,8 +14,9 @@
 //! chats that had worked together for weeks were stopped mid-task (a DR window, 12/12/2026).
 //!
 //! Two kinds of message never wait on the limit:
-//! - one forwarding the user's own answer on a card (OK, or an option): each answer delivered to a chat lets that chat
-//!   send one message uncounted within `CARD_ANSWER_CREDIT_MS` (`note_card_answer`, `take_card_answer_credit`);
+//! - one forwarding the user's own answer on a decision card (OK, or an option): each such answer delivered to a chat
+//!   lets that chat's next message that the limit would hold go through uncounted, within `CARD_ANSWER_CREDIT_MS`
+//!   (`note_card_answer`, `take_card_answer_credit`; given back when the send fails);
 //! - any message of a pair the user allowed "until the task closes" on the limit card (`collab_pair_task_grants`),
 //!   while that task is open.
 use rusqlite::{params, Connection, OptionalExtension};
@@ -121,6 +122,7 @@ pub(crate) fn linked_task(db: &Connection, ids: &[&str]) -> rusqlite::Result<Opt
         "SELECT t.id,coalesce(p.name,t.project_key)||'/'||t.number,t.title FROM tasks t
          JOIN task_statuses s ON s.id=t.status_id LEFT JOIN projects p ON p.path=t.project_key
          WHERE t.deleted_at IS NULL AND s.base_group<>'closed' AND t.working_session_id IN (SELECT value FROM json_each(?1))
+           AND t.working_session_id NOT IN (SELECT session_id FROM manager_chats)
          ORDER BY t.updated_at DESC LIMIT 1",
         [list],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -238,21 +240,21 @@ pub(crate) fn patch_overrides(name: &str, current: &Value, patch: &Value) -> Res
             let what = if name == "pairLimits" { "two session ids joined by |" } else { "a project name" };
             return Err(format!("session_collab.{name} keys must be {what}"));
         }
+        let stored_key = if name == "pairLimits" {
+            let mut ids = key.split('|');
+            pair_key(ids.next().unwrap_or(""), ids.next().unwrap_or(""))
+        } else {
+            key.clone()
+        };
         if value.is_null() {
-            out.remove(key);
+            out.remove(&stored_key);
             continue;
         }
         let n = value
             .as_f64()
             .filter(|n| n.is_finite())
             .ok_or_else(|| format!("session_collab.{name}.{key} must be a number from 0 to {MAX}, or null"))?;
-        let key = if name == "pairLimits" {
-            let mut ids = key.split('|');
-            pair_key(ids.next().unwrap_or(""), ids.next().unwrap_or(""))
-        } else {
-            key.clone()
-        };
-        out.insert(key, json!((n.round() as i64).clamp(0, MAX)));
+        out.insert(stored_key, json!((n.round() as i64).clamp(0, MAX)));
     }
     if out.len() > MAX_OVERRIDES {
         return Err(format!("session_collab.{name} holds at most {MAX_OVERRIDES} entries"));
@@ -285,7 +287,8 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("../tasks/schema.sql")).unwrap();
         db.execute_batch(
-            "CREATE TABLE projects(name TEXT, path TEXT);
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES('/nx','/nx','mgr','claude','user',0);
+             CREATE TABLE projects(name TEXT, path TEXT);
              CREATE TABLE collab_budget(first TEXT NOT NULL,second TEXT NOT NULL,used INTEGER NOT NULL DEFAULT 0,extra INTEGER NOT NULL DEFAULT 0,window_start INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(first,second));
              CREATE TABLE collab_pair_task_grants(first TEXT NOT NULL,second TEXT NOT NULL,task_id TEXT NOT NULL,granted_at INTEGER NOT NULL,PRIMARY KEY(first,second,task_id));
              INSERT INTO projects VALUES('nx','/nx');
@@ -329,6 +332,8 @@ mod tests {
         let db = scratch();
         assert_eq!(linked_task(&db, &["mgr", "dr"]).unwrap().map(|t| t.1), Some("nx/464".into()));
         assert_eq!(linked_task(&db, &["mgr", "x"]).unwrap(), None);
+        db.execute("INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,working_session_id,created_at,updated_at) VALUES('t2','/nx',1,'Umbrella','open','later','nice','mgr',0,9)", []).unwrap();
+        assert_eq!(linked_task(&db, &["mgr", "dr"]).unwrap().map(|t| t.1), Some("nx/464".into()), "never the manager's own task, newer or not");
         assert!(!task_grant_open(&db, "dr", "mgr").unwrap());
         grant_until_task_closes(&db, "dr", "mgr", "t1", 1).unwrap();
         assert!(task_grant_open(&db, "dr", "mgr").unwrap());
@@ -344,6 +349,7 @@ mod tests {
         assert_eq!(out, json!({"api":200,"new":3}));
         let pairs = patch_overrides("pairLimits", &Value::Null, &json!({"z|a":4})).unwrap();
         assert_eq!(pairs, json!({"a|z":4}), "a pair is stored in sorted order");
+        assert_eq!(patch_overrides("pairLimits", &pairs, &json!({"z|a":null})).unwrap(), json!({}), "and dropped whichever way it is named");
         assert!(patch_overrides("pairLimits", &Value::Null, &json!({"lonely":4})).is_err());
         assert!(patch_overrides("pairLimits", &Value::Null, &json!({"a|b|c":4})).is_err());
         assert!(patch_overrides("projectPairLimits", &Value::Null, &json!({" ":4})).is_err());

@@ -67,19 +67,37 @@ fn task_row(db: &Connection, id: &str) -> rusqlite::Result<Option<TaskRow>> {
 
 /// The chat a task's times wake: the one working on it, else the project's manager chat (each only if it can take a
 /// session schedule); its current id.
+///
+/// The manager sets both the working chat and the times, so a working chat that runs with more permissions than the
+/// manager is never woken: that would start a turn there that a message from the manager could only start after the
+/// user's card. The manager is woken instead, and can ask.
 fn target_for(db: &Connection, task: &TaskRow) -> rusqlite::Result<Option<String>> {
     let manager: Option<String> = db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [&task.project_key], |r| r.get(0)).optional()?;
-    Ok(task.working.iter().chain(manager.iter()).find_map(|chat| session::resolve_target(db, chat).ok().map(|t| t.session_id)))
+    let working = task.working.as_deref().filter(|w| match &manager {
+        Some(m) => w == m || crate::collab::send::no_more_rights(db, w, m),
+        None => true,
+    });
+    Ok(working.into_iter().chain(manager.as_deref()).find_map(|chat| session::resolve_target(db, chat).ok().map(|t| t.session_id)))
 }
 
+/// `text` held to `max` UTF-16 units with an ellipsis, never cutting a character in two.
 fn utf16_cap(text: &str, max: usize) -> String {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    if units.len() > max {
-        format!("{}…", String::from_utf16_lossy(&units[..max - 1]))
-    } else {
-        text.to_owned()
+    if text.encode_utf16().count() <= max {
+        return text.to_owned();
     }
+    let mut used = 0;
+    let kept: String = text
+        .chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used < max
+        })
+        .collect();
+    format!("{kept}…")
 }
+
+/// Times already logged as unschedulable, so each is warned about once per reason rather than on every event.
+static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
 
 fn prompt_of(reference: &str, title: &str, label: &str, at: &str, zone: &str, due: bool) -> String {
     let what = if due { "is due".to_owned() } else { format!("reaches its milestone \"{label}\"") };
@@ -102,15 +120,23 @@ pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> 
                     WHERE t.id IS NULL OR t.deleted_at IS NOT NULL OR s.base_group='closed'";
     changes.removed += db.execute(&format!("DELETE FROM schedules WHERE milestone_id IN ({finished})"), [])?;
     db.execute(&format!("UPDATE task_milestones SET schedule_id=NULL,scheduled_at=NULL WHERE scheduled_at IS NOT NULL AND id IN ({finished})"), [])?;
-    // A schedule deleted in the Schedules window: its time no longer names it (and is not scheduled again).
-    let lost: Vec<String> = db
+    // A schedule that is gone. Deleted with its chat (the chat no longer exists): the time is scheduled again, for the
+    // chat that now wakes. Deleted by the user in the Schedules window: its time no longer names it and is not scheduled
+    // again, so the task warns.
+    let lost: Vec<(String, String, Option<String>)> = db
         .prepare(
-            "UPDATE task_milestones SET schedule_id=NULL WHERE schedule_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM schedules s WHERE s.id=task_milestones.schedule_id)
-             RETURNING task_id",
+            "SELECT id,task_id,schedule_target FROM task_milestones
+             WHERE schedule_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM schedules s WHERE s.id=task_milestones.schedule_id)",
         )?
-        .query_map([], |r| r.get(0))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for task_id in lost {
+    for (id, task_id, aimed) in lost {
+        let chat_gone = aimed.as_deref().is_none_or(|chat| session::resolve_target(db, chat).is_err());
+        if chat_gone {
+            db.execute("UPDATE task_milestones SET schedule_id=NULL,schedule_target=NULL,scheduled_at=NULL WHERE id=?", [&id])?;
+        } else {
+            db.execute("UPDATE task_milestones SET schedule_id=NULL WHERE id=?", [&id])?;
+        }
         let key: Option<String> = db.query_row("SELECT project_key FROM tasks WHERE id=?", [&task_id], |r| r.get(0)).optional()?;
         if let Some(key) = key {
             changes.touched.push((task_reminder::project_name(db, &key), task_id));
@@ -139,17 +165,17 @@ pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> 
         let target = target_for(db, &task)?;
         let project = task_reminder::project_name(db, &task.project_key);
         let reference = format!("{project}/{}", task.number);
+        // Not fired yet and aimed at a chat that no longer wakes for the task: moved by making it again, and the old one
+        // is deleted only once the new one exists (a chat at its limit keeps the old wake-up rather than none).
+        let mut replaces = None;
         if let Some(schedule) = m.schedule_id {
-            // Not fired yet and aimed at a chat that no longer works on the task: moved by making it again.
             let current: Option<(Option<String>, Option<String>)> =
                 db.query_row("SELECT target_session_id,last_run_at FROM schedules WHERE id=?", [schedule], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let moved = matches!(&current, Some((aimed, None)) if target.is_some() && aimed != &target);
             if !moved {
                 continue;
             }
-            db.execute("DELETE FROM schedules WHERE id=?", [schedule])?;
-            changes.removed += 1;
-            changes.touched.push((project.clone(), m.task_id.clone()));
+            replaces = Some(schedule);
         } else if m.scheduled_at.is_some() {
             continue;
         }
@@ -178,7 +204,10 @@ pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> 
         match session::create(db, &body) {
             Ok(id) => {
                 db.execute("UPDATE schedules SET milestone_id=? WHERE id=?", params![m.id, id])?;
-                db.execute("UPDATE task_milestones SET schedule_id=?,scheduled_at=? WHERE id=?", params![id, now, m.id])?;
+                db.execute("UPDATE task_milestones SET schedule_id=?,schedule_target=?,scheduled_at=? WHERE id=?", params![id, target, now, m.id])?;
+                if let Some(old) = replaces {
+                    changes.removed += db.execute("DELETE FROM schedules WHERE id=?", [old])?;
+                }
                 changes.created.push((reference, m.label, id));
                 changes.touched.push((project.clone(), m.task_id.clone()));
             }
@@ -197,14 +226,23 @@ fn failure_text(e: session::Error) -> String {
 
 /// Runs `reconcile` and tells open Schedules windows and the scheduler when anything changed.
 pub(crate) async fn run(s: &Server) {
-    let now = jiff::Timestamp::now().as_millisecond();
-    match api::db(s.clone(), move |db| Ok(reconcile(db, now)?)).await {
+    // One transaction, so a schedule is never left made but unlinked from its time (a second pass would duplicate it);
+    // `now` is read once the database is ours, so a time that just passed is never given a cron for next year.
+    let pass = move |db: &mut rusqlite::Connection| {
+        let tx = db.transaction()?;
+        let out = reconcile(&tx, jiff::Timestamp::now().as_millisecond())?;
+        tx.commit()?;
+        Ok(out)
+    };
+    match api::db(s.clone(), pass).await {
         Ok(changes) => {
             for (reference, label, id) in &changes.created {
                 plog!(Info, "scheduler", "", "task {reference} time \"{label}\": schedule #{id} will wake its chat");
             }
             for (reference, label, why) in &changes.failed {
-                plog!(Warn, "scheduler", "", "task {reference} time \"{label}\" has no wake-up schedule: {why}");
+                if WARNED.lock().unwrap().insert(format!("{reference}\u{1}{label}\u{1}{why}")) {
+                    plog!(Warn, "scheduler", "", "task {reference} time \"{label}\" has no wake-up schedule: {why}");
+                }
             }
             if changes.any() {
                 super::announce(s);
@@ -330,12 +368,37 @@ mod tests {
         reconcile(&db, now).unwrap();
         assert!(schedules(&db).iter().all(|r| r.1 == MGR), "{:?}", schedules(&db));
 
+        // A chat that runs with more permissions than the manager is never woken for it: the manager is.
+        db.execute("UPDATE tasks SET working_session_id=?", [CHAT]).unwrap();
+        db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,'bypassPermissions'),(?,'acceptEdits')", params![CHAT, MGR]).unwrap();
+        reconcile(&db, now).unwrap();
+        assert!(schedules(&db).iter().all(|r| r.1 == MGR), "{:?}", schedules(&db));
+        db.execute("UPDATE chat_permission_modes SET mode='plan' WHERE id=?", [CHAT]).unwrap();
+        reconcile(&db, now).unwrap();
+        assert!(schedules(&db).iter().all(|r| r.1 == CHAT), "a chat with fewer rights is woken itself: {:?}", schedules(&db));
+
+        // The chat a schedule was aimed at is deleted: its time is scheduled again for the manager.
+        db.execute("DELETE FROM chat_sessions WHERE id=?", [CHAT]).unwrap();
+        reconcile(&db, now).unwrap();
+        reconcile(&db, now).unwrap();
+        assert_eq!(schedules(&db).len(), 1, "only the due time is scheduled (F0b was deleted by the user): {:?}", schedules(&db));
+        assert!(schedules(&db).iter().all(|r| r.1 == MGR), "{:?}", schedules(&db));
+
         // Closing the task deletes its schedules; reopening it schedules the times again.
         db.execute("UPDATE tasks SET status_id='done' WHERE id='t1'", []).unwrap();
         reconcile(&db, now).unwrap();
         assert!(schedules(&db).is_empty());
         db.execute("UPDATE tasks SET status_id='open' WHERE id='t1'", []).unwrap();
         assert_eq!(reconcile(&db, now).unwrap().created.len(), 2, "m1 and m4 again");
+    }
+
+    #[test]
+    fn a_long_name_is_cut_between_characters() {
+        let name = format!("{}😀", "a".repeat(98));
+        let cut = utf16_cap(&name, 99);
+        assert!(cut.ends_with('…') && !cut.contains('\u{fffd}'), "{cut}");
+        assert!(cut.encode_utf16().count() <= 99);
+        assert_eq!(utf16_cap("short", 99), "short");
     }
 
     #[test]
