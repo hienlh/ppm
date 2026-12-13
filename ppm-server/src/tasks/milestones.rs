@@ -293,25 +293,23 @@ mod tests {
         assert_eq!(normalize_milestones(&Value::Null).unwrap(), json!([]));
     }
 
-    fn scratch() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("schema.sql")).unwrap();
-        db.execute_batch(include_str!("../schedules/schema.sql")).unwrap();
+    /// The full schema (the schedules trigger needs `chat_sessions`), with a task #7 worked on by `work`.
+    fn scratch() -> (tempfile::TempDir, crate::storage::Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
         db.execute_batch(
-            "ALTER TABLE schedules ADD COLUMN milestone_id TEXT;
-             CREATE TABLE codex_sessions(id TEXT PRIMARY KEY, thread_id TEXT);
-             INSERT INTO task_statuses(id,project_key,name,base_group) VALUES('open','/p','To do','not_started'),('done','/p','Done','closed');
+            "INSERT INTO task_statuses(id,project_key,name,base_group) VALUES('open','/p','To do','not_started'),('done','/p','Done','closed');
              INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,working_session_id,created_at,updated_at)
                VALUES('t1','/p',7,'DR window','open','now','must','work',0,0);
              INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES('/p','/p','mgr','claude','user',0);",
         )
         .unwrap();
-        db
+        (dir, db)
     }
 
     #[test]
     fn a_write_keeps_unchanged_rows_and_replaces_the_rest() {
-        let db = scratch();
+        let (_dir, db) = scratch();
         let list = normalize_milestones(&json!([
             {"label":"F0b","at":"2026-12-12T19:00","timezone":"UTC"},
             {"label":"F2","at":"2026-12-12T19:05","timezone":"UTC"},
@@ -339,7 +337,7 @@ mod tests {
 
     #[test]
     fn a_time_with_no_schedule_in_the_hour_before_it_is_warned_about() {
-        let db = scratch();
+        let (_dir, db) = scratch();
         let at = 1_797_102_000_000i64; // 19:00 GMT, 12/12/2026
         let now = at - 100 * 60_000; // 17:20
         db.execute(
