@@ -1,5 +1,6 @@
 //! `/api/vault` — 18 HTTP routes for the three-tier secret vault (public, secure, sealed),
 //! encrypted file attachments, Settings unlock grants, and chat unlock cards.
+pub mod agy_store;
 pub mod broker;
 pub mod crypto;
 pub mod files;

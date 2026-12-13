@@ -41,12 +41,12 @@ fn now_ms() -> i64 {
 }
 
 #[derive(Clone)]
-struct RedactItem {
-    name: String,
-    patterns: Vec<Regex>,
+pub(super) struct RedactItem {
+    pub(super) name: String,
+    pub(super) patterns: Vec<Regex>,
 }
 
-fn compile_items(values: &[(String, String)]) -> Vec<RedactItem> {
+pub(super) fn compile_items(values: &[(String, String)]) -> Vec<RedactItem> {
     let mut out = Vec::new();
     for (name, value) in values {
         let non_ws: String = value.chars().filter(|c| !c.is_whitespace()).collect();
@@ -77,7 +77,7 @@ fn compile_items(values: &[(String, String)]) -> Vec<RedactItem> {
     out
 }
 
-fn mentions(line: &str, items: &[RedactItem]) -> bool {
+pub(super) fn mentions(line: &str, items: &[RedactItem]) -> bool {
     items
         .iter()
         .any(|it| it.patterns.iter().any(|p| p.is_match(line)))
@@ -85,7 +85,7 @@ fn mentions(line: &str, items: &[RedactItem]) -> bool {
 
 /// Rewrites every string value up to and including string leaves at depth 65 (matching TS
 /// `transcript-redactor.ts`: strings are checked before the `depth > 64` container cutoff).
-fn rewrite_strings(v: Value, items: &[RedactItem], depth: usize) -> Value {
+pub(super) fn rewrite_strings(v: Value, items: &[RedactItem], depth: usize) -> Value {
     match v {
         Value::String(mut s) => {
             for it in items {
@@ -311,6 +311,16 @@ pub(crate) fn redact_jsonl_file_with_limit(
     }
 }
 
+/// One file of a provider's store: an Antigravity conversation database (`conversations/<id>.db`) is
+/// scrubbed through SQLite (`agy_store.rs`), anything else is a JSONL transcript.
+fn redact_store_file(path: &Path, values: &[(String, String)]) -> RedactOutcome {
+    if path.extension().and_then(|e| e.to_str()) == Some("db") {
+        super::agy_store::scrub_conversation_db(path, values)
+    } else {
+        redact_jsonl_file(path, values)
+    }
+}
+
 #[derive(Clone)]
 struct Noted {
     values: Vec<(String, String)>,
@@ -484,7 +494,7 @@ impl TranscriptRedactor {
                         }
                         let vals = values.clone();
                         let f = file.clone();
-                        let res = tokio::task::spawn_blocking(move || redact_jsonl_file(&f, &vals))
+                        let res = tokio::task::spawn_blocking(move || redact_store_file(&f, &vals))
                             .await
                             .ok();
                         if res == Some(RedactOutcome::Busy) {
