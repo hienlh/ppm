@@ -261,7 +261,7 @@ fn is_real_ppm_in(home: &Path, homes: &[PathBuf]) -> bool {
 /// test points `$HOME` at a scratch folder, and that folder's `.ppm` is the test's own (p98's T10d runs a binary there
 /// that may still sit in cargo's target folder). `$HOME` / `%USERPROFILE%` only where there is no such lookup or it
 /// fails.
-fn account_homes() -> Vec<PathBuf> {
+pub(crate) fn account_homes() -> Vec<PathBuf> {
     let env_homes =
         ["HOME", "USERPROFILE"].iter().filter_map(|v| std::env::var_os(v)).filter(|v| !v.is_empty()).map(PathBuf::from).collect();
     account_homes_from(system_home(), env_homes)

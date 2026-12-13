@@ -50,6 +50,7 @@ mod git;
 mod import;
 mod import_ext;
 mod storage;
+mod live_home_guard;
 mod protected;
 mod design_comments;
 mod design_crud;
@@ -370,6 +371,8 @@ async fn run() -> storage::Result<()> {
 
     let effective_profile = storage::active_profile_resolved()?;
     let db_file = storage::db_file_name(effective_profile.as_deref())?;
+    // A server started by hand must not join a live PPM's database (an inherited PPM_RS_HOME beats a script's PPM_HOME).
+    live_home_guard::check_server_start(&home, &db_file)?;
     // The port is taken BEFORE the database is opened (and migrated): a CLI that finds the port refused and no
     // endpoint file writes the database itself, so a server still migrating with its port free would be written
     // under. Bound first, the port reads as held (connects queue in the backlog) until the endpoint is published.
