@@ -23,7 +23,7 @@ const MAX_PATTERN: usize = 200;
 const MAX_WAIVER_PATTERN: usize = 2000;
 const CHANGED_EVENT: &str = "approvals:rules_changed";
 
-// ---- Denylist (port of src/shared/remembered-approval-denylist.ts; COMMAND_WRAPPERS and
+// ---- Denylist (port of src/shared/remembered-approval-denylist.ts; COMMAND_WRAPPERS (+ the ppm/92 secret loaders) and
 // ENV_ASSIGNMENT are ppm/88 additions the TS pin lacks) ----
 
 static DENIED_COMMANDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -145,8 +145,14 @@ static COMMAND_WRAPPERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "nsenter", "runuser", "setpriv", "firejail", "bwrap", "fakeroot", "faketime", "command",
         "builtin", "busybox", "valgrind", "perf", "hyperfine", "entr", "watchexec", "nodemon",
         "concurrently", "retry", "with-contenv", "dbus-run-session", "xvfb-run", "ppm-rs-heavy",
+        "dotenv",
     ])
 });
+
+/// Secret loaders that run another command only through one subcommand (ppm/92, review of ppm/88):
+/// `doppler run -- cargo test`, `op run -- …`, `direnv exec . …`. Their other subcommands are judged
+/// as themselves. The subcommand may follow global flags (`op --account x run`), so any later word counts.
+const COMMAND_WRAPPER_SUBCOMMANDS: &[(&str, &str)] = &[("doppler", "run"), ("op", "run"), ("direnv", "exec")];
 
 /// A leading `NAME=value`: the command it sets up is the next word, so it is judged as a wrapper.
 static ENV_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").unwrap());
@@ -407,6 +413,11 @@ pub(crate) fn command_refusal(words: &[String]) -> Option<String> {
     let first = command_name(words.first()?);
     if COMMAND_WRAPPERS.contains(first.as_str()) {
         return Some(format!("{first} runs another command, which is not on the card"));
+    }
+    for (program, sub) in COMMAND_WRAPPER_SUBCOMMANDS {
+        if first == *program && words[1..].iter().any(|w| w.eq_ignore_ascii_case(sub)) {
+            return Some(format!("{first} {sub} runs another command, which is not on the card"));
+        }
     }
     let second = words.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     if DENIED_COMMANDS.contains(first.as_str()) {
@@ -1269,11 +1280,28 @@ mod tests {
             "systemd-run --user --scope cargo test",
             "RUST_LOG=debug cargo test",
             "CARGO_INCREMENTAL=0 flock /tmp/l cargo test",
+            // ppm/92: secret loaders that run the command after them.
+            "doppler run -- cargo test",
+            "doppler --project web run -- cargo test",
+            "op run --env-file .env -- cargo test",
+            "op --account team run -- cargo test",
+            "dotenv -e .env.test cargo test",
+            "dotenv -- cargo test",
+            "direnv exec . cargo test",
+            "direnv exec /tmp/my-app cargo test",
         ] {
             assert_eq!(pat("Bash", json!({"command": bad})), None, "must deny: {bad}");
         }
         // An old "timeout"/variable rule on disk never covers a call either.
-        for cmd in ["timeout 5 rm -r src", "RUST_LOG=debug rm -r src", "RUST_LOG=debug git push origin x"] {
+        for cmd in [
+            "timeout 5 rm -r src",
+            "RUST_LOG=debug rm -r src",
+            "RUST_LOG=debug git push origin x",
+            "doppler run -- rm -r src",
+            "op run -- rm -r src",
+            "dotenv rm -r src",
+            "direnv exec . rm -r src",
+        ] {
             let words = command_words(Some(&json!(cmd))).unwrap();
             assert!(command_refusal(&words).is_some(), "must refuse: {cmd}");
         }
