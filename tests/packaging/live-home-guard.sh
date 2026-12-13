@@ -13,6 +13,7 @@
 #   5. both, PPM_RS_HOME live (the 13/12 case) -> refused, the message names both variables; neither folder changes
 #   6. PPM_HOME only, naming the live folder   -> refused
 #   7. PPM_ALLOW_PROD_DB=1 with case 5          -> starts
+#   8. the `token` dev door on the live folder  -> answers (the contract suites ask a running scratch server)
 #
 # Usage: tests/packaging/live-home-guard.sh <ppm-server binary>. Touches nothing outside its own temp folder and kills
 # only the pids it started.
@@ -115,6 +116,12 @@ opid=$(start_server 18445 "$work/7.log" PPM_RS_HOME="$live" PPM_HOME="$scratch" 
 wait_up "$live" "$opid" || fail "7: PPM_ALLOW_PROD_DB=1 did not let the server start: $(tail -5 "$work/7.log")"
 stop "$opid"
 echo "ok 7-override"
+
+# 8. The token dev door reads the live database's token and is not refused.
+tok=$(env -i HOME="$work/user" PATH="/usr/bin:/bin" PPM_RS_HOME="$live" PPM_RS_DEV_DOORS=1 "$bin" token 2>"$work/8.log") \
+    || fail "8: the token door was refused: $(cat "$work/8.log")"
+[ -n "$tok" ] || fail "8: the token door printed nothing"
+echo "ok 8-token-door"
 
 stop "$lpid"
 echo "PASS live-home-guard"
