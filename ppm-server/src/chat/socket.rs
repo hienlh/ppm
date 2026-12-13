@@ -3855,8 +3855,8 @@ pub(crate) async fn open_in_folder(s:Server,session:String,policy:OpenPolicy,tit
 }
 /// `open_in_folder` for the provider `provider_id` names: the agent proxy serves every registered provider (TS
 /// `proxy-agent-turn.ts`), so its chat for Cursor or Antigravity runs on the same actor a browser chat of theirs does.
-/// Codex has its own door in the proxy and is refused here. A fresh internal row records no provider, so `open_session_inner`
-/// takes the one asked for (`OpenPolicy::Folder`).
+/// Codex has its own door in the proxy and is refused here. The chat's provider is recorded with its row, as `insert_session`
+/// does for an ordinary chat, so `open_session_inner` reads it like any other chat's and needs no case of its own.
 pub(crate) async fn open_in_folder_for(s:Server,session:String,policy:OpenPolicy,title:String,provider_id:&str)->Result<DeliveryChat,api::Failure>{
     let OpenPolicy::Folder(folder)=&policy else { return Err(api::bad("Not a folder chat")) };
     let provider=match provider_id{
@@ -3867,7 +3867,15 @@ pub(crate) async fn open_in_folder_for(s:Server,session:String,policy:OpenPolicy
     };
     if !is_valid_provider_session_id(provider,&session){return Err(api::bad("Invalid session id"));}
     let (id,dir)=(session.clone(),folder.to_string_lossy().into_owned());
-    api::db(s.clone(),move|db|Ok(super::internal::ensure_row(db,&id,&title,&dir)?)).await?;
+    api::db(s.clone(),move|db|{
+        super::internal::ensure_row(db,&id,&title,&dir)?;
+        match provider{
+            Provider::Cursor=>{db.execute("INSERT OR IGNORE INTO cursor_sessions(id) VALUES(?)",[&id])?;}
+            Provider::Antigravity=>{db.execute("INSERT OR IGNORE INTO antigravity_sessions(id) VALUES(?)",[&id])?;}
+            Provider::Claude|Provider::Codex=>{}
+        }
+        Ok(())
+    }).await?;
     open_session(s,super::internal::PROJECT.into(),session,provider,policy).await.map(DeliveryChat)
 }
 async fn open_session(s:Server,project:String,session:String,requested:Provider,policy:OpenPolicy)->Result<Handle,api::Failure>{
@@ -3966,10 +3974,8 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
         }
         let provider = if let Some((ref p, _)) = assistant {
             Provider::from_param(Some(p.as_str()))
-        } else if kind=="claude" && (row.is_none() || matches!(policy, OpenPolicy::Folder(_))) {
-            // Nothing recorded for the id: the opener's request decides. A fresh internal chat (`OpenPolicy::Folder`) has a
-            // row but no provider table row until its first turn, so it is the same case: the agent proxy asks for the
-            // provider its URL names.
+        } else if kind=="claude" && row.is_none() {
+            // Nothing recorded for the id: the opener's request decides.
             requested
         } else {
             Provider::from_param(Some(kind))
