@@ -286,6 +286,17 @@ fn refusal_text(provider: &str, blocked: &[(String, CapBlock)], now_ms: i64, eve
 }
 const PARTIAL_HEAD: &str = "the others are paused or signed out.";
 
+/// The stop of a turn the Claude CLI opened by itself (to answer a finished background task) on an account at its cap.
+/// That turn cannot move: the CLI holds the account's token and the notification it is answering. So it is stopped
+/// before it spends, with the background work still running in that CLI, and the next message starts on another
+/// account. The first line is the stop bar's headline.
+pub(crate) fn followup_stopped_message(label: &str, b: &CapBlock, now_ms: i64) -> String {
+    format!(
+        "{label} reached its usage cap, so this chat stopped.\nA background task finished and Claude would have answered it on {}. Background work still running on that account was stopped too. Send a message, or press Continue, to go on with another account.",
+        describe(label, b, now_ms)
+    )
+}
+
 /// The status a refused turn carries: the chat shows `error_accounts_capped` for it.
 pub(crate) const REFUSAL_STATUS: axum::http::StatusCode = axum::http::StatusCode::CONFLICT;
 pub(crate) const STOP_SUBTYPE: &str = "error_accounts_capped";
@@ -663,6 +674,14 @@ mod tests {
         let f = refusal_of("Claude", &[("Lan".into(), b)], 100 * MIN, false);
         assert!(is_refusal(&f));
         assert!(f.1.starts_with("No Claude account can take this turn: one is at its usage cap and the others are paused or signed out.\nLan:"), "{}", f.1);
+    }
+
+    #[test]
+    fn a_stopped_follow_up_says_why_and_how_to_go_on() {
+        let b = verdict(&caps(100, 95), Some(&s(100, 0.1, 0.96)), &[], 100 * MIN, false).unwrap();
+        let text = followup_stopped_message("Lan", &b, 100 * MIN);
+        assert!(text.starts_with("Lan reached its usage cap, so this chat stopped.\nA background task finished"), "{text}");
+        assert!(text.contains("Lan: weekly cap 95% (96% used"), "{text}");
     }
 
     #[test]

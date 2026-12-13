@@ -90,7 +90,7 @@ async fn take(mut spare: Spare, prompt: &str, timeout_ms: u64, model: &str) -> R
 
 /// TS `claudeCompleteOnce`, on an account picked now.
 async fn cold(s: &crate::Server, request: &Value) -> WarmAnswer {
-    let picked = match crate::accounts::claude_one_shot_login(s.clone()).await {
+    let picked = match crate::accounts::claude_one_shot_login_for(s.clone(), request["model"].as_str()).await {
         Ok(picked) => picked,
         Err(e) => return WarmAnswer { result: Err((e, None)), picked: None },
     };
@@ -124,7 +124,7 @@ fn start_next(s: crate::Server, template: Value) {
 }
 
 async fn start(s: &crate::Server, template: &Value) -> Result<Spare, String> {
-    let picked = crate::accounts::claude_one_shot_login(s.clone()).await?;
+    let picked = crate::accounts::claude_one_shot_login_for(s.clone(), template["model"].as_str()).await?;
     let conn = crate::chat::sdk_host::open_one_shot(s, cli().as_os_str(), &login(&picked), template, None)
         .await
         .map_err(|e| e.to_string())?;

@@ -1103,3 +1103,55 @@ fn only_a_purposeful_host_end_after_the_answer_is_quiet() {
     assert!(!ends_without_error(true, false, false), "mid-answer: the turn was cut");
     assert!(!ends_without_error(false, true, true), "a crash or a hang is a failure");
 }
+
+/// ppm/273: the turn the CLI opens by itself for a finished background task cannot move to another account, so when the
+/// chat's account reached its usage cap while the task ran, that turn is stopped before it spends, with a stop the chat
+/// keeps (`error_accounts_capped`) saying why and how to go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_clis_own_followup_on_an_account_at_its_cap_is_stopped() {
+    let st = setup(json!([]));
+    std::fs::write(st.cli_dir.join("followup.json"), json!({"pause": 4}).to_string()).unwrap();
+    let server = st.server.clone();
+    crate::accounts::seed_claude_account(&server, "lent", "sk-ant-oat-lent");
+    crate::accounts::seed_claude_usage(&server, "lent", 0.10, 0.50);
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut request = Request::new("internal", Origin::Scheduler);
+    request.mode = Some("default".into());
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        internal_turn::run(&chat, &request, Duration::from_secs(60), |_| {}, std::future::pending()),
+    )
+    .await
+    .expect("the internal turn ends");
+    assert!(out.ok, "{out:?}");
+    assert_eq!(out.text, "answer 1");
+    // While the background task still runs, the account crosses the cap its lender set.
+    {
+        crate::accounts::seed_claude_usage(&server, "lent", 0.10, 0.96);
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        let mut a = crate::accounts::store::account(&db, "claude", "lent").unwrap().unwrap();
+        a["usageCaps"] = json!({"weekly": 95});
+        crate::accounts::store::update(&db, "claude", &a).unwrap();
+    }
+    let stop = {
+        let mut found = None;
+        for _ in 0..100 {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            let row: Option<String> = db
+                .query_row("SELECT stop FROM chat_turn_stops WHERE id=?1", [&sid], |r| r.get(0))
+                .ok();
+            if let Some(raw) = row {
+                found = Some(serde_json::from_str::<Value>(&raw).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        found.expect("the follow-up turn was stopped with a stop the chat keeps")
+    };
+    assert_eq!(stop["subtype"], "error_accounts_capped", "{stop}");
+    let message = stop["message"].as_str().unwrap_or("");
+    assert!(message.starts_with("lent reached its usage cap, so this chat stopped.\n"), "{message}");
+    assert!(message.contains("lent: weekly cap 95% (96% used"), "{message}");
+    drop(st.tmp);
+}
