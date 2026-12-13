@@ -101,10 +101,14 @@ impl ModelCache {
         self.0.lock().unwrap().models.as_ref().map(|(models, _)| models.clone())
     }
     #[cfg(test)]
-    fn expire(&self) {
+    pub(crate) fn expire(&self) {
         if let Some((_, expiry)) = &mut self.0.lock().unwrap().models {
             *expiry = Instant::now();
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.0.lock().unwrap().pending.is_some()
     }
 }
 
