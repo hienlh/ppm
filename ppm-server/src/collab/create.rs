@@ -1057,8 +1057,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let cli = cli_dir.join("fake-codex.py");
-        std::fs::write(&cli, include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py")).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&cli, &include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py"));
         crate::chat::socket::set_test_cli(&proj, cli.as_os_str());
         let server = crate::test_server(&home);
         let caller_id = "33333333-3333-4333-8333-333333333333";
@@ -1126,8 +1125,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let cli = cli_dir.join("fake-codex.py");
-        std::fs::write(&cli, include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py")).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&cli, &include_str!("../../../tests/e2e/fixtures/name-thread-fake-codex.py"));
         crate::chat::socket::set_test_cli(&proj, cli.as_os_str());
         let server = crate::test_server(&home);
         let caller_id = "44444444-4444-4444-8444-444444444444";

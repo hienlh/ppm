@@ -391,9 +391,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let log = dir.join("rpc.jsonl");
         let script = dir.join("fake-codex.py");
-        std::fs::write(
-            &script,
-            format!(
+        crate::test_fakes::write_fake(&script, &format!(
                 r#"#!/usr/bin/env python3
 import json, sys
 for line in sys.stdin:
@@ -417,12 +415,7 @@ for line in sys.stdin:
                 log = log.to_str().unwrap(),
                 turns = turns,
                 mode = mode,
-            ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+            ));
         (script, log)
     }
 

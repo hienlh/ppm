@@ -279,10 +279,7 @@ for line in sys.stdin:
 "#,
             log_path = rpc_log.to_str().unwrap(),
         );
-        std::fs::write(&fake_codex, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, perms).unwrap();
+        crate::test_fakes::write_fake(&fake_codex, &script);
 
         let query = || {
             let mut m = Params::new();

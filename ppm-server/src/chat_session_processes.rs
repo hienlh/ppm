@@ -1610,8 +1610,7 @@ while [ $# -gt 0 ]; do\n\
   if [ \"$1\" = \"--\" ]; then shift; exec \"$@\"; fi\n\
   shift\n\
 done\n";
-            fs::write(&fake, fake_body).unwrap();
-            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_fakes::write_fake(&fake, &fake_body);
             let shell_dir = dir.path().join("chat-session-shell");
             let shell = linux::install_session_shell(&shell_dir, fake.to_str().unwrap()).unwrap();
             let slice = "app-ppmchat-abcd1234-9788398e17b74ad693c06356ed3f409e.slice";
@@ -1968,15 +1967,10 @@ done\n";
             let sid_env = uuid::Uuid::new_v4().to_string();
             let env_probe_cli = home.path().join("fake-claude-env.sh");
             let env_dump = home.path().join("env.out");
-            fs::write(
-                &env_probe_cli,
-                format!(
+            crate::test_fakes::write_fake(&env_probe_cli, &format!(
                     "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$PPM_CHAT_SLICE\" \"$CLAUDE_CODE_SHELL_PREFIX\" \"$PATH\" > '{}'\nexit 0\n",
                     env_dump.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&env_probe_cli, fs::Permissions::from_mode(0o755)).unwrap();
+                ));
             let conn = crate::claude::Connection::spawn_with_options(
                 &env_probe_cli,
                 home.path(),

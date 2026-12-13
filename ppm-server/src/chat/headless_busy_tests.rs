@@ -88,8 +88,7 @@ fn setup() -> Setup {
     let cli_dir = tmp.path().join("cli");
     std::fs::create_dir_all(&cli_dir).unwrap();
     let cli = cli_dir.join("fake-claude.py");
-    std::fs::write(&cli, FAKE_CLI).unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_fakes::write_fake(&cli, &FAKE_CLI);
     set_test_cli(&proj, cli.as_os_str());
     Setup { _tmp: tmp, server, proj, cli_dir }
 }

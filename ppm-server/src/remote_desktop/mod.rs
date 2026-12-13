@@ -993,8 +993,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\ntrap 'exit 0' INT TERM\nprintf '\\000\\000\\000\\001\\147\\102\\300\\037\\215\\150\\000\\000\\000\\001\\150\\316\\070\\200\\000\\000\\000\\001\\145\\210\\204\\000\\021\\042\\000\\000\\000\\001\\147\\102\\300\\037\\215\\150\\000\\000\\000\\001\\150\\316\\070\\200\\000\\000\\000\\001\\145\\210\\204\\000\\021\\042\\000\\000\\000\\001'\nwhile true; do sleep 0.05; done\n",
             argv_log.display()
         );
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&path, &script);
         path.to_string_lossy().into_owned()
     }
 

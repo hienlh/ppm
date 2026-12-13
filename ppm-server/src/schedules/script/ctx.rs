@@ -338,10 +338,7 @@ for line in sys.stdin:
         break
 "#
         );
-        std::fs::write(&fake_claude, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_claude).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_claude, perms).unwrap();
+        crate::test_fakes::write_fake(&fake_claude, &script);
 
         // 1. A Codex schedule routes ctx.ai.ask through Claude with effort, schema, and costUsd.
         let codex_schedule = json!({"id": 7, "provider_id": "codex"});

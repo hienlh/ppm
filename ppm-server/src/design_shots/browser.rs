@@ -1241,10 +1241,7 @@ mod tests {
     }
 
     fn write_exec(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        let mut perm = std::fs::metadata(path).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(path, perm).unwrap();
+        crate::test_fakes::write_fake(&path, &body);
     }
 
     #[tokio::test]

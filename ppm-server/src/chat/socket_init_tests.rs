@@ -38,8 +38,7 @@ async fn frames_before_the_handshake_answer_neither_fail_the_turn_nor_get_lost()
     let dir = tmp.path().join("cli");
     std::fs::create_dir_all(&dir).unwrap();
     let cli_path = dir.join("fake-claude.py");
-    std::fs::write(&cli_path, FAKE_CLI).unwrap();
-    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_fakes::write_fake(&cli_path, &FAKE_CLI);
 
     let sid = "6f1f3a52-1d43-4b8e-9a59-2f8a3c1e0b11";
     let (events_tx, mut events_rx) = broadcast::channel(256);

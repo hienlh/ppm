@@ -700,12 +700,7 @@ mod tests {
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let fake = bin_dir.join("cloudflared");
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\necho 'INF https://unit-stop.trycloudflare.com' >&2\nexec sleep 30\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fakes::write_fake(&fake, "#!/bin/sh\necho 'INF https://unit-stop.trycloudflare.com' >&2\nexec sleep 30\n");
         let status_path = dir.path().join("status.json");
         std::fs::write(&status_path, "{}").unwrap();
 
@@ -784,8 +779,7 @@ mod tests {
                 marker_tmp.display(),
                 marker.display(),
             );
-            std::fs::write(&fake, script).unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_fakes::write_fake(&fake, &script);
             std::fs::write(home.join("status.json"), r#"{"shareUrl":null,"tunnelPid":null}"#).unwrap();
             marker
         };
@@ -880,8 +874,7 @@ mod tests {
                 "#!/bin/sh\necho $$ > '{}'\necho 'INF https://late-race.trycloudflare.com' >&2\nexec sleep 30\n",
                 marker.display(),
             );
-            std::fs::write(&fake, script).unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_fakes::write_fake(&fake, &script);
             std::fs::write(home.join("status.json"), r#"{"shareUrl":null,"tunnelPid":null}"#).unwrap();
             marker
         };
@@ -1014,8 +1007,7 @@ mod tests {
                 marker_tmp.display(),
                 marker.display(),
             );
-            std::fs::write(&fake, script).unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_fakes::write_fake(&fake, &script);
             std::fs::write(home.join("status.json"), r#"{"shareUrl":null,"tunnelPid":null}"#).unwrap();
             marker
         };

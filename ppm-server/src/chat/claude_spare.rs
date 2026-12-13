@@ -447,11 +447,11 @@ mod tests {
     /// A CLI that logs its start and then waits on stdin; `die` makes it exit. Its stdin closing does not: dropping a
     /// `Connection` closes that pipe as well as killing the child, so a fake that ended at EOF would look killed even
     /// with the kill gone, and "its CLI killed" below would test nothing. Warmed up once by
-    /// [`crate::claude::write_python_fake`], so the spare limits below time the fake, not macOS's first-run check of it.
+    /// [`crate::test_fakes::write_fake`], so the spare limits below time the fake, not macOS's first-run check of it.
     fn fake() -> Fake {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("cli.py");
-        crate::claude::write_python_fake(&cli, r#"#!/usr/bin/env python3
+        crate::test_fakes::write_fake(&cli, r#"#!/usr/bin/env python3
 import json, os, sys, time
 open(os.path.join(os.path.dirname(sys.argv[0]), "starts"), "a").write(sys.argv[-1] + "\n")
 open(os.path.join(os.path.dirname(sys.argv[0]), "pid-" + sys.argv[-1]), "w").write(str(os.getpid()))

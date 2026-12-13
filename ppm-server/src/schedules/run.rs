@@ -725,10 +725,7 @@ for line in sys.stdin:
         break
 "#
         );
-        std::fs::write(&fake_codex, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, perms).unwrap();
+        crate::test_fakes::write_fake(&fake_codex, &script);
 
         let run_once = |prompt: &str, timeout_ms: i64| {
             let db = server._db_anchor.lock().unwrap();
@@ -942,10 +939,7 @@ for line in sys.stdin:
             "serverName": "github", "mode": "form", "message": "Your name?",
             "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}}}})
 "#;
-        std::fs::write(&fake_codex, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, perms).unwrap();
+        crate::test_fakes::write_fake(&fake_codex, &script);
         let log = bin.join("log.jsonl");
         let config = bin.join("config.json");
 
@@ -1096,10 +1090,7 @@ for line in sys.stdin:
             mode_file = mode_file.to_str().unwrap(),
             rpc_log = rpc_log.to_str().unwrap(),
         );
-        std::fs::write(&fake_codex, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, perms).unwrap();
+        crate::test_fakes::write_fake(&fake_codex, &script);
 
         let make_run = || {
             let db = server._db_anchor.lock().unwrap();
@@ -1325,9 +1316,7 @@ for line in sys.stdin:
 
         // 1. Cursor stub: echoes resume flag & prompt, fails on FAIL, sleeps on SLOW.
         let fake_cursor = dir.path().join("fake-cursor.sh");
-        std::fs::write(
-            &fake_cursor,
-            "#!/bin/sh\n\
+        crate::test_fakes::write_fake(&fake_cursor, "#!/bin/sh\n\
              resume=none\n\
              prompt=''\n\
              while [ $# -gt 0 ]; do\n\
@@ -1353,20 +1342,13 @@ for line in sys.stdin:
                printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"before-fail\"}]}}\\n'\n\
                exit 1\n\
              fi\n\
-             printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"CUR:%s:%s\"}]}}\\n' \"$resume\" \"$prompt\"\n",
-        )
-        .unwrap();
-        let mut p = std::fs::metadata(&fake_cursor).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&fake_cursor, p).unwrap();
+             printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"CUR:%s:%s\"}]}}\\n' \"$resume\" \"$prompt\"\n");
 
         // 2. Antigravity ACP stub: supports initialize, session/new, session/load, session/prompt,
         //    permission request, max_tokens stopReason, and session/cancel.
         let cancel_flag = dir.path().join("agy-cancelled.txt");
         let fake_agy = dir.path().join("fake-agy.py");
-        std::fs::write(
-            &fake_agy,
-            r#"#!/usr/bin/python3
+        crate::test_fakes::write_fake(&fake_agy, &r#"#!/usr/bin/python3
 import json, os, sys, threading
 from pathlib import Path
 cancel_flag = Path(__CANCEL__)
@@ -1432,12 +1414,7 @@ for line in sys.stdin:
     elif meth == 'session/cancel':
         cancel_ev.set()
 "#
-            .replace("__CANCEL__", &format!("{:?}", cancel_flag.to_str().unwrap())),
-        )
-        .unwrap();
-        let mut p2 = std::fs::metadata(&fake_agy).unwrap().permissions();
-        p2.set_mode(0o755);
-        std::fs::set_permissions(&fake_agy, p2).unwrap();
+            .replace("__CANCEL__", &format!("{:?}", cancel_flag.to_str().unwrap())));
 
         let clis = ProviderClis {
             codex: "/no-codex".into(),
@@ -1631,10 +1608,7 @@ for raw in sys.stdin:
             claude_base = claude_base.to_str().unwrap(),
             argv_log = argv_log.to_str().unwrap(),
         );
-        std::fs::write(&fake_claude, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_claude).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_claude, perms).unwrap();
+        crate::test_fakes::write_fake(&fake_claude, &script);
 
         // The run is a chat turn: the chat actor starts the CLI, for these folders this fake one.
         crate::chat::socket::set_test_cli(&proj, fake_claude.as_os_str());
