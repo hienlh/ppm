@@ -12,6 +12,15 @@ of this build typed there works on the real `~/.ppm`. While 0.27 runs it refuses
 0.27 is stopped, it imports and renames `ppm.db` as below. Set `PPM_RS_HOME` (or a scratch `PPM_HOME`) to try it
 without touching 0.27's data.
 
+`PPM_RS_HOME` wins over `PPM_HOME`, and a ppm-rs started with `PPM_RS_HOME` (the `~/.ppm-rs` service) passes it to
+every chat and terminal it opens. A scratch run there that sets only `PPM_HOME` therefore still lands in the live
+folder. A server started by hand (`__serve__`, or no command at all) now refuses that: when another running PPM holds
+the same database in the folder (its `server-endpoint.<db>.<pid>.json` names a live pid), it exits with "refusing to
+start: a running PPM … already uses …" and says which variable chose the folder (ppm/271). Only the server the
+folder's own supervisor starts may share it; the `ppm` CLI still works there, through the running server.
+`PPM_ALLOW_PROD_DB=1` lifts the check, as in TS. For a scratch run set `PPM_RS_HOME` to a new empty folder and `HOME`
+to a scratch folder. Test: `tests/packaging/live-home-guard.sh <ppm-server binary>`.
+
 Code: `ppm-server/src/import/adopt.rs` (`storage::ts_adopt`). Test against the real TS builds:
 `tests/packaging/ts-adopt-real.sh <ppm-server binary>`.
 
