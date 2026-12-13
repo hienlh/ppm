@@ -28,7 +28,7 @@ use tokio::process::Command;
 // Evdev key map (`remote-desktop-evdev-key-map.ts`)
 // -----------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub const X11_KEYCODE_OFFSET: u32 = 8;
 #[cfg(target_os = "linux")]
 pub const MODIFIER_EVDEV_CODES: &[u16] = &[42, 54, 29, 97, 56, 100, 125, 126];
