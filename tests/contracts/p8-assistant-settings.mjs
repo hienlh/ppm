@@ -11,10 +11,15 @@ const servers=[
   ["rust",Number(process.env.PPM_RS_PORT),process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
   ["ts",Number(process.env.PPM_RS_PORT)+2,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
 ];
-const norm=value=>JSON.parse(JSON.stringify(value,(key,v)=>key==="providers"&&Array.isArray(v)?"<providers>":v)
+// `events.spec_review` is Spec mode's notification, which only local/test (and so ppm-rs) has; the reference's origin/main pin lacks it.
+const norm=value=>JSON.parse(JSON.stringify(value,(key,v)=>key==="providers"&&Array.isArray(v)?"<providers>":key==="spec_review"?undefined:v)
   .replace(/"(at|undoneAt)":\d+/g,'"$1":"T"')
   .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g,"UUID"));
 const DAY=86_400_000;
+// Intros ppm-rs carries from local/test that origin/main (the reference's pin) does not have (docs/ts-sync.md, Known reds): left out of ppm-rs's list.
+const RUST_ONLY_INTROS=new Set(["ppm-memory-2026-11","editor-gutter-changes-2026-11"]);
+const withoutRustOnlyIntros=(label,reply)=>label==="rust"&&Array.isArray(reply[1]?.data?.pending)
+  ?[reply[0],{...reply[1],data:{...reply[1].data,pending:reply[1].data.pending.filter(i=>!RUST_ONLY_INTROS.has(i.id))}}]:reply;
 
 async function scenario(label,port,token,home,file){
   const log=[];
@@ -90,10 +95,10 @@ async function scenario(label,port,token,home,file){
   rec("put null un-chooses",await put({permission_mode:null,settings_tools:false,timezone:"",act_on_own:null,db_write_connections:null,persona:null}));
   rec("get after nulls",await call("GET","/api/assistant/settings"));
   rec("put main_session is kept",await put({main_session:{provider_id:"claude",session_id:"abc"},instructions:"third"}));
-  rec("feature intros after settings",await call("GET","/api/feature-intros"));
+  rec("feature intros after settings",withoutRustOnlyIntros(label,await call("GET","/api/feature-intros")));
   rec("put permission_mode ask",await put({permission_mode:"ask"}));
   rec("put settings_tools on",await put({settings_tools:true}));
-  rec("feature intros after switches",await call("GET","/api/feature-intros"));
+  rec("feature intros after switches",withoutRustOnlyIntros(label,await call("GET","/api/feature-intros")));
 
   // Settings changes: empty, argument checks, undo.
   const now=Date.now();

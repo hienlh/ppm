@@ -56,6 +56,8 @@ case "$suite" in
     p8-settings-mcp) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;;
     *) default_ts_ref=b22b8718a85105537545ea20077409a2586a75a9 ;;
 esac
+# p8-telegram-path-links reads origin/main 7b6a99815: the follow-up answer is quoted in a blockquote since TS e42bc1e86 and later, which b22b8718 predates (ppm/120).
+case "$suite" in p8-telegram-path-links) default_ts_ref=7b6a998155a3209f06d26b929e75a5e5352ba5f3 ;; esac
 # The shell change tracker's suite reads d9655127, the ref G1 (docs/gaps.md) was ported from.
 case "$suite" in basic-provider-shell-capture) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;; esac
 # p8-org reads ppm/8 (option A: the project layer is the manager's own rules, reaching the manager chat alone),

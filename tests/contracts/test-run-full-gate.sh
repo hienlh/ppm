@@ -61,7 +61,7 @@ expect_binary_refusal() {
     echo "PASS negative: $label"
 }
 
-tree_sha=$(cd "$repo" && git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+tree_sha=$(cd "$repo" && git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk ppm-sdk-host | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
 head_sha=$(git -C "$repo" rev-parse HEAD)
 
 # 3. Missing ppm-server.build record on an ordinary suite (p7-http).
