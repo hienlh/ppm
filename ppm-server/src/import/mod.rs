@@ -348,7 +348,8 @@ pub(crate) fn copy_file_if_missing(src: &Path, dst: &Path, private: bool) -> Res
 /// `src`. Returns count of copied files.
 ///
 /// A symlink is kept only when it is safe and still useful: its target text is
-/// relative and it resolves to something that exists *inside* the copied tree
+/// relative, never climbs above the tree's root (so it means the same thing in
+/// the copy, wherever that is), and it resolves to something that exists *inside* the copied tree
 /// (a shared library's `libX.so.1 -> libX.so.1.2.3`, an npm `.bin/tsc ->
 /// ../typescript/bin/tsc`). On Unix it is recreated as a symlink with the same
 /// target text; on Windows the target file is copied instead. Absolute links,
@@ -367,18 +368,30 @@ pub(crate) fn copy_dir_recursive(
         return Ok(0);
     }
     let root = fs::canonicalize(src)?;
-    copy_dir_inner(src, dst, private_dirs, &root)
+    copy_dir_inner(src, dst, private_dirs, &root, 0)
 }
 
-/// The target of the symlink `link`, when it may be carried into the copy: relative text, and the real path it
-/// resolves to exists, is a regular file and lies inside `root`. `None` otherwise.
-fn symlink_target_inside(link: &Path, root: &Path) -> Option<(PathBuf, PathBuf)> {
+/// The target of the symlink `link`, which sits `depth` directories below the tree's root, when it may be carried
+/// into the copy: relative text that never climbs above the root, and the real path it resolves to exists, is a
+/// regular file and lies inside `root`. `None` otherwise.
+///
+/// The text is copied to the destination unchanged, so what it names must be inside the tree *as text*, not just
+/// where it happens to land in the source: `../whisper/lib` at the root resolves inside `<src>/whisper` but, once
+/// copied to a folder with another name or place, points out of the copy (back into the source, say).
+fn symlink_target_inside(link: &Path, root: &Path, depth: usize) -> Option<(PathBuf, PathBuf)> {
+    use std::path::Component;
     let target = fs::read_link(link).ok()?;
-    if !target
-        .components()
-        .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir | std::path::Component::ParentDir))
-    {
-        return None;
+    let mut level = depth as i64;
+    for c in target.components() {
+        match c {
+            Component::Normal(_) => level += 1,
+            Component::ParentDir => level -= 1,
+            Component::CurDir => {}
+            _ => return None,
+        }
+        if level < 0 {
+            return None;
+        }
     }
     let real = fs::canonicalize(link).ok()?;
     if !real.starts_with(root) || !fs::metadata(&real).ok()?.is_file() {
@@ -387,7 +400,7 @@ fn symlink_target_inside(link: &Path, root: &Path) -> Option<(PathBuf, PathBuf)>
     Some((target, real))
 }
 
-fn copy_dir_inner(src: &Path, dst: &Path, private_dirs: bool, root: &Path) -> Result<usize> {
+fn copy_dir_inner(src: &Path, dst: &Path, private_dirs: bool, root: &Path, depth: usize) -> Result<usize> {
     if private_dirs {
         platform_win::create_private_dir_all(dst)?;
     } else {
@@ -400,7 +413,7 @@ fn copy_dir_inner(src: &Path, dst: &Path, private_dirs: bool, root: &Path) -> Re
         let child_meta = fs::symlink_metadata(&child_src)?;
         let child_dst = dst.join(entry.file_name());
         if platform_win::is_symlink_or_reparse(&child_meta) {
-            let Some((target, real)) = symlink_target_inside(&child_src, root) else {
+            let Some((target, real)) = symlink_target_inside(&child_src, root, depth) else {
                 continue;
             };
             if let Ok(dst_meta) = fs::symlink_metadata(&child_dst) {
@@ -424,7 +437,7 @@ fn copy_dir_inner(src: &Path, dst: &Path, private_dirs: bool, root: &Path) -> Re
             continue;
         }
         if child_meta.is_dir() {
-            copied += copy_dir_inner(&child_src, &child_dst, private_dirs, root)?;
+            copied += copy_dir_inner(&child_src, &child_dst, private_dirs, root, depth + 1)?;
         } else if child_meta.is_file() {
             if let Ok(dst_meta) = fs::symlink_metadata(&child_dst) {
                 if platform_win::is_symlink_or_reparse(&dst_meta) {
@@ -2324,6 +2337,32 @@ mod tests {
         for name in ["absolute", "sub/escapes", "dangling", "to-dir", "chain", "escapes-via", "outdir", "via-outdir"] {
             assert!(fs::symlink_metadata(dst.join(name)).is_err(), "{name} was not carried over");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_skips_a_link_that_leaves_the_tree_and_comes_back_by_name() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a/whisper");
+        let dst = tmp.path().join("b/whisper-new");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("lib"), b"lib").unwrap();
+        fs::write(src.join("sub/inner"), b"inner").unwrap();
+        // resolves inside the source, but is only right while the root is still called "whisper"
+        symlink("../whisper/lib", src.join("climbs-and-returns")).unwrap();
+        symlink("../../whisper/lib", src.join("sub/climbs-and-returns")).unwrap();
+        // goes up to the root and no further: means the same in any copy
+        symlink("../lib", src.join("sub/to-root-file")).unwrap();
+        symlink("./inner", src.join("sub/same-dir")).unwrap();
+
+        let n = copy_dir_recursive(&src, &dst, false).unwrap();
+        assert_eq!(n, 4, "lib, sub/inner and the two links that stay in the tree");
+        assert!(fs::symlink_metadata(dst.join("climbs-and-returns")).is_err());
+        assert!(fs::symlink_metadata(dst.join("sub/climbs-and-returns")).is_err());
+        assert_eq!(fs::read_link(dst.join("sub/to-root-file")).unwrap(), Path::new("../lib"));
+        assert_eq!(fs::read(dst.join("sub/to-root-file")).unwrap(), b"lib");
+        assert_eq!(fs::read(dst.join("sub/same-dir")).unwrap(), b"inner");
     }
 
     #[cfg(unix)]

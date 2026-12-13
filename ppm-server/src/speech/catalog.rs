@@ -268,6 +268,8 @@ pub fn repair_soname_links(dir: &Path) {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
+    // Names sort as text, so of two builds of one library the one listed first (not the newest) gets a free link;
+    // a bundle ships a single build, and a link that is already there is never moved.
     names.sort();
     for name in names {
         let Some(at) = name.find(".so.").filter(|_| name.starts_with("lib")) else {
