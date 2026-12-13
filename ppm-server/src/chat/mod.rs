@@ -9,6 +9,7 @@ pub(crate) mod codex_redact;
 pub(crate) mod smart;
 pub(crate) mod feature_hints;
 pub(crate) mod shared_context;
+mod connect_heartbeat;
 pub(crate) mod mode_change;
 pub(crate) mod model_change;
 pub(crate) mod permission_mode;

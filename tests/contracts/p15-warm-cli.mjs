@@ -606,12 +606,10 @@ await until("both server turns held", () => existsSync("/scratch/warm-holding-sr
 const srvChats = await both((s) => openChat(s, "warm", srv[s.name]));
 const srvGreeting = await both(async (s) => {
   const g = states(srvChats[s.name])[0];
-  // The phase is left out: before the CLI's first frame TS says `connecting`, Rust `thinking` (gaps.md G12 h). So are
-  // the keys no Rust greeting sends, new entry or not (`promptCache`, `queue`, `turnBindings`: gaps.md G12 i) and
-  // `aiApproved`, which this suite's TS (b22b8718) predates. `runOutcome` is ppm-rs only (ppm/154's run scorecard,
-  // `docs/deviations.md`): TS has no scorecard, so its greeting never carries the key. `nextStep` is ppm-rs only too
-  // (ppm/155's next-step box): it is sent even when null, because the browser keeps its box while a greeting leaves the key out.
-  const unrelated = new Set(["serverTime", "promptCache", "queue", "turnBindings", "aiApproved", "runOutcome", "nextStep"]);
+  // `aiApproved` is left out: this suite's TS (b22b8718) predates it. `runOutcome` is ppm-rs only (ppm/154's run
+  // scorecard, `docs/deviations.md`): TS has no scorecard, so its greeting never carries the key. `nextStep` is ppm-rs only
+  // too (ppm/155's next-step box): it is sent even when null, because the browser keeps its box while a greeting leaves the key out.
+  const unrelated = new Set(["serverTime", "aiApproved", "runOutcome", "nextStep"]);
   return { keys: Object.keys(g).filter((k) => !unrelated.has(k)).sort(), mcpNeedsAuth: g.mcpNeedsAuth ?? null, thinking: g.thinking ?? null };
 });
 writeFileSync("/scratch/warm-release-srv", "");
@@ -620,6 +618,48 @@ for (const s of sides) srvChats[s.name].close();
 assert.deepEqual(srvGreeting.rs, srvGreeting.ts, `greeting of a server-created entry: rs ${JSON.stringify(srvGreeting.rs)} vs ts ${JSON.stringify(srvGreeting.ts)}`);
 assert(srvGreeting.ts.keys.includes("effort") && srvGreeting.ts.keys.includes("thinking"), JSON.stringify(srvGreeting.ts));
 console.log(`PASS a server-created entry greets its first socket as an existing one on both servers (${JSON.stringify(srvGreeting.ts)})`);
+
+// ppm/69 G12(h) and (i): the phases a turn goes through before the CLI's first frame, and what the greeting of an
+// existing entry (and `ready`) adds. TS goes `initializing` -> `connecting` -> `thinking` at the first system frame
+// (here the fixture's `init`) -> `streaming` -> `idle`; and a chat the server holds greets with `queue`, `turnBindings`
+// (each turn it started, named by the client id of the message that opened it) and `promptCache` (its cache window,
+// and when the last turn ended once one has).
+const g12 = await newChat("Greeting facts");
+for (const s of sides) g12.chats[s.name].send("hello", { clientMessageId: `g12-${s.name}` });
+await both((s) => g12.chats[s.name].done(1));
+await Bun.sleep(300);
+const g12Phases = await both(async (s) => {
+  const out = [];
+  for (const e of g12.chats[s.name].events) {
+    if (e.type !== "phase_changed") continue;
+    if (out.at(-1) !== e.phase) out.push(e.phase);
+    if (e.phase === "idle") break;
+  }
+  return out;
+});
+assert.deepEqual(g12Phases.rs, g12Phases.ts, `the phases of a turn: rs ${JSON.stringify(g12Phases.rs)} vs ts ${JSON.stringify(g12Phases.ts)}`);
+assert.deepEqual(g12Phases.ts.slice(0, 3), ["initializing", "connecting", "thinking"], JSON.stringify(g12Phases.ts));
+const g12Facts = (g, sentId) => ({
+  phase: g.phase,
+  queue: g.queue,
+  turnBindings: (g.turnBindings ?? []).map((b) => ({ ownMessage: b.clientMessageId === sentId, turnId: typeof b.turnId })),
+  promptCache: g.promptCache === null ? null : { keys: Object.keys(g.promptCache).sort(), ttlMs: g.promptCache.ttlMs },
+});
+const g12Greeting = await both(async (s) => {
+  const chat = await openChat(s, "warm", g12.ids[s.name]);
+  chat.raw({ type: "ready" });
+  await until(`${s.name} ready answer`, () => states(chat).length >= 2);
+  chat.close();
+  const [greeting, ready] = states(chat);
+  return { greeting: g12Facts(greeting, `g12-${s.name}`), ready: g12Facts(ready, `g12-${s.name}`) };
+});
+assert.deepEqual(g12Greeting.rs, g12Greeting.ts, `greeting facts: rs ${JSON.stringify(g12Greeting.rs)} vs ts ${JSON.stringify(g12Greeting.ts)}`);
+assert.deepEqual(g12Greeting.ts.greeting.queue, [], JSON.stringify(g12Greeting.ts));
+assert.equal(g12Greeting.ts.greeting.turnBindings.length, 1, JSON.stringify(g12Greeting.ts));
+assert(g12Greeting.ts.greeting.turnBindings[0].ownMessage, JSON.stringify(g12Greeting.ts));
+assert(g12Greeting.ts.ready.promptCache.keys.includes("lastTurnEndedAt"), JSON.stringify(g12Greeting.ts));
+for (const s of sides) g12.chats[s.name].close();
+console.log(`PASS a turn's phases and an existing entry's queue, turnBindings and promptCache are alike on both servers (${JSON.stringify(g12Phases.ts)})`);
 
 // ppm/36 G12(c): the CLI's live background tasks, the footer's Tasks tab (TS `entry.liveTasks`). Each
 // `background_tasks_changed` list goes to the chat's sockets as `background_tasks`, without ambient or id-less entries; a
