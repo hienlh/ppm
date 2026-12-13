@@ -49,7 +49,7 @@ it("reads the new agent and whom it reports to once answered, under Claude's nam
   expect(h.summary).toContain("Made a chat an agent");
   expect(h.summary).toContain("“Slack manager”");
   expect(h.summary).toContain("reports to The project's manager chat");
-  expect(h.summary).not.toContain("rules");
+  expect(h.text).not.toContain("rules wait");
 });
 
 it("says when the starting rules wait for the user, under Codex's name and arguments", async () => {
@@ -59,7 +59,7 @@ it("says when the starting rules wait for the user, under Codex's name and argum
     { output: answer("waiting_for_user") },
   );
   expect(h.summary).toContain("Made a chat an agent");
-  expect(h.summary).toContain("rules wait for the user");
+  expect(h.text).toContain("rules wait for the user");
 });
 
 it("offers to open the chat it made an agent", () => {
