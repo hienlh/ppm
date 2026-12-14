@@ -1,9 +1,10 @@
-//! Read-only bash command classifier for the PPM Assistant.
-//! Port of `services/assistant/readonly-shell/` (pin `b22b8718`); Linux server.
+//! Read-only bash and PowerShell command classifiers for the PPM Assistant.
+//! Port of `services/assistant/readonly-shell/` (pin `b22b8718`).
 pub(crate) mod argv;
 pub(crate) mod command_specs;
 pub(crate) mod git_spec;
 pub(crate) mod lexer;
+pub(crate) mod powershell;
 pub(crate) mod tool_specs;
 
 use super::{

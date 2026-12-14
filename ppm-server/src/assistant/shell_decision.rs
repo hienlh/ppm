@@ -4,7 +4,11 @@
 //! `codex-permission-map.ts`, and `codex-assistant-command-unwrap.ts` (pin `b22b8718`).
 use super::{
     private_paths::{private_roots, Places},
-    readonly_shell::{classify_bash_command, ShellVerdict},
+    readonly_shell::{
+        classify_bash_command,
+        powershell::{classify_powershell_command, shared_powershell_helper, PsParser},
+        ShellVerdict,
+    },
     tool_policy::{
         assistant_tool_decision, assistant_tool_touches_private, InstallRoot, PolicyContext,
         ToolDecision,
@@ -207,21 +211,42 @@ pub(crate) fn command_mentions_private_root(command: &str, places: &Places) -> b
     false
 }
 
+/// The PowerShell parser live decisions use: the process-wide helper (`powershell/helper.rs`).
+/// It blocks for up to ~1.5 s, so async callers run a decision on the blocking pool.
+pub(crate) fn live_powershell_parser() -> &'static dyn PsParser {
+    shared_powershell_helper()
+}
+
 /// Verdict for one shell script. Never passes a working directory (`cwd: None`), because the
 /// Assistant's shell cwd starts inside the private PPM dir and a prior `cd` moves it unseen.
 pub(crate) fn judge_shell_script(shell: ShellKind, script: &str, ctx: &PolicyContext) -> ShellVerdict {
+    judge_shell_script_with(shell, script, ctx, live_powershell_parser(), true)
+}
+
+/// `judge_shell_script` with the PowerShell parser given (a recording in tests). A PowerShell
+/// script is parsed by PowerShell's own parser and judged on that tree; anything the judge cannot
+/// show only reads, the parser failing included, asks. `env_given`: `ctx.places.env` is the
+/// environment the command runs with (a Claude call), not merely the server's (a Codex approval,
+/// where TypeScript passes none and a `$env:` path in PowerShell therefore asks).
+pub(crate) fn judge_shell_script_with(
+    shell: ShellKind,
+    script: &str,
+    ctx: &PolicyContext,
+    powershell: &dyn PsParser,
+    env_given: bool,
+) -> ShellVerdict {
     let mut no_cwd = ctx.clone();
     no_cwd.cwd = None;
     match shell {
         ShellKind::Bash => classify_bash_command(script, &no_cwd),
-        ShellKind::PowerShell => ShellVerdict::ask("PowerShell commands cannot be judged on this host"),
+        ShellKind::PowerShell => classify_powershell_command(script, &no_cwd, powershell, env_given),
     }
 }
 
 fn claude_shell_kind(tool_name: &str) -> Option<ShellKind> {
     if tool_name == "Bash" {
         Some(ShellKind::Bash)
-    } else if tool_name.eq_ignore_ascii_case("powershell") {
+    } else if tool_name == "PowerShell" {
         Some(ShellKind::PowerShell)
     } else {
         None
@@ -233,9 +258,8 @@ fn is_path_tool(tool_name: &str) -> bool {
 }
 
 /// The decision for one Claude tool call in an Assistant session.
-/// Exact port of `assistant-shell-decision.ts:assistantClaudeDecision`, except that unsupported
-/// `PowerShell` commands stay at `Ask` through the final decision (even under Full / `act_on_own`
-/// and when `auto_readonly_commands` is off) because `ppm-rs` does not ship a PowerShell AST judge.
+/// Exact port of `assistant-shell-decision.ts:assistantClaudeDecision`. Blocks while a PowerShell
+/// script is parsed: async callers run it on the blocking pool.
 pub(crate) fn assistant_claude_decision(
     tool_name: &str,
     input: &Value,
@@ -243,13 +267,22 @@ pub(crate) fn assistant_claude_decision(
     switches: PolicySwitches,
     user_started: bool,
 ) -> AssistantDecision {
+    assistant_claude_decision_with(tool_name, input, ctx, switches, user_started, live_powershell_parser())
+}
+
+/// `assistant_claude_decision` with the PowerShell parser given.
+pub(crate) fn assistant_claude_decision_with(
+    tool_name: &str,
+    input: &Value,
+    ctx: &PolicyContext,
+    switches: PolicySwitches,
+    user_started: bool,
+    powershell: &dyn PsParser,
+) -> AssistantDecision {
     if assistant_tool_decision(tool_name, input, ctx) == ToolDecision::Allow {
         return AssistantDecision::AllowPolicy;
     }
     let shell = claude_shell_kind(tool_name);
-    if shell == Some(ShellKind::PowerShell) {
-        return AssistantDecision::Ask("PowerShell commands cannot be judged on this host".into());
-    }
     let command = input.get("command").and_then(Value::as_str);
 
     let mut reason = if shell.is_some() {
@@ -265,7 +298,7 @@ pub(crate) fn assistant_claude_decision(
             } else if input.get("dangerouslyDisableSandbox").and_then(Value::as_bool) == Some(true) {
                 reason = "it asks to run outside the sandbox".into();
             } else if let Some(cmd) = command {
-                match judge_shell_script(shell_kind, cmd, ctx) {
+                match judge_shell_script_with(shell_kind, cmd, ctx, powershell, true) {
                     ShellVerdict::Readonly(why) => return AssistantDecision::AllowReadonly(why),
                     ShellVerdict::Ask(why) => reason = why,
                 }
@@ -460,9 +493,12 @@ pub(crate) fn codex_assistant_approval_answer(
         places,
         InstallRoot::Discover,
         granted_files,
+        live_powershell_parser(),
     )
 }
 
+/// `codex_assistant_approval_answer` with the install root and the PowerShell parser given.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn codex_assistant_approval_answer_in(
     method: &str,
     params: &Value,
@@ -472,6 +508,7 @@ pub(crate) fn codex_assistant_approval_answer_in(
     places: Places,
     install_root: InstallRoot,
     granted_files: Vec<PathBuf>,
+    powershell: &dyn PsParser,
 ) -> CodexApprovalAnswer {
     if matches!(method, "item/fileChange/requestApproval" | "applyPatchApproval") {
         return if switches.act_on_own && user_started {
@@ -502,7 +539,7 @@ pub(crate) fn codex_assistant_approval_answer_in(
         };
     };
     let ctx = PolicyContext { granted_files, cwd: None, project_roots, places, install_root, platform: None };
-    match judge_shell_script(unwrapped.shell, &unwrapped.script, &ctx) {
+    match judge_shell_script_with(unwrapped.shell, &unwrapped.script, &ctx, powershell, false) {
         ShellVerdict::Readonly(reason) => {
             let item_id = params
                 .get("itemId")
@@ -628,10 +665,20 @@ pub(crate) fn run_judge_shell_cli() -> std::io::Result<()> {
                     ctx.project_roots,
                     ctx.places,
                     ctx.install_root, ctx.granted_files,
+                    live_powershell_parser(),
                 ) {
                     CodexApprovalAnswer::Accept { reason, .. } => json!({ "answer": "accept", "reason": reason }),
                     CodexApprovalAnswer::Decline { reason } => json!({ "answer": "decline", "reason": reason }),
                     CodexApprovalAnswer::Card { reason } => json!({ "answer": "card", "reason": reason }),
+                }
+            }
+            // A tree PowerShell's parser recorded (`{ok, count, ast}` or `{ok:false, error}`), judged
+            // with no parser run, so a paired contract can compare verdicts on any host.
+            "ps_ast" => {
+                let reply = crate::assistant::readonly_shell::powershell::PsParseReply::from_message(&req["reply"], "");
+                match crate::assistant::readonly_shell::powershell::judge_powershell_ast(&reply, &ctx, true) {
+                    ShellVerdict::Readonly(reason) => json!({ "verdict": "readonly", "reason": reason }),
+                    ShellVerdict::Ask(reason) => json!({ "verdict": "ask", "reason": reason }),
                 }
             }
             other => json!({ "error": format!("unknown op: {other}") }),
@@ -644,7 +691,7 @@ pub(crate) fn run_judge_shell_cli() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::{collections::HashMap, path::Path};
 
     fn setup() -> (tempfile::TempDir, PathBuf, PathBuf, PolicyContext) {
         let tmp = tempfile::tempdir().unwrap();
@@ -850,50 +897,105 @@ mod tests {
         assert_eq!(sb2["type"], "readOnly");
     }
 
-    #[test]
-    fn unsupported_powershell_always_stays_ask_across_all_modes_for_claude_and_codex() {
-        let (_tmp, _home, proj, ctx) = setup();
-        let modes = [
-            PolicySwitches { auto_readonly_commands: true, act_on_own: false, full_mode: false },
-            PolicySwitches { auto_readonly_commands: false, act_on_own: false, full_mode: false },
-            PolicySwitches { auto_readonly_commands: true, act_on_own: true, full_mode: false },
-            PolicySwitches { auto_readonly_commands: false, act_on_own: true, full_mode: false },
-            PolicySwitches { auto_readonly_commands: true, act_on_own: true, full_mode: true },
-            PolicySwitches { auto_readonly_commands: false, act_on_own: true, full_mode: true },
-        ];
-        for switches in modes {
-            for user_started in [true, false] {
-                for script in ["Get-Date", "Get-PSDrive -PSProvider FileSystem", "Remove-Item a.txt"] {
-                    let dec = assistant_claude_decision(
-                        "PowerShell",
-                        &json!({ "command": script }),
-                        &ctx,
-                        switches,
-                        user_started,
-                    );
-                    assert!(
-                        matches!(dec, AssistantDecision::Ask(_)),
-                        "Claude PowerShell must stay Ask (switches={switches:?}, user={user_started}, script={script}), got {dec:?}"
-                    );
-                    for cmd in [
-                        json!(["pwsh", "-NoProfile", "-Command", script]),
-                        json!(format!("powershell.exe -NoProfile -Command \"{script}\"")),
-                    ] {
-                        let ans = codex_assistant_approval_answer(
-                            "item/commandExecution/requestApproval",
-                            &json!({ "command": cmd, "itemId": "ps-1" }),
-                            switches,
-                            user_started,
-                            vec![proj.clone()],
-                            ctx.places.clone(), Vec::new(),
-                        );
-                        assert!(
-                            matches!(ans, CodexApprovalAnswer::Card { .. }),
-                            "Codex PowerShell must stay Card (switches={switches:?}, user={user_started}, cmd={cmd}), got {ans:?}"
-                        );
-                    }
-                }
+    /// Answers with the tree PowerShell's parser recorded for a script (no paths in these), and
+    /// with a failed parse for any script not in the recording.
+    struct Recorded;
+
+    impl PsParser for Recorded {
+        fn parse(&self, script: &str) -> crate::assistant::readonly_shell::powershell::PsParseReply {
+            use crate::assistant::readonly_shell::powershell::PsParseReply;
+            static CORPUS: LazyLock<Value> = LazyLock::new(|| {
+                serde_json::from_str(include_str!("readonly_shell/powershell/fixtures/corpus.json")).unwrap()
+            });
+            match CORPUS["replies"].get(script) {
+                Some(reply) => PsParseReply::from_message(reply, "5.1"),
+                None => PsParseReply::err("parse error: not in the recording"),
             }
+        }
+    }
+
+    const PS_READ: &str = "Get-PSDrive -PSProvider FileSystem";
+    const PS_WRITE: &str = "Get-Process; Remove-Item x";
+    const PS_START: &str = "Start-Process notepad";
+
+    fn codex_ps(script: &str, switches: PolicySwitches, user_started: bool, proj: &Path, places: &Places) -> Vec<CodexApprovalAnswer> {
+        [json!(["pwsh", "-NoProfile", "-Command", script]), json!(format!("powershell.exe -NoProfile -Command \"{script}\""))]
+            .into_iter()
+            .map(|cmd| {
+                codex_assistant_approval_answer_in(
+                    "item/commandExecution/requestApproval",
+                    &json!({ "command": cmd, "itemId": "ps-1" }),
+                    switches,
+                    user_started,
+                    vec![proj.to_owned()],
+                    places.clone(),
+                    InstallRoot::None,
+                    Vec::new(),
+                    &Recorded,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_powershell_read_runs_unasked_and_anything_else_asks_for_claude_and_codex() {
+        let (_tmp, _home, proj, ctx) = setup();
+        let ro = PolicySwitches { auto_readonly_commands: true, act_on_own: false, full_mode: false };
+        let off = PolicySwitches { auto_readonly_commands: false, act_on_own: false, full_mode: false };
+        let claude = |script: &str, extra: Value, switches: PolicySwitches| {
+            let mut input = json!({ "command": script });
+            if let (Some(i), Some(e)) = (input.as_object_mut(), extra.as_object()) {
+                i.extend(e.clone());
+            }
+            assistant_claude_decision_with("PowerShell", &input, &ctx, switches, true, &Recorded)
+        };
+        assert!(matches!(claude(PS_READ, json!({}), ro), AssistantDecision::AllowReadonly(_)));
+        for script in [PS_WRITE, PS_START, "Get-Content ~/.ssh/id_rsa", "Get-Process | {"] {
+            assert!(matches!(claude(script, json!({}), ro), AssistantDecision::Ask(_)), "{script}");
+        }
+        assert!(matches!(claude(PS_READ, json!({}), off), AssistantDecision::Ask(_)));
+        assert_eq!(claude(PS_READ, json!({ "run_in_background": true }), ro), AssistantDecision::Ask("it runs in the background".into()));
+        assert_eq!(
+            claude(PS_READ, json!({ "dangerouslyDisableSandbox": true }), ro),
+            AssistantDecision::Ask("it asks to run outside the sandbox".into())
+        );
+        // Only Claude Code's own tool name is a PowerShell tool, as in TypeScript.
+        assert!(matches!(
+            assistant_claude_decision_with("powershell", &json!({ "command": PS_READ }), &ctx, ro, true, &Recorded),
+            AssistantDecision::Ask(_)
+        ));
+
+        for answer in codex_ps(PS_READ, ro, true, &proj, &ctx.places) {
+            assert!(matches!(answer, CodexApprovalAnswer::Accept { ref item_id, .. } if item_id.as_deref() == Some("ps-1")), "{answer:?}");
+        }
+        for script in [PS_WRITE, PS_START] {
+            for answer in codex_ps(script, ro, true, &proj, &ctx.places) {
+                assert!(matches!(answer, CodexApprovalAnswer::Card { .. }), "{script}: {answer:?}");
+            }
+        }
+        for answer in codex_ps(PS_READ, off, true, &proj, &ctx.places) {
+            assert!(matches!(answer, CodexApprovalAnswer::Card { .. }), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn acting_on_its_own_treats_a_powershell_command_as_a_bash_one() {
+        let (_tmp, _home, proj, ctx) = setup();
+        let full = PolicySwitches { auto_readonly_commands: true, act_on_own: true, full_mode: true };
+        let decide = |script: &str, user_started: bool| {
+            assistant_claude_decision_with("PowerShell", &json!({ "command": script }), &ctx, full, user_started, &Recorded)
+        };
+        // A read is still badged as a read.
+        assert!(matches!(decide(PS_READ, true), AssistantDecision::AllowReadonly(_)));
+        // Anything else runs in a turn the user started, as in TypeScript, unless it names a
+        // private folder or sends something out.
+        assert!(matches!(decide(PS_START, true), AssistantDecision::AllowActOnOwn(_)));
+        assert!(matches!(decide(PS_START, false), AssistantDecision::Ask(ref r) if r.contains("turns the user started")));
+        assert_eq!(decide("Get-Content ~/.ssh/id_rsa", true), AssistantDecision::Ask("the command names a private folder".into()));
+        assert!(matches!(decide("git push origin main", true), AssistantDecision::Ask(ref r) if r.contains("still needs the user")));
+        // Codex never acts on its own for a command: what is not a read is a card.
+        for answer in codex_ps(PS_START, full, true, &proj, &ctx.places) {
+            assert!(matches!(answer, CodexApprovalAnswer::Card { .. }), "{answer:?}");
         }
     }
 
@@ -942,7 +1044,7 @@ mod tests {
                 true,
                 vec![proj.clone()],
                 ctx_base.places.clone(),
-                InstallRoot::Discover, Vec::new(),
+                InstallRoot::Discover, Vec::new(), live_powershell_parser(),
             ),
             CodexApprovalAnswer::Card { .. }
         ));
@@ -968,7 +1070,7 @@ mod tests {
                 true,
                 vec![proj.clone()],
                 ctx_base.places.clone(),
-                InstallRoot::Path(discovered.clone()), Vec::new(),
+                InstallRoot::Path(discovered.clone()), Vec::new(), live_powershell_parser(),
             ),
             CodexApprovalAnswer::Accept { .. }
         ));
@@ -990,7 +1092,7 @@ mod tests {
                 true,
                 vec![proj.clone()],
                 ctx_base.places.clone(),
-                InstallRoot::Path(discovered), Vec::new(),
+                InstallRoot::Path(discovered), Vec::new(), live_powershell_parser(),
             ),
             CodexApprovalAnswer::Card { .. }
         ));
@@ -1021,7 +1123,7 @@ mod tests {
                 true,
                 vec![proj.clone()],
                 ctx_base.places.clone(),
-                InstallRoot::Path(ssh_inst), Vec::new(),
+                InstallRoot::Path(ssh_inst), Vec::new(), live_powershell_parser(),
             ),
             CodexApprovalAnswer::Card { .. }
         ));
@@ -1056,7 +1158,7 @@ mod tests {
                 true,
                 vec![proj],
                 overlap_places,
-                InstallRoot::Path(overlap_inst), Vec::new(),
+                InstallRoot::Path(overlap_inst), Vec::new(), live_powershell_parser(),
             ),
             CodexApprovalAnswer::Card { .. }
         ));

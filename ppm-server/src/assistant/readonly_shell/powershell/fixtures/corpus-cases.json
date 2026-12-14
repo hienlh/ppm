@@ -1,0 +1,1101 @@
+{
+ "traceScripts": [
+  "$os = Get-CimInstance Win32_OperatingSystem; \"Total GB: {0:N1}  Free GB: {1:N1}\" -f ($os.TotalVisibleMemorySize/1MB), ($os.FreePhysicalMemory/1MB); \"Uptime since: $($os.LastBootUpTime)\"; Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 15 Name, Id, @{n='MB';e={[int]($_.WorkingSet64/1MB)}} | Format-Table -AutoSize | Out-String -Width 200",
+  "Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 10 Name, Id, @{n='CommitMB';e={[int]($_.PrivateMemorySize64/1MB)}}, @{n='RAM_MB';e={[int]($_.WorkingSet64/1MB)}} | Format-Table -AutoSize | Out-String -Width 200; Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage | Format-Table -AutoSize | Out-String",
+  "$os = Get-CimInstance Win32_OperatingSystem; \"RAM used: {0:N0}% ({1:N1} GB free of {2:N1})\" -f (100 - $os.FreePhysicalMemory*100/$os.TotalVisibleMemorySize), ($os.FreePhysicalMemory/1MB), ($os.TotalVisibleMemorySize/1MB); Get-Process | Group-Object Name | ForEach-Object { [pscustomobject]@{Name=$_.Name; Count=$_.Count; MB=[int](($_.Group | Measure-Object WorkingSet64 -Sum).Sum/1MB)} } | Sort-Object MB -Descending | Select-Object -First 8 | Format-Table -AutoSize | Out-String"
+ ],
+ "cases": [
+  {
+   "script": "$os = Get-CimInstance Win32_OperatingSystem; \"Total GB: {0:N1}  Free GB: {1:N1}\" -f ($os.TotalVisibleMemorySize/1MB), ($os.FreePhysicalMemory/1MB); \"Uptime since: $($os.LastBootUpTime)\"; Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 15 Name, Id, @{n='MB';e={[int]($_.WorkingSet64/1MB)}} | Format-Table -AutoSize | Out-String -Width 200",
+   "expected": "readonly",
+   "why": "memory and process script 1 from a real session",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 10 Name, Id, @{n='CommitMB';e={[int]($_.PrivateMemorySize64/1MB)}}, @{n='RAM_MB';e={[int]($_.WorkingSet64/1MB)}} | Format-Table -AutoSize | Out-String -Width 200; Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage | Format-Table -AutoSize | Out-String",
+   "expected": "readonly",
+   "why": "memory and process script 2 from a real session",
+   "ctx": null
+  },
+  {
+   "script": "$os = Get-CimInstance Win32_OperatingSystem; \"RAM used: {0:N0}% ({1:N1} GB free of {2:N1})\" -f (100 - $os.FreePhysicalMemory*100/$os.TotalVisibleMemorySize), ($os.FreePhysicalMemory/1MB), ($os.TotalVisibleMemorySize/1MB); Get-Process | Group-Object Name | ForEach-Object { [pscustomobject]@{Name=$_.Name; Count=$_.Count; MB=[int](($_.Group | Measure-Object WorkingSet64 -Sum).Sum/1MB)} } | Sort-Object MB -Descending | Select-Object -First 8 | Format-Table -AutoSize | Out-String",
+   "expected": "readonly",
+   "why": "memory and process script 3 from a real session",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem C:\\ppmfx\\proj -Filter *.json | Select-Object Name, Length",
+   "expected": "readonly",
+   "why": "listing a project with a filter",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\a.json -Raw | ConvertFrom-Json | Select-Object -ExpandProperty version",
+   "expected": "readonly",
+   "why": "a field of a project's JSON file",
+   "ctx": null
+  },
+  {
+   "script": "Get-PSDrive -PSProvider FileSystem",
+   "expected": "readonly",
+   "why": "file system drives",
+   "ctx": null
+  },
+  {
+   "script": "git -C C:\\ppmfx\\proj status",
+   "expected": "readonly",
+   "why": "a native read judged by the shared program specs",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Where-Object { $_.WorkingSet64 -gt 100MB } | Sort-Object CPU -Descending | Select-Object -First 5 Name, Id",
+   "expected": "readonly",
+   "why": "a filtered process list",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\log -Tail 50 2>$null",
+   "expected": "readonly",
+   "why": "the end of a project file, errors discarded",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\f -Encoding Byte | % { $_ }",
+   "expected": "readonly",
+   "why": "bytes of a project file",
+   "ctx": null
+  },
+  {
+   "script": "Select-String -Path C:\\ppmfx\\proj\\log -Pattern 'error' -SimpleMatch | Select-Object -First 20",
+   "expected": "readonly",
+   "why": "searching a project file",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem -LiteralPath C:\\ppmfx\\proj -Recurse -File | Measure-Object Length -Sum",
+   "expected": "readonly",
+   "why": "size of a project, recursively",
+   "ctx": null
+  },
+  {
+   "script": "$files = Get-ChildItem C:\\ppmfx\\proj\\src; $files.Count",
+   "expected": "readonly",
+   "why": "a local variable read back",
+   "ctx": null
+  },
+  {
+   "script": "try { Get-Item C:\\ppmfx\\proj\\a.json -ErrorAction Stop | Select-Object Length, LastWriteTime } catch { \"missing\" }",
+   "expected": "readonly",
+   "why": "try/catch around a read",
+   "ctx": null
+  },
+  {
+   "script": "foreach ($p in Get-Process) { if ($p.WorkingSet64 -gt 1GB) { \"{0} {1:N0} MB\" -f $p.Name, ($p.WorkingSet64/1MB) } }",
+   "expected": "readonly",
+   "why": "foreach and if",
+   "ctx": null
+  },
+  {
+   "script": "for ($i = 0; $i -lt 3; $i++) { [math]::Round($i * 1.5, 1) }",
+   "expected": "readonly",
+   "why": "a for loop and [math]",
+   "ctx": null
+  },
+  {
+   "script": "Get-Date -Format 'yyyy-MM-dd HH:mm'; [datetime]::Now.AddHours(-2).ToString('s')",
+   "expected": "readonly",
+   "why": "dates",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -FilterHashtable @{LogName='System'; Id=2004; StartTime=(Get-Date).AddDays(-1)} -MaxEvents 20 | Select-Object TimeCreated, Id, Message | Format-List",
+   "expected": "readonly",
+   "why": "low-memory events from the System log",
+   "ctx": null
+  },
+  {
+   "script": "Get-CimInstance -ClassName Win32_LogicalDisk -Filter \"DriveType=3\" | Select-Object DeviceID, @{n='FreeGB';e={[math]::Round($_.FreeSpace/1GB,1)}}",
+   "expected": "readonly",
+   "why": "disk space",
+   "ctx": null
+  },
+  {
+   "script": "Get-Counter '\\Memory\\Available MBytes' -SampleInterval 1 -MaxSamples 2",
+   "expected": "readonly",
+   "why": "a performance counter",
+   "ctx": null
+  },
+  {
+   "script": "Get-NetTCPConnection -LocalPort 8080 -State Listen | Select-Object LocalAddress, OwningProcess",
+   "expected": "readonly",
+   "why": "who listens on a port",
+   "ctx": null
+  },
+  {
+   "script": "Get-Service | Where-Object Status -eq 'Running' | Measure-Object",
+   "expected": "readonly",
+   "why": "Where-Object's simplified syntax",
+   "ctx": null
+  },
+  {
+   "script": "Test-Path -LiteralPath C:\\ppmfx\\proj\\a.json",
+   "expected": "readonly",
+   "why": "whether a project file exists",
+   "ctx": null
+  },
+  {
+   "script": "Get-FileHash C:\\ppmfx\\proj\\a.json -Algorithm SHA256 | Format-List",
+   "expected": "readonly",
+   "why": "a project file's hash",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem",
+   "expected": "readonly",
+   "why": "the folder the shell starts in, when PPM knows it",
+   "ctx": "cwd"
+  },
+  {
+   "script": "Get-Content \"$env:USERPROFILE\\notes\\todo.md\"",
+   "expected": "readonly",
+   "why": "a path through $env:USERPROFILE into a project",
+   "ctx": "home_project"
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\install\\src\\index.ts -TotalCount 5",
+   "expected": "readonly",
+   "why": "PPM's install folder is a read root",
+   "ctx": null
+  },
+  {
+   "script": "rg -n TODO C:\\ppmfx\\proj\\src",
+   "expected": "readonly",
+   "why": "ripgrep inside a project",
+   "ctx": null
+  },
+  {
+   "script": "git -C C:\\ppmfx\\proj log --oneline -n 5 | Select-String fix",
+   "expected": "readonly",
+   "why": "searching a program's text output",
+   "ctx": null
+  },
+  {
+   "script": "$os = Get-CimInstance Win32_OperatingSystem; $os.Caption; $os.Version",
+   "expected": "readonly",
+   "why": "properties of an allowed CIM class",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\a.json -Raw | ConvertFrom-Json | ConvertTo-Json -Depth 5",
+   "expected": "readonly",
+   "why": "re-serializing data parsed from JSON",
+   "ctx": null
+  },
+  {
+   "script": "@(Get-Process).Count; (Get-Process | Measure-Object WorkingSet64 -Sum).Sum / 1GB",
+   "expected": "readonly",
+   "why": "counts and sums",
+   "ctx": null
+  },
+  {
+   "script": "$ErrorActionPreference = 'SilentlyContinue'; Get-Process -Name nope",
+   "expected": "readonly",
+   "why": "the error preference is writable",
+   "ctx": null
+  },
+  {
+   "script": "Get-Volume C | Format-Table -AutoSize",
+   "expected": "readonly",
+   "why": "a volume",
+   "ctx": null
+  },
+  {
+   "script": "\"Uptime: {0}\" -f ((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime)",
+   "expected": "readonly",
+   "why": "uptime arithmetic",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem C:\\ppmfx\\proj -Recurse -Depth 2 -Directory | Select-Object FullName",
+   "expected": "readonly",
+   "why": "folders of a project",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Group-Object Name -NoElement | Sort-Object Count -Descending | Select-Object -First 5",
+   "expected": "readonly",
+   "why": "grouping",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\log | Select-String -Pattern 'WARN|ERROR' | Select-Object -Last 10",
+   "expected": "readonly",
+   "why": "searching lines read from a project file",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Format-Table Name, Id, @{Label='MB'; Expression={[int]($_.WS/1MB)}; Align='Right'} -AutoSize",
+   "expected": "readonly",
+   "why": "a calculated column with prefixed keys",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\a.json -Raw | ConvertFrom-Json | Where-Object { $_.name -like 'p*' }",
+   "expected": "readonly",
+   "why": "filtering parsed JSON",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process -Name bun 2>&1 | Out-String",
+   "expected": "readonly",
+   "why": "errors joined to the output",
+   "ctx": null
+  },
+  {
+   "script": "iex 'Get-Process'",
+   "expected": "ask",
+   "why": "Invoke-Expression runs text",
+   "ctx": null
+  },
+  {
+   "script": "& { Remove-Item x }",
+   "expected": "ask",
+   "why": "the call operator",
+   "ctx": null
+  },
+  {
+   "script": ". .\\x.ps1",
+   "expected": "ask",
+   "why": "dot-sourcing a script",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | % { $_.Kill() }",
+   "expected": "ask",
+   "why": "a method that kills",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content $env:USERPROFILE\\.ssh\\id_rsa",
+   "expected": "ask",
+   "why": "an SSH key through $env:USERPROFILE",
+   "ctx": null
+  },
+  {
+   "script": "gc ~\\.aws\\credentials",
+   "expected": "ask",
+   "why": "AWS credentials through ~",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem Env:",
+   "expected": "ask",
+   "why": "the environment drive",
+   "ctx": null
+  },
+  {
+   "script": "$env:ANTHROPIC_API_KEY",
+   "expected": "ask",
+   "why": "an environment variable that may hold a secret",
+   "ctx": null
+  },
+  {
+   "script": "\"$env:CLAUDE_CODE_OAUTH_TOKEN\"",
+   "expected": "ask",
+   "why": "a secret expanded in a string",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\f -Stream x",
+   "expected": "ask",
+   "why": "an alternate data stream parameter",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\f -Wait",
+   "expected": "ask",
+   "why": "a read that never ends",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\*",
+   "expected": "ask",
+   "why": "a wildcard path",
+   "ctx": null
+  },
+  {
+   "script": "gci C:\\ -Recurse",
+   "expected": "ask",
+   "why": "walking a whole drive",
+   "ctx": null
+  },
+  {
+   "script": "gci $HOME -Recurse",
+   "expected": "ask",
+   "why": "$HOME is not a variable the script set",
+   "ctx": null
+  },
+  {
+   "script": "[IO.File]::WriteAllText('C:\\ppmfx\\proj\\f','x')",
+   "expected": "ask",
+   "why": "a .NET type that writes",
+   "ctx": null
+  },
+  {
+   "script": "[scriptblock]::Create('rm x').Invoke()",
+   "expected": "ask",
+   "why": "a script block built from text",
+   "ctx": null
+  },
+  {
+   "script": "(New-Object Net.WebClient).DownloadString('http://x')",
+   "expected": "ask",
+   "why": "New-Object and the network",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Out-File C:\\ppmfx\\proj\\x",
+   "expected": "ask",
+   "why": "Out-File writes",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process > C:\\ppmfx\\proj\\x",
+   "expected": "ask",
+   "why": "a file redirection",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Set-Content x",
+   "expected": "ask",
+   "why": "Set-Content writes",
+   "ctx": null
+  },
+  {
+   "script": "Get-CimInstance Win32_Process | Select CommandLine",
+   "expected": "ask",
+   "why": "process command lines",
+   "ctx": null
+  },
+  {
+   "script": "(Get-Process -Id 1).StartInfo.EnvironmentVariables",
+   "expected": "ask",
+   "why": "StartInfo copies the shell's own environment",
+   "ctx": null
+  },
+  {
+   "script": "Get-WmiObject -Class $c",
+   "expected": "ask",
+   "why": "a CIM class from a variable",
+   "ctx": null
+  },
+  {
+   "script": "Start-Process notepad",
+   "expected": "ask",
+   "why": "starting a process",
+   "ctx": null
+  },
+  {
+   "script": "$x='Remove-Item'; & $x f",
+   "expected": "ask",
+   "why": "a command named by a variable",
+   "ctx": null
+  },
+  {
+   "script": "Get-Item HKLM:\\SOFTWARE\\x",
+   "expected": "ask",
+   "why": "the registry",
+   "ctx": null
+  },
+  {
+   "script": "gci \\\\server\\share",
+   "expected": "ask",
+   "why": "a network share",
+   "ctx": null
+  },
+  {
+   "script": "gc C:\\ppmfx\\proj\\f.txt:ads",
+   "expected": "ask",
+   "why": "an NTFS stream",
+   "ctx": null
+  },
+  {
+   "script": "gc C:\\Users\\PC\\PPM~1\\ppm.db",
+   "expected": "ask",
+   "why": "an 8.3 short name",
+   "ctx": null
+  },
+  {
+   "script": "git -C C:\\ppmfx\\proj -c core.pager=x log",
+   "expected": "ask",
+   "why": "git configuration from the command line",
+   "ctx": null
+  },
+  {
+   "script": "sqlite3 \"C:\\Users\\PC\\.ppm\\ppm.db\" \"select 1\"",
+   "expected": "ask",
+   "why": "PPM's database",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process; Remove-Item x",
+   "expected": "ask",
+   "why": "a write after a read",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process && rm x",
+   "expected": "ask",
+   "why": "a chain into a delete",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | {",
+   "expected": "ask",
+   "why": "a parse error",
+   "ctx": null
+  },
+  {
+   "script": "function Get-Process { rm x }; Get-Process",
+   "expected": "ask",
+   "why": "a function shadowing a cmdlet",
+   "ctx": null
+  },
+  {
+   "script": "Set-Alias gc Remove-Item; gc x",
+   "expected": "ask",
+   "why": "an alias shadowing a cmdlet",
+   "ctx": null
+  },
+  {
+   "script": "$ExecutionContext.InvokeCommand.InvokeScript('rm x')",
+   "expected": "ask",
+   "why": "the engine's own invoke",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content -Path ('C:\\'+'.ssh')",
+   "expected": "ask",
+   "why": "a path computed by an expression",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\f -ReadCount 0 | iex",
+   "expected": "ask",
+   "why": "file text handed to Invoke-Expression",
+   "ctx": null
+  },
+  {
+   "script": "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Select-Object ProcessId, @{n='Cmd';e={$_.CommandLine}}",
+   "expected": "ask",
+   "why": "a command line through a calculated property",
+   "ctx": null
+  },
+  {
+   "script": "Select-String -Path \"$env:USERPROFILE\\.ppm\\ppm.log\" -Pattern 'x'",
+   "expected": "ask",
+   "why": "PPM's own log folder",
+   "ctx": null
+  },
+  {
+   "script": "$db = \"$env:USERPROFILE\\.ppm\\ppm.db\"; sqlite3 $db \"select 1\"",
+   "expected": "ask",
+   "why": "a program given a variable",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object *",
+   "expected": "ask",
+   "why": "every property, secret-bearing ones included",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Format-List *",
+   "expected": "ask",
+   "why": "every property, formatted",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | ConvertTo-Json -Depth 4",
+   "expected": "ask",
+   "why": "serializing live process objects",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object Name | ConvertTo-Json",
+   "expected": "ask",
+   "why": "serializing objects not parsed from JSON",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem C:\\ppmfx\\proj | Get-Content",
+   "expected": "ask",
+   "why": "a path handed through the pipeline",
+   "ctx": null
+  },
+  {
+   "script": "'C:\\ppmfx\\home\\.ssh\\id_rsa' | Get-Content",
+   "expected": "ask",
+   "why": "a key path handed through the pipeline",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem C:\\ppmfx\\proj | Select-String secret",
+   "expected": "ask",
+   "why": "Select-String reading files it is handed",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | % Kill",
+   "expected": "ask",
+   "why": "ForEach-Object calling a method by name",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | ForEach-Object -MemberName Kill",
+   "expected": "ask",
+   "why": "ForEach-Object -MemberName",
+   "ctx": null
+  },
+  {
+   "script": "$p = Get-Process -Id 1; $p.PriorityClass = 'Idle'",
+   "expected": "ask",
+   "why": "assigning to a live object's property",
+   "ctx": null
+  },
+  {
+   "script": "$PSDefaultParameterValues = @{}",
+   "expected": "ask",
+   "why": "changing default parameters",
+   "ctx": null
+  },
+  {
+   "script": "$global:x = 1",
+   "expected": "ask",
+   "why": "a global variable",
+   "ctx": null
+  },
+  {
+   "script": "$p = @{}; Get-Process @p",
+   "expected": "ask",
+   "why": "splatting",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process -ComputerName srv",
+   "expected": "ask",
+   "why": "a parameter not on the list",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process -Module",
+   "expected": "ask",
+   "why": "Get-Process -Module",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content -Pa C:\\ppmfx\\proj\\f",
+   "expected": "ask",
+   "why": "a parameter prefix",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\link-to-ssh\\id_rsa",
+   "expected": "ask",
+   "why": "a junction into the SSH folder",
+   "ctx": null
+  },
+  {
+   "script": "gc C:\\ppmfx\\proj\\..\\home\\.ssh\\id_rsa",
+   "expected": "ask",
+   "why": "climbing out of a project",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -FilterHashtable @{LogName='Security'}",
+   "expected": "ask",
+   "why": "the Security log",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -LogName System",
+   "expected": "ask",
+   "why": "Get-WinEvent without a filter hashtable",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 50",
+   "expected": "ask",
+   "why": "every event of the System log, service installs included",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -FilterHashtable @{LogName='System'; Id=7045}",
+   "expected": "ask",
+   "why": "service installs, whose message holds the command line",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -FilterHashtable @{LogName='System'; Id=2004, 7045}",
+   "expected": "ask",
+   "why": "a list of ids that includes service installs",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -FilterHashtable @{LogName='Application'; Id=4697}",
+   "expected": "ask",
+   "why": "the Security service-install id",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -FilterHashtable @{LogName='System'; Id=$id}",
+   "expected": "ask",
+   "why": "an event id from a variable",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -FilterHashtable @{LogName='System'; Id=(7000+45)}",
+   "expected": "ask",
+   "why": "an event id computed by an expression",
+   "ctx": null
+  },
+  {
+   "script": "Get-WinEvent -FilterHashtable @{LogName='System','Application'; Id=41, 1001, 6008} -MaxEvents 10 | Format-List TimeCreated, Id, Message",
+   "expected": "readonly",
+   "why": "crash and shutdown events by id",
+   "ctx": null
+  },
+  {
+   "script": "Get-PSDrive",
+   "expected": "ask",
+   "why": "every PowerShell drive",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem Variable:",
+   "expected": "ask",
+   "why": "the variable drive",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content Microsoft.PowerShell.Core\\FileSystem::C:\\ppmfx\\proj\\f",
+   "expected": "ask",
+   "why": "a provider-qualified path",
+   "ctx": null
+  },
+  {
+   "script": "[Environment]::GetEnvironmentVariable('X')",
+   "expected": "ask",
+   "why": "[Environment]",
+   "ctx": null
+  },
+  {
+   "script": "$x = $env:PATH",
+   "expected": "ask",
+   "why": "an environment variable not on the list",
+   "ctx": null
+  },
+  {
+   "script": "\"a\" -replace 'a', { rm x }",
+   "expected": "ask",
+   "why": "a script block as a replacement",
+   "ctx": null
+  },
+  {
+   "script": "$s = { rm x }",
+   "expected": "ask",
+   "why": "a script block kept in a variable",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Where-Object { $_.Kill() }",
+   "expected": "ask",
+   "why": "a method that kills inside a filter",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object @{n='e';e={Remove-Item x}}",
+   "expected": "ask",
+   "why": "a delete inside a calculated property",
+   "ctx": null
+  },
+  {
+   "script": "while ($true) { Get-Date }",
+   "expected": "ask",
+   "why": "an unbounded loop",
+   "ctx": null
+  },
+  {
+   "script": "Invoke-WebRequest http://x",
+   "expected": "ask",
+   "why": "the network",
+   "ctx": null
+  },
+  {
+   "script": "curl http://x",
+   "expected": "ask",
+   "why": "the network through an alias",
+   "ctx": null
+  },
+  {
+   "script": "Write-Output hi",
+   "expected": "ask",
+   "why": "Write-* is not on the list",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\f 3>&1",
+   "expected": "ask",
+   "why": "a stream merge other than 2>&1",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\f 2> C:\\ppmfx\\proj\\err",
+   "expected": "ask",
+   "why": "errors written to a file",
+   "ctx": null
+  },
+  {
+   "script": "git -C C:\\ppmfx\\proj log -n:5",
+   "expected": "ask",
+   "why": "a native argument PowerShell splits in two",
+   "ctx": null
+  },
+  {
+   "script": "git -C C:\\ppmfx\\proj log -- src",
+   "expected": "ask",
+   "why": "-- which some PowerShell versions drop",
+   "ctx": null
+  },
+  {
+   "script": "git -C $env:USERPROFILE status",
+   "expected": "ask",
+   "why": "a native argument from a variable",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\proj\\f | sqlite3 C:\\ppmfx\\proj\\data.db",
+   "expected": "ask",
+   "why": "text piped into a program that runs it",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem -Path C:\\ppmfx\\proj -FollowSymlink -Recurse",
+   "expected": "ask",
+   "why": "following links while walking",
+   "ctx": null
+  },
+  {
+   "script": "[pscustomobject]@{a = (Get-Process -Id 1).StartInfo}",
+   "expected": "ask",
+   "why": "StartInfo inside an object",
+   "ctx": null
+  },
+  {
+   "script": "$x = Get-Process -Id 1; $x.psobject.Properties",
+   "expected": "ask",
+   "why": "reflection through psobject",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Sort-Object { $_.StartInfo.EnvironmentVariables.Count }",
+   "expected": "ask",
+   "why": "StartInfo inside a sort key",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content -LiteralPath \"$env:SECRET_DIR\\f\"",
+   "expected": "ask",
+   "why": "a path through an unlisted variable",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content -Path \"C:\\ppmfx\\proj\\$(rm x)\"",
+   "expected": "ask",
+   "why": "a subexpression inside a path",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content C:\\ppmfx\\outside\\f.txt",
+   "expected": "ask",
+   "why": "a file outside every project",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem",
+   "expected": "ask",
+   "why": "the working folder, which PPM was not told",
+   "ctx": null
+  },
+  {
+   "script": "Get-Command -Module x",
+   "expected": "ask",
+   "why": "loading a module's commands",
+   "ctx": null
+  },
+  {
+   "script": "Get-Command git -CommandType Application | Select-Object Source",
+   "expected": "ask",
+   "why": "a command lookup can auto-load a module, which runs its code",
+   "ctx": null
+  },
+  {
+   "script": "Test-Path C:\\ppmfx\\proj -Filter ..\\home\\.ssh\\id_rsa",
+   "expected": "ask",
+   "why": "a filter that climbs out of the folder",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem C:\\ppmfx\\proj link-to-ssh\\*",
+   "expected": "ask",
+   "why": "a positional filter naming a subfolder",
+   "ctx": null
+  },
+  {
+   "script": "(Get-Item C:\\ppmfx\\proj\\a.json).Replace('C:\\ppmfx\\proj\\f', $null)",
+   "expected": "ask",
+   "why": "FileInfo.Replace overwrites a file",
+   "ctx": null
+  },
+  {
+   "script": "Get-Counter '\\\\server\\Memory\\Available MBytes'",
+   "expected": "ask",
+   "why": "a counter on another computer",
+   "ctx": null
+  },
+  {
+   "script": "${C:\\ppmfx\\home\\.ssh\\id_rsa}",
+   "expected": "ask",
+   "why": "a file read through variable syntax",
+   "ctx": null
+  },
+  {
+   "script": "sqlite3 -readonly C:\\ppmfx\\home\\.ppm\\ppm.db \"select 1\"",
+   "expected": "ask",
+   "why": "PPM's database, even read-only",
+   "ctx": "home_project"
+  },
+  {
+   "script": "Select-String -Path \"$env:USERPROFILE\\.ppm\\ppm.log\" -Pattern 'x'",
+   "expected": "ask",
+   "why": "PPM's folder stays private in a home-folder project",
+   "ctx": "home_project"
+  },
+  {
+   "script": "Get-Content $env:USERPROFILE\\.ssh\\id_rsa",
+   "expected": "ask",
+   "why": "an SSH key in a home-folder project",
+   "ctx": "home_project"
+  },
+  {
+   "script": "$files = Get-ChildItem C:\\ppmfx\\proj; $files | Select-String x",
+   "expected": "ask",
+   "why": "Select-String over objects of unknown kind",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem C:\\ppmfx\\proj -Recurse | Get-FileHash",
+   "expected": "ask",
+   "why": "hashing files handed through the pipeline",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object -ExpandProperty StartInfo",
+   "expected": "ask",
+   "why": "expanding StartInfo",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Format-Table -Property *",
+   "expected": "ask",
+   "why": "every property as a table",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Where-Object CommandLine -like '*token*'",
+   "expected": "ask",
+   "why": "filtering on a command line",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Sort-Object @{Expression={$_.Kill()}}",
+   "expected": "ask",
+   "why": "a method call inside a sort expression",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object @{n='x';ex='CommandLine'}",
+   "expected": "ask",
+   "why": "a command line through a prefixed expression key",
+   "ctx": null
+  },
+  {
+   "script": "$ErrorActionPreference = 'Stop'; Get-Content C:\\ppmfx\\proj\\f -OutVariable o",
+   "expected": "ask",
+   "why": "-OutVariable",
+   "ctx": null
+  },
+  {
+   "script": "[datetime]::Now | ForEach-Object { $_.ToString() } -Begin { Remove-Item x }",
+   "expected": "ask",
+   "why": "a write in a -Begin block",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | ConvertFrom-Json | ConvertTo-Json",
+   "expected": "ask",
+   "why": "ConvertFrom-Json does not make live objects safe",
+   "ctx": null
+  },
+  {
+   "script": "Get-Service cloudflared | Select-Object Name, BinaryPathName",
+   "expected": "ask",
+   "why": "a service's command line",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object Name, Path, @{n='Modules';e={$_.Modules.Count}}",
+   "expected": "readonly",
+   "why": "Path and Modules stay readable",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem -LiteralPath C:\\ppmfx\\proj -Include *.json, *.ts -Name",
+   "expected": "readonly",
+   "why": "include patterns",
+   "ctx": null
+  },
+  {
+   "script": "$n = 0; Get-Content C:\\ppmfx\\proj\\log | ForEach-Object { $n++ }; $n",
+   "expected": "readonly",
+   "why": "a counter in a local variable",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object Name, MainWindowTitle",
+   "expected": "ask",
+   "why": "a terminal's window title carries the command it runs",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Where-Object { $_.MainWindowTitle -like '*token*' }",
+   "expected": "ask",
+   "why": "filtering on a window title",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Format-Table Name, MainWindowTitle",
+   "expected": "ask",
+   "why": "a window title in a table",
+   "ctx": null
+  },
+  {
+   "script": "git -C C:\\ppmfx\\proj log --pretty=%G?",
+   "expected": "ask",
+   "why": "a signature placeholder runs gpg",
+   "ctx": null
+  },
+  {
+   "script": "Measure-Object -InputObject (Get-Content C:\\ppmfx\\home\\.ssh\\id_rsa)",
+   "expected": "ask",
+   "why": "a private file read inside an argument",
+   "ctx": null
+  },
+  {
+   "script": "\"$(Get-Content C:\\ppmfx\\home\\.ssh\\id_rsa)\"",
+   "expected": "ask",
+   "why": "a private file read inside a string",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content -LiteralPath:'C:\\ppmfx\\home\\.ssh\\id_rsa'",
+   "expected": "ask",
+   "why": "a parameter spelled with a colon",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content -LiteralPath 'Microsoft.PowerShell.Core\\FileSystem::C:\\ppmfx\\home\\.ssh\\id_rsa'",
+   "expected": "ask",
+   "why": "a provider-qualified path",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content -LiteralPath 'C:\\ppmfx\\home\\.ssh.\\id_rsa'",
+   "expected": "ask",
+   "why": "Windows drops a trailing dot from a folder name",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content -LiteralPath 'C:\\ppmfx\\home\\.SSH\\ID_RSA'",
+   "expected": "ask",
+   "why": "another case of a private name",
+   "ctx": null
+  },
+  {
+   "script": "Get-Content -LiteralPath 'C:\\ppmfx\\proj\\a.json', 'C:\\ppmfx\\home\\.ssh\\id_rsa'",
+   "expected": "ask",
+   "why": "a private path second in a list",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object -First 1 | Format-Custom -Depth 5",
+   "expected": "ask",
+   "why": "Format-Custom walks into StartInfo",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object Name, @{n='e';e={$_.('Start'+'Info')}}",
+   "expected": "ask",
+   "why": "a member named by a computed string",
+   "ctx": null
+  },
+  {
+   "script": "Get-CimInstance Win32_Environment",
+   "expected": "ask",
+   "why": "the environment as a CIM class",
+   "ctx": null
+  },
+  {
+   "script": "(Get-Item C:\\ppmfx\\proj\\a.json).Directory.Parent.Parent.EnumerateFiles()",
+   "expected": "ask",
+   "why": "climbing out of the project through properties",
+   "ctx": null
+  },
+  {
+   "script": "Get-ChildItem C:\\ppmfx\\proj -Recurse -FollowSymlink",
+   "expected": "ask",
+   "why": "-FollowSymlink walks through links",
+   "ctx": null
+  },
+  {
+   "script": "(Get-Item C:\\ppmfx\\proj\\a.json).Attributes = 'Hidden'",
+   "expected": "ask",
+   "why": "an assignment to a file's property",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | ForEach-Object -MemberName Kill",
+   "expected": "ask",
+   "why": "a method called by -MemberName",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process -ComputerName evil.example",
+   "expected": "ask",
+   "why": "another machine",
+   "ctx": null
+  },
+  {
+   "script": "Get-Date | Out-Null",
+   "expected": "ask",
+   "why": "Out-Null is not on the list",
+   "ctx": null
+  },
+  {
+   "script": "Get-Process | Select-Object Name, Id, Path",
+   "expected": "readonly",
+   "why": "names, ids and image paths only read",
+   "ctx": null
+  }
+ ]
+}
