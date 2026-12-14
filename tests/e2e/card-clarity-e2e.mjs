@@ -148,28 +148,33 @@ async function screenshots({ cardId, sent, offered, manager }) {
       const ctx = await browser.newContext({ serviceWorkers: "block", viewport, isMobile: mobile, hasTouch: mobile, deviceScaleFactor: mobile ? 3 : 1 });
       await seed(ctx);
       const pg = await ctx.newPage();
-      // The manager chat's own card: the second press open on the choice that cannot be undone.
-      await pg.goto(`${base}/project/alpha/chat/claude/${manager}`);
-      const choice = pg.locator(`[data-card-choice="back"]:visible`).first();
-      await choice.waitFor({ timeout: 45000 });
-      const box = await pg.locator(`[data-card-choice="wait"]:visible`).first().boundingBox();
-      console.log(`${name}: a choice button is ${box?.height}px tall`);
-      await choice.scrollIntoViewIfNeeded();
-      await pg.screenshot({ path: join(out, `card-clarity-${name}-manager-card.png`) });
-      if (mobile) await choice.tap(); else await choice.click();
-      const confirm = pg.locator("[data-card-confirm]:visible").first();
-      await confirm.waitFor({ timeout: 10000 });
-      await confirm.scrollIntoViewIfNeeded();
-      const yes = await confirm.getByRole("button", { name: "Yes, do it" }).boundingBox();
-      console.log(`${name}: "Yes, do it" is ${yes?.height}px tall`);
-      await pg.screenshot({ path: join(out, `card-clarity-${name}-manager-confirm.png`) });
-      await confirm.getByRole("button", { name: "Cancel" }).click();
-      // The Assistant's decision set: the tile's warning, then Send asks again.
-      await pg.goto(`${base}/project/alpha/assistant`);
-      const set = pg.locator("[data-assistant-body]:visible").first().locator(`[data-decision-card="${cardId}"]`).first();
-      await set.waitFor({ timeout: 45000 });
-      await set.scrollIntoViewIfNeeded();
-      await pg.screenshot({ path: join(out, `card-clarity-${name}-assistant-set.png`) });
+      // The card where PPM shows decisions, the set of decisions: in the manager chat (above its composer) and in the
+      // Assistant. The tile that cannot be undone warns; Send asks again with what it does, and is not answered here.
+      for (const [where, url] of [["manager", `${base}/project/alpha/chat/claude/${manager}`], ["assistant", `${base}/project/alpha/assistant`]]) {
+        await pg.goto(url);
+        const set = pg.locator(`[data-decision-card="${cardId}"]:visible`).first();
+        await set.waitFor({ timeout: 45000 }).catch(async (e) => {
+          await pg.screenshot({ path: join(out, `card-clarity-${name}-${where}-missing.png`) });
+          throw e;
+        });
+        await set.scrollIntoViewIfNeeded();
+        const warn = set.locator("[data-irreversible]").first();
+        assert.ok(await warn.isVisible(), "the irreversible tile warns");
+        await pg.screenshot({ path: join(out, `card-clarity-${name}-${where}-set.png`) });
+        const tile = set.getByText("Restore 1.4", { exact: true }).first();
+        if (mobile) await tile.tap(); else await tile.click();
+        const send = pg.getByRole("button", { name: /^Send this/ }).first();
+        if (mobile) await send.tap(); else await send.click();
+        const ask = pg.locator("[data-decision-confirm]:visible").first();
+        await ask.waitFor({ timeout: 15000 });
+        await ask.scrollIntoViewIfNeeded();
+        assert.match(await ask.textContent(), /This cannot be undone\. “Restore 1\.4”/);
+        const yes = await ask.getByRole("button", { name: "Yes, do it" }).boundingBox();
+        console.log(`${name} ${where}: "Yes, do it" is ${yes?.height}px tall`);
+        await pg.screenshot({ path: join(out, `card-clarity-${name}-${where}-confirm.png`) });
+        const now = ((await call("GET", "/api/assistant/cards"))[1]?.data?.cards ?? []).find((c) => c.id === cardId);
+        assert.equal(now.status, "open", "asking again answered nothing");
+      }
       await ctx.close();
     }
   } finally {
