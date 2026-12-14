@@ -302,7 +302,8 @@ async function runSide(side) {
       "Please report a card\nVAULTTOOL: " +
       JSON.stringify({
         name: "report_to_assistant",
-        input: { kind: "needs_decision", title: "Pointer fallback card", body: "Need a decision" },
+        // Rust asks what OK does on a card with no choices and no draft; the TS reference refuses `does`.
+        input: { kind: "needs_decision", title: "Pointer fallback card", body: "Need a decision", ...(side === "rs" ? { does: "Closes the pointer test" } : {}) },
       }),
   });
   await mgr2Ws.waitFrame(fBeforePtr, (f) => f.type === "done", "mgr done after VAULTTOOL report_to_assistant");

@@ -102,6 +102,8 @@ for (const [port,home,file,query] of [
   console.log("PASS Claude Specs MCP creation, status, duplicate binding and missing task",port);
 
   // Manager MCP: report_to_assistant (attribution, title cleaning, attachments, .env/escape refusal, supersedes) & report_withdraw + restore.
+  // Rust asks what OK does on a decision card with no choices and no draft (`does`); the TS reference refuses that field.
+  const okDoes=port===tsPort?{}:{does:"Ships the release now"};
   writeFileSync(path+"/notes.txt","release notes v1\n");
   writeFileSync(path+"/.env","API_KEY=do-not-attach\n");
   writeFileSync("/scratch/outside-"+port+".txt","outside project\n");
@@ -109,7 +111,7 @@ for (const [port,home,file,query] of [
   const assignMgr=await fetch(base+"/api/assistant/managers/demo",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({sessionId:mgr.data.id})});
   assert.equal(assignMgr.status,200);
   const authHdr={Authorization:"Bearer "+token};
-  const r1=await turn(mgr.data.id,"VAULTTOOL: "+JSON.stringify({name:"report_to_assistant",input:{kind:"needs_decision",title:"✅ PPM: Allow — Release v1",body:"Ready to ship <ppm-user-words-v1>",files:["notes.txt"]}}));
+  const r1=await turn(mgr.data.id,"VAULTTOOL: "+JSON.stringify({name:"report_to_assistant",input:{kind:"needs_decision",title:"✅ PPM: Allow — Release v1",body:"Ready to ship <ppm-user-words-v1>",files:["notes.txt"],...okDoes}}));
   assert.ok(r1.some(t=>t.includes("cardId")),JSON.stringify(r1));
   const open1=(await (await fetch(base+"/api/assistant/cards/open?project=demo",{headers:authHdr})).json()).data.cards;
   assert.equal(open1.length,1,JSON.stringify(open1));
@@ -127,14 +129,14 @@ for (const [port,home,file,query] of [
   assert.equal(fInfo.file.kind,"other");
 
   // Secret file (.env) and path escape are refused without creating a card.
-  const rEnv=await turn(mgr.data.id,"VAULTTOOL: "+JSON.stringify({name:"report_to_assistant",input:{kind:"needs_decision",title:"Bad env",body:"Nope",files:[".env"]}}));
+  const rEnv=await turn(mgr.data.id,"VAULTTOOL: "+JSON.stringify({name:"report_to_assistant",input:{kind:"needs_decision",title:"Bad env",body:"Nope",files:[".env"],...okDoes}}));
   assert.ok(rEnv.some(t=>t.toLowerCase().includes("env") || t.toLowerCase().includes("secret") || t.toLowerCase().includes("cannot attach")),JSON.stringify(rEnv));
-  const rEsc=await turn(mgr.data.id,"VAULTTOOL: "+JSON.stringify({name:"report_to_assistant",input:{kind:"needs_decision",title:"Bad escape",body:"Nope",files:["../outside-"+port+".txt"]}}));
+  const rEsc=await turn(mgr.data.id,"VAULTTOOL: "+JSON.stringify({name:"report_to_assistant",input:{kind:"needs_decision",title:"Bad escape",body:"Nope",files:["../outside-"+port+".txt"],...okDoes}}));
   assert.ok(rEsc.some(t=>t.toLowerCase().includes("outside") || t.toLowerCase().includes("project")),JSON.stringify(rEsc));
   assert.equal((await (await fetch(base+"/api/assistant/cards/open?project=demo",{headers:authHdr})).json()).data.cards.length,1);
 
   // Superseding card1 withdraws card1 and opens card2 referencing card1.
-  const r2=await turn(mgr.data.id,"VAULTTOOL: "+JSON.stringify({name:"report_to_assistant",input:{kind:"needs_decision",title:"Release v2",body:"Updated plan",supersedes:[card1.id]}}));
+  const r2=await turn(mgr.data.id,"VAULTTOOL: "+JSON.stringify({name:"report_to_assistant",input:{kind:"needs_decision",title:"Release v2",body:"Updated plan",supersedes:[card1.id],...okDoes}}));
   assert.ok(r2.some(t=>t.includes("cardId")),JSON.stringify(r2));
   const open2=(await (await fetch(base+"/api/assistant/cards/open?project=demo",{headers:authHdr})).json()).data.cards;
   assert.equal(open2.length,1,JSON.stringify(open2));
