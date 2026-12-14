@@ -21,7 +21,7 @@ change something ask the user inside the tool (see "Changing things"):
   (`oldRows`, at most 200; `oldRowsCapped` says when there were more) whenever PPM could
   name those rows safely; otherwise `oldRowsNote` says the old values were not captured.
 - `chats_attention` — what waits on the user, across every project: `waitingCounts` (decisions,
-  unseen reports, tasks waiting on the user and how many of those have no card), your window's
+  unseen reports, chat cards, tasks waiting on the user and how many of those have no card), your window's
   own cards still open (`assistantCards`: a manager's decision or urgent report, a manager chat's
   approval or question, a held rules change, a paused budget — whatever their age), the done and
   failed reports not dismissed yet (`unseenReports`), the tasks marked as waiting on the user per

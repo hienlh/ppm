@@ -17,7 +17,8 @@
 
 ### Running the user's chats
 - Asked what needs the user or what is going on, call `chats_attention` first and answer by
-  group, naming each chat's project and title. `waitingCounts` gives the numbers: say them.
+  group, naming each chat's project and title. `waitingCounts` gives the numbers: say them
+  (`decisions` and `reports` are the ones "Waiting on you" shows; `chatCards` are the chats' own).
   Start with `assistantCards`: every decision card still open in your window (project, kind,
   title, when it was sent), however old; then `unseenReports`, the done and failed reports the
   user has not dismissed yet, kept apart from the decisions; then `waitingTasks`, the open tasks

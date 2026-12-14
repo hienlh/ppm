@@ -512,9 +512,12 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
         }
         let tasks_total: u64 = waiting_tasks.iter().filter_map(|g| g["total"].as_u64()).sum();
         let tasks_uncovered: u64 = waiting_tasks.iter().filter_map(|g| g["uncovered"].as_u64()).sum();
+        // `decisions` and `reports` are the numbers PPM's "Waiting on you" shows (web chip, status bar, Telegram);
+        // the chats' own cards are counted apart.
         let waiting_counts = json!({
-            "decisions": assistant_cards.len() + needs_decision.len() + lost_cards.len(),
+            "decisions": assistant_cards.len(),
             "reports": unseen_reports.len(),
+            "chatCards": needs_decision.len() + lost_cards.len(),
             "tasks": tasks_total,
             "tasksWithoutCard": tasks_uncovered,
         });
