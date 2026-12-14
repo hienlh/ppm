@@ -6,6 +6,9 @@ pub mod approval_cards;
 pub mod approval_format;
 mod approval_golden;
 pub mod backend;
+mod unread_reports;
+#[cfg(test)]
+mod unread_reports_tests;
 pub mod binding;
 pub mod bots;
 pub mod bridge;

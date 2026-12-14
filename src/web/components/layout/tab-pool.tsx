@@ -30,6 +30,7 @@ export { registerPanelSlot } from "./tab-pool-registry";
 // Lazy tab components (single source of truth for all tab types)
 // ---------------------------------------------------------------------------
 export const TAB_COMPONENTS: Record<TabType, PreloadableComponent<{ metadata?: Record<string, unknown>; tabId?: string }>> = {
+  waiting: lazyWithPreload(() => import("@/components/assistant/waiting/waiting-window").then((m) => ({ default: m.WaitingWindow }))),
   terminal: lazyWithPreload(() => import("@/components/terminal/terminal-tab").then((m) => ({ default: m.TerminalTab }))),
   chat: lazyWithPreload(() => import("@/components/chat/chat-tab").then((m) => ({ default: m.ChatTab }))),
   editor: lazyWithPreload(() => import("@/components/editor/code-editor").then((m) => ({ default: m.CodeEditor }))),

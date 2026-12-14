@@ -70,6 +70,7 @@ const MAX_REFUSALS: usize = 1000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    Report { project: Option<String>, page: usize, dismiss: Option<String> },
     Switch { session_id: String },
     Quiet { on: bool },
     Backlog { pending_id: String, run: bool },
@@ -1177,6 +1178,10 @@ impl Inbound {
     }
 
     async fn run_command(self: &Arc<Self>, chat: &str, update_id: i64, cmd: &commands::Parsed) {
+        if cmd.name == "reports" {
+            self.show_reports(chat, (!cmd.args.is_empty()).then_some(cmd.args.as_str()), 0);
+            return;
+        }
         let reply = |html: String, markup: Option<Value>| self.reply(chat, html, markup);
         let switch = |session: &str| self.deps.codes.mint(chat, &format!("switch:{chat}:{update_id}"), Action::Switch { session_id: session.into() });
         let quiet = |on: bool| self.deps.codes.mint(chat, &format!("quiet:{chat}:{update_id}"), Action::Quiet { on });
@@ -1424,6 +1429,14 @@ impl Inbound {
         }
     }
 
+    fn show_reports(&self, chat: &str, project: Option<&str>, page: usize) {
+        let group = format!("reports:{chat}:{}", uuid::Uuid::new_v4());
+        match super::unread_reports::draw(self.deps.backend.as_ref(), project, page, |action| self.mint(chat, &group, action)) {
+            Ok((html, markup)) => self.reply(chat, html, Some(markup)),
+            Err(_) => self.reply(chat, "Could not load reports. Try /reports again.".into(), None),
+        }
+    }
+
     async fn press_action(self: &Arc<Self>, chat: &str, cq: &Value) {
         let client = &self.deps.client;
         let id = cq["id"].as_str().unwrap_or_default();
@@ -1435,6 +1448,19 @@ impl Inbound {
             let _ = client.answer_callback_query(id, Some("This button is no longer valid.")).await;
             return;
         };
+        if let Action::Report { project, page, dismiss } = &action {
+            if let Some(card) = dismiss {
+                if self.deps.backend.dismiss_report(card).await.is_err() {
+                    let _ = client.answer_callback_query(id, Some("Report changed or could not be dismissed. Refresh with /reports.")).await;
+                    return;
+                }
+            }
+            self.drop_group(&group);
+            if let Some(message_id) = cq["message"]["message_id"].as_i64() { self.remove_buttons(chat, message_id); }
+            let _ = client.answer_callback_query(id, Some(if dismiss.is_some() { "Report dismissed" } else { "Reports" })).await;
+            self.show_reports(chat, project.as_deref(), *page);
+            return;
+        }
         // A voice card's own buttons: the voice drops the group itself, and edits the card instead of stripping it.
         if let Action::Voice { id: voice_id, send } = &action {
             let toast = self.voice.press(self, chat, voice_id, *send, &group).await;
@@ -1540,7 +1566,7 @@ impl Inbound {
             self.remove_buttons(chat, message_id);
         }
         match action {
-            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) | Action::Team(_) | Action::Suggestion(_) => {}
+            Action::Report { .. } | Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) | Action::Team(_) | Action::Suggestion(_) => {}
             Action::VoiceEnable => {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
@@ -1659,6 +1685,7 @@ pub mod tests {
 
     #[derive(Default)]
     pub struct FakeBackend {
+        pub reports: Mutex<Vec<Value>>,
         pub connected: Mutex<Vec<String>>,
         pub allowed_user: Mutex<Option<i64>>,
         pub bound: Mutex<Option<Bound>>,
@@ -1668,6 +1695,18 @@ pub mod tests {
         pub chats: Mutex<Vec<String>>,
     }
     impl Backend for FakeBackend {
+        fn unread_reports(&self, project: Option<&str>) -> Result<Vec<Value>, String> {
+            Ok(self.reports.lock().unwrap().iter().filter(|c| c["status"] == "open" && crate::assistant::cards::is_report_kind(c["kind"].as_str().unwrap_or_default()) && project.is_none_or(|p| c["projectName"] == p)).cloned().collect())
+        }
+        fn waiting_base(&self) -> Option<String> { Some("https://ppm.example.test".into()) }
+        fn dismiss_report(&self, id: &str) -> BoxFut<Result<(), String>> {
+            let mut rows = self.reports.lock().unwrap();
+            let result = match rows.iter_mut().find(|c| c["id"] == id && c["status"] == "open" && crate::assistant::cards::is_report_kind(c["kind"].as_str().unwrap_or_default())) {
+                Some(card) => { card["status"] = json!("dismissed"); Ok(()) },
+                None => Err("Not an unread report".into()),
+            };
+            Box::pin(async move { result })
+        }
         fn connect(&self, _token: &str, message: &Value) -> BoxFut<bool> {
             let hit = message["text"].as_str().is_some_and(|t| t.starts_with("/start LINK"));
             if hit {

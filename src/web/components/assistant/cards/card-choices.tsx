@@ -16,8 +16,10 @@ import { cn } from "@/lib/utils";
 import { escapeHiddenCharacters } from "../../../../shared/reveal-hidden-characters";
 import type { CardOption } from "../../../../shared/assistant-cards";
 import { CardConfirmPress } from "./card-confirm-press";
+import { TEXT_BUTTON } from "@/lib/control-size";
 
-export function CardChoices({ options, pressable, chosenId, disabled, onChoose }: {
+export function CardChoices({ options, pressable, chosenId, disabled, onChoose, compact = false }: {
+  compact?: boolean;
   options: readonly CardOption[];
   /** The card waits and its whole decision is shown: each choice is a button. */
   pressable: boolean;
@@ -30,12 +32,27 @@ export function CardChoices({ options, pressable, chosenId, disabled, onChoose }
 }) {
   const [confirming, setConfirming] = useState<string | null>(null);
   const asking = options.find((o) => o.id === confirming && o.irreversible);
+  if (compact) return <div className="space-y-3" data-card-choices="">
+    {options.filter(o => o.description || o.irreversible).map(o => <p key={o.id} className="text-xs text-text-secondary">
+      <span className="font-medium">{escapeHiddenCharacters(o.label)}: </span>{escapeHiddenCharacters(o.description ?? "")}
+      {o.irreversible && <span className="text-error-ink"> Cannot be undone: asks again.</span>}
+    </p>)}
+    <div role="group" aria-label="Choices" className="flex flex-wrap gap-2">
+      {options.map((o, i) => <button key={o.id} type="button" disabled={!pressable || disabled}
+        title={escapeHiddenCharacters(o.label)} data-card-choice={o.id} data-irreversible={o.irreversible ? "" : undefined}
+        aria-pressed={chosenId !== undefined ? chosenId === o.id : undefined}
+        className={cn(TEXT_BUTTON, "max-w-full truncate disabled:opacity-50", o.irreversible ? "border border-error/40 text-error-ink" : i === 0 ? "bg-primary text-primary-foreground" : "border border-border bg-panel-2 text-text")}
+        onClick={() => o.irreversible ? setConfirming(o.id) : onChoose(o.id, false)}>{escapeHiddenCharacters(o.label)}</button>)}
+    </div>
+    {asking && pressable && <CardConfirmPress label={asking.label} does={asking.description} disabled={disabled}
+      onConfirm={() => { setConfirming(null); onChoose(asking.id, true); }} onCancel={() => setConfirming(null)} />}
+  </div>;
   return (
     <div className="space-y-1.5" data-card-choices="">
-      <p className="text-[11px] font-medium uppercase tracking-wide text-text-subtle">
+      {!compact && <p className="text-[11px] font-medium uppercase tracking-wide text-text-subtle">
         {pressable ? "Choose one" : "Choices"}
-      </p>
-      <div role="group" aria-label="Choices" className="flex flex-col gap-1.5">
+      </p>}
+      <div role="group" aria-label="Choices" className={compact ? "flex flex-wrap gap-2" : "flex flex-col gap-1.5"}>
         {options.map((o, i) => {
           const chosen = o.id === chosenId;
           return (
@@ -53,6 +70,8 @@ export function CardChoices({ options, pressable, chosenId, disabled, onChoose }
                     ? "border-error/50 bg-error/5 can-hover:enabled:hover:bg-error/10"
                     : "border-border bg-surface can-hover:enabled:hover:border-accent-wash-border can-hover:enabled:hover:bg-panel-2",
                 !pressable && !chosen && "opacity-80",
+                compact && !o.description && !o.irreversible && "!h-7 max-md:!h-[26px] !w-auto !items-center !rounded-full !border-0 !px-2.5 !py-0 [&>span:first-child]:hidden [&>span>span]:text-[11.5px]",
+                compact && i === 0 && !o.irreversible && "!bg-primary [&>span>span]:!text-primary-foreground",
               )}
               data-card-choice={o.id}
               data-chosen={chosen ? "" : undefined}

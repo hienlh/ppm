@@ -14,6 +14,7 @@
 export const ASSISTANT_UI_OPS = [
   "get_state",
   "open_tab",
+  "open_waiting",
   "focus_tab",
   "close_tab",
   "move_tab",

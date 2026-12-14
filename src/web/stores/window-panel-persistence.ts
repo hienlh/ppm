@@ -26,6 +26,7 @@ const STORAGE_KEY = "ppm-window-panels";
  * fails the build here instead of defaulting to "restorable".
  */
 const POPPABLE_TAB_TYPES: Record<TabType, boolean> = {
+  waiting: true,
   terminal: true,
   chat: true,
   editor: true,

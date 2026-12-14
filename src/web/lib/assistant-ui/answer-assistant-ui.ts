@@ -1,3 +1,5 @@
+import { openWaitingWindow } from "@/components/assistant/waiting/open-waiting-window";
+import { waitingKind } from "@/components/assistant/waiting/window-model";
 import { usePanelStore } from "@/stores/panel-store";
 import { useWindowStore } from "@/components/floating-window/window-store";
 import { isAssistantProject } from "../../../shared/assistant-project";
@@ -57,6 +59,7 @@ export function readUiSummary(): UiSummary | undefined {
 
 const HANDLERS: Partial<Record<AssistantUiOp, Handler>> = {
   get_state: () => readUiState(),
+  open_waiting: args => ({ tabId: openWaitingWindow({ project: typeof args.project === "string" ? args.project : null, kind: waitingKind(args.kind) }), project: args.project ?? null }),
   open_tab: (args, chat) => openAssistantTab(args, { sessionId: chat.sessionId ?? "" }),
   focus_tab: (args) => focusAssistantTab(args),
   switch_project: (args) => switchAssistantProject(args),

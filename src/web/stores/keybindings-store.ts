@@ -35,6 +35,7 @@ export const KEY_ACTIONS: KeyAction[] = [
   { id: "open-chat", label: "Open Chat", category: "tabs", defaultKey: "Mod+L" },
   { id: "open-terminal", label: "Open Terminal Tab", category: "tabs", defaultKey: "", note: "No default shortcut — Mod+' now toggles the terminal panel; still available via the command palette" },
   { id: "open-settings", label: "Open Settings", category: "tabs", defaultKey: "Mod+," },
+  { id: "open-waiting", label: "Waiting on you", category: "tabs", defaultKey: "Mod+Shift+Y" },
   { id: "open-assistant", label: "Show/Hide PPM Assistant", category: "tabs", defaultKey: "Mod+J", note: "Shows or hides the Assistant's side panel and puts the cursor in its message box. Fires even when a terminal or an editor is focused." },
   { id: "toggle-pin-tab", label: "Pin / Unpin Tab", category: "tabs", defaultKey: "", note: "No default shortcut — VS Code's is the two-step Ctrl+K Shift+Enter, which PPM cannot bind; also in the command palette and the tab's menu" },
   { id: "close-saved-tabs", label: "Close Saved Tabs", category: "tabs", defaultKey: "", note: "No default shortcut (VS Code: Ctrl+K U). Keeps pinned tabs and tabs with unsaved work" },

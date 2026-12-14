@@ -7,6 +7,7 @@
  * choices gets one button per choice in place of OK, under the same rule. "Reply" opens the
  * reply bar under the chat (in a manager chat, under the card), where the user's own words go to the manager chat word for word.
  */
+import { useCardWindow } from "./card-window-context";
 import { useState } from "react";
 import { BellRing, Check, ExternalLink, TriangleAlert, Undo2, X } from "@/lib/icons";
 import { CardDraft } from "./card-draft";
@@ -25,6 +26,9 @@ import { CardHandedOffTasks } from "./card-task-items";
 export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (card: AssistantCard) => void }) {
   const { busy, error, run } = useCardAction(onCard);
   const { replyTo, inManagerChat } = useCardReplyHost();
+  const windowCard = useCardWindow();
+  const choices = optionsForCard();
+  function optionsForCard() { return <CardChoices options={card.payload.options ?? []} pressable={card.status === "open" && card.okOffered === true} chosenId={card.answer?.choice?.id} disabled={busy} onChoose={(optionId, confirmed) => void run(() => chooseAssistantCardOption(card.id, optionId, { rev: card.payload.rev ?? 0, confirmed }))} compact={Boolean(windowCard)} />; }
   const urgent = card.kind === "urgent";
   const draft = card.payload.draft;
   const options = card.payload.options ?? [];
@@ -43,18 +47,20 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
       error={error}
       actions={(
         <>
+          {windowCard && options.length > 0 && choices}
           {card.okOffered && options.length === 0 && (
             <CardButton variant={irreversible ? "danger" : "primary"} disabled={busy} onClick={() => (irreversible ? setConfirmingOk(true) : pressOk(false))}>
               {irreversible ? <TriangleAlert className="size-3.5" /> : <Check className="size-3.5" />}{okLabel}
             </CardButton>
           )}
-          <CardButton disabled={!card.sessionId} onClick={() => replyTo(card)}>
-            <Undo2 className="size-3.5" />Reply
-          </CardButton>
+          {!windowCard && <CardButton disabled={!card.sessionId} onClick={() => replyTo(card)}>
+            {!windowCard && <Undo2 className="size-3.5" />}{windowCard ? "Write an answer" : "Reply"}
+          </CardButton>}
         </>
       )}
       secondary={(
         <>
+          {windowCard && <CardButton variant="ghost" secondary disabled={!card.sessionId} onClick={() => replyTo(card)}>Write an answer</CardButton>}
           {!inManagerChat && (
             <CardButton variant="ghost" secondary title="Open manager chat" onClick={() => openCardManagerChat(card)} disabled={!card.sessionId}>
               <ExternalLink className="size-3.5" />Open chat
@@ -71,7 +77,7 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
       <CardImages images={card.payload.images} />
       <CardFiles files={card.payload.files} />
       {card.payload.tasks && <CardHandedOffTasks projectName={card.projectName} tasks={card.payload.tasks} />}
-      {options.length > 0 && (
+      {!windowCard && options.length > 0 && (
         <CardChoices
           options={options}
           pressable={open && card.okOffered === true}

@@ -25,6 +25,11 @@ pub struct StatusReply {
 }
 
 pub trait Backend: Send + Sync {
+    fn unread_reports(&self, _project: Option<&str>) -> Result<Vec<Value>, String> { Ok(vec![]) }
+    fn waiting_base(&self) -> Option<String> { None }
+    fn dismiss_report(&self, _id: &str) -> BoxFut<Result<(), String>> {
+        Box::pin(async { Err("Reports are unavailable".into()) })
+    }
     /// A tapped connect link connects the chat itself, so it is asked before any access check.
     fn connect(&self, token: &str, message: &Value) -> BoxFut<bool>;
     fn check_access(&self, chat: &Value, from: &Value) -> Result<(), access::Refusal>;
@@ -114,6 +119,23 @@ impl ServerBackend {
 }
 
 impl Backend for ServerBackend {
+    fn unread_reports(&self, project: Option<&str>) -> Result<Vec<Value>, String> {
+        let db = self.db()?;
+        let rows = crate::assistant::report_cleanup::list_waiting(&db, jiff::Timestamp::now().as_millisecond(), false).map_err(|e| e.to_string())?;
+        Ok(rows.into_iter().filter(|c| crate::assistant::cards::is_report_kind(c["kind"].as_str().unwrap_or_default())
+            && project.is_none_or(|p| c["projectName"].as_str() == Some(p))).collect())
+    }
+    fn waiting_base(&self) -> Option<String> { Some(notifications::cached_link_base(&self.0)) }
+    fn dismiss_report(&self, id: &str) -> BoxFut<Result<(), String>> {
+        let (server, id) = (self.0.clone(), id.to_owned());
+        Box::pin(async move {
+            use crate::assistant::card_actions::Cards;
+            let live = crate::assistant::card_live::Live::open(server).await;
+            let card = live.get(&id).await.ok_or("Report no longer available")?;
+            if !crate::assistant::cards::is_report_kind(card["kind"].as_str().unwrap_or_default()) { return Err("Not a report".into()); }
+            crate::assistant::card_actions::dismiss_card(&id, &live, &live).await.map(|_| ()).map_err(|e| e.error)
+        })
+    }
     fn connect(&self, token: &str, message: &Value) -> BoxFut<bool> {
         let (s, token, message) = (self.0.clone(), token.to_owned(), message.clone());
         let via = self.1.clone();

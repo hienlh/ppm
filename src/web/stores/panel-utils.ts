@@ -279,6 +279,8 @@ export function deriveTabId(type: TabType, metadata?: Record<string, unknown>): 
     case "org-chart":
       return "org-chart";
     // One Assistant: it switches between its sessions inside the tab rather than opening more.
+    case "waiting":
+      return "waiting";
     case "assistant":
       return "assistant";
     case "group":

@@ -17,9 +17,10 @@ use super::{
 use crate::{api, mcp_http::text_result, Server};
 use serde_json::{json, Map, Value};
 
-pub(crate) const UI_TOOLS: [&str; 11] = [
+pub(crate) const UI_TOOLS: [&str; 12] = [
     "ui_get_state",
     "ui_open_tab",
+    "ui_open_waiting",
     "ui_focus_tab",
     "ui_switch_project",
     "ui_close_tab",
@@ -127,6 +128,23 @@ async fn focus_tab(session: &str, args: &Value) -> Value {
         Some(tab_id) => navigate(session, "focus_tab", json!({"tabId": tab_id}), "bring the tab forward").await,
         None => error_result("`tabId` is required: a tab id from ui_get_state."),
     }
+}
+
+/// Direct navigation: no card is answered or dismissed by opening this UI.
+async fn open_waiting(s: &Server, session: &str, args: &Value) -> Value {
+    let kind = match args.get("kind") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(k)) if ["decisions", "reports", "approvals", "rules", "tasks"].contains(&k.as_str()) => json!(k),
+        _ => return error_result("kind must be decisions, reports, approvals, rules or tasks."),
+    };
+    let project = if args["project"].is_null() { Value::Null } else {
+        let list = match registered(s).await { Ok(list) => list, Err(error) => return error };
+        match resolve_in(&args["project"], &list) {
+            Ok(project) => json!(project.name),
+            Err(error) => return error_result(&error),
+        }
+    };
+    navigate(session, "open_waiting", json!({"project": project, "kind": kind}), "open Waiting on you").await
 }
 
 async fn switch_project(s: &Server, session: &str, args: &Value) -> Value {
@@ -344,6 +362,7 @@ pub(crate) async fn call(s: &Server, env: &dyn Env, session: &str, tool: &str, a
     match tool {
         "ui_get_state" => get_state(session).await,
         "ui_open_tab" => open_tab(s, session, args, env).await,
+        "ui_open_waiting" => open_waiting(s, session, args).await,
         "ui_focus_tab" => focus_tab(session, args).await,
         "ui_switch_project" => switch_project(s, session, args).await,
         "ui_close_tab" => close_tab(s, session, args).await,

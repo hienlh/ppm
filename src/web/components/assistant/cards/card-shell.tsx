@@ -13,6 +13,8 @@
  * stick to that box's bottom.
  */
 import { createContext, useContext, useLayoutEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { useCardWindow } from "./card-window-context";
+import { CardWindowShell } from "./card-window-shell";
 import { ChevronDown } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
@@ -88,6 +90,7 @@ export function CardButton({ children, onClick, variant = "default", disabled, s
   /** A lesser action (Open manager chat, Dismiss): quieter, and one of two per row on a phone. */
   secondary?: boolean;
 }) {
+  const windowCard = useCardWindow();
   return (
     <button
       type="button"
@@ -99,6 +102,7 @@ export function CardButton({ children, onClick, variant = "default", disabled, s
         // a card's buttons share the row's width.
         "inline-flex w-full items-center justify-center whitespace-nowrap font-medium transition-colors disabled:opacity-50 md:w-auto",
         TEXT_BUTTON,
+        windowCard && "!w-auto",
         secondary && "text-text-secondary",
         variant === "primary" && "bg-primary text-primary-foreground shadow-sm can-hover:hover:bg-primary/90",
         variant === "default" && "border border-border bg-surface text-text-primary can-hover:hover:bg-surface-elevated",
@@ -180,6 +184,8 @@ export function CardShell({ card, look, children, actions, secondary, error, met
   const status = cardStatusLine(card);
   const waiting = card.status === "open" && look.tone === "need";
   const sticky = useContext(CardStickyActionsContext);
+  const windowCard = useCardWindow();
+  if (windowCard) return <CardWindowShell card={card} actions={actions} secondary={secondary} error={error}>{children}</CardWindowShell>;
   const article = (
     <article
       // A long press opens the card's menu on a phone, so it must not start a text selection there.

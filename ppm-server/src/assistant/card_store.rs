@@ -143,10 +143,11 @@ pub fn reopen(db: &mut Connection, id: &str, note: Option<&str>, now: i64) -> ru
     Ok(moved)
 }
 
-/// Whether a dismissed card may be brought back: its author withdrew it, or it went in a bulk dismissal of old reports
-/// (`report_cleanup`). A card the user dismissed one by one stays dismissed.
+/// Undo an author withdrawal or a user's report dismissal (single or bulk).
+/// Dismissed decision cards cannot be reopened through report Undo.
 pub fn restorable(card: &Value) -> bool {
-    card["status"] == "dismissed" && (truthy(&card["answer"]["withdrawn"]) || super::report_cleanup::dismissed_in_bulk(card))
+    card["status"] == "dismissed" && (truthy(&card["answer"]["withdrawn"]) || super::report_cleanup::dismissed_in_bulk(card)
+        || (card["answer"]["by"] == "user" && super::cards::is_report_kind(card["kind"].as_str().unwrap_or(""))))
 }
 
 /// Brings back a card its author withdrew or a bulk dismissal took: only from `dismissed` ([`restorable`]), and
@@ -600,6 +601,15 @@ pub(crate) fn memory_db() -> Connection {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn undo_single_report_never_reopens_a_user_dismissed_decision() {
+        for kind in ["done", "failed", "needs_decision", "approval", "rules_change"] {
+            let card = serde_json::json!({"kind":kind,"status":"dismissed","answer":{"by":"user"}});
+            assert_eq!(restorable(&card), matches!(kind, "done" | "failed"));
+            let mut answered = card.clone(); answered["status"] = serde_json::json!("answered");
+            assert!(!restorable(&answered));
+        }
+    }
 
     /// Request id → how many of its next `answer_open_request_card` writes fail as SQLite `database is locked`.
     pub(crate) static FAIL_REQUEST_CARD_WRITES: std::sync::Mutex<Option<std::collections::HashMap<String, u32>>> =

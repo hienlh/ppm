@@ -94,13 +94,13 @@ describe("AssistantWaitingChip", () => {
       const chip = view.container.querySelector("[data-waiting-dock]")!;
       expect(chip.getAttribute("data-waiting-count")).toBe("5");
       expect(chip.getAttribute("aria-label")).toBe(`Waiting on you: ${waitingCountLabel(2, 3)}`);
-      expect(chip.querySelector("[data-waiting-split]")?.textContent).toBe("2·3");
-      expect(chip.querySelector("[data-waiting-position]")?.textContent).toBe("1/5");
+      expect(chip.querySelector("[data-waiting-split]")?.textContent).toBe("23");
+      expect(chip.querySelector("[data-waiting-position]")).toBeNull();
 
       await act(async () => { store.useOpenCardsStore.setState({ cards: cards.filter((c) => !store.isReportCard(c)) }); });
-      expect(chip.querySelector("[data-waiting-split]")?.textContent).toBe("2·3");
+      expect(chip.querySelector("[data-waiting-split]")?.textContent).toBe("23");
       await act(async () => { useAssistantWaitingStore.setState({ total: 2, decisions: 2, reports: 0 }); });
-      expect(chip.querySelector("[data-waiting-split]")?.textContent).toBe("2·0");
+      expect(chip.querySelector("[data-waiting-split]")?.textContent).toBe("2");
     } finally {
       await view.unmount();
     }
