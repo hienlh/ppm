@@ -2169,6 +2169,56 @@ mod tests {
         ));
     }
 
+    /// A change an AI proposed to a manager's rules is named `b:` + a SHA-256. Its card goes to Telegram through the fake
+    /// Bot API with Approve and Revert, and pressing them decides it through the same path the bridge runs for a
+    /// callback (`CardReplies::press` over `LiveActions`) — no "hash is required", and the rules card closes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approve_and_revert_on_telegram_decide_a_proposed_manager_rules_change() {
+        use crate::assistant::managers::rules_decision_tests::{card_status, open, proposed_hash, rig as rules_rig, stored, IN_FORCE, PROPOSED};
+        for (button, op, accepted) in [("Approve change", "approve", PROPOSED), ("Revert", "revert", IN_FORCE)] {
+            let held = rules_rig("pending");
+            let hash = proposed_hash(&held.key);
+            let db = open(&held.server);
+            db.execute("UPDATE manager_chats SET rules_pending_hash=? WHERE project_key=?", params![hash, held.key]).unwrap();
+            let changes = json!([{"op": "add", "line": "- Open a child chat for every fix"}]).to_string();
+            db.execute(
+                "UPDATE assistant_cards SET payload_json=json_set(payload_json,'$.rulesHash',?1,'$.changes',json(?2))",
+                params![hash, changes],
+            )
+            .unwrap();
+            let card = crate::assistant::card_store::list_with_id_prefix(&db, "c0ffee00", 1).unwrap().remove(0);
+
+            let r = rig(vec!["5"], Detail::Full);
+            r.relay.send(&[card], None);
+            r.relay.queue.when_idle().await;
+            let sent = r.fake.sent("sendMessage");
+            assert_eq!(sent.len(), 1);
+            let code = sent[0]["reply_markup"]["inline_keyboard"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_array)
+                .flatten()
+                .find(|b| b["text"] == button)
+                .unwrap_or_else(|| panic!("no {button} button in {}", sent[0]["reply_markup"]))["callback_data"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let press = match r.codes.peek(Some(&code), "5") {
+                super::super::buttons::Take::Ok { action: Action::Card(p), .. } => p,
+                _ => panic!("{button}: the code names no card press"),
+            };
+            assert_eq!((press.op.as_str(), press.rules_hash.as_deref()), (op, Some(hash.as_str())));
+
+            let replies = super::super::card_replies::CardReplies::new(Box::new(LiveActions(held.server.clone())));
+            let toast = replies.press("5", &press, &|| {}, &|_, _| String::new(), &|_| String::new(), &|_| {}).await;
+            let want = if op == "approve" { "Change approved." } else { "Change reverted." };
+            assert_eq!(toast, want, "{button}");
+            assert_eq!(stored(&held), (Some(accepted.into()), None, None), "{button}");
+            assert_eq!(card_status(&held), "answered", "{button}");
+        }
+    }
+
     #[tokio::test]
     async fn card_relay_primes_path_links_once_per_batch_before_formatting() {
         let dir = tempfile::tempdir().unwrap();
