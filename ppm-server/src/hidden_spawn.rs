@@ -117,16 +117,15 @@ mod tests {
         assert_eq!(bare_spawns("g.rs", inline), vec!["g.rs:4".to_owned()]);
     }
 
-    #[test]
-    fn constructors_run_the_program() {
+    #[tokio::test]
+    async fn constructors_run_the_program() {
         #[cfg(windows)]
         let (prog, args) = ("cmd", ["/c", "echo hidden"]);
         #[cfg(not(windows))]
         let (prog, args) = ("sh", ["-c", "echo hidden"]);
         let out = command(prog).args(args).output().unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("hidden"));
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let out = rt.block_on(tokio_command(prog).args(args).output()).unwrap();
+        let out = tokio_command(prog).args(args).output().await.unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("hidden"));
     }
 }
