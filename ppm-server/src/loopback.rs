@@ -2,10 +2,7 @@ use crate::api::{self, Failure};
 use axum::{body::Bytes, http::StatusCode};
 use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
-};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use url::{Host, Url};
 
 fn pasted(raw: &str) -> String {
@@ -100,7 +97,7 @@ fn target(raw: &str) -> Result<Url, Failure> {
 
 async fn get(url: &Url) -> std::io::Result<(u16, String)> {
     // Pass the login code through a pipe. Ignore user curl configuration and proxies, and never follow a redirect.
-    let mut child = Command::new("curl")
+    let mut child = crate::platform::curl_command()
         .args([
             "-q",
             "--silent",

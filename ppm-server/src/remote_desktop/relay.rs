@@ -668,7 +668,7 @@ async fn run_install_mediamtx(
     }
     let mut part_guard = FileCleanup(Some(part.clone()));
 
-    let dl = Command::new("curl")
+    let dl = crate::platform::curl_command()
         .args([
             "-fsSL",
             "--max-time",

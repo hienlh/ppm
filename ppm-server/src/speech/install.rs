@@ -319,7 +319,7 @@ where
     let part = PathBuf::from(format!("{}.part", dest.to_string_lossy()));
     let _ = std::fs::remove_file(&part);
 
-    let mut child = Command::new("curl")
+    let mut child = crate::platform::curl_command()
         .args([
             "-q",
             "--silent",

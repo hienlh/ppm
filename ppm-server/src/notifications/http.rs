@@ -3,7 +3,7 @@
 //! a body holds the notification) goes through a curl config on stdin, never the argument list,
 //! which any local account can read from /proc.
 use std::process::Stdio;
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::io::AsyncWriteExt;
 
 pub struct Reply {
     pub status: u16,
@@ -127,7 +127,7 @@ async fn send_inner(
         None => {}
     }
     let redirects: &[&str] = if follow { &["--location", "--max-redirs", "5"] } else { &[] };
-    let mut child = Command::new("curl")
+    let mut child = crate::platform::curl_command()
         .args([
             "-q",
             "--silent",

@@ -14,7 +14,6 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
 const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
 const BACKOFF_BASE_SECS: i64 = 60;
@@ -218,7 +217,7 @@ pub async fn forward_direct(
         body_file = Some(f);
     }
 
-    let mut child = match Command::new("curl")
+    let mut child = match crate::platform::curl_command()
         .args([
             "-q",
             "--silent",
