@@ -14,7 +14,7 @@ use std::{
     collections::HashSet,
     env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 pub const PLIST_LABEL: &str = "com.hienlh.ppm";
@@ -660,7 +660,7 @@ struct CmdOut {
 
 fn run_sync(cmd: &[String]) -> Option<CmdOut> {
     let (prog, rest) = cmd.split_first()?;
-    let out = Command::new(prog)
+    let out = crate::hidden_spawn::command(prog)
         .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -676,7 +676,7 @@ fn run_sync(cmd: &[String]) -> Option<CmdOut> {
 
 fn run_quiet(cmd: &[String]) {
     if let Some((prog, rest)) = cmd.split_first() {
-        let _ = Command::new(prog)
+        let _ = crate::hidden_spawn::command(prog)
             .args(rest)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -687,7 +687,7 @@ fn run_quiet(cmd: &[String]) {
 
 fn probe(cmd: &[String]) -> Option<(i32, String)> {
     let (prog, rest) = cmd.split_first()?;
-    let out = Command::new(prog)
+    let out = crate::hidden_spawn::command(prog)
         .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

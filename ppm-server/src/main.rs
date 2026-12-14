@@ -70,6 +70,7 @@ mod remote_desktop;
 mod static_files;
 mod app_files;
 mod supervisor;
+pub(crate) mod hidden_spawn;
 pub(crate) mod memory_guard;
 mod smart_approval;
 #[cfg(test)]

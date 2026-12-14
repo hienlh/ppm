@@ -411,7 +411,7 @@ mod proc_info {
 
     #[cfg(not(target_os = "linux"))]
     fn ps(pid: u32, field: &str) -> Option<String> {
-        let out = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", field]).output().ok()?;
+        let out = crate::hidden_spawn::command("ps").args(["-p", &pid.to_string(), "-o", field]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         (out.status.success() && !text.is_empty()).then_some(text)
     }
