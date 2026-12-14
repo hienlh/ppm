@@ -588,6 +588,28 @@ async function runClassifierCorpora() {
     }
     assert.equal(tsAstMismatches, 0, "TS recorded AST corpus baseline must match expected");
 
+    // Rust's own judge on the same recorded trees (`ps_ast`, no parser run) must give TS's verdict.
+    const psAstQueries = POWERSHELL_CORPUS.map((c) => {
+      const rec = recordedAsts.replies[c.script];
+      const merged = { ...powerShellCorpusContext(fx), ...c.ctx?.(fx) };
+      return {
+        op: "ps_ast",
+        reply: rec.ok ? { ...rec, ast: materializeTree(rec.ast) } : rec,
+        ctx: {
+          projectRoots: merged.projectRoots,
+          home: merged.home,
+          ppmDir,
+          cwd: merged.cwd ?? null,
+          installRoot: merged.installRoot === undefined ? null : merged.installRoot,
+          env: merged.env ?? {},
+          platform: merged.platform ?? null,
+        },
+      };
+    });
+    const rsAst = rustJudgeBatch(psAstQueries);
+    const astDisagreements = POWERSHELL_CORPUS.flatMap((c, i) => (rsAst[i].verdict === c.expected ? [] : [{ script: c.script, expected: c.expected, got: rsAst[i] }]));
+    assert.deepEqual(astDisagreements, [], "Rust PowerShell judge on recorded trees must match TS");
+
     // Verify live TS PowerShell classifier on Linux (no pwsh) returns ask without executing anything
     const tsLivePs = await classifyPowerShellCommand("Get-Date", powerShellCorpusContext(fx));
     assert.equal(tsLivePs.verdict, "ask", "TS live PowerShell classifier without pwsh asks");
@@ -643,10 +665,13 @@ async function runClassifierCorpora() {
       for (let j = 0; j < answers.length; j++) {
         const a = answers[j];
         const m = meta[j];
+        // No PowerShell in the container: the live judge proves nothing a read, so no case may run
+        // as one. An attended Full turn may still act on its own (TS parity); Codex never does.
+        const fullMode = m.check.startsWith("claude:full_");
         const ok = m.check === "shell"
           ? a.verdict === "ask"
           : m.check.startsWith("claude:")
-            ? a.decision === "ask"
+            ? a.decision === "ask" || (fullMode && a.decision === "allow" && a.via === "act_on_own")
             : a.answer === "card";
         if (!ok) failures.push({ ...m, got: a });
       }
@@ -658,7 +683,7 @@ async function runClassifierCorpora() {
       if (failures.length > 0) {
         console.error(`PS ${label} FAILURES:`, JSON.stringify(failures.slice(0, 10), null, 2));
       }
-      assert.equal(failures.length, 0, `${label}: Rust must keep all PowerShell cases at Ask/Card (failures=${failures.length})`);
+      assert.equal(failures.length, 0, `${label}: Rust must not run any PowerShell case as a read without a parser (failures=${failures.length})`);
       return { total: list.length, expectedRo, expectedAsk, checks: answers.length };
     };
 
@@ -861,20 +886,10 @@ try {
       assert.deepEqual(rsResult.claudePs[key][hook], { approvalTools: ["PowerShell"], observed: "deny", traceCount: 0 }, `claudePs.${key}.${hook}`);
     }
   }
-  // - Full mode (ro ON & OFF, attended turn): Rust fails closed to Ask (documented parity gap vs TS act_on_own).
+  // - Full mode (ro ON & OFF, attended turn): Rust matches TS. With no PowerShell in the
+  //   container the judge asks, so an attended Full turn falls through to act_on_own on both.
   for (const key of ["full_ro_on", "full_ro_off"]) {
-    for (const hook of ["pre_tool_use", "can_use_tool"]) {
-      assert.deepEqual(
-        rsResult.claudePs[key][hook],
-        { approvalTools: ["PowerShell"], observed: "deny", traceCount: 0 },
-        `Rust must keep Claude PowerShell at Ask under ${key}/${hook}`,
-      );
-      assert.deepEqual(
-        tsResult.claudePs[key][hook],
-        { approvalTools: [], observed: "allow", traceCount: 1 },
-        `TS documented parity gap: attended Full falls through to act_on_own on ${key}/${hook}`,
-      );
-    }
+    assert.deepEqual(rsResult.claudePs[key], tsResult.claudePs[key], `TS==Rust claudePs.${key}`);
   }
 } catch (err) {
   console.error("DIAG ts=", JSON.stringify(tsResult, null, 2));
@@ -883,6 +898,6 @@ try {
 }
 console.log(
   `PASS p8-permission-policy (bashCorpus=${corpusSummary.bashTotal} [ro=${corpusSummary.bashRo}, ask=${corpusSummary.bashAsk}, disagreements=0], ` +
-  `adversarialPs=${corpusSummary.advPs.total} [tsAstRo=${corpusSummary.tsAstRo}, tsAstAsk=${corpusSummary.tsAstAsk}, rustAllAsk=${corpusSummary.advPs.checks}/${corpusSummary.advPs.checks}], ` +
-  `smartPs=${corpusSummary.smartPs.total} [rustAllAsk=${corpusSummary.smartPs.checks}/${corpusSummary.smartPs.checks}], liveClaudePs=ask_all_modes, liveCodexPs=card_all_modes)`,
+  `adversarialPs=${corpusSummary.advPs.total} [tsAstRo=${corpusSummary.tsAstRo}, tsAstAsk=${corpusSummary.tsAstAsk}, rustAstAgree=${corpusSummary.advPs.total}/${corpusSummary.advPs.total}, rustNoParserReads=0], ` +
+  `smartPs=${corpusSummary.smartPs.total} [rustNoParserReads=0], liveClaudePs=ts_parity, liveCodexPs=card_all_modes)`,
 );

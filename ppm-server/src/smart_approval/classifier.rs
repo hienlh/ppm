@@ -232,7 +232,8 @@ pub(crate) fn smart_facts(call: &SmartCall, ctx: &SmartContext<'_>) -> SmartFact
 }
 
 /// Smart-policy shell read-only check (bash lexer with `policy: "smart"`).
-/// PowerShell fails closed here because `ppm-rs` does not ship a PowerShell AST judge.
+/// PowerShell fails closed here: the Assistant's PowerShell judge is ported, but not its
+/// `policy: "smart"` widening.
 pub(crate) fn smart_shell_verdict(
     call: &SmartCall,
     project_root: Option<&str>,
