@@ -193,7 +193,7 @@ async fn release(d: &Value, dir: &Path) -> io::Result<()> {
     let stage = tempfile::tempdir_in(dir)?;
     let archive = stage.path().join("archive");
     run(
-        Command::new("curl")
+        crate::platform::curl_command()
             .args([
                 "--fail",
                 "--silent",

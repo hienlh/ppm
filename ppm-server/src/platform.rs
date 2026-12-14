@@ -1,5 +1,6 @@
 //! Cross-platform OS primitives (filesystem descriptors, no-follow opens, directory-relative ops,
-//! file identity/hardlink counts, and owner-private directory/file creation).
+//! file identity/hardlink counts, owner-private directory/file creation, and windowless child
+//! process spawning).
 //!
 //! Platform behavior:
 //! - **Linux**: `/proc/self/fd` descriptor paths, `rustix::fs::{openat, mkdirat, unlinkat, renameat, statat, Dir}`.
@@ -18,6 +19,23 @@ use std::{
     io::{self, Write},
     path::{Component, Path, PathBuf},
 };
+
+/// Builds the `curl` child process PPM shells out to for HTTP, with no console window on Windows.
+///
+/// Every `curl` call is a short-lived child process, and on Windows a console subsystem child
+/// gets a console window unless `CREATE_NO_WINDOW` says otherwise. Without the flag each call
+/// flashes a black window on the user's desktop — the Telegram long poll alone spawns one every
+/// ~35 seconds, for as long as PPM runs. Off Windows there is no such flag and the command is
+/// returned unchanged.
+pub(crate) fn curl_command() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("curl");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 /// Fills `dst` with cryptographically secure random bytes from the OS CSPRNG
 /// (`BCryptGenRandom` on Windows, `getrandom` on Linux, `SecRandomCopyBytes` on macOS).

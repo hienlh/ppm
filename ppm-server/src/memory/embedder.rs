@@ -145,7 +145,7 @@ impl ApiEmbedder {
         let result: Result<Vec<Vec<f32>>, String> = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
             async {
-                let mut child = Command::new("curl")
+                let mut child = crate::platform::curl_command()
                     .args([
                         "-q",
                         "--silent",
