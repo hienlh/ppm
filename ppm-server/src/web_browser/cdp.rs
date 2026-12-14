@@ -81,6 +81,34 @@ pub fn uploads_dir(home: &Path) -> PathBuf {
 /// 2 → 2560x1600, 3 → 2560x1600 for a 1280x800 viewport. So a dpr change needs no relaunch.
 pub const MAX_PICTURE_DPR: f64 = 2.0;
 
+/// Where Chrome keeps the key it encrypts cookies and saved passwords with. On macOS that is the login keychain of
+/// `$HOME`; where `$HOME` has none (a test run or sandbox with a scratch `HOME`, an account without a login keychain)
+/// macOS showed whoever sat at the machine a "Keychain Not Found … store Chrome" dialog on every start (ppm/291).
+/// `--use-mock-keychain` keeps the key inside Chrome instead, so nothing asks the Security framework at all.
+///
+/// A `HOME` that does have its login keychain keeps using it: a profile that switched to the mock key could no longer
+/// read the cookies it had encrypted with the keychain's, so every site a real PPM browser is signed in to would sign
+/// it out once. The choice follows `HOME`, which a profile does not change between starts. `--password-store=basic`,
+/// in the common list, is the Linux half of the same choice (no desktop keyring prompt).
+pub(crate) fn keychain_args(user_home: Option<&Path>) -> Vec<String> {
+    keychain_args_on(cfg!(target_os = "macos"), user_home)
+}
+
+fn keychain_args_on(macos: bool, user_home: Option<&Path>) -> Vec<String> {
+    if !macos {
+        return Vec::new();
+    }
+    let has_login_keychain = user_home.filter(|h| h.is_absolute()).is_some_and(|h| {
+        let dir = h.join("Library").join("Keychains");
+        dir.join("login.keychain-db").exists() || dir.join("login.keychain").exists()
+    });
+    if has_login_keychain {
+        Vec::new()
+    } else {
+        vec!["--use-mock-keychain".into()]
+    }
+}
+
 pub fn chrome_launch_args(
     profile: &Path,
     egress_port: u16,
@@ -110,6 +138,8 @@ pub fn chrome_launch_args(
         "--window-size=1280,800".into(),
         format!("--force-device-scale-factor={MAX_PICTURE_DPR}"),
     ];
+    // Chrome inherits PPM's environment, so its `HOME` is this process's.
+    args.extend(keychain_args(std::env::var_os("HOME").as_deref().map(Path::new)));
     match transport {
         #[cfg(unix)]
         CdpTransportKind::Pipe => args.push("--remote-debugging-pipe".into()),
@@ -731,6 +761,12 @@ impl RunningChrome {
                     }
                     cmd = stop_rx.recv() => {
                         let Some(sig) = cmd else {
+                            // The `RunningChrome` was dropped without `stop()` (a test that panicked or was cut
+                            // short, a state torn down by hand): nothing can reach this Chrome any more, so it must
+                            // not outlive its handle. Waiting for it to exit by itself left one running for good.
+                            if let Ok(None) = child.try_wait() {
+                                signal_unreaped_child(&mut child, pinned.as_ref(), StopSignal::Kill);
+                            }
                             break child.wait().await.ok().and_then(|s| s.code());
                         };
                         if let Ok(Some(status)) = child.try_wait() {
@@ -873,12 +909,15 @@ pub async fn start_chrome(
     fs::create_dir_all(&profile).map_err(|e| format!("failed to create browser profile dir: {e}"))?;
     let args = chrome_launch_args(&profile, egress_port, transport, devtools_port)?;
 
+    // Dropping the `Child` kills Chrome: a start cancelled while it waits for the DevTools port, or a monitor dropped
+    // with its runtime (a test that ended without `stop()`), would otherwise leave a Chrome nobody can reach. The
+    // monitor only lets go of the `Child` once Chrome has exited, so a running browser is never killed by this.
     let mut cmd = Command::new(executable);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(false);
+        .kill_on_drop(true);
 
     let (child, cdp) = match transport {
         #[cfg(unix)]
@@ -1103,6 +1142,163 @@ mod tests {
             .expect("child READY timed out")
             .expect("child READY read failed");
         assert!(line.contains("READY"), "unexpected handshake: {line:?}");
+    }
+
+    #[test]
+    fn mock_keychain_on_macos_only_where_home_has_no_login_keychain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = vec!["--use-mock-keychain".to_string()];
+
+        // A scratch `HOME` (every cargo test run on the Mac) has no keychain: Chrome must not go looking for one.
+        let scratch = tmp.path().join("scratch-home");
+        fs::create_dir_all(&scratch).unwrap();
+        assert_eq!(keychain_args_on(true, Some(&scratch)), mock);
+        assert_eq!(keychain_args_on(true, None), mock);
+        assert_eq!(keychain_args_on(true, Some(Path::new("relative/home"))), mock);
+
+        // A real `HOME` keeps its keychain, under either file name macOS has used.
+        for name in ["login.keychain-db", "login.keychain"] {
+            let home = tmp.path().join(format!("home-{name}"));
+            let dir = home.join("Library").join("Keychains");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(name), b"").unwrap();
+            assert!(keychain_args_on(true, Some(&home)).is_empty(), "{name}");
+        }
+
+        // Other systems have no keychain to ask.
+        assert!(keychain_args_on(false, Some(&scratch)).is_empty());
+        assert!(keychain_args_on(false, None).is_empty());
+    }
+
+    #[test]
+    fn launch_args_carry_the_keychain_choice_for_this_processes_home() {
+        let profile = std::env::temp_dir().join("ppm-launch-args-profile");
+        let args = chrome_launch_args(&profile, 1080, CdpTransportKind::Port, Some(9222)).unwrap();
+        assert!(args.iter().any(|a| a == "--password-store=basic"), "{args:?}");
+        let expected = keychain_args(std::env::var_os("HOME").as_deref().map(Path::new));
+        assert_eq!(
+            args.iter().any(|a| a == "--use-mock-keychain"),
+            !expected.is_empty(),
+            "{args:?}"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(expected.is_empty());
+        assert_eq!(args.last().map(String::as_str), Some("about:blank"));
+    }
+
+    /// A stand-in for Chrome: records its pid, then sleeps until something kills it.
+    #[cfg(unix)]
+    fn fake_chrome(dir: &Path) -> (PathBuf, PathBuf) {
+        let pid_path = dir.join("fake-chrome.pid");
+        let exe = dir.join("fake-chrome");
+        crate::test_fakes::write_fake(
+            &exe,
+            &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 120\n", pid_path.display()),
+        );
+        (exe, pid_path)
+    }
+
+    #[cfg(unix)]
+    async fn fake_chrome_pid(pid_path: &Path) -> crate::platform::ProcessId {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(pid) = fs::read_to_string(pid_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u32>().ok())
+                .and_then(crate::platform::ProcessId::from_u32)
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the fake Chrome never started");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_fake_chrome_gone(pid: crate::platform::ProcessId, case: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while crate::platform::PinnedProcess::open(pid).is_some_and(|p| p.is_alive()) {
+            assert!(
+                Instant::now() < deadline,
+                "{case}: the fake Chrome {} is still running",
+                pid.as_u32()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A test that panicked or ended early drops its browser without `stop()`. The monitor used to wait for Chrome to
+    /// exit by itself, which it never does: the Mac build box collected Chromes whose parent was launchd (ppm/291).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_chrome_dropped_without_stop_is_killed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (exe, pid_path) = fake_chrome(tmp.path());
+        let home = tmp.path().join("ppm-home");
+        let running = start_chrome(&home, exe.to_str().unwrap(), 1, CdpTransportKind::Pipe, None)
+            .await
+            .unwrap();
+        let pid = fake_chrome_pid(&pid_path).await;
+        assert_eq!(pid.as_u32(), running.pid);
+        assert!(pid_file(&home).exists());
+        let mut exited = running.exited_rx.clone();
+
+        drop(running);
+        assert!(
+            wait_for_exit(&mut exited, Duration::from_secs(10)).await,
+            "the monitor never saw Chrome exit"
+        );
+        assert_fake_chrome_gone(pid, "dropped handle").await;
+        assert!(!pid_file(&home).exists());
+    }
+
+    /// The runtime ending under a running browser (a `#[tokio::test]` returning or unwinding) drops the monitor
+    /// task, and with it the `Child`: that must kill Chrome rather than hand it to launchd.
+    #[cfg(unix)]
+    #[test]
+    fn a_chrome_outliving_its_runtime_is_killed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (exe, pid_path) = fake_chrome(tmp.path());
+        let home = tmp.path().join("ppm-home");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (running, pid) = rt.block_on(async {
+            let running = start_chrome(&home, exe.to_str().unwrap(), 1, CdpTransportKind::Pipe, None)
+                .await
+                .unwrap();
+            let pid = fake_chrome_pid(&pid_path).await;
+            (running, pid)
+        });
+        // The handle itself outlives the runtime, as a browser state held by a test's server does.
+        // The CDP writer thread waits on the handle's sender, so the runtime cannot wait for every blocking task.
+        rt.shutdown_timeout(Duration::from_secs(1));
+        let check = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        check.block_on(assert_fake_chrome_gone(pid, "runtime ended"));
+        drop(running);
+    }
+
+    /// A start abandoned while it waits for the DevTools port (the caller timed out, the test was cut short) drops the
+    /// `Child` before any monitor owns it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_abandoned_while_waiting_for_devtools_kills_chrome() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (exe, pid_path) = fake_chrome(tmp.path());
+        let home = tmp.path().join("ppm-home");
+        let port = free_loopback_port().unwrap();
+        let exe_s = exe.to_str().unwrap().to_owned();
+        let home_c = home.clone();
+        let start = tokio::spawn(async move {
+            start_chrome(&home_c, &exe_s, 1, CdpTransportKind::Port, Some(port)).await.map(|_| ())
+        });
+        let pid = fake_chrome_pid(&pid_path).await;
+        assert!(!start.is_finished(), "the fake Chrome never opens a DevTools port");
+        start.abort();
+        let _ = start.await;
+        assert_fake_chrome_gone(pid, "abandoned start").await;
     }
 
     #[tokio::test]
