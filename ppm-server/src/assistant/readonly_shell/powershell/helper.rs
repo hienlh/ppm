@@ -19,8 +19,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        mpsc::{self, Receiver, RecvTimeoutError},
-        Arc, LazyLock, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        Arc, LazyLock, Mutex, MutexGuard, TryLockError,
     },
     time::{Duration, Instant},
 };
@@ -116,6 +116,29 @@ fn spawn_reader(stdout: impl Read + Send + 'static, tx: mpsc::Sender<LineEvent>)
     });
 }
 
+/// Writes requests to the child's stdin on a thread of its own, so a child that stops reading
+/// (paged out, suspended) blocks this thread and never a request waiting on its deadline. The
+/// thread ends when the child is torn down (its sender dropped) or a write fails.
+fn spawn_writer(mut stdin: ChildStdin) -> Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for request in rx {
+            if stdin.write_all(request.as_bytes()).and_then(|()| stdin.flush()).is_err() {
+                return;
+            }
+        }
+    });
+    tx
+}
+
+/// Whether `line` is the helper's reply to request `id` even though it is not JSON PPM can read:
+/// serde_json refuses nesting deeper than 128 levels and a lone surrogate escape, both of which
+/// the helper can legitimately write. Such a reply fails that one request (the script asks); it
+/// is not garbage, so the helper is not killed for it.
+fn is_unreadable_reply_to(line: &str, id: u64) -> bool {
+    line.starts_with(&format!("{{\"id\":\"{id}\","))
+}
+
 /// A full stderr pipe would block the child; read it, keeping the last 300 characters for logs.
 fn spawn_stderr_drain(stderr: impl Read + Send + 'static, tail: Arc<Mutex<String>>) {
     std::thread::spawn(move || {
@@ -137,7 +160,7 @@ fn spawn_stderr_drain(stderr: impl Read + Send + 'static, tail: Arc<Mutex<String
 
 struct Running {
     child: Child,
-    stdin: ChildStdin,
+    requests: Sender<String>,
     lines: Receiver<LineEvent>,
     started_at: Instant,
     ready: bool,
@@ -214,11 +237,27 @@ impl PowerShellAstHelper {
         self.opts.request_timeout.as_millis()
     }
 
+    /// The state lock, waited for no later than `deadline`: requests are served one at a time,
+    /// and one queued behind others gives up when its own time is spent.
+    fn lock_until(&self, deadline: Instant) -> Option<MutexGuard<'_, State>> {
+        loop {
+            match self.state.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
     fn parse_blocking(&self, script: &str) -> PsParseReply {
         let deadline = Instant::now() + self.opts.request_timeout;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let late = || PsParseReply::err(format!("the PowerShell parser did not answer within {} ms", self.timeout_ms()));
+        let Some(mut st) = self.lock_until(deadline) else {
+            return late();
+        };
         if Instant::now() >= deadline {
-            return PsParseReply::err(format!("the PowerShell parser did not answer within {} ms", self.timeout_ms()));
+            return late();
         }
         if st.disabled {
             return PsParseReply::err("the PowerShell parser was given up on after repeated failures");
@@ -237,9 +276,8 @@ impl PowerShellAstHelper {
         let id = st.next_id;
         st.next_id += 1;
         let running = st.running.as_mut().expect("a ready helper is running");
-        let written = running.stdin.write_all(encode_ast_request(id, script).as_bytes()).and_then(|()| running.stdin.flush());
-        if let Err(e) = written {
-            return self.on_failure(&mut st, format!("writing to PowerShell failed: {e}"));
+        if running.requests.send(encode_ast_request(id, script)).is_err() {
+            return self.on_failure(&mut st, "writing to PowerShell failed".into());
         }
         loop {
             let running = st.running.as_mut().expect("a request in flight has a helper");
@@ -247,6 +285,9 @@ impl PowerShellAstHelper {
             match running.lines.recv_timeout(remaining) {
                 Ok(LineEvent::Line(line)) => {
                     let Some(msg) = parse_reply_line(&line) else {
+                        if is_unreadable_reply_to(&line, id) {
+                            return PsParseReply::err("PowerShell's tree for the script could not be read");
+                        }
                         return self.on_failure(&mut st, "PowerShell wrote a line that is not a reply".into());
                     };
                     // A reply to an earlier request that already gave up.
@@ -340,7 +381,7 @@ impl PowerShellAstHelper {
         eprintln!("{LOG_TAG} PowerShell parser started pid={} exe={}", child.id(), exe.display());
         st.running = Some(Running {
             child,
-            stdin,
+            requests: spawn_writer(stdin),
             lines: rx,
             started_at: Instant::now(),
             ready: false,

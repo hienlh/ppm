@@ -220,25 +220,33 @@ pub(crate) fn live_powershell_parser() -> &'static dyn PsParser {
 /// Verdict for one shell script. Never passes a working directory (`cwd: None`), because the
 /// Assistant's shell cwd starts inside the private PPM dir and a prior `cd` moves it unseen.
 pub(crate) fn judge_shell_script(shell: ShellKind, script: &str, ctx: &PolicyContext) -> ShellVerdict {
-    judge_shell_script_with(shell, script, ctx, live_powershell_parser())
+    judge_shell_script_with(shell, script, ctx, live_powershell_parser(), true)
 }
 
 /// `judge_shell_script` with the PowerShell parser given (a recording in tests). A PowerShell
 /// script is parsed by PowerShell's own parser and judged on that tree; anything the judge cannot
-/// show only reads, the parser failing included, asks.
-pub(crate) fn judge_shell_script_with(shell: ShellKind, script: &str, ctx: &PolicyContext, powershell: &dyn PsParser) -> ShellVerdict {
+/// show only reads, the parser failing included, asks. `env_given`: `ctx.places.env` is the
+/// environment the command runs with (a Claude call), not merely the server's (a Codex approval,
+/// where TypeScript passes none and a `$env:` path in PowerShell therefore asks).
+pub(crate) fn judge_shell_script_with(
+    shell: ShellKind,
+    script: &str,
+    ctx: &PolicyContext,
+    powershell: &dyn PsParser,
+    env_given: bool,
+) -> ShellVerdict {
     let mut no_cwd = ctx.clone();
     no_cwd.cwd = None;
     match shell {
         ShellKind::Bash => classify_bash_command(script, &no_cwd),
-        ShellKind::PowerShell => classify_powershell_command(script, &no_cwd, powershell),
+        ShellKind::PowerShell => classify_powershell_command(script, &no_cwd, powershell, env_given),
     }
 }
 
 fn claude_shell_kind(tool_name: &str) -> Option<ShellKind> {
     if tool_name == "Bash" {
         Some(ShellKind::Bash)
-    } else if tool_name.eq_ignore_ascii_case("powershell") {
+    } else if tool_name == "PowerShell" {
         Some(ShellKind::PowerShell)
     } else {
         None
@@ -290,7 +298,7 @@ pub(crate) fn assistant_claude_decision_with(
             } else if input.get("dangerouslyDisableSandbox").and_then(Value::as_bool) == Some(true) {
                 reason = "it asks to run outside the sandbox".into();
             } else if let Some(cmd) = command {
-                match judge_shell_script_with(shell_kind, cmd, ctx, powershell) {
+                match judge_shell_script_with(shell_kind, cmd, ctx, powershell, true) {
                     ShellVerdict::Readonly(why) => return AssistantDecision::AllowReadonly(why),
                     ShellVerdict::Ask(why) => reason = why,
                 }
@@ -531,7 +539,7 @@ pub(crate) fn codex_assistant_approval_answer_in(
         };
     };
     let ctx = PolicyContext { granted_files, cwd: None, project_roots, places, install_root, platform: None };
-    match judge_shell_script_with(unwrapped.shell, &unwrapped.script, &ctx, powershell) {
+    match judge_shell_script_with(unwrapped.shell, &unwrapped.script, &ctx, powershell, false) {
         ShellVerdict::Readonly(reason) => {
             let item_id = params
                 .get("itemId")
@@ -668,7 +676,7 @@ pub(crate) fn run_judge_shell_cli() -> std::io::Result<()> {
             // with no parser run, so a paired contract can compare verdicts on any host.
             "ps_ast" => {
                 let reply = crate::assistant::readonly_shell::powershell::PsParseReply::from_message(&req["reply"], "");
-                match crate::assistant::readonly_shell::powershell::judge_powershell_ast(&reply, &ctx) {
+                match crate::assistant::readonly_shell::powershell::judge_powershell_ast(&reply, &ctx, true) {
                     ShellVerdict::Readonly(reason) => json!({ "verdict": "readonly", "reason": reason }),
                     ShellVerdict::Ask(reason) => json!({ "verdict": "ask", "reason": reason }),
                 }
@@ -951,10 +959,10 @@ mod tests {
             claude(PS_READ, json!({ "dangerouslyDisableSandbox": true }), ro),
             AssistantDecision::Ask("it asks to run outside the sandbox".into())
         );
-        // The tool name is matched without case, as Claude Code's is.
+        // Only Claude Code's own tool name is a PowerShell tool, as in TypeScript.
         assert!(matches!(
             assistant_claude_decision_with("powershell", &json!({ "command": PS_READ }), &ctx, ro, true, &Recorded),
-            AssistantDecision::AllowReadonly(_)
+            AssistantDecision::Ask(_)
         ));
 
         for answer in codex_ps(PS_READ, ro, true, &proj, &ctx.places) {

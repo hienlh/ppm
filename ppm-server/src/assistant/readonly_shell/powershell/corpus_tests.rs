@@ -222,7 +222,7 @@ fn adversarial_corpus_holds_at_least_70_cases_every_one_with_the_expected_verdic
     for c in cases() {
         let script = c["script"].as_str().unwrap();
         let expected = expected_here(c);
-        let verdict = judge_powershell_ast(&fx.recorded_reply(script), &fx.ctx_for(&c["ctx"]));
+        let verdict = judge_powershell_ast(&fx.recorded_reply(script), &fx.ctx_for(&c["ctx"]), true);
         match verdict {
             ShellVerdict::Readonly(_) => readonly += 1,
             ShellVerdict::Ask(_) => ask += 1,
@@ -240,7 +240,7 @@ fn the_three_memory_scripts_from_a_real_session_run_unasked() {
     let fx = fixture();
     for script in CASES["traceScripts"].as_array().unwrap() {
         let script = script.as_str().unwrap();
-        let verdict = judge_powershell_ast(&fx.recorded_reply(script), &fx.ctx());
+        let verdict = judge_powershell_ast(&fx.recorded_reply(script), &fx.ctx(), true);
         assert!(matches!(verdict, ShellVerdict::Readonly(_)), "{script}: {verdict:?}");
     }
 }
@@ -249,7 +249,7 @@ fn the_three_memory_scripts_from_a_real_session_run_unasked() {
 fn every_verdict_has_a_reason() {
     let fx = fixture();
     for c in cases() {
-        let verdict = judge_powershell_ast(&fx.recorded_reply(c["script"].as_str().unwrap()), &fx.ctx_for(&c["ctx"]));
+        let verdict = judge_powershell_ast(&fx.recorded_reply(c["script"].as_str().unwrap()), &fx.ctx_for(&c["ctx"]), true);
         assert!(!reason(&verdict).is_empty(), "{}", c["script"]);
     }
 }
@@ -272,27 +272,27 @@ fn an_untrusted_tree_asks_and_the_untouched_one_reads() {
     let fx = fixture();
     let ctx = fx.ctx();
     let (count, ast) = tree(&fx);
-    assert!(matches!(judge_powershell_ast(&ok(count, ast.clone()), &ctx), ShellVerdict::Readonly(_)));
+    assert!(matches!(judge_powershell_ast(&ok(count, ast.clone()), &ctx, true), ShellVerdict::Readonly(_)));
 
     // A failed parse.
-    assert!(judge_powershell_ast(&PsParseReply::err("parse error: x"), &ctx).is_ask());
+    assert!(judge_powershell_ast(&PsParseReply::err("parse error: x"), &ctx, true).is_ask());
     // A node count that does not match the parser's.
-    assert!(judge_powershell_ast(&ok(count + 1, ast.clone()), &ctx).is_ask());
+    assert!(judge_powershell_ast(&ok(count + 1, ast.clone()), &ctx, true).is_ask());
     // A property that could not be serialized.
     let mut other = ast.clone();
     other["ScriptRequirements"] = json!({ "$k": "other", "type": "System.Management.Automation.Language.ScriptRequirements" });
-    assert!(judge_powershell_ast(&ok(count, other), &ctx).is_ask());
+    assert!(judge_powershell_ast(&ok(count, other), &ctx, true).is_ask());
     // A node repeated anywhere but a conversion's attribute.
     let mut repeated = ast.clone();
     repeated["EndBlock"]["Statements"] = json!([{ "$k": "ref" }]);
     let nodes = inspect_tree(&repeated).nodes;
-    let verdict = judge_powershell_ast(&ok(nodes, repeated), &ctx);
+    let verdict = judge_powershell_ast(&ok(nodes, repeated), &ctx, true);
     assert!(verdict.is_ask());
     assert!(reason(&verdict).contains("NamedBlockAst.Statements"), "{verdict:?}");
     // A node type it does not know, even with a matching count.
     let mut unknown = ast.clone();
     unknown["EndBlock"]["Statements"][0]["t"] = json!("WhileStatementAst");
-    assert!(judge_powershell_ast(&ok(count, unknown), &ctx).is_ask());
+    assert!(judge_powershell_ast(&ok(count, unknown), &ctx, true).is_ask());
 }
 
 #[test]
@@ -300,17 +300,32 @@ fn an_env_path_not_set_in_the_given_environment_asks() {
     let fx = fixture();
     let case = cases().iter().find(|c| c["script"].as_str().unwrap().starts_with("Get-Content \"$env:USERPROFILE")).unwrap();
     let mut ctx = fx.ctx_for(&case["ctx"]);
-    assert!(matches!(judge_powershell_ast(&fx.recorded_reply(case["script"].as_str().unwrap()), &ctx), ShellVerdict::Readonly(_)));
+    assert!(matches!(judge_powershell_ast(&fx.recorded_reply(case["script"].as_str().unwrap()), &ctx, true), ShellVerdict::Readonly(_)));
     ctx.places.env.clear();
-    assert!(judge_powershell_ast(&fx.recorded_reply(case["script"].as_str().unwrap()), &ctx).is_ask());
+    assert!(judge_powershell_ast(&fx.recorded_reply(case["script"].as_str().unwrap()), &ctx, true).is_ask());
+}
+
+#[test]
+fn an_env_path_asks_when_the_caller_gave_no_environment() {
+    // A Codex approval carries no environment (TypeScript passes none there), so the same
+    // `$env:USERPROFILE` path that reads unasked in a Claude call asks, whatever the server's own
+    // environment holds.
+    let fx = fixture();
+    let case = cases().iter().find(|c| c["script"].as_str().unwrap().starts_with("Get-Content \"$env:USERPROFILE")).unwrap();
+    let ctx = fx.ctx_for(&case["ctx"]);
+    let reply = fx.recorded_reply(case["script"].as_str().unwrap());
+    assert!(matches!(judge_powershell_ast(&reply, &ctx, true), ShellVerdict::Readonly(_)));
+    let verdict = judge_powershell_ast(&reply, &ctx, false);
+    assert!(verdict.is_ask());
+    assert!(reason(&verdict).contains("which PPM was not given"), "{verdict:?}");
 }
 
 #[test]
 fn classify_returns_the_judges_verdict_for_the_parsers_tree() {
     let fx = fixture();
     let parser = FromRecording { fx: &fx, parsed: AtomicUsize::new(0) };
-    assert!(matches!(classify_powershell_command(READONLY_SCRIPT, &fx.ctx(), &parser), ShellVerdict::Readonly(_)));
-    assert!(classify_powershell_command("Start-Process notepad", &fx.ctx(), &parser).is_ask());
+    assert!(matches!(classify_powershell_command(READONLY_SCRIPT, &fx.ctx(), &parser, true), ShellVerdict::Readonly(_)));
+    assert!(classify_powershell_command("Start-Process notepad", &fx.ctx(), &parser, true).is_ask());
 }
 
 #[test]
@@ -319,12 +334,12 @@ fn classify_asks_without_parsing_for_text_it_will_not_hand_to_powershell() {
     let parser = FromRecording { fx: &fx, parsed: AtomicUsize::new(0) };
     let long = "a".repeat(9000);
     for script in ["", "   ", long.as_str(), "Get-Date\u{0}", "Get-Date\u{1b}[0m"] {
-        assert!(classify_powershell_command(script, &fx.ctx(), &parser).is_ask(), "{script:?}");
+        assert!(classify_powershell_command(script, &fx.ctx(), &parser, true).is_ask(), "{script:?}");
     }
     assert_eq!(parser.parsed.load(Ordering::SeqCst), 0);
     // 8192 UTF-16 units is the limit, counted as TypeScript counts: an astral character is two.
     let astral = "😀".repeat(4097);
-    assert!(classify_powershell_command(&astral, &fx.ctx(), &parser).is_ask());
+    assert!(classify_powershell_command(&astral, &fx.ctx(), &parser, true).is_ask());
     assert_eq!(parser.parsed.load(Ordering::SeqCst), 0);
 }
 
@@ -334,6 +349,6 @@ fn classify_asks_when_the_helper_fails_or_answers_garbage() {
     let failing = Fixed(PsParseReply::err("the PowerShell parser did not answer within 1500 ms"));
     let malformed = Fixed(PsParseReply::from_message(&json!({ "ok": true, "count": 1, "ast": null }), "5.1"));
     for parser in [&failing as &dyn PsParser, &malformed] {
-        assert!(classify_powershell_command(READONLY_SCRIPT, &fx.ctx(), parser).is_ask());
+        assert!(classify_powershell_command(READONLY_SCRIPT, &fx.ctx(), parser, true).is_ask());
     }
 }

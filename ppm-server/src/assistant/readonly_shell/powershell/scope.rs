@@ -14,6 +14,10 @@ pub(crate) struct PsScope<'a> {
     pub platform: String,
     /// Lower-cased names of plain local variables assigned earlier in the script.
     pub locals: HashSet<String>,
+    /// Whether the caller gave the environment the command runs with, so a `$env:` folder in a
+    /// path can be filled in. A Claude call carries the CLI's environment; a Codex approval
+    /// carries none, and there such a path asks, as in TypeScript.
+    pub env_given: bool,
 }
 
 /// Names a script may not assign to: PowerShell's automatic variables and the preference variables

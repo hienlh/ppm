@@ -24,7 +24,8 @@ const ALLOWED_REFS: &[&str] = &["ConvertExpressionAst.Attribute"];
 const ASSIGNMENT_OPERATORS: &[&str] =
     &["Equals", "PlusEquals", "MinusEquals", "MultiplyEquals", "DivideEquals", "RemainderEquals"];
 
-pub(crate) fn judge_powershell_ast(reply: &PsParseReply, ctx: &PolicyContext) -> ShellVerdict {
+/// `env_given`: the caller passed the environment the command runs with (`PsScope::env_given`).
+pub(crate) fn judge_powershell_ast(reply: &PsParseReply, ctx: &PolicyContext, env_given: bool) -> ShellVerdict {
     let (count, ast) = match reply {
         PsParseReply::Err(error) => return ShellVerdict::ask(format!("PowerShell could not parse the script ({error})")),
         PsParseReply::Ok { count, ast, .. } => (*count, ast),
@@ -39,7 +40,7 @@ pub(crate) fn judge_powershell_ast(reply: &PsParseReply, ctx: &PolicyContext) ->
     if let Some(r) = tree.refs.iter().find(|r| !ALLOWED_REFS.contains(&r.as_str())) {
         return ShellVerdict::ask(format!("the script uses {r} in a way PPM does not judge"));
     }
-    let mut scope = PsScope { ctx, platform: ctx.effective_platform().to_owned(), locals: HashSet::new() };
+    let mut scope = PsScope { ctx, platform: ctx.effective_platform().to_owned(), locals: HashSet::new(), env_given };
     match judge_script_block(Some(ast), &mut scope) {
         Some(refusal) => ShellVerdict::ask(refusal),
         None => ShellVerdict::readonly("every statement of the script only reads"),

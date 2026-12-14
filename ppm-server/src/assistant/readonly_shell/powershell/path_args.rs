@@ -40,6 +40,9 @@ fn expand_env_path(n: &Value, s: &PsScope<'_>) -> Result<String, String> {
         }
         names.push(name);
     }
+    if !s.env_given {
+        return Err("a path built from the environment, which PPM was not given".into());
+    }
     let env = &s.ctx.places.env;
     // `Value` is the string after escapes are processed, so `` `$env:X `` reads as a reference here
     // too; requiring one reference per nested variable, in order, refuses exactly that case.

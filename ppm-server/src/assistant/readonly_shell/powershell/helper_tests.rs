@@ -86,6 +86,9 @@ for line in sys.stdin:
         continue
     if mode == "crash":
         sys.exit(3)
+    if mode == "deep":
+        print('{{"id":"' + rid + '","ok":true,"count":1,"ast":' + '[' * 200 + ']' * 200 + '}}', flush=True)
+        continue
     if mode == "stale":
         print(json.dumps({{"id": "999", "ok": False, "error": "stale"}}), flush=True)
     ast = {{"t": "ScriptBlockAst", "Script": script}}
@@ -137,6 +140,19 @@ for line in sys.stdin:
         let dir = tempfile::tempdir().unwrap();
         let helper = helper(fake(dir.path(), "stale"), Duration::from_secs(8));
         assert_eq!(script_of(&helper.parse("Get-Date")), "Get-Date");
+        helper.stop();
+    }
+
+    #[test]
+    fn a_reply_too_deep_to_read_fails_only_that_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = helper(fake(dir.path(), "deep"), Duration::from_secs(8));
+        assert_eq!(helper.parse("Get-Date"), PsParseReply::err("PowerShell's tree for the script could not be read"));
+        let pid = helper.child_pid();
+        assert!(pid.is_some(), "the helper is kept");
+        assert_eq!(helper.parse("Get-Date"), PsParseReply::err("PowerShell's tree for the script could not be read"));
+        assert_eq!(helper.child_pid(), pid);
+        assert!(!helper.is_disabled());
         helper.stop();
     }
 

@@ -48,8 +48,10 @@ fn has_control_characters(script: &str) -> bool {
 /// The verdict for one script, parsed with `parser`. A lone surrogate (which the TypeScript judge
 /// refuses) cannot occur here: a Rust string is valid Unicode by construction, and the JSON the
 /// script arrives in is rejected before this when it holds one.
-pub(crate) fn classify_powershell_command(script: &str, ctx: &PolicyContext, parser: &dyn PsParser) -> ShellVerdict {
-    if script.trim().is_empty() {
+///
+/// `env_given`: the caller passed the environment the command runs with (`scope::PsScope::env_given`).
+pub(crate) fn classify_powershell_command(script: &str, ctx: &PolicyContext, parser: &dyn PsParser, env_given: bool) -> ShellVerdict {
+    if crate::basic::appearance::js_trim(script).is_empty() {
         return ShellVerdict::ask("the command is empty");
     }
     if script.encode_utf16().count() > MAX_SCRIPT_LENGTH {
@@ -59,5 +61,5 @@ pub(crate) fn classify_powershell_command(script: &str, ctx: &PolicyContext, par
         return ShellVerdict::ask("the script holds control characters");
     }
     let reply = parser.parse(script);
-    judge_powershell_ast(&reply, ctx)
+    judge_powershell_ast(&reply, ctx, env_given)
 }
