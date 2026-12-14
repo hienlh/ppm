@@ -18,3 +18,15 @@
   - `PPM_ALLOW_PROD_DB=1` lifts both. Set it only when reaching the live folder is the goal.
 - The `ppm` CLI is not refused: with a live server it goes through that server.
 - Check: `tests/packaging/live-home-guard.sh <ppm-server binary>`.
+
+## Spawning from the supervisor on Windows
+
+- The supervisor and the edge run detached, with no console. A console program they start without
+  `CREATE_NO_WINDOW` gets a console window of its own, which Windows Terminal (when it is the default terminal)
+  shows as a window or tab. The server is safe: it has a hidden console that its children inherit.
+- So every spawn under `supervisor/` (and `network/cloudflared.rs`, which runs there) goes through
+  `crate::hidden_spawn::command` / `tokio_command`. `hidden_spawn::tests::console_less_code_never_spawns_a_bare_command`
+  fails on a bare `Command::new` in those files. Code you add that the supervisor calls goes on `CONSOLE_LESS_FILES`.
+- Windows never reparents and does not kill a child with its parent, so anything the supervisor starts outlives a
+  supervisor that dies or is replaced. `reap_orphaned_tunnels` ends this PPM's quick tunnels whose parent is gone at
+  the next supervisor start.
