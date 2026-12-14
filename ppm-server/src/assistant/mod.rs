@@ -127,6 +127,7 @@ pub(crate) mod managers;
 pub(crate) mod manager_signals;
 pub(crate) mod memory_wait_news;
 pub(crate) mod waiting_cards;
+mod waiting_summary;
 pub(crate) use managers::{
     announce_if_manager, announce_managers_for, current_or_retired_project as manager_project_key,
     forget_session_in_db as forget_manager_session_in_db,
@@ -273,16 +274,6 @@ async fn waiting(State(s): State<Server>) -> Reply {
     api::db(s,|db|Ok(api::ok(waiting_counts(db)?))).await
 }
 fn waiting_counts(db:&Connection)->Result<Value,Failure>{
-        // `total` and `byProject` count everything "Waiting on you" lists (decisions and unseen reports alike), so the
-        // web's list always matches them; `decisions` and `reports` say how that total splits.
-        let mut stmt=db.prepare(&crate::chat::remembered_approvals::key_join(&format!("SELECT coalesce(p.name, json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName')), count(*), sum(c.kind IN ('done','failed')) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ({}){} GROUP BY 1",cards::WAITING_KINDS_SQL,report_cleanup::not_expired_sql(report_cleanup::cutoff(db,jiff::Timestamp::now().as_millisecond())))))?;
-        let mut by_project=serde_json::Map::new();
-        let (mut total,mut reports)=(0,0);
-        for row in stmt.query_map([],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))? {
-            let (name,count,of_reports)=row?;
-            total+=count;
-            reports+=of_reports;
-            if let Some(project)=name.filter(|s|!s.is_empty()){by_project.insert(project,json!(count));}
-        }
-        Ok(json!({"total":total,"byProject":by_project,"decisions":total-reports,"reports":reports}))
+    let cards = report_cleanup::list_waiting(db, jiff::Timestamp::now().as_millisecond(), false)?;
+    Ok(waiting_summary::summarize(&cards))
 }

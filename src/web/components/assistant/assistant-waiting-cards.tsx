@@ -4,7 +4,8 @@
  * Every waiting card is drawn once, whole, at its own place in the stream
  * (`use-assistant-stream-timeline.tsx`); the chip only says how many wait and gets the user to
  * them: a press on it, or on ‹ ›, scrolls the stream to that card and outlines it. It names no card
- * and no project — the stream shows those. It follows the project filter like the stream does;
+ * and no project — the stream shows those. Navigation follows the project filter; the two counts
+ * always summarize all projects, matching the project chips. The
  * cards the filter hides are a "+N" on the chip that clears it, so a count on the rail always has
  * its cards in reach. Nothing waiting, no chip.
  */
@@ -13,54 +14,36 @@ import { BellRing, ChevronLeft, ChevronRight } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { applyAssistantCard, setAssistantCardFilter, useAssistantCardsStore } from "@/stores/assistant-cards-store";
 import { applyOpenCardResult, isReportCard, orderWaitingCards, useOpenCards, waitingSplit } from "@/stores/assistant-open-cards-store";
-import { waitingSplitText } from "@/stores/assistant-waiting-store";
+import { useAssistantWaitingParts } from "@/stores/assistant-waiting-store";
 import { jumpToWaitingCard, useWaitingJumpStore } from "@/stores/assistant-waiting-jump-store";
 import type { AssistantCard } from "../../../shared/assistant-cards";
 import { WaitingStreamCard } from "./cards/waiting-stream-card";
 import { DecisionSet } from "./cards/decision-set/decision-set";
 import { isDecisionCard } from "@/lib/decision-set/decision-set-model";
-import { WaitingBadge } from "./manager-chip";
+import { WaitingCounts, waitingCountLabel } from "./waiting-counts";
+import { TEXT_CONTROL_HEIGHT, ICON_CONTROL_SIZE } from "@/lib/control-size";
 import { DismissOldReportsButton } from "./dismiss-old-reports";
 
 export const WAITING_LABEL = "Waiting on you";
 
-/** The split drawn: the decisions in the chip's red, the reports quieter. */
-function WaitingSplit({ decisions, reports }: { decisions: number; reports: number }) {
-  return (
-    <span className="inline-flex items-center gap-1 tabular-nums" data-waiting-split="">
-      {decisions > 0 && (
-        <>
-          <span className="font-semibold" data-waiting-decisions={decisions}>{decisions} to decide</span>
-          <span aria-hidden className="text-text-3">·</span>
-        </>
-      )}
-      <span className="text-text-2" data-waiting-reports={reports}>{reports} report{reports === 1 ? "" : "s"}</span>
-    </span>
-  );
-}
-
 /**
  * The chip's shell, sized like the footer's other chips (`FOOTER_CHIP`: 28px, 26px on a phone) and
  * tinted like the connection chip's alert. Its parts are buttons of their own, so it is a group.
- * On a phone the last part's 44px hit area reaches 11px past the chip, so the chip keeps that much
- * margin inside the row's clip.
  */
 const CHIP =
-  "footer-fade-in relative inline-flex h-7 shrink-0 items-center rounded-full border border-error/35 bg-error/10 text-error " +
-  "md:@max-[420px]/chat:h-8 max-md:mr-3 max-md:h-[26px]";
+  TEXT_CONTROL_HEIGHT + " footer-fade-in relative inline-flex shrink-0 items-center rounded-full border border-error/35 bg-error/10 text-error";
 
-/** The part that jumps: bell, label and count. Grows only up and down to 44px on a phone. */
+/** The part that jumps: bell, label and count. Uses the standard chip height. */
 const GO =
   "relative inline-flex h-full items-center gap-1.5 whitespace-nowrap rounded-full pl-2.5 pr-2 text-[11.5px] font-medium " +
   "transition-[background-color,transform] duration-150 motion-safe:active:scale-[0.97] can-hover:hover:bg-error/10 " +
-  "max-md:pl-[7px] max-md:after:absolute max-md:after:inset-x-0 max-md:after:-inset-y-2.5 max-md:after:content-[''] " +
+  "max-md:pl-[5px] " +
   "[&_svg]:size-3.5 [&_svg]:shrink-0";
 
-/** ‹ and ›: 22px drawn on a phone, a 44 × 44 hit area around it. */
+/** Previous and next use the standard icon control size. */
 const STEP =
-  "relative inline-flex size-6 shrink-0 items-center justify-center rounded-full text-error/80 " +
+  ICON_CONTROL_SIZE + " relative inline-flex shrink-0 items-center justify-center rounded-full text-error/80 " +
   "transition-[background-color,color] duration-150 can-hover:hover:bg-error/10 can-hover:hover:text-error " +
-  "max-md:size-[22px] max-md:after:absolute max-md:after:-inset-x-[11px] max-md:after:-inset-y-[11px] max-md:after:content-[''] " +
   "[&_svg]:size-3.5";
 
 /**
@@ -101,8 +84,8 @@ function WaitingChip({ cards, elsewhere, filter }: { cards: readonly AssistantCa
   const current = index >= 0 ? cards[index]! : null;
   const go = (card: AssistantCard) => { setCurrentId(card.id); jumpToWaitingCard(card.id); };
   const step = (by: number) => go(cards[(index + by + cards.length) % cards.length]!);
-  const { decisions, reports } = waitingSplit(cards);
-  const split = waitingSplitText(decisions, reports, ", ");
+  const { decisions, reports } = useAssistantWaitingParts();
+  const split = waitingCountLabel(decisions, reports);
 
   return (
     <div
@@ -110,7 +93,7 @@ function WaitingChip({ cards, elsewhere, filter }: { cards: readonly AssistantCa
       aria-label={split ? `${WAITING_LABEL}: ${split}` : WAITING_LABEL}
       className={CHIP}
       data-waiting-dock=""
-      data-waiting-count={cards.length}
+      data-waiting-count={decisions + reports}
     >
       {current ? (
         <button
@@ -121,17 +104,11 @@ function WaitingChip({ cards, elsewhere, filter }: { cards: readonly AssistantCa
           data-waiting-go=""
         >
           <BellRing />
-          {reports > 0 ? (
-            <WaitingSplit decisions={decisions} reports={reports} />
-          ) : (
-            <>
-              <span className="text-text">Waiting</span>
-              <WaitingBadge count={cards.length} />
-            </>
-          )}
+          <span className="text-text">Waiting</span>
+          <WaitingCounts decisions={decisions} reports={reports} />
         </button>
       ) : (
-        <span className="inline-flex items-center gap-1.5 pl-2.5 pr-1 text-[11.5px] max-md:pl-[7px] [&_svg]:size-3.5"><BellRing /></span>
+        <span className="inline-flex items-center gap-1.5 px-2 text-[11.5px]"><BellRing /><WaitingCounts decisions={decisions} reports={reports} /></span>
       )}
       {cards.length > 1 && (
         <span className="flex shrink-0 items-center pr-0.5" data-waiting-pager="">
@@ -191,17 +168,18 @@ function takeCard(card: AssistantCard): void {
  */
 export function AssistantWaitingList() {
   const all = useOpenCards();
+  const counts = useAssistantWaitingParts();
   const filter = useAssistantCardsStore((s) => s.filter);
   const scope = useMemo(() => (filter ? (c: AssistantCard) => c.projectName === filter : () => true), [filter]);
   if (!all?.length) return null;
   const ordered = orderWaitingCards(all);
   const shown = filter ? ordered.filter((c) => c.projectName === filter) : ordered;
   if (!shown.length) return null;
-  const { decisions, reports } = waitingSplit(shown);
+  const { reports } = waitingSplit(shown);
   return (
     <section aria-label={WAITING_LABEL} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4" data-waiting-list="">
       <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-text-primary">
-        {WAITING_LABEL} · {waitingSplitText(decisions, reports) ?? shown.length}
+        {WAITING_LABEL} · <WaitingCounts {...counts} />
         {reports > 0 && <DismissOldReportsButton project={filter} className="text-text-secondary can-hover:hover:bg-surface-hover" />}
       </h3>
       {/* Decisions are answered together, in the set; every other waiting card is drawn whole, the

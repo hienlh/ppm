@@ -1,3 +1,4 @@
+import { AssistantWaitingCounts } from "@/components/assistant/waiting-counts";
 import { useState, useRef, useEffect, useMemo, memo } from "react";
 import { createPortal } from "react-dom";
 import { Settings, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Smartphone, CalendarClock, Users } from "@/lib/icons";
@@ -92,10 +93,11 @@ function NavItem({ icon: Icon, label, active, badge, featureBadge, onClick, drag
 }
 
 // Footer utility item: 32×32, 16px icon.
-function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, count, dot, testId }: {
+function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, splitWaiting, count, dot, testId }: {
   icon: React.ElementType; label: string; onClick?: () => void; active?: boolean; featureBadge?: FeatureBadgeId;
   /** A count that wants attention, drawn red in the corner. */
   alert?: number;
+  splitWaiting?: boolean;
   /** A plain count, drawn in the accent colour in the corner (Schedules: runs in the next 24 h). */
   count?: number;
   /** A red dot in the opposite corner: something needs a look (Schedules: a failed or stuck run). */
@@ -117,8 +119,8 @@ function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, c
       <Icon className="size-4" />
       <FeatureBadge id={featureBadge} variant="corner" />
       {!!alert && (
-        <span aria-hidden className="absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-error px-[3px] text-[9px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--rail)]">
-          {alert > 9 ? "9+" : alert}
+        <span aria-hidden={!splitWaiting} className={`absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full ${splitWaiting ? "bg-surface" : "bg-error"} px-[3px] text-[9px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--rail)]`}>
+          {splitWaiting ? <AssistantWaitingCounts /> : alert > 9 ? "9+" : alert}
         </span>
       )}
       {!!count && (
@@ -289,6 +291,7 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
           icon={AssistantBotIcon}
           label={assistantWaiting ? `PPM Assistant · ${assistantWaiting} waiting` : "PPM Assistant"}
           alert={assistantWaiting}
+          splitWaiting
           featureBadge="assistant"
           active={assistantShown}
           onClick={() => toggleAssistant()}

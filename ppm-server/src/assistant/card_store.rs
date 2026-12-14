@@ -298,8 +298,9 @@ pub async fn announce_screens(s: &Server, card: &Value, waiting_moved: bool) {
     let events = &s.events;
     let shown = counts.as_ref().map_or(card, |(shown, _, _)| shown);
     let _ = events.send(json!({"type":"assistant:card","card":shown}).to_string());
-    if let Ok((_, counts, managers)) = counts {
-        let _ = events.send(json!({"type":"assistant:waiting_changed","total":counts["total"],"byProject":counts["byProject"],"decisions":counts["decisions"],"reports":counts["reports"]}).to_string());
+    if let Ok((_, mut counts, managers)) = counts {
+        counts["type"] = json!("assistant:waiting_changed");
+        let _ = events.send(counts.to_string());
         if let Some(list) = managers {
             let _ = events.send(json!({"type":"assistant:managers_changed","managers":list}).to_string());
         }

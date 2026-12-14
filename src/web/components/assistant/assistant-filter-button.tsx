@@ -12,7 +12,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { ManagerChatSummary } from "../../../shared/assistant-managers";
 import { AssistantFilterSheet, FILTER_EXPLAINER, FILTER_TITLE } from "./assistant-filter-sheet";
-import { ManagerDot, WaitingBadge } from "./manager-chip";
+import { AssistantWaitingCounts } from "./waiting-counts";
+import { ManagerDot } from "./manager-chip";
 
 const ALL = "__all__";
 
@@ -61,7 +62,7 @@ export function AssistantFilterButton({ filter, managers, waiting, onPick }: Pro
             <DropdownMenuRadioItem key={m.projectName} value={m.projectName} className="gap-2">
               <ManagerDot manager={m} waiting={waiting[m.projectName] ?? 0} />
               <span className="min-w-0 truncate">{m.projectName}</span>
-              <span className="ml-auto"><WaitingBadge count={waiting[m.projectName] ?? 0} /></span>
+              <span className="ml-auto"><AssistantWaitingCounts project={m.projectName} /></span>
             </DropdownMenuRadioItem>
           ))}
         </DropdownMenuRadioGroup>

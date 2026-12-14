@@ -26,6 +26,15 @@ export function parseWaiting(raw: unknown): AssistantWaiting | null {
   }
   const split = raw as { decisions?: unknown; reports?: unknown };
   const out: AssistantWaiting = { total: Math.max(0, r.total), byProject };
+  const projects = (raw as AssistantWaiting).byProjectSplit;
+  if (projects && typeof projects === "object") {
+    out.byProjectSplit = {};
+    for (const [name, counts] of Object.entries(projects)) {
+      if (counts && Number.isFinite(counts.decisions) && Number.isFinite(counts.reports)) {
+        out.byProjectSplit[name] = { decisions: Math.max(0, counts.decisions), reports: Math.max(0, counts.reports) };
+      }
+    }
+  }
   if (typeof split.decisions === "number" && typeof split.reports === "number") {
     out.decisions = Math.max(0, split.decisions);
     out.reports = Math.max(0, split.reports);
@@ -94,4 +103,15 @@ export function useAssistantWaitingWords(): string | null {
 export function useAssistantWaitingByProject(): Record<string, number> {
   useEffect(() => ensureAssistantWaiting(), []);
   return useAssistantWaitingStore((s) => s.byProject);
+}
+
+/** All count surfaces read the same server snapshot; cards are used only for navigation. */
+export function waitingParts(counts: AssistantWaiting, project?: string | null) {
+  if (project != null) return counts.byProjectSplit?.[project] ?? { decisions: counts.byProject[project] ?? 0, reports: 0 };
+  return { decisions: counts.decisions ?? counts.total, reports: counts.reports ?? 0 };
+}
+
+export function useAssistantWaitingParts(project?: string | null) {
+  useEffect(() => ensureAssistantWaiting(), []);
+  return waitingParts(useAssistantWaitingStore(), project);
 }

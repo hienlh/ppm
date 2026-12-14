@@ -485,6 +485,8 @@ export function pickCardOpenChat(
 }
 
 export interface AssistantWaiting {
+  /** The same decision/report split for each project, including unassigned cards. */
+  byProjectSplit?: Record<string, { decisions: number; reports: number }>;
   /** Everything "Waiting on you" lists: decisions and unseen reports. */
   total: number;
   byProject: Record<string, number>;

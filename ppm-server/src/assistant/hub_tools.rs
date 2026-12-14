@@ -320,16 +320,14 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
         let mut assistant_cards: Vec<Value> = Vec::new();
         // Done and failed reports the user has not dismissed yet: they wait on the user too, apart from decisions.
         let mut unseen_reports: Vec<Value> = Vec::new();
+        let mut waiting_counts = super::waiting_summary::summarize(&[]);
         {
             // Reports past `report_expiry_days` have left "Waiting on you", so they are not listed here either.
             match super::report_cleanup::list_waiting(db, now_ms, false) {
-                Ok(open) => {
+                Ok(mut open) => {
+                    open.retain(|card| project_filter.as_ref().is_none_or(|f| card["projectName"].as_str() == Some(f.as_str())));
+                    waiting_counts = super::waiting_summary::summarize(&open);
                     for card in open {
-                        if let Some(ref filter) = project_filter {
-                            if card["projectName"].as_str() != Some(filter.as_str()) {
-                                continue;
-                            }
-                        }
                         if cards::is_report_kind(card["kind"].as_str().unwrap_or("")) {
                             unseen_reports.push(attention_assistant_card(&card));
                         } else {
@@ -510,13 +508,9 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
         let tasks_uncovered: u64 = waiting_tasks.iter().filter_map(|g| g["uncovered"].as_u64()).sum();
         // `decisions` and `reports` are the numbers PPM's "Waiting on you" shows (web chip, status bar, Telegram);
         // the chats' own cards are counted apart.
-        let waiting_counts = json!({
-            "decisions": assistant_cards.len(),
-            "reports": unseen_reports.len(),
-            "chatCards": needs_decision.len() + lost_cards.len(),
-            "tasks": tasks_total,
-            "tasksWithoutCard": tasks_uncovered,
-        });
+        waiting_counts["chatCards"] = json!(needs_decision.len() + lost_cards.len());
+        waiting_counts["tasks"] = json!(tasks_total);
+        waiting_counts["tasksWithoutCard"] = json!(tasks_uncovered);
 
         let mut more = Map::new();
         for (name, list) in [
