@@ -425,11 +425,18 @@ pub(crate) async fn session_login_for(
     let key = session.clone();
     let home = s.home.clone();
     let counts = s.account_retries.clone();
-    let (mut bound,managed)=api::db(s.clone(),move|db|{
+    let (mut bound,managed,lapsed)=api::db(s.clone(),move|db|{
         if provider=="claude"{claude_accounts::clear_expired_cooldowns(db,&home,&counts)?;} // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         let id:Option<String>=db.query_row("SELECT account FROM managed_session_accounts WHERE provider=? AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?2),?2)",rusqlite::params![provider,key],|r|r.get(0)).optional()?;
         let rows=store::all(db,provider)?;
-        let mut bound=id.filter(|id|rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active" && a["reauthRequired"]!=true));
+        // TS `forSession`: a binding whose prompt cache has lapsed is routed like a new chat's (`bindingOutlivedCache`).
+        let lapsed=match id.as_deref(){
+            Some(bound) if provider=="claude" => { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+                crate::chat::prompt_cache::binding_outlived_cache(db,&home,&key,bound,chrono::Utc::now().timestamp_millis())?.then(||bound.to_owned())
+            }
+            _=>None,
+        };
+        let mut bound=id.filter(|id|lapsed.is_none() && rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active" && a["reauthRequired"]!=true));
         if provider=="claude"{ // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
             if let Some(id)=&bound{
                 let usage=claude_usage::latest(db,id)?;
@@ -439,7 +446,7 @@ pub(crate) async fn session_login_for(
                 if parked || capped || usage["session"]["utilization"].as_f64().unwrap_or(0.)>=0.95 || usage["weekly"]["utilization"].as_f64().unwrap_or(0.)>=1.{bound=None;}
             }
         }
-        Ok((bound,!rows.is_empty()))
+        Ok((bound,!rows.is_empty(),lapsed))
     }).await?;
     if !managed {
         return Ok(None);
@@ -511,6 +518,9 @@ pub(crate) async fn session_login_for(
             }
         }
     };
+    if let Some(old) = lapsed.filter(|old| *old != id) {
+        log_info!("accounts", "session={session} prompt cache lapsed on {old} — routed to {id}");
+    }
     let home = s.home.clone();
     api::db(s, move |db| {
         bind(db, &session, provider, &id)?;
@@ -1206,6 +1216,47 @@ mod usage_cap_rotation_tests {
         seed_claude_usage(&server, "a2", 0.97, 0.10);
         cap(&server, "claude", "a2", json!({"session":95}));
         assert_eq!(session_login(server.clone(), "s1".into(), "claude").await.unwrap().unwrap().0, "a1");
+    }
+
+    /// TS `forSession`: a Claude binding is held while the prompt cache behind it lives, and lets go once that cache
+    /// has lapsed, so the chat is routed like a new one (here by lowest usage, onto a2).
+    #[tokio::test]
+    async fn a_claude_binding_lapses_with_its_prompt_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        seed_claude_account(&server, "k3", "sk-ant-api03-k3");
+        seed_claude_usage(&server, "a1", 0.50, 0.10);
+        seed_claude_usage(&server, "a2", 0.10, 0.10);
+        seed_claude_usage(&server, "k3", 0.50, 0.10);
+        {
+            let db = server._db_anchor.lock().unwrap();
+            settings_store::put(&db, "account_strategy", &json!("lowest-usage")).unwrap();
+        }
+        let turn = |session: &str, account: &str, ttl: Option<i64>, ago: &str| {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO turn_usage(session_id, account_id, cache_ttl_ms, recorded_at) VALUES(?1, ?2, ?3, datetime('now', ?4))",
+                rusqlite::params![session, account, ttl, ago],
+            )
+            .unwrap();
+        };
+        let login = |session: &'static str| session_login(server.clone(), session.into(), "claude");
+        bound(&server, "s1", "claude", "a1");
+        assert_eq!(login("s1").await.unwrap().unwrap().0, "a1", "no turn yet: nothing cached, the binding holds");
+        turn("s1", "a1", Some(3_600_000), "-30 minutes");
+        assert_eq!(login("s1").await.unwrap().unwrap().0, "a1", "the cache still lives");
+        turn("s1", "a1", Some(3_600_000), "-61 minutes");
+        assert_eq!(login("s1").await.unwrap().unwrap().0, "a2", "lapsed: routed like a new chat");
+        assert_eq!(login("s1").await.unwrap().unwrap().0, "a2", "a binding set since the last turn holds");
+        // A turn that reported no window: the bound credential's decides (an hour on a subscription, 5 minutes on a key).
+        bound(&server, "s2", "claude", "a1");
+        turn("s2", "a1", None, "-10 minutes");
+        assert_eq!(login("s2").await.unwrap().unwrap().0, "a1");
+        bound(&server, "s3", "claude", "k3");
+        turn("s3", "k3", None, "-6 minutes");
+        assert_eq!(login("s3").await.unwrap().unwrap().0, "a2");
     }
 
     /// A Fable cap holds back Fable turns only.

@@ -44,6 +44,7 @@ pub(crate) mod session_worktree;
 pub(crate) mod background_shells;
 pub(crate) mod bash_output;
 pub(crate) mod context_meter;
+pub(crate) mod prompt_cache;
 pub(crate) mod claude_messages;
 pub(crate) mod claude_spare;
 pub(crate) mod claude_spawn;

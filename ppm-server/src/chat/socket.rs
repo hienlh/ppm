@@ -2038,6 +2038,8 @@ struct Preview {
     claude_control: Option<crate::claude::Controller>,
     /// What the chat's context is measured by, for `done`'s `contextWindowPct`; kept across turns.
     context: super::context_meter::ContextMeter,
+    /// The chat's last turn as this process saw it, for the greeting's `promptCache` (TS `entry.lastTurn*`).
+    prompt_cache: super::prompt_cache::Memory,
     /// The chat's last request and a person's last words, which Smart's judge reads.
     requests: super::smart::LastRequests,
     /// The sockets waiting for their `queue_take_back` answer, which TS sends the asking socket alone (`_replyId`).
@@ -4319,6 +4321,33 @@ async fn add_effort_status(server: &Server, h: &Handle, state: &mut Value) {
     state["effortStatus"] = status;
 }
 
+/// TS `promptCacheSnapshot`: when the chat's prompt cache was last written, how long it lives and what writing it again
+/// would cost, for the composer's countdown and the "cache gone cold" notice. Null for a provider with no prompt cache
+/// (only Claude declares one); the window is the API's last report, else what the chat's credential implies.
+async fn add_prompt_cache(server: &Server, h: &Handle, state: &mut Value) {
+    if h.provider != Provider::Claude {
+        state["promptCache"] = Value::Null;
+        return;
+    }
+    let memory = h.preview.lock().unwrap().prompt_cache.clone();
+    let session = state["sessionId"].as_str().unwrap_or_default().to_owned();
+    let (home, has_turn) = (server.home.clone(), memory.has_turn());
+    let read = api::db(server.clone(), move |db| {
+        let declared = super::prompt_cache::declared_ttl_ms(db, &home, &session)?;
+        // Memory forgets nothing this process saw; a chat it never ran answers from its last row.
+        let persisted = if has_turn { None } else { crate::basic::turn_usage::last_cache_state(db, &session)? };
+        Ok((declared, persisted))
+    })
+    .await;
+    state["promptCache"] = match read {
+        Ok((declared, persisted)) => super::prompt_cache::snapshot(&memory, persisted.as_ref(), Some(declared)),
+        Err(e) => {
+            log_warn!("chat", "session={} could not read its prompt cache state: {}", state["sessionId"].as_str().unwrap_or_default(), e.1);
+            Value::Null
+        }
+    };
+}
+
 /// TS `sendTurnEvents` for a chat that is not idle, read under the state lock the events are numbered under.
 fn turn_events_snapshot(h: &Handle) -> Option<Value> {
     let state = h.state.lock().unwrap();
@@ -4381,6 +4410,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
     enrich_initial_state(&server, &mut initial, h.provider, assistant).await;
     if reconnect {
         add_effort_status(&server, &h, &mut initial).await;
+        add_prompt_cache(&server, &h, &mut initial).await;
     }
     if ws
         .send(Message::Text(initial.to_string().into()))
@@ -4575,6 +4605,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             let mut state=h.state.lock().unwrap().clone();
                             enrich_initial_state(&server,&mut state,h.provider,assistant).await;
                             add_effort_status(&server,&h,&mut state).await;
+                            add_prompt_cache(&server,&h,&mut state).await;
                             let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
                             for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","aiApproved","turnBindings","boundPermissionMode"]{
                                 if let Some(value)=state.get(key){reply[key]=value.clone();}
@@ -5754,7 +5785,10 @@ impl Turn {
             Some("tool_use") if event["parentToolUseId"].is_null() => self.preview.lock().unwrap().reset_answer(),
             Some("done") => {
                 let (canonical_id, final_text, is_extension, notify_on_done, internal) = {
-                    let preview = self.preview.lock().unwrap();
+                    let mut preview = self.preview.lock().unwrap();
+                    if preview.origin != Some(crate::assistant::full_mode::TurnOrigin::Internal) {
+                        preview.prompt_cache.on_done(event.get("usage"), jiff::Timestamp::now().as_millisecond());
+                    }
                     (
                         preview.canonical.clone().unwrap_or_else(|| self.id.clone()),
                         (!preview.final_text.is_empty()).then(|| preview.final_text.clone()),
@@ -6256,6 +6290,8 @@ impl Turn {
             self.server.ext_tokens.set_turn_origin(&self.id,if msg["_extension"].is_string(){"extension"}else{"ws"});
         }
         let mut warm_window=adopted.as_ref().map_or_else(super::claude_warm::WarmWindow::new,|p|super::claude_warm::WarmWindow::of(p.started(),Some(p.cache_ttl_ms)));
+        // What this CLI's top-level calls said about the prompt cache: the turn's usage row and the composer's clock.
+        let mut call_facts=adopted.as_ref().map(|p|p.call_facts).unwrap_or_default();
         let (mut conn,mut warm_keep)=match adopted {
             Some(parked)=>(parked.conn,Some(parked.keep)),
             None=>(match &host_options{
@@ -7127,6 +7163,7 @@ impl Turn {
                         self.emit(json!({"type":"system","subtype":"compacting"}));
                     }
                     Some("system") if f["subtype"]=="compact_boundary"=>{
+                        call_facts.compacted(jiff::Timestamp::now().as_millisecond());
                         self.emit(json!({"type":"system","subtype":"compact_done"}));
                     }
                     Some("system") if f["subtype"]=="init"=>{
@@ -7657,7 +7694,7 @@ impl Turn {
                         }
                         if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
-                        if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);self.preview.lock().unwrap().context.saw_call(&f);}
+                        if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);call_facts.saw_call(&f);self.preview.lock().unwrap().context.saw_call(&f);}
                         // An API error the account path above did not take (`billing_error`, `invalid_request`, a
                         // refusal, anything on a turn with no PPM account): TS shows its hint and ends the turn in
                         // error, and skips the frame's own text.
@@ -7738,9 +7775,22 @@ impl Turn {
                         self.server.usage.add_cost(f["total_cost_usd"].as_f64());
                         let turn_usage = {
                             // The turn's token split, kept for the session's usage list and attached to `done`.
-                            let (id, result, turn_cold) = (self.id.clone(), f.clone(), cold_reason.take());
+                            let (id, result) = (self.id.clone(), f.clone());
+                            let mut facts = crate::basic::turn_usage::TurnFacts {
+                                cold_reason: cold_reason.take(),
+                                account_id: account.as_ref().map(|(id, _)| id.clone()),
+                                account_label: None,
+                                context_tokens: call_facts.context_tokens(),
+                                cache_ttl_ms: call_facts.cache_ttl_ms(),
+                                compacted_at: call_facts.compacted_at(),
+                            };
                             api::db(self.server.clone(), move |db| {
-                                Ok(crate::basic::turn_usage::record(db, &id, &result, turn_cold.as_deref())?)
+                                // `account.label ?? account.email`, as the reference labels the row.
+                                if let Some(account) = facts.account_id.as_deref() {
+                                    let record = crate::accounts::store::account(db, "claude", account)?.unwrap_or(Value::Null);
+                                    facts.account_label = record["label"].as_str().or(record["email"].as_str()).map(str::to_owned);
+                                }
+                                Ok(crate::basic::turn_usage::record(db, &id, &result, &facts)?)
                             })
                             .await
                             .ok()
@@ -7814,7 +7864,7 @@ impl Turn {
                                 keep
                             });
                             let ttl=warm_window.ttl(provider,login.token.as_deref());
-                            self.park_warm_claude(super::claude_warm::Parked::new(conn,keep,warm_print.digest(login.token.as_deref()),retry_args,warm_window.started,ttl));
+                            self.park_warm_claude(super::claude_warm::Parked::new(conn,keep,warm_print.digest(login.token.as_deref()),retry_args,warm_window.started,ttl).with_call_facts(call_facts));
                             return Ok(());
                         }
                         let _=conn.finish().await;return Ok(())},
@@ -9101,7 +9151,19 @@ impl Turn {
                             // `done` stays `success`, as the reference's mapper sends it: the error before it is what fails the turn.
                             if let Some(err)=turn_error.take(){self.record_provider_stop(&err,Some("success")).await?;}
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
-                            if let Some(value)=usage.take(){done["usage"]=value;}
+                            if let Some(value)=usage.take(){
+                                let (thread,mut row,account_id)=(canonical.clone(),value.clone(),account.as_ref().map(|(id,_)|id.clone()));
+                                let recorded=api::db(self.server.clone(),move|db|{
+                                    if let Some(id)=account_id{
+                                        let record=crate::accounts::store::account(db,"codex",&id)?.unwrap_or(Value::Null);
+                                        row["accountId"]=json!(id);
+                                        if let Some(label)=record["label"].as_str(){row["accountLabel"]=json!(label);}
+                                    }
+                                    Ok(crate::basic::turn_usage::insert(db,&thread,&row)?)
+                                }).await;
+                                if let Err(e)=recorded{log_warn!("usage","session={canonical} failed to persist codex usage: {}",e.1);}
+                                done["usage"]=value;
+                            }
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             if stopped {self.stopped_idle();} else {self.claude_done(done);}
                             self.preview.lock().unwrap().warm = true;
@@ -15415,6 +15477,10 @@ mod send_now_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_mode_tests.rs"]
 mod mode_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_prompt_cache_tests.rs"]
+mod prompt_cache_tests;
 
 #[cfg(test)]
 mod worktree_fingerprint_tests {

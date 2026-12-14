@@ -47,11 +47,29 @@ pub(crate) struct Parked {
     pub(crate) cache_ttl_ms: i64,
     /// No tab was watching at the last look: the warm idle cap has been applied for this stretch.
     pub(crate) tabless: bool,
+    /// What this process's API calls said about the cache, for the turn that takes it over (`prompt_cache`).
+    pub(crate) call_facts: super::prompt_cache::CallFacts,
 }
 
 impl Parked {
     pub(crate) fn new(conn: Connection, keep: Keep, fingerprint: String, args: Vec<String>, started: Instant, cache_ttl_ms: i64) -> Self {
-        Self { conn, keep, fingerprint, args, started, last_turn_ended_ms: jiff::Timestamp::now().as_millisecond(), cache_ttl_ms, tabless: false }
+        Self {
+            conn,
+            keep,
+            fingerprint,
+            args,
+            started,
+            last_turn_ended_ms: jiff::Timestamp::now().as_millisecond(),
+            cache_ttl_ms,
+            tabless: false,
+            call_facts: Default::default(),
+        }
+    }
+
+    /// The same CLI, with what its calls measured.
+    pub(crate) fn with_call_facts(mut self, facts: super::prompt_cache::CallFacts) -> Self {
+        self.call_facts = facts;
+        self
     }
 
     pub(crate) fn started(&self) -> Instant {
