@@ -111,8 +111,13 @@ async function check(pg, name, height) {
   if (which === "chip") {
     assert.equal(await chip.getAttribute("aria-label"), "Waiting on you: 3 to decide, 4 reports");
     assert.equal((await chip.locator("[data-waiting-split]").innerText()).replace(/\s+/g, " "), "3 to decide · 4 reports");
-    const box = await chip.boundingBox();
-    assert.equal(Math.round(box.height), height, name + " chip height");
+    // The computed height: the box is a little short while the chip fades in (a scale). design-guidelines rule 3:
+    // 28px, 32px in a desktop chat narrower than 420px (the Assistant's side panel), 26px on a phone.
+    const { css, chat } = await chip.evaluate((el) => ({
+      css: parseFloat(getComputedStyle(el).height),
+      chat: (el.closest("[class*='@container']") ?? el.parentElement).getBoundingClientRect().width,
+    }));
+    assert.equal(css, height === 28 && chat < 420 ? 32 : height, `${name} chip height (chat ${chat}px)`);
   } else {
     assert.equal((await list.innerText()).trim(), "Waiting on you · 3 to decide · 4 reports");
   }
