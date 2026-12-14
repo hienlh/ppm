@@ -1,9 +1,8 @@
-// A manager rules change an AI proposed is named `b:` + a SHA-256; Approve and Revert on its card used to answer
-// "hash is required" (ppm/298). Against a scratch ppm-server, in a real browser, desktop 1440 and phone 390:
-//   1. the card "Rules change waiting" shows the change; Approve change puts it in force and the card is answered;
-//   2. a new proposal of the same change; Revert keeps the rules in force and the card is answered;
-//   3. no red error line on the card either time.
-// The org chart is on (only then does PPM name a change `b:`), and a held change lives in both stores PPM reads.
+// Approve and Revert on every kind of "Rules change waiting" card (ppm/298): an AI's proposal to a manager's rules (named
+// `b:` + a SHA-256, which answered "hash is required"), and the held edits of the card glossary and of the rules for child
+// chats (which a page loaded before their own buttons sent to the org layer route: "Unknown rules layer"). Against a
+// scratch ppm-server, in a real browser, desktop 1440 and phone 390, each kind: the card shows the change; Approve puts
+// it in force, Revert keeps the rules in force; the card closes; no red error line.
 //
 //   PPM_RS_BINARY=<ppm-server(.exe)> PPM_RS_WEB=<dist/web> PPM_PLAYWRIGHT_MODULE=<playwright-core>/index.mjs \
 //   [PPM_PLAYWRIGHT_CHANNEL=chrome | CHROME=<chrome>] PORT=<free port, not 8080/8081> node tests/e2e/rules-change-hash-e2e.mjs <out dir>
@@ -12,7 +11,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -50,26 +49,69 @@ const token = db.prepare("SELECT token FROM auth").get().token;
 const IN_FORCE = "- Answer in Vietnamese\n";
 const PROPOSED = "- Answer in Vietnamese\n- Open a child chat for every fix\n";
 const key = project;
-const hash = "b:" + createHash("sha256").update(`project/${key}\0${IN_FORCE}\0${PROPOSED}`).digest("hex");
 const cardId = "c0ffee00-0000-4000-8000-000000000298";
+const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 
-/** The manager of bots-company holds the AI's proposal, and its card waits in "Waiting on you". */
-function seed() {
+/** The project and its manager chat, the org chart on (only then does PPM name an AI's proposal `b:`). */
+function seedProject() {
   db.exec("DELETE FROM assistant_cards");
   db.prepare("INSERT OR IGNORE INTO projects(path,name,sort_order) VALUES(?,'bots-company',0)").run(key);
   db.prepare("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES('mgr-298','bots-company','QL bots-company','2026-12-14T00:00:00Z')").run();
-  db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('agent_org','{\"enabled\":true}')").run();
-  db.prepare(`INSERT OR REPLACE INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at,
-    rules_approved,rules_accepted,rules_proposed,rules_pending_hash) VALUES(?1,?1,'mgr-298','claude','user',1,?2,?2,?3,?4)`).run(key, IN_FORCE, PROPOSED, hash);
-  db.prepare(`INSERT OR REPLACE INTO org_rules(scope_kind,scope_id,approved,accepted,proposed,pending_hash,approved_at,updated_at)
-    VALUES('project',?1,?2,?2,?3,?4,1,1)`).run(key, IN_FORCE, PROPOSED, hash);
-  const payload = { rulesHash: hash, rulesReason: "approval_required", projectName: "bots-company", rulesComplete: true,
-    changes: [{ op: "add", line: "- Open a child chat for every fix" }] };
-  db.prepare(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at)
-    VALUES(?1,'rules_change',?2,'mgr-298','The project''s manager chat proposed a change to its rules','',?3,'open',?4,?4)`)
-    .run(cardId, key, JSON.stringify(payload), Date.now());
+  db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('agent_org',?)").run(JSON.stringify({ enabled: true }));
+  db.prepare(`INSERT OR IGNORE INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+    VALUES(?1,?1,'mgr-298','claude','user',1)`).run(key);
 }
-const rules = () => ({ ...db.prepare("SELECT accepted,proposed,pending_hash FROM org_rules WHERE scope_kind='project' AND scope_id=?").get(key) });
+function card(title, payload) {
+  db.prepare(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at)
+    VALUES(?1,'rules_change',?2,'mgr-298',?3,'',?4,'open',?5,?5)`).run(cardId, key, title, JSON.stringify(payload), Date.now());
+}
+
+/** A held edit of a project file: the file holds `edited`, the user approved `approved`. */
+function heldKind(scope, file, store, title, approved, edited, shows) {
+  return {
+    name: scope, shows, closed: "resolved",
+    seed() {
+      seedProject();
+      mkdirSync(join(project, ".ppm"), { recursive: true });
+      writeFileSync(join(project, ".ppm", file), edited);
+      const hash = sha256(edited);
+      db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)").run(store, JSON.stringify({ [key]: { approved, pendingHash: hash } }));
+      card(title, { changes: [{ op: "add", line: shows }], rulesComplete: true, rulesHash: hash, rulesScope: { kind: scope, id: key }, projectName: "bots-company" });
+    },
+    check(action) {
+      const all = JSON.parse(db.prepare("SELECT value FROM settings WHERE key=?").get(store).value)[key];
+      assert.equal(all.pendingHash ?? null, null, `${scope} ${action}: nothing waits`);
+      if (action === "approve") assert.equal(all.approved, edited, `${scope}: the edit is approved`);
+      else assert.equal(readFileSync(join(project, ".ppm", file), "utf8").trim(), approved, `${scope}: the approved copy is back in the file`);
+    },
+  };
+}
+
+const KINDS = [
+  {
+    name: "manager-rules", shows: "Open a child chat for every fix", closed: "answered",
+    // An AI's proposal to the manager's rules, named `b:` + SHA-256 of layer, base and text (`propose::proposal_hash`).
+    seed() {
+      seedProject();
+      const hash = "b:" + sha256(`project/${key}\0${IN_FORCE}\0${PROPOSED}`);
+      db.prepare("UPDATE manager_chats SET rules_approved=?2,rules_accepted=?2,rules_proposed=?3,rules_pending_hash=?4 WHERE project_key=?1")
+        .run(key, IN_FORCE, PROPOSED, hash);
+      db.prepare(`INSERT OR REPLACE INTO org_rules(scope_kind,scope_id,approved,accepted,proposed,pending_hash,approved_at,updated_at)
+        VALUES('project',?1,?2,?2,?3,?4,1,1)`).run(key, IN_FORCE, PROPOSED, hash);
+      card("The project's manager chat proposed a change to its rules", { rulesHash: hash, rulesReason: "approval_required", projectName: "bots-company",
+        rulesComplete: true, changes: [{ op: "add", line: "- Open a child chat for every fix" }] });
+    },
+    check(action) {
+      const r = { ...db.prepare("SELECT accepted,proposed,pending_hash FROM org_rules WHERE scope_kind='project' AND scope_id=?").get(key) };
+      assert.deepEqual(r, { accepted: action === "approve" ? PROPOSED : IN_FORCE, proposed: null, pending_hash: null }, `manager rules ${action}`);
+      if (action === "approve") assert.ok(readFileSync(join(project, ".ppm", "manager.md"), "utf8").includes("Open a child chat for every fix"), ".ppm/manager.md written");
+    },
+  },
+  heldKind("glossary", "glossary.md", "card_glossaries", "The manager changed the card glossary",
+    "# Card glossary\n- **Merge** = join a branch", "# Card glossary\n- **Merge** = join a branch\n- **Release** = publish to npm", "- **Release** = publish to npm"),
+  heldKind("child_rules", "child.md", "child_rules", "The rules for child chats (.ppm/child.md) changed",
+    "- Never open ppm.db", "- Never open ppm.db\n- Build ppm-server on the Mac only", "- Build ppm-server on the Mac only"),
+];
 const cardStatus = () => db.prepare("SELECT status FROM assistant_cards WHERE id=?").get(cardId)?.status;
 const waitFor = async (what, fn, ms = 20000) => {
   for (const until = Date.now() + ms; Date.now() < until;) {
@@ -95,34 +137,35 @@ try {
       } catch { /* opaque origin */ }
     }, token);
     const pg = await ctx.newPage();
-    for (const [action, button, accepted] of [["approve", "Approve change", PROPOSED], ["revert", "Revert", IN_FORCE]]) {
-      seed();
+    for (const kind of KINDS) for (const [action, button] of [["approve", "Approve change"], ["revert", "Revert"]]) {
+      const shot = `rules-${kind.name}-${name}-${action}`;
+      kind.seed();
       await pg.goto(`${base}/project/bots-company/assistant`);
-      const card = pg.locator(`[data-assistant-card="rules_change"][data-card-status="open"]:visible`).first();
+      const cardEl = pg.locator(`[data-assistant-card="rules_change"][data-card-status="open"]:visible`).first();
       // A phone folds "Waiting on you" into a bar above the composer: open it as the user would.
       const folded = pg.getByText(/waiting/i).first();
-      if (mobile && !(await card.isVisible().catch(() => false)) && await folded.waitFor({ timeout: 15000 }).then(() => true, () => false)) await folded.tap();
-      await card.waitFor({ timeout: 45000 }).catch(async (e) => {
-        await pg.screenshot({ path: join(out, `rules-hash-${name}-${action}-missing.png`) });
+      if (mobile && !(await cardEl.isVisible().catch(() => false)) && await folded.waitFor({ timeout: 15000 }).then(() => true, () => false)) await folded.tap();
+      await cardEl.waitFor({ timeout: 45000 }).catch(async (e) => {
+        await pg.screenshot({ path: join(out, `${shot}-missing.png`) });
         throw e;
       });
-      await card.scrollIntoViewIfNeeded();
-      assert.match(await card.textContent(), /Open a child chat for every fix/);
-      await pg.screenshot({ path: join(out, `rules-hash-${name}-${action}-before.png`) });
-      const press = card.getByRole("button", { name: button });
+      await cardEl.scrollIntoViewIfNeeded();
+      assert.ok((await cardEl.textContent()).includes(kind.shows), `${shot}: the card shows the change`);
+      await pg.screenshot({ path: join(out, `${shot}-before.png`) });
+      const press = cardEl.getByRole("button", { name: button });
       await press.waitFor({ timeout: 15000 });
       if (mobile) await press.tap(); else await press.click();
-      await waitFor(`${name} ${action}: card answered`, () => cardStatus() === "answered");
-      assert.deepEqual(rules(), { accepted, proposed: null, pending_hash: null }, `${name} ${action}: the rules`);
-      // The red line the bug left on the card must not be there.
-      assert.equal(await pg.getByText("hash is required").count(), 0, `${name} ${action}: no "hash is required"`);
+      await waitFor(`${shot}: card closed`, () => cardStatus() === kind.closed).catch(async (e) => {
+        await pg.screenshot({ path: join(out, `${shot}-stuck.png`) });
+        throw e;
+      });
+      kind.check(action);
+      // Neither red line the bug left on these cards may be there.
+      for (const bad of ["hash is required", "Unknown rules layer"]) assert.equal(await pg.getByText(bad).count(), 0, `${shot}: no "${bad}"`);
       await pg.waitForTimeout(600);
-      await pg.screenshot({ path: join(out, `rules-hash-${name}-${action}-after.png`) });
-      if (action === "approve") {
-        assert.ok(readFileSync(join(project, ".ppm", "manager.md"), "utf8").includes("Open a child chat for every fix"), ".ppm/manager.md written");
-      }
+      await pg.screenshot({ path: join(out, `${shot}-after.png`) });
       checks += 3;
-      console.log(`ok ${name}: ${button} -> card answered, rules ${action === "approve" ? "in force" : "kept"}`);
+      console.log(`ok ${name} ${kind.name}: ${button} -> card ${kind.closed}, ${action === "approve" ? "change in force" : "rules kept"}`);
     }
     await ctx.close();
   }
