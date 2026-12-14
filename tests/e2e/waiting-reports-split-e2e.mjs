@@ -1,28 +1,23 @@
-// "Waiting on you" counts the done and failed reports the user has not dismissed beside the decisions, and says how
-// the count splits (ppm/233), in a real browser against a scratch ppm-rs server:
-//   1. GET /api/assistant/waiting and /cards/open count the open reports, with `decisions` and `reports`;
-//   2. desktop (1440px): the Assistant's chip reads "3 to decide · 4 reports" at 28px tall;
-//   3. phone (390px): the same at 26px;
-//   4. dismissing a report takes one off the chip at once.
-//
-//   PPM_RS_BINARY=<ppm-server> PPM_RS_WEB=<dist/web> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome> \
-//   [CLAUDE_CLI=<claude>] PORT=<free odd port> node tests/e2e/waiting-reports-split-e2e.mjs <out dir>
-//
-// With CLAUDE_CLI the Assistant's chat (and its footer chip) renders; its API URL is a closed port, so nothing is
-// ever sent to a model. Without it the Assistant shows the waiting list instead, which is checked the same way.
-//
+// Waiting counts in a real browser against an isolated Rust server (ppm/305).
+// Checks shared project/total splits, expiry, desktop + 390px sizing, long-press and live dismissal.
+// PPM_RS_BINARY=<exe> PPM_RS_WEB=<web build> PLAYWRIGHT_MODULE=<playwright-core/index.mjs>
+// CHROME=<chrome> CLAUDE_CLI=<claude> PORT=<odd scratch port> node this-file.mjs <fresh out dir>
+// CLAUDE_CLI enables the footer; its API points at a closed port, so no model is contacted.
+// Without it the fixture checks the no-provider waiting list instead.
 // Requires Node with node:sqlite. All DB access is inside the fresh scratch output folder.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
 const port = Number(need("PORT"));
 assert.ok(port % 2 === 1 && ![3210, 8080, 8081, 8291, 3291].includes(port), "an odd scratch port");
-const { chromium } = await import(need("PLAYWRIGHT_MODULE"));
+const modulePath = need("PLAYWRIGHT_MODULE");
+const { chromium } = await import(modulePath.startsWith("file:") ? modulePath : pathToFileURL(modulePath).href);
 
 const home = join(out, "home"), rsHome = join(out, "rust"), bin = join(out, "bin"), alpha = join(out, "alpha");
 for (const d of [home, rsHome, bin, alpha]) mkdirSync(d, { recursive: true });
@@ -136,6 +131,7 @@ async function check(pg, name, height) {
       chat: (el.closest("[class*='@container']") ?? el.parentElement).getBoundingClientRect().width,
     }));
     assert.equal(css, height, `${name} chip height (chat ${chat}px)`);
+    assert.equal(await chip.locator('[aria-label="Next waiting card"]').evaluate((el) => parseFloat(getComputedStyle(el).height)), height === 28 ? 24 : 22);
   } else {
     assert.equal(await list.locator("[data-waiting-decisions]").innerText(), "3");
     assert.equal(await list.locator("[data-waiting-reports]").innerText(), "4");
@@ -146,15 +142,28 @@ async function check(pg, name, height) {
   })));
   assert.equal(parts.reduce((n, p) => n + p.decisions, 0), 3);
   assert.equal(parts.reduce((n, p) => n + p.reports, 0), 4);
+  const heights = await pg.locator("[data-manager-chip-row]:visible [data-manager-chip]")
+    .evaluateAll((els) => els.map((el) => parseFloat(getComputedStyle(el).height)));
+  assert.ok(heights.every((h) => h === height), `${name} project chip heights`);
   const explanation = pg.locator("[data-manager-chip-row]:visible [data-waiting-split]").first();
   assert.match(await explanation.getAttribute("title"), /Needs decision:.*Unread reports:.*not expired/);
+  const colors = await explanation.evaluate((el) => ["decisions", "reports"].map((part) => getComputedStyle(el.querySelector(`[data-waiting-${part}]`)).color));
+  assert.notEqual(colors[0], colors[1], "decisions and reports have distinct colours");
+  // The standalone scratch binary has no bundled extension app. Close only its known fixture
+  // notice, which otherwise covers the phone's project chips; all page errors still fail below.
+  const fixtureNotice = pg.locator("[data-sonner-toast]").filter({ hasText: 'Extension "@ppm/ext-git-graph" failed to activate' });
+  if (await fixtureNotice.count()) {
+    await fixtureNotice.locator("[data-close-button]").click();
+    await fixtureNotice.waitFor({ state: "hidden" });
+  }
+  await pg.screenshot({ path: join(out, `ppm-305-waiting-${name}.png`) });
   if (name === "phone") {
     await explanation.dispatchEvent("touchstart");
     await pg.waitForTimeout(650);
     assert.ok(await pg.getByText(/Unread reports:.*not expired/).count(), "long-press explanation is visible");
     await explanation.dispatchEvent("touchend");
+    await pg.screenshot({ path: join(out, "ppm-305-waiting-phone-explanation.png") });
   }
-  await pg.screenshot({ path: join(out, `ppm-305-waiting-${name}.png`) });
   return which;
 }
 
