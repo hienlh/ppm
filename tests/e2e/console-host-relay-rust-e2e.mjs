@@ -21,8 +21,8 @@
  *      status says so and the relay closes 1008;
  *   5. (PPM_CH_REAL_STATUS=1) the installed service passes the server-process check and reports `on`.
  */
-import { spawn } from "node:child_process";
-import { createServer } from "node:net";
+import { spawn, spawnSync } from "node:child_process";
+import { connect, createServer } from "node:net";
 import { mkdtempSync, mkdirSync, copyFileSync, readFileSync, unlinkSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,15 +116,43 @@ async function startServer(extra) {
   p.stdout.on("data", grab);
   p.stderr.on("data", grab);
   for (let i = 0; i < 240; i++) {
-    try { if ((await fetch(`http://127.0.0.1:${apiPort}/api/health`)).ok) return p; } catch { /* not yet */ }
+    try {
+      if ((await fetch(`http://127.0.0.1:${apiPort}/api/health`)).ok) {
+        // `__serve__` prints no password: read the token the scratch database was given (read-only,
+        // the scratch folder only).
+        if (!token) {
+          const { Database } = await import("bun:sqlite");
+          const db = new Database(join(data, "ppm-rs.db"), { readonly: true });
+          token = db.query("SELECT token FROM auth").get()?.token ?? null;
+          db.close();
+        }
+        return p;
+      }
+    } catch { /* not yet */ }
     await sleep(250);
   }
   throw new Error("the scratch server did not answer /api/health");
 }
+/** Child processes of `pid` right now (the server's own helpers), to stop by exact PID with it. */
+function childPids(pid) {
+  const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+    `Get-CimInstance Win32_Process -Filter 'ParentProcessId=${pid}' | ForEach-Object { $_.ProcessId }`], { encoding: "utf8", windowsHide: true });
+  return (r.stdout ?? "").split(/\s+/).map(Number).filter((n) => n > 0);
+}
+const portOpen = (port) => new Promise((resolve) => {
+  const s = connect({ host: "127.0.0.1", port });
+  s.once("connect", () => { s.destroy(); resolve(true); });
+  s.once("error", () => resolve(false));
+});
 async function stopServer(p) {
   if (p.exitCode !== null) return;
+  const children = childPids(p.pid);
   p.kill();
   await Promise.race([new Promise((r) => p.once("exit", r)), sleep(5_000)]);
+  for (const c of children) {
+    try { process.kill(c); console.log(`stopped the server's child pid ${c}`); } catch { /* already gone */ }
+  }
+  for (let i = 0; i < 75 && (await portOpen(apiPort)); i++) await sleep(200);
 }
 const api = (path, init = {}) => fetch(`http://127.0.0.1:${apiPort}${path}`, {
   ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
@@ -173,7 +201,7 @@ try {
   pass("the Console Host binary is up in developer mode on its own pipe");
 
   server = await startServer({ PPM_CONSOLE_HOST_TEST_PIPES: pipePrefix });
-  check(token, "the scratch server printed its access password");
+  check(token, "the scratch database has a token");
   pass(`scratch Rust PPM up on 127.0.0.1:${apiPort} (pid ${server.pid})`);
 
   // 1. status and off through the control pipe.
@@ -255,6 +283,19 @@ try {
     console.log(`installed service: service=${s.service} core=${s.coreVersion ?? "?"} ui=${s.uiVersion ?? "?"} relay=${s.relayEnabled} directListening=${s.directListening} session=${s.session ? s.session.path : "none"}${s.error ? ` error=${s.error}` : ""}`);
     check(s.supported === true && s.service === "on", "the installed service answers and passes the server-process check");
     pass("GET /api/console-host/status against the installed PPMConsoleHost service: on (hello + status only)");
+    // The scratch database's configured port is 8080, which another program may hold; a CLI then refuses
+    // to write past a listener it cannot verify. Point it at this test's port (through the running
+    // scratch server), so once that server stops the CLI finds nothing and asks the service itself.
+    const runCli = (args) => new Promise((resolve) => {
+      const p = spawn(exe, args, { env: scratchEnv({}), windowsHide: true });
+      started.push(p);
+      let out = "", err = "";
+      p.stdout.on("data", (d) => { out += d; });
+      p.stderr.on("data", (d) => { err += d; });
+      p.on("exit", (code) => resolve({ code, out, err }));
+    });
+    const setPort = await runCli(["config", "set", "port", String(apiPort)]);
+    check(setPort.code === 0, `config set port: ${setPort.err.trim()}`);
     await stopServer(server);
     server = null;
     const cli = await new Promise((resolve) => {
@@ -265,7 +306,13 @@ try {
       p.stderr.on("data", (d) => { err += d; });
       p.on("exit", (code) => resolve({ code, out, err }));
     });
-    const parsed = JSON.parse(cli.out);
+    let parsed;
+    if (!cli.out.trim()) {
+      const who = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        `Get-NetTCPConnection -LocalPort ${apiPort} -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($_.OwningProcess)"; '{0} {1} pid={2} {3} parent={4}' -f $_.State, $_.LocalAddress, $_.OwningProcess, $p.Name, $p.ParentProcessId }`], { encoding: "utf8", windowsHide: true });
+      console.log(`port ${apiPort} now:\n${who.stdout}`);
+    }
+    try { parsed = JSON.parse(cli.out); } catch { throw new Error(`CLI printed no JSON (exit ${cli.code}): ${cli.err.trim()}`); }
     check(cli.code === 0 && parsed.service === "on" && /asked the service directly/.test(cli.err), `CLI ${cli.code} ${parsed.service} ${cli.err.trim()}`);
     pass("`ppm console-host status` with no PPM running asks the installed service directly: on");
   }
