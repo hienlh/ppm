@@ -196,6 +196,23 @@ fn cases() -> &'static [Value] {
     CASES["cases"].as_array().expect("cases list")
 }
 
+/// Cases whose expected verdict holds on Windows only. A native program receives its argument
+/// as written, so on a POSIX host `rg … <proj>\src` names a file called `proj\src` beside the
+/// project, which `judge_read_path` refuses. The TypeScript judge reads it as `<proj>/src`
+/// because Bun's path resolution treats `\` as a separator on POSIX too (measured on macOS:
+/// `canonicalPath("<proj>\\src")` answers `<proj>/src`); asking is the stricter answer, and on
+/// Windows, where `\` is a separator for the program as well, both agree.
+const WINDOWS_ONLY_READS: &[&str] = &[r"rg -n TODO C:\ppmfx\proj\src"];
+
+fn expected_here(c: &Value) -> &str {
+    let script = c["script"].as_str().unwrap();
+    if !cfg!(windows) && WINDOWS_ONLY_READS.contains(&script) {
+        "ask"
+    } else {
+        c["expected"].as_str().unwrap()
+    }
+}
+
 #[test]
 fn adversarial_corpus_holds_at_least_70_cases_every_one_with_the_expected_verdict() {
     let fx = fixture();
@@ -204,7 +221,7 @@ fn adversarial_corpus_holds_at_least_70_cases_every_one_with_the_expected_verdic
     let (mut readonly, mut ask) = (0, 0);
     for c in cases() {
         let script = c["script"].as_str().unwrap();
-        let expected = c["expected"].as_str().unwrap();
+        let expected = expected_here(c);
         let verdict = judge_powershell_ast(&fx.recorded_reply(script), &fx.ctx_for(&c["ctx"]));
         match verdict {
             ShellVerdict::Readonly(_) => readonly += 1,

@@ -607,7 +607,15 @@ async function runClassifierCorpora() {
       };
     });
     const rsAst = rustJudgeBatch(psAstQueries);
-    const astDisagreements = POWERSHELL_CORPUS.flatMap((c, i) => (rsAst[i].verdict === c.expected ? [] : [{ script: c.script, expected: c.expected, got: rsAst[i] }]));
+    // On a POSIX host a native program receives `<proj>\src` as one file name, which Rust refuses;
+    // TS reads it as `<proj>/src` because Bun resolves `\` as a separator there too. Only that
+    // stricter answer is tolerated, and only for this case.
+    const posixStricter = new Set(["rg -n TODO C:\\ppmfx\\proj\\src"]);
+    const astDisagreements = POWERSHELL_CORPUS.flatMap((c, i) => {
+      if (rsAst[i].verdict === c.expected) return [];
+      if (posixStricter.has(c.script) && rsAst[i].verdict === "ask") return [];
+      return [{ script: c.script, expected: c.expected, got: rsAst[i] }];
+    });
     assert.deepEqual(astDisagreements, [], "Rust PowerShell judge on recorded trees must match TS");
 
     // Verify live TS PowerShell classifier on Linux (no pwsh) returns ask without executing anything
