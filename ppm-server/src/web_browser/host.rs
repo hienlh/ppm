@@ -161,6 +161,20 @@ impl HeldInput {
         self.keys.retain(|(c, _, _)| c != code);
     }
 
+    /// CDP `modifiers` bits of the Alt/Ctrl/Meta/Shift keys held now: a pointer message carries
+    /// none, and Shift+click only extends a selection when the mouse event says Shift is down.
+    fn modifiers(&self) -> u32 {
+        self.keys.iter().fold(0, |m, (code, _, _)| {
+            m | match code.as_str() {
+                "AltLeft" | "AltRight" => 1,
+                "ControlLeft" | "ControlRight" => 2,
+                "MetaLeft" | "MetaRight" => 4,
+                "ShiftLeft" | "ShiftRight" => 8,
+                _ => 0,
+            }
+        })
+    }
+
     fn drain_release_calls(&mut self) -> Vec<(&'static str, Value)> {
         let mut calls = Vec::new();
         for (code, key, vk) in self.keys.drain(..) {
@@ -2555,7 +2569,7 @@ impl WebBrowserState {
                 down,
                 click_count,
             } => {
-                let buttons_val = {
+                let (buttons_val, modifiers) = {
                     let mut g = self.inner.lock().unwrap();
                     g.last_input_at = now_ms();
                     let bit = button_bit(&button);
@@ -2566,25 +2580,13 @@ impl WebBrowserState {
                     if down == Some(false) {
                         g.held_input.buttons &= !bit;
                     }
-                    current
+                    (current, g.held_input.modifiers())
                 };
                 self.pacer_note_input(false);
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let x = (x_frac.clamp(0.0, 1.0) * vp.css_width as f64).round();
                     let y = (y_frac.clamp(0.0, 1.0) * vp.css_height as f64).round();
-                    let kind = match down {
-                        Some(true) => "mousePressed",
-                        Some(false) => "mouseReleased",
-                        None => "mouseMoved",
-                    };
-                    let params = json!({
-                        "type": kind,
-                        "x": x,
-                        "y": y,
-                        "button": if down.is_none() { "none" } else { button.as_str() },
-                        "buttons": buttons_val,
-                        "clickCount": if down.is_none() { 0 } else { click_count.unwrap_or(1) },
-                    });
+                    let params = pointer_params(x, y, &button, down, click_count, buttons_val, modifiers);
                     let _ = cdp
                         .send("Input.dispatchMouseEvent", params, Some(&tab.session_id))
                         .await;
@@ -2913,6 +2915,45 @@ pub fn clear_data_dirs(home: &std::path::Path) {
     let _ = std::fs::remove_file(cdp::tabs_file(home));
 }
 
+/// The `Input.dispatchMouseEvent` params of one pointer message. A move made while a button is
+/// held must name that button: Chrome starts and keeps a drag selection only for a `mouseMoved`
+/// whose `button` is `left` (with `none` the press selects nothing however far it is dragged).
+pub(crate) fn pointer_params(
+    x: f64,
+    y: f64,
+    button: &str,
+    down: Option<bool>,
+    click_count: Option<i64>,
+    buttons: u32,
+    modifiers: u32,
+) -> Value {
+    let kind = match down {
+        Some(true) => "mousePressed",
+        Some(false) => "mouseReleased",
+        None => "mouseMoved",
+    };
+    let button = if down.is_some() {
+        button
+    } else if buttons & 1 != 0 {
+        "left"
+    } else if buttons & 4 != 0 {
+        "middle"
+    } else if buttons & 2 != 0 {
+        "right"
+    } else {
+        "none"
+    };
+    json!({
+        "type": kind,
+        "x": x,
+        "y": y,
+        "button": button,
+        "buttons": buttons,
+        "clickCount": if down.is_none() { 0 } else { click_count.unwrap_or(1) },
+        "modifiers": modifiers,
+    })
+}
+
 fn button_bit(button: &str) -> u32 {
     match button {
         "left" => 1,
@@ -3060,5 +3101,58 @@ mod video_slot_tests {
         encoding.push_back(t0);
         assert_eq!(release_stale_pictures(&mut encoding, &mut pacer, t0 + Duration::from_secs(5)), 1);
         assert_eq!(pacer.in_flight, 0);
+    }
+}
+
+#[cfg(test)]
+mod pointer_drag_tests {
+    use super::*;
+
+    #[test]
+    fn a_move_while_left_is_held_names_left_so_chrome_extends_the_selection() {
+        let p = pointer_params(40.0, 20.0, "none", None, None, 1, 0);
+        assert_eq!(p["type"], "mouseMoved");
+        assert_eq!(p["button"], "left");
+        assert_eq!(p["buttons"], 1);
+        assert_eq!(p["clickCount"], 0);
+    }
+
+    #[test]
+    fn a_move_with_nothing_held_stays_none() {
+        assert_eq!(pointer_params(1.0, 1.0, "none", None, None, 0, 0)["button"], "none");
+    }
+
+    #[test]
+    fn a_move_names_the_held_button_left_before_middle_before_right() {
+        let b = |buttons| pointer_params(0.0, 0.0, "none", None, None, buttons, 0)["button"].clone();
+        assert_eq!(b(4), "middle");
+        assert_eq!(b(2), "right");
+        assert_eq!(b(1 | 2), "left");
+        assert_eq!(b(2 | 4), "middle");
+    }
+
+    #[test]
+    fn press_and_release_keep_their_own_button_and_click_count() {
+        let down = pointer_params(5.0, 6.0, "left", Some(true), Some(2), 1, 0);
+        assert_eq!((down["type"].as_str(), down["button"].as_str(), down["clickCount"].as_i64()), (Some("mousePressed"), Some("left"), Some(2)));
+        let up = pointer_params(5.0, 6.0, "right", Some(false), Some(3), 2, 0);
+        assert_eq!((up["type"].as_str(), up["button"].as_str(), up["clickCount"].as_i64()), (Some("mouseReleased"), Some("right"), Some(3)));
+    }
+
+    #[test]
+    fn held_modifier_keys_reach_the_mouse_event_so_shift_click_extends() {
+        let mut held = HeldInput::default();
+        assert_eq!(held.modifiers(), 0);
+        held.key_down("ShiftLeft".into(), "Shift".into(), 16);
+        held.key_down("KeyA".into(), "a".into(), 65);
+        assert_eq!(held.modifiers(), 8);
+        held.key_down("ControlRight".into(), "Control".into(), 17);
+        held.key_down("AltLeft".into(), "Alt".into(), 18);
+        held.key_down("MetaLeft".into(), "Meta".into(), 91);
+        assert_eq!(held.modifiers(), 1 | 2 | 4 | 8);
+        held.key_up("ShiftLeft");
+        assert_eq!(held.modifiers(), 1 | 2 | 4);
+        let p = pointer_params(1.0, 1.0, "left", Some(true), Some(1), 1, held.modifiers());
+        assert_eq!(p["modifiers"], 7);
     }
 }
