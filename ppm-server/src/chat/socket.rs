@@ -9662,6 +9662,9 @@ impl Turn {
         );
         let mut in_flight: usize = 1;
         let mut live = self.acp.take().unwrap();
+        // The turn's store scrub is scheduled however the turn is left (`store_scrub.fire()` at its end, the guard's drop
+        // on any early `?` exit), ppm/142.
+        let mut store_scrub = crate::vault::agy_store::TurnScrub::new(&self.server.vault.redactor, &self.id, &live.acp_session_id, &brain_dirs);
         live.continue_asked = false;
         live.out_of_turn_deadline = None;
         live.task_watch = None;
@@ -10109,14 +10112,9 @@ impl Turn {
             }
         }
 
-        // A vault value handed to this chat is taken out of agy's own store (transcripts and conversation
-        // database) once the turn has settled, as Claude's and Codex's transcripts are (ppm/92).
-        {
-            let (conversation, dirs) = (live.acp_session_id.clone(), brain_dirs.clone());
-            self.server.vault.redactor.schedule_turn_ended(self.id.clone(), move || {
-                crate::vault::agy_store::agy_store_files(&conversation, &dirs)
-            });
-        }
+        // A vault value handed to this chat is taken out of agy's own store (transcripts, both databases and the
+        // summaries files) once the turn has settled, as Claude's and Codex's transcripts are (ppm/92).
+        store_scrub.fire();
         if keep_alive {
             let sys_dir = find_transcript_path(&live.acp_session_id, &brain_dirs)
                 .map(|loc| loc.brain_dir.join(&live.acp_session_id).join(".system_generated"))
@@ -15219,6 +15217,10 @@ mod notify_done_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_send_now_tests.rs"]
 mod send_now_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_agy_vault_tests.rs"]
+mod agy_vault_tests;
 
 #[cfg(all(test, unix))]
 #[path = "live_mode_tests.rs"]
