@@ -1331,8 +1331,14 @@ impl Sink for Relay {
         let extras = self.task_extras.as_ref().and_then(|f| f(card));
         let line = updated_line_html(card);
         let kind = card["kind"].as_str().unwrap_or_default().to_owned();
-        for (chat, message_id) in self.store.refs(&id) {
-            self.codes.drop_group(&group_of(&id, &chat));
+        let refs = self.store.refs(&id);
+        // The old version's codes go once per chat, before any copy is drawn again: a chat can hold several copies (the
+        // card, and one sent back under a reply), and dropping per copy would spend the codes the previous copy just got.
+        let chats: std::collections::BTreeSet<&String> = refs.iter().map(|(chat, _)| chat).collect();
+        for chat in chats {
+            self.codes.drop_group(&group_of(&id, chat));
+        }
+        for (chat, message_id) in refs.iter().cloned() {
             if !reachable.contains(&chat) {
                 continue;
             }
@@ -1755,6 +1761,36 @@ mod tests {
         assert!(matches!(r.codes.peek(Some(data), "5"), super::super::buttons::Take::Ok { action: Action::Card(p), .. } if p.op == "ok" && p.card_id == "c1"));
         assert!(matches!(r.codes.peek(Some(data), "6"), super::super::buttons::Take::No), "a code works in its own chat only");
         assert_eq!(r.store.refs("c1").len(), 2);
+    }
+
+    /// `report_update`: every copy of the card is edited with buttons for the new version that work, the old version's are
+    /// spent, and one line goes under each copy. Two copies in one chat (the card, and one sent back under a reply) must
+    /// both keep working buttons.
+    #[tokio::test]
+    async fn an_updated_card_is_edited_in_every_copy_with_fresh_buttons_and_one_line_under_each() {
+        let r = rig(vec!["5"], Detail::Full);
+        let mut card = decision("c1");
+        r.relay.send(std::slice::from_ref(&card), None);
+        r.relay.queue.when_idle().await;
+        let old = r.fake.sent("sendMessage")[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap().to_owned();
+        assert!(r.relay.offer("5", &card, "👉 again", Some(1), None));
+        r.relay.queue.when_idle().await;
+        assert_eq!(r.store.refs("c1").len(), 2);
+        card["title"] = json!("Ship it tonight?");
+        card["payload"] = json!({"rev": 1, "updateNote": "19:10: CI green"});
+        r.relay.updated(&card);
+        r.relay.queue.when_idle().await;
+        assert!(matches!(r.codes.peek(Some(&old), "5"), super::super::buttons::Take::No), "the old version's button is spent");
+        let edits = r.fake.sent("editMessageText");
+        assert_eq!(edits.len(), 2, "both copies edited");
+        for e in &edits {
+            assert!(e["text"].as_str().unwrap().contains("Ship it tonight?"));
+            let data = e["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap();
+            assert!(matches!(r.codes.peek(Some(data), "5"), super::super::buttons::Take::Ok { action: Action::Card(p), .. } if p.rev == Some(1)), "a working button for the new version");
+        }
+        let lines: Vec<Value> = r.fake.sent("sendMessage").into_iter().filter(|m| m["text"].as_str().unwrap().contains("Card c1 updated")).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0]["text"].as_str().unwrap().contains("19:10: CI green"));
     }
 
     #[tokio::test]
