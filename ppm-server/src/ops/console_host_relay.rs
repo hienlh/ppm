@@ -104,7 +104,7 @@ static ACTIVE: Mutex<Option<(u64, mpsc::UnboundedSender<(u16, String)>)>> = Mute
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// For tests: whether a relay is currently held.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn has_active() -> bool {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
@@ -359,6 +359,10 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), &mut self.task).await.expect("relay ended").unwrap();
             self.closed.lock().unwrap().clone().expect("closed")
         }
+        /// The viewer goes away (its socket closes).
+        fn hang_up(&mut self) {
+            self.to_relay = mpsc::unbounded_channel().0;
+        }
         fn send(&self, b: &[u8]) {
             self.to_relay.send(ViewerMsg::Binary(b.to_vec())).unwrap();
         }
@@ -412,7 +416,7 @@ mod tests {
         h.send(&[0x10]);
         assert_eq!(read_exact(&mut pipe, 4 + frame.len()).await, hex("00000034017b2274223a2268656c6c6f222c2276223a312c2270617468223a2272656c6179222c22636c69656e74457068223a224141227d"));
         assert_eq!(read_exact(&mut pipe, 5).await, hex("0000000110"));
-        drop(h.to_relay);
+        h.hang_up();
         assert_eq!(h.closed_with().await, (1000, "viewer closed".into()));
     }
 
@@ -518,7 +522,8 @@ mod tests {
         second.send(b"x");
         assert_eq!(read_exact(&mut p2, 5).await, encode_frame(b"x"));
         assert!(has_active());
-        drop(second.to_relay);
+        let mut second = second;
+        second.hang_up();
     }
 
     #[tokio::test]
