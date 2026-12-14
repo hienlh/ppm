@@ -85,6 +85,8 @@ pub(crate) fn build_manager_block(
     .join("\n")
 }
 
+/// The entry with no glossary: the server always goes through `manager_context_entry_with_glossary`.
+#[cfg(test)]
 pub(crate) fn manager_context_entry(
     project_name: &str,
     approved: &str,
