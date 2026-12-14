@@ -5,6 +5,10 @@
 //! the transport is always the DevTools port (the one ppm/266 broke); on macOS and Linux the default is the pipe and
 //! `PPM_WEB_BROWSER_CDP=port` exercises the port instead. The TS counterpart is
 //! `tests/integration/web-browser-chrome.test.ts`.
+//!
+//! Do not kill this test from outside on the port transport: Chrome outlives it (the next run stops it). On macOS run
+//! it only with a `HOME` that has a login keychain or with `--use-mock-keychain` in the launch arguments, or Chrome
+//! asks for a keychain on the user's screen.
 use super::cdp::{pid_file, preferred_transport};
 use serde_json::{json, Value};
 use std::{
@@ -53,8 +57,13 @@ async fn real_chrome_opens_reads_and_stops_a_loopback_page() {
         eprintln!("skipped: set PPM_TEST_REAL_CHROME=1 to run against a real Chrome or Edge");
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("ppm-home");
+    // A fixed folder, not a fresh tempdir: a run killed from outside leaves Chrome running on the port transport
+    // (nothing tells it its parent died), and only the same folder's `chrome.pid.json` + profile path can name that
+    // Chrome to stop it. `kill_orphan_chrome` stops it only if pid, start time and `--user-data-dir` all match.
+    let root = std::env::temp_dir().join("ppm-real-chrome-test");
+    let home = root.join("ppm-home");
+    super::cdp::kill_orphan_chrome(&home).await;
+    let _ = std::fs::remove_dir_all(&root);
     let s = crate::test_server(&home);
     let settings = json!({ "enabled": true, "allowLocalhost": true });
     crate::api::db(s.clone(), move |db| {
@@ -104,8 +113,9 @@ async fn real_chrome_opens_reads_and_stops_a_loopback_page() {
             .await
             .unwrap_or_else(|e| panic!("browser_open failed: {e:?}"));
         eprintln!("ai_open: {opened}");
+        // Not the page's <title>: the message carries the tab title as Chrome last reported it, and on Windows the load
+        // can finish before Chrome's title update arrives (measured: "127.0.0.1:<port>" there, the real title on macOS).
         assert!(opened.contains(&url), "{opened}");
-        assert!(opened.contains(PAGE_TITLE), "{opened}");
 
         let snapshot = s
             .web_browser
@@ -143,4 +153,5 @@ async fn real_chrome_opens_reads_and_stops_a_loopback_page() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert!(gone, "Chrome {chrome_pid} still running after stop");
+    let _ = std::fs::remove_dir_all(&root);
 }
