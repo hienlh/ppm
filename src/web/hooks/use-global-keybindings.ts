@@ -1,4 +1,5 @@
 import { isMinimalTab } from "@/lib/minimal-mode";
+import { openWaitingWindow } from "@/components/assistant/waiting/open-waiting-window";
 import { toggleAssistant } from "@/components/assistant/open-assistant";
 import { insideKeyboardOwner } from "@/lib/keyboard-owner";
 import { useEffect, useState, useCallback } from "react";
@@ -291,6 +292,7 @@ export function useGlobalKeybindings() {
         if (dispatchSearchKeys(e, m)) return;
         // Show/hide the Assistant from anywhere, the composer, an editor and a terminal included
         // (the terminal hands the key over: see `use-terminal.ts`).
+        if (m(e, "open-waiting")) { e.preventDefault(); openWaitingWindow(); return; }
         if (m(e, "open-assistant")) {
           e.preventDefault();
           toggleAssistant({ focusComposer: true });
@@ -342,6 +344,7 @@ export function useGlobalKeybindings() {
 
       // Show/hide the Assistant's side panel. A toggle, unlike the palette's "PPM Assistant",
       // which only ever opens it.
+      if (match(e, "open-waiting")) { e.preventDefault(); openWaitingWindow(); return; }
       if (match(e, "open-assistant")) {
         e.preventDefault();
         toggleAssistant({ focusComposer: true });

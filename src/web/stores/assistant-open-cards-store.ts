@@ -26,6 +26,7 @@ export interface WaitingFocus {
 }
 
 interface OpenCardsState {
+  error?: string | null;
   /** Null until the first answer. */
   cards: AssistantCard[] | null;
   focus: WaitingFocus | null;
@@ -92,10 +93,10 @@ async function refresh(): Promise<void> {
     // rather than drop it, or a list still empty would stay empty for the page's life.
     if (asked !== changes) { void refresh(); return; }
     if (!Array.isArray(cards)) return;
-    useOpenCardsStore.setState({ cards: cards.filter(isWaitingCard).sort(byAge) });
+    useOpenCardsStore.setState({ cards: cards.filter(isWaitingCard).sort(byAge), error: null });
   } catch {
     // A server without the Assistant, or a transient failure: the list stays as it was.
-    if (useOpenCardsStore.getState().cards === null) useOpenCardsStore.setState({ cards: [] });
+    useOpenCardsStore.setState({ error: "Could not load waiting cards" });
   }
 }
 

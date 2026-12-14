@@ -49,6 +49,7 @@ export const TAB_TYPE_ICONS: Record<TabType, LucideIcon> = {
   logs: ScrollText,
   schedules: CalendarClock,
   "org-chart": Users,
+  waiting: ListTodo,
   assistant: BotMessageSquare,
   task: ListTodo,
   "org-rules": ScrollText,

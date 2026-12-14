@@ -557,6 +557,9 @@ impl Bridge {
                 store: Arc::new(LiveStore(store_server)),
                 home: Some((*s.home).clone()),
                 chat_link: Some(Arc::new(move |card| {
+                    if crate::assistant::card_store::is_waiting(card) || (card["status"] == "open" && crate::assistant::cards::is_report_kind(card["kind"].as_str().unwrap_or_default())) {
+                        return super::unread_reports::link(&crate::notifications::cached_link_base(&link_server), card["projectName"].as_str(), card["id"].as_str());
+                    }
                     if let Some(sid) = card["sessionId"].as_str().filter(|s| !s.is_empty()) {
                         if let Some(url) = live_chat_link(&link_server, card, sid) {
                             return Some(url);

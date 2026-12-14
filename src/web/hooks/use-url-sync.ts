@@ -5,6 +5,8 @@ import { deriveTabId } from "@/stores/panel-utils";
 import { tabSessionId } from "@/lib/tab-session-id";
 import { useWindowStore } from "@/components/floating-window/window-store";
 import { openSettings } from "@/components/settings/open-settings";
+import { waitingLink, type WaitingTarget } from "@/components/assistant/waiting/window-model";
+import { openWaitingWindow } from "@/components/assistant/waiting/open-waiting-window";
 import { openAssistant } from "@/components/assistant/open-assistant";
 import { isAssistantProject } from "../../shared/assistant-project";
 import { assistantLinkFromLocation, type AssistantDeepLink } from "@/lib/assistant-deep-link";
@@ -32,6 +34,7 @@ import { addressWithoutEnrolLink, holdEnrolCode, type EnrolLink } from "@/remote
 // ---------------------------------------------------------------------------
 
 export interface UrlState {
+  waiting?: WaitingTarget | null;
   projectName: string | null;
   tabType: TabType | null;
   tabIdentifier: string | null;
@@ -65,7 +68,7 @@ const TASK_ID_RE = /^[0-9a-f-]{8,64}$/i;
 const VALID_TAB_TYPES: TabType[] = [
   "terminal", "chat", "editor", "database", "db-structure", "db-sql", "sqlite",
   "git-diff", "settings",
-  "extension", "group", "design", "assistant", "task",
+  "extension", "group", "design", "assistant", "waiting", "task",
 ];
 
 // ---------------------------------------------------------------------------
@@ -95,6 +98,8 @@ export function parseUrlState(location: Pick<Location, "pathname" | "search"> = 
   const path = location.pathname;
   const params = new URLSearchParams(location.search);
   const openChat = params.get("openChat");
+  const waiting = waitingLink(path, location.search);
+  if (waiting) return { projectName: null, tabType: null, tabIdentifier: null, openChat: null, assistant: null, waiting };
 
   // The Assistant's virtual project is never a workspace to open, whatever an address says:
   // an address naming it opens the Assistant instead, and its `openChat` is the Assistant's.
@@ -375,11 +380,20 @@ export function openRulesChangeFromAddress(cardId: string): void {
 }
 
 /** Auto-open or focus a tab based on URL state */
+export function openWaitingFromAddress(target: WaitingTarget): void {
+  window.history.replaceState(null, "", "/");
+  onceWindowLayerIsReady(() => openWaitingWindow(target));
+}
+
 export function autoOpenFromUrl(
   tabType: TabType,
   tabIdentifier: string | null,
   projectName: string,
 ): void {
+  if (tabType === "waiting") {
+    onceWindowLayerIsReady(() => openWaitingWindow());
+    return;
+  }
   if (tabType === "settings") {
     onceWindowLayerIsReady(() => openSettings());
     return;
@@ -446,7 +460,8 @@ export function useUrlSync() {
   // Listen for back/forward navigation
   useEffect(() => {
     function handlePopState() {
-      const { tabType, tabIdentifier } = parseUrlState();
+      const { tabType, tabIdentifier, waiting } = parseUrlState();
+      if (waiting) { openWaitingFromAddress(waiting); return; }
       if (!tabType) return;
 
       isPopState.current = true;

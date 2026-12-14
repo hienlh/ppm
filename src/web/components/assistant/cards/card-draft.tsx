@@ -5,14 +5,16 @@
  * The "to" line opens the place the draft replies into, in a new tab: the report's `draft_link`,
  * else an https URL written in the recipient (`draftToParts`). Nothing else becomes a link.
  */
+import { useCardWindow } from "./card-window-context";
 import { Send } from "@/lib/icons";
 import { escapeHiddenCharacters } from "../../../../shared/reveal-hidden-characters";
 import { draftToParts } from "../../../../shared/card-draft-link";
 import type { CardDraft as Draft } from "../../../../shared/assistant-cards";
 
 export function CardDraft({ draft }: { draft: Draft }) {
+  const windowCard = useCardWindow();
   return (
-    <figure className="m-0 overflow-hidden rounded-lg border border-border bg-panel-2" data-card-draft="">
+    <figure className={windowCard ? "m-0 border-l-2 border-border pl-3" : "m-0 overflow-hidden rounded-lg border border-border bg-panel-2"} data-card-draft="">
       <figcaption className="flex items-center gap-1.5 border-b border-border px-3 py-1.5 text-[11px] text-text-subtle">
         <Send className="size-3 shrink-0" />
         <span className="shrink-0 font-medium uppercase tracking-wide">Draft</span>

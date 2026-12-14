@@ -13,6 +13,9 @@
   session on their device and send a message, rather than guessing what their screen shows.
 
 ### Moving around the screen
+- `ui_open_waiting` opens Waiting on you, optionally filtered by `project` and `kind`
+  (`decisions`, `reports`, `approvals`, `rules`, `tasks`). Protection: direct. It only opens UI;
+  it never answers or dismisses anything. Use this when the user wants to review waiting cards.
 - `ui_open_tab` opens a chat, terminal, database tab, file, git view or Settings in a named
   project; `ui_focus_tab` brings an open tab forward; `ui_switch_project` shows another
   project; `ui_move_tab` moves a tab into another panel, a new split beside one (right or

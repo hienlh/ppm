@@ -64,7 +64,7 @@ import {
 } from "./dock-actions";
 
 /** Tab types that can only have 1 instance per project (the Assistant: one overall) */
-const SINGLETON_TYPES = new Set<TabType>(["settings", "git-log", "assistant"]);
+const SINGLETON_TYPES = new Set<TabType>(["settings", "git-log", "assistant", "waiting"]);
 
 /**
  * One tab per table's data, per table's structure and per object's SQL, as in DBGate: opening one

@@ -1,3 +1,4 @@
+import { openWaitingFromAddress } from "@/hooks/use-url-sync";
 import { isMinimalTab } from "@/lib/minimal-mode";
 import { useEffect, useState, useCallback, useRef, lazy, Suspense } from "react";
 import { Toaster } from "@/components/ui/sonner";
@@ -264,6 +265,7 @@ export function App() {
       // names no project: the Assistant opens over whichever one is on screen, so it opens even
       // when there is none.
       const openAssistantFromUrl = () => {
+        if (urlState.waiting) openWaitingFromAddress(urlState.waiting);
         if (urlState.assistant) openAssistantFromAddress(urlState.assistant);
         // A `/files?path=` address opens the file browser the same way: over whatever is on screen.
         if (urlState.filesPath) openFileBrowserFromAddress(urlState.filesPath);

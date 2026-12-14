@@ -154,6 +154,7 @@ const TAB_COMPONENTS: Record<TabType, React.LazyExoticComponent<React.ComponentT
       default: m.OrgChartTab,
     })),
   ),
+  waiting: lazy(() => import("@/components/assistant/waiting/waiting-window").then(m => ({ default: m.WaitingWindow }))),
   assistant: lazy(() =>
     import("@/components/assistant/assistant-tab").then((m) => ({
       default: m.AssistantTab,

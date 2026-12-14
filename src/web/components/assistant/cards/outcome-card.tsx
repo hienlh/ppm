@@ -3,6 +3,7 @@
  * saw itself, which carries no manager's provenance line), and the Assistant pausing its own
  * messages. The morning digest has its own card (`digest-card.tsx`).
  */
+import { useCardWindow } from "./card-window-context";
 import { CircleCheckIcon, ExternalLink, Pause, X, XCircle } from "@/lib/icons";
 import { CardImages } from "./card-images";
 import { CardFiles } from "./card-files";
@@ -16,19 +17,24 @@ type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
 
 export function OutcomeCard({ card, onCard }: Props) {
   const { busy, error, run } = useCardAction(onCard);
+  const windowCard = useCardWindow();
   const failed = card.kind === "failed";
   return (
     <CardShell
       card={card}
       look={failed ? { label: "Failed", Icon: XCircle, tone: "fail" } : { label: "Done", Icon: CircleCheckIcon, tone: "ok" }}
       error={error}
-      actions={(
+      actions={!windowCard && (
         <CardButton title="Open manager chat" onClick={() => openCardManagerChat(card)} disabled={!card.sessionId}>
           <ExternalLink className="size-3.5" />Open chat
         </CardButton>
       )}
       secondary={(
-        <CardButton variant="ghost" secondary disabled={busy} onClick={() => void run(() => dismissAssistantCard(card.id))}>
+        <CardButton variant="ghost" secondary disabled={busy} onClick={() => void run(async () => {
+          const result = await dismissAssistantCard(card.id);
+          windowCard?.onReportDismissed?.(result.card);
+          return result;
+        })}>
           <X className="size-3.5" />Dismiss
         </CardButton>
       )}
@@ -36,7 +42,7 @@ export function OutcomeCard({ card, onCard }: Props) {
       <h4 className="text-[15px] font-semibold leading-snug text-text-primary" data-card-title="">{card.title}</h4>
       {/* A report only tells: long text folds even while the card is open. */}
       {/* A task-changes card lists its changes as rows with Undo; the body repeats them as text for Telegram. */}
-      {card.body && !card.payload.taskChanges?.length && <CardText text={card.body} fold projectName={card.projectName} />}
+      {card.body && !card.payload.taskChanges?.length && <CardText text={card.body} fold={!windowCard} projectName={card.projectName} />}
       {!!card.payload.taskChanges?.length && <p className="text-xs text-text-subtle">Made in a turn PPM started, not one you wrote in.</p>}
       <CardImages images={card.payload.images} />
       <CardFiles files={card.payload.files} />

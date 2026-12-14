@@ -14,6 +14,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, Undo2, X } from "@/lib/icons";
 import { cardRefusal, replyToAssistantCard } from "@/lib/assistant-cards-api";
 import { useCardReplyStore, type CardReplyTarget } from "@/stores/assistant-card-reply-store";
+import { TEXT_BUTTON, ICON_CONTROL_SIZE } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { useProjectStore } from "@/stores/project-store";
 import { useCardVoiceReply } from "@/hooks/use-card-voice-reply";
@@ -26,7 +27,7 @@ export const REPLYING_TO_CARD = "Replying to card";
  * With no props it answers the card the Assistant's composer was pointed at; a manager chat passes
  * the card it is answering in place, and how to close the bar.
  */
-export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => void } = {}) {
+export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => void; compact?: boolean; onCard?: (card: import("../../../../shared/assistant-cards").AssistantCard) => void } = {}) {
   const storeTarget = useCardReplyStore((s) => s.target);
   const storeClose = useCardReplyStore((s) => s.close);
   const target = props.target ?? storeTarget;
@@ -69,7 +70,8 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
     if (voice.draft ? !spoken : !text.trim()) return;
     setBusy(true); setError(null);
     try {
-      await replyToAssistantCard(target.cardId, spoken?.text ?? text, force, [], spoken ? { voice: spoken.voice } : {});
+      const result = await replyToAssistantCard(target.cardId, spoken?.text ?? text, force, [], spoken ? { voice: spoken.voice } : {});
+      props.onCard?.(result.card);
       if (spoken) voice.sent();
       close();
     } catch (e) {
@@ -87,6 +89,7 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
   return (
     <div className="px-1 pt-0.5" data-card-reply-bar="">
       <div
+        hidden={props.compact}
         className="mb-2 flex items-center gap-2 rounded-md border border-border border-l-2 border-l-primary bg-surface/60 py-1 pl-2 pr-0.5 text-xs"
         data-card-reply-quote=""
       >
@@ -99,7 +102,7 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
         </span>
         <button
           type="button" onClick={close} aria-label="Stop replying to this card" title="Stop replying to this card"
-          className="flex size-11 shrink-0 items-center justify-center rounded-md text-text-secondary hover:bg-surface-elevated md:size-7"
+          className={cn("flex shrink-0 items-center justify-center rounded-md text-text-secondary hover:bg-surface-elevated", ICON_CONTROL_SIZE)}
         >
           <X className="size-4" />
         </button>
@@ -109,7 +112,7 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
           <span className="flex-1">{question}</span>
           <button
             type="button" disabled={busy} onClick={() => void send(true)}
-            className="inline-flex h-11 items-center justify-center rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground md:h-7 md:text-xs"
+            className={cn(TEXT_BUTTON, "inline-flex items-center justify-center bg-primary text-primary-foreground")}
           >
             Send anyway
           </button>
@@ -138,7 +141,7 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
         <CardVoiceMicButton voice={voice} typed={text} disabled={busy} className="mb-2.5 max-md:mb-1.5" />
         <button
           type="button" onClick={submit} disabled={busy || (!text.trim() && !voice.draft)} aria-label="Send to the manager chat"
-          className={cn("flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground disabled:opacity-50 md:size-9")}
+          className={cn(ICON_CONTROL_SIZE, "flex shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground disabled:opacity-50")}
         >
           <ArrowUp className="size-4" />
         </button>

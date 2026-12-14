@@ -33,6 +33,7 @@ export type TabType =
   | "logs"
   | "schedules"
   | "org-chart"
+  | "waiting"
   | "assistant"
   | "task"
   | "org-rules"

@@ -10,6 +10,7 @@ import {
 } from "@/lib/icons";
 import { openExplorer } from "@/components/os-explorer/open-explorer";
 import { openSettings } from "@/components/settings/open-settings";
+import { openWaitingWindow } from "@/components/assistant/waiting/open-waiting-window";
 import { openAssistant } from "@/components/assistant/open-assistant";
 import { openRemoteAccess } from "@/components/settings/remote-access/remote-access-tab-store";
 import { openPortForwarding } from "@/components/tunnels/open-port-forwarding";
@@ -65,6 +66,7 @@ export function builtInCommands(ctx: CommandContext): AppCommand[] {
   const bound = (binding: string) => ({ binding, shortcut: formatShortcut(ctx.getBinding(binding)) || undefined });
 
   return [
+    { id: "waiting", label: "Waiting on you", icon: BotMessageSquare, changesData: false, keywords: "decisions reports approvals unread", ...bound("open-waiting"), run: () => openWaitingWindow() },
     {
       id: "chat", label: "New AI Chat", icon: MessageSquare, keywords: "ai assistant claude", changesData: false,
       ...bound("open-chat"), run: (c) => openProjectTab(c, "chat", "AI Chat"),

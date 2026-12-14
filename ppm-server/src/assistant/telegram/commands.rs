@@ -11,7 +11,8 @@ use super::{
 use crate::notifications::escape_html;
 use serde_json::{json, Value};
 
-pub const BOT_COMMANDS: [(&str, &str); 8] = [
+pub const BOT_COMMANDS: [(&str, &str); 9] = [
+    ("reports", "Unread reports with dismiss buttons (optionally: a project)"),
     ("new", "Start a new conversation (optionally: claude or codex)"),
     ("sessions", "Switch to another conversation"),
     ("status", "Which chats need you today"),
@@ -70,6 +71,7 @@ pub fn help_text(name: &str, org_on: bool) -> String {
         format!("<b>{}</b> — PPM Assistant, the AI that works on your PPM.", escape_html(name))
     };
     let mut lines = vec![
+        "/reports — unread reports by project, with Dismiss and Open in PPM".into(),
         "".to_owned(),
         "Just write a message: it answers here and in PPM's Assistant window, which share one conversation.".into(),
         "Anything that changes something (sending a message into a chat, running a command…) shows a card first; answer it here or in PPM.".into(),
