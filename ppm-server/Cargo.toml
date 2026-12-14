@@ -7,6 +7,10 @@ edition = "2021"
 # Builds the paired suites run (p10-upgrade, p15-cli-lifecycle): reads PPM_RS_TEST_NPM_PACKAGE so the updater can be
 # pointed at their fake registry. Never in a release; scripts/npm-packages.ts refuses such a binary.
 contract-tests = []
+# Honours PPM_CONSOLE_HOST_TEST_PIPES, pointing the Console Host pipes at a stand-in service (the
+# Windows end-to-end run against `ppm-console-host.exe dev`). Never in a release: those names are not
+# protected and the server-process check is skipped for them.
+console-host-test-pipes = []
 
 [dependencies]
 axum = { version = "0.8", features = ["ws","multipart"] }

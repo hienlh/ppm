@@ -340,7 +340,7 @@ async fn ppm_status(s: &Server) -> Result<String, String> {
         "platform": { "os": platform_os(), "arch": platform_arch(), "release": platform_release() },
         // The two addresses Remote Desktop opens at, never a code or a password (`console-host-links.ts`).
         "remoteDesktop": super::remote_desktop_links::remote_desktop_links(
-            &crate::ops::console_host::service_status(),
+            &crate::ops::console_host_status::current_status().await,
             s.network.tunnel_service.get_tunnel_url(&s.home).as_deref(),
         ),
     });

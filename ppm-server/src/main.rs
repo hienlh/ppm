@@ -906,6 +906,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
         .route("/ws/web-browser", get(web_browser::ws_upgrade))
         .route("/ws/android", get(android::ws_upgrade))
         .route("/ws/remote-desktop", get(remote_desktop::ws_upgrade))
+        .route("/ws/console-host-relay", get(ops::console_host_relay::ws_upgrade))
         .route("/ws/global", get(api::socket))
         .fallback(static_files::unmatched_req)
         .method_not_allowed_fallback(static_files::unmatched_req)
