@@ -76,7 +76,18 @@ pub(in crate::org) async fn save(State(s): State<Server>, headers:axum::http::He
     apply(s, body(&raw)?, false,None,site(&headers)).await
 }
 pub(in crate::org) async fn decide(State(s): State<Server>, headers:axum::http::HeaderMap, raw: Bytes) -> Reply {
-    apply(s, body(&raw)?, true,None,site(&headers)).await
+    let input = body(&raw)?;
+    // A held project file (the card glossary, the rules for child chats) is no org layer: it is decided by that file,
+    // as its own route and a Telegram press do. A page loaded before those cards had their own buttons sends its card's
+    // scope here, and the user got "Unknown rules layer" for a change that was perfectly decidable.
+    if let Some(held) = input["kind"].as_str().and_then(crate::assistant::held_file::by_scope) {
+        let action = input["action"].as_str().filter(|a| matches!(*a, "approve" | "revert")).ok_or_else(|| api::bad("action must be approve or revert"))?;
+        let hash = input["hash"].as_str().filter(|h| !h.is_empty()).ok_or_else(|| api::bad("hash is required"))?;
+        let key = input["id"].as_str().filter(|k| !k.is_empty()).ok_or_else(|| api::bad("A layer id is required"))?;
+        held.decide(&s, key, action, hash).await.map_err(|e| Failure(StatusCode::CONFLICT, e))?;
+        return Ok(api::ok(json!({"layer": Value::Null})));
+    }
+    apply(s, input, true,None,site(&headers)).await
 }
 
 fn site(headers:&axum::http::HeaderMap)->Option<String>{

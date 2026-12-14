@@ -23,8 +23,18 @@ async fn save_rules(State(s):State<Server>,Path(project):Path<String>,headers:ax
 async fn decide_rules(State(s):State<Server>,Path(project):Path<String>,headers:axum::http::HeaderMap,raw:Bytes)->Reply{
     let v:Value=serde_json::from_slice(&raw).unwrap_or(Value::Null);
     if !matches!(v["action"].as_str(),Some("approve"|"revert")){return Err(api::bad("action must be approve or revert"));}
-    if !v["hash"].as_str().is_some_and(|h| h.len()==64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))){return Err(api::bad("hash is required"));}
+    if !v["hash"].as_str().is_some_and(is_rules_change_hash){return Err(api::bad("hash is required"));}
     crate::org::apply_manager(s,project,v,true,headers).await
+}
+/// A SHA-256 in lowercase hex, as the TypeScript route required.
+fn is_sha256_hex(h:&str)->bool{
+    h.len()==64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// The name of a held change to a manager's rules. A file edited on disk is named by its SHA-256 (`guard.rs`); a change an
+/// AI proposed through the rules tools is named `b:` + the SHA-256 of its layer, base and text (`propose::proposal_hash`),
+/// which the TypeScript build never made. Refusing that form here left every proposed change with no working Approve.
+pub(crate) fn is_rules_change_hash(h:&str)->bool{
+    is_sha256_hex(h.strip_prefix("b:").unwrap_or(h))
 }
 /// Approve or Revert on a held edit of the project's card glossary (`card_glossary::decide`).
 async fn decide_glossary(State(s):State<Server>,Path(project):Path<String>,raw:Bytes)->Reply{
@@ -37,7 +47,8 @@ async fn decide_child_rules(State(s):State<Server>,Path(project):Path<String>,ra
 async fn decide_held(s:Server,project:String,raw:Bytes,held:&'static super::held_file::HeldFile)->Reply{
     let v:Value=serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let Some(action)=v["action"].as_str().filter(|a| matches!(*a,"approve"|"revert")) else {return Err(api::bad("action must be approve or revert"));};
-    let Some(hash)=v["hash"].as_str().filter(|h| h.len()==64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) else {return Err(api::bad("hash is required"));};
+    // A held project file is always named by its plain SHA-256 (`held_file::compare`).
+    let Some(hash)=v["hash"].as_str().filter(|h| is_sha256_hex(h)) else {return Err(api::bad("hash is required"));};
     let key=api::db(s.clone(),move|db|current_or_retired_project(db,&project)).await?;
     held.decide(&s,&key,action,hash).await.map_err(|e| Failure(StatusCode::CONFLICT,e))?;
     Ok(api::ok(json!({})))
@@ -722,3 +733,7 @@ mod rules_key_tests {
         assert!(current_or_retired_project(&db, r"C:\Users\PC\other").is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "managers_rules_decision_tests.rs"]
+pub(crate) mod rules_decision_tests;

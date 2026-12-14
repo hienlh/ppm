@@ -175,7 +175,7 @@ fn keep_and_add(accepted: &str, added: &[String], held: &[String]) -> String {
     appended(accepted, &keep.join("\n")).unwrap_or_else(|| accepted.to_owned())
 }
 
-pub(super) fn proposal_hash(kind: &str, id: &str, base: &str, next: &str) -> String {
+pub(crate) fn proposal_hash(kind: &str, id: &str, base: &str, next: &str) -> String {
     let digest = Sha256::digest(format!("{kind}/{id}\0{base}\0{next}").as_bytes());
     format!("b:{digest:x}")
 }

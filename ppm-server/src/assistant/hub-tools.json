@@ -170,6 +170,38 @@
     }
   },
   {
+    "name": "rules_change_decide",
+    "title": "Approve or revert a held rules change",
+    "description": "Approve or Revert a held rules change (a \"Rules change waiting\" card: a manager's rules, a project's glossary or rules for child chats, an org rules layer) when the user asks you to. It always shows the user a card first, even in Full mode, with the whole change; only their Allow decides it, and the decision is logged. Find the card with chats_attention or card_lookup first. Approve is refused when PPM cannot show the whole change here or the rules moved since it was proposed; Revert keeps the rules in force and always works while the change waits.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "card": {
+          "type": "string",
+          "description": "The rules change card's id, or at least its first 4 characters."
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "approve",
+            "revert"
+          ],
+          "description": "approve puts the change in force; revert drops it and keeps the rules in force."
+        }
+      },
+      "required": [
+        "card",
+        "decision"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "ppm_cli_reference",
     "title": "PPM CLI reference",
     "description": "How to run the `ppm` command line against this PPM: how a command finds this PPM and prints the one it reached, that writes go through the running server, which commands need no server, which steps only the user takes, and the secret rule. Without `group`, that plus an index of the command groups; with `group`, that group's commands and options. For what the Assistant's own tools do not cover (extensions, rarer git operations such as worktrees, settings): projects, chats, git, schedules, forwards and database connections have tools of their own, with cards. Running a command is a shell call, which asks the user; a refusal from an AI chat is advice, not a lock.",
