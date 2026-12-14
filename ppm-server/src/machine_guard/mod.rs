@@ -126,6 +126,16 @@ impl Places {
 
     /// Whether a resolved, normalized path is the live database (or a glob that could name it) or in its backups.
     fn protects(&self, path: &str) -> bool {
+        // Git Bash's `/c/…` names the same file as `c:/…` (on Windows `norm_str` has already turned it).
+        if let Some(drive) = paths::git_bash_drive(path) {
+            if self.protects_exact(&drive) {
+                return true;
+            }
+        }
+        self.protects_exact(path)
+    }
+
+    fn protects_exact(&self, path: &str) -> bool {
         if self.backup_trees.iter().any(|t| paths::within(path, t)) {
             return true;
         }

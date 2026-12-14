@@ -6,7 +6,7 @@
 //! What it says is the user's to approve, like `.ppm/manager.md`: an edit to the file is held on a card until the user
 //! approves it (below), and until then everything reads the copy the user approved.
 use super::held_file::HeldFile;
-pub use super::held_file::{change_lines, compare, HeldCheck as GlossaryCheck};
+pub use super::held_file::{compare, HeldCheck as GlossaryCheck};
 
 /// Where the glossary lives in a project.
 pub const GLOSSARY_FILE: &str = ".ppm/glossary.md";

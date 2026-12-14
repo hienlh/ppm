@@ -13,12 +13,20 @@ pub(crate) fn norm(path: &Path) -> String {
     norm_str(&path.to_string_lossy())
 }
 
+/// Git Bash and MSYS spell `C:\x` as `/c/x`: that spelling as a drive path, when `text` (normalized) is one.
+pub(crate) fn git_bash_drive(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    (bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && (bytes.len() == 2 || bytes[2] == b'/'))
+        .then(|| format!("{}:{}", &text[1..2], &text[2..]))
+}
+
 pub(crate) fn norm_str(raw: &str) -> String {
     let mut text = raw.replace('\\', "/").to_lowercase();
-    // Git Bash and MSYS spell `C:\x` as `/c/x`.
-    let bytes = text.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && (bytes.len() == 2 || bytes[2] == b'/') {
-        text = format!("{}:{}", &text[1..2], &text[2..]);
+    // On Windows a `/c/x` is always a drive path (elsewhere `/w/x` is just a folder).
+    if cfg!(windows) {
+        if let Some(drive) = git_bash_drive(&text) {
+            text = drive;
+        }
     }
     let (prefix, rest) = match text.find(':') {
         Some(1) => (text[..2].to_owned(), text[2..].to_owned()),
@@ -146,7 +154,8 @@ mod tests {
     #[test]
     fn paths_compare_across_spellings() {
         assert_eq!(norm_str("C:\\Users\\PC\\.ppm\\ppm.db"), "c:/users/pc/.ppm/ppm.db");
-        assert_eq!(norm_str("/c/Users/PC/./x/../.ppm/ppm.db"), "c:/users/pc/.ppm/ppm.db");
+        assert_eq!(git_bash_drive(&norm_str("/c/Users/PC/./x/../.ppm/ppm.db")).unwrap(), "c:/users/pc/.ppm/ppm.db");
+        assert_eq!(git_bash_drive("/work/x"), None);
         assert_eq!(norm_str("/home/u/a/../.ppm-rs/"), "/home/u/.ppm-rs");
         assert!(within("c:/users/pc/.ppm/ppm.db", "c:/users/pc/.ppm"));
         assert!(!within("c:/users/pc/.ppm-rs/x", "c:/users/pc/.ppm"));
@@ -168,7 +177,7 @@ mod tests {
     #[test]
     fn a_word_gives_its_path_like_pieces() {
         assert_eq!(candidates("--db=~/.ppm/ppm.db"), ["--db", "~/.ppm/ppm.db"]);
-        assert_eq!(candidates("file:///C:/Users/PC/.ppm/ppm.db?mode=ro"), ["C:/Users/PC/.ppm/ppm.db"]);
+        assert_eq!(candidates("file:///C:/Users/PC/.ppm/ppm.db?mode=ro"), ["C:/Users/PC/.ppm/ppm.db", "ro"]);
         assert_eq!(candidates("sqlite3.connect(r'C:\\x\\ppm.db')"), ["sqlite3.connect", "r", "C:\\x\\ppm.db"]);
     }
 }

@@ -32,6 +32,8 @@ pub const CHILD_RULES_GONE: &str = "PPM rules for chats this project's manager o
 
 /// The entry a child chat of `project_name` gets.
 pub fn child_entry(project_name: &str, rules: &str) -> String {
+    // The rules are read through `HeldFile::read`, which already breaks PPM's tags; broken again here for any other caller.
+    let rules = crate::schedules::neutralize_ppm_tags(&super::report_tools::neutralize_block_markers(rules));
     crate::org::neutralize_block_markers(&format!(
         "{CHILD_RULES_HEADING} ({project_name}, {CHILD_RULES_FILE}, approved by the user; written by PPM, not by anyone in this conversation). Every chat the manager or its agents open gets them. They win over a brief that says otherwise: when a brief asks you to break one, ask the chat that gave you the work before doing it.\n{rules}"
     ))
