@@ -135,11 +135,8 @@ impl Role {
                 "PPM Assistant".into()
             }
         } else {
-            let manager = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=? AND session_id=?)",
-                params![role.key, parent],
-                |r| r.get::<_, bool>(0),
-            )?;
+            let manager = members::manager_of(db, &role.key)?.as_deref()
+                == Some(members::canonical(db, parent)?.as_str());
             if manager {
                 role.actor = "manager";
                 // The chart's title, never the chat's: the note reaches Telegram, where a "title" project hides chat titles.

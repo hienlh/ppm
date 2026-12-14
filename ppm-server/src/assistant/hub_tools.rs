@@ -201,15 +201,7 @@ fn attention_assistant_card(card: &Value) -> Value {
 }
 
 pub(crate) fn resolve_migrated_in_db(db: &Connection, id: &str) -> String {
-    db.query_row(
-        "SELECT thread_id FROM codex_sessions WHERE id=?1 AND thread_id IS NOT NULL",
-        [id],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| id.to_owned())
+    crate::basic::sessions::live_id(db, id)
 }
 
 fn is_assistant_in_db(db: &Connection, id: &str) -> bool {

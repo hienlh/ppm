@@ -74,7 +74,13 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Watch> {
 // ── Storage (`assistant-hub-db.ts`) ───────────────────────────────────────────
 
 pub fn get(db: &Connection, id: &str) -> rusqlite::Result<Option<Watch>> {
-    db.query_row("SELECT * FROM assistant_watches WHERE id=?", [id], row).optional()
+    Ok(db.query_row("SELECT * FROM assistant_watches WHERE id=?", [id], row).optional()?.map(|w| canonical_watch(db, w)))
+}
+
+fn canonical_watch(db: &Connection, mut watch: Watch) -> Watch {
+    watch.assistant_session_id = crate::basic::sessions::live_id(db, &watch.assistant_session_id);
+    watch.target_session_id = crate::basic::sessions::live_id(db, &watch.target_session_id);
+    watch
 }
 
 #[derive(Default)]
@@ -85,13 +91,16 @@ pub struct Filter<'a> {
 }
 
 pub fn list(db: &Connection, f: &Filter) -> rusqlite::Result<Vec<Watch>> {
+    let assistant = f.assistant.map(|id| crate::basic::sessions::live_id(db, id));
+    let target = f.target.map(|id| crate::basic::sessions::live_id(db, id));
     let mut stmt = db.prepare("SELECT * FROM assistant_watches ORDER BY created_at, id")?;
     let all = stmt.query_map([], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(all
         .into_iter()
+        .map(|w| canonical_watch(db, w))
         .filter(|w| f.status.is_none_or(|s| w.status == s))
-        .filter(|w| f.assistant.is_none_or(|a| w.assistant_session_id == a))
-        .filter(|w| f.target.is_none_or(|t| w.target_session_id == t))
+        .filter(|w| assistant.as_ref().is_none_or(|a| &w.assistant_session_id == a))
+        .filter(|w| target.as_ref().is_none_or(|t| &w.target_session_id == t))
         .collect())
 }
 
@@ -401,7 +410,8 @@ impl WatchService {
         (self.0.deps.db)()
     }
     fn canon(&self, id: &str) -> String {
-        (self.0.deps.canon)(id)
+        let current = (self.0.deps.canon)(id);
+        self.db().map(|db| crate::basic::sessions::live_id(&db, &current)).unwrap_or(current)
     }
     fn now(&self) -> i64 {
         (self.0.deps.now)()
@@ -824,6 +834,36 @@ mod tests {
     }
     fn watch_of(r: &Rig) -> Watch {
         list(&Connection::open(r.dir.path().join("t.db")).unwrap(), &Filter::default()).unwrap().remove(0)
+    }
+
+    #[tokio::test]
+    async fn migrated_watch_keeps_both_owner_and_target_aliases_and_fires() {
+        let r = rig();
+        let db = Connection::open(r.dir.path().join("t.db")).unwrap();
+        db.execute_batch("CREATE TABLE codex_sessions(id TEXT PRIMARY KEY,thread_id TEXT);
+            CREATE TABLE antigravity_sessions(id TEXT PRIMARY KEY,acp_id TEXT);
+            CREATE TABLE cursor_sessions(id TEXT PRIMARY KEY,cli_id TEXT);
+            INSERT INTO codex_sessions(id) VALUES('a1'),('t1');").unwrap();
+        let WatchResult::Watching { created: true, watch } = r.svc.watch(request(true)) else { panic!("watching") };
+        db.execute_batch("UPDATE codex_sessions SET thread_id='owner-thread' WHERE id='a1';
+            UPDATE codex_sessions SET thread_id='target-thread' WHERE id='t1';").unwrap();
+        for owner in ["a1", "owner-thread"] {
+            for target in ["t1", "target-thread"] {
+                let rows = list(&db, &Filter { assistant: Some(owner), target: Some(target), ..Default::default() }).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].assistant_session_id, "owner-thread");
+                assert_eq!(rows[0].target_session_id, "target-thread");
+                let mut req = request(true);
+                req.assistant_session_id = owner.into();
+                req.target_session_id = target.into();
+                assert!(matches!(r.svc.watch(req), WatchResult::Watching { created: false, .. }));
+            }
+        }
+        let mut end = target_done("Finished after migration");
+        if let Lifecycle::TurnEnded { session_id, .. } = &mut end { *session_id = "target-thread".into(); }
+        r.svc.on_event(end);
+        assert_eq!(get(&db, watch["watchId"].as_str().unwrap()).unwrap().unwrap().status, "fired");
+        assert!(r.svc.unwatch("owner-thread", watch["watchId"].as_str().unwrap()).is_ok());
     }
 
     #[tokio::test]

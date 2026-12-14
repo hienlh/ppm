@@ -244,22 +244,16 @@ pub(crate) async fn status(
     use crate::mcp_http::text_result;
     api::db(s.clone(),move|db|{
         let is_assistant = project == crate::assistant::sessions::PROJECT;
-        let caller_canonical: String = db
-            .query_row(
-                "SELECT thread_id FROM codex_sessions WHERE id=?1 AND thread_id IS NOT NULL",
-                [&caller],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| caller.clone());
+        let caller_canonical = crate::basic::sessions::resolve_live_id(db, &caller)?;
+        let caller_ids = json!(crate::basic::sessions::identity_ids(db, &caller)?).to_string();
         let mut ids=Vec::new();
         if args["session_ids"].is_null(){
             if is_assistant {
                 let mut q=db.prepare("SELECT session_id FROM manager_chats ORDER BY rowid")?;
                 for row in q.query_map([],|r|r.get::<_,String>(0))? {let id=row?; if !ids.contains(&id){ids.push(id)} if ids.len()==20{break}}
             } else {
-                let mut q=db.prepare("SELECT parent FROM chat_spawns WHERE child=?1 UNION ALL SELECT child FROM chat_spawns WHERE parent=?1 UNION ALL SELECT CASE WHEN first=?1 THEN second ELSE first END FROM chat_pairs WHERE first=?1 OR second=?1")?;
-                for row in q.query_map([&caller],|r|r.get::<_,String>(0))? {let id=row?; if !ids.contains(&id){ids.push(id)} if ids.len()==20{break}}
+                let mut q=db.prepare("SELECT parent FROM chat_spawns WHERE child IN (SELECT value FROM json_each(?1)) UNION ALL SELECT child FROM chat_spawns WHERE parent IN (SELECT value FROM json_each(?1)) UNION ALL SELECT CASE WHEN first IN (SELECT value FROM json_each(?1)) THEN second ELSE first END FROM chat_pairs WHERE first IN (SELECT value FROM json_each(?1)) OR second IN (SELECT value FROM json_each(?1))")?;
+                for row in q.query_map([&caller_ids],|r|r.get::<_,String>(0))? {let id=row?; if !ids.contains(&id){ids.push(id)} if ids.len()==20{break}}
             }
         }else if let Some(raw)=args["session_ids"].as_array().filter(|v|v.len()<=20 && v.iter().all(|x|x.is_string())){
             for v in raw{let id=v.as_str().unwrap().to_owned(); if !ids.contains(&id){ids.push(id)}}
@@ -271,7 +265,7 @@ pub(crate) async fn status(
                 errors.push(format!("{}: `session_id` is not a session id.", raw.chars().take(64).collect::<String>()));
                 continue;
             }
-            if raw == caller || raw == caller_canonical {
+            if crate::basic::sessions::resolve_live_id(db, &raw)? == caller_canonical {
                 errors.push(format!("{}: That is your own session; a session cannot message itself.", raw.chars().take(64).collect::<String>()));
                 continue;
             }

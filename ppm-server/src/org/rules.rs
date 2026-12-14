@@ -10,6 +10,11 @@ pub(super) mod sentinels;
 pub(super) mod diff;
 mod layer;
 mod subjects;
+mod identity;
+#[cfg(test)]
+mod identity_tests;
+#[cfg(test)]
+mod migrated_proposal_tests;
 use super::*;
 
 pub(crate) fn manager_rules_view(db:&Connection,key:&str)->Result<Value,Failure>{
@@ -42,10 +47,9 @@ pub(super) fn checked_id(db: &Connection, kind: &str, id: &str) -> Result<String
         "project" => ("SELECT path FROM projects WHERE path=?1 UNION SELECT project_key FROM manager_chats WHERE project_key=?1", "No such project"),
         "dept" => ("SELECT id FROM org_departments WHERE id=?1 AND archived_at IS NULL", "No such department"),
         _ => {
-            let session = db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND thread_id IS NOT NULL", [id], |r| r.get::<_,String>(0)).optional()?.unwrap_or_else(||id.to_owned());
-            let agent:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM org_members WHERE session_id=?1 AND archived_at IS NULL UNION ALL SELECT 1 FROM manager_chats WHERE session_id=?1)",[&session],|r|r.get(0))?;
-            if agent || (kind=="reports" && db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)",[&session],|r|r.get::<_,bool>(0))?) {
-                return Ok(session);
+            let agent = subjects::is_org_chat(db, id)?;
+            if agent || (kind=="reports" && crate::collab::is_assistant_session(db, id)?) {
+                return identity::layer_id(db, kind, id);
             }
             return Err(missing(if kind=="self" {"Only an agent or a manager chat has rules of its own"} else {"Only an agent, a manager or the PPM Assistant holds rules for those who report to it"}));
         }
@@ -85,6 +89,8 @@ pub(super) async fn history(
 }
 
 fn history_rows(db: &Connection, kind: &str, id: &str) -> Result<Vec<Value>, Failure> {
+    let owned = identity::layer_id(db, kind, id)?;
+    let id = owned.as_str();
     let mut stmt=db.prepare("SELECT id,text,change,actor,at FROM org_rules_history WHERE scope_kind=? AND scope_id=? ORDER BY at DESC,id DESC LIMIT 100")?;
     let entries=stmt.query_map(params![kind,id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"scope":{"kind":kind,"id":id},"text":r.get::<_,String>(1)?,"change":r.get::<_,String>(2)?,"actor":r.get::<_,String>(3)?,"at":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(entries)
@@ -103,9 +109,14 @@ pub(super) async fn detail(
         let mut names=Vec::new();
         let mut children=0;
         for agent in &all {
-            let receives=|child|subjects::scopes(agent,&all,assistant.as_deref(),child).iter().any(|(k,i)|*k==kind && i==&id);
-            if receives(false){names.push(layer::chat_label(db,&agent.id)?);}
-            if receives(true){
+            let receives=|child| -> Result<bool, Failure> {
+                for (k, i) in subjects::scopes(agent,&all,assistant.as_deref(),child) {
+                    if k == kind && identity::same_scope(db, kind, &i, &id)? { return Ok(true); }
+                }
+                Ok(false)
+            };
+            if receives(false)?{names.push(layer::chat_label(db,&agent.id)?);}
+            if receives(true)?{
                 let project=project_name(db,&agent.key)?;
                 if let Some(original)=crate::collab::original(db,&project,&agent.id)?{
                     children+=crate::collab::children(db,&project,&original)?.iter().filter(|(_,i)|!all.iter().any(|a| &a.id==i)).count();

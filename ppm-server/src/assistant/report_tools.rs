@@ -291,8 +291,8 @@ pub fn withdraw_on(ai: &Value) -> bool {
 
 pub fn is_reporting_manager(db: &Connection, session_id: &str) -> rusqlite::Result<bool> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?1 OR session_id=(SELECT thread_id FROM codex_sessions WHERE id=?1))",
-        [session_id],
+        "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id IN (SELECT value FROM json_each(?1)))",
+        [json!(crate::basic::sessions::identity_ids(db, session_id)?).to_string()],
         |r| r.get(0),
     )
 }
@@ -309,8 +309,8 @@ pub(super) fn manager_for_session(db: &Connection, session_id: &str) -> rusqlite
     let row: Option<(String, String, String)> = db
         .query_row(
             "SELECT m.session_id, m.project_key, m.project_path FROM manager_chats m
-              WHERE m.session_id=?1 OR m.session_id=(SELECT thread_id FROM codex_sessions WHERE id=?1)",
-            [session_id],
+              WHERE m.session_id IN (SELECT value FROM json_each(?1))",
+            [json!(crate::basic::sessions::identity_ids(db, session_id)?).to_string()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -3282,6 +3282,8 @@ mod manager_name_tests {
         db.execute_batch(
             r"CREATE TABLE projects(name TEXT, path TEXT);
              CREATE TABLE codex_sessions(id TEXT, thread_id TEXT);
+             CREATE TABLE antigravity_sessions(id TEXT, acp_id TEXT);
+             CREATE TABLE cursor_sessions(id TEXT, cli_id TEXT);
              CREATE TABLE manager_chats(project_key TEXT, project_path TEXT, session_id TEXT);
              INSERT INTO projects VALUES('ppm','C:\Users\PC\ppm');",
         )

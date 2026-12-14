@@ -27,6 +27,7 @@ pub(crate) async fn save_own_rules(
     let text = text.to_owned();
     let stored = api::db(s.clone(), move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let child = checked_id(&tx, "self", &child)?;
         if let Err(Failure(status, message)) = write::check_limits(&tx, "self", &child, &text, "") {
             if status.is_client_error() {
                 return Ok(Err(message));
@@ -66,13 +67,7 @@ pub(crate) async fn save_own_rules(
         let card = if exists {
             None
         } else {
-            let project_key: Option<String> = tx
-                .query_row(
-                    "SELECT project_key FROM org_members WHERE session_id=?",
-                    [&child],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let project_key = subjects::subject_of(&tx, &child)?.map(|subject| subject.project_key);
             let project_name = match &project_key {
                 Some(key) => Some(crate::org::project_name_for_key(&tx, key)?),
                 None => None,

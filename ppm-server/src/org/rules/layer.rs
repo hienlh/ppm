@@ -1,7 +1,11 @@
 use super::*;
 
 pub(super) fn chat_label(db: &Connection, id: &str) -> rusqlite::Result<String> {
-    db.query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1) THEN 'the PPM Assistant' ELSE coalesce((SELECT title FROM org_members WHERE session_id=?1),(SELECT title FROM session_titles WHERE session_id=?1),'another chat') END",[id],|r|r.get(0))
+    for alias in crate::basic::sessions::identity_ids(db, id)? {
+        let label: Option<String> = db.query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1) THEN 'the PPM Assistant' ELSE coalesce((SELECT title FROM org_members WHERE session_id=?1),(SELECT title FROM session_titles WHERE session_id=?1)) END",[&alias],|r|r.get(0))?;
+        if let Some(label) = label { return Ok(label); }
+    }
+    Ok("another chat".into())
 }
 
 pub(super) fn count_lines(text: &str) -> usize {
@@ -35,6 +39,8 @@ pub(super) fn label(db: &Connection, kind: &str, id: &str) -> Result<String, Fai
 }
 
 pub(super) fn view(db: &Connection, kind: &str, id: &str) -> Result<Value, Failure> {
+    let owned = identity::layer_id(db, kind, id)?;
+    let id = owned.as_str();
     let (label, who, edit) = match kind {
         "global" => (
             "Global".into(),

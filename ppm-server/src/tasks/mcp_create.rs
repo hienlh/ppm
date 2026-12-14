@@ -49,39 +49,16 @@ fn push_unique(out: &mut Vec<String>, val: String) {
 }
 
 pub(super) fn resolve_live_id(db: &Connection, id: &str) -> rusqlite::Result<String> {
-    for (table, column) in crate::basic::sessions::PROVIDER_ID_MAPS {
-        if let Some(mapped) = db
-            .query_row(
-                &format!("SELECT {column} FROM {table} WHERE id=?1 AND {column} IS NOT NULL"),
-                [id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            return Ok(mapped);
-        }
-    }
-    Ok(id.to_owned())
+    crate::basic::sessions::resolve_live_id(db, id)
 }
 
 pub(super) fn session_aliases(db: &Connection, session: &str, canonical: &str) -> rusqlite::Result<Vec<String>> {
     let mut out = Vec::with_capacity(4);
     push_unique(&mut out, session.to_owned());
     push_unique(&mut out, canonical.to_owned());
-    let seeds = out.clone();
-    for seed in &seeds {
-        push_unique(&mut out, resolve_live_id(db, seed)?);
-        for (table, column) in crate::basic::sessions::PROVIDER_ID_MAPS {
-            if let Some(row_id) = db
-                .query_row(
-                    &format!("SELECT id FROM {table} WHERE {column}=?1"),
-                    [seed],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-            {
-                push_unique(&mut out, row_id);
-            }
+    for seed in out.clone() {
+        for id in crate::basic::sessions::identity_ids(db, &seed)? {
+            push_unique(&mut out, id);
         }
     }
     Ok(out)

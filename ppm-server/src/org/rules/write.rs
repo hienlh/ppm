@@ -8,15 +8,8 @@ pub(super) const ORG_RULES_MERGED_MAX_BYTES: usize = 32 * 1024;
 /// The most a layer may hold (`orgRulesLayerMaxBytesFor`): the project layer reaches the manager chat
 /// alone, so the manager's `reports` layer, its rules for everyone under it, gets the same 16 KB.
 pub(super) fn layer_max_bytes(db: &Connection, kind: &str, id: &str) -> Result<usize, Failure> {
-    // Both sides by canonical id, as TS resolves them: a Codex manager's row can keep the id it had
-    // before its thread id, while the Rules screen names its reports layer by the thread id.
     let manager_reports = kind == "reports"
-        && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM manager_chats m
-               WHERE coalesce((SELECT thread_id FROM codex_sessions WHERE id=m.session_id),m.session_id)=?1)",
-            [members::canonical(db, id)?],
-            |r| r.get::<_, bool>(0),
-        )?;
+        && crate::assistant::report_tools::is_reporting_manager(db, id)?;
     Ok(if kind == "project" || manager_reports {
         ORG_RULES_PROJECT_LAYER_MAX_BYTES
     } else {
@@ -44,7 +37,10 @@ pub(in crate::org) fn check_limits(db: &Connection, kind: &str, id: &str, text: 
     for agent in &all {
         for child in [false, true] {
             let scopes = subjects::scopes(agent, &all, assistant.as_deref(), child);
-            let Some(index) = scopes.iter().position(|(k, i)| *k == kind && i == id) else {
+            let matching = scopes.iter().map(|(k, i)| {
+                if *k != kind { Ok(false) } else { identity::same_scope(db, kind, i, id) }
+            }).collect::<Result<Vec<_>, Failure>>()?;
+            let Some(index) = matching.iter().position(|matches| *matches) else {
                 continue;
             };
             let mut layers = scopes
@@ -144,6 +140,8 @@ fn clean(text:&str,limit:usize)->String{
 /// Writes a layer other than a managed project's as the user's own text (`user_edit`, `approved`),
 /// or drops what waited on it (`declined`), with its history row. The caller checked the limits.
 pub(crate) fn write_user_layer_tx(tx:&rusqlite::Transaction<'_>,kind:&str,id:&str,text:&str,change:&str,now:i64)->Result<(),Failure>{
+    let owned = identity::layer_id(tx, kind, id)?;
+    let id = owned.as_str();
     if change=="declined" {
         tx.execute("UPDATE org_rules SET pending_hash=NULL,proposed=NULL,updated_at=?3 WHERE scope_kind=?1 AND scope_id=?2",params![kind,id,now])?;
     }else{

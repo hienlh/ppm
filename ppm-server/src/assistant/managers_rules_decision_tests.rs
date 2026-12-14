@@ -45,6 +45,50 @@ pub(crate) fn open(server: &Server) -> crate::storage::Db {
     crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap()
 }
 
+#[tokio::test]
+async fn migrated_manager_rules_and_project_files_still_decide_on_settings_and_telegram() {
+    for provider in ["claude", "codex"] {
+        for action in ["approve", "revert"] {
+            for telegram in [false, true] {
+                let r = rig("pending");
+                let db = open(&r.server);
+                db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'bots-company','Manager','2026-01-01')", [MANAGER]).unwrap();
+                if provider == "codex" {
+                    db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES(?1,'manager-thread')", [MANAGER]).unwrap();
+                    db.execute("UPDATE manager_chats SET provider_id='codex'", []).unwrap();
+                }
+                let hash = proposed_hash(&r.key);
+                hold(&r, &hash);
+                if telegram { crate::org::decide_manager_from_telegram(r.server.clone(), "bots-company", action, &hash).await.unwrap(); }
+                else {
+                    let (status, value) = decide(&r, json!({"action":action,"hash":hash})).await;
+                    assert_eq!(status, StatusCode::OK, "{provider}/{action}: {value}");
+                }
+                assert_eq!(card_status(&r), "answered");
+                for kind in &HELD_KINDS {
+                    let (r, hash) = held_rig(kind, true);
+                    let db = open(&r.server);
+                    db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'bots-company','Manager','2026-01-01')", [MANAGER]).unwrap();
+                    if provider == "codex" {
+                        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES(?1,'manager-thread')", [MANAGER]).unwrap();
+                        db.execute("UPDATE manager_chats SET provider_id='codex'", []).unwrap();
+                    }
+                    if telegram { kind.held.decide(&r.server, &r.key, action, &hash).await.unwrap(); }
+                    else {
+                        let app = crate::org::routes().with_state(r.server.clone());
+                        let (status, value) = post_to(app, "/api/org/rules/layer/decision", json!({"kind":kind.held.scope,"id":r.key,"action":action,"hash":hash})).await;
+                        assert_eq!(status, StatusCode::OK, "{provider}/{action}: {value}");
+                    }
+                    let (approved, pending, _) = held_state(&r, kind);
+                    assert!(pending.is_null());
+                    assert_eq!(approved, if action == "approve" { HELD_EDITED } else { HELD_APPROVED });
+                    assert_eq!(card_status(&r), "resolved");
+                }
+            }
+        }
+    }
+}
+
 /// Names the held change `hash`, in the rules and on its card alike (a card naming another hash is swept as stale).
 pub(crate) fn hold(r: &Rig, hash: &str) {
     let db = open(&r.server);
