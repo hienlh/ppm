@@ -21,8 +21,18 @@ async fn save_rules(State(s):State<Server>,Path(project):Path<String>,headers:ax
 async fn decide_rules(State(s):State<Server>,Path(project):Path<String>,headers:axum::http::HeaderMap,raw:Bytes)->Reply{
     let v:Value=serde_json::from_slice(&raw).unwrap_or(Value::Null);
     if !matches!(v["action"].as_str(),Some("approve"|"revert")){return Err(api::bad("action must be approve or revert"));}
-    if !v["hash"].as_str().is_some_and(|h| h.len()==64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))){return Err(api::bad("hash is required"));}
+    if !v["hash"].as_str().is_some_and(is_rules_change_hash){return Err(api::bad("hash is required"));}
     crate::org::apply_manager(s,project,v,true,headers).await
+}
+/// A SHA-256 in lowercase hex, as the TypeScript route required.
+fn is_sha256_hex(h:&str)->bool{
+    h.len()==64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// The name of a held change to a manager's rules. A file edited on disk is named by its SHA-256 (`guard.rs`); a change an
+/// AI proposed through the rules tools is named `b:` + the SHA-256 of its layer, base and text (`propose::proposal_hash`),
+/// which the TypeScript build never made. Refusing that form here left every proposed change with no working Approve.
+pub(crate) fn is_rules_change_hash(h:&str)->bool{
+    is_sha256_hex(h.strip_prefix("b:").unwrap_or(h))
 }
 async fn read_rules(State(s):State<Server>,Path(project):Path<String>)->Reply{
     api::db(s,move|db|{
@@ -685,3 +695,7 @@ async fn actions(State(s): State<Server>, Path(project): Path<String>) -> Reply 
         Ok(api::ok(json!({"approves":approves,"actions":actions})))
     }).await
 }
+
+#[cfg(test)]
+#[path = "managers_rules_decision_tests.rs"]
+pub(crate) mod rules_decision_tests;
