@@ -326,6 +326,28 @@ fn a_project_with_no_manager_chat_gets_a_card_naming_no_manager() {
 }
 
 #[test]
+fn the_card_with_no_manager_chat_still_names_the_chat_to_open_and_is_posted_once() {
+    // ppm/148: such a card has no manager session to answer to, so the web draws Dismiss and the row "Open chat" on the
+    // task's own chat instead of an answer box. That row reads `tasks[].sessionId`/`ref` from the card, and the card must
+    // not be posted again at the next ticks (a dismissed card would come back).
+    let f = Fake::new();
+    f.handed_off("child-1", "First");
+    f.st().wake_answer = WakeAnswer::NoSession;
+    let runner = Runner::new(f.clone());
+    f.set_clock(handoff() + 31 * MIN);
+    tick(&runner);
+    f.set_clock(handoff() + 32 * MIN);
+    tick(&runner);
+    let st = f.st();
+    assert_eq!(st.cards.len(), 1);
+    let (title, _, manager, tasks) = &st.cards[0];
+    assert_eq!(title, "1 handed-off task needs a look");
+    assert_eq!(*manager, None);
+    let pairs: Vec<(&str, &str)> = tasks.iter().map(|t| (t["sessionId"].as_str().unwrap(), t["ref"].as_str().unwrap())).collect();
+    assert_eq!(pairs, [("child-1", "demo/1")]);
+}
+
+#[test]
 fn asks_a_busy_manager_again_at_the_next_tick_and_counts_one_alert() {
     let f = Fake::new();
     let task = f.handed_off("child-1", "Run the benchmark");

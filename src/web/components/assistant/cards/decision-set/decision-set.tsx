@@ -13,14 +13,14 @@
  * its "Waiting on you" bar.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { BellRing, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Info, Send } from "@/lib/icons";
+import { BellRing, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Info, Send, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { revealInScrollList } from "@/lib/reveal-in-scroll-list";
 import { dismissAssistantCard } from "@/lib/assistant-cards-api";
 import { useWaitingJumpStore } from "@/stores/assistant-waiting-jump-store";
 import { forgetCard, pickAnswer, useDecisionSetStore } from "@/stores/decision-set-store";
 import { QuestionTabStrip, questionFrameClass, questionTone } from "@/components/chat/question-form-parts";
-import { currentPick, decisionTiles, projectCounts, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { cardHasManager, currentPick, decisionTiles, projectCounts, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
 import type { AssistantCard } from "../../../../../shared/assistant-cards";
 import { openCardManagerChat } from "../use-card-action";
 import { applyAssistantCard } from "@/stores/assistant-cards-store";
@@ -114,7 +114,9 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
     }
   }, [card]);
 
-  const rows = card ? decisionTiles(card).length + 1 : 0;
+  // A card with no manager chat has no answer box either: nothing to move over, Dismiss is what is left.
+  const noManager = !!card && !cardHasManager(card);
+  const rows = card && !noManager ? decisionTiles(card).length + 1 : 0;
   const pickRow = useCallback((row: number) => {
     if (!card) return;
     const tiles = decisionTiles(card);
@@ -280,6 +282,17 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
               Next<ChevronRight />
             </button>
             <span className="flex-1 @max-[26rem]/set:hidden" />
+            {noManager ? (
+              <button
+                type="button"
+                className={cn(buttons.outline, "@max-[26rem]/set:flex-1")}
+                onClick={() => void dismiss()}
+                disabled={busy}
+                data-decision-dismiss=""
+              >
+                <X />Dismiss
+              </button>
+            ) : (
             <button
               type="button"
               className={cn(buttons.outline, "@max-[26rem]/set:flex-1")}
@@ -289,6 +302,7 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
             >
               <Send />{busy ? "Sending…" : <><span className="@max-[26rem]/set:hidden">Send this one</span><span className="@[26rem]/set:hidden">Send this</span></>}
             </button>
+            )}
             <button
               type="button"
               className={cn(buttons.primary, "@max-[26rem]/set:flex-1")}
