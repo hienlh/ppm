@@ -1951,10 +1951,14 @@ impl RemoteDesktopSessionHub {
 }
 
 #[cfg(test)]
+#[path = "input_order_tests.rs"]
+mod input_order_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn test_session(
+    pub(super) fn test_session(
         ws: RemoteDesktopSocketHandle,
         initial_now: u64,
     ) -> Arc<RemoteDesktopSession> {
@@ -2002,7 +2006,7 @@ mod tests {
         })
     }
 
-    fn quiet_ws() -> RemoteDesktopSocketHandle {
+    pub(super) fn quiet_ws() -> RemoteDesktopSocketHandle {
         let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
         let (frame_tx, _frame_rx) = mpsc::channel(2);
         RemoteDesktopSocketHandle {
