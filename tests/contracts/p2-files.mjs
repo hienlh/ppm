@@ -283,7 +283,12 @@ for (const [port,home,dbFile,sql] of [
   writeFileSync(workbook,readFileSync(join(import.meta.dir,"libreoffice.xlsx")));
   const sheet = await api(f+"xlsx-sheet?path=sample.xlsx");
   assert.equal(sheet[0],200);
-  if(port===8305)referenceSheet=sheet;else assert.deepEqual(sheet,referenceSheet);
+  // ppm-rs adds how the sheet looks (display text, styles, widths, merges); the fields TS answers must match.
+  const legacySheet=([status,body])=>{const {sheets,sheet:n,rows,columns,truncatedRows,truncatedColumns}=body.data;return [status,{...body,data:{sheets,sheet:n,rows,columns,truncatedRows,truncatedColumns}}];};
+  if(port===8305)referenceSheet=sheet;else {
+    assert.deepEqual(legacySheet(sheet),referenceSheet);
+    assert.ok(Array.isArray(sheet[1].data.styles)&&Array.isArray(sheet[1].data.colWidths)&&typeof sheet[1].data.defaultRowHeight==="number");
+  }
   assert.deepEqual(await api("/api/fs/xlsx-sheet?path="+encodeURIComponent(workbook)),sheet);
   assert.deepEqual(await api(f+"xlsx-sheet?path=sample.xlsx&sheet=8"),[404,{ok:false,error:"Sheet not found."}]);
   console.log("PASS port",port,"project and disk preview LibreOffice cells, Unicode, number and date formats");
