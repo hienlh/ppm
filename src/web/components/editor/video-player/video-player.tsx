@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { newMediaSessionId, rawMediaUrl, stopTranscode, transcodeMediaUrl } from "@/lib/media-url";
+import { downloadFile } from "@/lib/file-download";
 import { VideoPlayerControls } from "./video-player-controls";
 import {
   DOUBLE_TAP_MS, TAP_MAX_MS, TAP_SLOP_PX, doubleTapSeek, isDoubleTap, tapZone, type Tap,
@@ -371,7 +372,7 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
         onResetTransform={() => setTransform(IDENTITY_TRANSFORM)}
         onToggleFullscreen={actions.toggleFullscreen}
         onPictureInPicture={pipSupported ? () => togglePictureInPicture(videoRef.current) : undefined}
-        downloadHref={rawMediaUrl(filePath, projectName) + "&download=true"}
+        onDownload={() => void downloadFile(projectName, filePath)}
         overlay={touchUi}
         hidden={controlsHidden}
       />

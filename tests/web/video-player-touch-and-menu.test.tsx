@@ -74,15 +74,54 @@ describe("VideoPlayer touch", () => {
 });
 
 describe("VideoPlayer settings menu", () => {
-  it("offers Picture in picture where the browser has it, and Download of the original file", async () => {
+  it("offers Picture in picture where the browser has it, and Download through a one-time ticket, never the session token", async () => {
     (document as unknown as { pictureInPictureEnabled: boolean }).pictureInPictureEnabled = true;
+    localStorage.setItem("ppm-auth-token", "SESSION-SECRET");
+    const realFetch = globalThis.fetch;
+    const posted: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      posted.push(init?.method + " " + String(input));
+      return Response.json({ ok: true, data: { token: "ONE-TIME" } });
+    }) as typeof fetch;
+    const anchors: HTMLElement[] = [];
+    const realAppend = document.body.appendChild.bind(document.body);
+    document.body.appendChild = (<T extends Node>(n: T): T => {
+      if ((n as unknown as HTMLElement).tagName === "A") { anchors.push(n as unknown as HTMLElement); (n as unknown as HTMLElement).click = () => {}; }
+      return realAppend(n);
+    }) as typeof document.body.appendChild;
+    try {
+      await mountPlayer();
+      await openGearMenu();
+      expect(menuText()).toContain("Picture in picture");
+      expect(document.body.querySelector("a[download]")).toBeNull();
+      const item = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((e) => e.textContent?.includes("Download"));
+      expect(item).toBeDefined();
+      await click(item!);
+      await wait(30);
+      expect(posted.some((p) => p.startsWith("POST ") && p.includes("/files/download/token"))).toBe(true);
+      expect(anchors).toHaveLength(1);
+      const href = anchors[0]!.getAttribute("href")!;
+      expect(href).toContain("/files/raw?path=clip.mp4");
+      expect(href).toContain("download=true");
+      expect(href).toContain("dl_token=ONE-TIME");
+      expect(href).not.toMatch(/[?&]token=/);
+      expect(href).not.toContain("SESSION-SECRET");
+    } finally {
+      document.body.appendChild = realAppend as typeof document.body.appendChild;
+      globalThis.fetch = realFetch;
+      localStorage.removeItem("ppm-auth-token");
+    }
+  });
+
+  it("shows the keyboard cheat-sheet with a mouse and leaves it out on a touch screen", async () => {
     await mountPlayer();
     await openGearMenu();
-    expect(menuText()).toContain("Picture in picture");
-    const link = document.body.querySelector<HTMLAnchorElement>("a[download]");
-    expect(link).not.toBeNull();
-    expect(link!.getAttribute("href")).toContain("/files/raw?path=clip.mp4");
-    expect(link!.getAttribute("href")).toContain("download=true");
+    expect(menuText()).toContain("Keyboard");
+    await act(async () => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    await touchTap(150);
+    await wait(350);
+    await openGearMenu();
+    expect(menuText()).not.toContain("Keyboard");
   });
 
   it("leaves Picture in picture out where the browser has none", async () => {

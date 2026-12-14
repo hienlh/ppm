@@ -25,12 +25,14 @@ interface Props {
   onResetTransform: () => void;
   /** Absent where the browser has no picture in picture. */
   onPictureInPicture?: () => void;
-  /** The original file, as a download. */
-  downloadHref?: string;
+  /** Downloads the original file (through a one-time ticket, never the session token). */
+  onDownload?: () => void;
+  /** Touch screens have no keyboard: leave the cheat-sheet out. */
+  hideShortcuts?: boolean;
 }
 
 /** Gear menu: playback speed, orientation fixes, picture in picture, download, and the shortcut cheat-sheet. */
-export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH, onFlipV, onResetTransform, onPictureInPicture, downloadHref }: Props) {
+export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH, onFlipV, onResetTransform, onPictureInPicture, onDownload, hideShortcuts }: Props) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -80,7 +82,7 @@ export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH
           </DropdownMenuItem>
         )}
 
-        {(onPictureInPicture || downloadHref) && (
+        {(onPictureInPicture || onDownload) && (
           <>
             <DropdownMenuSeparator />
             {onPictureInPicture && (
@@ -88,24 +90,28 @@ export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH
                 <PictureInPicture2 className="size-4" /> Picture in picture
               </DropdownMenuItem>
             )}
-            {downloadHref && (
-              <DropdownMenuItem className="min-h-11" asChild>
-                <a href={downloadHref} download><Download className="size-4" /> Download</a>
+            {onDownload && (
+              <DropdownMenuItem className="min-h-11" onSelect={onDownload}>
+                <Download className="size-4" /> Download
               </DropdownMenuItem>
             )}
           </>
         )}
 
-        <DropdownMenuSeparator />
-        <DropdownMenuLabel>Keyboard</DropdownMenuLabel>
-        <div className="px-2 pb-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-text-secondary">
-          {VIDEO_SHORTCUTS.map(([keys, action]) => (
-            <div key={keys} className="contents">
-              <kbd className="font-mono text-text-subtle whitespace-nowrap">{keys}</kbd>
-              <span>{action}</span>
+        {!hideShortcuts && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>Keyboard</DropdownMenuLabel>
+            <div className="px-2 pb-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-text-secondary">
+              {VIDEO_SHORTCUTS.map(([keys, action]) => (
+                <div key={keys} className="contents">
+                  <kbd className="font-mono text-text-subtle whitespace-nowrap">{keys}</kbd>
+                  <span>{action}</span>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

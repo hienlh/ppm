@@ -27,7 +27,7 @@ interface Props {
   onResetTransform: () => void;
   onToggleFullscreen: () => void;
   onPictureInPicture?: () => void;
-  downloadHref?: string;
+  onDownload?: () => void;
   /** Touch layout: the bar floats over the picture so hiding it does not resize the video. */
   overlay?: boolean;
   hidden?: boolean;
@@ -113,7 +113,8 @@ export function VideoPlayerControls(p: Props) {
         onFlipV={p.onFlipV}
         onResetTransform={p.onResetTransform}
         onPictureInPicture={p.onPictureInPicture}
-        downloadHref={p.downloadHref}
+        onDownload={p.onDownload}
+        hideShortcuts={p.overlay}
       />
 
       <Button variant="ghost" size="icon" className="size-11 shrink-0" onClick={p.onToggleFullscreen} aria-label={p.fullscreen ? "Exit fullscreen" : "Fullscreen"}>
