@@ -99,6 +99,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   const remove = pane.locator('[aria-label="Remove sqlite3 ~/.ppm/ppm.db .schema"]');
   assert.equal(await height(add), device === "desktop" ? 28 : 26, `${device} Add button height`);
   assert.equal(await height(remove), device === "desktop" ? 24 : 22, `${device} remove button height`);
+  assert.equal(await height(pane.locator("#ai-guard-allow")), device === "desktop" ? 28 : 26, `${device} input matches the Add button`);
 
   await page.waitForTimeout(300);
   await pane.screenshot({ path: join(out, `machine-guard-pane-${device}.png`) });

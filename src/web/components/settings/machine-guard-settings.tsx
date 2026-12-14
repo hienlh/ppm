@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { ICON_CONTROL_SIZE, TEXT_BUTTON } from "@/lib/control-size";
+import { ICON_CONTROL_SIZE, TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import type { MachineGuardSettings } from "@/lib/api-settings";
 
 /** Most entries the allow list holds, and their length (`machine_guard` in ppm-server). */
@@ -118,10 +118,10 @@ export function MachineGuardSettingsFields({
             id="ai-guard-allow"
             value={draft}
             maxLength={MACHINE_GUARD_ALLOW_MAX_LENGTH}
-            placeholder="sqlite3 ~/.ppm/ppm.db .schema"
+            placeholder="Text a command contains, e.g. cargo check --offline"
             aria-describedby="ai-guard-allow-description"
             aria-invalid={problem ? true : undefined}
-            className={compact ? "h-7 text-[11px]" : undefined}
+            className={`${TEXT_CONTROL_HEIGHT} text-[12px] md:text-[12px]`}
             disabled={disabled}
             onChange={(e) => { setDraft(e.target.value); setProblem(null); }}
             onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }}
