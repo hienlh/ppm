@@ -4,7 +4,6 @@ import { Button } from "@/components/ui/button";
 import { extensionOf } from "@/components/os-explorer/can-open-in-ppm";
 import { probeMedia, rawMediaUrl, type MediaProbeInfo } from "@/lib/media-url";
 import { VideoPlayer } from "./video-player/video-player";
-import { NativeVideo } from "@/components/media/native-video";
 import { QualityToggle } from "@/components/media/quality-toggle";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { readVideoQuality, writeVideoQuality } from "@/lib/video-quality-pref";
@@ -55,17 +54,16 @@ export function VideoPreview({ filePath, projectName }: { filePath: string; proj
   if (mode.kind === "unsupported") {
     return <UnsupportedVideo filePath={filePath} projectName={projectName} probe={mode.probe} />;
   }
-  // The browser's own player (`NativeVideo`): its controls behave on a phone, where the
-  // hand-drawn ones played and paused on one double tap and had no full screen on iPhone. The
-  // custom player stays for a transcoded stream, which has no length for a native seek bar.
+  // PPM's own player for every video, not the browser's controls: their 3-dot menu has no speed
+  // item in some browsers. The transcode path is the same player.
   return <NativeWithSmooth filePath={filePath} projectName={projectName} onNativeError={() => setMode({ kind: "probing" })} />;
 }
 
 /**
- * A file the browser plays itself, with Original / Smooth. Original streams the file with Range in
- * the browser's own player. Smooth is the same file re-encoded live by the server at ~4 Mbit/s
- * (hardware encoder when there is one), for a phone whose link cannot carry the original; it plays
- * in the transcode player, which seeks by restarting the stream. Smooth needs ffmpeg on the host:
+ * A file the browser plays itself, with Original / Smooth. Original streams the file with Range into
+ * PPM's player. Smooth is the same file re-encoded live by the server at ~4 Mbit/s
+ * (hardware encoder when there is one), for a phone whose link cannot carry the original; it seeks
+ * by restarting the stream. Smooth needs ffmpeg on the host:
  * without it the choice is not shown. The choice is remembered per device (a phone starts on
  * Smooth, a desktop on Original).
  */
@@ -96,16 +94,11 @@ function NativeWithSmooth({ filePath, projectName, onNativeError }: { filePath: 
       )}
       <div className="min-h-0 flex-1">
         {smoothReady
-          ? <VideoPlayer filePath={filePath} projectName={projectName} mode="transcode" quality="smooth" probeDuration={(probe as MediaProbeInfo).duration} />
-          : (
-            <NativeVideo
-              src={rawMediaUrl(filePath, projectName)}
-              label={filePath}
-              // A native container can still hide a codec the browser lacks (HEVC in .mov);
-              // let ffmpeg have a go before giving up.
-              onError={onNativeError}
-            />
-          )}
+          ? <VideoPlayer key="smooth" filePath={filePath} projectName={projectName} mode="transcode" quality="smooth" probeDuration={(probe as MediaProbeInfo).duration} />
+          // A native container can still hide a codec the browser lacks (HEVC in .mov); let ffmpeg
+          // have a go before giving up. The keys give each copy a fresh element, so a switch of
+          // copy never carries the other one's position.
+          : <VideoPlayer key="original" filePath={filePath} projectName={projectName} mode="native" onNativeError={onNativeError} />}
       </div>
     </div>
   );

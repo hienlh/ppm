@@ -1,4 +1,4 @@
-import { FlipHorizontal2, FlipVertical2, RotateCcw, RotateCw, Settings, Undo2 } from "@/lib/icons";
+import { Download, FlipHorizontal2, FlipVertical2, PictureInPicture2, RotateCcw, RotateCw, Settings, Undo2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -23,10 +23,16 @@ interface Props {
   onFlipH: () => void;
   onFlipV: () => void;
   onResetTransform: () => void;
+  /** Absent where the browser has no picture in picture. */
+  onPictureInPicture?: () => void;
+  /** Downloads the original file (through a one-time ticket, never the session token). */
+  onDownload?: () => void;
+  /** Touch screens have no keyboard: leave the cheat-sheet out. */
+  hideShortcuts?: boolean;
 }
 
-/** Gear menu: playback speed, orientation fixes, and the shortcut cheat-sheet. */
-export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH, onFlipV, onResetTransform }: Props) {
+/** Gear menu: playback speed, orientation fixes, picture in picture, download, and the shortcut cheat-sheet. */
+export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH, onFlipV, onResetTransform, onPictureInPicture, onDownload, hideShortcuts }: Props) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -76,16 +82,36 @@ export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH
           </DropdownMenuItem>
         )}
 
-        <DropdownMenuSeparator />
-        <DropdownMenuLabel>Keyboard</DropdownMenuLabel>
-        <div className="px-2 pb-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-text-secondary">
-          {VIDEO_SHORTCUTS.map(([keys, action]) => (
-            <div key={keys} className="contents">
-              <kbd className="font-mono text-text-subtle whitespace-nowrap">{keys}</kbd>
-              <span>{action}</span>
+        {(onPictureInPicture || onDownload) && (
+          <>
+            <DropdownMenuSeparator />
+            {onPictureInPicture && (
+              <DropdownMenuItem className="min-h-11" onSelect={onPictureInPicture}>
+                <PictureInPicture2 className="size-4" /> Picture in picture
+              </DropdownMenuItem>
+            )}
+            {onDownload && (
+              <DropdownMenuItem className="min-h-11" onSelect={onDownload}>
+                <Download className="size-4" /> Download
+              </DropdownMenuItem>
+            )}
+          </>
+        )}
+
+        {!hideShortcuts && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>Keyboard</DropdownMenuLabel>
+            <div className="px-2 pb-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-text-secondary">
+              {VIDEO_SHORTCUTS.map(([keys, action]) => (
+                <div key={keys} className="contents">
+                  <kbd className="font-mono text-text-subtle whitespace-nowrap">{keys}</kbd>
+                  <span>{action}</span>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

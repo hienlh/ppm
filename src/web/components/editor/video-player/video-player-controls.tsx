@@ -1,5 +1,6 @@
 import { Maximize, Minimize, Pause, Play, Volume1, Volume2, VolumeX } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { VideoSettingsMenu } from "./video-settings-menu";
 import type { VideoTransform } from "./video-transform";
 
@@ -25,6 +26,11 @@ interface Props {
   onFlipV: () => void;
   onResetTransform: () => void;
   onToggleFullscreen: () => void;
+  onPictureInPicture?: () => void;
+  onDownload?: () => void;
+  /** Touch layout: the bar floats over the picture so hiding it does not resize the video. */
+  overlay?: boolean;
+  hidden?: boolean;
 }
 
 const SEEK_STEPS_PER_SECOND = 10;
@@ -46,7 +52,14 @@ export function VideoPlayerControls(p: Props) {
   const commit = (e: React.SyntheticEvent<HTMLInputElement>) => p.onSeek(Number((e.target as HTMLInputElement).value));
 
   return (
-    <div className="flex items-center gap-1 px-2 py-1 bg-surface border-t border-border">
+    <div
+      data-testid="video-controls"
+      className={cn(
+        "flex items-center gap-1 px-2 py-1 bg-surface border-t border-border",
+        p.overlay && "absolute inset-x-0 bottom-0 z-10 transition-opacity duration-200",
+        p.hidden && "opacity-0 pointer-events-none",
+      )}
+    >
       <Button variant="ghost" size="icon" className="size-11 shrink-0" onClick={p.onTogglePlay} aria-label={p.playing ? "Pause" : "Play"}>
         {p.playing ? <Pause className="size-5" /> : <Play className="size-5" />}
       </Button>
@@ -99,6 +112,9 @@ export function VideoPlayerControls(p: Props) {
         onFlipH={p.onFlipH}
         onFlipV={p.onFlipV}
         onResetTransform={p.onResetTransform}
+        onPictureInPicture={p.onPictureInPicture}
+        onDownload={p.onDownload}
+        hideShortcuts={p.overlay}
       />
 
       <Button variant="ghost" size="icon" className="size-11 shrink-0" onClick={p.onToggleFullscreen} aria-label={p.fullscreen ? "Exit fullscreen" : "Fullscreen"}>
