@@ -53,11 +53,6 @@ pub(crate) fn node_type(n: &Value) -> &str {
     n.get("t").and_then(Value::as_str).unwrap_or("")
 }
 
-/// `Some(v)` when `v` is a node.
-pub(crate) fn as_node(v: &Value) -> Option<&Value> {
-    is_node(v).then_some(v)
-}
-
 /// The property `key` of `n` when it is a node.
 pub(crate) fn child<'a>(n: &'a Value, key: &str) -> Option<&'a Value> {
     n.get(key).filter(|v| is_node(v))
