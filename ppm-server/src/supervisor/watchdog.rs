@@ -24,7 +24,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 pub const MAX_STARTS: usize = 5;
@@ -454,7 +454,7 @@ fn inspect_process_image_and_start(pid: u32) -> ProcessLookup {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let Ok(out) = Command::new("ps")
+        let Ok(out) = crate::hidden_spawn::command("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -661,7 +661,7 @@ fn spawn_detached_supervisor(
         || auto_cfg.as_ref().is_some_and(|c| c.minimal);
 
     let exe = env::current_exe()?;
-    let mut cmd = Command::new(exe);
+    let mut cmd = crate::hidden_spawn::command(exe);
     cmd.args(["__supervise__", &port.to_string(), &host]);
     if let Some(ref p) = profile {
         if !p.is_empty() {

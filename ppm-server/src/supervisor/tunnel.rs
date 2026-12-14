@@ -40,7 +40,6 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    process::Command,
     sync::watch,
 };
 
@@ -690,12 +689,20 @@ fn random_jitter_ms() -> u64 {
     }
 }
 
-/// Reap orphaned PPM cloudflared connector processes on POSIX (`supervisor.ts:1925-1946`).
+/// Reap orphaned PPM cloudflared connector processes (`supervisor.ts:1925-1946`).
+///
+/// On Windows only quick tunnels whose parent is gone are reaped: Windows never reparents and
+/// does not kill a child with its parent, so every supervisor that died or was replaced left
+/// its review-address quick tunnel running (seven of them on one machine in three days), each
+/// still publishing a localhost port. A quick tunnel the server runs for a forwarded port has
+/// a live parent and is left alone.
 pub async fn reap_orphaned_tunnels(home: &Path, keep_pid: Option<u32>) -> usize {
     #[cfg(windows)]
     {
-        let _ = (home, keep_pid);
-        0
+        let home = home.to_path_buf();
+        tokio::task::spawn_blocking(move || reap_orphaned_quick_tunnels_windows(&home, keep_pid))
+            .await
+            .unwrap_or(0)
     }
     #[cfg(target_os = "linux")]
     {
@@ -742,7 +749,7 @@ pub async fn reap_orphaned_tunnels(home: &Path, keep_pid: Option<u32>) -> usize 
     {
         let bin = cloudflared_path(home);
         let pattern = orphaned_tunnel_pgrep_pattern(&bin.to_string_lossy());
-        let Ok(out) = Command::new("pgrep")
+        let Ok(out) = crate::hidden_spawn::tokio_command("pgrep")
             .args(["-f", &pattern])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -766,6 +773,88 @@ pub async fn reap_orphaned_tunnels(home: &Path, keep_pid: Option<u32>) -> usize 
         }
         killed
     }
+}
+
+/// True when `entry`'s parent no longer exists. A process holding the parent's PID but born
+/// after the child is a stranger that reused the number, so the parent counts as gone.
+#[cfg(any(windows, test))]
+fn parent_is_gone(
+    entry: &crate::win_proc_tree::reaper::ProcessEntry,
+    list: &[crate::win_proc_tree::reaper::ProcessEntry],
+) -> bool {
+    match list.iter().find(|p| p.pid == entry.ppid) {
+        None => true,
+        Some(parent) => {
+            parent.create_time_100ns > 0
+                && entry.create_time_100ns > 0
+                && parent.create_time_100ns > entry.create_time_100ns
+        }
+    }
+}
+
+/// True when `argv` is this PPM's own cloudflared running a quick tunnel from this PPM's
+/// `cloudflared-quick.yml` (`<home>/bin/cloudflared(.exe) --config <home>/cloudflared-quick.yml
+/// tunnel --url …`). Paths are compared case-insensitively, without a `\\?\` prefix, either slash.
+#[cfg(any(windows, test))]
+fn is_ppm_quick_tunnel_argv(argv: &[String], home: &Path) -> bool {
+    fn norm(p: &str) -> String {
+        let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+        p.replace('/', "\\").to_ascii_lowercase()
+    }
+    let bin = norm(&crate::network::cloudflared::cloudflared_path(home).to_string_lossy());
+    let bin_exe = if bin.ends_with(".exe") { bin.clone() } else { format!("{bin}.exe") };
+    let config = norm(&home.join("cloudflared-quick.yml").to_string_lossy());
+    let Some(exe) = argv.first().map(|a| norm(a)) else {
+        return false;
+    };
+    if exe != bin && exe != bin_exe {
+        return false;
+    }
+    let config_arg = argv.iter().enumerate().find_map(|(i, a)| {
+        if a == "--config" {
+            argv.get(i + 1).cloned()
+        } else {
+            a.strip_prefix("--config=").map(str::to_owned)
+        }
+    });
+    let tunnel_at = argv.iter().position(|a| a == "tunnel");
+    let url_after_tunnel = tunnel_at.is_some_and(|t| {
+        argv[t + 1..].iter().any(|a| a == "--url" || a.starts_with("--url="))
+    });
+    config_arg.is_some_and(|c| norm(&c) == config) && url_after_tunnel
+}
+
+#[cfg(windows)]
+fn reap_orphaned_quick_tunnels_windows(home: &Path, keep_pid: Option<u32>) -> usize {
+    use crate::win_proc_tree::reaper::read_windows_process_list;
+    let Some(list) = read_windows_process_list() else {
+        return 0;
+    };
+    let self_pid = std::process::id();
+    let mut killed = 0usize;
+    for entry in list.iter().filter(|p| p.name == "cloudflared") {
+        if entry.pid == self_pid || Some(entry.pid) == keep_pid || !parent_is_gone(entry, &list) {
+            continue;
+        }
+        let Some(pinned) = platform::ProcessId::from_u32(entry.pid).and_then(platform::PinnedProcess::open)
+        else {
+            continue;
+        };
+        // The handle must be the process the snapshot listed, not a newer one with its PID.
+        if entry.create_time_100ns == 0
+            || platform::ProcessBirth::decode(&format!("{}:0", entry.create_time_100ns))
+                != Some(pinned.birth())
+        {
+            continue;
+        }
+        if !pinned.cmdline_args().is_some_and(|argv| is_ppm_quick_tunnel_argv(&argv, home)) {
+            continue;
+        }
+        if pinned.terminate().is_ok() {
+            killed += 1;
+        }
+    }
+    killed
 }
 
 /// Fetch loopback `/api/health` JSON body (`data.instanceId`).
@@ -1957,7 +2046,7 @@ impl TunnelController {
                 };
 
                 let mut cmd = if under_systemd {
-                    let mut c = Command::new("systemd-run");
+                    let mut c = crate::hidden_spawn::tokio_command("systemd-run");
                     c.args([
                         "--user",
                         "--scope",
@@ -1969,7 +2058,7 @@ impl TunnelController {
                     c.args(&attempt.args);
                     c
                 } else {
-                    let mut c = Command::new(&bin);
+                    let mut c = crate::hidden_spawn::tokio_command(&bin);
                     c.args(&attempt.args);
                     c
                 };
@@ -2256,6 +2345,53 @@ fn fresh_tunnel_log(mode: Option<&str>) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn proc_entry(pid: u32, ppid: u32, name: &str, born: u64) -> crate::win_proc_tree::reaper::ProcessEntry {
+        crate::win_proc_tree::reaper::ProcessEntry {
+            pid,
+            ppid,
+            name: name.to_owned(),
+            create_time_100ns: born,
+            started_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_tunnel_is_orphaned_only_when_its_parent_is_gone_or_its_pid_was_reused() {
+        let child = proc_entry(20, 10, "cloudflared", 500);
+        let live_parent = proc_entry(10, 1, "ppm", 400);
+        assert!(!parent_is_gone(&child, &[live_parent.clone(), child.clone()]));
+        assert!(parent_is_gone(&child, &[child.clone()]), "parent missing from the list");
+        let stranger = proc_entry(10, 1, "notepad", 900);
+        assert!(parent_is_gone(&child, &[stranger, child.clone()]), "PID 10 reused after the child was born");
+        let unknown_birth = proc_entry(10, 1, "ppm", 0);
+        assert!(!parent_is_gone(&child, &[unknown_birth, child.clone()]), "unknown birth is not proof of reuse");
+    }
+
+    #[test]
+    fn only_this_ppms_quick_tunnel_argv_is_reaped() {
+        let home = Path::new(r"C:\Users\PC\.ppm");
+        let bin = crate::network::cloudflared::cloudflared_path(home).to_string_lossy().into_owned();
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let quick = [bin.as_str(), "--config", r"C:\Users\PC\.ppm\cloudflared-quick.yml", "tunnel", "--url", "http://127.0.0.1:61868"];
+        assert!(is_ppm_quick_tunnel_argv(&argv(&quick), home));
+
+        let verbatim_bin = format!(r"\\?\{bin}");
+        let verbatim = [verbatim_bin.as_str(), "--config", r"\\?\c:/users/pc/.ppm/CLOUDFLARED-QUICK.yml", "tunnel", "--url", "http://127.0.0.1:1"];
+        assert!(is_ppm_quick_tunnel_argv(&argv(&verbatim), home), "verbatim prefix, case and slashes");
+        let eq_form = [bin.as_str(), r"--config=C:\Users\PC\.ppm\cloudflared-quick.yml", "tunnel", "--url=http://127.0.0.1:1"];
+        assert!(is_ppm_quick_tunnel_argv(&argv(&eq_form), home));
+
+        let named = [bin.as_str(), "--config", r"C:\Users\PC\.ppm\cloudflared-named.yml", "tunnel", "run", "--token-file", "x"];
+        assert!(!is_ppm_quick_tunnel_argv(&argv(&named), home), "a named tunnel is not a quick one");
+        let other_home = [bin.as_str(), "--config", r"C:\Users\PC\.ppm-dev\cloudflared-quick.yml", "tunnel", "--url", "http://127.0.0.1:1"];
+        assert!(!is_ppm_quick_tunnel_argv(&argv(&other_home), home), "another PPM's config");
+        let foreign_bin = [r"C:\Tools\cloudflared.exe", "--config", r"C:\Users\PC\.ppm\cloudflared-quick.yml", "tunnel", "--url", "http://127.0.0.1:1"];
+        assert!(!is_ppm_quick_tunnel_argv(&argv(&foreign_bin), home), "the user's own cloudflared");
+        let no_url = [bin.as_str(), "--config", r"C:\Users\PC\.ppm\cloudflared-quick.yml", "tunnel", "list"];
+        assert!(!is_ppm_quick_tunnel_argv(&argv(&no_url), home));
+        assert!(!is_ppm_quick_tunnel_argv(&[], home));
+    }
 
     #[test]
     fn a_fresh_named_tunnel_is_news_and_only_a_quick_one_warns_that_its_url_changes() {

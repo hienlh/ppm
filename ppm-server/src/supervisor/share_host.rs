@@ -21,10 +21,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::{process::Command, sync::watch};
+use tokio::sync::watch;
 
 use super::{
-    configure_windowless,
     sd_notify::strip_notify_socket_tokio,
     share_host_gateway::share_host_port_file,
     start_reason::now_ms,
@@ -519,13 +518,12 @@ impl ShareConnector {
             Err(e) => return format!("failed to open log ({e})"),
         };
 
-        let mut cmd = Command::new(&bin);
+        let mut cmd = crate::hidden_spawn::tokio_command(&bin);
         cmd.args(&plan.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log_out));
         strip_notify_socket_tokio(&mut cmd);
-        configure_windowless(&mut cmd);
 
         let spawn_res = {
             let _gate = sup.probe_spawn_gate.lock().await;
@@ -642,7 +640,7 @@ fn is_share_host_worker_pid(pid: u32) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("ps")
+        crate::hidden_spawn::command("ps")
             .args(["-o", "args=", "-p", &pid.to_string()])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains("__share_host__"))
@@ -1047,14 +1045,13 @@ impl ShareHostController {
             }
         };
 
-        let mut cmd = Command::new(&sup.exe_path);
+        let mut cmd = crate::hidden_spawn::tokio_command(&sup.exe_path);
         cmd.args(["__share_host__", &preferred_port.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err))
             .env(STDIO_IS_LOG_ENV, "1");
         strip_notify_socket_tokio(&mut cmd);
-        configure_windowless(&mut cmd);
 
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());

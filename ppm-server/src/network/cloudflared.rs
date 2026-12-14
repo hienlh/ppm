@@ -5,7 +5,7 @@ use std::{
     process::Stdio,
     sync::OnceLock,
 };
-use tokio::{process::Command, sync::Mutex};
+use tokio::sync::Mutex;
 
 const QUICK_CONFIG_CONTENT: &str =
     "# PPM quick tunnel config — intentionally empty. Do not add ingress rules.\n";
@@ -85,7 +85,7 @@ pub async fn ensure_cloudflared(home: &Path) -> Result<PathBuf, String> {
         }
         fs::write(&tmp_path, &reply.body).map_err(|e| e.to_string())?;
         if is_tgz {
-            let out = Command::new("tar")
+            let out = crate::hidden_spawn::tokio_command("tar")
                 .args([
                     "xzf",
                     &tmp_path.to_string_lossy(),

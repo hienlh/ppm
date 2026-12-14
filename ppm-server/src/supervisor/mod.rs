@@ -875,14 +875,14 @@ impl Supervisor {
             .append(true)
             .open(log_file(&self.home))?;
         #[cfg(test)]
-        let mut cmd = Command::new(
+        let mut cmd = crate::hidden_spawn::tokio_command(
             self.test_hooks
                 .edge_exe_override
                 .as_deref()
                 .unwrap_or(&self.exe_path),
         );
         #[cfg(not(test))]
-        let mut cmd = Command::new(&self.exe_path);
+        let mut cmd = crate::hidden_spawn::tokio_command(&self.exe_path);
         #[cfg(test)]
         if let Some(ref override_args) = self.test_hooks.edge_args_override {
             cmd.args(override_args);
@@ -1235,7 +1235,7 @@ impl Supervisor {
         let log_err = log_out.try_clone()?;
 
         let public_port = self.inner.lock().unwrap_or_else(|e| e.into_inner()).public_port;
-        let mut cmd = Command::new(&self.exe_path);
+        let mut cmd = crate::hidden_spawn::tokio_command(&self.exe_path);
         cmd.args(&self.server_args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
@@ -1249,7 +1249,6 @@ impl Supervisor {
             cmd.env(k, v);
         }
         strip_notify_socket_tokio(&mut cmd);
-        configure_windowless(&mut cmd);
 
         let _gate = self.probe_spawn_gate.lock().await;
         cmd.spawn()
@@ -1434,7 +1433,7 @@ impl Supervisor {
                 .append(true)
                 .open(log_file(&self.home))?;
             let log_err = log_out.try_clone()?;
-            let mut cmd = Command::new(&self.exe_path);
+            let mut cmd = crate::hidden_spawn::tokio_command(&self.exe_path);
             if self.original_argv.len() > 1 {
                 cmd.args(&self.original_argv[1..]);
             }
@@ -2907,7 +2906,7 @@ pub async fn run_supervisor(
                     true,
                 ) {
                     Ok(_) => {
-                        let _ = std::process::Command::new("systemd-run")
+                        let _ = crate::hidden_spawn::command("systemd-run")
                             .args([
                                 "--user", "--scope", "--quiet", "--collect", "--",
                                 "systemctl", "--user", "restart", "ppm.service",
@@ -3158,18 +3157,6 @@ async fn probe_local_health(port: u16, timeout: Duration) -> Result<(), String> 
     }
 }
 
-pub(super) fn configure_windowless(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cmd;
-    }
-}
-
 pub(super) fn configure_detached(cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -3255,7 +3242,7 @@ pub fn machine_uptime_s() -> Option<f64> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("sysctl")
+        let out = crate::hidden_spawn::command("sysctl")
             .args(["-n", "kern.boottime"])
             .output()
             .ok()?;
@@ -3283,7 +3270,7 @@ pub fn machine_uptime_s() -> Option<f64> {
 pub fn find_port_listener_pid(port: u16) -> u32 {
     #[cfg(not(windows))]
     {
-        let Ok(out) = std::process::Command::new("lsof")
+        let Ok(out) = crate::hidden_spawn::command("lsof")
             .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
             .output()
         else {
@@ -3304,7 +3291,7 @@ pub fn find_port_listener_pid(port: u16) -> u32 {
     }
     #[cfg(windows)]
     {
-        let Ok(out) = std::process::Command::new("netstat").args(["-ano"]).output() else {
+        let Ok(out) = crate::hidden_spawn::command("netstat").args(["-ano"]).output() else {
             return 0;
         };
         let text = String::from_utf8_lossy(&out.stdout);
@@ -3337,7 +3324,7 @@ pub fn is_ppm_process(pid: u32) -> bool {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let Ok(out) = std::process::Command::new("ps")
+        let Ok(out) = crate::hidden_spawn::command("ps")
             .args(["-p", &pid.to_string(), "-o", "command="])
             .output()
         else {
@@ -3348,7 +3335,7 @@ pub fn is_ppm_process(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        let Ok(out) = std::process::Command::new("powershell.exe")
+        let Ok(out) = crate::hidden_spawn::command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -3517,7 +3504,7 @@ fn read_unix_process_identity(pid: u32) -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let out = std::process::Command::new("ps")
+        let out = crate::hidden_spawn::command("ps")
             .args(["-p", &pid.to_string(), "-o", "lstart="])
             .output()
             .ok()?;
@@ -3553,7 +3540,7 @@ fn snapshot_unix_process_tree(root_pid: u32) -> Vec<PinnedUnixTarget> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        if let Ok(out) = std::process::Command::new("ps")
+        if let Ok(out) = crate::hidden_spawn::command("ps")
             .args(["-eo", "pid=,ppid=,lstart="])
             .output()
         {
