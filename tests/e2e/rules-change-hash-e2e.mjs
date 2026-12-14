@@ -13,6 +13,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
@@ -122,12 +123,14 @@ const waitFor = async (what, fn, ms = 20000) => {
   assert.fail("timed out: " + what);
 };
 
-const { chromium } = await import(need("PPM_PLAYWRIGHT_MODULE"));
+const { chromium } = await import(pathToFileURL(need("PPM_PLAYWRIGHT_MODULE")).href);
 const launch = process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: process.env.PPM_PLAYWRIGHT_CHANNEL || "chrome" };
 const browser = await chromium.launch({ ...launch, headless: true });
 let checks = 0;
 try {
-  for (const [name, viewport, mobile] of [["desktop", { width: 1440, height: 1000 }, false], ["phone", { width: 390, height: 844 }, true]]) {
+  const views = [["desktop", { width: 1440, height: 1000 }, false], ["phone", { width: 390, height: 844 }, true]];
+  // RULES_E2E_ONLY=desktop|phone runs one of them.
+  for (const [name, viewport, mobile] of views.filter(([n]) => !process.env.RULES_E2E_ONLY || process.env.RULES_E2E_ONLY === n)) {
     const ctx = await browser.newContext({ serviceWorkers: "block", viewport, isMobile: mobile, hasTouch: mobile, deviceScaleFactor: mobile ? 3 : 1 });
     await ctx.addInitScript((t) => {
       try {
@@ -144,7 +147,17 @@ try {
       const cardEl = pg.locator(`[data-assistant-card="rules_change"][data-card-status="open"]:visible`).first();
       // A phone folds "Waiting on you" into a bar above the composer: open it as the user would.
       const folded = pg.getByText(/waiting/i).first();
-      if (mobile && !(await cardEl.isVisible().catch(() => false)) && await folded.waitFor({ timeout: 15000 }).then(() => true, () => false)) await folded.tap();
+      await cardEl.waitFor({ timeout: 8000 }).catch(() => {});
+      // A fresh install asks about new features in a sheet over the page (on a phone it covers the card): put it off.
+      const later = pg.getByRole("button", { name: "Later", exact: true });
+      if (await later.isVisible().catch(() => false)) {
+        if (mobile) await later.tap(); else await later.click();
+        await later.waitFor({ state: "hidden", timeout: 10000 }).catch(() => {});
+      }
+      if (mobile && !(await cardEl.isVisible().catch(() => false))) {
+        await pg.screenshot({ path: join(out, `${shot}-initial.png`) });
+        if (await folded.waitFor({ timeout: 15000 }).then(() => true, () => false)) await folded.tap({ timeout: 15000 });
+      }
       await cardEl.waitFor({ timeout: 45000 }).catch(async (e) => {
         await pg.screenshot({ path: join(out, `${shot}-missing.png`) });
         throw e;
