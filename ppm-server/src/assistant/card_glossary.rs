@@ -6,7 +6,6 @@
 //! What it says is the user's to approve, like `.ppm/manager.md`: an edit to the file is held on a card until the user
 //! approves it (below), and until then everything reads the copy the user approved.
 use super::held_file::HeldFile;
-pub use super::held_file::{compare, HeldCheck as GlossaryCheck};
 
 /// Where the glossary lives in a project.
 pub const GLOSSARY_FILE: &str = ".ppm/glossary.md";
@@ -82,6 +81,7 @@ pub async fn decide(s: &crate::Server, project_key: &str, action: &str, hash: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::held_file::{compare, HeldCheck as GlossaryCheck};
 
     #[test]
     fn reads_the_file_cut_to_the_limit_and_skips_what_is_not_a_plain_file() {
