@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Popover as PopoverPrimitive } from "radix-ui";
 import { Settings } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
@@ -7,6 +7,7 @@ import { PortalContainerProvider } from "@/components/ui/portal-container-contex
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import type { VideoTransform } from "./video-transform";
 import { VideoMenuPages } from "./video-menu-pages";
+import type { VideoMenuPage } from "./video-menu-parts";
 
 export { SPEED_STEPS } from "./video-menu-parts";
 
@@ -47,12 +48,43 @@ function onMenuKeyDown(e: KeyboardEvent<HTMLElement>) {
 /** Gear button and its menu: a popover over the bar on a desktop, a bottom sheet on a phone. */
 export function VideoSettingsMenu({ hideShortcuts = false, fullscreen = false, ...p }: Props) {
   const [open, setOpen] = useState(false);
+  const [page, setPage] = useState<VideoMenuPage>("main");
   const isMobile = useIsMobile();
+  const menuRef = useRef<HTMLDivElement>(null);
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const openChange = (next: boolean) => { if (next) setPage("main"); setOpen(next); };
   const close = () => setOpen(false);
   const container = fullscreen ? (document.fullscreenElement as HTMLElement | null) ?? undefined : undefined;
+
+  // The sheet is modal, but BottomSheet itself neither takes focus nor knows Escape. Focus goes
+  // to the first row; Escape steps back from a sub-page, then closes; and a key aimed at anything
+  // behind the sheet (the gear still holding focus) never reaches the player's shortcuts, which
+  // listen on its root. Capture on the document runs before React's own listeners.
+  useEffect(() => {
+    if (!open || !isMobile) return;
+    const menu = menuRef.current;
+    menu?.querySelector<HTMLElement>("button")?.focus();
+    const doc = menu?.ownerDocument ?? document;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (pageRef.current !== "main") setPage("main");
+        else setOpen(false);
+        return;
+      }
+      if (menuRef.current?.contains(e.target as Node)) return;
+      e.stopPropagation();
+      if (e.key === " " || e.key.startsWith("Arrow")) e.preventDefault();
+    };
+    doc.addEventListener("keydown", onKey, true);
+    return () => doc.removeEventListener("keydown", onKey, true);
+  }, [open, isMobile]);
+
   const body = (
-    <div role="menu" aria-label="Playback settings" data-video-menu onKeyDown={onMenuKeyDown}>
-      <VideoMenuPages {...p} showShortcuts={!hideShortcuts} close={close} />
+    <div ref={menuRef} role="menu" aria-label="Playback settings" data-video-menu onKeyDown={onMenuKeyDown}>
+      <VideoMenuPages {...p} page={page} onPage={setPage} showShortcuts={!hideShortcuts} close={close} />
     </div>
   );
 
@@ -64,7 +96,7 @@ export function VideoSettingsMenu({ hideShortcuts = false, fullscreen = false, .
       aria-label="Playback settings"
       aria-haspopup="menu"
       aria-expanded={open}
-      onClick={isMobile ? () => setOpen((o) => !o) : undefined}
+      onClick={isMobile ? () => openChange(!open) : undefined}
     >
       <Settings className="size-5" />
       {p.speed !== 1 && (
@@ -85,7 +117,7 @@ export function VideoSettingsMenu({ hideShortcuts = false, fullscreen = false, .
           </BottomSheet>
         </>
       ) : (
-        <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
+        <PopoverPrimitive.Root open={open} onOpenChange={openChange}>
           <PopoverPrimitive.Trigger asChild>{trigger}</PopoverPrimitive.Trigger>
           <PopoverPrimitive.Portal container={container}>
             <PopoverPrimitive.Content
@@ -93,6 +125,8 @@ export function VideoSettingsMenu({ hideShortcuts = false, fullscreen = false, .
               align="end"
               sideOffset={6}
               collisionPadding={8}
+              // Escape on a sub-page goes back to the main list, as YouTube's menu does.
+              onEscapeKeyDown={(e) => { if (page !== "main") { e.preventDefault(); setPage("main"); } }}
               className="popover-solid z-50 rounded-xl border border-border p-1 text-text shadow-[var(--shadow-float)] outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 origin-(--radix-popover-content-transform-origin)"
             >
               {body}

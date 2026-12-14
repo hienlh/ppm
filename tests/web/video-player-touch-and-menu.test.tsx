@@ -253,6 +253,80 @@ describe("VideoPlayer settings menu", () => {
   });
 });
 
+describe("VideoPlayer settings menu — keyboard and focus", () => {
+  const press = (target: EventTarget, key: string) =>
+    act(async () => { target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); });
+  const page = () => menu()?.querySelector("[data-video-menu-page]")?.getAttribute("data-video-menu-page");
+
+  it("the phone's sheet focuses its first row, closes on Escape, and keeps Space and arrows away from the player", async () => {
+    await setInnerWidth(390);
+    try {
+      await mountPlayer();
+      video().currentTime = 30;
+      gear().focus();
+      await openGearMenu();
+      expect(menu()!.closest(".rounded-t-2xl")).not.toBeNull();
+      expect(document.activeElement).toBe(item("menuitem", "Playback speed")!);
+      // Whatever still has focus behind the sheet, the player's shortcuts stay quiet while it is open.
+      for (const key of [" ", "ArrowRight", "ArrowLeft", "ArrowUp", ">"]) {
+        await press(document.activeElement!, key);
+        await press(gear(), key);
+      }
+      expect(video().currentTime).toBe(30);
+      expect(video().playbackRate).toBe(1);
+      expect(video().volume).toBe(1);
+      expect(menu()).not.toBeNull();
+      await press(document.activeElement!, "Escape");
+      await wait(20);
+      expect(menu()).toBeNull();
+    } finally {
+      await setInnerWidth(1024);
+    }
+  });
+
+  it("Escape on a sub-page goes back to the main list, and only Escape there closes the menu", async () => {
+    await mountPlayer();
+    await openGearMenu();
+    await click(item("menuitem", "Playback speed")!);
+    expect(page()).toBe("speed");
+    await press(document.activeElement ?? document.body, "Escape");
+    await wait(20);
+    expect(page()).toBe("main");
+    await click(item("menuitem", "Orientation")!);
+    await press(document.activeElement ?? document.body, "Escape");
+    await wait(20);
+    expect(page()).toBe("main");
+    await press(document.activeElement ?? document.body, "Escape");
+    await wait(20);
+    expect(menu()).toBeNull();
+  });
+
+  it("Escape on a sub-page of the phone's sheet goes back too", async () => {
+    await setInnerWidth(390);
+    try {
+      await mountPlayer();
+      await openGearMenu();
+      await click(item("menuitem", "Orientation")!);
+      expect(page()).toBe("orientation");
+      await press(document.activeElement ?? document.body, "Escape");
+      await wait(20);
+      expect(page()).toBe("main");
+      await press(document.activeElement ?? document.body, "Escape");
+      await wait(20);
+      expect(menu()).toBeNull();
+    } finally {
+      await setInnerWidth(1024);
+    }
+  });
+
+  it("the Back button of a sub-page is a menu item", async () => {
+    await mountPlayer();
+    await openGearMenu();
+    await click(item("menuitem", "Playback speed")!);
+    expect(back()!.getAttribute("role")).toBe("menuitem");
+  });
+});
+
 describe("VideoPlayer keyboard", () => {
   it("> and < change the speed of a native-mode video", async () => {
     await mountPlayer();
