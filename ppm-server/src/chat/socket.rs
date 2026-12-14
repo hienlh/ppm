@@ -7321,6 +7321,20 @@ impl Turn {
                             conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                             continue;
                         }
+                        if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]==crate::basic::file_changes::capture::MACHINE_GUARD_CALLBACK {
+                            // The machine guard, in every mode: a refusal is a deny, which wins over the other hooks' allow.
+                            let input=&f["request"]["input"];
+                            let cwd=input["cwd"].as_str().filter(|c|!c.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(||std::path::PathBuf::from(&self.cwd));
+                            let response=match crate::machine_guard::refusal_for(&self.server,input["tool_name"].as_str().unwrap_or(""),&input["tool_input"],&cwd).await{
+                                Some(refusal)=>{
+                                    log_warn!("machine-guard","session={} refused a {} call ({})",self.id,input["tool_name"].as_str().unwrap_or(""),refusal.rule());
+                                    json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":refusal.message()}})
+                                }
+                                None=>json!({}),
+                            };
+                            conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}})).await?;
+                            continue;
+                        }
                         if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="heavy-gate" {
                             let tool = &f["request"]["input"];
                             let tool_name = tool["tool_name"].as_str().unwrap_or("");
@@ -8455,7 +8469,11 @@ impl Turn {
         self.preview.lock().unwrap().start_turn_mode(live_mode_of(&self.project,active_mode));
         // Bypass brings its commands to PPM for the hard limits only while the switch is on when the thread starts.
         let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server);
-        let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass){
+        // The machine guard needs Codex's commands brought to PPM in Bypass too; when only the guard brings them, a
+        // command it lets through is accepted at once, as Bypass would have run it.
+        let codex_guard_on = crate::machine_guard::settings_now(&self.server).any_on();
+        let codex_guard_only = codex_guard_on && !codex_limits_in_bypass && active_mode=="bypassPermissions" && self.project!="__assistant__";
+        let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass||codex_guard_on){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
         // The policy this turn runs under: codex fixes it when the turn starts, and a mode change mid-turn stops the turn at a
@@ -8876,7 +8894,7 @@ impl Turn {
                     // The chat's mode changed while this turn runs: codex fixes a turn's policy when it starts, so the turn is
                     // stopped at the first safe point (checked at the top of the loop) and the chat goes on in the new mode.
                     use super::live_mode::{LiveSwitch,TakesEffect};
-                    let policy=crate::codex::permission(Some(&json!(request.mode)),None,false,super::smart::limits_in_bypass(&self.server));
+                    let policy=crate::codex::permission(Some(&json!(request.mode)),None,false,super::smart::limits_in_bypass(&self.server)||crate::machine_guard::settings_now(&self.server).any_on());
                     let waiting_items:std::collections::HashSet<String>=approval_items.iter()
                         .filter(|(request,_)|pending.contains_key(*request)||smart_waiting.contains_key(*request))
                         .map(|(_,item)|item.clone()).collect();
@@ -8980,6 +8998,25 @@ impl Turn {
                                     _ => "Edit".to_owned(),
                                 };
                                 let tool_label = tool_label_owned.as_str();
+                                // The machine guard first, for every chat: a command this machine never runs is declined, and
+                                // the reason is steered into the turn so the model learns the right way.
+                                if method.contains("ommand") {
+                                    let cwd = p["cwd"].as_str().filter(|c| !c.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(&self.cwd));
+                                    let line = crate::machine_guard::codex_command_line(&p["command"]);
+                                    if let Some(refusal) = crate::machine_guard::refusal_for(&self.server, "Bash", &json!({"command": line}), &cwd).await {
+                                        log_warn!("machine-guard", "session={} refused a codex command ({})", self.id, refusal.rule());
+                                        rpc.send(&json!({"id":f["id"],"result":answer.result(false)})).await?;
+                                        if !turn.is_empty() {
+                                            let text = format!("[PPM machine guard] Your last command was declined. {}", refusal.message());
+                                            rpc.call("turn/steer", json!({"threadId":canonical,"expectedTurnId":turn,"input":[{"type":"text","text":text,"text_elements":[]}]})).await?;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if codex_guard_only && !matches!(answer, CodexApprovalAnswer::Mcp(_)) {
+                                    rpc.send(&json!({"id":f["id"],"result":answer.result(true)})).await?;
+                                    continue;
+                                }
                                 if is_assistant && !matches!(answer, CodexApprovalAnswer::Mcp(_)) {
                                     let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
                                     let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);

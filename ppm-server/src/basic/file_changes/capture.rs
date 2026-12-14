@@ -18,6 +18,9 @@ pub(crate) enum Source { Bytes(Vec<u8>), Absent, TooLarge }
 /// and the CLI's hooks are fixed when it starts, so each handler asks the mode the CLI is in *per call* (`socket.rs`) and
 /// stands aside when it is not its mode's. The CLI runs the hooks that match a call in parallel:
 ///
+/// - `machine-guard`: the machine guard (`machine_guard`), in every mode: denies a command or file tool this machine
+///   never runs (a native ppm-server build, opening PPM's live database); answers `{}` otherwise. A deny wins over the
+///   other hooks' allow.
 /// - `capture-write`: the file-write capture, in every mode.
 /// - `heavy-gate`: Bypass's heavy-command gate; answers `{}` outside Bypass, where the permission hook holds the command.
 /// - `approve-write`: the permission hook; answers `{}` in Bypass.
@@ -25,10 +28,15 @@ pub(crate) enum Source { Bytes(Vec<u8>), Absent, TooLarge }
 ///   limits also in Bypass" is off.
 ///
 /// A shell call's bracket (`shell.rs`) starts from the hook that answers its PreToolUse and ends at `capture-shell`.
+/// The machine guard's hook callback, and the tools it judges (shell commands and the file tools that name a path).
+pub(crate) const MACHINE_GUARD_CALLBACK:&str="machine-guard";
+const MACHINE_GUARD_MATCHER:&str="Bash|PowerShell|Read|Write|Edit|MultiEdit|NotebookEdit|Grep";
+
 pub(crate) fn hooks()->Value {
     let matcher=json!({"matcher":"Write|Edit|MultiEdit|NotebookEdit","hookCallbackIds":["capture-write"]});
     let shell=json!({"matcher":super::shell::SHELL_TOOLS_MATCHER,"hookCallbackIds":[super::shell::END_CALLBACK]});
     let pre=vec![
+        json!({"matcher":MACHINE_GUARD_MATCHER,"hookCallbackIds":[MACHINE_GUARD_CALLBACK]}),
         matcher.clone(),
         json!({
             "matcher":super::shell::SHELL_TOOLS_MATCHER,
@@ -52,9 +60,9 @@ mod hooks_tests {
         let init=hooks();
         let pre=init["hooks"]["PreToolUse"].as_array().unwrap();
         let ids:Vec<&str>=pre.iter().map(|h|h["hookCallbackIds"][0].as_str().unwrap()).collect();
-        assert_eq!(ids,["capture-write","heavy-gate","approve-write","hard-limit"]);
+        assert_eq!(ids,["machine-guard","capture-write","heavy-gate","approve-write","hard-limit"]);
         assert_eq!(pre.last().unwrap(),&json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":PERMISSION_HOOK_TIMEOUT_SECONDS}));
-        assert_eq!(pre[1]["timeout"],crate::memory_guard::heavy_gate::SHELL_GATE_HOOK_TIMEOUT_SECONDS);
+        assert_eq!(pre[2]["timeout"],crate::memory_guard::heavy_gate::SHELL_GATE_HOOK_TIMEOUT_SECONDS);
         assert_eq!(init,hooks(),"nothing about the chat goes into them, so a kept CLI never differs by its hooks");
     }
 }

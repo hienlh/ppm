@@ -74,9 +74,42 @@ pub(super) fn ai_more_rows(db: &Connection) -> Vec<Entry> {
             .when(raised_or_unlimited, "when it raises the cap or switches it off")
             .reason(GUARD_WEAKER),
     ];
+    out.extend(machine_guard_rows());
     out.extend(suggestion_rows());
     out.extend(provider_rows(db));
     out
+}
+
+/// The machine guard (`machine_guard`): which commands PPM refuses for every chat on this machine. Every change asks,
+/// in either direction: switching a rule on can stop the work of every running chat, switching it off lets them all
+/// reach what it protects.
+const GUARD_RULES: &str = "It changes which commands PPM refuses for every chat on this machine";
+
+fn guard_rules(db: &Connection) -> crate::machine_guard::GuardSettings {
+    crate::machine_guard::settings_in(db)
+}
+fn put_guard(field: &'static str) -> impl Fn(&Connection, &Value) -> super::settings_catalog::WriteCall + Send + Sync {
+    move |_, v| put("/api/settings/ai", json!({ "machine_guard": { field: v } }))
+}
+
+fn machine_guard_rows() -> Vec<Entry> {
+    const L: &str = "AI Provider → Machine guard → ";
+    vec![
+        Base::card("ai.machine_guard.no_native_rust_build", PROVIDER, format!("{L}Refuse native ppm-server builds on this machine"), Spec::Boolean)
+            .with(|db| json!(guard_rules(db).no_native_rust_build), put_guard("no_native_rust_build"))
+            .reason(GUARD_RULES),
+        Base::card("ai.machine_guard.block_ppm_db", PROVIDER, format!("{L}Refuse commands that open PPM's live database or its backups"), Spec::Boolean)
+            .with(|db| json!(guard_rules(db).block_ppm_db), put_guard("block_ppm_db"))
+            .reason(GUARD_RULES),
+        Base::card(
+            "ai.machine_guard.allow",
+            PROVIDER,
+            format!("{L}Commands it lets through (text a command contains)"),
+            Spec::StringList { max_items: crate::machine_guard::ALLOW_MAX_ITEMS, max_length: crate::machine_guard::ALLOW_MAX_LENGTH },
+        )
+        .with(|db| json!(guard_rules(db).allow), put_guard("allow"))
+        .reason(GUARD_RULES),
+    ]
 }
 
 fn suggestion(db: &Connection, field: &str) -> Value {

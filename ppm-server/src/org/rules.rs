@@ -55,6 +55,10 @@ pub(super) fn checked_id(db: &Connection, kind: &str, id: &str) -> Result<String
         .ok_or_else(|| missing(error))
 }
 
+pub(in crate::org) fn child_project_key(db: &Connection, session_id: &str) -> Result<Option<String>, Failure> {
+    Ok(subjects::subject_of(db, session_id)?.filter(|s| s.kind == subjects::SubjectKind::Child).map(|s| s.project_key))
+}
+
 pub(in crate::org) fn is_org_chat(db: &Connection, session_id: &str) -> Result<bool, Failure> {
     subjects::is_org_chat(db, session_id)
 }

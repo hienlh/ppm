@@ -225,6 +225,11 @@ pub(crate) fn announce_org_changed(s: &Server, names: &[String]) {
 pub(crate) fn project_name_for_key(db: &Connection, key: &str) -> Result<String, Failure> {
     project_name(db, key)
 }
+/// The project whose manager chat (or one of whose agents) opened this chat, directly or through other chats it opened:
+/// the chats `.ppm/child.md` reaches. `None` for a manager, an agent, the PPM Assistant or a chat nobody of the org opened.
+pub(crate) fn child_project_key(db: &Connection, session_id: &str) -> Result<Option<String>, Failure> {
+    rules::child_project_key(db, session_id)
+}
 pub(crate) fn is_org_chat(db: &Connection, session_id: &str) -> Result<bool, Failure> {
     rules::is_org_chat(db, session_id)
 }

@@ -102,6 +102,10 @@ export const decideRulesChange = (projectName: string, action: "approve" | "reve
 export const decideGlossaryChange = (projectName: string, action: "approve" | "revert", hash: string) =>
   api.post<unknown>(`/api/assistant/managers/${encodeURIComponent(projectName)}/glossary/decision`, { action, hash });
 
+/** A held edit of a project's rules for child chats (`.ppm/child.md`): approve it, or put the approved rules back. */
+export const decideChildRulesChange = (projectName: string, action: "approve" | "revert", hash: string) =>
+  api.post<unknown>(`/api/assistant/managers/${encodeURIComponent(projectName)}/child-rules/decision`, { action, hash });
+
 /** A `rules_change` card and its held change read whole from the layer, for review before Approve. */
 export const fetchRulesChangeReview = (cardId: string, signal?: AbortSignal) =>
   api.get<{ card: AssistantCard; change: RulesChangeReview }>(`/api/assistant/cards/${encodeURIComponent(cardId)}/rules-change`, { signal });

@@ -1673,9 +1673,10 @@ impl Actions for LiveActions {
         let (s, kind, id, action, hash) =
             (self.0.clone(), kind.to_owned(), id.to_owned(), action.to_owned(), hash.to_owned());
         Box::pin(async move {
-            // A held edit of a project's card glossary: decided by the glossary, not by an org layer.
-            if kind == crate::assistant::card_glossary::GLOSSARY_SCOPE {
-                return crate::assistant::card_glossary::decide(&s, &id, &action, &hash).await;
+            // A held edit of a project file (the card glossary, the rules for child chats): decided by that file, not
+            // by an org layer.
+            if let Some(held) = crate::assistant::held_file::by_scope(&kind) {
+                return held.decide(&s, &id, &action, &hash).await;
             }
             crate::org::decide_layer_from_telegram(s, &kind, &id, &action, &hash).await
         })

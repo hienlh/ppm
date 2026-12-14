@@ -594,11 +594,12 @@ mod tests {
         // The same hooks in every mode: a chat's mode can change while its CLI runs, and the handlers ask the live mode.
         let init = crate::basic::file_changes::capture::hooks();
         let hooks = host_hooks(&init);
-        assert_eq!(hooks["PreToolUse"][0], json!({"matcher": "Write|Edit|MultiEdit|NotebookEdit", "callbacks": ["capture-write"]}));
-        assert_eq!(hooks["PreToolUse"][1]["callbacks"], json!(["heavy-gate"]));
-        assert!(hooks["PreToolUse"][1]["timeout"].is_u64());
-        assert_eq!(hooks["PreToolUse"][2], json!({"callbacks": ["approve-write"]}));
-        assert_eq!(hooks["PreToolUse"][3]["callbacks"], json!(["hard-limit"]));
+        assert_eq!(hooks["PreToolUse"][0], json!({"matcher": "Bash|PowerShell|Read|Write|Edit|MultiEdit|NotebookEdit|Grep", "callbacks": ["machine-guard"]}));
+        assert_eq!(hooks["PreToolUse"][1], json!({"matcher": "Write|Edit|MultiEdit|NotebookEdit", "callbacks": ["capture-write"]}));
+        assert_eq!(hooks["PreToolUse"][2]["callbacks"], json!(["heavy-gate"]));
+        assert!(hooks["PreToolUse"][2]["timeout"].is_u64());
+        assert_eq!(hooks["PreToolUse"][3], json!({"callbacks": ["approve-write"]}));
+        assert_eq!(hooks["PreToolUse"][4]["callbacks"], json!(["hard-limit"]));
         // TS `buildToolHooks`: PostToolUse runs the shell hook, then the file-write hook.
         assert_eq!(hooks["PostToolUse"][0], json!({"matcher": "Bash|PowerShell", "callbacks": ["capture-shell"]}));
         assert_eq!(hooks["PostToolUse"][1]["callbacks"], json!(["capture-write"]));

@@ -11,6 +11,7 @@ pub(super) fn routes() -> Router<Server> {
         .route("/api/assistant/managers/{project}/rules",get(read_rules).put(save_rules))
         .route("/api/assistant/managers/{project}/rules/decision",axum::routing::post(decide_rules))
         .route("/api/assistant/managers/{project}/glossary/decision",axum::routing::post(decide_glossary))
+        .route("/api/assistant/managers/{project}/child-rules/decision",axum::routing::post(decide_child_rules))
         .route("/api/assistant/managers/{project}/spec-actions",get(actions))
 }
 async fn save_rules(State(s):State<Server>,Path(project):Path<String>,headers:axum::http::HeaderMap,raw:Bytes)->Reply{
@@ -27,11 +28,18 @@ async fn decide_rules(State(s):State<Server>,Path(project):Path<String>,headers:
 }
 /// Approve or Revert on a held edit of the project's card glossary (`card_glossary::decide`).
 async fn decide_glossary(State(s):State<Server>,Path(project):Path<String>,raw:Bytes)->Reply{
+    decide_held(s,project,raw,&super::card_glossary::GLOSSARY).await
+}
+/// Approve or Revert on a held edit of the project's rules for child chats (`.ppm/child.md`).
+async fn decide_child_rules(State(s):State<Server>,Path(project):Path<String>,raw:Bytes)->Reply{
+    decide_held(s,project,raw,&super::child_rules::CHILD_RULES).await
+}
+async fn decide_held(s:Server,project:String,raw:Bytes,held:&'static super::held_file::HeldFile)->Reply{
     let v:Value=serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let Some(action)=v["action"].as_str().filter(|a| matches!(*a,"approve"|"revert")) else {return Err(api::bad("action must be approve or revert"));};
     let Some(hash)=v["hash"].as_str().filter(|h| h.len()==64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) else {return Err(api::bad("hash is required"));};
     let key=api::db(s.clone(),move|db|current_or_retired_project(db,&project)).await?;
-    super::card_glossary::decide(&s,&key,action,hash).await.map_err(|e| Failure(StatusCode::CONFLICT,e))?;
+    held.decide(&s,&key,action,hash).await.map_err(|e| Failure(StatusCode::CONFLICT,e))?;
     Ok(api::ok(json!({})))
 }
 async fn read_rules(State(s):State<Server>,Path(project):Path<String>)->Reply{

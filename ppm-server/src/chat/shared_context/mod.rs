@@ -73,6 +73,8 @@ pub(crate) enum Part {
     Notebook,
     /// PPM's entry for a chat another chat handed work to.
     Delegated,
+    /// The project's `.ppm/child.md`, for a chat its manager (or an agent) opened.
+    ChildRules,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +92,7 @@ pub(crate) struct SentParts {
     pub managers: Option<String>,
     pub notebook: Option<String>,
     pub delegated: Option<String>,
+    pub child_rules: Option<String>,
 }
 
 impl SentParts {
@@ -102,6 +105,7 @@ impl SentParts {
             (Part::Managers, self.managers.as_deref()),
             (Part::Notebook, self.notebook.as_deref()),
             (Part::Delegated, self.delegated.as_deref()),
+            (Part::ChildRules, self.child_rules.as_deref()),
         ]
         .into_iter()
         .filter_map(|(p, v)| v.filter(|s| !s.is_empty()).map(|s| (p, s)))
@@ -117,6 +121,7 @@ struct PartHashes {
     managers: Option<String>,
     notebook: Option<String>,
     delegated: Option<String>,
+    child_rules: Option<String>,
 }
 
 impl PartHashes {
@@ -129,6 +134,7 @@ impl PartHashes {
             Part::Managers => self.managers.as_deref(),
             Part::Notebook => self.notebook.as_deref(),
             Part::Delegated => self.delegated.as_deref(),
+            Part::ChildRules => self.child_rules.as_deref(),
         }
     }
     fn set(&mut self, part: Part, value: Option<String>) {
@@ -140,6 +146,7 @@ impl PartHashes {
             Part::Managers => self.managers = value,
             Part::Notebook => self.notebook = value,
             Part::Delegated => self.delegated = value,
+            Part::ChildRules => self.child_rules = value,
         }
     }
     fn is_empty(&self) -> bool {
@@ -150,6 +157,7 @@ impl PartHashes {
             && self.managers.is_none()
             && self.notebook.is_none()
             && self.delegated.is_none()
+            && self.child_rules.is_none()
     }
 }
 
@@ -474,6 +482,8 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         crate::org::check_manager_rules(server, input.session_id).await;
         // The card glossary the same way: an edit the user has not approved is held on a card and not read.
         crate::assistant::card_glossary::check_glossary(server, input.session_id).await;
+        // The rules for the chats it opens the same way (`.ppm/child.md`): the manager is the one who usually edits them.
+        crate::assistant::child_rules::check_for_manager(server, input.session_id).await;
     }
     // A team chat of a project whose rules now reach only its manager: said once (`org-rules-entry.ts`).
     if initial.org_on && initial.manager_row.is_none() && !slash {
@@ -585,6 +595,16 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         }
     }
 
+    // A chat the project's manager (or one of its agents) opened gets the project's approved `.ppm/child.md`, re-sent
+    // when it changes; an edit the user has not approved is held on a card first and never read.
+    let mut child_rules_entry = None;
+    if !manager && !is_assistant && !input.is_extension_bound && !slash {
+        let sent_before = server.shared_context.has(&key, Part::ChildRules);
+        child_rules_entry = crate::assistant::child_rules::entry_for_turn(server, input.session_id, sent_before)
+            .await
+            .filter(|text| !server.shared_context.unchanged(&key, Part::ChildRules, text));
+    }
+
     // 4. DB-backed entries: manager, org, taskNews, Assistant managers list, Assistant notebook.
     let has_org_before = server.shared_context.has(&key, Part::Org);
     let has_notebook_before = server.shared_context.has(&key, Part::Notebook);
@@ -615,13 +635,20 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                     let rules = !entries::org_entry_carries_rules(db, &active_sid_db, org_on);
                     let rules_wait = crate::assistant::settings::ai_rule_changes_wait_for_approval(db);
                     let glossary = crate::assistant::card_glossary::approved_glossary(db, proj_key).ok().flatten();
-                    Some(entries::manager_context_entry_with_glossary(
+                    let mut entry = entries::manager_context_entry_with_glossary(
                         proj_name,
                         &approved,
                         &accepted,
                         entries::ManagerContextOpts { tasks, withdraw, rules, rules_wait, language: reply_language },
                         glossary.as_deref(),
-                    ))
+                    );
+                    if crate::assistant::child_rules::CHILD_RULES.approved(db, proj_key).ok().flatten().is_some() {
+                        entry.push_str("
+
+");
+                        entry.push_str(&crate::assistant::child_rules::manager_note());
+                    }
+                    Some(entry)
                 } else {
                     None
                 }
@@ -806,6 +833,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         manager_entry.clone(),
         org_entry.clone(),
         delegated_entry.clone(),
+        child_rules_entry.clone(),
         task_news_text,
         shared.clone(),
         ui.clone(),
@@ -829,6 +857,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
             managers: managers_entry,
             notebook: notebook_entry,
             delegated: delegated_entry,
+            child_rules: child_rules_entry,
         },
         task_news_commit,
     }
