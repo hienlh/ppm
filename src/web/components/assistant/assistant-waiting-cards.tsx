@@ -20,6 +20,7 @@ import { WaitingStreamCard } from "./cards/waiting-stream-card";
 import { DecisionSet } from "./cards/decision-set/decision-set";
 import { isDecisionCard } from "@/lib/decision-set/decision-set-model";
 import { WaitingBadge } from "./manager-chip";
+import { DismissOldReportsButton } from "./dismiss-old-reports";
 
 export const WAITING_LABEL = "Waiting on you";
 
@@ -95,7 +96,7 @@ function useChipPosition(cards: readonly AssistantCard[]) {
   return { index, setCurrentId };
 }
 
-function WaitingChip({ cards, elsewhere }: { cards: readonly AssistantCard[]; elsewhere: number }) {
+function WaitingChip({ cards, elsewhere, filter }: { cards: readonly AssistantCard[]; elsewhere: number; filter: string | null }) {
   const { index, setCurrentId } = useChipPosition(cards);
   const current = index >= 0 ? cards[index]! : null;
   const go = (card: AssistantCard) => { setCurrentId(card.id); jumpToWaitingCard(card.id); };
@@ -157,6 +158,12 @@ function WaitingChip({ cards, elsewhere }: { cards: readonly AssistantCard[]; el
           +{elsewhere}
         </button>
       )}
+      {reports > 0 && (
+        <DismissOldReportsButton
+          project={filter}
+          className="mr-0.5 text-error/80 transition-colors duration-150 can-hover:hover:bg-error/10 can-hover:hover:text-error"
+        />
+      )}
     </div>
   );
 }
@@ -168,7 +175,7 @@ export function AssistantWaitingChip() {
   const ordered = orderWaitingCards(all);
   const shown = filter ? ordered.filter((c) => c.projectName === filter) : ordered;
   // A filter change is a different list, not new cards arriving.
-  return <WaitingChip key={filter ?? "*"} cards={shown} elsewhere={ordered.length - shown.length} />;
+  return <WaitingChip key={filter ?? "*"} cards={shown} elsewhere={ordered.length - shown.length} filter={filter} />;
 }
 
 /** An answer on a waiting card: the stream's list and the waiting list both take it at once. */
@@ -193,8 +200,9 @@ export function AssistantWaitingList() {
   const { decisions, reports } = waitingSplit(shown);
   return (
     <section aria-label={WAITING_LABEL} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4" data-waiting-list="">
-      <h3 className="text-[13px] font-semibold text-text-primary">
+      <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-text-primary">
         {WAITING_LABEL} · {waitingSplitText(decisions, reports) ?? shown.length}
+        {reports > 0 && <DismissOldReportsButton project={filter} className="text-text-secondary can-hover:hover:bg-surface-hover" />}
       </h3>
       {/* Decisions are answered together, in the set; every other waiting card is drawn whole, the
           reports last since they ask nothing. */}

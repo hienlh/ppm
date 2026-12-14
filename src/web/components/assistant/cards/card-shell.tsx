@@ -17,7 +17,7 @@ import { ChevronDown } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { CHAT_MESSAGE_TEXT } from "@/lib/chat-message-text";
-import { cardWithdrawal, type AssistantCard } from "../../../../shared/assistant-cards";
+import { cardWithdrawal, dismissedInBulk, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardMenu } from "./card-menu";
 import { CardReplacesLine, CardTaskClosedLine, WithdrawnCardActions } from "./card-withdrawal-parts";
 import { CardFollowUpThread } from "./card-followup-thread";
@@ -225,7 +225,7 @@ export function CardShell({ card, look, children, actions, secondary, error, met
         ? (
           <>
             <p className="border-t border-border px-3.5 py-2 text-xs text-text-subtle" data-card-status-line="">{status}</p>
-            {cardWithdrawal(card) && <WithdrawnCardActions card={card} />}
+            {(cardWithdrawal(card) || dismissedInBulk(card)) && <WithdrawnCardActions card={card} />}
           </>
         )
         : (actions || secondary) && (

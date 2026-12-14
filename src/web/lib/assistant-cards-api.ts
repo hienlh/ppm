@@ -43,6 +43,20 @@ export const dismissAssistantCard = (id: string) =>
 export const restoreAssistantCard = (id: string) =>
   api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/restore`);
 
+/** What a bulk dismissal of old reports did (or, as a dry run, would do). */
+export interface DismissReportsResult { count: number; ids: string[]; left: number; dryRun: boolean; batch?: string }
+
+/**
+ * Dismisses every done/failed report filed more than `olderThan` days ago, in one project or all.
+ * The server never touches a card that waits for an answer, whatever is asked. `dryRun` counts only.
+ */
+export const dismissOldReports = (body: { olderThan: number; project?: string; kinds?: ("done" | "failed")[]; dryRun?: boolean }) =>
+  api.post<DismissReportsResult>("/api/assistant/cards/dismiss-reports", body);
+
+/** Brings back the reports a bulk dismissal took (its batch). */
+export const restoreDismissedReports = (batch: string) =>
+  api.post<{ count: number; ids: string[]; skipped: string[] }>("/api/assistant/cards/restore-reports", { batch });
+
 /** The user's OK on a needs-decision card, for the exact draft it showed (its hash), or none. */
 /**
  * How a press is made: `rev`, the card's version the button was drawn for (a press on an older one
