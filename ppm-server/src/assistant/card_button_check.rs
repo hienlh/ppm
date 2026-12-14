@@ -181,14 +181,23 @@ pub fn refusal_text(lines: &[String]) -> String {
 }
 
 #[cfg(test)]
-pub(crate) static TEST_VERDICT: std::sync::Mutex<Option<Verdict>> = std::sync::Mutex::new(None);
+thread_local! {
+    /// The verdict `check` gives under test, per test thread so tests running at once cannot see each other's.
+    static TEST_VERDICT: std::cell::RefCell<Option<Verdict>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the verdict `check` gives on this test's thread (`None`: the check is skipped).
+#[cfg(test)]
+pub(crate) fn set_test_verdict(verdict: Option<Verdict>) {
+    TEST_VERDICT.with(|v| *v.borrow_mut() = verdict);
+}
 
 /// Runs the check on the user's Claude account (the one PPM's own small jobs use).
 pub async fn check(s: &Server, title: &str, buttons: &[ButtonView], glossary: Option<&str>) -> Verdict {
     #[cfg(test)]
     {
         let _ = (s, title, buttons, glossary);
-        return TEST_VERDICT.lock().unwrap().clone().unwrap_or_else(|| Verdict::Skipped("not run under test".into()));
+        return TEST_VERDICT.with(|v| v.borrow().clone()).unwrap_or_else(|| Verdict::Skipped("not run under test".into()));
     }
     #[cfg(not(test))]
     {

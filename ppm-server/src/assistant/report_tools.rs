@@ -2566,14 +2566,14 @@ mod tests {
     /// accepts starts the count again.
     #[tokio::test]
     async fn the_third_try_of_a_card_the_check_refused_twice_is_filed_with_a_note() {
-        use super::super::card_button_check::{Verdict, TEST_VERDICT};
+        use super::super::card_button_check::{set_test_verdict, Verdict};
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path());
         let args = normalize_report_args(json!({"kind":"urgent","title":"Roll back?","options":[
             {"id":"a","label":"Roll back","does":"Puts 1.4 back now"},{"id":"b","label":"Wait","does":"Keeps 1.5 up"}]}).as_object().unwrap());
         let settings = json!({});
         let key = super::super::card_button_check::report_key("mgr-x", "Roll back?");
-        *TEST_VERDICT.lock().unwrap() = Some(Verdict::Rewrite(vec!["Button 1 \"Roll back\": say which release.".into()]));
+        set_test_verdict(Some(Verdict::Rewrite(vec!["Button 1 \"Roll back\": say which release.".into()])));
         for _ in 0..2 {
             assert!(matches!(button_check(&s, &args, "/p", &key, &settings).await, ButtonCheck::Refuse(t) if t.starts_with("Not filed")));
         }
@@ -2581,13 +2581,13 @@ mod tests {
         assert!(note.contains("refused this card 2 times") && note.contains("say which release") && note.contains("report_update"), "{note}");
         // Counting starts again after it was filed.
         assert!(matches!(button_check(&s, &args, "/p", &key, &settings).await, ButtonCheck::Refuse(_)));
-        *TEST_VERDICT.lock().unwrap() = Some(Verdict::Pass);
+        set_test_verdict(Some(Verdict::Pass));
         assert_eq!(button_check(&s, &args, "/p", &key, &settings).await, ButtonCheck::File);
-        *TEST_VERDICT.lock().unwrap() = Some(Verdict::Rewrite(vec!["x".into()]));
+        set_test_verdict(Some(Verdict::Rewrite(vec!["x".into()])));
         assert!(matches!(button_check(&s, &args, "/p", &key, &settings).await, ButtonCheck::Refuse(_)), "a pass reset the count");
         // Off in settings: never checked.
         assert_eq!(button_check(&s, &args, "/p", &key, &json!({"card_button_ai": false})).await, ButtonCheck::File);
-        *TEST_VERDICT.lock().unwrap() = None;
+        set_test_verdict(None);
         assert_eq!(with_note(r#"{"cardId":"c","note":"first"}"#, "second"), r#"{"cardId":"c","note":"first\n\nsecond"}"#);
         assert_eq!(with_note(r#"{"cardId":"c"}"#, "only"), r#"{"cardId":"c","note":"only"}"#);
     }
