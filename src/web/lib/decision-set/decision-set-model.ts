@@ -61,6 +61,12 @@ export function cardVersion(card: AssistantCard): string {
 }
 
 /**
+ * Whether an answer written on the card has a chat to go to. A card with no manager chat (the handed-off work
+ * checker's, in a project that has none) has nowhere to send words, so the set offers Dismiss there and no answer box.
+ */
+export const cardHasManager = (card: Pick<AssistantCard, "sessionId">): boolean => !!card.sessionId;
+
+/**
  * The tiles a card offers. None when the server says the card is not shown whole here
  * (`okOffered` false): such a card is answered in words or in its chat.
  */
