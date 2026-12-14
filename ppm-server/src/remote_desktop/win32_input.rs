@@ -892,6 +892,26 @@ mod tests {
     }
 
     #[test]
+    fn mobile_function_keys_and_shortcuts_build_balanced_windows_events() {
+        // The phone Fn row and shortcut chips send physical KeyboardEvent.code values.
+        // Verify the actual SendInput payloads, including VK_SNAPSHOT (Print Screen).
+        let mut keys = vec![("PrintScreen".to_string(), 0x2c), ("AltLeft".into(), 0xa4),
+            ("ControlLeft".into(), 0xa2), ("ShiftLeft".into(), 0xa0), ("Escape".into(), 0x1b)];
+        keys.extend((1..=12).map(|n| (format!("F{n}"), 0x6f + n)));
+        for (code, expected_vk) in keys {
+            for down in [true, false] {
+                let event = build_key_input(&code, down).expect("phone key must be mapped");
+                assert_eq!(event.r#type, INPUT_KEYBOARD, "{code}");
+                unsafe {
+                    assert_eq!(event.u.ki.w_vk, expected_vk, "{code}");
+                    assert_eq!(event.u.ki.w_scan, 0, "{code}");
+                    assert_eq!(event.u.ki.dw_flags, if down { 0 } else { KEYEVENTF_KEYUP }, "{code}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn windows_absolute_pointer_maps_multi_monitor_negative_origins_and_all_displays() {
         let desktop = InputTargetRect { x: 0, y: 0, width: 3840, height: 1080 };
         let left = InputTargetRect { x: 0, y: 0, width: 1920, height: 1080 };
