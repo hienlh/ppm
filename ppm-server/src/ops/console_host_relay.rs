@@ -165,7 +165,13 @@ pub(crate) async fn run_relay<V: Viewer>(viewer: &mut V, opts: RelayOptions) {
                     break (close::SERVICE_CLOSED, "the service closed the pipe".into());
                 };
                 let n = frame.len();
-                if !viewer.send(frame).await {
+                // A browser that stopped reading must not hold the service pipe through takeover.
+                let sent = tokio::select! {
+                    biased;
+                    k = kill_rx.recv() => break k.unwrap_or((close::SERVICE_CLOSED, "the service closed the pipe".into())),
+                    sent = viewer.send(frame) => sent,
+                };
+                if !sent {
                     break (close::SERVICE_CLOSED, "viewer socket dropped a frame".into());
                 }
                 to_viewer += n;
@@ -198,6 +204,7 @@ pub(crate) async fn run_relay<V: Viewer>(viewer: &mut V, opts: RelayOptions) {
     };
 
     pipe_task.abort();
+    let _ = pipe_task.await;
     {
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         if active.as_ref().is_some_and(|(held, _)| *held == id) {
@@ -205,7 +212,8 @@ pub(crate) async fn run_relay<V: Viewer>(viewer: &mut V, opts: RelayOptions) {
         }
     }
     log_info!("console-host-relay", "closed ({reason}) after {to_service} B to the service, {to_viewer} B to the viewer");
-    viewer.close(code, &reason).await;
+    // The peer may also be unable to receive the close frame. Drop the socket after this grace.
+    let _ = tokio::time::timeout(Duration::from_secs(1), viewer.close(code, &reason)).await;
 }
 
 /// The service's end: connects, then writes what the viewer sent and reads what the service sends.
@@ -249,6 +257,13 @@ async fn pipe_side(
         loop {
             let n = match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => {
+                    // EOF can arrive immediately after a final protocol frame. Let queued frames
+                    // reach the viewer before the priority close signal, but never wait forever
+                    // for a browser that stopped reading. Takeover still interrupts immediately.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        budget.clone().acquire_many_owned(opts.max_buffered_bytes as u32),
+                    ).await;
                     let _ = kill.send((close::SERVICE_CLOSED, "the service closed the pipe".into()));
                     return;
                 }
@@ -527,6 +542,70 @@ mod tests {
         assert!(has_active());
         let mut second = second;
         second.hang_up();
+    }
+
+    #[tokio::test]
+    async fn a_final_service_frame_is_delivered_before_pipe_eof_closes_the_viewer() {
+        let _g = SERIAL.lock().await;
+        let svc = service();
+        let mut h = start(svc.opts.clone(), Duration::from_millis(20));
+        let mut pipe = accept(&svc).await;
+        pipe.write_all(&encode_frame(b"final protocol frame")).await.unwrap();
+        drop(pipe);
+        assert_eq!(h.next().await, b"final protocol frame");
+        assert_eq!(h.closed_with().await.0, close::SERVICE_CLOSED);
+    }
+
+    #[tokio::test]
+    async fn takeover_and_service_close_interrupt_a_blocked_viewer_send() {
+        struct BlockedViewer {
+            entered: Arc<tokio::sync::Notify>,
+            closed: Arc<Mutex<Option<u16>>>,
+        }
+        impl Viewer for BlockedViewer {
+            async fn recv(&mut self) -> Option<ViewerMsg> { std::future::pending().await }
+            async fn send(&mut self, _: Vec<u8>) -> bool {
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+            async fn close(&mut self, code: u16, _: &str) {
+                *self.closed.lock().unwrap() = Some(code);
+                // Even an unresponsive close must eventually release the socket.
+                std::future::pending().await
+            }
+        }
+        let _g = SERIAL.lock().await;
+        for takeover in [true, false] {
+            let svc = service();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let closed = Arc::new(Mutex::new(None));
+            let mut viewer = BlockedViewer { entered: entered.clone(), closed: closed.clone() };
+            let opts = svc.opts.clone();
+            let task = tokio::spawn(async move { run_relay(&mut viewer, opts).await });
+            let mut pipe = accept(&svc).await;
+            pipe.write_all(&encode_frame(b"screen")).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+            let mut replacement = if takeover {
+                let h = start(svc.opts.clone(), Duration::ZERO);
+                let mut next_pipe = accept(&svc).await;
+                h.send(b"new viewer");
+                assert_eq!(read_exact(&mut next_pipe, 14).await, encode_frame(b"new viewer"));
+                let mut byte = [0];
+                assert_eq!(tokio::time::timeout(Duration::from_secs(5), pipe.read(&mut byte)).await.unwrap().unwrap(), 0);
+                Some((h, next_pipe))
+            } else {
+                drop(pipe);
+                None
+            };
+            tokio::time::timeout(Duration::from_secs(5), task).await.expect("blocked viewer released").unwrap();
+            assert_eq!(*closed.lock().unwrap(), Some(if takeover { close::REPLACED } else { close::SERVICE_CLOSED }));
+            if let Some((ref mut h, _)) = replacement {
+                assert!(has_active(), "old relay must not clear its replacement");
+                h.hang_up();
+                assert_eq!(h.closed_with().await.0, close::NORMAL);
+            }
+            assert!(!has_active());
+        }
     }
 
     #[tokio::test]

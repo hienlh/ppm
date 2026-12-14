@@ -221,6 +221,8 @@ pub(crate) struct UploadStage {
     target: PathBuf,
     path: PathBuf,
     temp: tempfile::NamedTempFile,
+    // Drop after temp: descriptor paths must remain valid through publish and cleanup.
+    dir: std::fs::File,
 }
 
 /// The checks `/api/fs/upload` makes before it reads a byte of the body. A taken name is a
@@ -243,7 +245,7 @@ pub(crate) async fn stage_upload(s: Server, input: String, overwrite: bool) -> R
         }
         let temp = tempfile::NamedTempFile::new_in(descriptor_path(&dir))
             .map_err(|e| bad(e.to_string()))?;
-        Ok(UploadStage { target, path: path.to_owned(), temp })
+        Ok(UploadStage { dir, target, path: path.to_owned(), temp })
     })
     .await
 }
@@ -253,7 +255,7 @@ pub(crate) async fn stage_upload(s: Server, input: String, overwrite: bool) -> R
 pub(crate) async fn finish_upload(stage: UploadStage, body: axum::body::Body, overwrite: bool) -> Result<Value, Failure> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
-    let UploadStage { target, path, temp } = stage;
+    let UploadStage { dir: _dir, target, path, temp } = stage;
     let (file, temp_path) = temp.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     let mut size = 0u64;
