@@ -93,9 +93,11 @@ pub fn mcard_desk_key(card_id: &str) -> String {
     format!("mcard:{card_id}")
 }
 
+/// Open and waiting on the user: a decision, or a done/failed report not dismissed yet (listed after the decisions,
+/// as in PPM's "Waiting on you").
 fn waits_on_user(card: &Value) -> bool {
-    card["status"] == "open"
-        && WAITING_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or_default())
+    let kind = card["kind"].as_str().unwrap_or_default();
+    card["status"] == "open" && (WAITING_CARD_KINDS.contains(&kind) || crate::assistant::cards::is_report_kind(kind))
 }
 
 /// A card listed on the desk without its message: approvals and questions are listed by the relay that
@@ -740,6 +742,7 @@ impl Relay {
                 title,
                 since: card["createdAt"].as_i64().unwrap_or_else(now_ms),
                 urgent: kind == "urgent",
+                report: crate::assistant::cards::is_report_kind(kind),
                 message_id,
                 still_waiting,
                 view: Arc::new(move || Some((view_html.clone(), view_rows.clone()))),
@@ -834,6 +837,7 @@ impl Relay {
                                 title,
                                 since: card_c["createdAt"].as_i64().unwrap_or_else(now_ms),
                                 urgent: card_c["kind"] == "urgent",
+                                report: crate::assistant::cards::is_report_kind(card_c["kind"].as_str().unwrap_or_default()),
                                 message_id: Some(message_id),
                                 still_waiting,
                                 view: Arc::new(move || Some((vh.clone(), vr.clone()))),
@@ -1003,6 +1007,7 @@ impl Relay {
                             title,
                             since: card_sent["createdAt"].as_i64().unwrap_or_else(now_ms),
                             urgent: card_sent["kind"] == "urgent",
+                            report: crate::assistant::cards::is_report_kind(card_sent["kind"].as_str().unwrap_or_default()),
                             message_id: Some(message_id),
                             still_waiting,
                             view: Arc::new(move || Some((vh.clone(), vr.clone()))),

@@ -24,6 +24,14 @@ pub(crate) const WAITING_KINDS_SQL:&str="'needs_decision','urgent','approval','q
 /// A done or failed report rather than a decision.
 pub(crate) fn is_report_kind(kind:&str)->bool{super::card_store::REPORT_CARD_KINDS.contains(&kind)}
 
+/// How the waiting cards split, in the web chip's words: "3 to decide · 28 reports" (`waitingSplitText`). `None`
+/// when no report waits: one count then says it all.
+pub(crate) fn waiting_split_text(decisions:usize,reports:usize)->Option<String>{
+    if reports==0{return None;}
+    let reports_words=format!("{reports} report{}",if reports==1{""}else{"s"});
+    Some(if decisions>0{format!("{decisions} to decide · {reports_words}")}else{reports_words})
+}
+
 /// The largest body a reply may send: five images of 5 MB as base64 (~6.7 MB each) and the words, with room to spare.
 /// Refused on the declared length before anything is read, so an oversized body is never held in memory whole.
 const MAX_REPLY_BODY_BYTES:usize=40*1024*1024;

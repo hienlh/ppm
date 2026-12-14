@@ -205,6 +205,8 @@ pub struct DeskEntry {
     pub title: String,
     pub since: i64,
     pub urgent: bool,
+    /// A done or failed report rather than a decision: listed after the decisions and counted apart.
+    pub report: bool,
     pub message_id: Option<i64>,
     pub still_waiting: Arc<dyn Fn() -> bool + Send + Sync>,
     pub view: Arc<dyn Fn() -> Option<(String, Vec<Value>)> + Send + Sync>,
@@ -222,6 +224,7 @@ pub fn sort_entries(entries: &[DeskEntry]) -> Vec<DeskEntry> {
     out.sort_by(|a, b| {
         b.urgent
             .cmp(&a.urgent)
+            .then_with(|| a.report.cmp(&b.report))
             .then_with(|| a.since.cmp(&b.since))
             .then_with(|| a.key.cmp(&b.key))
     });
@@ -308,7 +311,12 @@ pub fn draw_desk(
     if index >= DESK_LIST_MAX {
         lines.push(entry_line(current, index + 1, true, now, scrubber));
     }
-    let mut full_parts = vec![format!("🔔 <b>Waiting for you ({total})</b>")];
+    let reports = entries.iter().filter(|e| e.report).count();
+    let head = match crate::assistant::cards::waiting_split_text(total - reports, reports) {
+        Some(split) => format!("🔔 <b>Waiting for you · {split}</b>"),
+        None => format!("🔔 <b>Waiting for you ({total})</b>"),
+    };
+    let mut full_parts = vec![head];
     full_parts.extend(lines);
     let full_head = full_parts.join("\n");
     let compact = format!("🔔 <b>Waiting for you · {} of {total}</b>", index + 1);
@@ -1681,6 +1689,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reports_come_after_the_decisions_and_the_head_says_how_they_split() {
+        let report = |key: &str, title: &str, since: i64| DeskEntry { report: true, ..entry(key, "✅", Some("ppm"), title, since, false, Some(1)) };
+        let list = sort_entries(&[
+            report("mcard:r1", "Docs updated", 100),
+            entry("mcard:d1", "🔔", Some("ppm"), "Ship it?", 500, false, Some(2)),
+            report("mcard:r2", "Tests fixed", 50),
+            entry("mcard:u1", "⚠️", Some("ppm"), "Disk full", 900, true, Some(3)),
+        ]);
+        let keys: Vec<&str> = list.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["mcard:u1", "mcard:d1", "mcard:r2", "mcard:r1"]);
+        let drawn = draw_desk(&list, None, 0, 1_000, None, |_, _| json!(null));
+        assert!(drawn.html.starts_with("🔔 <b>Waiting for you · 2 to decide · 2 reports</b>"), "{}", drawn.html);
+        let only_reports = sort_entries(&[report("mcard:r1", "Docs updated", 100)]);
+        assert!(draw_desk(&only_reports, None, 0, 1_000, None, |_, _| json!(null)).html.starts_with("🔔 <b>Waiting for you · 1 report</b>"));
+        let decisions = sort_entries(&[entry("mcard:d1", "🔔", Some("ppm"), "Ship it?", 500, false, Some(2))]);
+        assert!(draw_desk(&decisions, None, 0, 1_000, None, |_, _| json!(null)).html.starts_with("🔔 <b>Waiting for you (1)</b>"));
+    }
+
     fn entry(key: &str, icon: &str, project: Option<&str>, title: &str, since: i64, urgent: bool, msg: Option<i64>) -> DeskEntry {
         let html = format!("<b>{title}</b>");
         DeskEntry {
@@ -1690,6 +1717,7 @@ mod tests {
             title: title.into(),
             since,
             urgent,
+            report: false,
             message_id: msg,
             still_waiting: Arc::new(|| true),
             view: Arc::new(move || Some((html.clone(), vec![]))),
