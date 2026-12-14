@@ -2219,6 +2219,51 @@ mod tests {
         }
     }
 
+    /// The card glossary's and child rules' held edits: Approve and Revert on Telegram go to the held file
+    /// (`decide_layer` hands their scope to `held_file::decide`), with the org chart on as on the user's PPM.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approve_and_revert_on_telegram_decide_a_held_glossary_or_child_rules_edit() {
+        use crate::assistant::managers::rules_decision_tests::{card_status, held_rig, held_state, open, HELD_APPROVED, HELD_EDITED, HELD_KINDS};
+        for kind in &HELD_KINDS {
+            for (button, op) in [("Approve change", "approve"), ("Revert", "revert")] {
+                let what = format!("{} {button}", kind.held.scope);
+                let (held, hash) = held_rig(kind, true);
+                let card = crate::assistant::card_store::list_with_id_prefix(&open(&held.server), "c0ffee00", 1).unwrap().remove(0);
+                let r = rig(vec!["5"], Detail::Full);
+                r.relay.send(&[card], None);
+                r.relay.queue.when_idle().await;
+                let sent = r.fake.sent("sendMessage");
+                let code = sent[0]["reply_markup"]["inline_keyboard"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .find(|b| b["text"] == button)
+                    .unwrap_or_else(|| panic!("{what}: no button in {}", sent[0]["reply_markup"]))["callback_data"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let press = match r.codes.peek(Some(&code), "5") {
+                    super::super::buttons::Take::Ok { action: Action::Card(p), .. } => p,
+                    _ => panic!("{what}: the code names no card press"),
+                };
+                assert_eq!((press.op.as_str(), press.rules_hash.as_deref()), (op, Some(hash.as_str())), "{what}");
+                assert_eq!(press.rules_scope.as_ref().map(|s| s.0.as_str()), Some(kind.held.scope), "{what}");
+                let replies = super::super::card_replies::CardReplies::new(Box::new(LiveActions(held.server.clone())));
+                let toast = replies.press("5", &press, &|| {}, &|_, _| String::new(), &|_| String::new(), &|_| {}).await;
+                assert_eq!(toast, if op == "approve" { "Change approved." } else { "Change reverted." }, "{what}");
+                let (approved, pending, file) = held_state(&held, kind);
+                assert!(pending.is_null(), "{what}");
+                assert_eq!(approved, if op == "approve" { HELD_EDITED } else { HELD_APPROVED }, "{what}");
+                if op == "revert" {
+                    assert_eq!(file, HELD_APPROVED, "{what}: the approved copy is back in the file");
+                }
+                assert_eq!(card_status(&held), "resolved", "{what}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn card_relay_primes_path_links_once_per_batch_before_formatting() {
         let dir = tempfile::tempdir().unwrap();

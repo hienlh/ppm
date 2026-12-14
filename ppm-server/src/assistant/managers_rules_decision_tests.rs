@@ -190,3 +190,192 @@ async fn a_proposal_made_against_older_rules_is_not_approved_over_the_newer_ones
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(stored(&r), (Some(IN_FORCE.into()), None, None));
 }
+
+// ---- Held project files (the card glossary, the rules for child chats) --------------------------------------------
+//
+// Their cards carry `rulesScope: {kind: "glossary" | "child_rules", id: <project key>}`. The web card sends them to the
+// file's own route; a page loaded before those cards had their own buttons sends them to `/api/org/rules/layer/decision`,
+// which refused them with "Unknown rules layer" while the org chart was on.
+
+pub(crate) struct HeldKind {
+    pub(crate) held: &'static crate::assistant::held_file::HeldFile,
+    route: &'static str,
+}
+pub(crate) const HELD_KINDS: [HeldKind; 2] = [
+    HeldKind { held: &crate::assistant::card_glossary::GLOSSARY, route: "glossary" },
+    HeldKind { held: &crate::assistant::child_rules::CHILD_RULES, route: "child-rules" },
+];
+pub(crate) const HELD_APPROVED: &str = "- Merge = old meaning";
+pub(crate) const HELD_EDITED: &str = "- Merge = old meaning\n- Release = publish to npm";
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// The edit waits on its card: the file holds `HELD_EDITED`, the user approved `HELD_APPROVED`. The org chart as given.
+pub(crate) fn held_rig(kind: &HeldKind, org_on: bool) -> (Rig, String) {
+    let r = rig("unused");
+    let db = open(&r.server);
+    db.execute("DELETE FROM assistant_cards", []).unwrap();
+    if org_on {
+        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('agent_org',?1)", [json!({"enabled": true}).to_string()]).unwrap();
+    }
+    let file = std::path::Path::new(&r.key).join(kind.held.file);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, HELD_EDITED).unwrap();
+    let hash = sha256_hex(HELD_EDITED);
+    let mut store = serde_json::Map::new();
+    store.insert(r.key.clone(), json!({"approved": HELD_APPROVED, "pendingHash": hash}));
+    db.execute(
+        "INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)",
+        params![kind.held.store_key, Value::Object(store).to_string()],
+    )
+    .unwrap();
+    let payload = json!({"changes": [{"op": "add", "line": "- Release = publish to npm"}], "rulesComplete": true, "rulesHash": hash,
+        "rulesScope": {"kind": kind.held.scope, "id": r.key}, "projectName": "bots-company"});
+    db.execute(
+        "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at)
+         VALUES('c0ffee00-0000-4000-8000-000000000001','rules_change',?1,?2,?3,'',?4,'open',1,1)",
+        params![r.key, MANAGER, kind.held.title, payload.to_string()],
+    )
+    .unwrap();
+    (r, hash)
+}
+
+/// (approved copy, pending hash) of the held file, and the file on disk.
+pub(crate) fn held_state(r: &Rig, kind: &HeldKind) -> (String, Value, String) {
+    let raw: String = open(&r.server).query_row("SELECT value FROM settings WHERE key=?", [kind.held.store_key], |row| row.get(0)).unwrap();
+    let all: Value = serde_json::from_str(&raw).unwrap();
+    let file = std::fs::read_to_string(std::path::Path::new(&r.key).join(kind.held.file)).unwrap();
+    (all[&r.key]["approved"].as_str().unwrap_or_default().to_owned(), all[&r.key]["pendingHash"].clone(), file.trim().to_owned())
+}
+
+async fn post_to(app: Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder().method("POST").uri(uri).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// One decision on a held file, through the file's own route or the org layer route.
+async fn decide_held(r: &Rig, kind: &HeldKind, via_org: bool, action: &str, hash: &str) -> (StatusCode, Value) {
+    if via_org {
+        let body = json!({"kind": kind.held.scope, "id": r.key, "action": action, "hash": hash});
+        post_to(crate::org::routes().with_state(r.server.clone()), "/api/org/rules/layer/decision", body).await
+    } else {
+        let uri = format!("/api/assistant/managers/bots-company/{}/decision", kind.route);
+        post_to(routes().with_state(r.server.clone()), &uri, json!({"action": action, "hash": hash})).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_held_file_change_is_approved_or_reverted_through_either_route_with_the_org_chart_on_or_off() {
+    for kind in &HELD_KINDS {
+        for via_org in [false, true] {
+            for org_on in [false, true] {
+                for action in ["approve", "revert"] {
+                    let what = format!("{} via {} (org {}) {action}", kind.held.scope, if via_org { "org route" } else { "own route" }, if org_on { "on" } else { "off" });
+                    let (r, hash) = held_rig(kind, org_on);
+                    let (status, body) = decide_held(&r, kind, via_org, action, &hash).await;
+                    assert_eq!(status, StatusCode::OK, "{what}: {body}");
+                    let (approved, pending, file) = held_state(&r, kind);
+                    assert!(pending.is_null(), "{what}: nothing waits any more");
+                    if action == "approve" {
+                        assert_eq!(approved, HELD_EDITED, "{what}: the edit is the approved copy");
+                    } else {
+                        assert_eq!((approved.as_str(), file.as_str()), (HELD_APPROVED, HELD_APPROVED), "{what}: the approved copy is back in the file");
+                    }
+                    assert_eq!(card_status(&r), "resolved", "{what}: the card is closed");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_file_change_named_by_another_hash_or_without_one_is_refused_through_either_route() {
+    for kind in &HELD_KINDS {
+        for via_org in [false, true] {
+            let (r, hash) = held_rig(kind, true);
+            let what = format!("{} via {}", kind.held.scope, if via_org { "org route" } else { "own route" });
+            let (status, _) = decide_held(&r, kind, via_org, "approve", &"f".repeat(64)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{what}: another hash");
+            let (status, body) = decide_held(&r, kind, via_org, "approve", "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: no hash");
+            assert_eq!(error_of(&body), "hash is required");
+            assert_eq!(held_state(&r, kind).1, json!(hash), "{what}: still waiting");
+            assert_eq!(card_status(&r), "open", "{what}: the card still waits");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_layer_kind_is_still_refused_by_the_org_route() {
+    let (r, hash) = held_rig(&HELD_KINDS[0], true);
+    let body = json!({"kind": "card_glossary", "id": r.key, "action": "approve", "hash": hash});
+    let (status, answer) = post_to(crate::org::routes().with_state(r.server.clone()), "/api/org/rules/layer/decision", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_of(&answer), "Unknown rules layer");
+}
+
+// ---- An org layer other than a managed project's (here the global one) -----------------------------------------------
+//
+// Its card carries `rulesScope: {kind, id}` and a `b:` name; the web card, the Rules screen and Telegram all decide it
+// through `/api/org/rules/layer/decision` (Telegram through `decide_layer_from_telegram`, the same `apply`).
+
+const ORG_IN_FORCE: &str = "- Be brief";
+const ORG_PROPOSED: &str = "- Be brief\n- Cite the file and line";
+
+/// The global layer holds an AI's proposal named `b:…`, its card open, the org chart on.
+fn org_rig() -> (Rig, String) {
+    let r = rig("unused");
+    let db = open(&r.server);
+    db.execute("DELETE FROM assistant_cards", []).unwrap();
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('agent_org',?1)", [json!({"enabled": true}).to_string()]).unwrap();
+    let hash = crate::org::rules::propose::proposal_hash("global", "*", ORG_IN_FORCE, ORG_PROPOSED);
+    db.execute(
+        "INSERT OR REPLACE INTO org_rules(scope_kind,scope_id,approved,accepted,proposed,pending_hash,approved_at,updated_at)
+         VALUES('global','*',?1,?1,?2,?3,1,1)",
+        params![ORG_IN_FORCE, ORG_PROPOSED, hash],
+    )
+    .unwrap();
+    let payload = json!({"rulesHash": hash, "rulesComplete": true, "rulesScope": {"kind": "global", "id": "*"},
+        "changes": [{"op": "add", "line": "- Cite the file and line"}]});
+    db.execute(
+        "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at)
+         VALUES('c0ffee00-0000-4000-8000-000000000001','rules_change',NULL,NULL,'An agent proposed a change to the Global rules','',?1,'open',1,1)",
+        [payload.to_string()],
+    )
+    .unwrap();
+    (r, hash)
+}
+
+fn org_state(r: &Rig) -> (Option<String>, Option<String>, Option<String>) {
+    open(&r.server)
+        .query_row("SELECT accepted,proposed,pending_hash FROM org_rules WHERE scope_kind='global' AND scope_id='*'", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposed_org_layer_change_is_approved_or_reverted_through_the_org_route() {
+    for (action, accepted) in [("approve", ORG_PROPOSED), ("revert", ORG_IN_FORCE)] {
+        let (r, hash) = org_rig();
+        let body = json!({"kind": "global", "id": "*", "action": action, "hash": hash});
+        let app = crate::org::routes().with_state(r.server.clone());
+        let req = Request::builder().method("POST").uri("/api/org/rules/layer/decision").header("content-type", "application/json")
+            .header("sec-fetch-site", "same-origin").body(Body::from(body.to_string())).unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{action}");
+        assert_eq!(org_state(&r), (Some(accepted.into()), None, None), "{action}");
+        assert_eq!(card_status(&r), "answered", "{action}");
+    }
+    // The same through Telegram's door.
+    let (r, hash) = org_rig();
+    crate::org::decide_layer_from_telegram(r.server.clone(), "global", "*", "approve", &hash).await.unwrap();
+    assert_eq!(org_state(&r), (Some(ORG_PROPOSED.into()), None, None));
+    assert_eq!(card_status(&r), "answered");
+}
