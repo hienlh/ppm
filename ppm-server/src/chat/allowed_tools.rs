@@ -79,7 +79,7 @@ pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
 ];
 
 /// Exact 34 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`).
-pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 36] = [
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 37] = [
     // SESSION_COLLAB_TOOLS (4)
     "mcp__ppm-sessions__create_session",
     "mcp__ppm-sessions__send_to_session",
