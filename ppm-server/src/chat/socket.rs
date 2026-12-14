@@ -119,7 +119,13 @@ async fn decide_assistant_claude(
         install_root: crate::assistant::tool_policy::InstallRoot::Discover,
         platform: None,
     };
-    let decision = assistant_claude_decision(tool_name, input, &ctx, switches, origin.is_user());
+    // Off the async threads: a PowerShell command waits on PowerShell's own parser (up to ~1.5 s).
+    let decision = {
+        let (tool, input, user_started) = (tool_name.to_owned(), input.clone(), origin.is_user());
+        tokio::task::spawn_blocking(move || assistant_claude_decision(&tool, &input, &ctx, switches, user_started))
+            .await
+            .unwrap_or_else(|e| AssistantDecision::Ask(format!("the read-only check failed: {e}")))
+    };
     match &decision {
         AssistantDecision::AllowReadonly(reason) => {
             record_assistant_auto_allow(
@@ -8927,16 +8933,20 @@ impl Turn {
                                 if is_assistant && !matches!(answer, CodexApprovalAnswer::Mcp(_)) {
                                     let (switches, project_roots) = load_assistant_policy_inputs(&self.server).await?;
                                     let places = crate::assistant::private_paths::Places::live_for_cli(&self.server.home, false);
-                                    match crate::assistant::shell_decision::codex_assistant_approval_answer(
-                                        method,
-                                        p,
+                                    // Files the user sent this session from Telegram: a command reading one of them is a read.
+                                    let granted = self.server.sent_file_grants.for_sessions(&[canonical.as_str()]);
+                                    let (judged_method, judged_params, user_started) = (method.to_owned(), p.clone(), codex_turn_origin.is_user());
+                                    // Off the async threads: a PowerShell command waits on PowerShell's own parser.
+                                    let verdict = tokio::task::spawn_blocking(move || crate::assistant::shell_decision::codex_assistant_approval_answer(
+                                        &judged_method,
+                                        &judged_params,
                                         switches,
-                                        codex_turn_origin.is_user(),
+                                        user_started,
                                         project_roots,
                                         places,
-                                        // Files the user sent this session from Telegram: a command reading one of them is a read.
-                                        self.server.sent_file_grants.for_sessions(&[canonical.as_str()]),
-                                    ) {
+                                        granted,
+                                    )).await.unwrap_or_else(|e| crate::assistant::shell_decision::CodexApprovalAnswer::Card { reason: format!("the read-only check failed: {e}") });
+                                    match verdict {
                                         crate::assistant::shell_decision::CodexApprovalAnswer::Accept { reason, item_id } => {
                                             if let Some(ref uid) = item_id {
                                                 auto_approved_items.insert(uid.clone());
