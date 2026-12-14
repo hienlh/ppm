@@ -274,7 +274,10 @@ try {
   const openIds = (res) => res.json.data.cards.map((c) => c.id);
   assert.deepEqual(openIds(rsOpenRes), openIds(tsOpenRes));
   assert.deepEqual(openIds(rsOpenRes), [ids.oldOpen, ids.decOpen]);
-  assert.deepEqual(rsWaitRes.json.data, tsWaitRes.json.data);
+  // Rust also says how the total splits into decisions and reports (ppm/233); no report is open here.
+  const { decisions, reports, ...rsCounts } = rsWaitRes.json.data;
+  assert.deepEqual([decisions, reports], [2, 0]);
+  assert.deepEqual(rsCounts, tsWaitRes.json.data);
   assert.equal(rsWaitRes.json.data.total, 2);
 
   // 4. Pre-existing resolved question card keeps identical status & answer on both.

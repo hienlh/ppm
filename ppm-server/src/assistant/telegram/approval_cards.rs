@@ -562,6 +562,7 @@ impl ApprovalCards {
                             title: d_title.clone(),
                             since: (me.0.deps.now)(),
                             urgent: false,
+                            report: false,
                             message_id: Some(message_id),
                             still_waiting: Arc::new(move || {
                                 !c_w.lock().unwrap().done

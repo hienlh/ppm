@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -991,6 +991,38 @@ mod tests {
         drop_idle_handles(&db_path);
         drop(anchor);
         assert!(!dir.path().join("ppm-rs.db-wal").exists());
+    }
+
+    /// A version-6 database (before the waiting-task reminders) gets `task_wait_nudges` on its next open, and keeps
+    /// its tasks: the copy of a real older database is built by opening a current one and taking the table away.
+    #[test]
+    fn version_6_database_gains_task_wait_nudges_and_keeps_its_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = open_known(dir.path(), None).unwrap();
+            db.execute_batch(
+                "INSERT INTO projects(name, path, sort_order) VALUES('demo', '/tmp/demo', 0);
+                 INSERT INTO task_projects(project_key, project_path, enabled) VALUES('/tmp/demo', '/tmp/demo', 1);
+                 INSERT INTO tasks(id, project_key, number, title, status_id, urgency, importance, waiting_on_member_id, created_at, updated_at)
+                   VALUES('t1', '/tmp/demo', 1, 'Kept', 's', 'week', 'should', 'me', 1, 1);
+                 DROP TABLE task_wait_nudges;
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
+        }
+        let db_path = dir.path().join("ppm-rs.db");
+        let (dev, ino, _) = platform_win::file_identity_path(&db_path, true).unwrap();
+        let upgraded = open_known(dir.path(), Some((dev, ino))).expect("upgrade a version-6 database");
+        let version: i64 = upgraded.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let title: String = upgraded.query_row("SELECT title FROM tasks WHERE id='t1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(title, "Kept");
+        upgraded
+            .execute("INSERT INTO task_wait_nudges(task_id, project_key, nudges, last_at, waiting_key) VALUES('t1', '/tmp/demo', 1, 5, 'k')", [])
+            .unwrap();
+        upgraded.execute("DELETE FROM tasks WHERE id='t1'", []).unwrap();
+        let left: i64 = upgraded.query_row("SELECT count(*) FROM task_wait_nudges", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "a reminder row goes with its task");
     }
 
     #[test]

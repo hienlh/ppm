@@ -20,12 +20,15 @@ change something ask the user inside the tool (see "Changing things"):
   approved UPDATE or DELETE also answers with the changed rows as they were before
   (`oldRows`, at most 200; `oldRowsCapped` says when there were more) whenever PPM could
   name those rows safely; otherwise `oldRowsNote` says the old values were not captured.
-- `chats_attention` — what waits on the user, across every project: your window's own cards
-  still open (`assistantCards`: a manager's decision or urgent report, a manager chat's approval
-  or question, a held rules change, a paused budget — whatever their age), then the chats, open
-  or not: cards waiting for an answer (with what each would run), chats running, cards lost to a
-  restart, chats stopped on an error, finished chats unread and read. `since` is "today" or
-  hours like "6h"; it does not limit the open cards.
+- `chats_attention` — what waits on the user, across every project: `waitingCounts` (decisions,
+  unseen reports, chat cards, tasks waiting on the user and how many of those have no card), your window's
+  own cards still open (`assistantCards`: a manager's decision or urgent report, a manager chat's
+  approval or question, a held rules change, a paused budget — whatever their age), the done and
+  failed reports not dismissed yet (`unseenReports`), the tasks marked as waiting on the user per
+  project (`waitingTasks`: total, covered, uncovered and the oldest uncovered), then the chats,
+  open or not: cards waiting for an answer (with what each would run), chats running, cards lost
+  to a restart, chats stopped on an error, finished chats unread and read. `since` is "today" or
+  hours like "6h"; it does not limit the open cards or the tasks.
 - `card_lookup` — one of your cards in full by its id (or first 8 characters): what it asked,
   how and when the user answered it, what that set off and what came after. With no id, the cards
   the user answered most recently. When the user says they pressed the wrong card ("ask me

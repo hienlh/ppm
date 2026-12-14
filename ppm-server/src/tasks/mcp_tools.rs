@@ -790,6 +790,23 @@ fn waiting_cards_about_closed_task(
     )))
 }
 
+/// A task just set to wait on the user that no open card names: nothing will ask the user anything about it, so the
+/// writer is told how to tie a card to it. The card → task link (`aboutTask`) is the only one kept: a task stores no
+/// card id.
+fn waiting_on_user_hint(db: &Connection, task_id: &str, ref_str: &str) -> rusqlite::Result<Option<String>> {
+    let carded: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assistant_cards WHERE status='open' AND json_valid(payload_json)
+           AND json_extract(payload_json, '$.aboutTask.taskId') = ?1)",
+        [task_id],
+        |r| r.get(0),
+    )?;
+    Ok((!carded).then(|| {
+        format!(
+            "{ref_str} now waits on the user, but no card asks them anything about it. If they have to decide or check something, ask with report_to_assistant and task={ref_str}, so the card is tied to the task. A task that waits on the user for 3 days with no card is brought back to the project's manager."
+        )
+    }))
+}
+
 fn after_write(
     kind: &str,
     task: &Value,
@@ -1643,6 +1660,11 @@ async fn call_update(
         } else {
             current.clone()
         };
+        let waiting_hint = if caller.kind != "assistant" && current["waitingOnMemberId"] != "me" && task["waitingOnMemberId"] == "me" {
+            waiting_on_user_hint(&tx, &id, &ref_str)?
+        } else {
+            None
+        };
 
         if let Some(closed_as) = proposed {
             if task["baseGroup"] == "closed" {
@@ -1711,7 +1733,7 @@ async fn call_update(
                 caller.kind,
                 unattended,
                 caller.has_manager,
-                None,
+                waiting_hint.as_deref(),
             ),
             false,
         )))
@@ -2877,5 +2899,20 @@ mod tests {
             call_res["result"]["content"][0]["text"].as_str().unwrap(),
             "The user turned off ppm_task_close in PPM's settings (Settings → Tools), so it did nothing."
         );
+    }
+
+    #[test]
+    fn a_task_set_to_wait_on_the_user_with_no_card_gets_the_hint_to_tie_one() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../assistant/schema.sql")).unwrap();
+        let hint = super::waiting_on_user_hint(&db, "t1", "ppm/7").unwrap().unwrap();
+        assert!(hint.starts_with("ppm/7 now waits on the user, but no card asks them anything about it."));
+        assert!(hint.contains("report_to_assistant and task=ppm/7"));
+        db.execute(
+            "INSERT INTO assistant_cards(id,kind,title,payload_json,status,created_at,updated_at) VALUES('c','needs_decision','t',?1,'open',1,1)",
+            [json!({"aboutTask": {"taskId": "t1", "ref": "ppm/7"}}).to_string()],
+        )
+        .unwrap();
+        assert_eq!(super::waiting_on_user_hint(&db, "t1", "ppm/7").unwrap(), None);
     }
 }

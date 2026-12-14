@@ -608,7 +608,7 @@ impl Bridge {
                     };
                     let Ok(mut stmt) = db.prepare(
                         &crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
-                          WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget')
+                          WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget','done','failed')
                           ORDER BY c.created_at, c.rowid"),
                     ) else {
                         return vec![];

@@ -15,7 +15,7 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const HOUR_MS: i64 = 60 * 60 * 1000;
 const WEEK_MS: i64 = 7 * DAY_MS;
 
-fn saved_zone(db: &Connection) -> String {
+pub(crate) fn saved_zone(db: &Connection) -> String {
     let tz: Option<String> = db
         .query_row("SELECT value FROM settings WHERE key='assistant'", [], |r| r.get::<_, String>(0))
         .optional()
@@ -72,7 +72,7 @@ fn due_text(due_date: &str, today: &str) -> String {
     }
 }
 
-fn waited_for(since: i64, now: i64) -> String {
+pub(crate) fn waited_for(since: i64, now: i64) -> String {
     let delta = now.saturating_sub(since);
     let days = delta / DAY_MS;
     if days >= 1 {
@@ -80,24 +80,6 @@ fn waited_for(since: i64, now: i64) -> String {
     }
     let hours = (delta / HOUR_MS).max(1);
     format!("{hours} hour{}", if hours == 1 { "" } else { "s" })
-}
-
-fn waiting_started_at(db: &Connection, task_id: &str) -> Option<i64> {
-    db.query_row(
-        "SELECT h.at FROM task_history h, json_each(h.changes_json) c
-           JOIN task_statuses st ON st.id = json_extract(c.value, '$.after')
-           LEFT JOIN task_statuses old ON old.id = json_extract(c.value, '$.before')
-          WHERE h.task_id = ?1
-            AND json_extract(c.value, '$.field') = 'statusId'
-            AND st.base_group = 'waiting'
-            AND coalesce(old.base_group, '') <> 'waiting'
-          ORDER BY h.at DESC, h.id DESC LIMIT 1",
-        [task_id],
-        |r| r.get::<_, i64>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
 }
 
 /// Waiting tasks of one project for its digest section (`digest-waiting-tasks.ts` + `ppm-tasks-waiting.ts`).
@@ -198,7 +180,7 @@ pub(crate) fn waiting_tasks(db: &Connection, project_key: &str, now: i64) -> Res
             None => word.to_owned(),
         };
         let started_at = if base_group == "waiting" {
-            t["id"].as_str().and_then(|id| waiting_started_at(db, id))
+            t["id"].as_str().and_then(|id| crate::tasks::waiting_on_me::waiting_started_at(db, id))
         } else {
             None
         };

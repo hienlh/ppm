@@ -332,7 +332,7 @@ fn defaults_of(top: &str) -> Option<Value> {
         "web_browser" => json!({"maxTabs": 4, "idleStopMinutes": 10, "autoFps": true, "fpsCap": 12, "jpegQuality": 55, "allowLocalhost": true, "allowLan": true,
             "allowPublicTunnel": true, "audio": true, "aiControl": true, "browserPath": null}),
         "assistant" => json!({"default_provider": null, "providers": {}, "instructions": "", "mcp_servers": [], "manager_default_mode": "default", "manager_template": "",
-            "restart_news": true, "auto_readonly_commands": true, "act_on_own": false, "db_write_connections": [], "report_file_dirs": []}),
+            "restart_news": true, "waiting_task_reminders": true, "auto_readonly_commands": true, "act_on_own": false, "db_write_connections": [], "report_file_dirs": []}),
         _ => return None,
     })
 }

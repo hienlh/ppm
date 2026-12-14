@@ -14,7 +14,7 @@ import { create } from "zustand";
 import {
   ASSISTANT_CARD_EVENT, ASSISTANT_WAITING_EVENT, cardFromEvent, fetchOpenAssistantCards,
 } from "@/lib/assistant-cards-api";
-import { WAITING_CARD_KINDS, type AssistantCard } from "../../shared/assistant-cards";
+import { REPORT_CARD_KINDS, SHOWN_WAITING_CARD_KINDS, type AssistantCard } from "../../shared/assistant-cards";
 import { announceWithdrawal } from "@/lib/card-withdrawal-toast";
 
 /** A press on a red count: show that project's (or every) waiting card. `nonce` makes each press new. */
@@ -33,9 +33,20 @@ interface OpenCardsState {
 
 export const useOpenCardsStore = create<OpenCardsState>(() => ({ cards: null, focus: null }));
 
-/** Whether a card is one the waiting counts include. */
+/** Whether a card is one the waiting counts include: a decision, or a report not seen yet. */
 export function isWaitingCard(card: AssistantCard): boolean {
-  return card.status === "open" && WAITING_CARD_KINDS.includes(card.kind);
+  return card.status === "open" && SHOWN_WAITING_CARD_KINDS.includes(card.kind);
+}
+
+/** A done or failed report rather than a decision. */
+export function isReportCard(card: AssistantCard): boolean {
+  return REPORT_CARD_KINDS.includes(card.kind);
+}
+
+/** How many of the waiting cards are decisions and how many are reports. */
+export function waitingSplit(cards: readonly AssistantCard[]): { decisions: number; reports: number } {
+  const reports = cards.filter(isReportCard).length;
+  return { decisions: cards.length - reports, reports };
 }
 
 const byAge = (a: AssistantCard, b: AssistantCard) => a.createdAt - b.createdAt;
@@ -46,10 +57,13 @@ export function applyOpenCard(cards: readonly AssistantCard[], card: AssistantCa
   return isWaitingCard(card) ? [...rest, card].sort(byAge) : rest;
 }
 
-/** The order the user steps through them: urgent first, then the one that has waited longest. */
+/**
+ * The order the user steps through them: urgent first, then the decisions, then the reports, each
+ * the one that has waited longest first.
+ */
 export function orderWaitingCards(cards: readonly AssistantCard[]): AssistantCard[] {
-  const urgent = (c: AssistantCard) => (c.kind === "urgent" ? 0 : 1);
-  return [...cards].sort((a, b) => urgent(a) - urgent(b) || byAge(a, b));
+  const rank = (c: AssistantCard) => (c.kind === "urgent" ? 0 : isReportCard(c) ? 2 : 1);
+  return [...cards].sort((a, b) => rank(a) - rank(b) || byAge(a, b));
 }
 
 /** Whether counts announced by the server describe the list held here. */

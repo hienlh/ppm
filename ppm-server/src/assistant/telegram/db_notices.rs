@@ -552,6 +552,7 @@ impl DbNotices {
                                 title,
                                 since,
                                 urgent: false,
+                                report: false,
                                 message_id: Some(message_id),
                                 still_waiting: Arc::new(move || still_fn(&s, &r)),
                                 view: Arc::new(move || Some((hv.clone(), rv.clone()))),

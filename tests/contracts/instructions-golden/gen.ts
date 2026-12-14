@@ -7,6 +7,8 @@
 // Since main bf4c50172 the base rules end with a `## Language` section (`ASSISTANT_LANGUAGE_RULE`), which 76b70b9d1
 // lacks: apply that commit's assistant-instructions.ts diff and its reply-language-rule.ts to the archive before running
 // this. The current variants.json carries it; the bare instructions were checked byte for byte against main 2f33397f9.
+// Since ppm/233 the Rust server's "what waits on the user" rules (approval.md, read-tools.md) differ from TS on purpose,
+// so the tool variants are recorded from Rust: `RECORD_INSTRUCTION_GOLDEN=1 cargo test every_instruction_block`.
 import { createHash } from "node:crypto";
 import {
   ASSISTANT_READ_TOOLS_SECTION,

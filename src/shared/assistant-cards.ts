@@ -16,10 +16,22 @@ export type AssistantCardKind = (typeof ASSISTANT_CARD_KINDS)[number];
 export const ASSISTANT_CARD_STATUSES = ["open", "answered", "dismissed", "resolved", "gone", "info"] as const;
 export type AssistantCardStatus = (typeof ASSISTANT_CARD_STATUSES)[number];
 
-/** Kinds that wait on the user while open: the waiting counts are made of these. */
+/** Kinds that wait on the user's decision while open. */
 export const WAITING_CARD_KINDS: readonly AssistantCardKind[] = [
   "needs_decision", "urgent", "approval", "question", "rules_change", "budget",
 ];
+
+/**
+ * Reports a manager filed: open until the user dismisses them, so an open one is a report the user
+ * has not seen yet.
+ */
+export const REPORT_CARD_KINDS: readonly AssistantCardKind[] = ["done", "failed"];
+
+/**
+ * What "Waiting on you" lists and counts while open: the decisions and the reports not seen yet
+ * (the Rust server's `GET /cards/open` and `GET /waiting`). The two are told apart on screen.
+ */
+export const SHOWN_WAITING_CARD_KINDS: readonly AssistantCardKind[] = [...WAITING_CARD_KINDS, ...REPORT_CARD_KINDS];
 
 /** Kinds the user may dismiss. */
 export const DISMISSABLE_CARD_KINDS: readonly AssistantCardKind[] = ["needs_decision", "urgent", "done", "failed", "budget"];
@@ -434,8 +446,12 @@ export function pickCardOpenChat(
 }
 
 export interface AssistantWaiting {
+  /** Everything "Waiting on you" lists: decisions and unseen reports. */
   total: number;
   byProject: Record<string, number>;
+  /** How `total` splits; absent from a server that does not count reports. */
+  decisions?: number;
+  reports?: number;
 }
 
 export interface AssistantCardsPage {

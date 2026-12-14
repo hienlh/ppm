@@ -314,10 +314,12 @@ impl Backend for ServerBackend {
             let shown_len = lines.len().min(STATUS_MAX_ITEMS);
             let more_obj = attention["more"].as_object();
             let more_cards = more_obj.and_then(|m| m.get("assistantCards")).and_then(Value::as_u64).unwrap_or(0) as usize;
+            let more_reports = more_obj.and_then(|m| m.get("unseenReports")).and_then(Value::as_u64).unwrap_or(0) as usize;
+            // Only the chat groups: cards, reports and tasks are counted where they are shown.
             let more_chats: usize = more_obj
                 .into_iter()
                 .flatten()
-                .filter(|(k, _)| k.as_str() != "assistantCards")
+                .filter(|(k, _)| !matches!(k.as_str(), "assistantCards" | "unseenReports" | "waitingTasks"))
                 .map(|(_, v)| v.as_u64().unwrap_or(0) as usize)
                 .sum();
             let more = lines.len().saturating_sub(shown_len) + more_chats;
@@ -353,11 +355,46 @@ impl Backend for ServerBackend {
             if cards_held > 0 {
                 card_lines.push(format!("<i>{cards_held} more cards in the PPM Assistant.</i>"));
             }
-            let card_section: Vec<String> = if card_lines.is_empty() {
+            // The done and failed reports not dismissed yet: after the decisions, as in PPM's "Waiting on you".
+            let reports = attention["unseenReports"].as_array().cloned().unwrap_or_default();
+            for c in reports.iter().take(STATUS_MAX_CARDS) {
+                let title = crate::notifications::format::truncate_text(&redact_for_telegram(c["title"].as_str().unwrap_or("")), TITLE_MAX);
+                let project = c["project"]
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| format!(" · {}", crate::notifications::escape_html(&redact_for_telegram(p))))
+                    .unwrap_or_default();
+                let kind = if c["kind"] == "failed" { "a failed report" } else { "a report" };
+                card_lines.push(format!("📄 <b>{}</b>{project} — {kind}", crate::notifications::escape_html(&title)));
+            }
+            let reports_held = more_reports + reports.len().saturating_sub(STATUS_MAX_CARDS);
+            if reports_held > 0 {
+                card_lines.push(format!("<i>{reports_held} more reports in the PPM Assistant.</i>"));
+            }
+            let counts = &attention["waitingCounts"];
+            let decisions_n = open_cards.len() + more_cards;
+            let reports_n = counts["reports"].as_u64().map_or(reports.len() + more_reports, |n| n as usize);
+            // Tasks marked as waiting on the user, as `chats_attention` counts them.
+            let (tasks_n, uncovered_n) = (counts["tasks"].as_u64().unwrap_or(0), counts["tasksWithoutCard"].as_u64().unwrap_or(0));
+            let task_line = (tasks_n > 0).then(|| {
+                format!(
+                    "📋 {tasks_n} task{} marked as waiting on you{}",
+                    if tasks_n == 1 { "" } else { "s" },
+                    if uncovered_n > 0 { format!(", {uncovered_n} with no card") } else { String::new() }
+                )
+            });
+            let card_section: Vec<String> = if card_lines.is_empty() && task_line.is_none() {
                 vec![]
             } else {
-                let mut v = vec!["<b>Waiting on you in the PPM Assistant</b>".to_owned(), String::new()];
+                let head = match crate::assistant::cards::waiting_split_text(decisions_n, reports_n) {
+                    Some(split) => format!("<b>Waiting on you in the PPM Assistant</b> · {split}"),
+                    None => "<b>Waiting on you in the PPM Assistant</b>".to_owned(),
+                };
+                let mut v = vec![head, String::new()];
                 v.extend(card_lines);
+                if let Some(line) = task_line {
+                    v.push(line);
+                }
                 v.push(String::new());
                 v
             };

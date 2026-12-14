@@ -24,7 +24,13 @@ export function parseWaiting(raw: unknown): AssistantWaiting | null {
   if (r.byProject && typeof r.byProject === "object") {
     for (const [k, v] of Object.entries(r.byProject as Record<string, unknown>)) if (typeof v === "number") byProject[k] = v;
   }
-  return { total: Math.max(0, r.total), byProject };
+  const split = raw as { decisions?: unknown; reports?: unknown };
+  const out: AssistantWaiting = { total: Math.max(0, r.total), byProject };
+  if (typeof split.decisions === "number" && typeof split.reports === "number") {
+    out.decisions = Math.max(0, split.decisions);
+    out.reports = Math.max(0, split.reports);
+  }
+  return out;
 }
 
 let started = false;
@@ -63,6 +69,25 @@ export function resyncAssistantWaiting(): void {
 export function useAssistantWaitingTotal(enabled = true): number {
   useEffect(() => { if (enabled) ensureAssistantWaiting(); }, [enabled]);
   return useAssistantWaitingStore((s) => s.total);
+}
+
+/**
+ * How the waiting cards split, in words: "3 to decide · 28 reports". Reports a manager filed wait
+ * too until the user dismisses them, but they ask nothing, so they are never added into one number
+ * with the decisions. `null` when there is no report (one count then says it all).
+ */
+export function waitingSplitText(decisions: number, reports: number, separator = " · "): string | null {
+  if (reports <= 0) return null;
+  const reportWords = `${reports} report${reports === 1 ? "" : "s"}`;
+  return decisions > 0 ? `${decisions} to decide${separator}${reportWords}` : reportWords;
+}
+
+/** The waiting counts in words for a label: the split, or "N waiting" from a server that sends none. */
+export function useAssistantWaitingWords(): string | null {
+  useEffect(() => ensureAssistantWaiting(), []);
+  const { total, decisions, reports } = useAssistantWaitingStore();
+  if (!total) return null;
+  return (decisions !== undefined && reports !== undefined ? waitingSplitText(decisions, reports) : null) ?? `${total} waiting`;
 }
 
 /** Waiting cards per project name. */

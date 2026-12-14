@@ -11,7 +11,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { useManagerChats } from "@/hooks/use-manager-chats";
 import { applyAssistantCard } from "@/stores/assistant-cards-store";
-import { applyOpenCardResult, orderWaitingCards, useOpenCards } from "@/stores/assistant-open-cards-store";
+import { applyOpenCardResult, isReportCard, orderWaitingCards, useOpenCards } from "@/stores/assistant-open-cards-store";
 import { ANSWERABLE_CARD_KINDS, type AssistantCard } from "../../../shared/assistant-cards";
 import { CardReplyBar } from "./cards/card-reply-bar";
 import { cardReplyTarget } from "@/stores/assistant-card-reply-store";
@@ -24,9 +24,13 @@ import { WAITING_LABEL } from "./assistant-waiting-cards";
 
 export const MANAGER_WAITING_NOTE = "This chat's reports to the PPM Assistant. Answer them here or in the Assistant.";
 
-/** The cards a manager chat shows: its own, minus its requests, in the order the user steps through. */
+/**
+ * The cards a manager chat shows: its own, minus its requests and its done or failed reports (those
+ * count in the Assistant's "Waiting on you" until dismissed, but ask nothing of this chat), in the
+ * order the user steps through.
+ */
 export function managerChatWaitingCards(cards: readonly AssistantCard[], sessionId: string): AssistantCard[] {
-  return orderWaitingCards(cards.filter((c) => c.sessionId === sessionId && !ANSWERABLE_CARD_KINDS.includes(c.kind)));
+  return orderWaitingCards(cards.filter((c) => c.sessionId === sessionId && !ANSWERABLE_CARD_KINDS.includes(c.kind) && !isReportCard(c)));
 }
 
 function takeCard(card: AssistantCard): void {

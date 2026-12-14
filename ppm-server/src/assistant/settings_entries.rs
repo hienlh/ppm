@@ -41,8 +41,8 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out. The rest — instructions,
 /// providers, MCP servers — must always be sent.
-const KEPT_WHEN_UNNAMED: [&str; 15] = [
-    "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "persona", "auto_readonly_commands", "act_on_own",
+const KEPT_WHEN_UNNAMED: [&str; 16] = [
+    "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
     "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval",
 ];
 
@@ -355,6 +355,14 @@ fn assistant_rows() -> Vec<Entry> {
         assistant_row("digest.enabled", "Morning digest", direct, BOOL(), |s| s["digest"]["enabled"].clone(), |s, v| s["digest"]["enabled"] = v.clone()),
         assistant_row("digest.time", "Morning digest time", direct, Spec::Time, |s| s["digest"]["time"].clone(), |s, v| s["digest"]["time"] = v.clone()),
         assistant_row("restart_news", "Tell me what happened while PPM restarted", direct, BOOL(), |s| s["restart_news"].clone(), |s, v| s["restart_news"] = v.clone()),
+        assistant_row(
+            "waiting_task_reminders",
+            "Remind managers about tasks waiting on me with no card",
+            direct,
+            BOOL(),
+            |s| s["waiting_task_reminders"].clone(),
+            |s, v| s["waiting_task_reminders"] = v.clone(),
+        ),
         assistant_row("instructions", "Instructions", card, text(INSTRUCTIONS_MAX_CHARS), |s| s["instructions"].clone(), |s, v| s["instructions"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.name", "Persona → Name", card, Spec::Text { max_length: 32, multiline: false }, |s| s["persona"]["name"].clone(), |s, v| s["persona"]["name"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.soul", "Persona → Personality", card, text(2000), |s| s["persona"]["soul"].clone(), |s, v| s["persona"]["soul"] = v.clone()).reason(TRUSTED_TEXT),
@@ -868,6 +876,18 @@ mod tests {
     }
 
     #[test]
+    fn the_waiting_task_reminder_is_a_direct_switch_on_by_default() {
+        let db = scratch();
+        let e = entry(&db, "assistant.waiting_task_reminders");
+        assert_eq!(e.tier, Tier::Direct);
+        assert_eq!((e.read)(&db), json!(true));
+        store(&db, "assistant", json!({"instructions":"hi","waiting_task_reminders":false}));
+        assert_eq!((entry(&db, "assistant.waiting_task_reminders").read)(&db), json!(false));
+        let body = (entry(&db, "assistant.waiting_task_reminders").write)(&db, &json!(true)).body;
+        assert_eq!(body["waiting_task_reminders"], true);
+    }
+
+    #[test]
     fn the_query_log_limits_and_the_account_strategy_are_entries_with_the_references_reads_and_tiers() {
         let db = scratch();
         assert_eq!((entry(&db, "query_audit.retention_days").read)(&db), json!(30));
@@ -901,7 +921,7 @@ mod tests {
         assert_eq!(body["digest"], json!({"enabled":true,"time":"06:00"}));
         assert_eq!(body["instructions"], "hi", "required fields are sent as stored");
         assert_eq!(body["mcp_servers"][0]["env"]["K"], "secret", "a saved secret goes back in-process so it is kept");
-        for kept in ["act_on_own", "permission_mode", "quiet_hours", "persona", "restart_news", "rule_changes_need_approval"] {
+        for kept in ["act_on_own", "permission_mode", "quiet_hours", "persona", "restart_news", "waiting_task_reminders", "rule_changes_need_approval"] {
             assert!(body.get(kept).is_none(), "{kept} is left out so a switch flipped elsewhere is not put back");
         }
         let body = (entry(&db, "assistant.act_on_own").write)(&db, &json!(false)).body;

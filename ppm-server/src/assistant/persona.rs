@@ -380,7 +380,9 @@ mod tests {
     }
 
     /// The same blocks `tests/contracts/instructions-golden/gen.ts` builds with TS 76b70b9d1: every combination of the
-    /// tool server, the mode sections, the persona, the user's own text and a user MCP server.
+    /// tool server, the mode sections, the persona, the user's own text and a user MCP server. Since ppm/233 the
+    /// "what waits on the user" rules (`approval.md`, `read-tools.md`) are this server's own, so the hashes are
+    /// recorded from it: `RECORD_INSTRUCTION_GOLDEN=1 cargo test every_instruction_block` rewrites `variants.json`.
     #[test]
     fn every_instruction_block_is_the_one_ts_builds() {
         use sha2::{Digest, Sha256};
@@ -411,10 +413,20 @@ mod tests {
             ("tools-full-persona-user-mcp", with_all(full), true),
         ];
         assert_eq!(cases.len(), want.as_object().unwrap().len());
+        let record = std::env::var_os("RECORD_INSTRUCTION_GOLDEN").is_some();
+        let mut recorded = serde_json::Map::new();
         for (name, settings, tools) in cases {
             let got = build_instructions(&settings, tools);
             let digest: String = Sha256::digest(got.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            if record {
+                recorded.insert(name.into(), json!({"bytes": got.len(), "sha256": digest}));
+                continue;
+            }
             assert_eq!((got.len() as u64, digest.as_str()), (want[name]["bytes"].as_u64().unwrap(), want[name]["sha256"].as_str().unwrap()), "{name}");
+        }
+        if record {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/contracts/instructions-golden/variants.json");
+            std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&Value::Object(recorded)).unwrap())).unwrap();
         }
     }
 }
