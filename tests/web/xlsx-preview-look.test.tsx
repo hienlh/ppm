@@ -214,8 +214,20 @@ describe("XlsxPreview", () => {
     await act(async () => { (view!.container.querySelector('button[aria-label="Close"]') as HTMLButtonElement).click(); });
     expect(popover()).toBeNull();
     await act(async () => { cell("B3")!.click(); });
-    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    // The open popover has focus, and its Escape reaches nothing behind it.
+    expect(document.activeElement).toBe(popover());
+    let reachedDocument = false;
+    const behind = (e: KeyboardEvent) => { if (e.key === "Escape") reachedDocument = true; };
+    document.addEventListener("keydown", behind);
+    await act(async () => { popover()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    document.removeEventListener("keydown", behind);
     expect(popover()).toBeNull();
+    expect(reachedDocument).toBe(false);
+    // With the popover closed, Escape goes on as usual.
+    document.addEventListener("keydown", behind);
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    document.removeEventListener("keydown", behind);
+    expect(reachedDocument).toBe(true);
   });
 
   it("zooms the grid from the zoom picker and keeps the sheet tabs", async () => {

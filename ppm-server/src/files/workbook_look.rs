@@ -10,6 +10,8 @@ use std::io::{BufReader, Read, Seek};
 /// Rows and cells the layout pass keeps at most, the same budget as the values.
 const MAX_STYLED_EMPTY: usize = 500_000;
 const MAX_COLUMNS: usize = 200;
+/// The most `<col>` and `<row>` entries kept; a sheet that repeats them past this gets the defaults.
+const MAX_LAYOUT_ENTRIES: usize = 16_384;
 
 /// One cell style as the preview draws it. Index 0 of the answer's `styles` is always the empty style.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
@@ -243,7 +245,7 @@ pub(super) fn read_layout<R: Read>(part: R, max_rows: usize) -> Layout {
                     continue;
                 }
                 let px = if truthy(&e, "hidden") { 0 } else { number(&e, "width").map_or(u32::MAX, width_px) };
-                if px != u32::MAX {
+                if px != u32::MAX && layout.cols.len() < MAX_LAYOUT_ENTRIES {
                     layout.cols.push((min as usize - 1, (max as usize).min(MAX_COLUMNS) - 1, px));
                 }
             }
@@ -254,7 +256,7 @@ pub(super) fn read_layout<R: Read>(part: R, max_rows: usize) -> Layout {
                 }
                 next_row = row + 1;
                 let px = if truthy(&e, "hidden") { Some(0) } else { number(&e, "ht").map(height_px) };
-                if let Some(px) = px.filter(|px| Some(*px) != layout.default_row_px) {
+                if let Some(px) = px.filter(|px| Some(*px) != layout.default_row_px && layout.rows.len() < MAX_LAYOUT_ENTRIES) {
                     layout.rows.push((row, px));
                 }
             }
@@ -358,5 +360,17 @@ mod tests {
         let layout = read_layout(&b"<worksheet><cols><col min=\"1\" max=\"1\" width=\"10\"/></cols><sheetData><row r=\"1\" ht=\"30\"><c"[..], 10);
         assert_eq!(layout.cols, vec![(0, 0, 70)]);
         assert_eq!(layout.rows, vec![(0, 40)]);
+    }
+
+    #[test]
+    fn repeated_col_and_row_entries_are_capped() {
+        let xml = format!(
+            "<worksheet><cols>{}</cols><sheetData>{}</sheetData></worksheet>",
+            "<col min=\"1\" max=\"1\" width=\"10\"/>".repeat(20_000),
+            "<row r=\"1\" ht=\"30\"/>".repeat(20_000),
+        );
+        let layout = read_layout(xml.as_bytes(), 5);
+        assert_eq!(layout.cols.len(), MAX_LAYOUT_ENTRIES);
+        assert_eq!(layout.rows.len(), MAX_LAYOUT_ENTRIES);
     }
 }
