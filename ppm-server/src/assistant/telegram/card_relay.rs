@@ -1495,7 +1495,10 @@ impl LiveStore {
     /// The card's stored refs, rewritten by `edit` in one transaction (capped per kind when `cap`).
     fn edit_refs(&self, card_id: &str, what: &str, cap: bool, edit: impl FnOnce(&mut Vec<Value>)) {
         let result = open(&self.0).and_then(|mut db| {
-            let tx = db.transaction().map_err(|e| e.to_string())?;
+            // A write transaction from the start: a deferred one reads first, and its upgrade to a write is refused at once
+            // ("database is locked", which no busy timeout waits out) when another write landed in between. A copy left
+            // unrecorded that way could not be found again: a reply to it went to the Assistant, not to its card.
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let stored: Option<Option<String>> = tx.query_row("SELECT telegram_refs_json FROM assistant_cards WHERE id=?", [card_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
             let Some(stored) = stored else { return Ok(()) };
             let mut refs: Vec<Value> = stored.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
