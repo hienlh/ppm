@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.28.0-beta.3
+
+### Added
+- Usage caps per account (5-hour, weekly, Claude Fable weekly); an account at its cap is skipped.
+- Accounts added with a 1-year setup-token show their usage.
+- Tasks can have a due time and milestones; PPM wakes the task's chat at each one.
+- Limits on messages between chats count per time window and can be set per pair or per project.
+- A message-limit card can allow the pair until its task closes, on Telegram too.
+- Org chart: vertical tree layout (default on phones), with agents listed apart from chats.
+- An AI can make an existing chat an agent; you are told on the team-change note.
+- Telegram: a free message gives the Assistant the cards the bot just sent, so "that card" is understood.
+- Remote Desktop types text on a Linux X11 host, including Return and Tab.
+
+### Fixed
+- Org chart lists each manager's newest and in-use chats first, and hides "0 agents · 0 chats".
+- A chat made an agent with no superior given reports to the chat that opened it.
+- A task's page refreshes when its schedules change; a milestone's wake-up is listed once.
+- A PPM server started by hand refuses a database a running PPM already holds.
+- Clearer log lines when a review-address connector fails or a named tunnel restarts.
+
 ## 0.28.0-beta.2
 
 ### Added
