@@ -156,7 +156,8 @@ async function runSide(side) {
     "VAULTTOOL: " +
       JSON.stringify({
         name: "report_to_assistant",
-        input: { kind: "needs_decision", title: `Allowed probe ${side}`, body: "No approval card expected" },
+        // Rust asks what OK does on a card with no choices and no draft; the TS reference refuses `does`.
+        input: { kind: "needs_decision", title: `Allowed probe ${side}`, body: "No approval card expected", ...(side === "rs" ? { does: "Closes the probe" } : {}) },
       }),
     { permissionMode: "default" },
   );

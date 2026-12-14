@@ -108,13 +108,14 @@ await runPaired("p15 assistant cards", async (kit) => {
   // ---- 1. Four answers given in PPM, none of them on a phone ----
   const plan = await report("site", {
     kind: "needs_decision", title: "Which release plan?", body: "Two ways to ship NX-6398.",
-    options: [{ id: "tonight", label: "Ship tonight", description: "Merge and release tonight" }, { id: "wait", label: "Wait for review" }],
+    options: [{ id: "tonight", label: "Ship tonight", description: "Merge and release tonight" }, { id: "wait", label: "Wait for review", description: "Keep the branch open until review" }],
   });
   const post = await report("site", {
     kind: "needs_decision", title: "Post the summary?", body: "Summary of the sprint.", draft: { to: "Slack #dev", text: "Sprint done." },
   });
   const note = await report("site", { kind: "done", title: "Released 0.27", body: "Shipped." });
-  const ask = await report("site", { kind: "needs_decision", title: "Ask QA first?", body: "Before we ship." });
+  // Rust asks what OK does on a card with no choices and no draft (`does`); the TS reference refuses that field.
+  const ask = await report("site", { kind: "needs_decision", title: "Ask QA first?", body: "Before we ship.", ...(label === "rust" ? { does: "Ships after QA signs off" } : {}) });
   const draftSha = (await cardOf(post)).payload.draft.sha256;
 
   rec("answer: choice", (await call("POST", `/api/assistant/cards/${plan}/choose`, { optionId: "tonight" }))[0]);
@@ -163,7 +164,7 @@ await runPaired("p15 assistant cards", async (kit) => {
 
   const hiddenPlan = await report("site", {
     kind: "needs_decision", title: "Which hosting plan?", body: "Private details.",
-    options: [{ id: "a", label: "Plan A", description: "Costs 5k" }, { id: "b", label: "Plan B" }],
+    options: [{ id: "a", label: "Plan A", description: "Costs 5k" }, { id: "b", label: "Plan B", description: "Costs 3k" }],
   });
   const hiddenOk = await report("site", { kind: "needs_decision", title: "Send the invoice?", body: "Private.", draft: { to: "client@example.com", text: "Invoice." } });
   const hiddenSha = (await cardOf(hiddenOk)).payload.draft.sha256;
@@ -179,7 +180,7 @@ await runPaired("p15 assistant cards", async (kit) => {
   // ---- 3. A press on Telegram says which choice or OK it gave ----
   const pick = await report("beta", {
     kind: "needs_decision", title: "Pick a color", body: "For the logo.",
-    options: [{ id: "red", label: "Red <hot>", description: "Warm" }, { id: "blue", label: "Blue" }],
+    options: [{ id: "red", label: "Red <hot>", description: "Warm" }, { id: "blue", label: "Blue", description: "Cool" }],
   });
   const sendOk = await report("beta", { kind: "needs_decision", title: "Send the note?", body: "Short.", draft: { to: "Slack #team", text: "Hello team." } });
   const findMessage = (title) => waitFor(async () => (await tgOutgoing()).find((c) => c.method === "sendMessage" && String(c.body?.text || "").includes(title)), `${label} telegram card ${title}`);

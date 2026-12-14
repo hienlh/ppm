@@ -124,6 +124,54 @@ pub fn parse_verdict(raw: &str, buttons: &[ButtonView]) -> Verdict {
     }
 }
 
+/// How many times the check refuses one card before it files the next try anyway: a manager that cannot find
+/// wording the check accepts must not be stuck with a decision the user never sees.
+pub const PASS_AFTER_REFUSALS: u32 = 2;
+/// How long a refusal is remembered for the count above.
+const REFUSAL_MEMORY_MS: i64 = 60 * 60_000;
+
+/// Refusals per card (a manager chat and the card's title, or the id of the card being updated), with when the last
+/// one was. In memory: a restart starts the count again, which only costs a manager one more rewrite.
+static REFUSALS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u32, i64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The key a report counts its refusals under: the same manager filing the same title is the same card.
+pub fn report_key(session_id: &str, title: &str) -> String {
+    format!("{session_id}\n{}", title.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Refusals of this card in the last hour.
+pub fn refusals(key: &str, now: i64) -> u32 {
+    let mut all = REFUSALS.lock().unwrap();
+    all.retain(|_, (_, at)| now - *at < REFUSAL_MEMORY_MS);
+    all.get(key).map_or(0, |(n, _)| *n)
+}
+
+/// One more refusal of this card.
+pub fn note_refusal(key: &str, now: i64) {
+    let mut all = REFUSALS.lock().unwrap();
+    let entry = all.entry(key.to_owned()).or_insert((0, now));
+    entry.0 += 1;
+    entry.1 = now;
+}
+
+/// The card was filed: its count starts again.
+pub fn forget_refusals(key: &str) {
+    REFUSALS.lock().unwrap().remove(key);
+}
+
+/// What the manager is told when a card is filed after `PASS_AFTER_REFUSALS` refusals, with what the check still found.
+pub fn passed_after_refusals_note(lines: &[String]) -> String {
+    let found = if lines.is_empty() {
+        String::new()
+    } else {
+        format!(" It still found:\n{}", lines.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"))
+    };
+    format!(
+        "Filed after PPM's button check refused this card {PASS_AFTER_REFUSALS} times, so the user is not kept waiting.{found}\nIf a label can still be read two ways, fix it now with `report_update`."
+    )
+}
+
 /// What the manager is told when its card is refused.
 pub fn refusal_text(lines: &[String]) -> String {
     format!(
@@ -133,14 +181,23 @@ pub fn refusal_text(lines: &[String]) -> String {
 }
 
 #[cfg(test)]
-pub(crate) static TEST_VERDICT: std::sync::Mutex<Option<Verdict>> = std::sync::Mutex::new(None);
+thread_local! {
+    /// The verdict `check` gives under test, per test thread so tests running at once cannot see each other's.
+    static TEST_VERDICT: std::cell::RefCell<Option<Verdict>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the verdict `check` gives on this test's thread (`None`: the check is skipped).
+#[cfg(test)]
+pub(crate) fn set_test_verdict(verdict: Option<Verdict>) {
+    TEST_VERDICT.with(|v| *v.borrow_mut() = verdict);
+}
 
 /// Runs the check on the user's Claude account (the one PPM's own small jobs use).
 pub async fn check(s: &Server, title: &str, buttons: &[ButtonView], glossary: Option<&str>) -> Verdict {
     #[cfg(test)]
     {
         let _ = (s, title, buttons, glossary);
-        return TEST_VERDICT.lock().unwrap().clone().unwrap_or_else(|| Verdict::Skipped("not run under test".into()));
+        return TEST_VERDICT.with(|v| v.borrow().clone()).unwrap_or_else(|| Verdict::Skipped("not run under test".into()));
     }
     #[cfg(not(test))]
     {

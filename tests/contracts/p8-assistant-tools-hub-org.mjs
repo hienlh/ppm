@@ -383,8 +383,8 @@ await runPaired(
           title: "Deploy release candidate?",
           body: "All checks passed on `main`.",
           options: [
-            { id: "ship", label: "Ship now" },
-            { id: "wait", label: "Wait for QA" },
+            { id: "ship", label: "Ship now", description: "Merges and releases now" },
+            { id: "wait", label: "Wait for QA", description: "Keeps it open until QA signs off" },
           ],
         }),
       });
@@ -397,6 +397,8 @@ await runPaired(
           kind: "needs_decision",
           title: "Updated release plan",
           body: "Replaces the earlier prompt.",
+          // Rust asks what OK does on a card with no choices and no draft; the TS reference refuses `does`.
+          ...(kit.label === "rust" ? { does: "Releases on the updated plan" } : {}),
         }),
       });
       const card2Id = JSON.parse(rpt2.results[0]).cardId;
