@@ -9,7 +9,7 @@ import { BellRing, ExternalLink, Lock, TriangleAlert, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { QuestionOptionTile, type QuestionTone } from "@/components/chat/question-form-parts";
 import { decisionTiles, sameAnswer, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
-import type { AssistantCard } from "../../../../../shared/assistant-cards";
+import { IRREVERSIBLE_QUESTION_PREFIX, type AssistantCard } from "../../../../../shared/assistant-cards";
 import { CardText, cardTime } from "../card-shell";
 import { CardImages } from "../card-images";
 import { CardFiles } from "../card-files";
@@ -77,7 +77,7 @@ function Head({ card, onOpenChat, onDismiss, busy }: { card: AssistantCard; onOp
 }
 
 export function DecisionSetCard({
-  card, answer, onAnswer, focusedRow, setFocusedRow, replyRef, onReplyKeyDown, onOpenChat, onDismiss, busy, notice, confirm, onConfirm, onSendNow,
+  card, answer, onAnswer, focusedRow, setFocusedRow, replyRef, onReplyKeyDown, onOpenChat, onDismiss, busy, notice, confirm, onConfirm, onCancelConfirm, onSendNow,
 }: {
   card: AssistantCard;
   answer: DecisionAnswer | undefined;
@@ -91,6 +91,8 @@ export function DecisionSetCard({
   busy: boolean;
   notice?: string;
   confirm?: string;
+  /** Takes the question back without sending (a button that cannot be undone: "Cancel"). */
+  onCancelConfirm?: () => void;
   onConfirm: () => void;
   /** Sends this card's answer now: a spoken answer with "Read the transcript before sending" off. */
   onSendNow?: (answer: DecisionAnswer) => void;
@@ -138,6 +140,11 @@ export function DecisionSetCard({
             disabled={busy}
             onSelect={() => { setFocusedRow(i); onAnswer(sameAnswer(answer, tile.answer) ? null : tile.answer); }}
           >
+            {tile.irreversible && (
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-error-ink [&_svg]:size-3" data-irreversible="">
+                <TriangleAlert />Cannot be undone: PPM asks again before sending it
+              </span>
+            )}
             {tile.draftSha256 && (
               <span className="inline-flex items-center gap-1 text-[10.5px] text-text-subtle [&_svg]:size-3">
                 <Lock />Bound to this draft (sha256 {tile.draftSha256.slice(0, 8)}…)
@@ -173,7 +180,12 @@ export function DecisionSetCard({
       {confirm && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2 text-xs" role="alert" data-decision-confirm="">
           <span className="min-w-0 flex-1">{confirm}</span>
-          <button type="button" className={toneButtons(tone).primary} onClick={onConfirm} disabled={busy}>Send anyway</button>
+          <button type="button" className={toneButtons(tone).primary} onClick={onConfirm} disabled={busy}>
+            {confirm.startsWith(IRREVERSIBLE_QUESTION_PREFIX) ? "Yes, do it" : "Send anyway"}
+          </button>
+          {confirm.startsWith(IRREVERSIBLE_QUESTION_PREFIX) && onCancelConfirm && (
+            <button type="button" className={SET_BUTTON.plain} onClick={onCancelConfirm} disabled={busy}>Cancel</button>
+          )}
         </div>
       )}
       {notice && <p className="text-xs text-error-ink" role="alert" data-decision-notice="">{notice}</p>}

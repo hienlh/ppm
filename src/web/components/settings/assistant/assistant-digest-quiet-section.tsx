@@ -6,7 +6,7 @@
 import { useEffect, useState } from "react";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import { toast } from "sonner";
-import { Coffee, Loader2, RotateCcw } from "@/lib/icons";
+import { Coffee, Loader2, RotateCcw, TriangleAlert } from "@/lib/icons";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { browserTimeZone, getAssistantSettings, patchAssistantSettings, type AssistantSettingsResponse } from "@/lib/assistant-settings-api";
@@ -18,13 +18,15 @@ export const DIGEST_HINT = "Asks each manager chat (queued while it is busy), th
 export const QUIET_HINT = "Messages are held until quiet hours end. Urgent items go out at once.";
 export const RESTART_NEWS_LABEL = "Tell the Assistant after PPM restarts";
 export const RESTART_NEWS_HINT = "After every restart, PPM wakes the Assistant with why it restarted and which chats were cut off, so it can ask their managers to continue.";
+export const CARD_BUTTON_AI_LABEL = "Check card buttons with Claude Haiku";
+export const CARD_BUTTON_AI_HINT = "Before a manager's decision card reaches you, one short Haiku call checks its buttons: a label that can be read two ways, two buttons that look alike but do opposite things, a glossary word used in another sense. Such a card goes back to the manager to rewrite. The same call reads a Telegram reply in words, to offer you the button it picks. Uses your Claude account."
 
-interface Saved { digest: DigestSettings; quiet: QuietHours; timezone: string | undefined; restartNews: boolean }
+interface Saved { digest: DigestSettings; quiet: QuietHours; timezone: string | undefined; restartNews: boolean; cardButtonAi: boolean }
 
 function savedFrom(res: AssistantSettingsResponse): Saved {
   const s = res.settings;
   // A server older than the switch sends none; the news is on unless switched off.
-  return { digest: s.digest, quiet: s.quiet_hours, timezone: s.timezone, restartNews: s.restart_news !== false };
+  return { digest: s.digest, quiet: s.quiet_hours, timezone: s.timezone, restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false };
 }
 
 /** The read-only line naming the zone the times are in. */
@@ -76,10 +78,11 @@ export function AssistantDigestQuietSection() {
 
   // A time is read in the zone it was saved in, so saving one sends this browser's zone; the
   // restart-news switch holds no time and leaves the saved zone alone.
-  const save = async (patch: { digest?: DigestSettings; quiet_hours?: QuietHours; restart_news?: boolean }) => {
+  const save = async (patch: { digest?: DigestSettings; quiet_hours?: QuietHours; restart_news?: boolean; card_button_ai?: boolean }) => {
     setSaving(true);
     try {
-      const res = await patchAssistantSettings(patch.restart_news === undefined ? { ...patch, timezone: browserTimeZone() } : patch);
+      const holdsTime = patch.digest !== undefined || patch.quiet_hours !== undefined;
+      const res = await patchAssistantSettings(holdsTime ? { ...patch, timezone: browserTimeZone() } : patch);
       setSaved(savedFrom(res));
     } catch (e) {
       toast.error("Could not save", { description: e instanceof Error ? e.message : String(e) });
@@ -111,6 +114,14 @@ export function AssistantDigestQuietSection() {
           <SettingLine label={RESTART_NEWS_LABEL} note={RESTART_NEWS_HINT}>
             <Switch aria-label={RESTART_NEWS_LABEL} checked={saved.restartNews} disabled={saving}
               onCheckedChange={(restart_news) => void save({ restart_news })} />
+          </SettingLine>
+        </SettingsCard>
+      </div>
+      <div className="pt-3" data-testid="assistant-card-button-ai">
+        <SettingsCard icon={TriangleAlert} title="Cards">
+          <SettingLine label={CARD_BUTTON_AI_LABEL} note={CARD_BUTTON_AI_HINT}>
+            <Switch aria-label={CARD_BUTTON_AI_LABEL} checked={saved.cardButtonAi} disabled={saving}
+              onCheckedChange={(card_button_ai) => void save({ card_button_ai })} />
           </SettingLine>
         </SettingsCard>
       </div>

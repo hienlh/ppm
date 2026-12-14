@@ -44,14 +44,25 @@ export const restoreAssistantCard = (id: string) =>
   api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/restore`);
 
 /** The user's OK on a needs-decision card, for the exact draft it showed (its hash), or none. */
-export const okAssistantCard = (id: string, draftSha256: string | null) =>
+/**
+ * How a press is made: `rev`, the card's version the button was drawn for (a press on an older one
+ * is refused), and `confirmed`, the second press on a button that cannot be undone.
+ */
+export interface PressOptions { rev?: number; confirmed?: boolean }
+
+const pressExtras = (opts: PressOptions) => ({
+  ...(opts.rev !== undefined ? { rev: opts.rev } : {}),
+  ...(opts.confirmed ? { confirmed: true } : {}),
+});
+
+export const okAssistantCard = (id: string, draftSha256: string | null, opts: PressOptions = {}) =>
   api.post<{ card: AssistantCard; to: "manager" | "assistant"; projectName?: string }>(
-    `/api/assistant/cards/${encodeURIComponent(id)}/ok`, { draftSha256, deviceId: getDeviceId(), clientId: getChatClientId() });
+    `/api/assistant/cards/${encodeURIComponent(id)}/ok`, { draftSha256, ...pressExtras(opts), deviceId: getDeviceId(), clientId: getChatClientId() });
 
 /** The user's press on one of a card's choices, named by its id; the server reads the label from the card. */
-export const chooseAssistantCardOption = (id: string, optionId: string) =>
+export const chooseAssistantCardOption = (id: string, optionId: string, opts: PressOptions = {}) =>
   api.post<{ card: AssistantCard; to: "manager" | "assistant"; projectName?: string }>(
-    `/api/assistant/cards/${encodeURIComponent(id)}/choose`, { optionId, deviceId: getDeviceId(), clientId: getChatClientId() });
+    `/api/assistant/cards/${encodeURIComponent(id)}/choose`, { optionId, ...pressExtras(opts), deviceId: getDeviceId(), clientId: getChatClientId() });
 
 /**
  * The user's own words to a card's manager chat; `force` after the user confirmed a stale card

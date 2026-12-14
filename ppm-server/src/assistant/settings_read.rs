@@ -530,6 +530,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let rule_changes_need_approval = read_switch(raw, "rule_changes_need_approval", true, &mut errors);
     let auto_readonly = read_switch(raw, "auto_readonly_commands", true, &mut errors);
     let act_on_own = read_switch(raw, "act_on_own", false, &mut errors);
+    let card_button_ai = read_switch(raw, "card_button_ai", true, &mut errors);
 
     let timezone = read_time_zone(raw.get("timezone"), &mut errors);
     let permission_mode = match raw.get("permission_mode") {
@@ -561,6 +562,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
         "quiet_hours": quiet_hours, "digest": digest, "restart_news": restart_news, "waiting_task_reminders": waiting_task_reminders,
         "rule_changes_need_approval": rule_changes_need_approval, "auto_readonly_commands": auto_readonly,
         "act_on_own": act_on_own, "db_write_connections": db_write, "report_file_dirs": report_dirs,
+        "card_button_ai": card_button_ai,
     });
     if let Some(v) = raw.get("main_session") {
         value["main_session"] = read_main_session(v);

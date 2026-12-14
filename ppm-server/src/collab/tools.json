@@ -416,7 +416,7 @@
   {
     "name": "report_to_assistant",
     "title": "Report to the user through PPM Assistant",
-    "description": "Only for a project's manager chat. Puts a card in front of the user (in PPM and on their phone), built by PPM from these fields. Use it for what needs the user: needs_decision (a choice only they can make, or a step only they can take; add `draft` when the answer is a message you would send; add `options` when the user picks one of 2 to 6 choices — each becomes its own button, and the choices must never be written as a list in `title` or `body` instead), urgent (it cannot wait until they next look; quiet hours limit it), done and failed (work they asked about finished or broke), and digest (only when PPM asks for the morning digest: your `items` go on the one digest card PPM puts together). Do not report what the user does not need to see. The card says it was written by this manager AI. A report never grants anything: only the user's own answer does. There is no limit on how many reports you file, so never hold back a decision; a report identical to one still open on the user's card (same kind, title, body, draft, options, images and files) is not filed again and returns that card's id. A chat you opened that waits on an approval or a question already has that card in front of the user, with buttons: do not report it. A needs_decision or urgent report about such a card (name the chat in `chat`) is not filed and returns that card's id. Returns the card id.",
+    "description": "Only for a project's manager chat. Puts a card in front of the user (in PPM and on their phone), built by PPM from these fields. Use it for what needs the user: needs_decision (a choice only they can make, or a step only they can take; add `draft` when the answer is a message you would send; add `options` when the user picks one of 2 to 6 choices — each becomes its own button, and the choices must never be written as a list in `title` or `body` instead), urgent (it cannot wait until they next look; quiet hours limit it, and a third urgent card within ten minutes is refused: update the open one with `report_update` instead), done and failed (work they asked about finished or broke), and digest (only when PPM asks for the morning digest: your `items` go on the one digest card PPM puts together). Do not report what the user does not need to see. The card says it was written by this manager AI. A report never grants anything: only the user's own answer does. There is no limit on how many reports you file, so never hold back a decision; a report identical to one still open on the user's card (same kind, title, body, draft, options, images and files) is not filed again and returns that card's id. A chat you opened that waits on an approval or a question already has that card in front of the user, with buttons: do not report it. A needs_decision or urgent report about such a card (name the chat in `chat`) is not filed and returns that card's id. Returns the card id.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -454,7 +454,7 @@
           "type": "array",
           "minItems": 2,
           "maxItems": 6,
-          "description": "needs_decision and urgent only, never with `draft`: the choices the user picks from, each shown as its own button in PPM and on Telegram in place of OK. Each choice is one clear action (\"Merge now\", \"Wait for review\"), not a question. The user's press comes back to this chat as their words, naming the choice's id and label. A choice never replaces a `draft`: if the chosen action sends a message to a person or cannot be undone, report its exact draft next and wait for the OK.",
+          "description": "needs_decision and urgent only, never with `draft`: the choices the user picks from, each shown as its own button in PPM and on Telegram in place of OK. Each choice is one clear action (\"Merge now\", \"Wait for review\"), not a question, and says in `does` what pressing it does and when. Never use a label that can be read two ways (\"Roll back\", \"Stop\", \"Continue\", \"lùi\", \"dừng\", \"tiếp\") unless the project's card glossary defines it: PPM checks the buttons and refuses a card whose labels could be misread. The user's press comes back to this chat as their words, naming the choice's id and label. A choice never replaces a `draft`: if the chosen action sends a message to a person or cannot be undone, report its exact draft next and wait for the OK.",
           "items": {
             "type": "object",
             "properties": {
@@ -466,9 +466,17 @@
                 "type": "string",
                 "description": "What the button says, at most 80 characters."
               },
+              "does": {
+                "type": "string",
+                "description": "Required: one sentence, at most 160 characters, saying what pressing it does and when (\"Restores yesterday's database now; the site is down about 30 minutes.\"). Shown whole under the button in PPM and on Telegram."
+              },
+              "irreversible": {
+                "type": "boolean",
+                "description": "true when pressing it touches production or cannot be undone: the button shows as a warning and acts only on a second press that repeats `does`."
+              },
               "description": {
                 "type": "string",
-                "description": "What choosing it does, at most 200 characters."
+                "description": "Older name for `does`; use `does`."
               }
             },
             "required": [
@@ -477,6 +485,14 @@
             ],
             "additionalProperties": false
           }
+        },
+        "does": {
+          "type": "string",
+          "description": "needs_decision and urgent with no `options`: what the user's OK does and when, one sentence of at most 160 characters (\"Deletes the old bucket now; it cannot be restored.\"). Required unless the card has a `draft` (OK then sends it)."
+        },
+        "irreversible": {
+          "type": "boolean",
+          "description": "needs_decision and urgent with no `options`: true when the OK touches production or cannot be undone. The OK then shows as a warning and acts only on a second press that repeats `does`."
         },
         "items": {
           "type": "array",
@@ -567,6 +583,86 @@
     }
   },
   {
+    "name": "report_update",
+    "title": "Update a card you sent the user",
+    "description": "Only for a project's manager chat. Rewrites one of your needs_decision or urgent cards still waiting on the user, instead of filing another card about the same matter (a new status during an incident, a corrected choice, a new deadline). Name only what changes: `title`, `body`, `options` (the whole new list) or the OK's `does` and `irreversible`; the rest of the card stays. The card keeps its id; its old buttons stop working, so a press can only land on the version the user sees; PPM rings once and, on Telegram, edits the card in place with one short line under it giving your `reason`. The same rules as report_to_assistant apply (every button says what it does; PPM checks the labels). A card the user already answered is not updated: file a new report.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "card": {
+          "type": "string",
+          "description": "The id of your open card (the whole id, or its first 8 characters)."
+        },
+        "reason": {
+          "type": "string",
+          "description": "What changed, in a few words the user reads under the card (at most 200 characters), e.g. \"19:10: restore ready, waiting on you\"."
+        },
+        "title": {
+          "type": "string",
+          "description": "The new title, at most 120 characters."
+        },
+        "body": {
+          "type": "string",
+          "description": "The new body, at most 2000 characters, in Markdown."
+        },
+        "options": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 6,
+          "description": "The whole new list of choices (2 to 6), each with `id`, `label`, `does` and optional `irreversible`, as in report_to_assistant.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Your short name for it: lower-case letters, digits, `-`, `_`; at most 32."
+              },
+              "label": {
+                "type": "string",
+                "description": "What the button says, at most 80 characters."
+              },
+              "does": {
+                "type": "string",
+                "description": "Required: one sentence, at most 160 characters, saying what pressing it does and when (\"Restores yesterday's database now; the site is down about 30 minutes.\"). Shown whole under the button in PPM and on Telegram."
+              },
+              "irreversible": {
+                "type": "boolean",
+                "description": "true when pressing it touches production or cannot be undone: the button shows as a warning and acts only on a second press that repeats `does`."
+              },
+              "description": {
+                "type": "string",
+                "description": "Older name for `does`; use `does`."
+              }
+            },
+            "required": [
+              "id",
+              "label"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "does": {
+          "type": "string",
+          "description": "A card with no options: the new sentence saying what its OK does and when."
+        },
+        "irreversible": {
+          "type": "boolean",
+          "description": "A card with no options: whether its OK cannot be undone."
+        }
+      },
+      "required": [
+        "card",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "open_for_user",
     "title": "Open a chat or file for the user",
     "description": "Only for a project's manager chat. Opens one thing for the user, on the screen they last answered you or wrote to you from: a chat of this project (`chat`, its session id) or a file inside this project (`file`, a path relative to the project or absolute inside it). Use it when the user asks you to open, show or bring up a chat or a file (\"mở chat đang làm cái này\", \"open that file\"). If they answered from Telegram, they get a link there instead. It cannot open URLs, terminals, folders or anything of another project, and it does not read the screen. Answers `opened`, `link_sent`, or `no-device` when the user has not answered you from any device in the last 15 minutes (then tell them where it is instead). At most 6 a minute.",
@@ -604,7 +700,9 @@
       "properties": {
         "items": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "minItems": 1,
           "maxItems": 20,
           "description": "Item ids (or exact names) from vault_list, all of one tier."
@@ -615,7 +713,10 @@
           "description": "Why you need them, shown to the user on the card."
         }
       },
-      "required": ["items", "purpose"],
+      "required": [
+        "items",
+        "purpose"
+      ],
       "additionalProperties": false
     }
   },
@@ -625,12 +726,37 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "name": { "type": "string", "maxLength": 120 },
-        "kind": { "type": "string", "enum": ["ni_number", "address", "passport", "other"] },
-        "tier": { "type": "string", "enum": ["public", "secure", "sealed"], "description": "Your suggestion; the user decides." },
-        "value": { "type": "string", "maxLength": 8000 }
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "ni_number",
+            "address",
+            "passport",
+            "other"
+          ]
+        },
+        "tier": {
+          "type": "string",
+          "enum": [
+            "public",
+            "secure",
+            "sealed"
+          ],
+          "description": "Your suggestion; the user decides."
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 8000
+        }
       },
-      "required": ["name", "kind"],
+      "required": [
+        "name",
+        "kind"
+      ],
       "additionalProperties": false
     }
   },
@@ -640,16 +766,60 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name. Leave out for your own project; the PPM Assistant may leave it out to list every project with Tasks on." },
-        "status_group": { "type": "string", "enum": ["not_started", "active", "waiting", "closed"], "description": "Only tasks whose status is in this group." },
-        "type": { "type": "string", "description": "Only tasks of this type." },
-        "person": { "type": "string", "description": "Only tasks assigned to or waiting on this member (name or id, or `me` for the user who owns PPM (never their name: they are not a member))." },
-        "tag": { "type": "string", "description": "Only tasks with this tag." },
-        "urgency": { "type": "string", "enum": ["now", "today", "week", "later"], "description": "Only tasks at this effective urgency." },
-        "query": { "type": "string", "maxLength": 200, "description": "Text to find in title, why, next step and notes." },
-        "include_closed": { "type": "boolean" },
-        "include_snoozed": { "type": "boolean", "description": "Also list tasks the user snoozed (hidden until a day or a link change)." },
-        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "At most this many (default 30)." }
+        "project": {
+          "type": "string",
+          "description": "The project's name. Leave out for your own project; the PPM Assistant may leave it out to list every project with Tasks on."
+        },
+        "status_group": {
+          "type": "string",
+          "enum": [
+            "not_started",
+            "active",
+            "waiting",
+            "closed"
+          ],
+          "description": "Only tasks whose status is in this group."
+        },
+        "type": {
+          "type": "string",
+          "description": "Only tasks of this type."
+        },
+        "person": {
+          "type": "string",
+          "description": "Only tasks assigned to or waiting on this member (name or id, or `me` for the user who owns PPM (never their name: they are not a member))."
+        },
+        "tag": {
+          "type": "string",
+          "description": "Only tasks with this tag."
+        },
+        "urgency": {
+          "type": "string",
+          "enum": [
+            "now",
+            "today",
+            "week",
+            "later"
+          ],
+          "description": "Only tasks at this effective urgency."
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Text to find in title, why, next step and notes."
+        },
+        "include_closed": {
+          "type": "boolean"
+        },
+        "include_snoozed": {
+          "type": "boolean",
+          "description": "Also list tasks the user snoozed (hidden until a day or a link change)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "At most this many (default 30)."
+        }
       },
       "additionalProperties": false
     }
@@ -660,10 +830,18 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." },
-        "task": { "type": "string", "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id." }
+        "project": {
+          "type": "string",
+          "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it."
+        },
+        "task": {
+          "type": "string",
+          "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id."
+        }
       },
-      "required": ["task"],
+      "required": [
+        "task"
+      ],
       "additionalProperties": false
     }
   },
@@ -673,7 +851,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." }
+        "project": {
+          "type": "string",
+          "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it."
+        }
       },
       "additionalProperties": false
     }
@@ -684,18 +865,83 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." },
-        "title": { "type": "string", "maxLength": 200, "description": "Short title." },
-        "type": { "type": "string", "description": "task, decision or reply." },
-        "status": { "type": "string", "description": "A status name or id of the project (see ppm_task_project)." },
-        "urgency": { "type": "string", "enum": ["now", "today", "week", "later"], "description": "now, today, week or later. A due date raises it automatically." },
-        "importance": { "type": "string", "enum": ["must", "should", "nice"] },
-        "why": { "type": ["string", "null"], "maxLength": 2000, "description": "Why it matters." },
-        "next_step": { "type": ["string", "null"], "maxLength": 2000, "description": "The very next concrete step." },
-        "notes": { "type": ["string", "null"], "maxLength": 16000, "description": "Longer notes." },
-        "due_date": { "type": ["string", "null"], "description": "YYYY-MM-DD, or null to clear." },
-        "due_at": { "type": ["string", "null"], "description": "A due time, YYYY-MM-DDTHH:MM in `timezone`, or null to clear. PPM wakes the chat working on the task (else the manager chat) at that time with a one-off schedule bound to the task, and sets due_date to its day. Use it, or `milestones`, whenever you tell the user something will happen at a time." },
-        "timezone": { "type": "string", "description": "IANA time zone (Europe/London) for due_at and milestones without their own. Default: the PPM host's zone." },
+        "project": {
+          "type": "string",
+          "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Short title."
+        },
+        "type": {
+          "type": "string",
+          "description": "task, decision or reply."
+        },
+        "status": {
+          "type": "string",
+          "description": "A status name or id of the project (see ppm_task_project)."
+        },
+        "urgency": {
+          "type": "string",
+          "enum": [
+            "now",
+            "today",
+            "week",
+            "later"
+          ],
+          "description": "now, today, week or later. A due date raises it automatically."
+        },
+        "importance": {
+          "type": "string",
+          "enum": [
+            "must",
+            "should",
+            "nice"
+          ]
+        },
+        "why": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 2000,
+          "description": "Why it matters."
+        },
+        "next_step": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 2000,
+          "description": "The very next concrete step."
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 16000,
+          "description": "Longer notes."
+        },
+        "due_date": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "YYYY-MM-DD, or null to clear."
+        },
+        "due_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A due time, YYYY-MM-DDTHH:MM in `timezone`, or null to clear. PPM wakes the chat working on the task (else the manager chat) at that time with a one-off schedule bound to the task, and sets due_date to its day. Use it, or `milestones`, whenever you tell the user something will happen at a time."
+        },
+        "timezone": {
+          "type": "string",
+          "description": "IANA time zone (Europe/London) for due_at and milestones without their own. Default: the PPM host's zone."
+        },
         "milestones": {
           "type": "array",
           "maxItems": 10,
@@ -703,33 +949,118 @@
           "items": {
             "type": "object",
             "properties": {
-              "label": { "type": "string", "maxLength": 80, "description": "What happens then (\"16:00 go/no-go\", \"F0b\")." },
-              "at": { "type": "string", "description": "YYYY-MM-DDTHH:MM in its timezone." },
-              "timezone": { "type": "string", "description": "IANA time zone; default the call's `timezone`." }
+              "label": {
+                "type": "string",
+                "maxLength": 80,
+                "description": "What happens then (\"16:00 go/no-go\", \"F0b\")."
+              },
+              "at": {
+                "type": "string",
+                "description": "YYYY-MM-DDTHH:MM in its timezone."
+              },
+              "timezone": {
+                "type": "string",
+                "description": "IANA time zone; default the call's `timezone`."
+              }
             },
-            "required": ["label", "at"],
+            "required": [
+              "label",
+              "at"
+            ],
             "additionalProperties": false
           }
         },
-        "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 20 },
-        "assignee": { "type": ["string", "null"], "description": "A member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null." },
-        "waiting_on": { "type": ["string", "null"], "description": "Who the task waits on: a member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null. A person, never a chat: the chat doing the work is working_session." },
-        "parent": { "type": ["string", "null"], "description": "The parent task (`project/123`, `#123` or id), or null." },
-        "working_session": { "type": ["string", "null"], "description": "The chat doing the task: `self` (this chat), a PPM chat id of the same project, or null (the manager does it)." },
-        "fields": { "type": "object", "additionalProperties": { "type": ["string", "number", "null"] }, "description": "Custom field values by key; null removes a key. Keys the project has not declared are kept as they are." },
-        "snoozed_until": { "type": ["string", "null"], "description": "Snooze: hide the task from the daily lists (and from stalled checks of its chat) until this day, YYYY-MM-DD after today; it keeps its status and comes back by itself on that day. null brings it back now. Not for closed tasks." },
-        "snooze_until_change": { "type": "boolean", "description": "Snooze until one of the task's Jira or PR links changes (Jira status, PR state or review). Needs such a link. With snoozed_until too, whichever comes first brings it back. false stops it." },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "maxItems": 20
+        },
+        "assignee": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null."
+        },
+        "waiting_on": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Who the task waits on: a member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null. A person, never a chat: the chat doing the work is working_session."
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The parent task (`project/123`, `#123` or id), or null."
+        },
+        "working_session": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The chat doing the task: `self` (this chat), a PPM chat id of the same project, or null (the manager does it)."
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          "description": "Custom field values by key; null removes a key. Keys the project has not declared are kept as they are."
+        },
+        "snoozed_until": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Snooze: hide the task from the daily lists (and from stalled checks of its chat) until this day, YYYY-MM-DD after today; it keeps its status and comes back by itself on that day. null brings it back now. Not for closed tasks."
+        },
+        "snooze_until_change": {
+          "type": "boolean",
+          "description": "Snooze until one of the task's Jira or PR links changes (Jira status, PR state or review). Needs such a link. With snoozed_until too, whichever comes first brings it back. false stops it."
+        },
         "links": {
           "type": "array",
           "maxItems": 50,
           "items": {
             "type": "object",
             "properties": {
-              "kind": { "type": "string", "enum": ["jira", "pr", "session", "url"] },
-              "ref": { "type": "string", "maxLength": 500, "description": "A Jira key, a PR as owner/repo#n or its GitHub URL, a PPM chat id, or a URL." },
-              "label": { "type": ["string", "null"], "maxLength": 200, "description": "Optional label." }
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "jira",
+                  "pr",
+                  "session",
+                  "url"
+                ]
+              },
+              "ref": {
+                "type": "string",
+                "maxLength": 500,
+                "description": "A Jira key, a PR as owner/repo#n or its GitHub URL, a PPM chat id, or a URL."
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 200,
+                "description": "Optional label."
+              }
             },
-            "required": ["kind", "ref"],
+            "required": [
+              "kind",
+              "ref"
+            ],
             "additionalProperties": false
           }
         },
@@ -737,15 +1068,38 @@
           "type": "object",
           "description": "Makes the task a decision the user picks an option of in PPM.",
           "properties": {
-            "question": { "type": ["string", "null"], "maxLength": 300, "description": "The question." },
-            "options": { "type": "array", "items": { "type": "string", "maxLength": 300 }, "minItems": 2, "maxItems": 10 }
+            "question": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 300,
+              "description": "The question."
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 300
+              },
+              "minItems": 2,
+              "maxItems": 10
+            }
           },
-          "required": ["options"],
+          "required": [
+            "options"
+          ],
           "additionalProperties": false
         },
-        "reason": { "type": "string", "maxLength": 500, "description": "Why you make this change, in a few words. Shown to the user in the task's history." }
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why you make this change, in a few words. Shown to the user in the task's history."
+        }
       },
-      "required": ["title"],
+      "required": [
+        "title"
+      ],
       "additionalProperties": false
     }
   },
@@ -755,21 +1109,97 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." },
-        "task": { "type": "string", "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id." },
-        "revision": { "type": "integer", "minimum": 0, "description": "The task's revision as you last read it (ppm_task_get or ppm_task_list). A stale revision is refused and nothing is written." },
-        "reason": { "type": "string", "maxLength": 500, "description": "Why you make this change, in a few words. Shown to the user in the task's history." },
-        "title": { "type": "string", "maxLength": 200, "description": "Short title." },
-        "type": { "type": "string", "description": "task, decision or reply." },
-        "status": { "type": "string", "description": "A status name or id of the project (see ppm_task_project)." },
-        "urgency": { "type": "string", "enum": ["now", "today", "week", "later"], "description": "now, today, week or later. A due date raises it automatically." },
-        "importance": { "type": "string", "enum": ["must", "should", "nice"] },
-        "why": { "type": ["string", "null"], "maxLength": 2000, "description": "Why it matters." },
-        "next_step": { "type": ["string", "null"], "maxLength": 2000, "description": "The very next concrete step." },
-        "notes": { "type": ["string", "null"], "maxLength": 16000, "description": "Longer notes." },
-        "due_date": { "type": ["string", "null"], "description": "YYYY-MM-DD, or null to clear." },
-        "due_at": { "type": ["string", "null"], "description": "A due time, YYYY-MM-DDTHH:MM in `timezone`, or null to clear. PPM wakes the chat working on the task (else the manager chat) at that time with a one-off schedule bound to the task, and sets due_date to its day. Use it, or `milestones`, whenever you tell the user something will happen at a time." },
-        "timezone": { "type": "string", "description": "IANA time zone (Europe/London) for due_at and milestones without their own. Default: the PPM host's zone." },
+        "project": {
+          "type": "string",
+          "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it."
+        },
+        "task": {
+          "type": "string",
+          "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id."
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The task's revision as you last read it (ppm_task_get or ppm_task_list). A stale revision is refused and nothing is written."
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why you make this change, in a few words. Shown to the user in the task's history."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Short title."
+        },
+        "type": {
+          "type": "string",
+          "description": "task, decision or reply."
+        },
+        "status": {
+          "type": "string",
+          "description": "A status name or id of the project (see ppm_task_project)."
+        },
+        "urgency": {
+          "type": "string",
+          "enum": [
+            "now",
+            "today",
+            "week",
+            "later"
+          ],
+          "description": "now, today, week or later. A due date raises it automatically."
+        },
+        "importance": {
+          "type": "string",
+          "enum": [
+            "must",
+            "should",
+            "nice"
+          ]
+        },
+        "why": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 2000,
+          "description": "Why it matters."
+        },
+        "next_step": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 2000,
+          "description": "The very next concrete step."
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 16000,
+          "description": "Longer notes."
+        },
+        "due_date": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "YYYY-MM-DD, or null to clear."
+        },
+        "due_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A due time, YYYY-MM-DDTHH:MM in `timezone`, or null to clear. PPM wakes the chat working on the task (else the manager chat) at that time with a one-off schedule bound to the task, and sets due_date to its day. Use it, or `milestones`, whenever you tell the user something will happen at a time."
+        },
+        "timezone": {
+          "type": "string",
+          "description": "IANA time zone (Europe/London) for due_at and milestones without their own. Default: the PPM host's zone."
+        },
         "milestones": {
           "type": "array",
           "maxItems": 10,
@@ -777,45 +1207,151 @@
           "items": {
             "type": "object",
             "properties": {
-              "label": { "type": "string", "maxLength": 80, "description": "What happens then (\"16:00 go/no-go\", \"F0b\")." },
-              "at": { "type": "string", "description": "YYYY-MM-DDTHH:MM in its timezone." },
-              "timezone": { "type": "string", "description": "IANA time zone; default the call's `timezone`." }
+              "label": {
+                "type": "string",
+                "maxLength": 80,
+                "description": "What happens then (\"16:00 go/no-go\", \"F0b\")."
+              },
+              "at": {
+                "type": "string",
+                "description": "YYYY-MM-DDTHH:MM in its timezone."
+              },
+              "timezone": {
+                "type": "string",
+                "description": "IANA time zone; default the call's `timezone`."
+              }
             },
-            "required": ["label", "at"],
+            "required": [
+              "label",
+              "at"
+            ],
             "additionalProperties": false
           }
         },
-        "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 20 },
-        "assignee": { "type": ["string", "null"], "description": "A member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null." },
-        "waiting_on": { "type": ["string", "null"], "description": "Who the task waits on: a member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null. A person, never a chat: the chat doing the work is working_session." },
-        "parent": { "type": ["string", "null"], "description": "The parent task (`project/123`, `#123` or id), or null." },
-        "working_session": { "type": ["string", "null"], "description": "The chat doing the task: `self` (this chat), a PPM chat id of the same project, or null (the manager does it)." },
-        "fields": { "type": "object", "additionalProperties": { "type": ["string", "number", "null"] }, "description": "Custom field values by key; null removes a key. Keys the project has not declared are kept as they are." },
-        "snoozed_until": { "type": ["string", "null"], "description": "Snooze: hide the task from the daily lists (and from stalled checks of its chat) until this day, YYYY-MM-DD after today; it keeps its status and comes back by itself on that day. null brings it back now. Not for closed tasks." },
-        "snooze_until_change": { "type": "boolean", "description": "Snooze until one of the task's Jira or PR links changes (Jira status, PR state or review). Needs such a link. With snoozed_until too, whichever comes first brings it back. false stops it." },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "maxItems": 20
+        },
+        "assignee": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null."
+        },
+        "waiting_on": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Who the task waits on: a member's name or id, `me` for the user who owns PPM (never their name: they are not a member), or null. A person, never a chat: the chat doing the work is working_session."
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The parent task (`project/123`, `#123` or id), or null."
+        },
+        "working_session": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The chat doing the task: `self` (this chat), a PPM chat id of the same project, or null (the manager does it)."
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "null"
+            ]
+          },
+          "description": "Custom field values by key; null removes a key. Keys the project has not declared are kept as they are."
+        },
+        "snoozed_until": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Snooze: hide the task from the daily lists (and from stalled checks of its chat) until this day, YYYY-MM-DD after today; it keeps its status and comes back by itself on that day. null brings it back now. Not for closed tasks."
+        },
+        "snooze_until_change": {
+          "type": "boolean",
+          "description": "Snooze until one of the task's Jira or PR links changes (Jira status, PR state or review). Needs such a link. With snoozed_until too, whichever comes first brings it back. false stops it."
+        },
         "add_links": {
           "type": "array",
           "maxItems": 50,
           "items": {
             "type": "object",
             "properties": {
-              "kind": { "type": "string", "enum": ["jira", "pr", "session", "url"] },
-              "ref": { "type": "string", "maxLength": 500, "description": "A Jira key, a PR as owner/repo#n or its GitHub URL, a PPM chat id, or a URL." },
-              "label": { "type": ["string", "null"], "maxLength": 200, "description": "Optional label." }
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "jira",
+                  "pr",
+                  "session",
+                  "url"
+                ]
+              },
+              "ref": {
+                "type": "string",
+                "maxLength": 500,
+                "description": "A Jira key, a PR as owner/repo#n or its GitHub URL, a PPM chat id, or a URL."
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 200,
+                "description": "Optional label."
+              }
             },
-            "required": ["kind", "ref"],
+            "required": [
+              "kind",
+              "ref"
+            ],
             "additionalProperties": false
           }
         },
         "remove_links": {
           "type": "array",
           "maxItems": 50,
-          "items": { "type": "string", "description": "A link's ref (as ppm_task_get shows it)." }
+          "items": {
+            "type": "string",
+            "description": "A link's ref (as ppm_task_get shows it)."
+          }
         },
-        "result": { "type": ["string", "null"], "maxLength": 4000, "description": "What came of the task, or null to clear it." },
-        "propose_close": { "type": "string", "enum": ["done", "dropped"], "description": "For a chat that is not the manager chat: ask for the task to be closed as done or dropped, saying why in `reason`. The task stays open; the manager chat closes it after checking. Record the `result` first (in the same call is fine)." }
+        "result": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 4000,
+          "description": "What came of the task, or null to clear it."
+        },
+        "propose_close": {
+          "type": "string",
+          "enum": [
+            "done",
+            "dropped"
+          ],
+          "description": "For a chat that is not the manager chat: ask for the task to be closed as done or dropped, saying why in `reason`. The task stays open; the manager chat closes it after checking. Record the `result` first (in the same call is fine)."
+        }
       },
-      "required": ["task", "revision", "reason"],
+      "required": [
+        "task",
+        "revision",
+        "reason"
+      ],
       "additionalProperties": false
     }
   },
@@ -825,14 +1361,41 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." },
-        "task": { "type": "string", "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id." },
-        "revision": { "type": "integer", "minimum": 0, "description": "The task's revision as you last read it (ppm_task_get or ppm_task_list). A stale revision is refused and nothing is written." },
-        "reason": { "type": "string", "maxLength": 500, "description": "Why you make this change, in a few words. Shown to the user in the task's history." },
-        "as": { "type": "string", "enum": ["done", "dropped"] },
-        "status": { "type": "string", "description": "A closed status of the project, by name or id, instead of `as`." }
+        "project": {
+          "type": "string",
+          "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it."
+        },
+        "task": {
+          "type": "string",
+          "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id."
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The task's revision as you last read it (ppm_task_get or ppm_task_list). A stale revision is refused and nothing is written."
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why you make this change, in a few words. Shown to the user in the task's history."
+        },
+        "as": {
+          "type": "string",
+          "enum": [
+            "done",
+            "dropped"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "description": "A closed status of the project, by name or id, instead of `as`."
+        }
       },
-      "required": ["task", "revision", "reason"],
+      "required": [
+        "task",
+        "revision",
+        "reason"
+      ],
       "additionalProperties": false
     }
   },
@@ -842,14 +1405,38 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." },
-        "task": { "type": "string", "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id." },
-        "revision": { "type": "integer", "minimum": 0, "description": "The task's revision as you last read it (ppm_task_get or ppm_task_list). A stale revision is refused and nothing is written." },
-        "reason": { "type": "string", "maxLength": 500, "description": "Why you make this change, in a few words. Shown to the user in the task's history." },
-        "before": { "type": "string", "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id." },
-        "after": { "type": "string", "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id." }
+        "project": {
+          "type": "string",
+          "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it."
+        },
+        "task": {
+          "type": "string",
+          "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id."
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The task's revision as you last read it (ppm_task_get or ppm_task_list). A stale revision is refused and nothing is written."
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why you make this change, in a few words. Shown to the user in the task's history."
+        },
+        "before": {
+          "type": "string",
+          "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id."
+        },
+        "after": {
+          "type": "string",
+          "description": "The task: `project/123`, `#123` or `123` within the project, or the task's id."
+        }
       },
-      "required": ["task", "revision", "reason"],
+      "required": [
+        "task",
+        "revision",
+        "reason"
+      ],
       "additionalProperties": false
     }
   },
@@ -859,11 +1446,23 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." },
-        "history_id": { "type": "integer", "minimum": 1 },
-        "reason": { "type": "string", "maxLength": 500, "description": "Why you make this change, in a few words. Shown to the user in the task's history." }
+        "project": {
+          "type": "string",
+          "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it."
+        },
+        "history_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why you make this change, in a few words. Shown to the user in the task's history."
+        }
       },
-      "required": ["history_id"],
+      "required": [
+        "history_id"
+      ],
       "additionalProperties": false
     }
   },
@@ -873,20 +1472,51 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." },
-        "reason": { "type": "string", "maxLength": 500, "description": "Why you make this change, in a few words. Shown to the user in the task's history." },
+        "project": {
+          "type": "string",
+          "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it."
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Why you make this change, in a few words. Shown to the user in the task's history."
+        },
         "add_members": {
           "type": "array",
           "maxItems": 50,
           "items": {
             "type": "object",
             "properties": {
-              "name": { "type": "string", "maxLength": 100, "description": "" },
-              "jira_account_id": { "type": ["string", "null"], "description": "" },
-              "github_login": { "type": ["string", "null"], "description": "" },
-              "slack_user_id": { "type": ["string", "null"], "description": "" }
+              "name": {
+                "type": "string",
+                "maxLength": 100,
+                "description": ""
+              },
+              "jira_account_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": ""
+              },
+              "github_login": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": ""
+              },
+              "slack_user_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": ""
+              }
             },
-            "required": ["name"],
+            "required": [
+              "name"
+            ],
             "additionalProperties": false
           }
         },
@@ -896,14 +1526,43 @@
           "items": {
             "type": "object",
             "properties": {
-              "member": { "type": "string", "description": "The member's name or id." },
-              "name": { "type": "string", "maxLength": 100, "description": "" },
-              "jira_account_id": { "type": ["string", "null"], "description": "" },
-              "github_login": { "type": ["string", "null"], "description": "" },
-              "slack_user_id": { "type": ["string", "null"], "description": "" },
-              "archived": { "type": "boolean" }
+              "member": {
+                "type": "string",
+                "description": "The member's name or id."
+              },
+              "name": {
+                "type": "string",
+                "maxLength": 100,
+                "description": ""
+              },
+              "jira_account_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": ""
+              },
+              "github_login": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": ""
+              },
+              "slack_user_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": ""
+              },
+              "archived": {
+                "type": "boolean"
+              }
             },
-            "required": ["member"],
+            "required": [
+              "member"
+            ],
             "additionalProperties": false
           }
         },
@@ -913,11 +1572,32 @@
           "items": {
             "type": "object",
             "properties": {
-              "name": { "type": "string", "maxLength": 60, "description": "" },
-              "group": { "type": "string", "enum": ["not_started", "active", "waiting", "closed"] },
-              "closed_as": { "type": "string", "enum": ["done", "dropped"] }
+              "name": {
+                "type": "string",
+                "maxLength": 60,
+                "description": ""
+              },
+              "group": {
+                "type": "string",
+                "enum": [
+                  "not_started",
+                  "active",
+                  "waiting",
+                  "closed"
+                ]
+              },
+              "closed_as": {
+                "type": "string",
+                "enum": [
+                  "done",
+                  "dropped"
+                ]
+              }
             },
-            "required": ["name", "group"],
+            "required": [
+              "name",
+              "group"
+            ],
             "additionalProperties": false
           }
         },
@@ -927,13 +1607,39 @@
           "items": {
             "type": "object",
             "properties": {
-              "status": { "type": "string", "description": "The status's name or id." },
-              "name": { "type": "string", "maxLength": 60, "description": "" },
-              "group": { "type": "string", "enum": ["not_started", "active", "waiting", "closed"] },
-              "closed_as": { "type": "string", "enum": ["done", "dropped"] },
-              "position": { "type": "integer", "minimum": 0 }
+              "status": {
+                "type": "string",
+                "description": "The status's name or id."
+              },
+              "name": {
+                "type": "string",
+                "maxLength": 60,
+                "description": ""
+              },
+              "group": {
+                "type": "string",
+                "enum": [
+                  "not_started",
+                  "active",
+                  "waiting",
+                  "closed"
+                ]
+              },
+              "closed_as": {
+                "type": "string",
+                "enum": [
+                  "done",
+                  "dropped"
+                ]
+              },
+              "position": {
+                "type": "integer",
+                "minimum": 0
+              }
             },
-            "required": ["status"],
+            "required": [
+              "status"
+            ],
             "additionalProperties": false
           }
         },
@@ -943,18 +1649,47 @@
           "items": {
             "type": "object",
             "properties": {
-              "key": { "type": "string", "description": "Letters, digits, _ . -" },
-              "label": { "type": "string", "maxLength": 60, "description": "" },
-              "type": { "type": "string", "enum": ["text", "number", "select", "date", "link"] },
-              "options": { "type": "array", "items": { "type": "string" }, "maxItems": 50, "description": "The choices of a select field." }
+              "key": {
+                "type": "string",
+                "description": "Letters, digits, _ . -"
+              },
+              "label": {
+                "type": "string",
+                "maxLength": 60,
+                "description": ""
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "text",
+                  "number",
+                  "select",
+                  "date",
+                  "link"
+                ]
+              },
+              "options": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 50,
+                "description": "The choices of a select field."
+              }
             },
-            "required": ["key", "label", "type"],
+            "required": [
+              "key",
+              "label",
+              "type"
+            ],
             "additionalProperties": false
           }
         },
         "delete_fields": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "maxItems": 20,
           "description": "Field keys whose definition to remove; values tasks hold stay."
         },
@@ -974,9 +1709,14 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "project": { "type": "string", "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it." }
+        "project": {
+          "type": "string",
+          "description": "The project's name in PPM. A manager or ordinary chat may only name its own project (or leave it out); the PPM Assistant must name it."
+        }
       },
-      "required": ["project"],
+      "required": [
+        "project"
+      ],
       "additionalProperties": false
     }
   },
@@ -1013,11 +1753,20 @@
         },
         "phase": {
           "type": "string",
-          "enum": ["requirements", "design", "tasks", "drawing"]
+          "enum": [
+            "requirements",
+            "design",
+            "tasks",
+            "drawing"
+          ]
         },
         "decision": {
           "type": "string",
-          "enum": ["approve", "request_changes", "leave_to_user"]
+          "enum": [
+            "approve",
+            "request_changes",
+            "leave_to_user"
+          ]
         },
         "note": {
           "type": "string",
@@ -1030,7 +1779,12 @@
           "description": "Why, in a sentence: the user reads it in the history and the journal."
         }
       },
-      "required": ["slug", "phase", "decision", "reason"],
+      "required": [
+        "slug",
+        "phase",
+        "decision",
+        "reason"
+      ],
       "additionalProperties": false
     },
     "annotations": {
@@ -1056,7 +1810,10 @@
         },
         "action": {
           "type": "string",
-          "enum": ["run", "reset"]
+          "enum": [
+            "run",
+            "reset"
+          ]
         },
         "reason": {
           "type": "string",
@@ -1064,7 +1821,12 @@
           "description": "Why, in a sentence: the user reads it in the history and the journal."
         }
       },
-      "required": ["slug", "task", "action", "reason"],
+      "required": [
+        "slug",
+        "task",
+        "action",
+        "reason"
+      ],
       "additionalProperties": false
     },
     "annotations": {
@@ -1086,11 +1848,18 @@
         },
         "action": {
           "type": "string",
-          "enum": ["run_all", "stop", "check_suite"]
+          "enum": [
+            "run_all",
+            "stop",
+            "check_suite"
+          ]
         },
         "mode": {
           "type": "string",
-          "enum": ["chat", "sessions"]
+          "enum": [
+            "chat",
+            "sessions"
+          ]
         },
         "confirm": {
           "type": "boolean",
@@ -1102,7 +1871,11 @@
           "description": "Why, in a sentence: the user reads it in the history and the journal."
         }
       },
-      "required": ["slug", "action", "reason"],
+      "required": [
+        "slug",
+        "action",
+        "reason"
+      ],
       "additionalProperties": false
     },
     "annotations": {
@@ -1120,7 +1893,11 @@
       "properties": {
         "action": {
           "type": "string",
-          "enum": ["checks", "attach", "create"]
+          "enum": [
+            "checks",
+            "attach",
+            "create"
+          ]
         },
         "slug": {
           "type": "string",
@@ -1128,7 +1905,10 @@
         },
         "checks": {
           "type": "string",
-          "enum": ["standard", "thorough"]
+          "enum": [
+            "standard",
+            "thorough"
+          ]
         },
         "session_id": {
           "type": "string",
@@ -1141,11 +1921,18 @@
         },
         "kind": {
           "type": "string",
-          "enum": ["feature", "bugfix", "quick"]
+          "enum": [
+            "feature",
+            "bugfix",
+            "quick"
+          ]
         },
         "workflow": {
           "type": "string",
-          "enum": ["requirements-first", "design-first"]
+          "enum": [
+            "requirements-first",
+            "design-first"
+          ]
         },
         "reason": {
           "type": "string",
@@ -1153,7 +1940,10 @@
           "description": "Why, in a sentence: the user reads it in the history and the journal."
         }
       },
-      "required": ["action", "reason"],
+      "required": [
+        "action",
+        "reason"
+      ],
       "additionalProperties": false
     },
     "annotations": {
@@ -1171,7 +1961,12 @@
       "properties": {
         "scope": {
           "type": "string",
-          "enum": ["project", "dept", "reports", "self"],
+          "enum": [
+            "project",
+            "dept",
+            "reports",
+            "self"
+          ],
           "description": "Which of your layers. `global` is refused: only the user edits it."
         },
         "department": {
@@ -1188,11 +1983,18 @@
         },
         "mode": {
           "type": "string",
-          "enum": ["append", "replace"],
+          "enum": [
+            "append",
+            "replace"
+          ],
           "description": "`append` (default): add `text` after the layer's rules in force. `replace`: `text` is the whole new layer; lines it drops are deleted, so copy every line you mean to keep."
         }
       },
-      "required": ["scope", "text", "reason"],
+      "required": [
+        "scope",
+        "text",
+        "reason"
+      ],
       "additionalProperties": false
     },
     "annotations": {
@@ -1256,20 +2058,30 @@
           "description": "The new icon."
         },
         "superior": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "description": "The session id of the new superior; null to report to the project's manager (the PPM Assistant when it has none)."
         },
         "department": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "description": "The name of one of the project's departments; null to take the agent out of its department."
         },
         "archive": {
           "type": "boolean",
-          "enum": [true],
+          "enum": [
+            true
+          ],
           "description": "true to archive the agent: off the active team, its chat kept, those under it moved up to its superior. Give no other field with it."
         }
       },
-      "required": ["session"],
+      "required": [
+        "session"
+      ],
       "additionalProperties": false
     },
     "annotations": {
@@ -1411,7 +2223,9 @@
           "description": "What you will run once woken; PPM hands it back to you in the wake message (at most 500 characters)."
         }
       },
-      "required": ["free_gb"],
+      "required": [
+        "free_gb"
+      ],
       "additionalProperties": false
     }
   }

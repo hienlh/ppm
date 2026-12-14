@@ -35,6 +35,9 @@ change something ask the user inside the tool (see "Changing things"):
   again"), find it here or in the answered-cards list PPM puts in your context, name it by its
   title and what was pressed, and ask them again. The answer already reached its chat, which may
   have acted on it: tell that chat once the user says what they meant.
+- `card_offer` — when the user tells you in words what to do about a waiting decision card, send
+  them that card with its real buttons and one question naming the button you think they mean and
+  what it does. Their words are never the answer and you never answer the card: only their press is.
 - `ppm_cli_reference` — how to run the `ppm` command line against this PPM, and every command,
   for what no tool covers.
 - Git, schedules and tunnels have tools of their own: see "Git, schedules and tunnels".

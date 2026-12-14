@@ -10,13 +10,14 @@
  * instead. Either way the confirmation is `confirmAge`, which the server honours only while the
  * card still waits: a card someone answered meanwhile is refused, never answered twice.
  */
-import type { AssistantCard } from "../../../shared/assistant-cards";
+import { CONFIRM_IRREVERSIBLE, IRREVERSIBLE_QUESTION_PREFIX, type AssistantCard } from "../../../shared/assistant-cards";
 import type { DecisionAnswer, ReplyImage } from "./decision-set-model";
 import type { HeldVoice } from "../card-voice-reply";
 
 export interface DecisionSendApi {
-  ok(cardId: string, draftSha256: string | null): Promise<{ card: AssistantCard }>;
-  choose(cardId: string, optionId: string): Promise<{ card: AssistantCard }>;
+  /** `rev`: the card's version the answer was picked on. `confirmed`: the user confirmed a button that cannot be undone. */
+  ok(cardId: string, draftSha256: string | null, rev?: number, confirmed?: boolean): Promise<{ card: AssistantCard }>;
+  choose(cardId: string, optionId: string, rev?: number, confirmed?: boolean): Promise<{ card: AssistantCard }>;
   /** `confirmAge`: the user confirmed the card's age (it must still wait). `voice`: the words were spoken. */
   reply(cardId: string, text: string, confirmAge: boolean, images: readonly ReplyImage[], voice?: HeldVoice): Promise<{ card: AssistantCard }>;
   /** What a refused request said: the error, the question to ask, the card as it is now. */
@@ -34,12 +35,17 @@ export type SendOutcome =
   | { status: "failed"; message: string; card?: AssistantCard };
 
 const ELSEWHERE = "This card was already answered elsewhere.";
-const CHANGED = /not the one this OK was given for|not one of this card's choices|not shown in full/i;
+const CHANGED = /not the one this OK was given for|not one of this card's choices|not shown in full|updated after you saw it/i;
 
-function call(card: AssistantCard, answer: DecisionAnswer, api: DecisionSendApi, confirmAge: boolean): Promise<{ card: AssistantCard }> {
-  if (answer.kind === "ok") return api.ok(card.id, answer.draftSha256);
-  if (answer.kind === "choose") return api.choose(card.id, answer.optionId);
-  return api.reply(card.id, answer.text, confirmAge, answer.images, answer.voice);
+/**
+ * `confirm` is the user's yes to what the server asked: a day-old card's age for a reply, or a
+ * button that cannot be undone for an OK or a choice. Neither is ever given without the user.
+ */
+function call(card: AssistantCard, answer: DecisionAnswer, api: DecisionSendApi, confirm: boolean): Promise<{ card: AssistantCard }> {
+  const rev = card.payload.rev ?? 0;
+  if (answer.kind === "ok") return api.ok(card.id, answer.draftSha256, rev, confirm);
+  if (answer.kind === "choose") return api.choose(card.id, answer.optionId, rev, confirm);
+  return api.reply(card.id, answer.text, confirm, answer.images, answer.voice);
 }
 
 /** Sends one card's answer and says how it went. Never throws. */
@@ -52,6 +58,10 @@ export async function sendDecision(
     const refusal = api.refusal(e);
     const now = refusal.card;
     if (refusal.error === "already_answered") return { status: "elsewhere", message: refusal.question ?? ELSEWHERE, ...(now ? { card: now } : {}) };
+    // A button that cannot be undone: asked again with what it does; never confirmed for the user, not even by "Send all".
+    if (refusal.error === CONFIRM_IRREVERSIBLE) {
+      return { status: "confirm", question: refusal.question ?? IRREVERSIBLE_QUESTION_PREFIX, ...(now ? { card: now } : {}) };
+    }
     if (refusal.error === "confirm") {
       // The question is about the card's age only while it still waits; otherwise it was answered.
       if (now && now.status !== "open") return { status: "elsewhere", message: refusal.question ?? ELSEWHERE, card: now };

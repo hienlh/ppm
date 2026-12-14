@@ -9,7 +9,7 @@
  */
 import { STALE_REPLY_MS } from "../../../shared/assistant-limits";
 import { escapeHiddenCharacters } from "../../../shared/reveal-hidden-characters";
-import type { AssistantCard } from "../../../shared/assistant-cards";
+import { okDoes, okIrreversible, type AssistantCard } from "../../../shared/assistant-cards";
 import type { HeldVoice } from "../card-voice-reply";
 
 /** Most pictures one reply carries; the server refuses more. */
@@ -43,6 +43,8 @@ export interface DecisionTile {
   answer: Extract<DecisionAnswer, { kind: "ok" | "choose" }>;
   /** The OK names this draft hash. */
   draftSha256?: string;
+  /** Pressing it cannot be undone: it is sent only after the user confirms what it does. */
+  irreversible?: boolean;
 }
 
 export const isDecisionCard = (card: Pick<AssistantCard, "kind">): boolean =>
@@ -55,9 +57,10 @@ export const isDecisionCard = (card: Pick<AssistantCard, "kind">): boolean =>
  * over those would wipe a typed reply for nothing.
  */
 export function cardVersion(card: AssistantCard): string {
-  const options = (card.payload.options ?? []).map((o) => [o.id, o.label, o.description ?? ""]);
+  const options = (card.payload.options ?? []).map((o) => [o.id, o.label, o.description ?? "", o.irreversible === true]);
   const draft = card.payload.draft;
-  return JSON.stringify([card.title, card.body, draft ? [draft.sha256, draft.to] : null, options, card.okOffered === true]);
+  return JSON.stringify([card.title, card.body, draft ? [draft.sha256, draft.to] : null, options, card.okOffered === true,
+    card.payload.does ?? null, card.payload.irreversible === true, card.payload.rev ?? 0]);
 }
 
 /**
@@ -70,6 +73,7 @@ export function decisionTiles(card: AssistantCard): DecisionTile[] {
   if (options.length) {
     return options.map((o) => ({
       key: `choose:${o.id}`, label: o.label, description: o.description ?? "", answer: { kind: "choose", optionId: o.id },
+      ...(o.irreversible ? { irreversible: true } : {}),
     }));
   }
   const draft = card.payload.draft;
@@ -78,9 +82,13 @@ export function decisionTiles(card: AssistantCard): DecisionTile[] {
       key: "ok", label: "OK, send this draft",
       description: `Sends the draft above to ${escapeHiddenCharacters(draft.to)}, character for character.`,
       answer: { kind: "ok", draftSha256: draft.sha256 }, draftSha256: draft.sha256,
+      ...(okIrreversible(card.payload) ? { irreversible: true } : {}),
     }];
   }
-  return [{ key: "ok", label: "OK, go ahead", description: "Tells the manager to go ahead as the card describes.", answer: { kind: "ok", draftSha256: null } }];
+  return [{
+    key: "ok", label: "OK, go ahead", description: okDoes(card.payload) ?? "Tells the manager to go ahead as the card describes.",
+    answer: { kind: "ok", draftSha256: null }, ...(okIrreversible(card.payload) ? { irreversible: true } : {}),
+  }];
 }
 
 export function sameAnswer(a: DecisionAnswer | undefined, b: DecisionAnswer | undefined): boolean {

@@ -413,6 +413,9 @@ mod tests {
             ("tools-full-persona-user-mcp", with_all(full), true),
         ];
         assert_eq!(cases.len(), want.as_object().unwrap().len());
+        // Recorded from the pinned TypeScript; a deliberate change to the Assistant's instructions (its `card_offer` line,
+        // 14/12/2026) is written back with this switch (see instructions-golden/gen.ts) and reviewed as a diff of the
+        // instructions themselves.
         let record = std::env::var_os("RECORD_INSTRUCTION_GOLDEN").is_some();
         let mut recorded = serde_json::Map::new();
         for (name, settings, tools) in cases {

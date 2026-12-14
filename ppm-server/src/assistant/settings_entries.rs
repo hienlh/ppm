@@ -41,9 +41,9 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out. The rest — instructions,
 /// providers, MCP servers — must always be sent.
-const KEPT_WHEN_UNNAMED: [&str; 16] = [
+const KEPT_WHEN_UNNAMED: [&str; 17] = [
     "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
-    "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval",
+    "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai",
 ];
 
 fn row(db: &Connection, key: &str) -> Value {
@@ -363,6 +363,7 @@ fn assistant_rows() -> Vec<Entry> {
             |s| s["waiting_task_reminders"].clone(),
             |s, v| s["waiting_task_reminders"] = v.clone(),
         ),
+        assistant_row("card_button_ai", "Check card buttons with Claude Haiku", direct, BOOL(), |s| s["card_button_ai"].clone(), |s, v| s["card_button_ai"] = v.clone()),
         assistant_row("instructions", "Instructions", card, text(INSTRUCTIONS_MAX_CHARS), |s| s["instructions"].clone(), |s, v| s["instructions"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.name", "Persona → Name", card, Spec::Text { max_length: 32, multiline: false }, |s| s["persona"]["name"].clone(), |s, v| s["persona"]["name"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.soul", "Persona → Personality", card, text(2000), |s| s["persona"]["soul"].clone(), |s, v| s["persona"]["soul"] = v.clone()).reason(TRUSTED_TEXT),

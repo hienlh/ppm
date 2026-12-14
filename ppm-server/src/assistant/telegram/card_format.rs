@@ -18,15 +18,12 @@ pub const REVIEW_FIT_MAX: usize = 3500;
 pub const TOO_LONG_NOTE: &str = "Too long to review here — open it in PPM to decide.";
 pub const CHOICES_IN_PPM_NOTE: &str = "Too long to choose from with a button, or a part was hidden — reply with your choice in your own words.";
 pub const REPLY_HINT: &str = "Reply to this message to answer in your own words.";
-pub const DESCRIPTIONS_CUT_NOTE: &str = "Some descriptions are cut to fit Telegram; the whole text is on the card in PPM.";
 const RULES_IN_PPM_NOTE: &str = "Not the whole change, or too long to review here — open it in PPM to see it whole and approve it.";
 const RULES_IN_PPM_LINK: &str = "Open the whole change in PPM";
 const PREVIEW_MAX: usize = 1200;
 const BODY_MAX: usize = 1500;
 const DIGEST_TELEGRAM_MAX: usize = 3200;
 const TELEGRAM_UPLOAD_MAX_BYTES: u64 = 50 * 1024 * 1024;
-/// How long each choice's description may be, tried in turn when a card with choices would not fit in one message.
-const DESCRIPTION_CAPS: [usize; 4] = [200, 120, 60, 0];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Detail {
@@ -150,14 +147,40 @@ pub fn draft_to_html(draft: &Value, hidden: &mut usize) -> String {
 }
 
 fn body_html(text: &str, hidden: &mut usize) -> String {
-    let (redacted, n) = redact_secrets(&truncate_text(&escape_hidden_characters(text), BODY_MAX));
+    body_html_within(text, BODY_MAX, hidden)
+}
+
+/// The body as Telegram HTML, cut to `max` visible characters.
+fn body_html_within(text: &str, max: usize, hidden: &mut usize) -> String {
+    let (redacted, n) = redact_secrets(&truncate_text(&escape_hidden_characters(text), max));
     *hidden += n;
     let html = markdown_to_telegram_html(&redacted);
-    if visible_length(&html) <= BODY_MAX {
+    if visible_length(&html) <= max {
         return html;
     }
-    format!("{}\n…", split_telegram_html(&html, BODY_MAX).first().cloned().unwrap_or_default())
+    format!("{}\n…", split_telegram_html(&html, max).first().cloned().unwrap_or_default())
 }
+
+/// A card's OK, when it says what it does: the line the user reads before pressing, and the toast-sized warning
+/// repeated by the second press of an irreversible one. A draft card's OK sends the draft.
+pub fn ok_does_text(card: &Value) -> Option<String> {
+    let payload = &card["payload"];
+    if let Some(does) = payload["does"].as_str().filter(|d| !d.trim().is_empty()) {
+        return Some(one_line(does));
+    }
+    let draft = &payload["draft"];
+    draft.is_object().then(|| format!("Sends this message to {}.", one_line(s(draft, "to"))))
+}
+
+/// Whether the card's OK cannot be undone (`irreversible` on a card with no choices).
+pub fn ok_irreversible(card: &Value) -> bool {
+    card["payload"]["irreversible"] == true && card["payload"]["options"].as_array().is_none_or(|o| o.is_empty())
+}
+
+/// The mark an irreversible button and its line carry, on Telegram and in the confirm message.
+pub const IRREVERSIBLE_MARK: &str = "⚠️";
+/// Said under a card whose body was cut so that every button's `does` stays whole.
+pub const BODY_CUT_NOTE: &str = "Details cut to fit Telegram; every choice is shown whole. The whole card is in PPM.";
 
 /// The start of a text too long to show whole, measured as it will be shown (hidden characters revealed first).
 fn preview(text: &str) -> String {
@@ -364,33 +387,40 @@ fn file_lines(files: &[Value], hidden: &mut usize, base: Option<&str>) -> Vec<St
     out
 }
 
-fn choice_lines(options: &[Value], hidden: &mut usize, cap: Option<usize>, chosen_id: Option<&str>) -> Vec<String> {
-    let mut cut = false;
-    let mut lines: Vec<String> = options
+/// The choices, each with what it does, whole: what a button does is never cut (the body is cut first when a card would not
+/// fit one message). One that cannot be undone carries the warning mark and says it asks again.
+fn choice_lines(options: &[Value], hidden: &mut usize, chosen_id: Option<&str>) -> Vec<String> {
+    options
         .iter()
         .enumerate()
         .map(|(i, o)| {
             // The one the user pressed is marked where it is listed, so a mis-tap shows at a glance.
-            let mark = if chosen_id.is_some_and(|c| o["id"].as_str() == Some(c)) { "✅ " } else { "" };
+            let mark = if chosen_id.is_some_and(|c| o["id"].as_str() == Some(c)) {
+                "✅ ".to_owned()
+            } else if o["irreversible"] == true {
+                format!("{IRREVERSIBLE_MARK} ")
+            } else {
+                String::new()
+            };
             let label = format!("{mark}<b>{}. {}</b>", i + 1, clean(&one_line(s(o, "label")), hidden));
-            let Some(description) = o["description"].as_str().filter(|d| !d.is_empty()) else { return label };
-            let whole = one_line(description);
-            match cap {
-                Some(cap) if units(&whole) > cap => {
-                    cut = true;
-                    if cap == 0 { label } else { format!("{label}: {}", clean(&truncate_text(&whole, cap), hidden)) }
-                }
-                _ => format!("{label}: {}", clean(&whole, hidden)),
-            }
+            let warn = if o["irreversible"] == true { " <i>(cannot be undone: asks again)</i>" } else { "" };
+            let Some(description) = o["description"].as_str().filter(|d| !d.is_empty()) else { return format!("{label}{warn}") };
+            format!("{label}: {}{warn}", clean(&one_line(description), hidden))
         })
-        .collect();
-    if cut {
-        lines.push(format!("<i>{}</i>", escape_html(DESCRIPTIONS_CUT_NOTE)));
-    }
-    lines
+        .collect()
 }
 
-fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Option<usize>) -> Formatted {
+/// The text of a choice's button: its number and label, marked when it cannot be undone.
+pub fn choice_button_text(index: usize, option: &Value) -> String {
+    let mark = if option["irreversible"] == true { format!("{IRREVERSIBLE_MARK} ") } else { String::new() };
+    format!("{mark}{}. {}", index + 1, escape_hidden_characters(&one_line(s(option, "label"))))
+}
+
+/// How long the body may be, tried in turn when a card with choices would not fit one message: cut to a preview, then
+/// left off. What every button does is never cut.
+const BODY_CAPS: [usize; 3] = [PREVIEW_MAX, 400, 0];
+
+fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<usize>) -> Formatted {
     let card = view.card;
     let kind = s(card, "kind");
     let payload = &card["payload"];
@@ -413,14 +443,21 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
     let full = detail == Detail::Full;
     let empty = vec![];
     if full && !s(card, "body").is_empty() {
-        lines.push(body_html(s(card, "body"), &mut hidden));
+        match body_cap {
+            None => lines.push(body_html(s(card, "body"), &mut hidden)),
+            Some(0) => lines.push(format!("<i>{}</i>", escape_html(BODY_CUT_NOTE))),
+            Some(cap) => {
+                lines.push(body_html_within(s(card, "body"), cap, &mut hidden));
+                lines.push(format!("<i>{}</i>", escape_html(BODY_CUT_NOTE)));
+            }
+        }
     }
     let decision = kind == "needs_decision" || kind == "urgent";
     let options: &[Value] = if decision { payload["options"].as_array().unwrap_or(&empty) } else { &[] };
     if full && !options.is_empty() {
         lines.push(String::new());
         let chosen = (s(card, "status") == "answered" && card["answer"]["by"] == "user").then(|| card["answer"]["choice"]["id"].as_str()).flatten();
-        lines.extend(choice_lines(options, &mut hidden, description_cap, chosen));
+        lines.extend(choice_lines(options, &mut hidden, chosen));
     }
     let pictures = payload["images"].as_array().map_or(0, |a| a.len());
     if full && pictures > 0 {
@@ -441,10 +478,18 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
                 lines.push(format!("⚠️ {}", escape_html(TOO_LONG_NOTE)));
             }
         }
+        // Said only beside an OK the user can press: without one the line would describe a button that is not there.
+        if full && options.is_empty() && view.ok_offered {
+            if let Some(does) = ok_does_text(card) {
+                let mark = if ok_irreversible(card) { format!("{IRREVERSIBLE_MARK} ") } else { String::new() };
+                let warn = if ok_irreversible(card) { " <i>(cannot be undone: asks again)</i>" } else { "" };
+                lines.push(format!("{mark}<b>OK:</b> {}{warn}", clean(&does, &mut hidden)));
+            }
+        }
         if full && !options.is_empty() {
             if view.ok_offered {
                 for (i, o) in options.iter().enumerate() {
-                    buttons.push(Button { text: format!("{}. {}", i + 1, escape_hidden_characters(&one_line(s(o, "label")))), op: Op::Choose, option_id: Some(s(o, "id").to_owned()) });
+                    buttons.push(Button { text: choice_button_text(i, o), op: Op::Choose, option_id: Some(s(o, "id").to_owned()) });
                 }
             } else {
                 lines.push(format!("⚠️ {}", escape_html(CHOICES_IN_PPM_NOTE)));
@@ -454,7 +499,9 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
             lines.push("<i>Held for the morning: this manager already raised its urgent reports tonight.</i>".into());
         }
         if full && view.ok_offered && options.is_empty() {
-            buttons.push(Button { text: if draft.is_object() { "OK, send" } else { "OK" }.into(), op: Op::Ok, option_id: None });
+            let ok = if draft.is_object() { "OK, send" } else { "OK" };
+            let text = if ok_irreversible(card) { format!("{IRREVERSIBLE_MARK} {ok}") } else { ok.to_owned() };
+            buttons.push(Button { text, op: Op::Ok, option_id: None });
         }
         if full {
             lines.push(format!("<i>{REPLY_HINT}</i>"));
@@ -514,9 +561,9 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
     Formatted { html: lines.join("\n"), buttons }
 }
 
-/// A card's Telegram copy. A card with choices that would not fit in one message has its choices' descriptions cut,
-/// keeping every label and button. Any other decision shown whole that would not fit is sent as the preview instead,
-/// without the button that stood for the whole of it.
+/// A card's Telegram copy. A card with choices that would not fit in one message has its body cut (to a preview, then
+/// left off), keeping every label, what each does and every button whole. Any other decision shown whole that would not
+/// fit is sent as the preview instead, without the button that stood for the whole of it.
 pub fn format_manager_card(view: CardView, detail: Detail) -> Formatted {
     let whole = render(view, detail, true, None);
     let decides = whole.buttons.iter().any(|b| b.op != Op::Revert);
@@ -533,7 +580,7 @@ pub fn format_manager_card(view: CardView, detail: Detail) -> Formatted {
         return format_manager_card(CardView { card: &without, ..view }, detail);
     }
     if whole.buttons.iter().any(|b| b.op == Op::Choose) {
-        for cap in DESCRIPTION_CAPS {
+        for cap in BODY_CAPS {
             let cut = render(view, detail, true, Some(cap));
             if visible_length(&cut.html) <= TELEGRAM_CARD_ROOM {
                 return cut;
@@ -659,6 +706,48 @@ mod tests {
         let out = format_manager_card(view(&card, true), Detail::Full);
         assert!(out.buttons.is_empty());
         assert!(out.html.contains(TOO_LONG_NOTE));
+    }
+
+    /// What a button does is never cut: a card too long for one message loses its body first (to a preview, then
+    /// entirely), keeping every label, its `does` and its button. One that cannot be undone carries the warning mark.
+    #[test]
+    fn what_a_button_does_is_never_cut_the_body_goes_first() {
+        // Longer than a real `does` (160) so that, with a full body, the card cannot fit one message whole.
+        let does = |c: char| format!("{} then the site is down about thirty minutes", c.to_string().repeat(400));
+        let options: Vec<Value> = ['a', 'b', 'c', 'd', 'e', 'f']
+            .iter()
+            .enumerate()
+            .map(|(i, c)| json!({"id": format!("o{i}"), "label": format!("Choice {i}"), "description": does(*c), "irreversible": i == 0}))
+            .collect();
+        let card = json!({"kind":"urgent","title":"Which way?","body":"Context line. ".repeat(140),"payload":{"options":options}});
+        let out = format_manager_card(view(&card, true), Detail::Full);
+        assert!(visible_length(&out.html) <= TELEGRAM_CARD_ROOM, "{}", visible_length(&out.html));
+        for c in ['a', 'b', 'c', 'd', 'e', 'f'] {
+            assert!(out.html.contains(&escape_html(&does(c))), "does of {c} is whole");
+        }
+        assert!(out.html.contains(BODY_CUT_NOTE));
+        assert_eq!(out.buttons.len(), 6);
+        assert_eq!(out.buttons[0].text, "⚠️ 1. Choice 0");
+        assert_eq!(out.buttons[1].text, "2. Choice 1");
+        assert!(out.html.contains("⚠️ <b>1. Choice 0</b>: ") && out.html.contains("(cannot be undone: asks again)"));
+        // A short card keeps its body whole.
+        let short = json!({"kind":"urgent","title":"Which way?","body":"Two ways.","payload":{"options":[options[0].clone(), options[1].clone()]}});
+        let whole = format_manager_card(view(&short, true), Detail::Full);
+        assert!(whole.html.contains("Two ways.") && !whole.html.contains(BODY_CUT_NOTE));
+    }
+
+    #[test]
+    fn an_ok_says_what_it_does_and_warns_when_it_cannot_be_undone() {
+        let card = json!({"kind":"needs_decision","title":"Drop the old bucket?","body":"","payload":{"does":"Deletes it now; it cannot be restored.","irreversible":true}});
+        let out = format_manager_card(view(&card, true), Detail::Full);
+        assert!(out.html.contains("⚠️ <b>OK:</b> Deletes it now; it cannot be restored. <i>(cannot be undone: asks again)</i>"), "{}", out.html);
+        assert_eq!(out.buttons[0].text, "⚠️ OK");
+        let draft = json!({"kind":"needs_decision","title":"Reply?","body":"","payload":{"draft":{"to":"Jim","text":"Hi","sha256":"0"}}});
+        let out = format_manager_card(view(&draft, true), Detail::Full);
+        assert!(out.html.contains("<b>OK:</b> Sends this message to Jim."));
+        assert_eq!(out.buttons[0].text, "OK, send");
+        assert_eq!(ok_does_text(&json!({"payload":{}})), None);
+        assert!(!ok_irreversible(&json!({"payload":{"irreversible":true,"options":[{"id":"a"}]}})));
     }
 
     #[test]

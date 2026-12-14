@@ -9,8 +9,15 @@
  */
 export const REPORT_WITHDRAW_TOOL = "report_withdraw";
 
-/** The tool switches of card withdrawal (one, for the whole feature). */
-export const CARD_TOOLS = [REPORT_WITHDRAW_TOOL] as const;
+/**
+ * A manager rewrites its own open decision card instead of filing another about the same matter
+ * (`report_update`): the card's version goes up, its old buttons stop working, and the user is told
+ * once. On by default, like withdrawal; the user turns it off in Settings → Tools.
+ */
+export const REPORT_UPDATE_TOOL = "report_update";
+
+/** The card tools' switches: withdrawal (one, for the whole feature) and updating a card in place. */
+export const CARD_TOOLS = [REPORT_WITHDRAW_TOOL, REPORT_UPDATE_TOOL] as const;
 
 /** Most cards one call names. */
 export const WITHDRAW_CARDS_MAX = 5;

@@ -1452,9 +1452,19 @@ impl Inbound {
                     move || me.drop_group(&group)
                 };
                 let ask = move |card: &str, pending: &str| me.mint(&chat_s, &format!("anyway:{pending}"), Action::Card(CardPress { card_id: card.into(), op: "send_anyway".into(), pending_id: Some(pending.into()), ..CardPress::default() }));
+                let mint = {
+                    let (me, chat_s, group) = (self.clone(), chat.to_owned(), group.clone());
+                    move |p: CardPress| me.mint(&chat_s, &group, Action::Card(p))
+                };
                 let say = |s: Say| self.reply(chat, s.html, s.markup);
-                cards.press(chat, press, &drop, &ask, &say).await
+                cards.press(chat, press, &drop, &ask, &mint, &say).await
             };
+            // The confirm message of an irreversible button is answered once: Yes or Cancel takes its buttons away.
+            if press.confirmed || press.op == "confirm_cancel" {
+                if let Some(message_id) = cq["message"]["message_id"].as_i64() {
+                    self.remove_buttons(chat, message_id);
+                }
+            }
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }

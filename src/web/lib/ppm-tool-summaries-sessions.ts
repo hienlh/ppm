@@ -101,6 +101,28 @@ function report(ctx: PpmToolContext): PpmToolSummary {
 }
 
 /**
+ * `report_update`: a manager rewrote one of its open cards in place. The line names the card (its
+ * first 8 characters), what changed and the reason the user reads under it; the answer's version
+ * when there is one.
+ */
+function update(ctx: PpmToolContext): PpmToolSummary {
+  const answer = ctx.ok ? jsonAnswer(ctx.text) : null;
+  const card = str(answer?.cardId) ?? str(ctx.args.card);
+  const changed = (["title", "body", "options", "does"] as const).filter((k) => ctx.args[k] !== undefined);
+  const rev = typeof answer?.rev === "number" ? `version ${answer.rev + 1}` : undefined;
+  const reason = str(ctx.args.reason);
+  return {
+    label: labelFor(ctx, "Update card", "Updated card"),
+    detail: joinParts(
+      card && card.slice(0, 8),
+      changed.length ? `${changed.join(", ")} changed` : undefined,
+      rev,
+      reason && oneLine(reason, 80),
+    ),
+  };
+}
+
+/**
  * `report_withdraw`: with no cards it lists the manager's open cards; otherwise it withdraws them.
  * The line says how many went and why, from the answer, or what was asked when there is none.
  */
@@ -288,6 +310,7 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "read_session_turns": return readTurns(ctx);
     case "report_to_assistant": return report(ctx);
     case "report_withdraw": return withdraw(ctx);
+    case "report_update": return update(ctx);
     case "session_set_mode": return setMode(ctx);
     case "memory_wait": return memoryWait(ctx);
     case "open_for_user": return openForUser(ctx);

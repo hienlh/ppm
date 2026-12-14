@@ -43,6 +43,21 @@ pub struct CardPress {
     pub rules_hash: Option<String>,
     pub project_name: Option<String>,
     pub rules_scope: Option<(String, String)>,
+    /// The second press on a button that cannot be undone ("Yes, do it" under the confirm message).
+    pub confirmed: bool,
+    /// The card's version the button was drawn for (`report_update` bumps it); a press on another is refused.
+    pub rev: Option<i64>,
+}
+
+/// The confirm message a first press on an irreversible button gets: what it does, repeated, and two buttons.
+pub const CONFIRM_YES: &str = "Yes, do it";
+pub const CONFIRM_CANCEL: &str = "Cancel";
+pub const CONFIRM_TOAST: &str = "This cannot be undone: confirm in the message below.";
+pub const CONFIRM_CANCELLED: &str = "Cancelled. Nothing was sent.";
+
+/// The confirm message's text: the button's own words, then what pressing Yes does.
+pub fn confirm_html(question: &str) -> String {
+    format!("⚠️ <b>{}</b>\n<i>Press “{CONFIRM_YES}” to go ahead, or {CONFIRM_CANCEL}.</i>", escape_html(question))
 }
 
 /// A card reply, as the inbound router hands it over.
@@ -138,11 +153,19 @@ pub struct Say {
     pub markup: Option<Value>,
 }
 
+/// Which button a reply in words only picks (`card_reply_pick::pick`), or `None`.
+pub type Pick = std::sync::Arc<dyn Fn(Value, String) -> BoxFut<Option<String>> + Send + Sync>;
+/// Sends the card again with its real buttons under the user's message: `(chat, card, head html, reply to, extra row)`;
+/// false when nothing could be sent (the card shows no button in that chat).
+pub type Offer = std::sync::Arc<dyn Fn(&str, &Value, &str, i64, Value) -> bool + Send + Sync>;
+
 pub struct CardReplies {
     actions: Box<dyn Actions>,
     pending: Mutex<Vec<Waiting>>,
     /// PPM's uploads folder, where the bridge saves a reply's files; a file no reply will name is removed from it.
     uploads: Option<PathBuf>,
+    /// A reply that only picks a button is answered with the card's buttons, never taken as the answer.
+    reoffer: Option<(Pick, Offer)>,
 }
 
 /// Telegram cuts a button's toast at 200 characters.
@@ -188,11 +211,16 @@ fn image_chars(images: &[Value]) -> usize {
 
 impl CardReplies {
     pub fn new(actions: Box<dyn Actions>) -> Self {
-        Self { actions, pending: Mutex::default(), uploads: None }
+        Self { actions, pending: Mutex::default(), uploads: None, reoffer: None }
     }
     /// Removes the files of a reply that will not be sent from `uploads`.
     pub fn with_uploads(mut self, uploads: PathBuf) -> Self {
         self.uploads = Some(uploads);
+        self
+    }
+    /// Words that only pick one of a waiting card's buttons get the card back with its buttons (`card_reply_pick.rs`).
+    pub fn with_reoffer(mut self, pick: Pick, offer: Offer) -> Self {
+        self.reoffer = Some((pick, offer));
         self
     }
     fn discard(&self, files: &[SentFile]) {
@@ -264,12 +292,48 @@ impl CardReplies {
             return true;
         }
         let extras = Extras { images: m.images, message_id: m.message_id, voice: m.voice, files: m.files };
+        if self.offered_again(chat, &row, &m.text, &extras, m.reply_to_message_id, ask).await {
+            return true;
+        }
         let result = self
             .actions
             .reply(&card_id, Self::body(&m.text, &extras, None), Self::actor(chat, Some(m.reply_to_message_id), extras.message_id))
             .await;
         self.answered(chat, &card_id, result, m.text, extras, ask, say);
         true
+    }
+
+    /// A reply that only picks one of the card's buttons ("ok", "2", "rollback đi"): the card is sent back under it with
+    /// its real buttons and "Send my words instead", and the words wait. True when that happened; false sends the words
+    /// on as before (no pick, a photo or file with them, a card with nothing to press on the phone).
+    async fn offered_again(
+        &self,
+        chat: &str,
+        card: &Value,
+        text: &str,
+        extras: &Extras,
+        replied_to: i64,
+        ask: &(dyn Fn(&str, &str) -> String + Sync),
+    ) -> bool {
+        let Some((pick, offer)) = &self.reoffer else { return false };
+        if !extras.images.is_empty() || !extras.files.is_empty() || !crate::assistant::card_reply_pick::offerable(card) {
+            return false;
+        }
+        let Some(picked) = pick(card.clone(), text.to_owned()).await else { return false };
+        let Some(label) = crate::assistant::card_reply_pick::picked_label(card, &picked) else { return false };
+        let card_id = card["id"].as_str().unwrap_or_default().to_owned();
+        let id = uuid::Uuid::new_v4().to_string();
+        let kept = Extras { images: Vec::new(), message_id: extras.message_id, voice: extras.voice.clone(), files: Vec::new() };
+        self.make_room(0);
+        self.pending.lock().unwrap().push(Waiting { id: id.clone(), chat: chat.into(), card_id: card_id.clone(), text: text.to_owned(), extras: kept });
+        let code = ask(&card_id, &id);
+        let row = json!([{"text": crate::assistant::card_reply_pick::SEND_WORDS_INSTEAD, "callback_data": code}]);
+        let head = crate::assistant::card_reply_pick::offer_head_html(&label);
+        if offer(chat, card, &head, extras.message_id.unwrap_or(replied_to), row) {
+            return true;
+        }
+        self.pending.lock().unwrap().retain(|w| w.id != id);
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -315,24 +379,47 @@ impl CardReplies {
         plain(format!("⚠️ {}", escape_html(&fail.error)));
     }
 
-    /// A button on one of the Assistant's cards: the toast to show, after acting. `drop_group` spends the card's codes.
+    /// A button on one of the Assistant's cards: the toast to show, after acting. `drop_group` spends the card's codes;
+    /// `mint` makes another button of the same card (the confirm message's Yes and Cancel).
+    #[allow(clippy::too_many_arguments)]
     pub async fn press(
         &self,
         chat: &str,
         press: &CardPress,
         drop_group: &(dyn Fn() + Sync),
         ask: &(dyn Fn(&str, &str) -> String + Sync),
+        mint: &(dyn Fn(CardPress) -> String + Sync),
         say: &(dyn Fn(Say) + Sync),
     ) -> String {
         match press.op.as_str() {
             "ok" | "choose" => {
                 // The card is checked again by the action (still open, still offering this choice): a code outlives
                 // nothing but the card's own state.
+                let mut body = if press.op == "ok" { json!({"draftSha256": press.draft_sha256}) } else { json!({"optionId": press.option_id}) };
+                if let Some(rev) = press.rev {
+                    body["rev"] = json!(rev);
+                }
+                if press.confirmed {
+                    body["confirmed"] = json!(true);
+                }
                 let result = if press.op == "ok" {
-                    self.actions.ok(&press.card_id, json!({"draftSha256": press.draft_sha256}), Self::actor(chat, None, None)).await
+                    self.actions.ok(&press.card_id, body, Self::actor(chat, None, None)).await
                 } else {
-                    self.actions.choose(&press.card_id, json!({"optionId": press.option_id}), Self::actor(chat, None, None)).await
+                    self.actions.choose(&press.card_id, body, Self::actor(chat, None, None)).await
                 };
+                // A button that cannot be undone: the first press asks again with what it does, and the card's own
+                // buttons stay alive (Cancel leaves the card waiting as it was).
+                if let Err(f) = &result {
+                    if f.error == crate::assistant::card_actions::CONFIRM_IRREVERSIBLE && !press.confirmed {
+                        let yes = mint(CardPress { confirmed: true, ..press.clone() });
+                        let no = mint(CardPress { op: "confirm_cancel".into(), ..press.clone() });
+                        say(Say {
+                            html: confirm_html(f.question.as_deref().unwrap_or("This cannot be undone.")),
+                            markup: Some(json!({"inline_keyboard": [[{"text": CONFIRM_YES, "callback_data": yes}, {"text": CONFIRM_CANCEL, "callback_data": no}]]})),
+                        });
+                        return CONFIRM_TOAST.into();
+                    }
+                }
                 // A forward that failed opened the card again with a note that sends it out once more with fresh
                 // buttons; these codes are spent with the card's old copy either way.
                 match result {
@@ -353,6 +440,7 @@ impl CardReplies {
                     }
                 }
             }
+            "confirm_cancel" => CONFIRM_CANCELLED.into(),
             "send_anyway" => {
                 drop_group();
                 let waiting = {
@@ -531,12 +619,12 @@ mod tests {
         let press = CardPress { card_id: "c1".into(), op: "send_anyway".into(), pending_id: Some(pending_id.clone()), ..CardPress::default() };
         let said = Mutex::new(vec![]);
         let spent = Mutex::new(0);
-        let toast = r.press("5", &press, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|s| said.lock().unwrap().push(s)).await;
+        let toast = r.press("5", &press, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|_| String::new(), &|s| said.lock().unwrap().push(s)).await;
         assert_eq!(toast, "Sent.");
         assert_eq!(said.lock().unwrap()[0].html, "Sent to the Assistant.");
         assert!(fake.calls.lock().unwrap()[1].contains(r#""confirmAge":true"#) && fake.calls.lock().unwrap()[1].contains("hello <b>"));
         // The question is spent: pressing again is no longer valid, and so is another chat's.
-        let again = r.press("5", &press, &|| (), &|_, _| String::new(), &|_| ()).await;
+        let again = r.press("5", &press, &|| (), &|_, _| String::new(), &|_| String::new(), &|_| ()).await;
         assert_eq!(again, "This button is no longer valid.");
     }
 
@@ -550,7 +638,7 @@ mod tests {
         let (r2, _) = rig(json!({"id":"c1","status":"dismissed","answer":{"by":"user"}}), vec![]);
         r2.pending.lock().unwrap().extend(r.pending.lock().unwrap().drain(..));
         let said = Mutex::new(vec![]);
-        let toast = r2.press("5", &press, &|| (), &|_, _| String::new(), &|s| said.lock().unwrap().push(s)).await;
+        let toast = r2.press("5", &press, &|| (), &|_, _| String::new(), &|_| String::new(), &|s| said.lock().unwrap().push(s)).await;
         assert_eq!(toast, "Not sent.");
         assert_eq!(said.lock().unwrap()[0].html, CLOSED_CARD_NOT_SENT);
 
@@ -558,7 +646,7 @@ mod tests {
         let (r3, fake) = rig(json!({"id":"c1","status":"answered","answer":{"by":"user","text":"x"}}), vec![Fake::sent("manager")]);
         r3.pending.lock().unwrap().push(Waiting { id: "p".into(), chat: "5".into(), card_id: "c1".into(), text: "more".into(), extras: Extras { images: vec![], message_id: None, voice: None, files: vec![] } });
         let press = CardPress { pending_id: Some("p".into()), ..press };
-        assert_eq!(r3.press("5", &press, &|| (), &|_, _| String::new(), &|_| ()).await, "Sent.");
+        assert_eq!(r3.press("5", &press, &|| (), &|_, _| String::new(), &|_| String::new(), &|_| ()).await, "Sent.");
         assert!(fake.calls.lock().unwrap()[0].contains(r#""force":true"#));
     }
 
@@ -568,7 +656,7 @@ mod tests {
         let spent = Mutex::new(0);
         let ok = CardPress { card_id: "c1".into(), op: "ok".into(), draft_sha256: Some("ab".into()), ..CardPress::default() };
         async fn go(r: &CardReplies, spent: &Mutex<i32>, p: &CardPress) -> String {
-            r.press("5", p, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|_| ()).await
+            r.press("5", p, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|_| String::new(), &|_| ()).await
         }
         assert_eq!(go(&r, &spent, &ok).await, "Sent to the ppm manager.");
         assert_eq!(*spent.lock().unwrap(), 1);
@@ -580,6 +668,74 @@ mod tests {
         assert_eq!(go(&r, &spent, &ok).await, "Sent.");
         assert_eq!(fake.calls.lock().unwrap()[0], r#"ok c1 {"draftSha256":"ab"} telegram"#);
         assert_eq!(fake.calls.lock().unwrap()[2], r#"choose c1 {"optionId":"o1"} telegram"#);
+    }
+
+    /// The first press on an irreversible button sends a confirm message with Yes and Cancel (minted as the card's own
+    /// buttons); Yes presses again with `confirmed`; Cancel acts on nothing. The version a button was drawn for travels.
+    #[tokio::test]
+    async fn an_irreversible_button_is_confirmed_in_a_message_below() {
+        let confirm = Fail {
+            status: 409,
+            error: crate::assistant::card_actions::CONFIRM_IRREVERSIBLE.into(),
+            card: None,
+            question: Some("This cannot be undone. “Restore 1.4”: Puts 1.4 back now".into()),
+        };
+        let (r, fake) = rig(json!({"id":"c1"}), vec![Err(confirm), Fake::sent("manager")]);
+        let minted: Mutex<Vec<CardPress>> = Mutex::default();
+        let said: Mutex<Vec<Say>> = Mutex::default();
+        let spent = Mutex::new(0);
+        let press = CardPress { card_id: "c1".into(), op: "choose".into(), option_id: Some("back".into()), rev: Some(2), ..CardPress::default() };
+        let mint = |p: CardPress| {
+            minted.lock().unwrap().push(p.clone());
+            format!("code-{}", minted.lock().unwrap().len())
+        };
+        let toast = r.press("5", &press, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &mint, &|s| said.lock().unwrap().push(s)).await;
+        assert_eq!(toast, CONFIRM_TOAST);
+        assert_eq!(*spent.lock().unwrap(), 0, "the card's buttons stay alive");
+        let said = said.into_inner().unwrap();
+        assert_eq!(said[0].html, "⚠️ <b>This cannot be undone. “Restore 1.4”: Puts 1.4 back now</b>\n<i>Press “Yes, do it” to go ahead, or Cancel.</i>");
+        assert_eq!(said[0].markup.as_ref().unwrap()["inline_keyboard"][0][0], json!({"text":"Yes, do it","callback_data":"code-1"}));
+        let minted = minted.into_inner().unwrap();
+        assert!(minted[0].confirmed && minted[0].op == "choose" && minted[0].rev == Some(2));
+        assert_eq!(minted[1].op, "confirm_cancel");
+        let toast = r.press("5", &minted[0], &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|_| String::new(), &|_| ()).await;
+        assert_eq!(toast, "Sent to the ppm manager.");
+        assert_eq!(r.press("5", &minted[1], &|| (), &|_, _| String::new(), &|_| String::new(), &|_| ()).await, CONFIRM_CANCELLED);
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![
+            r#"choose c1 {"optionId":"back","rev":2} telegram"#.to_owned(),
+            r#"choose c1 {"optionId":"back","rev":2,"confirmed":true} telegram"#.to_owned(),
+        ]);
+    }
+
+    /// A reply that only picks a button gets the card back with its buttons and "Send my words instead"; the words wait.
+    /// Words that say more, or come with a photo, go to the manager as before.
+    #[tokio::test]
+    async fn a_reply_that_only_picks_a_button_gets_the_card_back() {
+        let card = json!({"id":"c1","status":"open","kind":"urgent","okOffered":true,"title":"Site down","payload":{"options":[
+            {"id":"back","label":"Restore 1.4","description":"Puts 1.4 back now"},{"id":"wait","label":"Patch 1.5","description":"Patch by 20:00"}]}});
+        let (r, fake) = rig(card, vec![Fake::sent("manager"), Fake::sent("manager")]);
+        let offered: Arc<Mutex<Vec<(String, i64, Value)>>> = Arc::default();
+        let off = offered.clone();
+        let pick: Pick = Arc::new(|card, text| Box::pin(async move { crate::assistant::card_reply_pick::quick_pick(&card, &text) }));
+        let offer: Offer = Arc::new(move |_chat, _card, head, reply_to, row| {
+            off.lock().unwrap().push((head.to_owned(), reply_to, row));
+            true
+        });
+        let r = r.with_reoffer(pick, offer);
+        let (handled, said) = reply(&r, CardReplyMessage { message_id: Some(90), ..msg("2") }).await;
+        assert!(handled && said.is_empty());
+        let got = offered.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].0.contains("“Patch 1.5”"));
+        assert_eq!(got[0].1, 90, "under the user's own message");
+        assert_eq!(got[0].2[0]["text"], "Send my words instead");
+        assert!(fake.calls.lock().unwrap().is_empty(), "the words were not sent");
+        // More than a pick: sent as words.
+        let (handled, _) = reply(&r, msg("patch 1.5 but only after 21:00")).await;
+        assert!(handled);
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        assert_eq!(offered.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -599,7 +755,7 @@ mod tests {
         ];
         let spent = Mutex::new(0);
         async fn go(r: &CardReplies, spent: &Mutex<i32>, p: &CardPress) -> String {
-            r.press("5", p, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|_| ()).await
+            r.press("5", p, &|| *spent.lock().unwrap() += 1, &|_, _| String::new(), &|_| String::new(), &|_| ()).await
         }
 
         // Missing hash or missing both project and scope -> invalid.

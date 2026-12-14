@@ -41,6 +41,8 @@ export const CHAT_ANSWER_APPROVAL_TOOL = "chat_answer_approval";
 export const CARD_WITHDRAW_TOOL = "card_withdraw";
 /** Looks up one of the Assistant's cards (or lists the latest the user answered): read-only. */
 export const CARD_LOOKUP_TOOL = "card_lookup";
+/** Sends a waiting card back to the user's Telegram with its real buttons and the Assistant's question above it. */
+export const CARD_OFFER_TOOL = "card_offer";
 export const PPM_CLI_REFERENCE_TOOL = "ppm_cli_reference";
 export const CHAT_WATCH_TOOL = "chat_watch";
 export const CHAT_UNWATCH_TOOL = "chat_unwatch";
@@ -62,7 +64,7 @@ export const ASSISTANT_TOOLS = [
   DB_LIST_CONNECTIONS_TOOL, DB_QUERY_TOOL, UI_GET_STATE_TOOL,
   UI_OPEN_TAB_TOOL, UI_FOCUS_TAB_TOOL, UI_SWITCH_PROJECT_TOOL, UI_CLOSE_TAB_TOOL, UI_MOVE_TAB_TOOL, UI_REVEAL_PATH_TOOL,
   UI_OPEN_FILE_BROWSER_TOOL, UI_READ_TAB_TOOL, UI_LIST_COMMANDS_TOOL, UI_RUN_COMMAND_TOOL,
-  CHATS_ATTENTION_TOOL, CHAT_ANSWER_APPROVAL_TOOL, CARD_WITHDRAW_TOOL, CARD_LOOKUP_TOOL, PPM_CLI_REFERENCE_TOOL,
+  CHATS_ATTENTION_TOOL, CHAT_ANSWER_APPROVAL_TOOL, CARD_WITHDRAW_TOOL, CARD_LOOKUP_TOOL, CARD_OFFER_TOOL, PPM_CLI_REFERENCE_TOOL,
   CHAT_WATCH_TOOL, CHAT_UNWATCH_TOOL, CHAT_LIST_WATCHES_TOOL,
   NOTEBOOK_ADD_TOOL, NOTEBOOK_EDIT_TOOL, NOTEBOOK_DELETE_TOOL,
   ...GIT_TOOLS, ...SCHEDULE_TOOLS, ...TUNNEL_TOOLS, ...SYSTEM_TOOLS, ...PROJECT_TOOLS, ...CHAT_TOOLS, ...DB_CONNECTION_TOOLS,

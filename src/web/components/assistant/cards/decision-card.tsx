@@ -7,14 +7,17 @@
  * choices gets one button per choice in place of OK, under the same rule. "Reply" opens the
  * reply bar under the chat (in a manager chat, under the card), where the user's own words go to the manager chat word for word.
  */
+import { useState } from "react";
 import { BellRing, Check, ExternalLink, TriangleAlert, Undo2, X } from "@/lib/icons";
 import { CardDraft } from "./card-draft";
 import { CardImages } from "./card-images";
 import { CardFiles } from "./card-files";
 import { chooseAssistantCardOption, dismissAssistantCard, okAssistantCard } from "@/lib/assistant-cards-api";
 import { CardChoices } from "./card-choices";
-import type { AssistantCard } from "../../../../shared/assistant-cards";
-import { CardButton, CardShell, CardText } from "./card-shell";
+import { okDoes, okIrreversible, type AssistantCard } from "../../../../shared/assistant-cards";
+import { escapeHiddenCharacters } from "../../../../shared/reveal-hidden-characters";
+import { CardConfirmPress } from "./card-confirm-press";
+import { CardButton, CardShell, CardText, cardTime } from "./card-shell";
 import { openCardManagerChat, useCardAction } from "./use-card-action";
 import { useCardReplyHost } from "./card-reply-host";
 import { CardHandedOffTasks } from "./card-task-items";
@@ -26,6 +29,13 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
   const draft = card.payload.draft;
   const options = card.payload.options ?? [];
   const open = card.status === "open";
+  // A press names the card's version it was drawn for: one rewritten since is refused, not answered.
+  const rev = card.payload.rev ?? 0;
+  const does = options.length === 0 ? okDoes(card.payload) : undefined;
+  const okLabel = draft ? "OK, send" : "OK";
+  const irreversible = okIrreversible(card.payload);
+  const [confirmingOk, setConfirmingOk] = useState(false);
+  const pressOk = (confirmed: boolean) => void run(() => okAssistantCard(card.id, draft?.sha256 ?? null, { rev, confirmed }));
   return (
     <CardShell
       card={card}
@@ -34,8 +44,8 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
       actions={(
         <>
           {card.okOffered && options.length === 0 && (
-            <CardButton variant="primary" disabled={busy} onClick={() => void run(() => okAssistantCard(card.id, draft?.sha256 ?? null))}>
-              <Check className="size-3.5" />{draft ? "OK, send" : "OK"}
+            <CardButton variant={irreversible ? "danger" : "primary"} disabled={busy} onClick={() => (irreversible ? setConfirmingOk(true) : pressOk(false))}>
+              {irreversible ? <TriangleAlert className="size-3.5" /> : <Check className="size-3.5" />}{okLabel}
             </CardButton>
           )}
           <CardButton disabled={!card.sessionId} onClick={() => replyTo(card)}>
@@ -67,15 +77,35 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
           pressable={open && card.okOffered === true}
           chosenId={card.answer?.choice?.id}
           disabled={busy}
-          onChoose={(optionId) => void run(() => chooseAssistantCardOption(card.id, optionId))}
+          onChoose={(optionId, confirmed) => void run(() => chooseAssistantCardOption(card.id, optionId, { rev, confirmed }))}
         />
       )}
       {options.length > 0 && !card.okOffered && open && (
         <p className="text-xs text-text-subtle">These choices are too long or hold a hidden value, so they cannot be pressed here. Answer with Reply, or open the manager chat.</p>
       )}
       {draft && <CardDraft draft={draft} />}
+      {does && (
+        <p className={irreversible ? "text-[13px] text-error-ink" : "text-[13px] text-text-secondary"} data-card-ok-does="">
+          <span className="font-semibold">{okLabel}:</span> {escapeHiddenCharacters(does)}
+          {irreversible && <span className="font-medium"> Cannot be undone: asks again.</span>}
+        </p>
+      )}
+      {confirmingOk && open && card.okOffered && (
+        <CardConfirmPress
+          label={okLabel}
+          does={does}
+          disabled={busy}
+          onConfirm={() => { setConfirmingOk(false); pressOk(true); }}
+          onCancel={() => setConfirmingOk(false)}
+        />
+      )}
       {draft && !card.okOffered && open && (
         <p className="text-xs text-text-subtle">This draft is too long or holds a hidden value, so it cannot be approved here. Answer with Reply, or open the manager chat.</p>
+      )}
+      {card.payload.updatedAt && card.payload.updateNote && (
+        <p className="text-xs text-text-subtle" data-card-updated="">
+          Updated {cardTime(card.payload.updatedAt)}: {card.payload.updateNote}
+        </p>
       )}
       {card.payload.urgentCapped && (
         <p className="text-xs text-text-subtle">Held for the morning: this manager already raised its urgent reports tonight.</p>

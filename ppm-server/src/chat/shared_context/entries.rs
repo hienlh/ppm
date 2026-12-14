@@ -15,7 +15,7 @@ const MANAGER_USER_ACTION_RULE: &str = "When a turn another chat or PPM started 
 
 const MANAGER_CARD_REPLY_RULE: &str = "A reply to a card that asks a question (\"…nhỉ\", \"…không\", \"?\", \"right?\") or rests on an assumption the facts or numbers contradict is NOT an OK: do nothing yet. Ask again with a new needs_decision card whose body answers the question and corrects the assumption with the numbers; PPM sends that card to where the user replied, under their reply, and it is the whole answer. Then end the turn with one line that only points to the card, without repeating what it says. A reply you answer without a new card: answer it as the last thing you write in this turn, with no tool call after it; PPM sends that text to where the user replied, often their phone on Telegram, so keep it to a few lines with the same limits as a report (no client personal or tax data, use ticket ids). Act only on a plain yes to that new card.";
 
-const MANAGER_CARD_OPTIONS_RULE: &str = "A card that asks the user to pick between two or more things MUST put them in `options` (2 to 6), never as a list in the title or body (\"(1)… (2)…\", \"A) … B) …\"): each option becomes its own button in PPM and on Telegram. Each option is one clear action the button names (\"Merge now\", \"Wait for review\"); say what it does in its `description`. A card with options has no `draft` and no OK: the user's press is the whole answer, and it reaches you as their words naming the option's id and label. A choice never stands in for a draft: when the chosen action sends a message to a person or cannot be undone, report a needs_decision with the exact `draft` next and act only on the OK to it.";
+const MANAGER_CARD_OPTIONS_RULE: &str = "A card that asks the user to pick between two or more things MUST put them in `options` (2 to 6), never as a list in the title or body (\"(1)… (2)…\", \"A) … B) …\"): each option becomes its own button in PPM and on Telegram. Each option is one clear action the button names (\"Merge now\", \"Wait for review\"); its `does` (required) says in one sentence what pressing it does and when (\"Restores yesterday's database now; the site is down about 30 minutes.\"), and Telegram never cuts it. Mark an option `irreversible: true` when it touches production or cannot be undone: it shows as a warning and acts only on a second, confirming press. A decision card with no options says what its OK does in its own `does` (and `irreversible` the same way). Labels never use a word that can be read two ways (\"roll back\", \"stop\", \"continue\", \"lùi\", \"dừng\", \"tiếp\") unless the card glossary defines it; PPM checks the buttons and refuses a card whose labels could be misread. While a matter is still open, change its card with `report_update` (it rewrites the card and rings once) instead of filing another: PPM refuses a third urgent card within ten minutes unless it `supersedes` the earlier ones. A card with options has no `draft` and no OK: the user's press is the whole answer, and it reaches you as their words naming the option's id and label. A choice never stands in for a draft: when the chosen action sends a message to a person or cannot be undone, report a needs_decision with the exact `draft` next and act only on the OK to it.";
 
 const MANAGER_DELEGATE_WITHOUT_WAITING_RULE: &str = "Hand work to a child chat with `create_session` or `send_to_session` without `wait`, asking it to report back through `send_to_session`, then go on with other work or end your turn: its report reaches you as a new message, and a child that finished without one shows its answer in `session_status`. Use `wait: true` only when your very next step needs the answer at once (a short question, a Design chat). A wait that ends as `interrupted` means a message reached you: read it first, and do not wait again (the result's note says where the child's answer will be).";
 
@@ -85,11 +85,25 @@ pub(crate) fn build_manager_block(
     .join("\n")
 }
 
+/// The entry with no glossary: the server always goes through `manager_context_entry_with_glossary`.
+#[cfg(test)]
 pub(crate) fn manager_context_entry(
     project_name: &str,
     approved: &str,
     accepted: &str,
     opts: ManagerContextOpts,
+) -> String {
+    manager_context_entry_with_glossary(project_name, approved, accepted, opts, None)
+}
+
+/// The manager's entry with the project's card glossary (`.ppm/glossary.md`) after its rules, when it has one: a change
+/// to the file changes the entry, which is then sent again, with no restart of the chat.
+pub(crate) fn manager_context_entry_with_glossary(
+    project_name: &str,
+    approved: &str,
+    accepted: &str,
+    opts: ManagerContextOpts,
+    glossary: Option<&str>,
 ) -> String {
     let added = if opts.rules {
         crate::org::rules_added_since(approved, accepted)
@@ -117,6 +131,9 @@ pub(crate) fn manager_context_entry(
     }
     if !added.is_empty() {
         parts.push(format!("{ADDED_RULES_HEADING}\n{}", added.join("\n")));
+    }
+    if let Some(glossary) = glossary.filter(|g| !g.trim().is_empty()) {
+        parts.push(crate::assistant::card_glossary::glossary_section(glossary));
     }
     crate::org::neutralize_block_markers(&parts.join("\n\n"))
 }

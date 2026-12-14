@@ -223,6 +223,12 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Err(error) => text_result(&error, true),
             }
         }
+        Some("tools/call") if p["name"] == super::card_offer::TOOL => {
+            match super::card_offer::call(&s, &caller, &p["arguments"]).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(error) => text_result(&error, true),
+            }
+        }
         Some("tools/call") if p["name"] == super::card_lookup::TOOL => {
             // Not on the outside-text allowlist: what a manager wrote is in the answer, so the turn is marked (`mcp.rs` above).
             match super::card_lookup::call(&s, &caller, &p["arguments"]).await {
@@ -520,6 +526,7 @@ mod tests {
         const NON_ASSISTANT_SESSIONS_TOOLS: &[&str] = &[
             "report_to_assistant",
             "report_withdraw",
+            "report_update",
             "open_for_user",
             "manager_spec_status",
             "manager_spec_review",

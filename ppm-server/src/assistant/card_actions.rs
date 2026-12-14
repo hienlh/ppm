@@ -14,7 +14,7 @@
 //! The card store, the clock and the forward are injected, so a test replays the pinned TS scenarios against fakes.
 use super::card_images::{validate_reply_images, ValidImage};
 use super::card_ok::{card_ok_offered, OK_CARD_KINDS};
-use super::telegram::card_format::{js_space, units};
+use super::telegram::card_format::{js_space, ok_does_text, ok_irreversible, one_line, units};
 use super::telegram::document_kind::{display_file_name, is_file_kind_label};
 use super::telegram::documents::{is_stored_telegram_file_path, SentFile};
 use super::telegram::ports::BoxFut;
@@ -477,6 +477,37 @@ fn press_refusal(card: &Value, now: i64, zone: Option<&str>, what: &str) -> Resu
     Ok(())
 }
 
+/// The error a press on a card rewritten since its buttons were drawn gets (`report_update`): the press named another
+/// version of the card, so it is refused rather than applied to words the user never saw.
+pub const CARD_CHANGED: &str = "This card was updated after you saw it; look at it again before you answer.";
+/// The error a first press on a button that cannot be undone gets: the surface asks again, repeating what it does.
+pub const CONFIRM_IRREVERSIBLE: &str = "confirm_irreversible";
+
+/// A press that names a version (`rev`) other than the card's own is refused. Absent: an older surface, taken as is.
+fn stale_press(card: &Value, body: &Value) -> Result<(), Fail> {
+    let Some(seen) = body.get("rev").and_then(Value::as_i64) else { return Ok(()) };
+    let now = card["payload"]["rev"].as_i64().unwrap_or(0);
+    if seen != now {
+        return Err(Fail { status: 409, error: CARD_CHANGED.into(), card: Some(card.clone()), question: None });
+    }
+    Ok(())
+}
+
+/// A button that cannot be undone acts only on a second, confirming press (`confirmed: true`). The first is refused
+/// with `CONFIRM_IRREVERSIBLE` and, as its question, what the button does: every surface asks with those words.
+fn unconfirmed(card: &Value, body: &Value, label: &str, does: Option<String>) -> Result<(), Fail> {
+    if body["confirmed"] == true {
+        return Ok(());
+    }
+    let does = does.map(|d| format!(" {}", one_line(&d))).unwrap_or_default();
+    Err(Fail {
+        status: 409,
+        error: CONFIRM_IRREVERSIBLE.into(),
+        card: Some(card.clone()),
+        question: Some(format!("This cannot be undone. “{}”:{does}", one_line(label))),
+    })
+}
+
 /// How the words went in, on the card this caller answered. Words that started or joined a turn reached the model; words
 /// queued behind the running turn live only in that chat's queue until the next turn opens with them, so the card stays
 /// `pending` until the reconciler sees that turn start, or opens the card again if it never does.
@@ -558,6 +589,10 @@ pub async fn ok_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor
     if card["payload"]["options"].as_array().is_some_and(|o| !o.is_empty()) {
         return Err(fail(400, "This card asks you to pick one of its choices, not for an OK."));
     }
+    stale_press(&card, body)?;
+    if ok_irreversible(&card) {
+        unconfirmed(&card, body, if card["payload"]["draft"].is_object() { "OK, send" } else { "OK" }, ok_does_text(&card))?;
+    }
     let draft = &card["payload"]["draft"];
     let has_draft = draft.is_object();
     let sent = body.get("draftSha256").filter(|v| !v.is_null());
@@ -595,6 +630,10 @@ pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &V
     let Some(option_id) = body["optionId"].as_str() else { return Err(fail(400, "optionId is required")) };
     let Some(option) = options.iter().find(|o| o["id"] == option_id) else { return Err(fail(400, "That is not one of this card's choices.")) };
     let label = option["label"].as_str().unwrap_or("").to_owned();
+    stale_press(&card, body)?;
+    if option["irreversible"] == true {
+        unconfirmed(&card, body, &label, option["description"].as_str().map(str::to_owned))?;
+    }
     let how = How { actor: actor.clone(), choice: Some((option_id.to_owned(), label.clone())), ..How::default() };
     let answer = json!({"choice":{"id":option_id,"label":label},"note":format!("Chose \"{label}\" {}", actor.where_())});
     answer_by_press(&card, answer, &choice_text(&label), how, Via::Forward, cards, env, forward).await
@@ -1101,6 +1140,56 @@ mod tests {
     scenario!(card_actions_trace_answer, "answer-cards");
     scenario!(card_actions_trace_press, "press-cards");
     scenario!(card_actions_trace_reply, "reply-cards");
+
+    /// A button that cannot be undone acts only on the second, confirming press, and a press drawn for an older
+    /// version of the card (`report_update`) is refused rather than applied to words the user never saw.
+    #[tokio::test]
+    async fn irreversible_buttons_ask_again_and_a_press_on_an_old_version_is_refused() {
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(1000)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: Vec::new() })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let insert = |id: &str, payload: Value| {
+            rig.db.lock().unwrap().execute(
+                "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, wake, created_at, updated_at) \
+                 VALUES(?1, 'urgent', '/work/ppm', 'mgr-1', 'Site down', '', 'open', ?2, 'none', 100, 100)",
+                rusqlite::params![id, payload.to_string()],
+            ).unwrap();
+        };
+        let choices = json!({"rev": 1, "options": [
+            {"id":"back","label":"Restore 1.4","description":"Puts 1.4 back now; down ~30 min","irreversible":true},
+            {"id":"wait","label":"Patch 1.5","description":"Keeps 1.5; patch by 20:00"}]});
+        let a = "00000000-0000-4000-8000-00000000000a";
+        insert(a, choices.clone());
+        let actor = Actor::telegram("5");
+
+        let Err(first) = choose_card_option(a, &json!({"optionId":"back","rev":1}), actor.clone(), &rig, &rig, &rig).await else { panic!("asks again") };
+        assert_eq!((first.status, first.error.as_str()), (409, CONFIRM_IRREVERSIBLE));
+        assert_eq!(first.question.as_deref(), Some("This cannot be undone. “Restore 1.4”: Puts 1.4 back now; down ~30 min"));
+        assert_eq!(read(&rig.db.lock().unwrap(), a).unwrap().unwrap()["status"], "open", "nothing happened yet");
+        assert!(rig.forwards.lock().unwrap().calls.is_empty());
+
+        let Err(old) = choose_card_option(a, &json!({"optionId":"back","rev":0,"confirmed":true}), actor.clone(), &rig, &rig, &rig).await else { panic!("old version") };
+        assert_eq!((old.status, old.error.as_str()), (409, CARD_CHANGED));
+
+        let sent = choose_card_option(a, &json!({"optionId":"back","rev":1,"confirmed":true}), actor.clone(), &rig, &rig, &rig).await.unwrap();
+        assert_eq!(sent.card["answer"]["choice"]["id"], "back");
+
+        // A plain choice needs no second press; a surface that names no version is taken as it is.
+        let b = "00000000-0000-4000-8000-00000000000b";
+        insert(b, choices.clone());
+        assert!(choose_card_option(b, &json!({"optionId":"wait"}), actor.clone(), &rig, &rig, &rig).await.is_ok());
+
+        // An OK that cannot be undone asks again with what it does.
+        let c = "00000000-0000-4000-8000-00000000000c";
+        insert(c, json!({"does":"Deletes the old bucket now; it cannot be restored.","irreversible":true}));
+        let Err(ok_first) = ok_card(c, &json!({}), actor.clone(), &rig, &rig, &rig).await else { panic!("asks again") };
+        assert_eq!(ok_first.question.as_deref(), Some("This cannot be undone. “OK”: Deletes the old bucket now; it cannot be restored."));
+        assert!(ok_card(c, &json!({"confirmed":true}), actor, &rig, &rig, &rig).await.is_ok());
+    }
 
     #[tokio::test]
     async fn answer_card_distinguishes_busy_and_failed_from_definitive_stale() {
