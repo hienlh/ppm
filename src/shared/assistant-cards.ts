@@ -98,6 +98,8 @@ export interface AssistantCardAnswer {
   deliveredTo?: string;
   /** Set when the card's author withdrew it (or replaced it with another card). */
   withdrawn?: CardWithdrawal;
+  /** Set when the card went in a bulk dismissal of old reports; its batch brings them back together. */
+  bulk?: { batch: string; olderThanDays: number; by: "user" | "assistant"; project?: string };
 }
 
 /**
@@ -508,6 +510,11 @@ export function isNoReplyText(text: string | null | undefined): boolean {
 /** The withdrawal on a card its author took back; null for any other card. */
 export function cardWithdrawal(card: { status: AssistantCardStatus; answer: AssistantCardAnswer | null }): CardWithdrawal | null {
   return card.status === "dismissed" && card.answer?.withdrawn ? card.answer.withdrawn : null;
+}
+
+/** Whether a card went in a bulk dismissal of old reports (and so Restore can bring it back). */
+export function dismissedInBulk(card: AssistantCard): boolean {
+  return card.status === "dismissed" && typeof card.answer?.bulk?.batch === "string";
 }
 
 /**

@@ -110,6 +110,11 @@ export interface AssistantSettings {
    */
   card_button_ai?: boolean;
   /**
+   * Days before a done or failed report the user never dismissed leaves the waiting counts, the
+   * chips and the default "Waiting on you" list (it stays in the history). 0 = never; default 3.
+   */
+  report_expiry_days?: number;
+  /**
    * Every change an AI makes to rules waits for the user on a card before it is in force: a
    * manager's own `.ppm/manager.md`, `org_rules_propose` on any layer, a new agent's first rules.
    * Off, PPM judges each change itself (agent org chart on: in force at once, a note after, only a
@@ -190,6 +195,7 @@ export const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = {
   restart_news: true,
   waiting_task_reminders: true,
   card_button_ai: true,
+  report_expiry_days: 3,
   rule_changes_need_approval: true,
   auto_readonly_commands: true,
   act_on_own: false,
@@ -360,6 +366,7 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
   const restartNews = readSwitch(raw, "restart_news", errors);
   const waitingTaskReminders = readSwitch(raw, "waiting_task_reminders", errors);
   const cardButtonAi = readSwitch(raw, "card_button_ai", errors);
+  const reportExpiryDays = readReportExpiryDays(raw.report_expiry_days, errors);
   const ruleChangesNeedApproval = readSwitch(raw, "rule_changes_need_approval", errors);
   const autoReadonlyCommands = readSwitch(raw, "auto_readonly_commands", errors);
   const actOnOwn = readSwitch(raw, "act_on_own", errors);
@@ -386,6 +393,7 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
       restart_news: restartNews,
       waiting_task_reminders: waitingTaskReminders,
       card_button_ai: cardButtonAi,
+      report_expiry_days: reportExpiryDays,
       rule_changes_need_approval: ruleChangesNeedApproval,
       auto_readonly_commands: autoReadonlyCommands,
       act_on_own: actOnOwn,
@@ -396,6 +404,18 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
     },
     errors,
   };
+}
+
+/** The longest report expiry, in days. */
+export const REPORT_EXPIRY_DAYS_MAX = 365;
+export const DEFAULT_REPORT_EXPIRY_DAYS = 3;
+
+/** Days before an undismissed report expires: a whole number 0–365 (0 = never), 3 when absent. */
+function readReportExpiryDays(raw: unknown, errors: string[]): number {
+  if (raw === undefined || raw === null) return DEFAULT_REPORT_EXPIRY_DAYS;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= REPORT_EXPIRY_DAYS_MAX) return raw;
+  errors.push(`report_expiry_days must be a whole number of days from 0 to ${REPORT_EXPIRY_DAYS_MAX}`);
+  return DEFAULT_REPORT_EXPIRY_DAYS;
 }
 
 /** Whether a folder is written as an absolute path, on Windows (`C:\…`) or anywhere else (`/…`, `~/…`). */

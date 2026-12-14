@@ -11,7 +11,7 @@
 import { ArrowRight, RotateCcw } from "@/lib/icons";
 import { restoreAssistantCard } from "@/lib/assistant-cards-api";
 import { focusWaitingCards, useOpenCards } from "@/stores/assistant-open-cards-store";
-import { WAITING_CARD_KINDS, cardTaskClosedText, cardWithdrawal, type AssistantCard } from "../../../../shared/assistant-cards";
+import { WAITING_CARD_KINDS, cardTaskClosedText, cardWithdrawal, dismissedInBulk, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton } from "./card-shell";
 import { useCardAction } from "./use-card-action";
 
@@ -20,14 +20,14 @@ export function WithdrawnCardActions({ card }: { card: AssistantCard }) {
   const withdrawn = cardWithdrawal(card);
   const open = useOpenCards(false);
   const { busy, error, run } = useCardAction();
-  if (!withdrawn) return null;
-  const next = withdrawn.supersededBy;
+  if (!withdrawn && !dismissedInBulk(card)) return null;
+  const next = withdrawn?.supersededBy;
   const nextWaits = !!next && (open ?? []).some((c) => c.id === next.id);
   return (
     <div className="border-t border-border px-3.5 py-2" data-card-withdrawn-actions="">
       {error && <p className="pb-2 text-xs text-error" role="alert">{error}</p>}
       <div className="flex flex-row-reverse gap-2 *:flex-1 md:flex-row md:*:flex-none">
-        {nextWaits && (
+        {next && nextWaits && (
           <CardButton onClick={() => focusWaitingCards(card.projectName, next.id)} title={`Go to "${next.title}"`}>
             <ArrowRight className="size-3.5" />Show new card
           </CardButton>

@@ -13,6 +13,8 @@ import { browserTimeZone, getAssistantSettings, patchAssistantSettings, type Ass
 import { isClockTime, type QuietHours } from "../../../../shared/assistant-quiet-hours";
 import type { DigestSettings } from "../../../../shared/assistant-digest";
 import { SettingLine, SettingsCard } from "./assistant-settings-card";
+import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
+import { DEFAULT_REPORT_EXPIRY_DAYS, REPORT_EXPIRY_DAYS_MAX } from "../../../../shared/assistant-settings";
 
 export const DIGEST_HINT = "Asks each manager chat (queued while it is busy), then sends one digest.";
 export const QUIET_HINT = "Messages are held until quiet hours end. Urgent items go out at once.";
@@ -21,12 +23,15 @@ export const RESTART_NEWS_HINT = "After every restart, PPM wakes the Assistant w
 export const CARD_BUTTON_AI_LABEL = "Check card buttons with Claude Haiku";
 export const CARD_BUTTON_AI_HINT = "Before a manager's decision card reaches you, one short Haiku call checks its buttons: a label that can be read two ways, two buttons that look alike but do opposite things, a glossary word used in another sense. Such a card goes back to the manager to rewrite. The same call reads a Telegram reply in words, to offer you the button it picks. Uses your Claude account."
 
-interface Saved { digest: DigestSettings; quiet: QuietHours; timezone: string | undefined; restartNews: boolean; cardButtonAi: boolean }
+export const REPORT_EXPIRY_LABEL = "Reports leave Waiting on you after";
+export const REPORT_EXPIRY_HINT = "Done and failed reports you never dismissed stop counting after this many days: they leave the counts, the project chips and Waiting on you, and stay in the history. 0 keeps them until you dismiss them.";
+
+interface Saved { digest: DigestSettings; quiet: QuietHours; timezone: string | undefined; restartNews: boolean; cardButtonAi: boolean; reportExpiryDays: number }
 
 function savedFrom(res: AssistantSettingsResponse): Saved {
   const s = res.settings;
   // A server older than the switch sends none; the news is on unless switched off.
-  return { digest: s.digest, quiet: s.quiet_hours, timezone: s.timezone, restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false };
+  return { digest: s.digest, quiet: s.quiet_hours, timezone: s.timezone, restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false, reportExpiryDays: s.report_expiry_days ?? DEFAULT_REPORT_EXPIRY_DAYS };
 }
 
 /** The read-only line naming the zone the times are in. */
@@ -56,6 +61,37 @@ function TimeField({ label, value, disabled, onCommit }: { label: string; value:
   );
 }
 
+/** A whole number of days, saved once the field is left; anything else goes back to the saved value. */
+function DaysField({ label, value, disabled, onCommit }: { label: string; value: number; disabled: boolean; onCommit: (v: number) => void }) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  const commit = () => {
+    const n = Number(text);
+    if (text.trim() !== "" && Number.isInteger(n) && n >= 0 && n <= REPORT_EXPIRY_DAYS_MAX) { if (n !== value) onCommit(n); }
+    else setText(String(value));
+  };
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <Input
+        type="number"
+        inputMode="numeric"
+        min={0}
+        max={REPORT_EXPIRY_DAYS_MAX}
+        step={1}
+        aria-label={label}
+        value={text}
+        disabled={disabled}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+        className={`${TEXT_CONTROL_HEIGHT} w-16 px-2 text-xs tabular-nums`}
+        data-report-expiry-days=""
+      />
+      <span className="text-xs text-text-secondary">days</span>
+    </span>
+  );
+}
+
 export function AssistantDigestQuietSection() {
   const [saved, setSaved] = useState<Saved | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -78,7 +114,7 @@ export function AssistantDigestQuietSection() {
 
   // A time is read in the zone it was saved in, so saving one sends this browser's zone; the
   // restart-news switch holds no time and leaves the saved zone alone.
-  const save = async (patch: { digest?: DigestSettings; quiet_hours?: QuietHours; restart_news?: boolean; card_button_ai?: boolean }) => {
+  const save = async (patch: { digest?: DigestSettings; quiet_hours?: QuietHours; restart_news?: boolean; card_button_ai?: boolean; report_expiry_days?: number }) => {
     setSaving(true);
     try {
       const holdsTime = patch.digest !== undefined || patch.quiet_hours !== undefined;
@@ -122,6 +158,10 @@ export function AssistantDigestQuietSection() {
           <SettingLine label={CARD_BUTTON_AI_LABEL} note={CARD_BUTTON_AI_HINT}>
             <Switch aria-label={CARD_BUTTON_AI_LABEL} checked={saved.cardButtonAi} disabled={saving}
               onCheckedChange={(card_button_ai) => void save({ card_button_ai })} />
+          </SettingLine>
+          <SettingLine label={REPORT_EXPIRY_LABEL} note={REPORT_EXPIRY_HINT}>
+            <DaysField label={REPORT_EXPIRY_LABEL} value={saved.reportExpiryDays} disabled={saving}
+              onCommit={(report_expiry_days) => void save({ report_expiry_days })} />
           </SettingLine>
         </SettingsCard>
       </div>
