@@ -18,8 +18,10 @@ export function openWaitingWindow(target: WaitingTarget = {}): string {
     else if (windowId) useWindowStore.getState().focus(windowId);
   }
   else if (!existing && panel && !store.isMobile()) {
-    const width = Math.min(1120, window.innerWidth - 48), height = Math.min(800, window.innerHeight - 64);
-    store.popOutTab(id, panel.id, { rect: { x: (window.innerWidth - width) / 2, y: 32, w: width, h: height } });
+    // Floating-window coordinates belong to the content layer, excluding the workspace sidebar.
+    const bounds = useWindowStore.getState().bounds;
+    const width = Math.min(1120, bounds.w - 32), height = Math.min(800, bounds.h - 48);
+    store.popOutTab(id, panel.id, { rect: { x: (bounds.w - width) / 2, y: 24, w: width, h: height } });
   }
   return id;
 }

@@ -52,6 +52,7 @@ const call = async (method, path, body) => {
   return [r.status, await r.json().catch(() => null)];
 };
 assert.equal((await call("POST", "/api/projects", { path: alpha, name: "alpha" }))[0], 201);
+assert.equal((await call('PUT','/api/settings/theme',{style:'aurora',mode:'dark'}))[0],200);
 const beta = join(out, "beta");
 mkdirSync(beta, { recursive: true });
 assert.equal((await call("POST", "/api/projects", { path: beta, name: "beta" }))[0], 201);
@@ -81,13 +82,21 @@ for (const [name,width,height] of [['desktop',1440,900],['phone',390,844]]) {
  const ctx=await browser.newContext({viewport:{width,height},serviceWorkers:'block'});
  await ctx.addInitScript(t=>{
   localStorage.setItem('ppm-auth-token',t);
+  localStorage.setItem('ppm-settings',JSON.stringify({themeStyle:'aurora',themeMode:'dark'}));
   localStorage.setItem('ppm-onboarding-v1',JSON.stringify({version:1,status:'dismissed',completed:[],skipped:[]}));
  },token);
  const pg=await ctx.newPage(); pg.on('pageerror',e=>errors.push(String(e)));
  await pg.goto(base+'/waiting');
  const win=pg.locator('[data-waiting-window]:visible');
  await win.waitFor({timeout:45000});
+ const windowBox=await win.boundingBox();
+ assert.ok(windowBox.x>=0 && windowBox.x+windowBox.width<=width,'Waiting stays inside the viewport');
  await waitFor('four list items',async()=>await win.locator('[data-waiting-item]').count()===4);
+ await waitFor('dark theme',async()=>await pg.locator('html').evaluate(e=>e.classList.contains('dark')));
+ // This minimal scratch install has no extension host; dismiss its unrelated startup toast.
+ await pg.waitForTimeout(1500);
+ for(const close of await pg.locator('[data-sonner-toast] [data-close-button]').all()) await close.click();
+ await pg.waitForTimeout(500);
  assert.equal(await win.locator('header [data-waiting-decisions]').innerText(),'2');
  assert.equal(await win.locator('header [data-waiting-reports]').innerText(),'2');
  await pg.screenshot({path:join(out,name+'-list.png')});
@@ -100,13 +109,22 @@ for (const [name,width,height] of [['desktop',1440,900],['phone',390,844]]) {
  await win.locator(`[data-waiting-item="${ids[0]}"]`).click();
  const detail=win.locator('[data-waiting-detail]');
  await detail.getByRole('button',{name:'Merge now',exact:true}).waitFor();
+ const primary=detail.getByRole('button',{name:'Merge now',exact:true});
+ const primaryBox=await primary.boundingBox();
+ assert.equal(primaryBox.height,width<768?26:28);
+ if(width<768) {
+  assert.ok(primaryBox.y>height/2 && primaryBox.y+primaryBox.height<=height,'phone actions stay in the visible thumb zone');
+  await detail.getByRole('button',{name:'Write an answer',exact:true}).click();
+  await detail.getByRole('textbox').waitFor();
+  await detail.getByRole('button',{name:'Write an answer',exact:true}).click();
+ }
  await pg.screenshot({path:join(out,name+'-card.png')});
  const chosen=pg.waitForResponse(r=>r.url().includes('/choose')&&r.request().method()==='POST');
  await detail.getByRole('button',{name:'Merge now',exact:true}).click();
  assert.equal((await chosen).status(),200);
  await waitFor('answer advances',async()=>await win.locator('[data-waiting-detail]').getAttribute('data-waiting-detail')===ids[1]);
  if(width<768) await win.getByRole('button',{name:'Back',exact:true}).click();
- await win.getByRole('navigation',{name:'Kind filters'}).getByRole('button',{name:/Unread reports/}).click();
+ await win.getByRole('navigation',{name:'Kind filters'}).getByRole('button',{name:/^Unread reports/}).click();
  assert.equal(await win.locator('[data-waiting-item]').count(),2);
  await win.locator(`[data-waiting-item="${ids[2]}"]`).click();
  await detail.getByRole('button',{name:'Dismiss',exact:true}).click();
