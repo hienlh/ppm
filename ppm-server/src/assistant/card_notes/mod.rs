@@ -5,17 +5,27 @@
 //! one") and does not ask a manager about something the user already settled.
 //!
 //! Each answer is kept as what PPM saw happen (the card, the time, the channel, what was pressed or typed); the entry is
-//! written when the turn starts, from the card as stored then (`text.rs`). Kept in memory: after a restart the cards
-//! themselves still say who answered them, and `card_lookup` lists the latest answers from the store.
+//! written when the turn starts, from the card as stored then (`text.rs`).
+//!
+//! The notes outlive a restart: in production they are mirrored into the settings row `assistant_card_answer_notes`
+//! (`install_store`, from `assistant/startup.rs`). An answer pressed just before a restart PPM itself started (an install
+//! the user had just approved on a card) is exactly the one the next turn, the restart news, has to know of; kept only in
+//! memory, the new process woke the Assistant with no idea what the user had just said.
 pub(crate) mod entry;
 pub(crate) mod listener;
 pub(crate) mod text;
 
+use crate::assistant::restart_news::RowStore;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// The settings row the notes are mirrored into.
+pub(crate) const CARD_NOTES_ROW: &str = "assistant_card_answer_notes";
 
 /// What the user did on a card, as PPM recorded it when the answer left.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum NotedCardAnswer {
     /// OK on a needs-decision card; `draft_to` is the recipient of the draft it approved.
     Ok { draft_to: Option<String> },
@@ -29,7 +39,8 @@ pub(crate) enum NotedCardAnswer {
     Dismissed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum NoteChannel {
     Ppm,
     Telegram,
@@ -46,7 +57,8 @@ impl NoteChannel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum CardAnswerNote {
     Card {
         card_id: String,
@@ -81,9 +93,97 @@ impl CardAnswerNote {
 /// Most answers kept per session between two of its turns; the oldest go first.
 pub(crate) const MAX_CARD_ANSWER_NOTES: usize = 30;
 
-fn notes() -> &'static Mutex<HashMap<String, Vec<CardAnswerNote>>> {
-    static NOTES: OnceLock<Mutex<HashMap<String, Vec<CardAnswerNote>>>> = OnceLock::new();
-    NOTES.get_or_init(Default::default)
+type NotesBySession = HashMap<String, Vec<CardAnswerNote>>;
+
+/// The notes waiting per session, and the row they are mirrored into once one is installed.
+#[derive(Default)]
+pub(crate) struct Notes {
+    by_session: Mutex<NotesBySession>,
+    store: Mutex<Option<Arc<dyn RowStore>>>,
+}
+
+/// What the row holds: version 1, the notes per session id.
+#[derive(Serialize, Deserialize)]
+struct StoredNotes {
+    version: u32,
+    sessions: NotesBySession,
+}
+
+/// The notes a row holds; nothing for a missing, unreadable or unknown row.
+fn parse_stored(text: Option<&str>) -> NotesBySession {
+    text.and_then(|t| serde_json::from_str::<StoredNotes>(t).ok())
+        .filter(|s| s.version == 1)
+        .map(|s| s.sessions)
+        .unwrap_or_default()
+}
+
+impl Notes {
+    /// Mirrors the notes into `store` from now on, after taking in what it held: the answers a previous run noted and
+    /// no turn read. Notes this run already took are merged with them, each answer once.
+    pub(crate) fn install_store(&self, store: Arc<dyn RowStore>) {
+        let stored = parse_stored(store.load().as_deref());
+        let mut all = self.by_session.lock().unwrap();
+        for (session, list) in stored {
+            for note in list {
+                push_note(all.entry(session.clone()).or_default(), note);
+            }
+        }
+        all.retain(|_, l| !l.is_empty());
+        save(&store, &all);
+        *self.store.lock().unwrap() = Some(store);
+    }
+
+    fn persist(&self, all: &NotesBySession) {
+        if let Some(store) = self.store.lock().unwrap().as_ref() {
+            save(store, all);
+        }
+    }
+
+    pub(crate) fn note(&self, session_id: &str, note: CardAnswerNote) {
+        let mut all = self.by_session.lock().unwrap();
+        if push_note(all.entry(session_id.to_owned()).or_default(), note) {
+            self.persist(&all);
+        }
+    }
+
+    pub(crate) fn take(&self, session_id: &str) -> Vec<CardAnswerNote> {
+        let mut all = self.by_session.lock().unwrap();
+        let taken = all.remove(session_id).unwrap_or_default();
+        if !taken.is_empty() {
+            self.persist(&all);
+        }
+        taken
+    }
+}
+
+fn save(store: &Arc<dyn RowStore>, all: &NotesBySession) {
+    match serde_json::to_string(&StoredNotes { version: 1, sessions: all.clone() }) {
+        Ok(text) => store.save(&text),
+        Err(e) => log_warn!("assistant-cards", "could not save the answered cards waiting for the next turn: {e}"),
+    }
+}
+
+/// Adds `note` unless the same answer is already there, keeping the latest `MAX_CARD_ANSWER_NOTES`; whether it was added.
+fn push_note(list: &mut Vec<CardAnswerNote>, note: CardAnswerNote) -> bool {
+    if list.iter().any(|n| same_answer(n, &note)) {
+        return false;
+    }
+    list.push(note);
+    list.sort_by_key(CardAnswerNote::at);
+    if list.len() > MAX_CARD_ANSWER_NOTES {
+        list.drain(..list.len() - MAX_CARD_ANSWER_NOTES);
+    }
+    true
+}
+
+fn notes() -> &'static Notes {
+    static NOTES: OnceLock<Notes> = OnceLock::new();
+    NOTES.get_or_init(Notes::default)
+}
+
+/// Production only (`assistant/startup.rs`): the process-wide notes are mirrored into `store` from now on.
+pub(crate) fn install_store(store: Arc<dyn RowStore>) {
+    notes().install_store(store);
 }
 
 /// The same answer, noted twice (a change event heard again): it is told once.
@@ -99,20 +199,12 @@ fn same_answer(a: &CardAnswerNote, b: &CardAnswerNote) -> bool {
 
 /// One answer for `session_id`'s next turn.
 pub(crate) fn note_card_answered(session_id: &str, note: CardAnswerNote) {
-    let mut all = notes().lock().unwrap();
-    let list = all.entry(session_id.to_owned()).or_default();
-    if list.iter().any(|n| same_answer(n, &note)) {
-        return;
-    }
-    list.push(note);
-    if list.len() > MAX_CARD_ANSWER_NOTES {
-        list.drain(..list.len() - MAX_CARD_ANSWER_NOTES);
-    }
+    notes().note(session_id, note);
 }
 
 /// The answers noted for this session since its last turn, oldest first, once; empty when none.
 pub(crate) fn take_card_answer_notes(session_id: &str) -> Vec<CardAnswerNote> {
-    notes().lock().unwrap().remove(session_id).unwrap_or_default()
+    notes().take(session_id)
 }
 
 #[cfg(test)]
@@ -137,6 +229,56 @@ mod tests {
         note_card_answered("notes-dup", choice("c1", 6));
         assert_eq!(take_card_answer_notes("notes-dup").len(), 2);
         assert!(take_card_answer_notes("notes-dup").is_empty());
+    }
+
+    /// The incident this guards: the user OKs a card, the install it approved restarts PPM, and the restart-news turn of
+    /// the new process must still be told of the OK.
+    #[test]
+    fn notes_a_run_did_not_hand_to_a_turn_are_there_after_a_restart_and_taken_once() {
+        use crate::assistant::restart_news::MemoryStore;
+        let row = Arc::new(MemoryStore::default());
+        let before = Notes::default();
+        before.install_store(row.clone());
+        before.note("main", choice("install", 10));
+        before.note("main", choice("changelog", 11));
+        before.note("other", choice("x", 12));
+        assert!(before.take("other").len() == 1, "a turn of another session takes only its own");
+        // The process ends here; a new one starts with an empty memory and the same row.
+        let after = Notes::default();
+        // Something noted in the new run before the store was installed is kept beside what the row held.
+        after.note("main", choice("late", 13));
+        after.install_store(row.clone());
+        let got: Vec<String> = after
+            .take("main")
+            .into_iter()
+            .map(|n| match n {
+                CardAnswerNote::Card { card_id, .. } => card_id,
+                CardAnswerNote::Task { task_id, .. } => task_id,
+            })
+            .collect();
+        assert_eq!(got, ["install", "changelog", "late"]);
+        assert!(after.take("main").is_empty());
+        // Taken means gone from the row too: a third run tells nothing again.
+        let third = Notes::default();
+        third.install_store(row);
+        assert!(third.take("main").is_empty() && third.take("other").is_empty());
+    }
+
+    #[test]
+    fn every_kind_of_note_survives_the_row_and_an_unknown_row_is_ignored() {
+        let all = vec![
+            CardAnswerNote::Card { card_id: "a".into(), at: 1, channel: NoteChannel::Ppm, answer: NotedCardAnswer::Ok { draft_to: Some("manager".into()) }, project_name: "p".into(), to_chat: false },
+            CardAnswerNote::Card { card_id: "b".into(), at: 2, channel: NoteChannel::Telegram, answer: NotedCardAnswer::Reply { text: "đợi đã".into(), voice: true, images: 2 }, project_name: "p".into(), to_chat: true },
+            CardAnswerNote::Card { card_id: "c".into(), at: 3, channel: NoteChannel::Ppm, answer: NotedCardAnswer::Decision { approved: false }, project_name: "p".into(), to_chat: false },
+            CardAnswerNote::Card { card_id: "d".into(), at: 4, channel: NoteChannel::Ppm, answer: NotedCardAnswer::Dismissed, project_name: "p".into(), to_chat: false },
+            CardAnswerNote::Task { at: 5, channel: NoteChannel::Telegram, task_ref: "ppm/283".into(), task_id: "t".into(), project_name: "ppm".into(), voice: false, to_child: true },
+        ];
+        let mut sessions = NotesBySession::new();
+        sessions.insert("s".into(), all.clone());
+        let text = serde_json::to_string(&StoredNotes { version: 1, sessions }).unwrap();
+        assert_eq!(parse_stored(Some(&text))["s"], all);
+        assert!(parse_stored(Some(r#"{"version":2,"sessions":{"s":[]}}"#)).is_empty());
+        assert!(parse_stored(Some("not json")).is_empty() && parse_stored(None).is_empty());
     }
 
     #[test]

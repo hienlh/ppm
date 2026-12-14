@@ -9,7 +9,7 @@
 const CWD: &str = "\u{1}CWD\u{1}";
 
 const PAGES: &[(&str, &str)] = &[
-    ("start", "Usage: ppm start [options]\n\nStart the PPM server (background by default)\n\nOptions:\n  --minimal          Minimal workspace: chat, files, editor and settings\n  -p, --port <port>  Port to listen on\n  -s, --share        (deprecated) Tunnel is now always enabled\n  --profile <name>   DB profile name (e.g. 'dev' → ppm.dev.db)\n  -h, --help         display help for command"),
+    ("start", "Usage: ppm start [options]\n\nStart the PPM server (background by default)\n\nOptions:\n  --minimal          Minimal workspace: chat, files, editor and settings\n  -p, --port <port>  Port to listen on\n  -s, --share        (deprecated) Tunnel is now always enabled\n  --profile <name>   DB profile name (e.g. 'dev' → ppm.dev.db)\n  --reason <text>    Why PPM is started (free text: the job and card); the PPM\n                     Assistant is told\n  -h, --help         display help for command"),
     ("restart", "Usage: ppm restart [options]\n\nRestart the server (keeps tunnel alive)\n\nOptions:\n  --force          Force resume from paused state\n  --reason <text>  Why PPM is restarted (watchdog, recycle, or free text); the\n                   PPM Assistant is told\n  -h, --help       display help for command"),
     ("status", "Usage: ppm status [options]\n\nShow PPM daemon status\n\nOptions:\n  -a, --all   Show all PPM and cloudflared processes (including untracked)\n  --json      Output as JSON\n  -h, --help  display help for command"),
     ("logs issues", "Usage: ppm logs issues [options] [command]\n\nThe errors and warnings of the last 24 hours, sorted into issues by AI (as the\nLogs window shows them)\n\nOptions:\n  --dismissed               Include dismissed issues\n  --json                    Print JSON\n  -h, --help                display help for command\n\nCommands:\n  analyze [options]         Sort the errors and warnings no issue covers yet,\n                            and wait for the result\n  auto <state>              Turn automatic sorting on or off\n  dismiss <id>              Hide an issue; a later sort keeps it hidden\n  undismiss [options] [id]  Bring a dismissed issue back, or every one with\n                            --all"),
@@ -221,6 +221,15 @@ mod tests {
         assert!(page_for(&args(&["start", "--help"])).unwrap().starts_with("Usage: ppm start [options]"));
         assert!(page_for(&args(&["start", "--port", "9", "-h"])).unwrap().starts_with("Usage: ppm start"));
         assert!(page_for(&args(&["start", "--", "--help"])).is_none());
+    }
+
+    /// `ppm start --help` is answered from this page and the option gate from the declaration: one cannot gain an option
+    /// the other lacks (`--reason`, ppm-rs only, is dropped from the paired TS comparison by `rust-only-help.mjs`).
+    #[test]
+    fn the_start_page_is_its_declaration() {
+        let page = page_for(&args(&["start", "--help"])).unwrap();
+        assert_eq!(page.trim_end(), super::super::family_help::start().trim_end());
+        assert!(page_for(&args(&["start", "--reason", "--help"])).is_none(), "--help as the reason's value is no help flag");
     }
 
     #[test]

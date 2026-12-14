@@ -353,10 +353,23 @@ fn start_kind_text(kind: Option<&Value>) -> &'static str {
     }
 }
 
+/// A version and, when the restart names it, the build it is (`toBuild`/`fromBuild`): a dev build installed before its
+/// version was bumped shares the release's version, and only the build tells the two apart.
+fn with_build(version: String, build: Option<&Value>) -> String {
+    let build = p(build, 40);
+    if build.is_empty() {
+        version
+    } else {
+        format!("{version} (build {build})")
+    }
+}
+
 fn restart_line(r: &Value) -> String {
-    let to = p(f(r, "toVersion"), 40);
+    let to = with_build(p(f(r, "toVersion"), 40), f(r, "toBuild"));
     let from = match (f(r, "fromVersion"), f(r, "toVersion")) {
-        (Some(from), to_raw) if truthy(Some(from)) && Some(from) != to_raw => p(Some(from), 40),
+        (Some(from), to_raw) if truthy(Some(from)) && Some(from) != to_raw => with_build(p(Some(from), 40), f(r, "fromBuild")),
+        // Same version, another build: said as a change of build.
+        _ if truthy(f(r, "fromBuild")) && truthy(f(r, "toBuild")) => with_build(p(f(r, "toVersion"), 40), f(r, "fromBuild")),
         _ => String::new(),
     };
     let mut parts: Vec<String> = vec![];
@@ -658,6 +671,26 @@ mod tests {
         assert!(both.starts_with(&memory_wait_heading()) && both.contains("\n\nManager news"), "{both}");
         let many: Vec<Value> = (0..14).map(|i| json!({"kind":"memory_wait","key":format!("k{i}"),"project":"p","sessionId":"s","at":0,"text":"t"})).collect();
         assert!(render(&[], &many).unwrap().ends_with("- And 2 more chats waiting for memory."));
+    }
+
+    /// The incident: an install script restarted PPM on a new build whose version was not bumped. The news must say why
+    /// (the `--reason` naming the job and card), who asked, and which build now runs.
+    #[test]
+    fn restart_news_names_the_reason_the_requester_and_the_build() {
+        let restart = |r: Value| json!({"kind":"restart","key":"r","restart":{"restarts":[r],"chats":[]}});
+        let same_version = json!({"at":0,"kind":"upgrade","toVersion":"0.28.0-beta.2","toBuild":"7d104e6a4","fromBuild":"1111aaaa2",
+            "detail":"install build 7d104e6a4 (task ppm/283, card e9bcb482)","requestedBy":"ppm start (swap-beta2.ps1)","cleanStop":true});
+        let text = render(&[], &[restart(same_version)]).unwrap();
+        assert!(text.contains("PPM was upgraded (\"install build 7d104e6a4 (task ppm/283, card e9bcb482)\")."), "{text}");
+        assert!(text.contains("Requested by \"ppm start (swap-beta2.ps1)\"."), "{text}");
+        assert!(text.contains("Version 0.28.0-beta.2 (build 1111aaaa2) → 0.28.0-beta.2 (build 7d104e6a4)."), "{text}");
+        let new_version = json!({"at":0,"kind":"upgrade","toVersion":"0.28.0-beta.3","fromVersion":"0.28.0-beta.2","toBuild":"abc1234"});
+        let text = render(&[], &[restart(new_version)]).unwrap();
+        assert!(text.contains("Version 0.28.0-beta.2 → 0.28.0-beta.3 (build abc1234)."), "{text}");
+        let same_build = json!({"at":0,"kind":"manual","toVersion":"0.28.0-beta.3","toBuild":"abc1234"});
+        assert!(render(&[], &[restart(same_build)]).unwrap().contains("Version 0.28.0-beta.3 (build abc1234)."));
+        let no_build = json!({"at":0,"kind":"manual","toVersion":"0.28.0-beta.3"});
+        assert!(render(&[], &[restart(no_build)]).unwrap().contains("Version 0.28.0-beta.3."));
     }
 
     #[test]

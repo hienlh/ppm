@@ -300,15 +300,39 @@ async fn ppm_status(s: &Server) -> Result<String, String> {
     if let Some(spid) = supervised_pid {
         supervisor["pid"] = json!(spid);
     }
+    // Why this run started and who asked, as the run log recorded it at start (the restart news says the same).
+    let this_run = crate::api::db(s.clone(), move |db| {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = db
+            .query_row("SELECT value FROM settings WHERE key=?", [crate::assistant::restart_news::SERVER_RUN_LOG_ROW], |r| r.get(0))
+            .optional()?;
+        Ok(crate::assistant::restart_news::parse_runs(raw.as_deref()).into_iter().rev().find(|r| r.pid == pid as i64))
+    })
+    .await
+    .ok()
+    .flatten();
+    let start_reason = this_run.map(|r| {
+        let mut v = json!({ "kind": r.start_reason });
+        if let Some(d) = r.start_detail {
+            v["detail"] = json!(d);
+        }
+        if let Some(by) = r.requested_by {
+            v["requestedBy"] = json!(by);
+        }
+        v
+    });
 
     let payload = json!({
         "version": crate::ops::upgrade::VERSION,
+        // The commit this binary was built from: a dev build of an unbumped version is told apart by it.
+        "build": crate::ops::upgrade::BUILD_SHA,
         "install": { "kind": "binary", "folder": install_folder },
         "server": {
             "pid": pid,
             "startedAt": iso_ms(now - uptime_sec * 1000),
             "uptimeSec": uptime_sec,
             "lastRestartLogged": last_restart_logged,
+            "startReason": start_reason,
         },
         "database": { "profile": db_profile, "file": db_file },
         "supervisor": supervisor,

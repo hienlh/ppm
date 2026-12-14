@@ -9,6 +9,11 @@ fn page(cmd: Cmd) -> String {
     help_text(&[&Cmd::new("ppm", ""), &cmd], stream_help_width(false))
 }
 
+/// The help page of one declared command.
+pub(crate) fn page_of(cmd: Cmd) -> String {
+    page(cmd)
+}
+
 /// The lifecycle commands as TS declares them (`src/index.ts`). `lifecycle_gate` parses a command's
 /// arguments with these before it does anything, so an option it does not declare is refused the way
 /// Commander refuses it.
@@ -18,16 +23,20 @@ pub(crate) fn start_cmd() -> Cmd {
         .opt("-p, --port <port>", "Port to listen on")
         .opt("-s, --share", "(deprecated) Tunnel is now always enabled")
         .opt("--profile <name>", "DB profile name (e.g. 'dev' → ppm.dev.db)")
+        // Rust-only (docs/deviations.md), like the two below: the TS page `ppm start --help` prints stays TS's.
+        .opt("--reason <text>", "Why PPM is started (free text: the job and card); the PPM Assistant is told")
 }
 
 pub(crate) fn stop_cmd() -> Cmd {
     Cmd::new("stop", "Stop the PPM server (supervisor stays alive)")
         .opt("-a, --all", "Kill all PPM and cloudflared processes (including untracked)")
         .opt("--kill", "Full shutdown (kills supervisor too)")
+        .opt("--reason <text>", "Why PPM is stopped, told with the next start (free text: the job and card)")
 }
 
 pub(crate) fn down_cmd() -> Cmd {
     Cmd::new("down", "Fully shut down PPM (supervisor + server + tunnel)")
+        .opt("--reason <text>", "Why PPM is shut down, told with the next start (free text: the job and card)")
 }
 
 pub(crate) fn restart_cmd() -> Cmd {

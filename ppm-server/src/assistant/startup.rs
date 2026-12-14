@@ -783,6 +783,9 @@ pub(crate) fn suppresses_done_notification(session_id: &str) -> bool {
 pub fn start(s: Server) -> Option<Arc<Started>> {
     let Ports { control, lifecycle } = ports::get()?;
     stop();
+    // The cards the user answered that no turn read yet, the previous run's included: before any turn can start, so the
+    // restart news of an install the user approved on a card still says they approved it.
+    super::card_notes::install_store(Arc::new(row(&s, super::card_notes::CARD_NOTES_ROW)));
 
     let queue = WakeQueue::new(wake_deps(&s, control.clone()));
     let watch = WatchService::new(watch_deps(&s, control.clone()), queue.clone());
@@ -797,7 +800,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         let s = s.clone();
         move || assistant_settings(&s).map(|a| a["restart_news"] != false).unwrap_or(true)
     };
-    let start = restart_news::record_server_start(&log, now, std::process::id() as i64, VERSION, given.as_ref(), |previous| {
+    let start = restart_news::record_server_start(&log, now, std::process::id() as i64, VERSION, crate::ops::upgrade::BUILD_SHA, given.as_ref(), |previous| {
         restart_news::take_ordered_stop(&home, previous.pid, previous.started_at, now)
     });
     // The previous run's start bounds both scans: older unfinished work is not this restart's doing.

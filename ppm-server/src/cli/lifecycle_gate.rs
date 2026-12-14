@@ -73,6 +73,9 @@ mod tests {
         assert!(ok("start", &["--port=8483"]).is_ok());
         assert!(ok("stop", &["-a", "--kill"]).is_ok());
         assert!(ok("restart", &["--force", "--reason", "watchdog"]).is_ok());
+        assert!(ok("start", &["--reason", "upgrade: install build 7d104e6a4 (card e9bcb482)"]).is_ok());
+        assert!(ok("stop", &["--kill", "--reason=swap for ppm/283"]).is_ok());
+        assert!(ok("down", &["--reason", "rollback"]).is_ok());
         assert!(ok("init", &["-y", "--no-auth", "--scan", "/x", "--device-name", "n"]).is_ok());
         let help = ok("stop", &["--help"]).expect_err("help");
         assert_eq!(help.code, 0);

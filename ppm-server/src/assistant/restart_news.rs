@@ -130,12 +130,19 @@ pub fn take_ordered_stop(ppm_dir: &Path, pid: i64, started_at: i64, now: i64) ->
 
 // ── Run log (`server-run-log.ts`) ─────────────────────────────────────────────
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ServerRun {
     pub pid: i64,
     pub version: String,
+    /// The commit the binary was built from (`ops::upgrade::BUILD_SHA`); `None` for a run recorded before builds were
+    /// named, or a binary that names none.
+    pub build: Option<String>,
     pub started_at: i64,
     pub start_reason: Option<String>,
+    /// What the supervisor, or the `--reason` of the command that restarted PPM, said about this start.
+    pub start_detail: Option<String>,
+    /// Who asked for this start (`ppm restart` from a chat, a script, the watchdog…), when it was recorded.
+    pub requested_by: Option<String>,
     pub stopped_at: Option<i64>,
     pub stop_trigger: Option<String>,
 }
@@ -143,8 +150,17 @@ pub struct ServerRun {
 impl ServerRun {
     fn to_json(&self) -> Value {
         let mut v = json!({"pid": self.pid, "version": self.version, "startedAt": self.started_at});
+        if let Some(b) = &self.build {
+            v["build"] = json!(b);
+        }
         if let Some(r) = &self.start_reason {
             v["startReason"] = json!(r);
+        }
+        if let Some(d) = &self.start_detail {
+            v["startDetail"] = json!(d);
+        }
+        if let Some(by) = &self.requested_by {
+            v["requestedBy"] = json!(by);
         }
         if let Some(t) = self.stopped_at {
             v["stoppedAt"] = json!(t);
@@ -158,8 +174,11 @@ impl ServerRun {
         Some(Self {
             pid: v["pid"].as_i64()?,
             version: v["version"].as_str()?.to_owned(),
+            build: v["build"].as_str().map(str::to_owned),
             started_at: v["startedAt"].as_i64()?,
             start_reason: v["startReason"].as_str().map(str::to_owned),
+            start_detail: v["startDetail"].as_str().map(str::to_owned),
+            requested_by: v["requestedBy"].as_str().map(str::to_owned),
             stopped_at: v["stoppedAt"].as_i64(),
             stop_trigger: v["stopTrigger"].as_str().map(str::to_owned),
         })
@@ -194,8 +213,9 @@ fn write_runs(store: &dyn RowStore, runs: &[ServerRun]) {
 }
 
 /// The restart this start amounts to, from what the supervisor said and what the last run left. `ordered_stop` is the
-/// supervisor's note that it stopped the previous run on purpose.
-pub fn describe_start(now: i64, version: &str, given: Option<&StartReason>, previous: Option<&ServerRun>, ordered_stop: Option<&str>) -> Value {
+/// supervisor's note that it stopped the previous run on purpose. `build` is this binary's commit: told as `toBuild`,
+/// and the previous run's as `fromBuild` when it differs, so two builds sharing a version are still told apart.
+pub fn describe_start(now: i64, version: &str, build: Option<&str>, given: Option<&StartReason>, previous: Option<&ServerRun>, ordered_stop: Option<&str>) -> Value {
     let wrote_stop = previous.map(|p| p.stopped_at.is_some());
     // "Not clean" is only said of a stop nothing explains: no stop written and none ordered.
     let clean_stop = previous.map(|_| wrote_stop == Some(true) || ordered_stop.is_some());
@@ -219,6 +239,12 @@ pub fn describe_start(now: i64, version: &str, given: Option<&StartReason>, prev
     if let Some(p) = previous.filter(|p| p.version != version) {
         r.insert("fromVersion".into(), json!(p.version));
     }
+    if let Some(b) = build {
+        r.insert("toBuild".into(), json!(b));
+    }
+    if let Some(b) = previous.and_then(|p| p.build.as_deref()).filter(|b| Some(*b) != build) {
+        r.insert("fromBuild".into(), json!(b));
+    }
     if let Some(c) = clean_stop {
         r.insert("cleanStop".into(), json!(c));
     }
@@ -240,19 +266,32 @@ pub fn describe_start(now: i64, version: &str, given: Option<&StartReason>, prev
 }
 
 /// Records this run's start; a log that cannot be written must not stop the server.
+#[allow(clippy::too_many_arguments)]
 pub fn record_server_start(
     store: &dyn RowStore,
     now: i64,
     pid: i64,
     version: &str,
+    build: Option<&str>,
     given: Option<&StartReason>,
     ordered_stop_of: impl Fn(&ServerRun) -> Option<String>,
 ) -> ServerStart {
     let mut runs = read_runs(store);
     let previous = runs.last().cloned();
     let ordered = previous.as_ref().and_then(|p| ordered_stop_of(p));
-    let restart = describe_start(now, version, given, previous.as_ref(), ordered.as_deref());
-    let run = ServerRun { pid, version: version.to_owned(), started_at: now, start_reason: restart["kind"].as_str().map(str::to_owned), stopped_at: None, stop_trigger: None };
+    let restart = describe_start(now, version, build, given, previous.as_ref(), ordered.as_deref());
+    let text = |k: &str| restart[k].as_str().map(str::to_owned);
+    let run = ServerRun {
+        pid,
+        version: version.to_owned(),
+        build: build.map(str::to_owned),
+        started_at: now,
+        start_reason: text("kind"),
+        start_detail: text("detail"),
+        requested_by: text("requestedBy"),
+        stopped_at: None,
+        stop_trigger: None,
+    };
     runs.push(run.clone());
     write_runs(store, &runs);
     ServerStart { run, previous, restart }
@@ -719,24 +758,53 @@ mod tests {
     #[test]
     fn the_run_log_says_crash_clean_or_ordered_and_a_stop_is_recorded() {
         let store = MemoryStore::default();
-        let first = record_server_start(&store, 100, 11, "1.0.0", None, |_| None);
+        let first = record_server_start(&store, 100, 11, "1.0.0", None, None, |_| None);
         assert!(first.previous.is_none());
         assert_eq!(first.restart, json!({"at":100,"kind":"unknown","toVersion":"1.0.0"}));
         // Nothing wrote a stop and nobody said why: a crash.
-        let crash = record_server_start(&store, 200, 12, "1.0.0", None, |_| None);
+        let crash = record_server_start(&store, 200, 12, "1.0.0", None, None, |_| None);
         assert_eq!(crash.restart["kind"], "crash");
         assert_eq!(crash.restart["cleanStop"], false);
         // The supervisor ordered the stop: explained, and named.
-        let ordered = record_server_start(&store, 300, 13, "1.1.0", None, |_| Some("restart".into()));
+        let ordered = record_server_start(&store, 300, 13, "1.1.0", None, None, |_| Some("restart".into()));
         assert_eq!(ordered.restart["kind"], "unknown");
         assert_eq!((ordered.restart["cleanStop"].clone(), ordered.restart["stopOrderedBy"].clone(), ordered.restart["fromVersion"].clone()), (json!(true), json!("restart"), json!("1.0.0")));
         // A run that wrote its own stop.
         record_server_stop(&store, 300, 350, "SIGTERM\u{200b}\n now");
         let given = StartReason { kind: "upgrade".into(), detail: Some(UPGRADE_FAILED_DETAIL.into()), requested_by: Some("ppm upgrade".into()) };
-        let upgraded = record_server_start(&store, 400, 14, "1.1.0", Some(&given), |_| None);
+        let upgraded = record_server_start(&store, 400, 14, "1.1.0", None, Some(&given), |_| None);
         assert_eq!(upgraded.previous.as_ref().unwrap().stop_trigger.as_deref(), Some("SIGTERM now"));
         assert_eq!((upgraded.restart["stoppedAt"].clone(), upgraded.restart["upgradeFailed"].clone(), upgraded.restart["requestedBy"].clone()), (json!(350), json!(true), json!("ppm upgrade")));
         assert_eq!(read_runs(&store).len(), 4);
+    }
+
+    /// A dev build installed before its version was bumped reports the release's version: only the build tells the
+    /// two apart, and the run log keeps why each run started and who asked.
+    #[test]
+    fn a_new_build_of_the_same_version_is_named_and_the_runs_keep_their_reason() {
+        let store = MemoryStore::default();
+        record_server_start(&store, 100, 1, "0.28.0-beta.2", Some("1111aaaa2"), None, |_| None);
+        record_server_stop(&store, 100, 150, "ppm stop --kill");
+        let given = StartReason {
+            kind: "upgrade".into(),
+            detail: Some("install build 7d104e6a4 (task ppm/283, card e9bcb482)".into()),
+            requested_by: Some("ppm start from chat 7f12d5c2".into()),
+        };
+        let swap = record_server_start(&store, 200, 2, "0.28.0-beta.2", Some("7d104e6a4"), Some(&given), |_| None);
+        assert!(swap.restart.get("fromVersion").is_none(), "the version did not change");
+        assert_eq!((swap.restart["toBuild"].clone(), swap.restart["fromBuild"].clone()), (json!("7d104e6a4"), json!("1111aaaa2")));
+        assert_eq!(swap.restart["detail"], "install build 7d104e6a4 (task ppm/283, card e9bcb482)");
+        let runs = read_runs(&store);
+        assert_eq!(runs[1].build.as_deref(), Some("7d104e6a4"));
+        assert_eq!(runs[1].start_detail.as_deref(), Some("install build 7d104e6a4 (task ppm/283, card e9bcb482)"));
+        assert_eq!(runs[1].requested_by.as_deref(), Some("ppm start from chat 7f12d5c2"));
+        // The same build started again: no "from" build, and a run recorded before builds were named has none either.
+        let again = record_server_start(&store, 300, 3, "0.28.0-beta.2", Some("7d104e6a4"), None, |_| None);
+        assert!(again.restart.get("fromBuild").is_none() && again.restart["toBuild"] == "7d104e6a4");
+        let old = MemoryStore::default();
+        old.save(r#"{"version":1,"runs":[{"pid":9,"version":"0.28.0-beta.1","startedAt":5,"stoppedAt":6}]}"#);
+        let first = record_server_start(&old, 400, 4, "0.28.0-beta.2", Some("7d104e6a4"), None, |_| None);
+        assert!(first.restart.get("fromBuild").is_none() && first.restart["fromVersion"] == "0.28.0-beta.1");
     }
 
     #[test]
@@ -893,15 +961,15 @@ mod tests {
     #[test]
     fn startup_queues_nothing_on_the_first_run_or_when_off_and_tolerates_a_failed_scan() {
         let store = MemoryStore::default();
-        let first = record_server_start(&store, 100, 1, "1.0.0", None, |_| None);
+        let first = record_server_start(&store, 100, 1, "1.0.0", None, None, |_| None);
         let news = MemoryStore::default();
         assert!(!queue_start(&first, &news, || true, |_| panic!("no previous run: no scan")));
-        let second = record_server_start(&store, 200, 2, "1.0.0", None, |_| None);
+        let second = record_server_start(&store, 200, 2, "1.0.0", None, None, |_| None);
         assert!(!queue_start(&second, &news, || false, |_| panic!("off: no scan")));
         assert!(read_news(&news).restarts.is_empty());
         assert!(queue_start(&second, &news, || true, |_| Err("trace unreadable".into())));
         assert_eq!(read_news(&news).restarts[0]["kind"], "crash");
-        let third = record_server_start(&store, 300, 3, "1.0.0", None, |_| None);
+        let third = record_server_start(&store, 300, 3, "1.0.0", None, None, |_| None);
         assert!(queue_start(&third, &news, || true, |s| Ok(Scans { cut_off: scan(vec![chat("c1", "shop", 250, s.run.started_at)]), background: Scan::default() })));
         assert_eq!(read_news(&news).chats.len(), 1);
     }

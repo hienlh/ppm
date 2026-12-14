@@ -65,8 +65,11 @@ fn run_json(r: &ServerRun, end: Ending) -> Value {
     json!({
         "pid": r.pid,
         "version": r.version,
+        "build": r.build,
         "startedAt": iso(r.started_at),
         "startReason": r.start_reason,
+        "startDetail": r.start_detail,
+        "requestedBy": r.requested_by,
         "stoppedAt": r.stopped_at.map(iso),
         "stopTrigger": r.stop_trigger,
         "ended": match end { Ending::Stopped => "stopped", Ending::Running => "running", Ending::NoCleanStop => "no-clean-stop" },
@@ -82,7 +85,12 @@ fn runs_text(runs: &[ServerRun], ends: &[Ending]) -> String {
     }
     let _ = writeln!(out, "Server runs ({}), oldest first:", runs.len());
     for (r, end) in runs.iter().zip(ends) {
-        let reason = r.start_reason.as_deref().map(|s| format!(" ({s})")).unwrap_or_default();
+        let why: Vec<&str> = [r.start_reason.as_deref(), r.start_detail.as_deref()].into_iter().flatten().collect();
+        let mut reason = if why.is_empty() { String::new() } else { format!(" ({})", why.join(": ")) };
+        if let Some(by) = r.requested_by.as_deref() {
+            reason.push_str(&format!(" {C_DIM}requested by {by}{C_RESET}"));
+        }
+        let build = r.build.as_deref().map(|b| format!(" build {b}")).unwrap_or_default();
         let ended = match end {
             Ending::Stopped => {
                 let by = r.stop_trigger.as_deref().map(|t| format!(" ({t})")).unwrap_or_default();
@@ -91,7 +99,7 @@ fn runs_text(runs: &[ServerRun], ends: &[Ending]) -> String {
             Ending::Running => format!("{C_GREEN}running{C_RESET}"),
             Ending::NoCleanStop => format!("{C_RED}no clean stop{C_RESET} {C_YELLOW}(crash, kill or power loss){C_RESET}"),
         };
-        let _ = writeln!(out, "  {} v{} pid {}{reason} → {ended}", iso(r.started_at), r.version, r.pid);
+        let _ = writeln!(out, "  {} v{}{build} pid {}{reason} → {ended}", iso(r.started_at), r.version, r.pid);
     }
     out
 }
@@ -108,7 +116,23 @@ mod tests {
             start_reason: reason.map(str::to_owned),
             stopped_at: stopped.map(|s| s.0),
             stop_trigger: stopped.map(|s| s.1.to_owned()),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_run_shows_its_build_why_it_started_and_who_asked() {
+        let mut r = run(20, 1_796_000_000_000, Some("upgrade"), None);
+        r.build = Some("7d104e6a4".into());
+        r.start_detail = Some("install build 7d104e6a4 (task ppm/283)".into());
+        r.requested_by = Some("ppm start".into());
+        let text = strip_ansi(&runs_text(std::slice::from_ref(&r), &[Ending::Running]));
+        assert!(
+            text.contains("v0.9.1 build 7d104e6a4 pid 20 (upgrade: install build 7d104e6a4 (task ppm/283)) requested by ppm start → running"),
+            "{text}"
+        );
+        let j = run_json(&r, Ending::Running);
+        assert_eq!((j["build"].as_str(), j["startDetail"].as_str(), j["requestedBy"].as_str()), (Some("7d104e6a4"), Some("install build 7d104e6a4 (task ppm/283)"), Some("ppm start")));
     }
 
     fn strip_ansi(s: &str) -> String {
