@@ -8,6 +8,9 @@ const RUST_ONLY_HELP = {
   schedule: [/^  logs \[options\] <id> /],
   spec: [/^  reset \[options\] <slug> <task-id> /],
   status: [/^  --runs /],
+  start: [/^  --reason <text> /],
+  stop: [/^  --reason <text> /],
+  down: [/^  --reason <text> /],
   logs: [/^  --source <area> /, /^  --since <time> /, /^  --grep <text> /],
 };
 

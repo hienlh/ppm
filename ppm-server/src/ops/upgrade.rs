@@ -29,6 +29,10 @@ use std::{
 /// `0.28.0`) while TS stays on 0.27.x, so it sorts above every TS release on npm and neither channel offers it a TS
 /// build to "upgrade" to (see `docs/deviations.md`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The commit this binary was built from (short sha, `build.rs`), or `None` for a build made without git that was not
+/// given one. A dev build installed before its version was bumped reports the release's version and only this tells it
+/// apart (restart news, `ppm_status`, `ppm --version`).
+pub const BUILD_SHA: Option<&str> = option_env!("PPM_BUILD_SHA");
 /// The npm package this build is released as: `@hienlh/ppm`, the package the TS build was released as, so a TS
 /// install upgrades onto it with the same command (Victor, 2026-12-09). It is published esbuild-style (anh, card
 /// 7cc8d315): a main package whose `optionalDependencies` name one package per platform, `<NPM_PACKAGE>-<platform>`

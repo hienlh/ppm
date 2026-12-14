@@ -276,3 +276,24 @@ trace (harmless; 0.27 reads them as its own).
 Switching again later: the folder then holds `ppm.db` (0.27's, newer) and `ppm-rs.db.after-0.28`; 0.28 imports
 `ppm.db` again under a new backup name. Leaving a `ppm-rs.db` in place makes 0.28 refuse to start until one of the two
 is moved aside.
+
+## Installing a newer 0.28 build
+
+A script, a chat or an agent that stops and starts PPM to put a new build in place says why, naming the job and the
+card the user approved it on, so the PPM Assistant's restart news can tell the user what happened rather than "PPM was
+started":
+
+```powershell
+& $rs\ppm.exe stop --kill --reason "upgrade: install build 7d104e6a4 (task ppm/283, card e9bcb482)"
+# … swap ppm.exe, web/, app/ …
+& $rs\ppm.exe start --reason "upgrade: install build 7d104e6a4 (task ppm/283, card e9bcb482)"
+```
+
+A first word that is a start kind (`upgrade`, `manual`, `recycle`, `watchdog`…) sets the kind; anything else is a
+manual start with that text. The reason is kept for 5 minutes, for the next server start only. A build older than
+`--reason` on `start`/`stop` refuses the option (`unknown option`): check `ppm.exe stop --help` before passing it to a
+binary being replaced or rolled back to.
+
+Each binary names the commit it was built from: `GET /api/info` → `build`, `ppm status --runs` and the Assistant's
+`ppm_status` (`build`, `server.startReason`), and the restart news (`Version 0.28.0-beta.2 (build 1111aaaa2) →
+0.28.0-beta.2 (build 7d104e6a4)`), so a build installed before its version was bumped is still told apart.

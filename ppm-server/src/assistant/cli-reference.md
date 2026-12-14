@@ -7,14 +7,17 @@ ppm start
   -p, --port <port> — Port to listen on
   -s, --share — (deprecated) Tunnel is now always enabled
   --profile <name> — DB profile name (e.g. 'dev' → ppm.dev.db)
+  --reason <text> — Why PPM is started (free text: the job and card); the PPM Assistant is told
 
 ppm stop
   Stop the PPM server (supervisor stays alive)
   -a, --all — Kill all PPM and cloudflared processes (including untracked)
   --kill — Full shutdown (kills supervisor too)
+  --reason <text> — Why PPM is stopped, told with the next start (free text: the job and card)
 
 ppm down
   Fully shut down PPM (supervisor + server + tunnel)
+  --reason <text> — Why PPM is shut down, told with the next start (free text: the job and card)
 
 ppm restart
   Restart the server (keeps tunnel alive)

@@ -272,12 +272,40 @@ struct StartArgs {
     minimal: bool,
     share: bool,
     help: bool,
+    /// `--reason`: why PPM is started, left for the supervisor's start (the restart news says it).
+    reason: Option<String>,
+}
+
+/// The value of `--reason <text>` / `--reason=<text>` at `args[*i]`, moving `i` past a separate value; `None` when
+/// `args[*i]` is not `--reason`.
+fn reason_arg(args: &[String], i: &mut usize) -> Option<Result<String, String>> {
+    let tok = args[*i].as_str();
+    if tok == "--reason" {
+        let Some(val) = args.get(*i + 1) else { return Some(Err("--reason requires a value".into())) };
+        *i += 1;
+        return Some(Ok(val.clone()));
+    }
+    tok.strip_prefix("--reason=").map(|v| Ok(v.to_owned()))
+}
+
+/// Leaves `--reason` for the next server start, as `ppm restart --reason` does: the supervisor takes it when it starts
+/// the server, and the PPM Assistant's restart news says it, with who asked. A chat or script that stops or starts PPM
+/// names the job and the card it acts on here.
+fn leave_reason_arg(home: &Path, reason: &str, requested_by: String) {
+    let mut req = parse_reason_arg(Some(reason));
+    req.requested_by = Some(requested_by);
+    leave_reason(home, &req);
 }
 
 fn parse_start_args(args: &[String]) -> Result<StartArgs, String> {
     let mut out = StartArgs::default();
     let mut i = 0;
     while i < args.len() {
+        if let Some(reason) = reason_arg(args, &mut i) {
+            out.reason = Some(reason?);
+            i += 1;
+            continue;
+        }
         let tok = args[i].as_str();
         match tok {
             "-h" | "--help" => {
@@ -399,6 +427,10 @@ pub(crate) async fn cmd_start(ctx: &CliContext, args: &[String]) {
         }
         Err(e) => fail(&e),
     }
+    if let Some(reason) = parsed.reason.as_deref() {
+        let requested_by = record_restart_caller(&ctx.home, "start", Some(reason));
+        leave_reason_arg(&ctx.home, reason, requested_by);
+    }
     // The tunnel is always on (`-s/--share` is deprecated and ignored): TS sets `share = true`.
     start_daemon(
         &ctx.home,
@@ -501,6 +533,8 @@ async fn start_daemon(
                     } else {
                         println!("\n  PPM is already running (PID: {sup_pid}).");
                         println!("  Use 'ppm restart' to reload or 'ppm stop' first.\n");
+                        // Nothing starts: a `--reason` left for this start must not label a later, unrelated one.
+                        clear_restart_request(home);
                     }
                     return;
                 }
@@ -988,13 +1022,22 @@ async fn soft_stop(home: &Path, requested_by: &str) {
 pub(crate) async fn cmd_stop(ctx: &CliContext, args: &[String], force_kill: bool) {
     let mut kill = force_kill;
     let mut all = false;
-    for a in args {
+    let mut reason: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(r) = reason_arg(args, &mut i) {
+            reason = Some(r.unwrap_or_else(|e| fail(&e)));
+            i += 1;
+            continue;
+        }
+        let a = &args[i];
+        i += 1;
         match a.as_str() {
             "-h" | "--help" => {
                 if force_kill {
-                    println!("Usage: ppm down [options]\n\nFully shut down PPM (supervisor + server + tunnel)\n\nOptions:\n  -h, --help  display help for command");
+                    print!("{}", super::family_help::page_of(super::family_help::down_cmd()));
                 } else {
-                    println!("Usage: ppm stop [options]\n\nStop the PPM server (supervisor stays alive)\n\nOptions:\n  -a, --all   Kill all PPM and cloudflared processes (including untracked)\n  --kill      Full shutdown (kills supervisor too)\n  -h, --help  display help for command");
+                    print!("{}", super::family_help::page_of(super::family_help::stop_cmd()));
                 }
                 return;
             }
@@ -1008,14 +1051,22 @@ pub(crate) async fn cmd_stop(ctx: &CliContext, args: &[String], force_kill: bool
         exit_unless_supervised_profile(ctx);
     }
 
-    let detail = if all {
+    let mode = if all {
         Some("--all")
     } else if kill {
         Some("--kill")
     } else {
         None
     };
-    let requested_by = record_restart_caller(&ctx.home, "stop", detail);
+    let detail = match (mode, reason.as_deref()) {
+        (Some(m), Some(r)) => Some(format!("{m}: {r}")),
+        (m, r) => m.or(r).map(str::to_owned),
+    };
+    let requested_by = record_restart_caller(&ctx.home, "stop", detail.as_deref());
+    // Why it stops, for the start that follows (a script that swaps the binary in between, an install a chat runs).
+    if let Some(r) = reason.as_deref() {
+        leave_reason_arg(&ctx.home, r, requested_by.clone());
+    }
 
     if all {
         println!("  Stopping all PPM and cloudflared processes...\n");
@@ -2531,10 +2582,34 @@ mod tests {
                 minimal: true,
                 share: true,
                 help: false,
+                reason: None,
             }
         );
         let bad: Vec<String> = ["-p", "0"].into_iter().map(str::to_owned).collect();
         assert!(parse_start_args(&bad).is_err());
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let with = parse_start_args(&args(&["--reason", "upgrade: install build 7d104e6a4 (card e9bcb482)", "--minimal"])).unwrap();
+        assert_eq!((with.reason.as_deref(), with.minimal), (Some("upgrade: install build 7d104e6a4 (card e9bcb482)"), true));
+        assert_eq!(parse_start_args(&args(&["--reason=swap"])).unwrap().reason.as_deref(), Some("swap"));
+        assert!(parse_start_args(&args(&["--reason"])).is_err());
+    }
+
+    /// `ppm stop --kill --reason …` then `ppm start` (an install script swapping the binary in between): the next
+    /// server start is labelled with that reason and who asked, and the restart news says it.
+    #[test]
+    fn a_reason_given_to_stop_or_start_is_the_next_starts_reason() {
+        use crate::supervisor::start_reason::{initial_start_reason, take_restart_request};
+        let dir = tempfile::tempdir().unwrap();
+        let requested_by = caller_description("stop", Some("--kill: upgrade: install build 7d104e6a4 (task ppm/283, card e9bcb482)"));
+        leave_reason_arg(dir.path(), "upgrade: install build 7d104e6a4 (task ppm/283, card e9bcb482)", requested_by.clone());
+        let got = initial_start_reason(false, Some(10_000.0), &mut || take_restart_request(dir.path(), now_ms()), None);
+        assert_eq!(got.kind, "upgrade");
+        assert_eq!(got.detail.as_deref(), Some("install build 7d104e6a4 (task ppm/283, card e9bcb482)"));
+        assert_eq!(got.requested_by.as_deref(), Some(requested_by.as_str()));
+        // Free text that names no kind is a manual start with that text as its detail.
+        leave_reason_arg(dir.path(), "swap-beta2.ps1 for ppm/283", "ppm start pid 1".into());
+        let got = initial_start_reason(false, Some(10_000.0), &mut || take_restart_request(dir.path(), now_ms()), None);
+        assert_eq!((got.kind.as_str(), got.detail.as_deref()), ("manual", Some("swap-beta2.ps1 for ppm/283")));
     }
 
     #[test]

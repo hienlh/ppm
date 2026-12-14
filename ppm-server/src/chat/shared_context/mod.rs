@@ -888,6 +888,56 @@ mod tests {
         assert!(!typed.contains(recent), "{typed}");
     }
 
+    /// Every turn PPM opens on its own — a wake turn (restart news, a watch report, manager news, a memory wait, the
+    /// digest) or a schedule's message — gets the answered-cards entry an ordinary turn gets, from the one builder.
+    #[tokio::test]
+    async fn a_turn_ppm_opens_itself_carries_the_cards_the_user_answered() {
+        use crate::assistant::card_notes::{note_card_answered, CardAnswerNote, NoteChannel, NotedCardAnswer};
+        use crate::assistant::card_notes::text::CARD_ANSWERS_HEADING;
+        let r = crate::tasks::child_alerts::target_tests::rig();
+        let path = Path::new(&r.path);
+        let ok = |sid: &str, id: &str| {
+            note_card_answered(
+                sid,
+                CardAnswerNote::Card {
+                    card_id: id.into(),
+                    at: 1_796_000_000_000,
+                    channel: NoteChannel::Telegram,
+                    answer: NotedCardAnswer::Ok { draft_to: None },
+                    project_name: "ppm".into(),
+                    to_chat: false,
+                },
+            )
+        };
+        let restart = "PPM restarted:\n- At 2026-12-14T00:17:00.000Z: PPM was upgraded.";
+        let turn = |sid: &'static str, origin: &'static str, wake: Option<&'static str>| TurnInput {
+            provider_id: "claude",
+            session_id: sid,
+            project: crate::assistant::sessions::PROJECT,
+            project_path: path,
+            message: "[PPM] News",
+            origin: Some(origin),
+            is_design: false,
+            is_extension_bound: false,
+            from_telegram: false,
+            telegram_recent: None,
+            wake_context: wake,
+            ui_summary: None,
+        };
+        ok("assistant-self-turn-wake", "e9bcb482-0000-4000-8000-000000000001");
+        let ctx = prepare_for_turn(&r.server, turn("assistant-self-turn-wake", "ppm", Some(restart))).await.shared_context.unwrap_or_default();
+        let news = ctx.find(restart).unwrap_or_else(|| panic!("the restart news: {ctx}"));
+        let cards = ctx.find(CARD_ANSWERS_HEADING).unwrap_or_else(|| panic!("the answered cards: {ctx}"));
+        assert!(news < cards, "{ctx}");
+        // Told once: the next turn has nothing new to say.
+        let next = prepare_for_turn(&r.server, turn("assistant-self-turn-wake", "ppm", Some(restart))).await.shared_context.unwrap_or_default();
+        assert!(!next.contains(CARD_ANSWERS_HEADING), "{next}");
+        // A schedule's message into the Assistant carries it too.
+        ok("assistant-self-turn-schedule", "069414ca-0000-4000-8000-000000000002");
+        let ctx = prepare_for_turn(&r.server, turn("assistant-self-turn-schedule", "scheduler", None)).await.shared_context.unwrap_or_default();
+        assert!(ctx.contains(CARD_ANSWERS_HEADING), "{ctx}");
+    }
+
     #[test]
     fn wrapping_and_adding_context_neutralize_closing_tag_without_double_wrapping() {
         assert_eq!(with_shared_context("hi", None), "hi");
