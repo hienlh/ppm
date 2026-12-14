@@ -10,6 +10,8 @@ pub mod locate;
 pub mod protocol;
 pub mod settings;
 pub mod video;
+#[cfg(test)]
+mod real_chrome_test;
 
 pub use host::WebBrowserState;
 

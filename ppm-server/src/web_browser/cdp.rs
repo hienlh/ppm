@@ -154,6 +154,20 @@ pub fn chrome_launch_args(
     Ok(args)
 }
 
+/// Chrome refuses remote debugging when `USERPROFILE` is not the account's real profile folder (measured in TS:
+/// "DevTools remote debugging requires a non-default data directory", whatever `--user-data-dir` says). PPM passes
+/// its own environment through unchanged; an isolated test sandbox that moves `USERPROFILE` names the real folder
+/// here, as the TS server reads it (`chrome-process.ts`).
+pub const CHROME_USERPROFILE_ENV: &str = "PPM_WEB_BROWSER_CHROME_USERPROFILE";
+
+pub(crate) fn chrome_env_override(
+    real_profile: Option<std::ffi::OsString>,
+) -> Option<(&'static str, std::ffi::OsString)> {
+    real_profile
+        .filter(|v| !v.is_empty())
+        .map(|v| ("USERPROFILE", v))
+}
+
 pub fn free_loopback_port() -> Result<u16, String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -434,40 +448,166 @@ fn fail_all_pending(pending: &PendingMap, msg: &str) {
     }
 }
 
-/// Read `/json/version` from a loopback DevTools HTTP server and return `webSocketDebuggerUrl`.
-async fn read_devtools_url(port: u16, deadline: Instant) -> Result<String, String> {
+/// What a `/json/version` answer read so far amounts to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum JsonVersionReply {
+    /// More bytes are needed before the answer can be judged.
+    Incomplete,
+    /// The whole answer is in and names the browser's WebSocket on this port.
+    Url(String),
+    /// The whole answer is in and is not usable (not a 200, no URL, another host or port).
+    Unusable,
+}
+
+/// Judge the bytes of a `/json/version` answer. Chrome's DevTools HTTP server keeps the connection open after
+/// answering, whatever `Connection: close` asks (measured on Chrome 159, Windows: the socket was still open 3 s
+/// after the 200), so the body ends where `Content-Length` says, never at EOF. Waiting for EOF is what made every
+/// start on the port transport time out with "Chrome did not open its DevTools port" (ppm/266).
+pub(crate) fn parse_json_version_reply(buf: &[u8], port: u16, eof: bool) -> JsonVersionReply {
+    const MAX_REPLY: usize = 64 * 1024;
+    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if eof || buf.len() > MAX_REPLY {
+            JsonVersionReply::Unusable
+        } else {
+            JsonVersionReply::Incomplete
+        };
+    };
+    let head = String::from_utf8_lossy(&buf[..pos]);
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or("");
+    if !(status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")) {
+        return JsonVersionReply::Unusable;
+    }
+    let content_length = lines.find_map(|l| {
+        let (name, value) = l.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    let body = &buf[pos + 4..];
+    let body = match content_length {
+        Some(n) if n > MAX_REPLY => return JsonVersionReply::Unusable,
+        Some(n) if body.len() < n => {
+            return if eof { JsonVersionReply::Unusable } else { JsonVersionReply::Incomplete };
+        }
+        Some(n) => &body[..n],
+        None if !eof => return JsonVersionReply::Incomplete,
+        None => body,
+    };
     let prefix = format!("ws://127.0.0.1:{port}/");
-    while Instant::now() < deadline {
-        if let Ok(Ok(mut stream)) =
-            tokio::time::timeout(Duration::from_secs(1), TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await
-        {
-            let req = format!(
-                "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-            );
-            if stream.write_all(req.as_bytes()).await.is_ok() {
-                let mut buf = Vec::new();
-                if tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut buf))
-                    .await
-                    .is_ok()
-                {
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&buf[..pos]);
-                        if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
-                            if let Ok(val) = serde_json::from_slice::<Value>(&buf[pos + 4..]) {
-                                if let Some(url) = val["webSocketDebuggerUrl"].as_str() {
-                                    if url.starts_with(&prefix) {
-                                        return Ok(url.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(val) => match val["webSocketDebuggerUrl"].as_str() {
+            Some(url) if url.starts_with(&prefix) => JsonVersionReply::Url(url.to_string()),
+            _ => JsonVersionReply::Unusable,
+        },
+        Err(_) => JsonVersionReply::Unusable,
+    }
+}
+
+/// Ask a loopback DevTools HTTP server for `/json/version` once; `None` when it is not (yet) answering usefully.
+async fn ask_json_version(port: u16) -> Option<String> {
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(1), TcpStream::connect((Ipv4Addr::LOCALHOST, port)))
+            .await
+            .ok()?
+            .ok()?;
+    let req =
+        format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.ok()?;
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout_at(read_deadline, stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if n > 0 {
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        match parse_json_version_reply(&buf, port, n == 0) {
+            JsonVersionReply::Incomplete => continue,
+            JsonVersionReply::Url(url) => return Some(url),
+            JsonVersionReply::Unusable => return None,
+        }
+    }
+}
+
+/// The last lines Chrome wrote to stderr, kept so a start that fails can say why
+/// (Chrome logs "Cannot start http server for devtools" and keeps running when it cannot bind the port).
+#[derive(Clone, Default)]
+pub(crate) struct ChromeStderrTail(Arc<Mutex<std::collections::VecDeque<String>>>);
+
+impl ChromeStderrTail {
+    const MAX_LINES: usize = 40;
+    const MAX_LINE: usize = 400;
+
+    pub(crate) fn push(&self, line: &str) {
+        let line = line.trim_end();
+        if line.is_empty() {
+            return;
+        }
+        let line: String = line.chars().take(Self::MAX_LINE).collect();
+        let mut q = self.0.lock().unwrap();
+        if q.len() == Self::MAX_LINES {
+            q.pop_front();
+        }
+        q.push_back(line);
+    }
+
+    /// The last error-level line, with Chrome's `[pid:tid:time:LEVEL:file(line)]` prefix removed.
+    pub(crate) fn last_error(&self) -> Option<String> {
+        let q = self.0.lock().unwrap();
+        q.iter().rev().find(|l| l.contains(":ERROR:") || l.contains(":FATAL:")).map(|l| {
+            match (l.starts_with('['), l.find("] ")) {
+                (true, Some(end)) => l[end + 2..].trim().to_string(),
+                _ => l.clone(),
             }
+        })
+    }
+
+    /// Keep reading `stderr` for Chrome's whole life: a pipe nobody drains would stall Chrome once it fills.
+    fn drain(&self, stderr: tokio::process::ChildStderr) {
+        let tail = self.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tail.push(&line);
+            }
+        });
+    }
+}
+
+/// The message for a DevTools port that never answered, naming Chrome's own reason when it gave one.
+pub(crate) fn devtools_port_failure(exited: Option<String>, tail: &ChromeStderrTail) -> String {
+    let mut msg = String::from("Chrome did not open its DevTools port");
+    if let Some(status) = exited {
+        msg.push_str(&format!(" (Chrome exited: {status})"));
+    }
+    if let Some(reason) = tail.last_error() {
+        msg.push_str(&format!(": {reason}"));
+    }
+    msg
+}
+
+/// Wait for the DevTools HTTP server on `port` and return `webSocketDebuggerUrl`. Gives up early if Chrome exits.
+async fn read_devtools_url(
+    port: u16,
+    deadline: Instant,
+    child: &mut Child,
+    tail: &ChromeStderrTail,
+) -> Result<String, String> {
+    while Instant::now() < deadline {
+        if let Some(url) = ask_json_version(port).await {
+            return Ok(url);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(devtools_port_failure(Some(status.to_string()), tail));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err("Chrome did not open its DevTools port".into())
+    Err(devtools_port_failure(None, tail))
 }
 
 /// Minimal RFC 6455 loopback client WebSocket (no `Origin` header, matching Chrome DevTools).
@@ -918,17 +1058,25 @@ pub async fn start_chrome(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if let Some((key, value)) = chrome_env_override(std::env::var_os(CHROME_USERPROFILE_ENV)) {
+        cmd.env(key, value);
+    }
 
     let (child, cdp) = match transport {
         #[cfg(unix)]
         CdpTransportKind::Pipe => spawn_pipe_cdp(&mut cmd, executable)?,
         CdpTransportKind::Port => {
             let port = devtools_port.ok_or("missing DevTools port")?;
+            let tail = ChromeStderrTail::default();
             let mut child = cmd
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("failed to spawn browser {executable}: {e}"))?;
+            if let Some(stderr) = child.stderr.take() {
+                tail.drain(stderr);
+            }
             let deadline = Instant::now() + DEVTOOLS_START_TIMEOUT;
-            let ws_url = match read_devtools_url(port, deadline).await {
+            let ws_url = match read_devtools_url(port, deadline, &mut child, &tail).await {
                 Ok(u) => u,
                 Err(e) => {
                     let _ = child.kill().await;
@@ -1841,5 +1989,142 @@ mod tests {
         // Self process memory is measurable on Linux and Windows.
         #[cfg(any(target_os = "linux", windows))]
         assert!(read_process_memory_mb_f64(std::process::id()).is_some_and(|v| v > 0.0));
+    }
+
+    const VERSION_BODY: &str = r#"{"Browser":"Chrome/159.0.8154.58","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/abc"}"#;
+
+    fn version_reply(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Security-Policy:frame-ancestors 'none'\r\nContent-Length:{}\r\nContent-Type:application/json; charset=UTF-8\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn json_version_reply_ends_at_content_length_not_at_eof() {
+        let full = version_reply(VERSION_BODY);
+        let url = JsonVersionReply::Url("ws://127.0.0.1:9222/devtools/browser/abc".into());
+        // The connection is still open (eof = false), as Chrome leaves it: the length alone completes the answer.
+        assert_eq!(parse_json_version_reply(&full, 9222, false), url);
+        assert_eq!(parse_json_version_reply(&full, 9222, true), url);
+        // Every shorter prefix waits for more, and is unusable once the server has hung up.
+        for cut in [0, 10, full.len() / 2, full.len() - 1] {
+            assert_eq!(parse_json_version_reply(&full[..cut], 9222, false), JsonVersionReply::Incomplete, "cut {cut}");
+            assert_eq!(parse_json_version_reply(&full[..cut], 9222, true), JsonVersionReply::Unusable, "cut {cut}");
+        }
+        // Bytes past the length (a pipelined answer) are not part of the body.
+        let mut extra = full.clone();
+        extra.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        assert_eq!(parse_json_version_reply(&extra, 9222, false), url);
+    }
+
+    #[test]
+    fn json_version_reply_refuses_what_is_not_this_browser() {
+        assert_eq!(parse_json_version_reply(&version_reply(VERSION_BODY), 9223, false), JsonVersionReply::Unusable);
+        let other_host = VERSION_BODY.replace("127.0.0.1", "10.0.0.5");
+        assert_eq!(parse_json_version_reply(&version_reply(&other_host), 9222, false), JsonVersionReply::Unusable);
+        assert_eq!(parse_json_version_reply(&version_reply("{}"), 9222, false), JsonVersionReply::Unusable);
+        assert_eq!(parse_json_version_reply(&version_reply("not json"), 9222, false), JsonVersionReply::Unusable);
+        let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length:0\r\n\r\n";
+        assert_eq!(parse_json_version_reply(not_found, 9222, false), JsonVersionReply::Unusable);
+        // Without a length only EOF ends the body.
+        let no_len = format!("HTTP/1.1 200 OK\r\n\r\n{VERSION_BODY}");
+        assert_eq!(parse_json_version_reply(no_len.as_bytes(), 9222, false), JsonVersionReply::Incomplete);
+        assert!(matches!(parse_json_version_reply(no_len.as_bytes(), 9222, true), JsonVersionReply::Url(_)));
+        // A huge length or a header that never ends is refused rather than buffered.
+        let huge = b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n{";
+        assert_eq!(parse_json_version_reply(huge, 9222, false), JsonVersionReply::Unusable);
+        assert_eq!(parse_json_version_reply(&vec![b'a'; 70_000], 9222, false), JsonVersionReply::Unusable);
+    }
+
+    /// Chrome's DevTools server answers and then holds the socket open. The old reader waited for EOF under a 1 s
+    /// timeout, never parsed the answer, and every Windows start failed after 15 s (ppm/266).
+    #[tokio::test]
+    async fn json_version_is_read_from_a_server_that_keeps_the_connection_open() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = VERSION_BODY.replace("9222", &port.to_string());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await.unwrap();
+            // Answer in two writes, then keep the socket open well past the reader's deadline.
+            let reply = version_reply(&body);
+            let (a, b) = reply.split_at(reply.len() / 2);
+            sock.write_all(a).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sock.write_all(b).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(sock);
+        });
+        let started = Instant::now();
+        let url = ask_json_version(port).await;
+        assert_eq!(url, Some(format!("ws://127.0.0.1:{port}/devtools/browser/abc")));
+        assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn json_version_gives_up_on_a_server_that_never_answers() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let started = Instant::now();
+        assert_eq!(ask_json_version(port).await, None);
+        assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
+        server.abort();
+    }
+
+    #[test]
+    fn a_failed_start_names_chromes_own_reason() {
+        let tail = ChromeStderrTail::default();
+        assert_eq!(devtools_port_failure(None, &tail), "Chrome did not open its DevTools port");
+        tail.push("");
+        tail.push("[52184:41512:1214/162947.310:ERROR:net\\socket\\tcp_socket_win.cc:590] bind() returned an error: Only one usage of each socket address is normally permitted. (0x2740)");
+        tail.push("[52184:41512:1214/162947.313:ERROR:content\\browser\\devtools\\devtools_http_handler.cc:327] Cannot start http server for devtools.");
+        tail.push("[52184:41512:1214/162947.400:INFO:CONSOLE(1)] noise");
+        assert_eq!(
+            devtools_port_failure(None, &tail),
+            "Chrome did not open its DevTools port: Cannot start http server for devtools."
+        );
+        assert_eq!(
+            devtools_port_failure(Some("exit code: 21".into()), &tail),
+            "Chrome did not open its DevTools port (Chrome exited: exit code: 21): Cannot start http server for devtools."
+        );
+        // Only the last lines are kept, each cut to a bounded length.
+        for i in 0..100 {
+            tail.push(&format!("line {i} {}", "x".repeat(1000)));
+        }
+        assert_eq!(tail.last_error(), None);
+        let q = tail.0.lock().unwrap();
+        assert_eq!(q.len(), ChromeStderrTail::MAX_LINES);
+        assert!(q.iter().all(|l| l.chars().count() <= ChromeStderrTail::MAX_LINE));
+    }
+
+    #[test]
+    fn userprofile_is_moved_only_when_a_real_folder_is_named() {
+        assert_eq!(chrome_env_override(None), None);
+        assert_eq!(chrome_env_override(Some("".into())), None);
+        assert_eq!(
+            chrome_env_override(Some(r"C:\Users\PC".into())),
+            Some(("USERPROFILE", std::ffi::OsString::from(r"C:\Users\PC")))
+        );
+    }
+
+    #[test]
+    fn port_transport_binds_devtools_to_loopback_only() {
+        let args = chrome_launch_args(Path::new("/p"), 1080, CdpTransportKind::Port, Some(51234)).unwrap();
+        assert!(args.contains(&"--remote-debugging-address=127.0.0.1".to_string()));
+        assert!(args.contains(&"--remote-debugging-port=51234".to_string()));
+        assert!(!args.iter().any(|a| a == "--remote-debugging-pipe"));
+        assert!(chrome_launch_args(Path::new("/p"), 1080, CdpTransportKind::Port, None).is_err());
+        // The OS hands out a port that can be bound again once released (Chrome binds it next).
+        let port = free_loopback_port().unwrap();
+        assert!(port > 0);
+        drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("released port is bindable"));
     }
 }
