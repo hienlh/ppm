@@ -2792,6 +2792,7 @@ dependencies = [
  "portable-pty",
  "ppm-sdk-host",
  "ppm-walk",
+ "quick-xml",
  "regex",
  "regress",
  "ring",

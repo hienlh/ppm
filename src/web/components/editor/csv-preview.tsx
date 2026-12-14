@@ -10,6 +10,18 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { parseCsv, serializeCsv } from "@/lib/csv-parser";
 import { ArrowUp, ArrowDown } from "@/lib/icons";
+import { csvColumnWidths, estimateTextWidth, numericColumns, type MeasureText } from "@/lib/csv-preview-model";
+
+/** Measures text in the grid's font with a canvas, or guesses when there is none (tests). */
+function canvasMeasure(): MeasureText {
+  const ctx = typeof document === "undefined" ? null : document.createElement("canvas").getContext?.("2d");
+  if (!ctx) return estimateTextWidth;
+  const family = getComputedStyle(document.body).getPropertyValue("--font-sans").trim() || "system-ui, sans-serif";
+  ctx.font = "12px " + family;
+  // 12% over the canvas: the web font may not be loaded yet when this runs, and cells draw digits
+  // tabular (wider than the canvas's proportional ones). Never under the per-character guess.
+  return (text) => Math.max(ctx.measureText(text).width * 1.12, estimateTextWidth(text));
+}
 
 interface CsvPreviewProps {
   content: string;
@@ -34,6 +46,9 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
   }, [parsed.rows]);
 
   const headers = parsed.headers;
+  // Sized and typed from the file as loaded; an edit does not reflow the columns under the cursor.
+  const widths = useMemo(() => csvColumnWidths(parsed.headers, parsed.rows, canvasMeasure()), [parsed]);
+  const numeric = useMemo(() => numericColumns(parsed.headers.length, parsed.rows), [parsed]);
 
   const updateCell = useCallback(
     (rowIndex: number, colIndex: number, value: string) => {
@@ -61,10 +76,11 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
             wordWrap={wordWrap}
           />
         ),
-        size: 150,
-        minSize: 80,
+        size: widths[i] ?? 150,
+        minSize: 48,
+        meta: { numeric: numeric[i] ?? false },
       })),
-    [headers, updateCell, wordWrap],
+    [headers, updateCell, wordWrap, widths, numeric],
   );
 
   const table = useReactTable({
@@ -97,18 +113,20 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
 
   return (
     <div ref={scrollRef} className="flex-1 overflow-auto">
-      <table className="w-full text-xs font-mono border-collapse">
+      <table className="w-full text-xs font-sans border-collapse">
         <thead className="sticky top-0 bg-background z-10 border-b border-border block">
           {table.getHeaderGroups().map((hg) => (
             <tr key={hg.id} className="flex w-full">
               {hg.headers.map((header) => (
                 <th
                   key={header.id}
-                  className="relative text-left px-2 py-1.5 font-medium text-muted-foreground select-none cursor-pointer hover:bg-muted/50 border-r border-border last:border-r-0"
+                  className={`relative px-2 py-1.5 font-semibold text-foreground/80 bg-muted/40 select-none cursor-pointer hover:bg-muted/60 border-r border-border last:border-r-0 ${
+                    isNumericColumn(header.column.columnDef) ? "text-right" : "text-left"
+                  }`}
                   style={{ width: header.getSize(), minWidth: header.getSize() }}
                   onClick={header.column.getToggleSortingHandler()}
                 >
-                  <div className="flex items-center gap-1">
+                  <div className={`flex items-center gap-1 ${isNumericColumn(header.column.columnDef) ? "flex-row-reverse" : ""}`}>
                     <span className="truncate">
                       {flexRender(header.column.columnDef.header, header.getContext())}
                     </span>
@@ -147,7 +165,9 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
                 {row.getVisibleCells().map((cell) => (
                   <td
                     key={cell.id}
-                    className={`px-2 py-1 border-b border-border/50 border-r border-r-border/30 last:border-r-0 ${wordWrap ? "whitespace-pre-wrap break-words" : "truncate"}`}
+                    className={`px-2 py-1 border-b border-border/50 border-r border-r-border/30 last:border-r-0 ${wordWrap ? "whitespace-pre-wrap break-words" : "truncate"} ${
+                      isNumericColumn(cell.column.columnDef) ? "text-right tabular-nums" : ""
+                    }`}
                     style={{ width: cell.column.getSize(), minWidth: cell.column.getSize() }}
                   >
                     {flexRender(cell.column.columnDef.cell, cell.getContext())}
@@ -160,6 +180,10 @@ export function CsvPreview({ content, onContentChange, wordWrap }: CsvPreviewPro
       </table>
     </div>
   );
+}
+
+function isNumericColumn(def: ColumnDef<string[], string>): boolean {
+  return (def.meta as { numeric?: boolean } | undefined)?.numeric === true;
 }
 
 function CsvCell({ value, onSave, wordWrap }: { value: string; onSave: (v: string) => void; wordWrap?: boolean }) {
@@ -200,7 +224,7 @@ function CsvCell({ value, onSave, wordWrap }: { value: string; onSave: (v: strin
   return (
     <textarea
       ref={textareaRef}
-      className="w-full bg-transparent outline-none border border-primary/50 rounded text-xs font-mono resize-none p-0.5"
+      className="w-full bg-transparent outline-none border border-primary/50 rounded text-xs font-sans resize-none p-0.5 [text-align:inherit]"
       style={{ minHeight: isMultiline ? 48 : 20 }}
       rows={1}
       value={draft}

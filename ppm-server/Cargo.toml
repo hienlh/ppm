@@ -44,6 +44,7 @@ percent-encoding = "2"
 regex = "1"
 regress = "0.12"
 calamine = { version = "0.39.0", features = ["dates"] }
+quick-xml = "0.42"
 flate2 = "1"
 portable-pty = "0.9"
 uuid = { version = "1", features = ["v4"] }
