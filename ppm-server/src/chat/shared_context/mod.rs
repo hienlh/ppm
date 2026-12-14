@@ -472,6 +472,8 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     // 1. Check `.ppm/manager.md` BEFORE building managerEntry or orgEntry so both see fresh rules.
     if initial.manager_row.is_some() && !slash {
         crate::org::check_manager_rules(server, input.session_id).await;
+        // The card glossary the same way: an edit the user has not approved is held on a card and not read.
+        crate::assistant::card_glossary::check_glossary(server, input.session_id).await;
     }
     // A team chat of a project whose rules now reach only its manager: said once (`org-rules-entry.ts`).
     if initial.org_on && initial.manager_row.is_none() && !slash {
@@ -612,7 +614,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                     let withdraw = ppm_tool_on(&ai_clone, "report_withdraw");
                     let rules = !entries::org_entry_carries_rules(db, &active_sid_db, org_on);
                     let rules_wait = crate::assistant::settings::ai_rule_changes_wait_for_approval(db);
-                    let glossary = crate::assistant::card_glossary::read_glossary(proj_path);
+                    let glossary = crate::assistant::card_glossary::approved_glossary(db, proj_key).ok().flatten();
                     Some(entries::manager_context_entry_with_glossary(
                         proj_name,
                         &approved,

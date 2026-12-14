@@ -9,7 +9,7 @@
 use super::{
     card_store,
     report_tools::{
-        assistant_settings, button_check_refusal, clean_card_body, clean_card_title, collapse_ws, field_error, find_card_by_ref,
+        assistant_settings, button_check, clean_card_body, with_note, ButtonCheck, clean_card_title, collapse_ws, field_error, find_card_by_ref,
         manager_for_session, owns_card_as_manager, stored_options, CARD_OPTION_DOES_MAX, NOT_A_MANAGER, REPORT_BODY_MAX,
     },
     telegram::card_format::{js_space, prefix, units},
@@ -174,20 +174,23 @@ async fn call_update_inner(s: Server, session_id: String, raw_args: Value) -> Re
             return Ok((Found::Refused("That card no longer waits (the user answered it, or it was dismissed or withdrawn): file a new report instead.".into()), assistant));
         }
         let merged = merged_report(&card, &upd);
-        Ok((Found::Card(Box::new(card), merged, caller.project_path), assistant))
+        Ok((Found::Card(Box::new(card), merged, caller.project_key), assistant))
     })
     .await?;
-    let (card, merged, project_path) = match found {
+    let (card, merged, project_key) = match found {
         Found::Refused(msg) => return Ok(text_result(&msg, true)),
-        Found::Card(card, merged, path) => (*card, merged, path),
+        Found::Card(card, merged, key) => (*card, merged, key),
     };
     if let Some(err) = field_error(&merged) {
         return Ok(text_result(&format!("Not updated: {err}"), true));
     }
     let buttons_changed = ["options", "does", "irreversible", "title"].iter().any(|k| update.contains_key(*k));
+    let mut check_note = None;
     if buttons_changed {
-        if let Some(refusal) = button_check_refusal(&s, &merged, &project_path, &assistant).await {
-            return Ok(text_result(&refusal, true));
+        match button_check(&s, &merged, &project_key, &format!("update\n{}", card["id"].as_str().unwrap_or("")), &assistant).await {
+            ButtonCheck::Refuse(refusal) => return Ok(text_result(&refusal, true)),
+            ButtonCheck::FileWithNote(note) => check_note = Some(note),
+            ButtonCheck::File => {}
         }
     }
     let reason = update["reason"].as_str().unwrap_or("").to_owned();
@@ -213,7 +216,11 @@ async fn call_update_inner(s: Server, session_id: String, raw_args: Value) -> Re
     if after["okOffered"] != true && (after["payload"]["options"].is_array() || after["payload"]["draft"].is_object()) {
         out["note"] = json!(format!("{} {}", out["note"].as_str().unwrap_or(""), super::report_tools::CHOICES_NOT_PRESSABLE_NOTE));
     }
-    Ok(text_result(&out.to_string(), false))
+    let body = match check_note {
+        Some(note) => with_note(&out.to_string(), &note),
+        None => out.to_string(),
+    };
+    Ok(text_result(&body, false))
 }
 
 #[cfg(test)]

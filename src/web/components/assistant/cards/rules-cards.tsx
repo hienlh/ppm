@@ -11,10 +11,10 @@ import { Check, Layers, Loader2, MessageCircle, ScrollText, Settings, Undo2, Use
 import { openManagerChat } from "../open-manager-chat";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
-import { decideRulesChange } from "@/lib/assistant-cards-api";
+import { decideGlossaryChange, decideRulesChange } from "@/lib/assistant-cards-api";
 import { decideRulesLayer } from "@/components/org-rules/org-rules-api";
 import type { OrgRuleScope } from "../../../../shared/org-rules";
-import type { AssistantCard } from "../../../../shared/assistant-cards";
+import { GLOSSARY_SCOPE, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton, CardShell, cardTime } from "./card-shell";
 import { useCardAction } from "./use-card-action";
 import { ChangeLine, type Change } from "./rules-change-line";
@@ -128,7 +128,9 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
   const decide = (action: "approve" | "revert") => {
     if (!hash) return;
     // A layer other than a managed project's is decided through the org rules; the manager's own change through its project.
-    const work = scope
+    const work = scope?.kind === GLOSSARY_SCOPE
+      ? card.projectName ? () => decideGlossaryChange(card.projectName!, action, hash) : null
+      : scope
       ? () => decideRulesLayer({ kind: scope.kind as OrgRuleScope["kind"], id: scope.id }, action, hash)
       : card.projectName ? () => decideRulesChange(card.projectName!, action, hash) : null;
     if (!work) return;

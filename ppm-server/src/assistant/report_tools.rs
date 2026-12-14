@@ -1435,27 +1435,65 @@ pub(super) fn assistant_settings(db: &Connection) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Runs the button check on a decision card's buttons (`card_button_check.rs`); the refusal to send back, if any. Fails
-/// open: a check that could not run files the card, logged.
-pub(super) async fn button_check_refusal(s: &Server, args: &Map<String, Value>, project_path: &str, assistant: &Value) -> Option<String> {
+/// What the button check decided about a card.
+#[derive(Debug, PartialEq)]
+pub(super) enum ButtonCheck {
+    /// File it as written.
+    File,
+    /// File it, and tell the manager this (the check refused it twice already).
+    FileWithNote(String),
+    /// Refused: send this back.
+    Refuse(String),
+}
+
+/// Runs the button check on a decision card's buttons (`card_button_check.rs`). Fails open: a check that could not run
+/// files the card, logged. `key` names the card across tries (`card_button_check::report_key`, or the id of a card being
+/// updated): after `PASS_AFTER_REFUSALS` refusals the next try is filed, with what the check still found.
+pub(super) async fn button_check(s: &Server, args: &Map<String, Value>, project_key: &str, key: &str, assistant: &Value) -> ButtonCheck {
+    use super::card_button_check as check;
     let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
-    if !(kind == "needs_decision" || kind == "urgent") || !super::card_button_check::enabled(assistant) {
-        return None;
+    if !(kind == "needs_decision" || kind == "urgent") || !check::enabled(assistant) {
+        return ButtonCheck::File;
     }
-    let buttons = super::card_button_check::buttons_of(args)?;
+    let Some(buttons) = check::buttons_of(args) else { return ButtonCheck::File };
     let title = args.get("title").and_then(Value::as_str).unwrap_or("");
-    let path = project_path.to_owned();
-    let glossary = tokio::task::spawn_blocking(move || super::card_glossary::read_glossary(&path)).await.ok().flatten();
-    match super::card_button_check::check(s, title, &buttons, glossary.as_deref()).await {
-        super::card_button_check::Verdict::Pass => None,
-        super::card_button_check::Verdict::Rewrite(lines) => Some(super::card_button_check::refusal_text(&lines)),
-        super::card_button_check::Verdict::Skipped(why) => {
+    let project = project_key.to_owned();
+    // The glossary the user approved, never the file as it is now: an edit waiting for approval must not change what
+    // the check accepts.
+    let glossary = api::db(s.clone(), move |db| Ok(super::card_glossary::approved_glossary(db, &project)?)).await.ok().flatten();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let refused_before = check::refusals(key, now);
+    match check::check(s, title, &buttons, glossary.as_deref()).await {
+        check::Verdict::Pass => {
+            check::forget_refusals(key);
+            ButtonCheck::File
+        }
+        check::Verdict::Rewrite(lines) if refused_before >= check::PASS_AFTER_REFUSALS => {
+            check::forget_refusals(key);
+            ButtonCheck::FileWithNote(check::passed_after_refusals_note(&lines))
+        }
+        check::Verdict::Rewrite(lines) => {
+            check::note_refusal(key, now);
+            ButtonCheck::Refuse(check::refusal_text(&lines))
+        }
+        check::Verdict::Skipped(why) => {
             if !why.contains("under test") {
                 log_warn!("assistant-cards", "button check did not run, card filed as written: {why}");
             }
-            None
+            ButtonCheck::File
         }
     }
+}
+
+/// A tool answer (`{"cardId":…, "note":…}`) with one more sentence in its note.
+pub(super) fn with_note(body: &str, extra: &str) -> String {
+    let Ok(mut out) = serde_json::from_str::<Value>(body) else { return body.to_owned() };
+    let note = match out["note"].as_str().filter(|n| !n.is_empty()) {
+        Some(n) => format!("{n}\n\n{extra}"),
+        None => extra.to_owned(),
+    };
+    out["note"] = json!(note);
+    out.to_string()
 }
 
 fn quiet_window_start(db: &Connection, now: i64) -> Option<i64> {
@@ -1527,9 +1565,12 @@ async fn call_report_inner(
         return Ok(text_result(&err, true));
     }
 
-    if let Some(refusal) = button_check_refusal(&s, &args, &caller.project_path, &assistant).await {
-        return Ok(text_result(&refusal, true));
-    }
+    let check_key = super::card_button_check::report_key(&caller.session_id, args.get("title").and_then(Value::as_str).unwrap_or(""));
+    let check_note = match button_check(&s, &args, &caller.project_key, &check_key, &assistant).await {
+        ButtonCheck::Refuse(refusal) => return Ok(text_result(&refusal, true)),
+        ButtonCheck::FileWithNote(note) => Some(note),
+        ButtonCheck::File => None,
+    };
 
     let requested = args.get("kind").and_then(Value::as_str).unwrap_or("").to_owned();
     if requested == "digest" {
@@ -1622,7 +1663,11 @@ async fn call_report_inner(
         card_store::announce(&s, &card, waiting_moved, change).await;
     }
 
-    Ok(text_result(&outcome.body, !outcome.ok))
+    let body = match (&check_note, outcome.ok) {
+        (Some(note), true) => with_note(&outcome.body, note),
+        _ => outcome.body,
+    };
+    Ok(text_result(&body, !outcome.ok))
 }
 
 async fn finalize_report_db_result(
@@ -2515,6 +2560,36 @@ mod tests {
         assert!(field_error(&norm(json!({"kind":"urgent","title":"Later","does":"Restarts the API now.","draft_to":""}))).is_none());
         // A string `supersedes` becomes its list.
         assert_eq!(norm(json!({"kind":"urgent","title":"t","supersedes":"916285e9, a9d096cb"}))["supersedes"], json!(["916285e9","a9d096cb"]));
+    }
+
+    /// The button check refuses the same card twice, then files the third try with what it still found; a card it
+    /// accepts starts the count again.
+    #[tokio::test]
+    async fn the_third_try_of_a_card_the_check_refused_twice_is_filed_with_a_note() {
+        use super::super::card_button_check::{Verdict, TEST_VERDICT};
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let args = normalize_report_args(json!({"kind":"urgent","title":"Roll back?","options":[
+            {"id":"a","label":"Roll back","does":"Puts 1.4 back now"},{"id":"b","label":"Wait","does":"Keeps 1.5 up"}]}).as_object().unwrap());
+        let settings = json!({});
+        let key = super::super::card_button_check::report_key("mgr-x", "Roll back?");
+        *TEST_VERDICT.lock().unwrap() = Some(Verdict::Rewrite(vec!["Button 1 \"Roll back\": say which release.".into()]));
+        for _ in 0..2 {
+            assert!(matches!(button_check(&s, &args, "/p", &key, &settings).await, ButtonCheck::Refuse(t) if t.starts_with("Not filed")));
+        }
+        let ButtonCheck::FileWithNote(note) = button_check(&s, &args, "/p", &key, &settings).await else { panic!("filed the third time") };
+        assert!(note.contains("refused this card 2 times") && note.contains("say which release") && note.contains("report_update"), "{note}");
+        // Counting starts again after it was filed.
+        assert!(matches!(button_check(&s, &args, "/p", &key, &settings).await, ButtonCheck::Refuse(_)));
+        *TEST_VERDICT.lock().unwrap() = Some(Verdict::Pass);
+        assert_eq!(button_check(&s, &args, "/p", &key, &settings).await, ButtonCheck::File);
+        *TEST_VERDICT.lock().unwrap() = Some(Verdict::Rewrite(vec!["x".into()]));
+        assert!(matches!(button_check(&s, &args, "/p", &key, &settings).await, ButtonCheck::Refuse(_)), "a pass reset the count");
+        // Off in settings: never checked.
+        assert_eq!(button_check(&s, &args, "/p", &key, &json!({"card_button_ai": false})).await, ButtonCheck::File);
+        *TEST_VERDICT.lock().unwrap() = None;
+        assert_eq!(with_note(r#"{"cardId":"c","note":"first"}"#, "second"), r#"{"cardId":"c","note":"first\n\nsecond"}"#);
+        assert_eq!(with_note(r#"{"cardId":"c"}"#, "only"), r#"{"cardId":"c","note":"only"}"#);
     }
 
     #[test]

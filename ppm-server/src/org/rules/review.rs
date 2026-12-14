@@ -97,6 +97,18 @@ pub(crate) fn review_rules_change(db: &Connection, card: &Value) -> Result<Value
     let Some(hash) = hash else {
         return Ok(nothing(false, false));
     };
+    // A card glossary edit: the card itself lists the whole change; it waits while it is still the edit held.
+    if scope.is_some_and(|s| s["kind"] == crate::assistant::card_glossary::GLOSSARY_SCOPE) {
+        let key = scope.and_then(|s| s["id"].as_str()).unwrap_or("");
+        let waiting = crate::assistant::card_glossary::pending_hash(db, key)?.as_deref() == Some(hash);
+        return Ok(json!({
+            "waiting": waiting,
+            "changes": card["payload"]["changes"].clone(),
+            "proposed": Value::Null,
+            "hiddenCharacters": false,
+            "baseChanged": false,
+        }));
+    }
     if scope.is_none() && project_name.is_none() {
         return Ok(nothing(false, false));
     }
@@ -193,6 +205,9 @@ fn held_hash_for(db: &Connection, card: &Value) -> Result<Option<Option<String>>
         let (Some(kind), Some(id)) = (scope["kind"].as_str(), scope["id"].as_str()) else {
             return Ok(Some(None));
         };
+        if kind == crate::assistant::card_glossary::GLOSSARY_SCOPE {
+            return Ok(Some(crate::assistant::card_glossary::pending_hash(db, id)?));
+        }
         let stored = if kind == "project" {
             read_project_rules_any(db, id)?
         } else {
