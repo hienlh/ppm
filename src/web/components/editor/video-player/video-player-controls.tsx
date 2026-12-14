@@ -115,6 +115,7 @@ export function VideoPlayerControls(p: Props) {
         onPictureInPicture={p.onPictureInPicture}
         onDownload={p.onDownload}
         hideShortcuts={p.overlay}
+        fullscreen={p.fullscreen}
       />
 
       <Button variant="ghost" size="icon" className="size-11 shrink-0" onClick={p.onToggleFullscreen} aria-label={p.fullscreen ? "Exit fullscreen" : "Fullscreen"}>
