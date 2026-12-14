@@ -307,6 +307,13 @@ impl VaultUnlockBroker {
                 ));
             }
         }
+        // An Antigravity caller's card gives up before agy ends the call after 3 minutes (`collab::ANSWER_BY`), so it
+        // can never be answered after the tool has already returned; with no time left it is never shown.
+        let wait = crate::collab::capped_wait(Duration::from_millis(VAULT_CARD_WAIT_MS));
+        let caller_deadline = wait < Duration::from_millis(VAULT_CARD_WAIT_MS);
+        if wait.is_zero() {
+            return CardOutcome::TimedOut(crate::collab::approvals::CALLER_DEADLINE_CARD_EXPIRED.into());
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         {
@@ -360,7 +367,7 @@ impl VaultUnlockBroker {
         if let Some(t) = rate_tier {
             self.record_shown(session_id, t);
         }
-        match tokio::time::timeout(Duration::from_millis(VAULT_CARD_WAIT_MS), rx).await {
+        match tokio::time::timeout(wait, rx).await {
             Ok(Ok(outcome)) => {
                 guard.approved = matches!(
                     outcome,
@@ -372,6 +379,9 @@ impl VaultUnlockBroker {
             }
             Ok(Err(_)) => {
                 CardOutcome::Cancelled("The call was cancelled before the user answered.".into())
+            }
+            Err(_) if caller_deadline => {
+                CardOutcome::TimedOut(crate::collab::approvals::CALLER_DEADLINE_CARD_EXPIRED.into())
             }
             Err(_) => CardOutcome::TimedOut(format!(
                 "The user did not answer within {} minutes.",
@@ -1136,6 +1146,45 @@ mod tests {
         let (task, mut rx, _tmp) = propose_in(TurnOrigin::Unattended, "ppm_ui").await;
         let outcome = tokio::time::timeout(Duration::from_secs(5), task).await.expect("answered at once").unwrap();
         assert!(matches!(&outcome, CardOutcome::Refused(m) if m == UNATTENDED_REFUSAL), "{outcome:?}");
+        assert!(rx.try_recv().is_err(), "no card was shown");
+    }
+
+    /// ppm/140: agy ends every MCP call after 3 minutes, so a vault card asked inside an Antigravity call
+    /// (`ANSWER_BY` set) is withdrawn at that deadline instead of after 10 minutes, and the AI reads why;
+    /// with no time left no card is shown. Any other caller keeps the 10-minute wait.
+    #[tokio::test]
+    async fn an_antigravity_callers_vault_card_is_withdrawn_at_its_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let broker = Arc::new(VaultUnlockBroker::default());
+        let ctx = || VaultRequestContext { origin: Some("ws".into()), session_title: None, assistant: false };
+        s.chats.set_test_origin("demo", "agy-1", Some(crate::assistant::full_mode::TurnOrigin::Ws));
+        let mut rx = s.chats.test_watch("demo", "agy-1");
+
+        // 1. A deadline 1.5 s away: the card is shown, then withdrawn at the deadline.
+        let (b2, s2, c) = (broker.clone(), s.clone(), ctx());
+        let by = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(crate::collab::ANSWER_BY.scope(Some(by), async move {
+            b2.request_propose(&s2, "demo", "agy-1", "API key".into(), "secret".into(), "secure".into(), None, c).await
+        }));
+        let card = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a card").unwrap();
+        let request_id = card["requestId"].as_str().unwrap().to_owned();
+        assert!(broker.has(&request_id));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task).await.expect("withdrawn at the deadline").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4), "waited past the deadline: {:?}", started.elapsed());
+        match &outcome {
+            CardOutcome::TimedOut(m) => assert!(m.contains("Antigravity") && m.contains("not a refusal"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!broker.has(&request_id), "the card is withdrawn");
+
+        // 2. No time left: no card is shown at all.
+        while rx.try_recv().is_ok() {}
+        let outcome = crate::collab::ANSWER_BY
+            .scope(Some(tokio::time::Instant::now()), broker.request_propose(&s, "demo", "agy-1", "API key".into(), "secret".into(), "secure".into(), None, ctx()))
+            .await;
+        assert!(matches!(outcome, CardOutcome::TimedOut(_)), "{outcome:?}");
         assert!(rx.try_recv().is_err(), "no card was shown");
     }
 
