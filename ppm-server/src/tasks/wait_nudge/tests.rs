@@ -140,7 +140,8 @@ fn the_fallback_card_speaks_to_the_user() {
 }
 
 struct Fake {
-    snap: Mutex<Option<(Vec<WaitingTask>, bool)>>,
+    /// The tasks, whether quiet hours are on, and whether the reminder is switched on.
+    snap: Mutex<Option<(Vec<WaitingTask>, bool, bool)>>,
     told: Mutex<HashMap<String, Told>>,
     today: Mutex<HashSet<String>>,
     answer: Mutex<WakeOutcome>,
@@ -151,7 +152,7 @@ struct Fake {
 impl Fake {
     fn new(tasks: Vec<WaitingTask>, answer: WakeOutcome) -> Arc<Self> {
         Arc::new(Self {
-            snap: Mutex::new(Some((tasks, false))),
+            snap: Mutex::new(Some((tasks, false, true))),
             told: Mutex::default(),
             today: Mutex::default(),
             answer: Mutex::new(answer),
@@ -166,13 +167,14 @@ impl Env for Fake {
         NOW
     }
     fn read(&self, _now: i64) -> Option<Snapshot> {
-        let (tasks, quiet) = self.snap.lock().unwrap().clone()?;
+        let (tasks, quiet, enabled) = self.snap.lock().unwrap().clone()?;
         Some(Snapshot {
             tasks,
             told: self.told.lock().unwrap().clone(),
             reminded_today: self.today.lock().unwrap().clone(),
             today: TODAY.into(),
             quiet,
+            enabled,
         })
     }
     fn manager_of(&self, _project_key: &str) -> Option<String> {
@@ -211,6 +213,16 @@ async fn quiet_hours_hold_the_reminder() {
     fake.snap.lock().unwrap().as_mut().unwrap().1 = true;
     Runner::new(fake.clone()).tick().await;
     assert!(fake.wakes.lock().unwrap().is_empty());
+    assert!(fake.told.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn switched_off_it_reminds_nobody() {
+    let fake = Fake::new(vec![task("t1", "ppm", 5)], WakeOutcome::NoSession);
+    fake.snap.lock().unwrap().as_mut().unwrap().2 = false;
+    Runner::new(fake.clone()).tick().await;
+    assert!(fake.wakes.lock().unwrap().is_empty());
+    assert!(fake.cards.lock().unwrap().is_empty());
     assert!(fake.told.lock().unwrap().is_empty());
 }
 

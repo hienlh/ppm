@@ -99,6 +99,11 @@ export interface AssistantSettings {
   /** After every server restart, wake the Assistant with why it restarted and which chats it cut off. */
   restart_news: boolean;
   /**
+   * Once a day, outside quiet hours, remind each project's manager about tasks marked as waiting
+   * on the user that have no card or decision in front of them (Rust server).
+   */
+  waiting_task_reminders: boolean;
+  /**
    * Every change an AI makes to rules waits for the user on a card before it is in force: a
    * manager's own `.ppm/manager.md`, `org_rules_propose` on any layer, a new agent's first rules.
    * Off, PPM judges each change itself (agent org chart on: in force at once, a note after, only a
@@ -177,6 +182,7 @@ export const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = {
   quiet_hours: { ...DEFAULT_QUIET_HOURS },
   digest: { ...DEFAULT_DIGEST },
   restart_news: true,
+  waiting_task_reminders: true,
   rule_changes_need_approval: true,
   auto_readonly_commands: true,
   act_on_own: false,
@@ -345,6 +351,7 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
   }
 
   const restartNews = readSwitch(raw, "restart_news", errors);
+  const waitingTaskReminders = readSwitch(raw, "waiting_task_reminders", errors);
   const ruleChangesNeedApproval = readSwitch(raw, "rule_changes_need_approval", errors);
   const autoReadonlyCommands = readSwitch(raw, "auto_readonly_commands", errors);
   const actOnOwn = readSwitch(raw, "act_on_own", errors);
@@ -369,6 +376,7 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
       digest: readDigestSettings(raw.digest, errors),
       ...(timezone ? { timezone } : {}),
       restart_news: restartNews,
+      waiting_task_reminders: waitingTaskReminders,
       rule_changes_need_approval: ruleChangesNeedApproval,
       auto_readonly_commands: autoReadonlyCommands,
       act_on_own: actOnOwn,
@@ -421,7 +429,7 @@ function readConnectionIds(value: unknown, errors: string[]): number[] {
   return unique.slice(0, ASSISTANT_DB_WRITE_CONNECTIONS_MAX);
 }
 
-type SwitchKey = "restart_news" | "rule_changes_need_approval" | "auto_readonly_commands" | "act_on_own";
+type SwitchKey = "restart_news" | "waiting_task_reminders" | "rule_changes_need_approval" | "auto_readonly_commands" | "act_on_own";
 
 /** A true/false setting; absent or null keeps its default, anything else is reported. */
 function readSwitch(raw: Record<string, unknown>, key: SwitchKey, errors: string[]): boolean {

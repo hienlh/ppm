@@ -5,7 +5,9 @@
 //! A task is mentioned after 3 days of waiting and once more after 10, never more for one wait; a task due later is a
 //! wait with an appointment and is left alone. Each project gets at most one reminder a day, outside quiet hours, naming
 //! at most 10 tasks (the oldest). The rules are in [`plan`], the clock in [`runner`]; this file wires them to the live
-//! server. What was told is kept in `task_wait_nudges`, apart from the task, so a reminder is no edit of it.
+//! server. What was told is kept in `task_wait_nudges`, apart from the task, so a reminder is no edit of it. The
+//! Assistant setting `waiting_task_reminders` (read and set by the Assistant's `settings_get` / `settings_set`, direct tier) turns it
+//! off.
 pub(crate) mod plan;
 pub(crate) mod runner;
 
@@ -92,6 +94,7 @@ impl Env for LiveEnv {
         let db = self.db()?;
         let settings = assistant_settings(&db);
         let quiet = quiet_hours::in_quiet(now, &quiet_hours::Quiet::from_settings(&settings), settings["timezone"].as_str());
+        let enabled = settings["waiting_task_reminders"] != false;
         let zone = digest_sections::saved_zone(&db);
         let today = digest::local_date(now, &zone);
         let live: Vec<String> = self.0.chats.list_live().into_iter().filter(|l| l.card.is_some()).map(|l| l.session_id).collect();
@@ -100,7 +103,7 @@ impl Env for LiveEnv {
             Ok((tasks, told, reminded_today))
         });
         match read {
-            Ok((tasks, told, reminded_today)) => Some(Snapshot { tasks, told, reminded_today, today, quiet }),
+            Ok((tasks, told, reminded_today)) => Some(Snapshot { tasks, told, reminded_today, today, quiet, enabled }),
             Err(e) => {
                 log_warn!("ppm-tasks", "the waiting-task reminder could not read the tasks: {e}");
                 None

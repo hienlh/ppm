@@ -26,6 +26,8 @@ pub(crate) struct Snapshot {
     pub today: String,
     /// The user's quiet hours are on now.
     pub quiet: bool,
+    /// The Assistant setting `waiting_task_reminders` (default on).
+    pub enabled: bool,
 }
 
 /// Everything the runner reads and does, so a test replays it.
@@ -58,7 +60,7 @@ impl Runner {
         let env = &*self.env;
         let now = env.now();
         let Some(snap) = env.read(now) else { return };
-        if snap.quiet {
+        if snap.quiet || !snap.enabled {
             return;
         }
         let due = plan::plan(&snap.tasks, &snap.told, &snap.reminded_today, now, &snap.today);
