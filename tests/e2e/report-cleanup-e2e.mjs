@@ -15,6 +15,7 @@ import { copyFileSync, cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
@@ -45,7 +46,9 @@ for (let i = 0; ; i++) {
   if (i > 600) assert.fail("server did not start");
   await new Promise((r) => setTimeout(r, 100));
 }
-const db = new DatabaseSync(join(rsHome, "ppm-rs.db"));
+// The server writes at start (migrations, its own rows): wait our turn rather than fail on its lock.
+const db = new DatabaseSync(join(rsHome, "ppm-rs.db"), { timeout: 15000 });
+db.exec("PRAGMA busy_timeout=15000");
 const token = db.prepare("SELECT token FROM auth").get().token;
 const call = async (method, path, body) => {
   const r = await fetch(base + path, { method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
@@ -77,7 +80,7 @@ let [, openAll] = await call("GET", "/api/assistant/cards/open?expired=1");
 check("expired reports are still listed with ?expired=1", openAll.data.cards.length === 6);
 
 // ── The browser ──────────────────────────────────────────────────────────────────────────────────────────────────
-const { chromium } = await import(need("PLAYWRIGHT_MODULE"));
+const { chromium } = await import(pathToFileURL(need("PLAYWRIGHT_MODULE")).href);
 const browser = await chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: process.env.PLAYWRIGHT_CHANNEL || "chrome" }) });
 const seed = (ctx) => ctx.addInitScript((t) => {
   try {
@@ -87,6 +90,7 @@ const seed = (ctx) => ctx.addInitScript((t) => {
   } catch { /* opaque origin */ }
 }, token);
 const height = async (loc) => Math.round((await loc.boundingBox()).height);
+const why = async (loc) => JSON.stringify({ box: (await loc.boundingBox()).height, css: await loc.evaluate((e) => getComputedStyle(e).height), parent: await loc.evaluate((e) => `${e.parentElement?.tagName}.${e.parentElement?.className}`.slice(0, 160)) });
 
 try {
   for (const [name, viewport, mobile] of [["desktop", { width: 1440, height: 1000 }, false], ["phone", { width: 390, height: 844 }, true]]) {
@@ -97,8 +101,8 @@ try {
     await pg.goto(`${base}/project/alpha/assistant`);
     const opener = pg.locator("[data-dismiss-old-open]:visible").first();
     await opener.waitFor({ timeout: 45000 }).catch(async (e) => { await pg.screenshot({ path: join(shots, `${name}-missing.png`) }); throw e; });
-    check(`${name}: icon button is ${mobile ? 22 : 24}px`, await height(opener) === (mobile ? 22 : 24), String(await height(opener)));
     await pg.screenshot({ path: join(shots, `${name}-1-waiting.png`) });
+    check(`${name}: icon button is ${mobile ? 22 : 24}px`, await height(opener) === (mobile ? 22 : 24), await why(opener));
 
     await press(opener);
     const days = pg.locator("[data-dismiss-days]:visible").first();
