@@ -1,10 +1,12 @@
 //! Post-turn scrub of Antigravity's own store (ppm/92, ppm/129, ppm/139).
 //!
-//! An agy conversation lives in three places under a store root (`<root>/brain` is a brain dir):
+//! An agy conversation lives in these places under a store root (`<root>/brain` is a brain dir):
 //! - `<root>/brain/<id>/.system_generated/logs/transcript.jsonl`, `transcript_full.jsonl` and their
 //!   `chunks/*/*.jsonl` copies: rewritten line by line like a Claude transcript (`redactor.rs`).
 //! - `<root>/conversations/<id>.db`: SQLite (WAL) whose rows hold protobuf blobs (`steps.step_payload`,
 //!   `gen_metadata.data`, …).
+//! - `<root>/jetbox_summaries_proto.pb`, `agyhub_summaries_proto.pb`: one protobuf message each (ids, titles, short
+//!   previews), masked in place at the same length (ppm/142). `implicit/*.pb` is encrypted and not read.
 //! - `<root>/conversation_summaries.db`: per-store SQLite (`conversation_summaries` table plus the
 //!   standalone FTS5 search index `conversations_fts` with `title`, `user_body`, `agent_body`, …).
 //!
@@ -70,9 +72,110 @@ pub fn agy_store_files(conversation_id: &str, brain_dirs: &[PathBuf]) -> Vec<Pat
         if let Some(root) = brain.parent() {
             push_file(&mut out, root.join("conversations").join(format!("{conversation_id}.db")));
             push_file(&mut out, root.join("conversation_summaries.db"));
+            for name in SUMMARIES_PROTO_FILES {
+                push_file(&mut out, root.join(name));
+            }
         }
     }
     out
+}
+
+/// The per-store summary files agy keeps beside its databases (protobuf: conversation ids, titles, ~45-char previews).
+pub(super) fn is_summaries_proto(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| SUMMARIES_PROTO_FILES.contains(&n))
+}
+
+pub(super) const SUMMARIES_PROTO_FILES: [&str; 2] = ["jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb"];
+
+/// The largest summaries file read whole (the real ones are about 100 KB).
+const MAX_SUMMARIES_PROTO_BYTES: u64 = 256 << 20;
+
+/// Same-length scrub of one `*_summaries_proto.pb` file (ppm/142): the file is one protobuf message, so a value is
+/// masked the way a database blob's is (no length prefix moves) and the bytes are written back in place. A file that
+/// changes while it is read (agy rewrites it) is `Busy` and read again on the next try; a value that cannot be masked
+/// safely (framing, or a file that does not parse) is `Incomplete`, never `Clean`.
+pub fn scrub_summaries_proto(path: &Path, values: &[(String, String)]) -> RedactOutcome {
+    let items = compile_items(values);
+    if items.is_empty() {
+        return RedactOutcome::Clean;
+    }
+    let bytes = byte_items(&items);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("pb").to_owned();
+    let before = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            log_warn!("vault", "agy store {name}: not a regular file; left untouched");
+            return RedactOutcome::Incomplete;
+        }
+        Err(_) => return RedactOutcome::Missing,
+    };
+    if before.len() > MAX_SUMMARIES_PROTO_BYTES {
+        log_warn!("vault", "agy store {name}: too large to scrub ({} bytes); an issued vault value may remain in it", before.len());
+        return RedactOutcome::Incomplete;
+    }
+    let mut buf = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return RedactOutcome::Missing,
+        Err(_) => return RedactOutcome::Busy,
+    };
+    if !bytes_mention(&buf, &bytes) {
+        return RedactOutcome::Clean;
+    }
+    let (changed, left) = mask_blob(&mut buf, &bytes);
+    if changed {
+        // Not the file we read any more: agy rewrote it, so writing our copy back would undo its write.
+        let same = fs::metadata(path).is_ok_and(|m| m.len() == before.len() && m.modified().ok() == before.modified().ok());
+        if !same {
+            return RedactOutcome::Busy;
+        }
+        let written = fs::OpenOptions::new().write(true).open(path).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&buf)?;
+            f.flush()
+        });
+        if written.is_err() {
+            return RedactOutcome::Busy;
+        }
+    }
+    if left > 0 || file_mentions(path, &bytes).unwrap_or(true) {
+        log_warn!("vault", "agy store {name}: an issued vault value is still in the file after the scrub ({left} match(es) left)");
+        return RedactOutcome::Incomplete;
+    }
+    RedactOutcome::Changed
+}
+
+/// Schedules the scrub of an agy turn's store exactly once: on `fire` when the turn ends, or when the guard is dropped
+/// by any other way out of the turn (a `?`, a cancelled future), so no exit leaves a handed-out value in agy's store.
+pub struct TurnScrub {
+    redactor: super::redactor::TranscriptRedactor,
+    session_id: String,
+    conversation: String,
+    brain_dirs: Vec<PathBuf>,
+    fired: bool,
+}
+
+impl TurnScrub {
+    pub fn new(redactor: &super::redactor::TranscriptRedactor, session_id: &str, conversation: &str, brain_dirs: &[PathBuf]) -> Self {
+        Self { redactor: redactor.clone(), session_id: session_id.to_owned(), conversation: conversation.to_owned(), brain_dirs: brain_dirs.to_vec(), fired: false }
+    }
+
+    pub fn fire(&mut self) {
+        if self.fired {
+            return;
+        }
+        self.fired = true;
+        let (conversation, dirs) = (self.conversation.clone(), self.brain_dirs.clone());
+        self.redactor.schedule_turn_ended(self.session_id.clone(), move || agy_store_files(&conversation, &dirs));
+    }
+}
+
+impl Drop for TurnScrub {
+    fn drop(&mut self) {
+        // Scheduling spawns a task: with no runtime (a process shutting down) there is nothing left to run it.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.fire();
+        }
+    }
 }
 
 fn push_file(out: &mut Vec<PathBuf>, p: PathBuf) {
@@ -1114,6 +1217,110 @@ mod tests {
         agy_sum
             .execute("INSERT INTO conversations_fts(conversations_fts) VALUES('integrity-check')", [])
             .expect("FTS5 integrity-check passes after scheduled turn scrub");
+    }
+
+    /// agy's per-store summary files: a protobuf whose strings hold a title and a short preview of the conversation.
+    fn summaries_proto(id: &str, title: &str, preview: &str) -> Vec<u8> {
+        let mut inner = Vec::new();
+        len_field(1, title.as_bytes(), &mut inner);
+        int_field(2, 96, &mut inner);
+        let mut detail = Vec::new();
+        len_field(1, preview.as_bytes(), &mut detail);
+        len_field(2, b"file:///tmp/project", &mut detail);
+        len_field(9, &detail, &mut inner);
+        let mut entry = Vec::new();
+        len_field(1, id.as_bytes(), &mut entry);
+        len_field(2, &inner, &mut entry);
+        let mut file = Vec::new();
+        len_field(1, &entry, &mut file);
+        file
+    }
+
+    /// ppm/142 (a): `jetbox_summaries_proto.pb` and `agyhub_summaries_proto.pb` hold conversation titles and previews,
+    /// so they are part of the store scrub: listed, and masked at the same length with the protobuf still valid.
+    #[test]
+    fn the_summaries_proto_files_are_listed_and_masked_at_the_same_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "11111111-2222-4333-8444-555555555555";
+        let (_db, _agy) = fake_store(dir.path(), id);
+        let preview = format!("the key is {CANARY} ok");
+        let original = summaries_proto(id, &format!("About {CANARY}"), &preview);
+        for name in SUMMARIES_PROTO_FILES {
+            fs::write(dir.path().join(name), &original).unwrap();
+        }
+        let files = agy_store_files(id, &[dir.path().join("brain")]);
+        for name in SUMMARIES_PROTO_FILES {
+            assert!(files.contains(&dir.path().join(name)), "{name} not listed: {files:?}");
+        }
+        for name in SUMMARIES_PROTO_FILES {
+            let path = dir.path().join(name);
+            assert_eq!(scrub_summaries_proto(&path, &vals()), RedactOutcome::Changed, "{name}");
+            let after = fs::read(&path).unwrap();
+            assert_eq!(after.len(), original.len(), "{name}: the length moved");
+            assert!(!after.windows(CANARY.len()).any(|w| w.eq_ignore_ascii_case(CANARY.as_bytes())), "{name} still holds the canary");
+            assert!(after.windows(NAME.len()).any(|w| w == NAME.as_bytes()) || after.windows(7).any(|w| w == b"[vault]") || after.contains(&b'#'), "{name} has no mask");
+            // Still the same message: the id, the integer and the untouched path are where they were.
+            assert!(after.windows(id.len()).any(|w| w == id.as_bytes()));
+            assert!(after.windows(19).any(|w| w == b"file:///tmp/project"));
+            assert_eq!(scrub_summaries_proto(&path, &vals()), RedactOutcome::Clean, "{name}: second pass");
+        }
+    }
+
+    /// A file that holds nothing is left byte for byte, a missing file is `Missing`, and a value that touches framing
+    /// is reported `Incomplete` rather than `Clean`.
+    #[test]
+    fn a_clean_or_missing_summaries_file_is_left_alone_and_a_garbled_one_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("jetbox_summaries_proto.pb");
+        let bytes = summaries_proto("11111111-2222-4333-8444-555555555555", "Nothing here", "just words");
+        fs::write(&clean, &bytes).unwrap();
+        assert_eq!(scrub_summaries_proto(&clean, &vals()), RedactOutcome::Clean);
+        assert_eq!(fs::read(&clean).unwrap(), bytes);
+        assert_eq!(scrub_summaries_proto(&dir.path().join("agyhub_summaries_proto.pb"), &vals()), RedactOutcome::Missing);
+        // Not a protobuf at all: the value cannot be masked safely, so it is never reported clean.
+        let garbled = dir.path().join("agyhub_summaries_proto.pb");
+        let mut junk = vec![0xffu8, 0xff];
+        junk.extend_from_slice(format!(" plain {CANARY} tail").as_bytes());
+        fs::write(&garbled, junk).unwrap();
+        assert_eq!(scrub_summaries_proto(&garbled, &vals()), RedactOutcome::Incomplete);
+    }
+
+    /// ppm/142 (b): an early exit from an agy turn (a `?`, a cancelled future) still schedules the scrub, and a
+    /// turn that ends normally schedules it once.
+    #[tokio::test]
+    async fn the_turn_scrub_runs_on_an_early_exit_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "11111111-2222-4333-8444-555555555555";
+        let (db, _agy) = fake_store(dir.path(), id);
+        let brain_dirs = vec![dir.path().join("brain")];
+        let redactor = TranscriptRedactor::default();
+        redactor.note("ppm-chat-1", &both_vals());
+        {
+            let _guard = TurnScrub::new(&redactor, "ppm-chat-1", id, &brain_dirs);
+            // the turn is left here without `fire`, as `self.accept(..).await?` does
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let files = agy_store_files(id, &brain_dirs);
+        loop {
+            let jsonl_clean = files[..3].iter().all(|f| !fs::read_to_string(f).unwrap().contains(CANARY));
+            if jsonl_clean && !raw_store_holds(&db) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "an early exit left the store unscrubbed");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_turn_scrub_is_scheduled_once_when_fired_and_dropped() {
+        let redactor = TranscriptRedactor::default();
+        redactor.note("ppm-chat-2", &both_vals());
+        let mut guard = TurnScrub::new(&redactor, "ppm-chat-2", "11111111-2222-4333-8444-555555555555", &[]);
+        guard.fire();
+        assert!(redactor.is_working("ppm-chat-2"), "fire schedules the pass");
+        guard.fire();
+        drop(guard);
+        assert!(!redactor.is_pending_again("ppm-chat-2"), "a second schedule would have queued another pass");
     }
 
     #[test]
