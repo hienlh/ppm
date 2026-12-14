@@ -316,8 +316,8 @@ fn is_db_file(path: &Path) -> bool {
 }
 
 /// One file of a provider's store: an Antigravity SQLite database (`conversations/<id>.db`,
-/// `conversation_summaries.db`) is scrubbed through SQLite (`agy_store.rs`), anything else is a
-/// JSONL transcript.
+/// `conversation_summaries.db`) is scrubbed through SQLite and agy's two `*_summaries_proto.pb` files at the same
+/// length (`agy_store.rs`), anything else is a JSONL transcript.
 fn redact_store_file_with(
     path: &Path,
     values: &[(String, String)],
@@ -325,6 +325,8 @@ fn redact_store_file_with(
 ) -> RedactOutcome {
     if is_db_file(path) {
         scrub_db(path, values)
+    } else if super::agy_store::is_summaries_proto(path) {
+        super::agy_store::scrub_summaries_proto(path, values)
     } else {
         redact_jsonl_file(path, values)
     }
@@ -504,7 +506,7 @@ impl TranscriptRedactor {
                 };
                 if a.len() != b.len() || a.modified().ok() != b.modified().ok() {
                     all_done = false;
-                    if is_db_file(&file) && !busy_dbs.contains(&file) {
+                    if (is_db_file(&file) || super::agy_store::is_summaries_proto(&file)) && !busy_dbs.contains(&file) {
                         busy_dbs.push(file);
                     }
                     continue;
@@ -517,7 +519,7 @@ impl TranscriptRedactor {
                         .ok();
                 if res == Some(RedactOutcome::Busy) {
                     all_done = false;
-                    if is_db_file(&file) && !busy_dbs.contains(&file) {
+                    if (is_db_file(&file) || super::agy_store::is_summaries_proto(&file)) && !busy_dbs.contains(&file) {
                         busy_dbs.push(file);
                     }
                 }
@@ -536,6 +538,16 @@ impl TranscriptRedactor {
             tokio::time::sleep(stable).await;
         }
         warnings
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_working(&self, session_id: &str) -> bool {
+        self.working.lock().unwrap().contains(session_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pending_again(&self, session_id: &str) -> bool {
+        self.again.lock().unwrap().contains(session_id)
     }
 
     /// Redacts the transcript files produced by `collect_files` after settling + stability check,
