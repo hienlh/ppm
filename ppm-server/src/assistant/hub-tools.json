@@ -2,7 +2,7 @@
   {
     "name": "chats_attention",
     "title": "What needs the user",
-    "description": "Overview of what waits on the user across projects: the PPM Assistant's own cards still open (assistantCards: a manager's needs-decision or urgent report, a manager chat's approval or question, a held rules change, a paused budget; id, project, kind, title, when it was sent; any age, `since` does not apply), then the user's chats, open or not: cards waiting for an answer (with what each would run), chats running, cards lost to a restart, chats stopped on an error, finished chats not yet read, and finished ones already read. Each group lists at most 20. Never asks.",
+    "description": "Overview of what waits on the user across projects: waitingCounts (decisions, unseen reports, tasks waiting on the user, and tasks of those with no card), the PPM Assistant's own cards still open (assistantCards: a manager's needs-decision or urgent report, a manager chat's approval or question, a held rules change, a paused budget; id, project, kind, title, when it was sent; any age, `since` does not apply), the done and failed reports the user has not dismissed (unseenReports), the open tasks marked as waiting on the user per project (waitingTasks: total, covered by a card or decision, uncovered, and the oldest uncovered), then the user's chats, open or not: cards waiting for an answer (with what each would run), chats running, cards lost to a restart, chats stopped on an error, finished chats not yet read, and finished ones already read. Each group lists at most 20. Never asks.",
     "inputSchema": {
       "type": "object",
       "properties": {
