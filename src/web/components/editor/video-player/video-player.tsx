@@ -3,6 +3,7 @@ import { Loader2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { newMediaSessionId, rawMediaUrl, stopTranscode, transcodeMediaUrl } from "@/lib/media-url";
 import { downloadFile } from "@/lib/file-download";
+import { toast } from "sonner";
 import { VideoPlayerControls } from "./video-player-controls";
 import {
   DOUBLE_TAP_MS, TAP_MAX_MS, TAP_SLOP_PX, doubleTapSeek, isDoubleTap, tapZone, type Tap,
@@ -372,7 +373,7 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
         onResetTransform={() => setTransform(IDENTITY_TRANSFORM)}
         onToggleFullscreen={actions.toggleFullscreen}
         onPictureInPicture={pipSupported ? () => togglePictureInPicture(videoRef.current) : undefined}
-        onDownload={() => void downloadFile(projectName, filePath)}
+        onDownload={() => downloadFile(projectName, filePath).catch((e) => toast.error(`Download failed: ${(e as Error).message}`))}
         overlay={touchUi}
         hidden={controlsHidden}
       />

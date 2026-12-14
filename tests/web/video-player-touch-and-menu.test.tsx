@@ -36,14 +36,25 @@ async function touchTap(x: number) {
   });
 }
 
+const menu = () => document.querySelector<HTMLElement>("[data-video-menu]");
+const menuText = () => menu()?.textContent ?? "";
+const gear = () => view!.container.querySelector<HTMLElement>('button[aria-label="Playback settings"]')!;
+const items = (role: string) => [...(menu()?.querySelectorAll<HTMLElement>(`[role="${role}"]`) ?? [])];
+const item = (role: string, text: string) => items(role).find((e) => e.textContent?.includes(text));
+const back = () => menu()!.querySelector<HTMLElement>('button[aria-label="Back"]');
+
 async function openGearMenu() {
-  const trigger = view!.container.querySelector<HTMLElement>('[aria-label="Playback settings"]')!;
-  await act(async () => {
-    trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-  });
+  await click(gear());
   await wait(20);
 }
-const menuText = () => document.body.textContent ?? "";
+async function closeMenu() {
+  await act(async () => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  await wait(20);
+}
+async function setInnerWidth(px: number) {
+  Object.defineProperty(window, "innerWidth", { value: px, configurable: true, writable: true });
+  await act(async () => { window.dispatchEvent(new Event("resize")); });
+}
 
 describe("VideoPlayer touch", () => {
   it("a single tap on the picture hides the controls and the next one shows them", async () => {
@@ -74,54 +85,55 @@ describe("VideoPlayer touch", () => {
 });
 
 describe("VideoPlayer settings menu", () => {
-  it("offers Picture in picture where the browser has it, and Download through a one-time ticket, never the session token", async () => {
+  it("opens on a short main list that shows the current speed and orientation", async () => {
     (document as unknown as { pictureInPictureEnabled: boolean }).pictureInPictureEnabled = true;
-    localStorage.setItem("ppm-auth-token", "SESSION-SECRET");
-    const realFetch = globalThis.fetch;
-    const posted: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      posted.push(init?.method + " " + String(input));
-      return Response.json({ ok: true, data: { token: "ONE-TIME" } });
-    }) as typeof fetch;
-    const anchors: HTMLElement[] = [];
-    const realAppend = document.body.appendChild.bind(document.body);
-    document.body.appendChild = (<T extends Node>(n: T): T => {
-      if ((n as unknown as HTMLElement).tagName === "A") { anchors.push(n as unknown as HTMLElement); (n as unknown as HTMLElement).click = () => {}; }
-      return realAppend(n);
-    }) as typeof document.body.appendChild;
-    try {
-      await mountPlayer();
-      await openGearMenu();
-      expect(menuText()).toContain("Picture in picture");
-      expect(document.body.querySelector("a[download]")).toBeNull();
-      const item = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((e) => e.textContent?.includes("Download"));
-      expect(item).toBeDefined();
-      await click(item!);
-      await wait(30);
-      expect(posted.some((p) => p.startsWith("POST ") && p.includes("/files/download/token"))).toBe(true);
-      expect(anchors).toHaveLength(1);
-      const href = anchors[0]!.getAttribute("href")!;
-      expect(href).toContain("/files/raw?path=clip.mp4");
-      expect(href).toContain("download=true");
-      expect(href).toContain("dl_token=ONE-TIME");
-      expect(href).not.toMatch(/[?&]token=/);
-      expect(href).not.toContain("SESSION-SECRET");
-    } finally {
-      document.body.appendChild = realAppend as typeof document.body.appendChild;
-      globalThis.fetch = realFetch;
-      localStorage.removeItem("ppm-auth-token");
-    }
-  });
-
-  it("shows the keyboard cheat-sheet with a mouse and leaves it out on a touch screen", async () => {
     await mountPlayer();
     await openGearMenu();
-    expect(menuText()).toContain("Keyboard");
-    await act(async () => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
-    await touchTap(150);
-    await wait(350);
+    const rows = items("menuitem").map((e) => e.textContent?.trim());
+    expect(rows).toEqual(["Playback speedNormal", "OrientationNormal", "Picture in picture", "Download", "Keyboard shortcuts"]);
+    // The old flat menu put the speed grid and the shortcut list on the first screen.
+    expect(items("menuitemradio")).toHaveLength(0);
+    expect(menuText()).not.toContain("Seek 5s");
+  });
+
+  it("the speed page sets playbackRate, ticks the current speed and goes back to the main list", async () => {
+    await mountPlayer();
     await openGearMenu();
-    expect(menuText()).not.toContain("Keyboard");
+    await click(item("menuitem", "Playback speed")!);
+    const radios = items("menuitemradio");
+    expect(radios.map((e) => e.textContent?.trim())).toEqual(["0.25x", "0.5x", "0.75x", "Normal", "1.25x", "1.5x", "2x", "3x"]);
+    expect(radios.filter((e) => e.getAttribute("aria-checked") === "true").map((e) => e.textContent?.trim())).toEqual(["Normal"]);
+    await click(item("menuitemradio", "2x")!);
+    expect(video().playbackRate).toBe(2);
+    expect(menu()!.querySelector("[data-video-menu-page]")!.getAttribute("data-video-menu-page")).toBe("main");
+    expect(item("menuitem", "Playback speed")!.textContent).toContain("2x");
+    await click(item("menuitem", "Playback speed")!);
+    expect(items("menuitemradio").filter((e) => e.getAttribute("aria-checked") === "true").map((e) => e.textContent?.trim())).toEqual(["2x"]);
+    await click(back()!);
+    expect(item("menuitem", "Playback speed")).toBeDefined();
+  });
+
+  it("the orientation tiles rotate and flip the picture, and Reset puts it back", async () => {
+    await mountPlayer();
+    await openGearMenu();
+    await click(item("menuitem", "Orientation")!);
+    const reset = () => item("menuitem", "Reset") as HTMLButtonElement;
+    expect(reset().disabled).toBe(true);
+    await click(item("menuitem", "Rotate right")!);
+    expect(video().style.transform).toBe("rotate(90deg)");
+    await click(item("menuitemcheckbox", "Flip horizontal")!);
+    expect(video().style.transform).toBe("rotate(90deg) scaleX(-1)");
+    expect(item("menuitemcheckbox", "Flip horizontal")!.getAttribute("aria-checked")).toBe("true");
+    expect(menu()!.querySelector('[data-testid="video-orientation-value"]')!.textContent).toBe("90° · Mirrored");
+    await click(item("menuitem", "Rotate left")!);
+    await click(item("menuitemcheckbox", "Flip vertical")!);
+    expect(video().style.transform).toBe("scaleX(-1) scaleY(-1)");
+    expect(reset().disabled).toBe(false);
+    await click(reset());
+    expect(video().style.transform).toBe("none");
+    expect(reset().disabled).toBe(true);
+    await click(back()!);
+    expect(item("menuitem", "Orientation")!.textContent).toContain("Normal");
   });
 
   it("leaves Picture in picture out where the browser has none", async () => {
@@ -132,14 +144,112 @@ describe("VideoPlayer settings menu", () => {
     expect(menuText()).toContain("Download");
   });
 
-  it("a speed picked in the menu reaches the element", async () => {
+  it("Download goes through a one-time ticket, never the session token, closes the menu, and says so when it fails", async () => {
+    (document as unknown as { pictureInPictureEnabled: boolean }).pictureInPictureEnabled = true;
+    localStorage.setItem("ppm-auth-token", "SESSION-SECRET");
+    const realFetch = globalThis.fetch;
+    const posted: string[] = [];
+    let fail = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      posted.push(init?.method + " " + String(input));
+      if (fail) return Response.json({ ok: false, error: "Session expired" }, { status: 401 });
+      return Response.json({ ok: true, data: { token: "ONE-TIME" } });
+    }) as typeof fetch;
+    const anchors: HTMLElement[] = [];
+    const realAppend = document.body.appendChild.bind(document.body);
+    document.body.appendChild = (<T extends Node>(n: T): T => {
+      if ((n as unknown as HTMLElement).tagName === "A") { anchors.push(n as unknown as HTMLElement); (n as unknown as HTMLElement).click = () => {}; }
+      return realAppend(n);
+    }) as typeof document.body.appendChild;
+    const toasts: string[] = [];
+    const { toast } = await import("sonner");
+    const realError = toast.error;
+    toast.error = ((m: unknown) => { toasts.push(String(m)); return 0; }) as typeof toast.error;
+    try {
+      await mountPlayer();
+      await openGearMenu();
+      expect(document.body.querySelector("a[download]")).toBeNull();
+      await click(item("menuitem", "Download")!);
+      await wait(30);
+      expect(menu()).toBeNull();
+      expect(posted.some((p) => p.startsWith("POST ") && p.includes("/files/download/token"))).toBe(true);
+      expect(anchors).toHaveLength(1);
+      const href = anchors[0]!.getAttribute("href")!;
+      expect(href).toContain("/files/raw?path=clip.mp4");
+      expect(href).toContain("download=true");
+      expect(href).toContain("dl_token=ONE-TIME");
+      expect(href).not.toMatch(/[?&]token=/);
+      expect(href).not.toContain("SESSION-SECRET");
+      expect(toasts).toEqual([]);
+
+      fail = true;
+      await openGearMenu();
+      await click(item("menuitem", "Download")!);
+      await wait(30);
+      expect(anchors).toHaveLength(1);
+      expect(toasts).toHaveLength(1);
+      expect(toasts[0]).toStartWith("Download failed");
+    } finally {
+      toast.error = realError;
+      document.body.appendChild = realAppend as typeof document.body.appendChild;
+      globalThis.fetch = realFetch;
+      localStorage.removeItem("ppm-auth-token");
+    }
+  });
+
+  it("has a Keyboard shortcuts page with a mouse, and none on a touch screen", async () => {
     await mountPlayer();
     await openGearMenu();
-    const item = [...document.body.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((e) => e.textContent?.trim() === "2x");
-    expect(item).toBeDefined();
-    await click(item!);
-    await wait(20);
-    expect(video().playbackRate).toBe(2);
+    await click(item("menuitem", "Keyboard shortcuts")!);
+    expect(menuText()).toContain("Seek 5s");
+    expect(menu()!.querySelectorAll("kbd").length).toBeGreaterThan(8);
+    await closeMenu();
+    await touchTap(150);
+    await wait(350);
+    await openGearMenu();
+    expect(menuText()).not.toContain("Keyboard");
+  });
+
+  it("keys pressed in the menu do not reach the player's shortcuts", async () => {
+    await mountPlayer();
+    await openGearMenu();
+    const row = item("menuitem", "Playback speed")!;
+    video().currentTime = 30;
+    await act(async () => { row.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })); });
+    await act(async () => { row.dispatchEvent(new KeyboardEvent("keydown", { key: ">", bubbles: true, cancelable: true })); });
+    expect(video().currentTime).toBe(30);
+    expect(video().playbackRate).toBe(1);
+  });
+
+  it("is a bottom sheet below md, not a popover", async () => {
+    await setInnerWidth(390);
+    try {
+      await mountPlayer();
+      await openGearMenu();
+      expect(menu()).not.toBeNull();
+      expect(menu()!.closest("[data-radix-popper-content-wrapper]")).toBeNull();
+      expect(menu()!.closest(".rounded-t-2xl")).not.toBeNull();
+      await click(item("menuitem", "Playback speed")!);
+      await click(item("menuitemradio", "1.5x")!);
+      expect(video().playbackRate).toBe(1.5);
+    } finally {
+      await setInnerWidth(1024);
+    }
+  });
+
+  it("opens inside the player while it is fullscreen, where a menu on the page would be hidden behind it", async () => {
+    await mountPlayer();
+    const root = player();
+    Object.defineProperty(document, "fullscreenElement", { get: () => root, configurable: true });
+    try {
+      await act(async () => { document.dispatchEvent(new Event("fullscreenchange")); });
+      await openGearMenu();
+      expect(menu()).not.toBeNull();
+      expect(root.contains(menu())).toBe(true);
+    } finally {
+      delete (document as unknown as { fullscreenElement?: unknown }).fullscreenElement;
+      await act(async () => { document.dispatchEvent(new Event("fullscreenchange")); });
+    }
   });
 });
 
