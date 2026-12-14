@@ -101,7 +101,8 @@ pub(crate) enum ConnectError {
     Busy,
     /// The pipe exists but refused or failed the connection.
     Refused(String),
-    /// Someone other than the Console Host service serves the pipe.
+    /// Someone other than the Console Host service serves the pipe (only checked on Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
     NotTheService(String),
 }
 
