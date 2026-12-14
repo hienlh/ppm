@@ -3,6 +3,15 @@ use crate::assistant::full_mode::TurnOrigin;
 use crate::assistant::managers::rules_decision_tests::{card_status, open, proposed_hash, rig, stored, Rig, IN_FORCE, PROPOSED};
 use rusqlite::params;
 
+/// A call's outcome as text, for an assertion message (`Refusal` has no `Debug`).
+fn describe(out: &Result<Value, Refusal>) -> String {
+    match out {
+        Ok(v) => format!("Ok({v})"),
+        Err(Refusal::Text(t)) => format!("Err(Text({t}))"),
+        Err(Refusal::NotApproved(v)) => format!("Err(NotApproved({v}))"),
+    }
+}
+
 fn card(status: &str) -> Value {
     json!({"id": "c1234567", "kind": "rules_change", "status": status, "title": "Rules change waiting",
            "projectName": "bots-company", "payload": {"rulesHash": format!("b:{}", "a".repeat(64))}})
@@ -112,7 +121,7 @@ async fn approve_asks_even_in_full_mode_and_puts_the_change_in_force_once_allowe
     let shown = answer(&r.server, SESSION, true);
     let out = call(&r.server, SESSION, &json!({"card": "c0ffee00", "decision": "approve"})).await;
     assert_eq!(shown.await.unwrap(), 1, "the approval card is shown in Full mode");
-    let out = out.unwrap_or_else(|e| panic!("{e:?}"));
+    let out = out.unwrap_or_else(|e| panic!("{}", describe(&Err(e))));
     assert_eq!(out["decided"], true);
     assert_eq!(stored(&r), (Some(PROPOSED.into()), None, None));
     assert_eq!(card_status(&r), "answered");
@@ -125,7 +134,7 @@ async fn revert_once_allowed_keeps_the_rules_in_force() {
     let shown = answer(&r.server, SESSION, true);
     let out = call(&r.server, SESSION, &json!({"card": "c0ffee00-0000", "decision": "revert"})).await;
     assert_eq!(shown.await.unwrap(), 1);
-    assert!(out.is_ok(), "{out:?}");
+    assert!(out.is_ok(), "{}", describe(&out));
     assert_eq!(stored(&r), (Some(IN_FORCE.into()), None, None));
     assert_eq!(card_status(&r), "answered");
 }
@@ -139,7 +148,7 @@ async fn a_declined_card_changes_nothing() {
     assert_eq!(shown.await.unwrap(), 1);
     match out {
         Err(Refusal::NotApproved(v)) => assert_eq!(v["outcome"], "declined"),
-        other => panic!("{other:?}"),
+        other => panic!("{}", describe(&other)),
     }
     assert_eq!(stored(&r), (Some(IN_FORCE.into()), Some(PROPOSED.into()), Some(hash)));
     assert_eq!(card_status(&r), "open");
@@ -167,7 +176,7 @@ async fn a_change_replaced_while_the_user_answered_is_not_decided() {
     });
     let out = call(&r.server, SESSION, &json!({"card": "c0ffee00", "decision": "approve"})).await;
     assert!(mover.await.unwrap());
-    assert!(matches!(&out, Err(Refusal::Text(m)) if m.starts_with("Not decided")), "{out:?}");
+    assert!(matches!(&out, Err(Refusal::Text(m)) if m.starts_with("Not decided")), "{}", describe(&out));
     let (accepted, _, pending) = stored(&r);
     assert_eq!((accepted.as_deref(), pending.as_deref()), (Some(IN_FORCE), Some(hash.as_str())));
 }
@@ -177,6 +186,6 @@ async fn a_card_that_is_no_rules_change_asks_nothing() {
     const SESSION: &str = "asst-none";
     let (r, _) = proposed(SESSION).await;
     let out = call(&r.server, SESSION, &json!({"card": "ffff0000", "decision": "approve"})).await;
-    assert!(matches!(&out, Err(Refusal::Text(m)) if m.starts_with("No card")), "{out:?}");
+    assert!(matches!(&out, Err(Refusal::Text(m)) if m.starts_with("No card")), "{}", describe(&out));
     assert_eq!(r.server.assistant_approvals.pending_for(SESSION), 0);
 }
