@@ -215,7 +215,7 @@ const DEDICATED: &[(&str, &str)] = &[
 const EXPOSURE: &[&str] = &[
     "auth", "host", "port", "tunnel", "share_host", "cloud_url", "ntfy", "assistant", "android", "ai.providers.*.cli_command",
     "ai.providers.*.base_url", "ai.providers.*.api_key_env", "ai.providers.*.permission_mode", "ai.ppm_tools", "ai.tab_tools", "web_browser",
-    "update_channel",
+    "update_channel", "ai.machine_guard",
 ];
 
 /// Plain preferences, with the type each holds when it is not set yet.
@@ -235,6 +235,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("ai.memory_block_free_gb", "number"),
     ("ai.idle_cli_release_minutes", "number"),
     ("ai.chat_memory_max_gb", "number"),
+    ("ai.machine_guard.no_native_rust_build", "boolean"),
+    ("ai.machine_guard.block_ppm_db", "boolean"),
 ];
 
 /// `key` is `pattern` or a dotted descendant of it; a `*` segment matches any one segment.

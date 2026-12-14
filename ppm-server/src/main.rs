@@ -72,6 +72,7 @@ mod app_files;
 mod supervisor;
 pub(crate) mod hidden_spawn;
 pub(crate) mod memory_guard;
+pub(crate) mod machine_guard;
 mod smart_approval;
 #[cfg(test)]
 mod test_alloc;

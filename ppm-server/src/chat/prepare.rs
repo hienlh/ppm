@@ -451,6 +451,9 @@ fn apply_changes(
                     )));
                 }
             }
+            "machine_guard" => {
+                crate::machine_guard::GuardSettings::validate_patch(&item).map_err(api::bad)?;
+            }
             "chat_memory_max_gb" => {
                 if crate::chat_session_processes::memory::valid_chat_memory_max_gb(&item).is_none() {
                     return Err(api::bad(

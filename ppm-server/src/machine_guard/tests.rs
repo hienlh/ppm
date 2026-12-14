@@ -1,0 +1,186 @@
+use super::*;
+use serde_json::json;
+
+const HOME: &str = "C:/Users/PC";
+
+fn both() -> GuardSettings {
+    GuardSettings { no_native_rust_build: true, block_ppm_db: true, allow: Vec::new() }
+}
+
+fn places() -> Places {
+    Places::new(Some(Path::new(HOME)), Some(Path::new("C:/Users/PC/.ppm-rs")))
+}
+
+/// Cargo run in the repository root or the ppm-server crate builds ppm-server; anywhere else it does not.
+fn fake_dirs(dir: &Path, workspace: bool) -> bool {
+    let d = paths::norm(dir);
+    d.ends_with("/ppm-server") || d.contains("/ppm-server/") || d == "d:/ppm-wt/x" || (workspace && d.starts_with("d:/ppm-wt/x/"))
+}
+
+fn judge(settings: &GuardSettings, cwd: &str, command: &str) -> Option<Refusal> {
+    check_command(settings, &places(), Path::new(cwd), command, &fake_dirs)
+}
+
+#[test]
+fn cargo_building_ppm_server_is_refused_however_it_is_written() {
+    let s = both();
+    let refused = [
+        ("D:/ppm-wt/x/ppm-server", "cargo check"),
+        ("D:/ppm-wt/x", "cargo test --lib"),
+        ("D:/ppm-wt/x/ppm-server/src", "cargo clippy -- -D warnings"),
+        ("D:/elsewhere", "cd D:\\ppm-wt\\x\\ppm-server && cargo build"),
+        ("D:/elsewhere", "cargo check -p ppm-server"),
+        ("D:/elsewhere", "cargo test --manifest-path D:/ppm-wt/x/ppm-server/Cargo.toml"),
+        ("D:/elsewhere", "cargo -C D:/ppm-wt/x/ppm-server check"),
+        ("D:/ppm-wt/x/ppm-server", "cargo +1.100.1 test"),
+        ("D:/ppm-wt/x/ppm-server", "CARGO_TARGET_DIR=D:/t RUST_MIN_STACK=16777216 cargo test"),
+        ("D:/ppm-wt/x/ppm-server", "$env:CARGO_TARGET_DIR='D:\\t'; cargo check"),
+        ("D:/ppm-wt/x/ppm-server", "env CARGO_INCREMENTAL=0 cargo b"),
+        ("D:/ppm-wt/x/ppm-server", "cmd /c \"cargo check\""),
+        ("D:/elsewhere", "cmd.exe /C \"cd /d D:\\ppm-wt\\x\\ppm-server && cargo t\""),
+        ("D:/ppm-wt/x/ppm-server", "powershell -NoProfile -Command \"cargo clippy\""),
+        ("D:/ppm-wt/x/ppm-server", "bash -lc 'cargo test 2>&1 | tail'"),
+        ("D:/ppm-wt/x/ppm-server", "& \"C:\\Users\\PC\\.cargo\\bin\\cargo.exe\" check"),
+        ("D:/ppm-wt/x/ppm-server", "rustup run stable cargo check"),
+        ("D:/ppm-wt/x/ppm-server", "cargo-clippy"),
+        ("D:/ppm-wt/x/ppm-sdk-host", "cargo check --workspace"),
+        ("D:/ppm-wt/x/ppm-server", "Start-Process cargo -ArgumentList 'test' -Wait"),
+        ("D:/ppm-wt/x/ppm-server", "git pull; cargo check"),
+        ("D:/ppm-wt/x/ppm-server", "T=$(mktemp -d) CARGO_TARGET_DIR=$T cargo test"),
+    ];
+    for (cwd, command) in refused {
+        assert_eq!(judge(&s, cwd, command), Some(Refusal::NativeRustBuild), "{cwd}: {command}");
+    }
+}
+
+#[test]
+fn rust_work_that_builds_nothing_here_passes() {
+    let s = both();
+    let passes = [
+        ("D:/ppm-wt/x/ppm-server", "cargo fmt"),
+        ("D:/ppm-wt/x/ppm-server", "cargo tree -p ppm-walk"),
+        ("D:/ppm-wt/x/ppm-server", "cargo metadata --format-version 1"),
+        ("D:/ppm-wt/x/ppm-sdk-host", "cargo check"),
+        ("D:/other-crate", "cargo build --release"),
+        // On the Mac, over ssh: the build is not here.
+        ("D:/ppm-wt/x", "ssh.exe hienlh@100.84.122.101 'cd ~/wt/ppm-server && cargo test'"),
+        ("D:/ppm-wt/x", "git log --oneline -- ppm-server/src"),
+        ("D:/ppm-wt/x", "rg cargo ppm-server/src"),
+    ];
+    for (cwd, command) in passes {
+        assert_eq!(judge(&s, cwd, command), None, "{cwd}: {command}");
+    }
+    // The rule is per machine: off, cargo runs.
+    let off = GuardSettings { no_native_rust_build: false, ..both() };
+    assert_eq!(judge(&off, "D:/ppm-wt/x/ppm-server", "cargo test"), None);
+}
+
+#[test]
+fn opening_the_live_database_or_its_backups_is_refused() {
+    let s = both();
+    let refused = [
+        ("D:/w", "sqlite3 ~/.ppm/ppm.db .tables"),
+        ("D:/w", "sqlite3 \"C:\\Users\\PC\\.ppm-rs\\ppm-rs.db\" 'select 1'"),
+        ("D:/w", "sqlite3 /c/Users/PC/.ppm/ppm.db"),
+        ("D:/w", "sqlite3 $HOME/.ppm/ppm.db"),
+        ("D:/w", "sqlite3 $env:USERPROFILE\\.ppm-rs\\ppm-rs.db"),
+        ("D:/w", "sqlite3 %USERPROFILE%\\.ppm\\ppm.db"),
+        ("D:/w", "sqlite3 \"$PPM_RS_HOME/ppm-rs.db\""),
+        ("D:/w", "cd ~/.ppm && sqlite3 ppm.db"),
+        ("D:/w", "cd ~/.ppm; cat ppm.db-wal"),
+        ("D:/w", "Get-Content C:\\Users\\PC\\.ppm\\ppm.db -TotalCount 5"),
+        ("D:/w", "python -c \"import sqlite3; sqlite3.connect(r'C:\\Users\\PC\\.ppm\\ppm.db')\""),
+        ("D:/w", "node -e \"new Database('file:///C:/Users/PC/.ppm-rs/ppm-rs.db?mode=ro')\""),
+        ("D:/w", "cp ~/.ppm/ppm.d* /tmp/"),
+        ("D:/w", "ls ~ && type ~/.ppm-backups/ppm-20261201.db"),
+        ("D:/w", "sqlite3 C:/Users/PC/.ppm-rs/backups/hourly.db"),
+        ("D:/w", "cmd /c \"sqlite3 %USERPROFILE%\\.ppm\\ppm.db\""),
+        ("D:/w", "rg token ~/.ppm-rs"),
+        ("D:/w", "DB=~/.ppm/ppm.db sqlite3 x"),
+    ];
+    for (cwd, command) in refused {
+        assert_eq!(judge(&s, cwd, command), Some(Refusal::LiveDatabase), "{cwd}: {command}");
+    }
+}
+
+#[test]
+fn scratch_databases_listings_and_ppm_itself_pass() {
+    let s = both();
+    let passes = [
+        ("D:/w", "PPM_RS_HOME=$(mktemp -d) HOME=/tmp/h sqlite3 \"$PPM_RS_HOME/ppm-rs.db\" .tables"),
+        ("D:/w", "sqlite3 /tmp/scratch/ppm.db .tables"),
+        ("D:/w", "sqlite3 $TMP/ppm.db"),
+        ("D:/w", "ls -la ~/.ppm"),
+        ("D:/w", "Get-ChildItem C:\\Users\\PC\\.ppm-backups"),
+        ("D:/w", "ppm backup list"),
+        ("D:/w", "ppm restore ~/.ppm-backups/ppm-20261201.db"),
+        ("D:/w", "cat ~/.ppm/ppm.log"),
+        ("D:/w", "grep -rn \"ppm.db\" src docs"),
+        ("D:/w", "git diff -- src/services/db.service.ts"),
+    ];
+    for (cwd, command) in passes {
+        assert_eq!(judge(&s, cwd, command), None, "{cwd}: {command}");
+    }
+    let off = GuardSettings { block_ppm_db: false, ..both() };
+    assert_eq!(judge(&off, "D:/w", "sqlite3 ~/.ppm/ppm.db"), None);
+}
+
+#[test]
+fn the_allow_list_exempts_the_simple_command_that_names_it() {
+    let s = GuardSettings { allow: vec!["sqlite3 ~/.ppm/ppm.db .schema".into(), "cargo check --offline".into()], ..both() };
+    assert_eq!(judge(&s, "D:/w", "sqlite3 ~/.ppm/ppm.db .schema"), None);
+    assert_eq!(judge(&s, "D:/ppm-wt/x/ppm-server", "cargo check --offline"), None);
+    // Only that simple command: another one in the same line is still judged.
+    assert_eq!(judge(&s, "D:/w", "sqlite3 ~/.ppm/ppm.db .schema; sqlite3 ~/.ppm/ppm.db 'delete from projects'"), Some(Refusal::LiveDatabase));
+}
+
+#[test]
+fn file_tools_are_judged_by_the_path_they_name() {
+    let s = both();
+    let p = places();
+    let cwd = Path::new("D:/w");
+    assert_eq!(check_tool(&s, &p, cwd, "Read", &json!({"file_path": "C:\\Users\\PC\\.ppm\\ppm.db"})), Some(Refusal::LiveDatabase));
+    assert_eq!(check_tool(&s, &p, cwd, "Write", &json!({"file_path": "~/.ppm-rs/ppm-rs.db-wal"})), Some(Refusal::LiveDatabase));
+    assert_eq!(check_tool(&s, &p, cwd, "Grep", &json!({"pattern": "x", "path": "C:/Users/PC/.ppm"})), Some(Refusal::LiveDatabase));
+    assert_eq!(check_tool(&s, &p, cwd, "Read", &json!({"file_path": "C:/Users/PC/.ppm/ppm.log"})), None);
+    assert_eq!(check_tool(&s, &p, cwd, "Read", &json!({"file_path": "D:/w/src/ppm.db.ts"})), None);
+    assert_eq!(check_tool(&s, &p, cwd, "Bash", &json!({"command": "sqlite3 ~/.ppm/ppm.db"})), Some(Refusal::LiveDatabase));
+    assert_eq!(check_tool(&s, &p, cwd, "WebFetch", &json!({"url": "https://x/ppm.db"})), None);
+}
+
+#[test]
+fn codex_commands_arrive_as_a_line_or_an_argv() {
+    assert_eq!(codex_command_line(&json!("/bin/bash -lc 'cargo check'")), "/bin/bash -lc 'cargo check'");
+    let argv = codex_command_line(&json!(["powershell.exe", "-Command", "cargo check -p ppm-server"]));
+    assert_eq!(judge(&both(), "D:/elsewhere", &argv), Some(Refusal::NativeRustBuild));
+    assert_eq!(judge(&both(), "D:/w", &codex_command_line(&json!(["/bin/bash", "-lc", "sqlite3 ~/.ppm/ppm.db"]))), Some(Refusal::LiveDatabase));
+}
+
+#[test]
+fn settings_default_to_the_database_rule_alone_and_patches_are_checked() {
+    assert_eq!(GuardSettings::of_ai(&json!({})), GuardSettings::default());
+    assert!(GuardSettings::default().block_ppm_db && !GuardSettings::default().no_native_rust_build);
+    let s = GuardSettings::of_ai(&json!({"machine_guard": {"no_native_rust_build": true, "block_ppm_db": false, "allow": [" a ", ""]}}));
+    assert_eq!(s, GuardSettings { no_native_rust_build: true, block_ppm_db: false, allow: vec!["a".into()] });
+    assert!(GuardSettings::validate_patch(&json!({"no_native_rust_build": true})).is_ok());
+    assert!(GuardSettings::validate_patch(&json!({"block_ppm_db": "no"})).is_err());
+    assert!(GuardSettings::validate_patch(&json!({"allow": ["x", 1]})).is_err());
+    assert!(GuardSettings::validate_patch(&json!({"other": true})).is_err());
+    assert!(GuardSettings::validate_patch(&json!({"allow": vec!["x"; ALLOW_MAX_ITEMS + 1]})).is_err());
+}
+
+#[test]
+fn a_real_checkout_is_found_from_its_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for crate_dir in ["", "ppm-server", "ppm-walk"] {
+        std::fs::create_dir_all(root.join(crate_dir).join("src")).unwrap();
+        std::fs::write(root.join(crate_dir).join("Cargo.toml"), "[package]").unwrap();
+    }
+    assert!(is_ppm_server_dir(root, false));
+    assert!(is_ppm_server_dir(&root.join("ppm-server/src"), false));
+    assert!(!is_ppm_server_dir(&root.join("ppm-walk"), false));
+    assert!(is_ppm_server_dir(&root.join("ppm-walk/src"), true), "--workspace from a member builds ppm-server too");
+    // A folder with no manifest of its own: cargo finds the repository's root manifest.
+    assert!(is_ppm_server_dir(&root.join("docs"), false));
+}

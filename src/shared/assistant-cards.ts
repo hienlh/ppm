@@ -221,6 +221,8 @@ export interface CardDraft {
 /** What a card carries beyond its title and body; every field is optional and kind-specific. */
 /** The `rulesScope.kind` of a held edit of a project's card glossary (`.ppm/glossary.md`). */
 export const GLOSSARY_SCOPE = "glossary";
+/** The `rulesScope.kind` of a held edit of a project's rules for child chats (`.ppm/child.md`). */
+export const CHILD_RULES_SCOPE = "child_rules";
 
 export interface AssistantCardPayload {
   /** Report cards: the manager's draft. */

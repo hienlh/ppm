@@ -116,6 +116,8 @@ pub(crate) mod report_tools;
 pub(crate) mod report_update;
 pub(crate) mod card_button_check;
 pub(crate) mod card_glossary;
+pub(crate) mod held_file;
+pub(crate) mod child_rules;
 pub(crate) mod card_reply_pick;
 pub(crate) mod quiet_hours;
 pub(crate) mod sessions;

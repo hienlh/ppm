@@ -361,7 +361,7 @@ async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
 
     let pre = run.init["request"]["hooks"]["PreToolUse"].as_array().unwrap().clone();
     assert_eq!(pre.last().unwrap(), &json!({"matcher":".*","hookCallbackIds":["hard-limit"],"timeout":2147483}), "{pre:?}");
-    assert_eq!(pre.len(), 4, "file capture, the heavy gate, the permission hook, then the hard limits: {pre:?}");
+    assert_eq!(pre.len(), 5, "the machine guard, file capture, the heavy gate, the permission hook, then the hard limits: {pre:?}");
 
     assert_eq!(run.answers["r-ls"], json!({}), "a call with no hard limit runs as Bypass always has");
     assert_eq!(run.answers["r-make"], json!({}), "Bypass never asks the judge");
@@ -381,6 +381,36 @@ async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
     assert_eq!(run.cards[1]["hardLimits"], json!([{"category":"secrets","reason":"it reads a file that holds secrets"}]));
     assert!(run.cards.iter().all(|c| c.get("rule").is_none()), "the hook offers no saved rule: {:?}", run.cards);
     assert!(run.auto.is_empty());
+}
+
+/// The machine guard's hook denies, in every mode, what this machine never runs, with the right way said; anything else
+/// it answers `{}` and the other hooks decide.
+#[tokio::test]
+async fn the_machine_guard_denies_the_live_database_and_a_native_build_in_any_mode() {
+    let (tmp, server, proj) = setup();
+    {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        db.execute("INSERT INTO settings(key,value) VALUES('ai','{\"machine_guard\":{\"no_native_rust_build\":true}}') ON CONFLICT(key) DO UPDATE SET value=excluded.value", []).unwrap();
+    }
+    let steps = json!([
+        {"id":"g-db","callback":"machine-guard","tool":"Bash","input":{"command":"sqlite3 ~/.ppm/ppm.db .tables"}},
+        {"id":"g-read","callback":"machine-guard","tool":"Read","input":{"file_path":"~/.ppm-rs/ppm-rs.db"}},
+        {"id":"g-cargo","callback":"machine-guard","tool":"Bash","input":{"command":"cargo check -p ppm-server"}},
+        {"id":"g-ls","callback":"machine-guard","tool":"Bash","input":{"command":"ls -la"}},
+    ]);
+    for mode in ["bypassPermissions", "default"] {
+        let sid = uuid::Uuid::new_v4().to_string();
+        let run = run_turn(&server, &proj, &tmp.path().join(format!("guard-{mode}")), &sid, mode, steps.clone(), &[], json!({})).await;
+        for (id, rule) in [("g-db", crate::machine_guard::Refusal::LiveDatabase), ("g-read", crate::machine_guard::Refusal::LiveDatabase), ("g-cargo", crate::machine_guard::Refusal::NativeRustBuild)] {
+            assert_eq!(
+                run.responses[id],
+                json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":rule.message()}}),
+                "{mode} {id}"
+            );
+        }
+        assert_eq!(run.responses["g-ls"], json!({}), "{mode}");
+        assert!(run.cards.is_empty(), "a refusal is no card: {:?}", run.cards);
+    }
 }
 
 /// The hard-limit hook is installed in every mode (a chat's mode can change while its CLI runs), and with the switch off it
