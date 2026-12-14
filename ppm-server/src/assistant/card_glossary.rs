@@ -54,11 +54,6 @@ pub fn approved_glossary(db: &rusqlite::Connection, project_key: &str) -> rusqli
     GLOSSARY.approved(db, project_key)
 }
 
-/// The hash of the glossary edit waiting for the user's approval in this project, if any.
-pub fn pending_hash(db: &rusqlite::Connection, project_key: &str) -> rusqlite::Result<Option<String>> {
-    GLOSSARY.pending_hash(db, project_key)
-}
-
 /// At a manager's turn start: holds a glossary edit the user has not approved on a card, once per edit.
 pub async fn check_glossary(s: &crate::Server, session_id: &str) {
     use rusqlite::OptionalExtension;
