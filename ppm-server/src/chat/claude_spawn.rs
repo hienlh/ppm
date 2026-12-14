@@ -24,6 +24,18 @@ pub(crate) fn sessions_on(db: &rusqlite::Connection, ai: &Value, project: &str, 
         || crate::tasks::mcp_create::attach_for(db, ai, project, design, ext_bound)
 }
 
+/// Whether an Antigravity chat's turn carries the session tools server: the collaboration, schedule, task and org
+/// switches as before, and (ppm/140) the vault tools, which are served on that same server. `ppm_tools` is false for
+/// a design chat, an extension turn and the Assistant, none of which gets it.
+pub(crate) fn antigravity_sessions_on(ai: &Value, ppm_tools: bool, org_on: bool, task_attach: bool, project: &str, extension: bool) -> bool {
+    ppm_tools
+        && (org_on
+            || crate::collab::any_enabled(ai)
+            || crate::collab::schedules::any_enabled(ai)
+            || crate::vault::tools::any_enabled(ai, project == "__assistant__", extension)
+            || task_attach)
+}
+
 /// What a CLI is started with beside its arguments, for its fingerprint.
 pub(crate) struct Facts<'a> {
     pub(crate) cwd: &'a Path,
@@ -993,6 +1005,17 @@ mod sessions_on_tests {
         assert!(crate::memory_guard::config::memory_wait_tool_on(&json!({})), "memory_wait is on by default");
         assert!(!sessions_on(&db, &json!({}), "demo", id, false, false), "memory_wait alone must not attach ppm-sessions");
         assert!(sessions_on(&db, &json!({"ppm_tools": {"session_status": true}}), "demo", id, false, false));
+    }
+
+    /// ppm/140: with the vault tools on and no other session tool, an Antigravity chat still gets `ppm-sessions`.
+    #[test]
+    fn an_antigravity_chat_gets_the_sessions_server_for_the_vault_tools_alone() {
+        let only = |name: &str| json!({"ppm_tools": {"session_status": false, "send_to_session": false, "create_session": false, name: true}});
+        assert!(antigravity_sessions_on(&only("vault_read"), true, false, false, "demo", false));
+        assert!(antigravity_sessions_on(&only("vault_list"), true, false, false, "demo", false));
+        assert!(antigravity_sessions_on(&only("session_status"), true, false, false, "demo", false));
+        assert!(!antigravity_sessions_on(&only("vault_read"), false, false, false, "demo", false), "no ppm tools, no server");
+        assert!(!antigravity_sessions_on(&json!({"ppm_tools": {"vault_list": false, "vault_read": false, "vault_propose": false, "session_status": false, "send_to_session": false, "create_session": false}}), true, false, false, "demo", false));
     }
 }
 

@@ -10680,11 +10680,7 @@ impl Turn {
 
             let ppm_tools = !design && !extension && self.project != "__assistant__";
             let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
-            let sessions_on = ppm_tools
-                && (org_on
-                    || crate::collab::any_enabled(&ai)
-                    || crate::collab::schedules::any_enabled(&ai)
-                    || task_attach);
+            let sessions_on = super::claude_spawn::antigravity_sessions_on(&ai, ppm_tools, org_on, task_attach, &self.project, extension);
             let mut spec_access = if specs_on || sessions_on {
                 Some(crate::specs::mcp::Access::new_scoped(
                     &self.server,
