@@ -9,27 +9,61 @@ pub(super) struct Shown {
     pub color: Option<&'static str>,
 }
 
-/// The text `value` shows under `code`, or `None` when the format adds nothing to the plain number
-/// (`General`, an empty code) or is one this preview does not draw (fractions).
-pub(super) fn format_number(value: f64, code: &str) -> Option<Shown> {
-    if !value.is_finite() || code.is_empty() || code.eq_ignore_ascii_case("general") {
+/// The longest format code Excel accepts; a longer one comes from no spreadsheet program and is
+/// left as the plain number.
+pub(super) const MAX_CODE_CHARS: usize = 255;
+/// The longest text a format may show; a longer one is cut there.
+pub(super) const MAX_SHOWN_BYTES: usize = 1024;
+
+/// A format code parsed once, to be applied to every cell that carries it.
+#[derive(Debug)]
+pub(super) struct NumFmt {
+    sections: Vec<Section>,
+}
+
+/// The parsed format, or `None` when it adds nothing to the plain number (`General`, an empty code),
+/// is one this preview does not draw (fractions), or is longer than Excel allows.
+pub(super) fn parse_format(code: &str) -> Option<NumFmt> {
+    if code.is_empty() || code.eq_ignore_ascii_case("general") || code.chars().nth(MAX_CODE_CHARS).is_some() {
         return None;
     }
-    let raw: Vec<&str> = split_sections(code);
-    let mut sections = Vec::with_capacity(raw.len().min(4));
-    for part in raw.iter().take(4) {
+    let mut sections = Vec::with_capacity(4);
+    for part in split_sections(code).iter().take(4) {
         sections.push(parse_section(part)?);
     }
-    let (section, magnitude, minus) = choose(&sections, value);
-    if section.tokens.is_empty() {
-        return Some(Shown { text: String::new(), color: section.color });
+    Some(NumFmt { sections })
+}
+
+impl NumFmt {
+    /// The text `value` shows, or `None` when it is the plain number's own text.
+    pub(super) fn format(&self, value: f64) -> Option<Shown> {
+        if !value.is_finite() {
+            return None;
+        }
+        let (section, magnitude, minus) = choose(&self.sections, value);
+        if section.tokens.is_empty() {
+            return Some(Shown { text: String::new(), color: section.color });
+        }
+        let text = render(section, magnitude)?;
+        let mut text = if minus && text.bytes().any(|b| b.is_ascii_digit() && b != b'0') { format!("-{text}") } else { text };
+        if !section.colored_or_literal && text == general(value) {
+            return None;
+        }
+        if text.len() > MAX_SHOWN_BYTES {
+            let mut cut = MAX_SHOWN_BYTES;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+        }
+        Some(Shown { text, color: section.color })
     }
-    let text = render(section, magnitude)?;
-    let text = if minus && text.bytes().any(|b| b.is_ascii_digit() && b != b'0') { format!("-{text}") } else { text };
-    if !section.colored_or_literal && text == general(value) {
-        return None;
-    }
-    Some(Shown { text, color: section.color })
+}
+
+/// `parse_format(code)` applied to one value.
+#[cfg(test)]
+pub(super) fn format_number(value: f64, code: &str) -> Option<Shown> {
+    parse_format(code)?.format(value)
 }
 
 /// Excel's `General` for a number: at most 15 significant digits, no trailing zeros.
@@ -102,6 +136,7 @@ fn parse_section(part: &str) -> Option<Section> {
     let mut s = Section::default();
     let chars: Vec<char> = part.chars().collect();
     let mut i = 0;
+    let (mut seen_digit, mut seen_point, mut seen_exp) = (false, false, false);
     let lit = |s: &mut Section, text: String| {
         s.colored_or_literal = true;
         if let Some(Tok::Lit(prev)) = s.tokens.last_mut() {
@@ -156,28 +191,33 @@ fn parse_section(part: &str) -> Option<Section> {
                 i = end + 1;
                 continue;
             }
-            '0' | '#' | '?' => s.tokens.push(Tok::Digit(c as u8)),
-            '.' if !s.tokens.contains(&Tok::Point) && !s.tokens.iter().any(|t| matches!(t, Tok::Exp(_))) => {
-                s.tokens.push(Tok::Point)
+            '0' | '#' | '?' => {
+                seen_digit = true;
+                s.tokens.push(Tok::Digit(c as u8));
+            }
+            '.' if !seen_point && !seen_exp => {
+                seen_point = true;
+                s.tokens.push(Tok::Point);
             }
             ',' => s.tokens.push(Tok::Comma),
             '%' => {
                 s.tokens.push(Tok::Percent);
                 s.colored_or_literal = true;
             }
-            'E' | 'e' if matches!(chars.get(i + 1), Some('+' | '-')) && s.tokens.iter().any(|t| matches!(t, Tok::Digit(_))) => {
+            'E' | 'e' if !seen_exp && seen_digit && matches!(chars.get(i + 1), Some('+' | '-')) => {
+                seen_exp = true;
                 s.tokens.push(Tok::Exp(chars[i + 1] == '+'));
                 s.colored_or_literal = true;
                 i += 2;
                 continue;
             }
-            'G' | 'g' if chars[i..].iter().take(7).collect::<String>().eq_ignore_ascii_case("general") => {
+            'G' | 'g' if chars.len() >= i + 7 && chars[i..i + 7].iter().zip("general".chars()).all(|(a, b)| a.to_ascii_lowercase() == b) => {
                 s.tokens.push(Tok::General);
                 i += 7;
                 continue;
             }
             '@' => s.tokens.push(Tok::General),
-            '/' if s.tokens.iter().any(|t| matches!(t, Tok::Digit(_))) => return None,
+            '/' if seen_digit => return None,
             _ => lit(&mut s, c.to_string()),
         }
         i += 1;
@@ -264,6 +304,10 @@ fn resolve_commas(tokens: &[Tok]) -> (Vec<Tok>, bool, i32) {
     let is_digit = |t: &Tok| matches!(t, Tok::Digit(_));
     let first_digit = tokens.iter().position(is_digit);
     let last_digit = tokens[..mantissa_end].iter().rposition(is_digit);
+    // A comma groups when a digit of the integer part follows it, and scales when only commas
+    // stand between it and the last digit; both found once, not rescanned per comma.
+    let last_int_digit = tokens[..int_end].iter().rposition(is_digit);
+    let scale_run_end = last_digit.map(|l| l + 1 + tokens[l + 1..].iter().take_while(|t| **t == Tok::Comma).count());
     let (mut out, mut group, mut scale) = (Vec::new(), false, 0);
     for (i, t) in tokens.iter().enumerate() {
         if *t != Tok::Comma {
@@ -271,8 +315,8 @@ fn resolve_commas(tokens: &[Tok]) -> (Vec<Tok>, bool, i32) {
             continue;
         }
         match (first_digit, last_digit) {
-            (Some(f), _) if i > f && i < int_end && tokens[i + 1..int_end].iter().any(is_digit) => group = true,
-            (_, Some(l)) if i > l && i < mantissa_end && tokens[l + 1..i].iter().all(|t| *t == Tok::Comma) => scale += 1,
+            (Some(f), _) if i > f && i < int_end && last_int_digit.is_some_and(|d| d > i) => group = true,
+            (_, Some(l)) if i > l && i < mantissa_end && scale_run_end.is_some_and(|e| i < e) => scale += 1,
             _ => out.push(Tok::Lit(",".into())),
         }
     }
@@ -471,5 +515,44 @@ mod tests {
         assert_eq!(round_decimal(9.995, 2), ("10".into(), "00".into()));
         assert_eq!(round_decimal(0.95, 0), ("1".into(), String::new()));
         assert_eq!(round_decimal(1e20, 0), ("100000000000000000000".into(), String::new()));
+    }
+
+    #[test]
+    fn a_code_longer_than_excel_allows_is_the_plain_number() {
+        let at_limit = format!("\"{}\"0", "x".repeat(MAX_CODE_CHARS - 3));
+        assert_eq!(at_limit.chars().count(), MAX_CODE_CHARS);
+        assert!(shown(7.0, &at_limit).ends_with("x7"));
+        let over = format!("\"{}\"0", "x".repeat(MAX_CODE_CHARS - 2));
+        assert!(parse_format(&over).is_none());
+        // A megabyte of literal text is refused before any of it is parsed.
+        let huge = format!("\"{}\"0", "x".repeat(1 << 20));
+        assert!(parse_format(&huge).is_none());
+    }
+
+    #[test]
+    fn one_parse_serves_many_cells_and_the_text_stays_short() {
+        let fmt = parse_format("#,##0.00,,\" M\";[Red]-#,##0.00,,\" M\"").unwrap();
+        for n in 0..10_000 {
+            let v = n as f64 * 1_000_000.0;
+            assert_eq!(fmt.format(v).map(|s| s.text), Some(format!("{}.00 M", group(n))));
+        }
+        // The widest number under the longest code stays well under the cap.
+        let wide = parse_format(&format!("{}\"{}\"", "#,##0", "y".repeat(240))).unwrap();
+        assert!(wide.format(f64::MAX).unwrap().text.len() <= MAX_SHOWN_BYTES);
+        // Many commas in one code are resolved in one pass.
+        let commas = format!("0{}", ",".repeat(200));
+        assert!(parse_format(&commas).is_some());
+    }
+
+    fn group(n: usize) -> String {
+        let s = n.to_string();
+        let mut out = String::new();
+        for (i, ch) in s.chars().enumerate() {
+            if i > 0 && (s.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        out
     }
 }

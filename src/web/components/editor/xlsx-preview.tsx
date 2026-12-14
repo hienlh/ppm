@@ -67,6 +67,7 @@ export function XlsxPreview({ filePath, projectName }: XlsxPreviewProps) {
   const [picked, setPicked] = useState<Picked | null>(null);
   const [zoom, setZoom] = useState(1);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   /** Only the latest request's answer is applied. */
   const requestRef = useRef(0);
   const shownRef = useRef<number>(0);
@@ -155,12 +156,18 @@ export function XlsxPreview({ filePath, projectName }: XlsxPreviewProps) {
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
   }, [data?.sheet]);
 
-  // The popover closes on Escape; the grid keeps the keyboard otherwise.
+  // The popover takes focus when it opens and closes on Escape; while it is open, that Escape is
+  // its own and goes no further (a surrounding window or dialog must not close with it).
   useEffect(() => {
     if (!picked) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setPicked(null); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    popoverRef.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      setPicked(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [picked]);
 
   // Ctrl/Cmd + wheel (a trackpad pinch) zooms the sheet rather than the page.
@@ -367,8 +374,10 @@ export function XlsxPreview({ filePath, projectName }: XlsxPreviewProps) {
                   role="dialog"
                   aria-label={`Cell ${columnLetters(picked.col)}${picked.row + 1}`}
                   data-testid="xlsx-cell-popover"
+                  ref={popoverRef}
+                  tabIndex={-1}
                   onClick={(e) => e.stopPropagation()}
-                  className="absolute z-30 rounded-md border border-border bg-popover text-popover-foreground shadow-lg font-sans"
+                  className="absolute z-30 outline-none rounded-md border border-border bg-popover text-popover-foreground shadow-lg font-sans"
                   style={{ left: picked.left, top: picked.top, width: picked.width, transform: picked.above ? "translateY(-100%)" : undefined }}
                 >
                   <div className="flex items-center gap-2 pl-2.5 border-b border-border">
