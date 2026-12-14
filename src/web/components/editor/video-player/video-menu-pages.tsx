@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Check, Download, FlipHorizontal2, FlipVertical2, Gauge, Keyboard, PictureInPicture2, RotateCcw, RotateCw, Undo2 } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { isIdentity } from "./video-transform";
@@ -8,20 +8,18 @@ import {
   orientationLabel, speedLabel, type VideoMenuBodyProps,
 } from "./video-menu-parts";
 
-type Page = "main" | "speed" | "orientation" | "shortcuts";
-
 /**
  * The gear menu's pages: a short main list that shows each setting's current value, and one
  * sub-page per setting (YouTube's layout). Every page fits without scrolling on a 390 px phone.
  */
 export function VideoMenuPages(p: VideoMenuBodyProps) {
-  const [page, setPage] = useState<Page>("main");
+  const { page, onPage: setPage } = p;
   const back = () => setPage("main");
   const ref = useRef<HTMLDivElement>(null);
   const opened = useRef(false);
 
   // The row that was pressed is gone with its page: hand focus to the new page so the keys
-  // (arrows, Escape) keep working. Not on the first page, which the popover focuses itself.
+  // (arrows, Escape) keep working. Not on the first page, which the popover or the sheet focuses.
   useEffect(() => {
     if (!opened.current) { opened.current = true; return; }
     ref.current?.querySelector<HTMLElement>("button")?.focus();

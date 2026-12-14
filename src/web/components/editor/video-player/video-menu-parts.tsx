@@ -5,8 +5,13 @@ import { isIdentity, type VideoTransform } from "./video-transform";
 
 export const SPEED_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const;
 
+export type VideoMenuPage = "main" | "speed" | "orientation" | "shortcuts";
+
 /** What every page of the gear menu is given. */
 export interface VideoMenuBodyProps {
+  /** Kept by the menu, so Escape can step back from a sub-page before it closes anything. */
+  page: VideoMenuPage;
+  onPage: (page: VideoMenuPage) => void;
   speed: number;
   onSpeed: (rate: number) => void;
   transform: VideoTransform;
@@ -68,6 +73,7 @@ export function PageHeader({ title, onBack }: { title: string; onBack: () => voi
     <div className="flex items-center gap-1 border-b border-border-soft px-1 pb-1 mb-1 max-md:px-2 max-md:pb-2">
       <button
         type="button"
+        role="menuitem"
         aria-label="Back"
         onClick={onBack}
         className="flex size-8 items-center justify-center rounded-lg text-text-2 can-hover:hover:bg-surface-hover focus-visible:bg-surface-hover outline-none max-md:size-11"
