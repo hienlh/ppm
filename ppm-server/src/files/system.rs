@@ -136,7 +136,7 @@ pub(crate) async fn with_path<T: Send + 'static>(
     .await
     .map_err(|e| bad(e.to_string()))?
 }
-fn failure(e: Failure) -> Response {
+pub(crate) fn failure(e: Failure) -> Response {
     let code = match e.0 {
         StatusCode::NOT_FOUND => "ENOENT",
         StatusCode::FORBIDDEN => "EDENIED",
@@ -200,14 +200,35 @@ async fn upload(
     Query(q): Query<Params>,
     body: axum::body::Body,
 ) -> Response {
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
     let input = match query_path(&q) {
         Ok(path) => path,
         Err(e) => return e.into_response(),
     };
     let overwrite = q.get("overwrite").is_some_and(|v| v == "1");
-    let stage = with_path(s, input, move |root, path| {
+    let stage = match stage_upload(s, input, overwrite).await {
+        Ok(stage) => stage,
+        Err(e) => return failure(e),
+    };
+    match finish_upload(stage, body, overwrite).await {
+        Ok(data) => (StatusCode::CREATED, api::ok(data)).into_response(),
+        Err(e) => failure(e),
+    }
+}
+
+/// An upload whose target was checked (guarded, not a directory, not taken unless overwriting) and
+/// whose temporary file sits beside it, before any of the body is read.
+pub(crate) struct UploadStage {
+    target: PathBuf,
+    path: PathBuf,
+    temp: tempfile::NamedTempFile,
+    // Drop after temp: descriptor paths must remain valid through publish and cleanup.
+    dir: std::fs::File,
+}
+
+/// The checks `/api/fs/upload` makes before it reads a byte of the body. A taken name is a
+/// `409 Already exists` unless `overwrite`.
+pub(crate) async fn stage_upload(s: Server, input: String, overwrite: bool) -> Result<UploadStage, Failure> {
+    with_path(s, input, move |root, path| {
         let name = path.to_string_lossy();
         let (dir, leaf) = root.parent(&name, true)?;
         let target = descriptor_path(&dir).join(leaf);
@@ -222,48 +243,42 @@ async fn upload(
             Err(e) if e.0 != StatusCode::NOT_FOUND => return Err(e),
             _ => {}
         }
-        let tmp = tempfile::NamedTempFile::new_in(descriptor_path(&dir))
+        let temp = tempfile::NamedTempFile::new_in(descriptor_path(&dir))
             .map_err(|e| bad(e.to_string()))?;
-        Ok((dir, target, path.to_owned(), tmp))
+        Ok(UploadStage { dir, target, path: path.to_owned(), temp })
     })
-    .await;
-    let (_dir, target, path, temp) = match stage {
-        Ok(stage) => stage,
-        Err(e) => return failure(e),
-    };
+    .await
+}
+
+/// Streams `body` into the staged file and puts it in place: `{ path, size }`. Without `overwrite`
+/// a name taken meanwhile is a `409 Already exists`, never overwritten.
+pub(crate) async fn finish_upload(stage: UploadStage, body: axum::body::Body, overwrite: bool) -> Result<Value, Failure> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let UploadStage { dir: _dir, target, path, temp } = stage;
     let (file, temp_path) = temp.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     let mut size = 0u64;
     let mut stream = body.into_data_stream();
     while let Some(frame) = stream.next().await {
-        let bytes = match frame {
-            Ok(bytes) => bytes,
-            Err(e) => return failure(bad(e.to_string())),
-        };
-        if let Err(e) = file.write_all(&bytes).await {
-            return failure(bad(e.to_string()));
-        }
+        let bytes = frame.map_err(|e| bad(e.to_string()))?;
+        file.write_all(&bytes).await.map_err(|e| bad(e.to_string()))?;
         size += bytes.len() as u64;
     }
-    if let Err(e) = file.flush().await {
-        return failure(bad(e.to_string()));
-    }
+    file.flush().await.map_err(|e| bad(e.to_string()))?;
+    drop(file);
     let result = if overwrite {
         temp_path.persist(target)
     } else {
         temp_path.persist_noclobber(target)
     };
     match result {
-        Ok(()) => (
-            StatusCode::CREATED,
-            api::ok(json!({"path":path,"size":size})),
-        )
-            .into_response(),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => failure(Failure(
+        Ok(()) => Ok(json!({"path":path,"size":size})),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Err(Failure(
             StatusCode::CONFLICT,
             format!("Already exists: {}", path.display()),
         )),
-        Err(e) => failure(bad(e.error.to_string())),
+        Err(e) => Err(bad(e.error.to_string())),
     }
 }
 async fn token(State(s): State<Server>, Body(v, _): Body<Value, AsEmpty>) -> Response {

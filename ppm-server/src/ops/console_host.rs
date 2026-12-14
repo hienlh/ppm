@@ -1,22 +1,28 @@
-//! Linux/non-Windows `/api/console-host/*` routes matching TS `76b70b9d1`
-//! (`src/server/routes/console-host.ts`, `console-host-status.ts`, `console-host-path-stats.ts`,
-//! `console-host-files.ts`).
+//! `/api/console-host/*` (`src/server/routes/console-host.ts`): what PPM knows about the Console Host
+//! service, behind PPM's login.
 //!
-//! On non-Windows hosts the Windows Console Host service does not exist, so:
-//! - `GET /api/console-host/status` reports `{ supported: false, service: "absent", paths }`;
-//! - `POST /api/console-host/path-used` validates and persists opening-path counts in
-//!   `<home>/console-host-paths.json`;
-//! - `POST /api/console-host/off` returns `502` (`"the service is not running"`);
-//! - `GET /api/console-host/copied-files` reports `{ supported: false, files: [] }`;
-//! - `POST /api/console-host/restart-machine` applies the same origin/AI-chat/confirm guards and
-//!   returns `502` (`"restarting from PPM is only offered on Windows"`).
+//! - `GET /status`: the service's `hello` + `status` (control pipe, `console_host_status.rs`) and how
+//!   recent openings went;
+//! - `POST /off`: the emergency off any user may ask for (turning it back on needs an admin);
+//! - `POST /path-used`: the Remote Desktop container reports which path an opening took;
+//! - `PUT /files?name=`: a file sent from a viewer, streamed into the user's Downloads;
+//! - `GET /copied-files`: the files the user copied on this machine, to download one by one;
+//! - `POST /restart-machine`: restart this machine, as the signed-in user could.
+//!
+//! None of these go through the service but status and off: files and the restart use the signed-in
+//! user's own rights, and control of the screen only ever goes through a session the service
+//! authenticated with a passkey (the relay socket, `console_host_relay.rs`). Writes refuse a foreign
+//! `Origin`, so another page cannot use the browser's stored login for them.
+//!
+//! Where no service exists (everything but Windows) status is `supported: false`, off answers that the
+//! service is not running, and copied files and the restart are not offered.
 use crate::{api::ok, Server};
 use axum::{
     body::Bytes,
     extract::State,
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -37,6 +43,7 @@ pub fn routes() -> Router<Server> {
         .route("/status", get(status))
         .route("/off", post(off))
         .route("/path-used", post(path_used))
+        .route("/files", put(files))
         .route("/copied-files", get(copied_files))
         .route("/restart-machine", post(restart_machine))
         .fallback(crate::static_files::unmatched_req)
@@ -178,29 +185,39 @@ pub(crate) fn record_path_used(
     Ok(stats)
 }
 
-/// What the Console Host service reports on a host where it does not run (`getConsoleHostStatus`).
-pub(crate) fn service_status() -> Value {
-    json!({ "supported": false, "service": "absent" })
-}
-
 async fn status(State(s): State<Server>) -> Response {
     let home = s.home.clone();
-    let paths = tokio::task::spawn_blocking(move || read_path_stats(&home))
-        .await
-        .unwrap_or_else(|_| empty_stats());
-    ok(json!({
-        "supported": false,
-        "service": "absent",
-        "paths": paths,
-    }))
-    .into_response()
+    let (service, paths) = tokio::join!(
+        super::console_host_status::current_status(),
+        tokio::task::spawn_blocking(move || read_path_stats(&home)),
+    );
+    let mut body = service;
+    body["paths"] = paths.unwrap_or_else(|_| empty_stats());
+    ok(body).into_response()
 }
 
 async fn off(headers: HeaderMap) -> Response {
     if let Some(refused) = cross_origin(&headers) {
         return refused;
     }
-    err_json(StatusCode::BAD_GATEWAY, "the service is not running")
+    let pipes = super::console_host_pipe::pipes();
+    match super::console_host_status::turn_off(&pipes, super::console_host_pipe::CONTROL_TIMEOUT).await {
+        Ok(()) => ok(json!({ "off": true })).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn files(
+    State(s): State<Server>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    body: axum::body::Body,
+) -> Response {
+    if let Some(refused) = cross_origin(&headers) {
+        return refused;
+    }
+    let name = q.get("name").map(String::as_str).unwrap_or("");
+    super::console_host_files::save_to_downloads(s, name, body).await
 }
 
 async fn path_used(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> Response {
@@ -230,11 +247,7 @@ async fn path_used(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> R
 }
 
 async fn copied_files() -> Response {
-    ok(json!({
-        "supported": false,
-        "files": [],
-    }))
-    .into_response()
+    ok(super::console_host_files::read_copied_files().await).into_response()
 }
 
 fn restart_refusal(headers: &HeaderMap, body: Option<&Value>) -> Option<(StatusCode, &'static str)> {
@@ -269,10 +282,10 @@ async fn restart_machine(headers: HeaderMap, raw: Bytes) -> Response {
     if let Some((status, error)) = restart_refusal(&headers, body.as_ref()) {
         return err_json(status, error);
     }
-    err_json(
-        StatusCode::BAD_GATEWAY,
-        "restarting from PPM is only offered on Windows",
-    )
+    match super::console_host_files::restart_machine().await {
+        Ok(()) => ok(json!({ "restarting": true, "inSeconds": 5 })).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 #[cfg(test)]

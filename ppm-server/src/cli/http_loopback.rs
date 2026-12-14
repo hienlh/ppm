@@ -76,6 +76,11 @@ pub fn parse_loopback_url(base_url: &str) -> Option<LoopbackTarget> {
 
 /// True when something accepts a TCP connection on `host`:`port`. A timeout counts as an answer
 /// (matching TS `portAnswers` in `server-discovery.ts`).
+///
+/// The wait is 3 s, not the reference's 1 s: Windows refuses a connection to a closed loopback port only
+/// after retrying the SYN, about 2 s later (measured 2,027 ms on HIEN-PC, 14/12/2026). With 1 s every
+/// closed port read as "something is listening", so every CLI command that may write directly refused
+/// to run on Windows with no PPM up. Elsewhere a refusal comes back at once, so nothing waits longer.
 pub async fn port_answers(host: &str, port: u16) -> bool {
     if port == 0 {
         return false;
@@ -85,7 +90,7 @@ pub async fn port_answers(host: &str, port: u16) -> bool {
     } else {
         format!("{host}:{port}")
     };
-    match timeout(Duration::from_secs(1), TcpStream::connect(addr)).await {
+    match timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
         Ok(Ok(_)) => true,
         Ok(Err(e)) => e.kind() != std::io::ErrorKind::ConnectionRefused,
         Err(_) => true,

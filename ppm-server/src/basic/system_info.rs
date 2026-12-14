@@ -72,15 +72,15 @@ fn failure(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<
 
 // ---- running a program
 
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: Option<i32>,
-    timed_out: bool,
+pub(crate) struct Run {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) code: Option<i32>,
+    pub(crate) timed_out: bool,
 }
 
 /// The reference's `defaultRunner`: a missing program is a failed run, never an exception.
-async fn run(argv: &[&str], timeout_ms: u64) -> Run {
+pub(crate) async fn run(argv: &[&str], timeout_ms: u64) -> Run {
     let mut command = tokio::process::Command::new(argv[0]);
     command.args(&argv[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
@@ -1140,6 +1140,24 @@ pub(crate) async fn host_drives() -> Vec<Value> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
+}
+
+/// The folder the OS names for `key` (`downloads`, `desktop`…), sharing the 60 s host-info cache.
+pub(crate) async fn host_known_folder(key: &str) -> Option<String> {
+    cached_host_info(false)
+        .await
+        .get("knownFolders")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|f| f["key"] == key)
+        .and_then(|f| f["path"].as_str())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+}
+
+/// The signed-in user's home folder as the host-info page reports it.
+pub(crate) fn user_home_dir() -> String {
+    host_homedir()
 }
 
 // ---- an app's icon

@@ -1,5 +1,9 @@
 pub mod cli_hello;
 pub mod console_host;
+pub mod console_host_files;
+pub mod console_host_pipe;
+pub mod console_host_relay;
+pub mod console_host_status;
 pub mod debug_crash;
 pub mod endpoint_file;
 pub mod memory_diagnostics;

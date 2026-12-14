@@ -1266,6 +1266,13 @@ src/server/ws/remote-desktop.ts + src/services/remote-desktop/remote-desktop-ses
 - Browser → server (16): `audio`, `auth`, `clipboard`, `clipboardRead`, `codec`, `cursor`, `key`, `ping`, `pointer`, `privacy`, `quality`, `releaseAll`, `resolution`, `stop`, `text`, `wheel`
 - Server → browser (11): `audio`, `clipboard`, `codec`, `config`, `error`, `inputBlocked`, `privacy`, `quality`, `resolution`, `resolutionError`, `webrtc`
 
+### `/ws/console-host-relay`
+
+src/server/ws/console-host-relay.ts (Rust: `ops/console_host_relay.rs`). Added after `b22b8718`.
+
+- Browser → server: binary frames only (1 to 4 MiB), each written to the service's relay pipe as one `u32 BE length || frame` record; a text or empty message closes with 1003
+- Server → browser: each pipe record as one binary message; close codes 4000 replaced, 4404 no service, 4409 busy, 4410 the service closed, 1009 over a limit, 1003 not a frame, 1008 refused
+
 ### `/ws/health`
 
 src/server/index.ts (upgrade probe)
