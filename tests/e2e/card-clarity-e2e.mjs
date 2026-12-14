@@ -153,6 +153,9 @@ async function screenshots({ cardId, sent, offered, manager }) {
       for (const [where, url] of [["manager", `${base}/project/alpha/chat/claude/${manager}`], ["assistant", `${base}/project/alpha/assistant`]]) {
         await pg.goto(url);
         const set = pg.locator(`[data-decision-card="${cardId}"]:visible`).first();
+        // A phone folds "Waiting on you" into one bar above the composer: open it, as the user would.
+        const folded = pg.getByText(/decisions? waiting/).first();
+        if (mobile && !(await set.isVisible().catch(() => false)) && await folded.waitFor({ timeout: 15000 }).then(() => true, () => false)) await folded.tap();
         await set.waitFor({ timeout: 45000 }).catch(async (e) => {
           await pg.screenshot({ path: join(out, `card-clarity-${name}-${where}-missing.png`) });
           throw e;
