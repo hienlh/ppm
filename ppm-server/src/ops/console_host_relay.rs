@@ -160,7 +160,10 @@ pub(crate) async fn run_relay<V: Viewer>(viewer: &mut V, opts: RelayOptions) {
             biased;
             k = kill_rx.recv() => break k.unwrap_or((close::SERVICE_CLOSED, "the service closed the pipe".into())),
             out = out_rx.recv() => {
-                let Some((frame, permit)) = out else { continue };
+                // The pipe side ended (it reports why through `kill`, which is read first).
+                let Some((frame, permit)) = out else {
+                    break (close::SERVICE_CLOSED, "the service closed the pipe".into());
+                };
                 let n = frame.len();
                 if !viewer.send(frame).await {
                     break (close::SERVICE_CLOSED, "viewer socket dropped a frame".into());
