@@ -95,6 +95,7 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 | Where | ppm-rs | TS | Why | Ticket |
 |---|---|---|---|---|
 | `src/shared/web-browser-settings.ts` `AUTO_FPS_CAP` | 60 | 30 (b22b8718) | Auto pacing may reach 60 fps on a connection that carries it | ppm/90 (`p90-browser-input`) |
+| `web_browser/host.rs` `pointer_params` | mouseMoved gọi tên nút đang giữ (left > middle > right); mouse event mang modifiers của phím Alt/Ctrl/Meta/Shift đang giữ | `button: "none"` cho mọi move, không có modifiers (`input-bridge.ts:49`) | kéo chuột bôi đen và Shift+click mở rộng vùng chọn | ppm/146 |
 | `ai.chat_memory_max_gb`, `src/shared/memory-guard.ts` `chatMemoryMaxGB`, the "Memory cap per chat" field in `memory-guard-settings.tsx` | a per-chat memory cap on Linux (16 GB) | none | One chat's test run could take the whole machine; see `docs/deviations.md` | ppm/107 (`p107-chat-mem-cap`) |
 | `suggestions/service.rs` `run_one_shot` | a one-shot cut off by a newer message or a turn start is not charged to the daily budget | charged with the usage the aborted call reported | The CLI's usage arrives only with its answer; an aborted call has none to charge | ppm/89 P |
 | `suggestions/live.rs` `CodexOneShot` | every Codex one-shot failure is `PROVIDER_ERROR` | `NO_ACCOUNT` / `RATE_LIMITED` / `TIMEOUT` classified | `codex::extension_completion_with_cli` returns a plain string; only the Claude path carries `retry::Failure`. The effect: a Codex rate limit is not benched for 10 minutes | ppm/89 P |
