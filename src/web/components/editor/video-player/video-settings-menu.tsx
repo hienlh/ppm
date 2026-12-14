@@ -1,4 +1,4 @@
-import { FlipHorizontal2, FlipVertical2, RotateCcw, RotateCw, Settings, Undo2 } from "@/lib/icons";
+import { Download, FlipHorizontal2, FlipVertical2, PictureInPicture2, RotateCcw, RotateCw, Settings, Undo2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -23,10 +23,14 @@ interface Props {
   onFlipH: () => void;
   onFlipV: () => void;
   onResetTransform: () => void;
+  /** Absent where the browser has no picture in picture. */
+  onPictureInPicture?: () => void;
+  /** The original file, as a download. */
+  downloadHref?: string;
 }
 
-/** Gear menu: playback speed, orientation fixes, and the shortcut cheat-sheet. */
-export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH, onFlipV, onResetTransform }: Props) {
+/** Gear menu: playback speed, orientation fixes, picture in picture, download, and the shortcut cheat-sheet. */
+export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH, onFlipV, onResetTransform, onPictureInPicture, downloadHref }: Props) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -74,6 +78,22 @@ export function VideoSettingsMenu({ speed, onSpeed, transform, onRotate, onFlipH
           <DropdownMenuItem className="min-h-11" onSelect={onResetTransform}>
             <Undo2 className="size-4" /> Reset orientation
           </DropdownMenuItem>
+        )}
+
+        {(onPictureInPicture || downloadHref) && (
+          <>
+            <DropdownMenuSeparator />
+            {onPictureInPicture && (
+              <DropdownMenuItem className="min-h-11" onSelect={onPictureInPicture}>
+                <PictureInPicture2 className="size-4" /> Picture in picture
+              </DropdownMenuItem>
+            )}
+            {downloadHref && (
+              <DropdownMenuItem className="min-h-11" asChild>
+                <a href={downloadHref} download><Download className="size-4" /> Download</a>
+              </DropdownMenuItem>
+            )}
+          </>
         )}
 
         <DropdownMenuSeparator />

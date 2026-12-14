@@ -3,6 +3,9 @@ import { Loader2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { newMediaSessionId, rawMediaUrl, stopTranscode, transcodeMediaUrl } from "@/lib/media-url";
 import { VideoPlayerControls } from "./video-player-controls";
+import {
+  DOUBLE_TAP_MS, TAP_MAX_MS, TAP_SLOP_PX, doubleTapSeek, isDoubleTap, tapZone, type Tap,
+} from "./video-tap-gesture";
 import { SPEED_STEPS } from "./video-settings-menu";
 import { useVideoKeyboardShortcuts, type VideoPlayerActions } from "./use-video-keyboard-shortcuts";
 import {
@@ -12,6 +15,25 @@ import {
 /** `HTMLMediaElement.readyState` levels. */
 const HAVE_METADATA = 1;
 const HAVE_FUTURE_DATA = 3;
+
+/** Picture in picture: the standard API, or Safari's own presentation mode (iPhone, iPad, Mac). */
+type PipVideo = HTMLVideoElement & {
+  webkitSetPresentationMode?: (mode: "inline" | "picture-in-picture") => void;
+  webkitPresentationMode?: string;
+};
+
+function canPictureInPicture(): boolean {
+  if (typeof document === "undefined") return false;
+  if ((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled) return true;
+  return typeof HTMLVideoElement !== "undefined" && "webkitSetPresentationMode" in HTMLVideoElement.prototype;
+}
+
+function togglePictureInPicture(v: PipVideo | null) {
+  if (!v) return;
+  if (document.pictureInPictureElement) { void document.exitPictureInPicture().catch(() => {}); return; }
+  if (v.requestPictureInPicture) { void v.requestPictureInPicture().catch(() => {}); return; }
+  v.webkitSetPresentationMode?.(v.webkitPresentationMode === "picture-in-picture" ? "inline" : "picture-in-picture");
+}
 
 function clampSeek(t: number, duration: number | null): number {
   return Math.max(0, duration ? Math.min(t, duration - 0.5) : t);
@@ -35,7 +57,11 @@ interface Props {
   onNativeError?: () => void;
 }
 
-/** Custom player shared by both playback paths so rotation, speed and shortcuts behave the same. */
+/**
+ * PPM's own player for every video, on both playback paths, so speed, rotation, picture in picture,
+ * download, shortcuts and touch behave the same in every browser. The browser's controls are never
+ * used: their 3-dot menu has no speed item in some browsers (Firefox has no such menu at all).
+ */
 export function VideoPlayer({ filePath, projectName, mode, quality, probeDuration = null, onNativeError }: Props) {
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -65,6 +91,14 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
   const [fullscreen, setFullscreen] = useState(false);
   const [box, setBox] = useState({ width: 0, height: 0 });
   const [error, setError] = useState<string | null>(null);
+  // Touch layout: the bar floats over the picture and a tap on the picture shows or hides it.
+  const [touchUi, setTouchUi] = useState(() => typeof window !== "undefined" && !!window.matchMedia?.("(pointer: coarse)").matches);
+  const [controlsShown, setControlsShown] = useState(true);
+  const [seekFlash, setSeekFlash] = useState<{ id: number; seconds: number } | null>(null);
+  const pressRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const lastTapRef = useRef<Tap | null>(null);
+  const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const isTranscode = mode === "transcode";
   const src = isTranscode ? transcodeMediaUrl(filePath, projectName, start, sessionId, quality) : rawMediaUrl(filePath, projectName);
@@ -82,6 +116,8 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
     v.muted = muted;
     if (!isTranscode && Number.isFinite(v.duration)) setNativeDuration(v.duration);
     if (isTranscode && !wantPlayRef.current) v.pause();
+    // A file that does not autoplay stops at its first frame, and `canplay` may never fire for it.
+    if (!isTranscode && v.paused) setWaiting(false);
   };
 
   // React sets `src` while it renders, before the element is in the page, and the browser
@@ -94,9 +130,13 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
     const v = videoRef.current;
     if (!v) return;
     if (v.readyState >= HAVE_METADATA) applyMetadata(v);
-    if (v.readyState >= HAVE_FUTURE_DATA) setWaiting(false);
+    if (v.readyState >= HAVE_FUTURE_DATA || (!isTranscode && v.readyState >= HAVE_METADATA && v.paused)) setWaiting(false);
     setPlaying(!v.paused);
   }, [src]);
+
+  // A paused video always shows its controls, so a hidden bar never strands a stopped picture.
+  useEffect(() => { if (!playing) setControlsShown(true); }, [playing]);
+  useEffect(() => () => { clearTimeout(singleTapTimerRef.current); clearTimeout(flashTimerRef.current); }, []);
 
   // Element properties survive src changes but not a remount; keep them in sync with state.
   useEffect(() => { const v = videoRef.current; if (v) { v.volume = volume; v.muted = muted; } }, [volume, muted]);
@@ -197,6 +237,32 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
   }), [seekTo, isTranscode, start]);
 
   const onKeyDown = useVideoKeyboardShortcuts(actions);
+
+  const flash = (seconds: number) => {
+    setSeekFlash((f) => ({ id: (f?.id ?? 0) + 1, seconds }));
+    clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = setTimeout(() => setSeekFlash(null), 600);
+  };
+
+  // A touch tap is read here, from pointer events: iOS gives `click.detail === 1` for every tap, so
+  // neither it nor `dblclick` can tell a double tap. One tap shows or hides the controls (after the
+  // double-tap window, so the first half of a double tap does not flicker them), two taps on the
+  // left or right third seek 10 s, two in the middle play or pause.
+  const onTap = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const tap: Tap = { t: Date.now(), x: e.clientX, y: e.clientY };
+    clearTimeout(singleTapTimerRef.current);
+    if (isDoubleTap(lastTapRef.current, tap)) {
+      lastTapRef.current = null;
+      const seconds = doubleTapSeek(tapZone(e.clientX - rect.left, rect.width));
+      if (seconds) { actions.seekBy(seconds); flash(seconds); } else actions.togglePlay();
+      return;
+    }
+    lastTapRef.current = tap;
+    singleTapTimerRef.current = setTimeout(() => setControlsShown((s) => !s), DOUBLE_TAP_MS);
+  };
+  const controlsHidden = touchUi && playing && !controlsShown;
+  const pipSupported = canPictureInPicture();
   const fitted = fittedMaxSize(transform, box);
 
   // Retry re-requests the same position; the nudge makes the URL differ so the element reloads.
@@ -206,24 +272,39 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
     <div
       ref={rootRef}
       data-testid="video-player"
+      data-controls={controlsHidden ? "hidden" : "shown"}
       tabIndex={0}
       onKeyDown={onKeyDown}
-      className="flex flex-col h-full bg-black outline-none focus-visible:ring-1 focus-visible:ring-primary/60"
+      className="relative flex flex-col h-full bg-black outline-none focus-visible:ring-1 focus-visible:ring-primary/60"
     >
       <div
         ref={stageRef}
-        className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden"
+        className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden touch-manipulation select-none [-webkit-touch-callout:none]"
         // A mouse click on the picture plays or pauses, a double click goes full screen. A tap does
         // neither: iOS reports every tap as `detail` 1, so a double tap played and paused at once.
         // On a touch screen the control bar's buttons do it.
-        onPointerDown={(e) => { lastPointerRef.current = e.pointerType; }}
+        onPointerDown={(e) => {
+          lastPointerRef.current = e.pointerType;
+          setTouchUi(e.pointerType !== "mouse");
+          pressRef.current = e.pointerType === "mouse" ? null : { x: e.clientX, y: e.clientY, t: Date.now() };
+        }}
+        onPointerUp={(e) => {
+          const press = pressRef.current;
+          pressRef.current = null;
+          if (!press || e.pointerType === "mouse") return;
+          if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > TAP_SLOP_PX || Date.now() - press.t > TAP_MAX_MS) return;
+          onTap(e);
+        }}
+        onPointerCancel={() => { pressRef.current = null; }}
         onClick={(e) => { rootRef.current?.focus(); if (lastPointerRef.current === "mouse" && e.detail === 1) actions.togglePlay(); }}
         onDoubleClick={() => { if (lastPointerRef.current === "mouse") actions.toggleFullscreen(); }}
       >
         <video
           ref={videoRef}
           src={src}
-          autoPlay
+          // A transcode restart resumes by itself; a file opened for viewing waits for Play, as the
+          // browser's own player did.
+          autoPlay={isTranscode}
           playsInline
           preload={isTranscode ? "auto" : "metadata"}
           style={{ transform: toCssTransform(transform), maxWidth: fitted.maxWidth || undefined, maxHeight: fitted.maxHeight || undefined }}
@@ -241,6 +322,15 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
             else setError("Transcoding failed. ffmpeg may have stopped or the file is corrupt.");
           }}
         />
+        {seekFlash && (
+          <div
+            key={seekFlash.id}
+            data-testid="video-seek-flash"
+            className={`absolute top-1/2 -translate-y-1/2 px-3 py-1.5 rounded-full bg-black/60 text-white text-sm tabular-nums pointer-events-none ${seekFlash.seconds < 0 ? "left-[12%]" : "right-[12%]"}`}
+          >
+            {seekFlash.seconds < 0 ? "−" : "+"}{Math.abs(seekFlash.seconds)} s
+          </div>
+        )}
         {/* Fades in only after 300 ms: a seek that decodes sooner would otherwise flash it
             over the picture for a frame or two, on every release and every arrow key. */}
         {waiting && !error && (
@@ -280,6 +370,10 @@ export function VideoPlayer({ filePath, projectName, mode, quality, probeDuratio
         onFlipV={() => setTransform((t) => ({ ...t, flipV: !t.flipV }))}
         onResetTransform={() => setTransform(IDENTITY_TRANSFORM)}
         onToggleFullscreen={actions.toggleFullscreen}
+        onPictureInPicture={pipSupported ? () => togglePictureInPicture(videoRef.current) : undefined}
+        downloadHref={rawMediaUrl(filePath, projectName) + "&download=true"}
+        overlay={touchUi}
+        hidden={controlsHidden}
       />
     </div>
   );
