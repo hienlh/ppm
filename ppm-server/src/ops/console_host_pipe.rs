@@ -38,6 +38,8 @@ pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg_attr(not(windows), allow(dead_code))]
 const BUSY_RETRY: Duration = Duration::from_millis(50);
 pub(crate) const TEST_PIPES_ENV: &str = "PPM_CONSOLE_HOST_TEST_PIPES";
+/// Test builds only: `1` keeps the server-process check on for stand-in pipes (which then fail it).
+pub(crate) const TEST_CHECK_SERVER_ENV: &str = "PPM_CONSOLE_HOST_TEST_CHECK_SERVER";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pipes {
@@ -71,7 +73,12 @@ fn warn_once(used: bool) {
 
 /// Where the pipes are, from the environment of this process (`consoleHostPipes`).
 pub(crate) fn pipes() -> Pipes {
-    pipes_for(std::env::var(TEST_PIPES_ENV).ok().as_deref(), cfg!(windows), honours_test_pipes())
+    let mut p = pipes_for(std::env::var(TEST_PIPES_ENV).ok().as_deref(), cfg!(windows), honours_test_pipes());
+    // A test build may ask for the server-process check on a stand-in too, to see it refuse one.
+    if honours_test_pipes() && std::env::var(TEST_CHECK_SERVER_ENV).as_deref() == Ok("1") {
+        p.check_server = true;
+    }
+    p
 }
 
 pub(crate) fn pipes_for(test_prefix: Option<&str>, windows: bool, test_build: bool) -> Pipes {
