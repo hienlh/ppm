@@ -208,6 +208,9 @@ where
         }
         if account_home {
             pairs.push(("WSL_DISTRO_NAME".to_owned(), "ppm".into()));
+            // Current agy uses the OS keyring unless explicitly forced to files.
+            // Keep managed accounts isolated for login, quota refresh and chat.
+            pairs.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_owned(), "1".into()));
         }
     }
     pairs.push(("PPM_AI_CHAT".to_owned(), "1".into()));
@@ -226,6 +229,15 @@ pub fn agy_command(home: Option<&Path>, account_home: bool) -> Option<Command> {
     let mut cmd = Command::new(exe);
     apply_agy_env(&mut cmd, home, account_home);
     Some(cmd)
+}
+
+pub(super) fn has_oauth_token(home: &Path) -> bool {
+    [
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        ".gemini/jetski-standalone-oauth-token",
+    ]
+    .iter()
+    .any(|relative| home.join(relative).is_file())
 }
 
 pub fn parse_http_port_from_ls_log(log_content: &str) -> Option<u16> {
@@ -465,7 +477,7 @@ pub async fn ensure_language_server_connection(
     }
 
     let home = custom?;
-    if !home.join(".gemini/jetski-standalone-oauth-token").is_file() {
+    if !has_oauth_token(home) {
         return None;
     }
 
@@ -828,6 +840,8 @@ mod tests {
         assert_eq!(win_iso.get("HOME").map(String::as_str), Some(iso.to_str().unwrap()));
         assert_eq!(win_iso.get("USERPROFILE").map(String::as_str), Some(iso.to_str().unwrap()));
         assert_eq!(win_iso.get("WSL_DISTRO_NAME").map(String::as_str), Some("ppm"));
+        assert_eq!(win_iso.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").map(String::as_str), Some("1"));
+        assert!(!win_default.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
 
         // Unix allowlist does not pull Windows-only variables.
         let unix_env: HashMap<String, String> = build_agy_env_for(false, lookup, None, false)
