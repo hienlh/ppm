@@ -96,6 +96,11 @@ fn base_args() -> Vec<String> {
         "--disable-sync".to_owned(),
         "--disable-background-networking".to_owned(),
         "--mute-audio".to_owned(),
+        // The profile is thrown away after each capture, so its cookie key has nothing to keep: hold it inside Chrome
+        // rather than in the macOS keychain or a Linux desktop keyring, either of which can put a dialog in front of
+        // whoever sits at the host ("Keychain Not Found" under a scratch `HOME`, ppm/291).
+        "--use-mock-keychain".to_owned(),
+        "--password-store=basic".to_owned(),
     ];
     #[cfg(unix)]
     if rustix::process::getuid().is_root() {
@@ -1186,6 +1191,13 @@ mod cross_platform_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capture_browser_never_asks_a_keychain_or_keyring() {
+        let args = base_args();
+        assert!(args.iter().any(|a| a == "--use-mock-keychain"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--password-store=basic"), "{args:?}");
+    }
 
     async fn wait_for_marker(path: &Path) -> serde_json::Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
