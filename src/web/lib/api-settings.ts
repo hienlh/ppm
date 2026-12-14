@@ -261,7 +261,16 @@ export interface AISettings {
   memory_block_free_gb?: number;
   idle_cli_release_minutes?: number;
   chat_memory_max_gb?: number;
+  /** The machine guard: commands PPM refuses for every chat on this machine. A PUT may send any part of it. */
+  machine_guard?: MachineGuardSettings;
   providers: Record<string, AIProviderSettings>;
+}
+
+/** `ai.machine_guard`. Unset: the database rule on, the build rule off, nothing let through. */
+export interface MachineGuardSettings {
+  no_native_rust_build?: boolean;
+  block_ppm_db?: boolean;
+  allow?: string[];
 }
 
 export function updateDeviceName(device_name: string): Promise<{ device_name: string }> {
