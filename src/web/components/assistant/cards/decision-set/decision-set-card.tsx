@@ -77,7 +77,7 @@ function Head({ card, onOpenChat, onDismiss, busy }: { card: AssistantCard; onOp
 }
 
 export function DecisionSetCard({
-  card, answer, onAnswer, focusedRow, setFocusedRow, replyRef, onReplyKeyDown, onOpenChat, onDismiss, busy, notice, confirm, onConfirm, onSendNow,
+  card, answer, onAnswer, focusedRow, setFocusedRow, replyRef, onReplyKeyDown, onOpenChat, onDismiss, busy, notice, confirm, onConfirm, onCancelConfirm, onSendNow,
 }: {
   card: AssistantCard;
   answer: DecisionAnswer | undefined;
@@ -91,6 +91,8 @@ export function DecisionSetCard({
   busy: boolean;
   notice?: string;
   confirm?: string;
+  /** Takes the question back without sending (a button that cannot be undone: "Cancel"). */
+  onCancelConfirm?: () => void;
   onConfirm: () => void;
   /** Sends this card's answer now: a spoken answer with "Read the transcript before sending" off. */
   onSendNow?: (answer: DecisionAnswer) => void;
@@ -181,6 +183,9 @@ export function DecisionSetCard({
           <button type="button" className={toneButtons(tone).primary} onClick={onConfirm} disabled={busy}>
             {confirm.startsWith(IRREVERSIBLE_QUESTION_PREFIX) ? "Yes, do it" : "Send anyway"}
           </button>
+          {confirm.startsWith(IRREVERSIBLE_QUESTION_PREFIX) && onCancelConfirm && (
+            <button type="button" className={SET_BUTTON.plain} onClick={onCancelConfirm} disabled={busy}>Cancel</button>
+          )}
         </div>
       )}
       {notice && <p className="text-xs text-error-ink" role="alert" data-decision-notice="">{notice}</p>}

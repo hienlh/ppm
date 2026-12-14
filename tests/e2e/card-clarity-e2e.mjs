@@ -175,6 +175,9 @@ async function screenshots({ cardId, sent, offered, manager }) {
         const yes = await ask.getByRole("button", { name: "Yes, do it" }).boundingBox();
         console.log(`${name} ${where}: "Yes, do it" is ${yes?.height}px tall`);
         await pg.screenshot({ path: join(out, `card-clarity-${name}-${where}-confirm.png`) });
+        const cancel = ask.getByRole("button", { name: "Cancel" });
+        if (mobile) await cancel.tap(); else await cancel.click();
+        await ask.waitFor({ state: "hidden", timeout: 10000 });
         const now = ((await call("GET", "/api/assistant/cards"))[1]?.data?.cards ?? []).find((c) => c.id === cardId);
         assert.equal(now.status, "open", "asking again answered nothing");
       }

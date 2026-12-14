@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils";
 import { revealInScrollList } from "@/lib/reveal-in-scroll-list";
 import { dismissAssistantCard } from "@/lib/assistant-cards-api";
 import { useWaitingJumpStore } from "@/stores/assistant-waiting-jump-store";
-import { forgetCard, pickAnswer, useDecisionSetStore } from "@/stores/decision-set-store";
+import { forgetCard, pickAnswer, setConfirm, useDecisionSetStore } from "@/stores/decision-set-store";
 import { QuestionTabStrip, questionFrameClass, questionTone } from "@/components/chat/question-form-parts";
 import { currentPick, decisionTiles, projectCounts, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
 import type { AssistantCard } from "../../../../../shared/assistant-cards";
@@ -269,6 +269,7 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
               // "Send anyway" sends the pick; with none left there is nothing to confirm.
               confirm={pick ? confirms[card.id] : undefined}
               onConfirm={() => pick && void set.sendOne(card, pick.answer, true)}
+              onCancelConfirm={() => setConfirm(card.id, null)}
               onSendNow={(next) => void set.sendOne(card, next)}
             />
           )}
