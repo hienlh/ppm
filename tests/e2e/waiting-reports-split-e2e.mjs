@@ -6,7 +6,10 @@
 //   4. dismissing a report takes one off the chip at once.
 //
 //   PPM_RS_BINARY=<ppm-server> PPM_RS_WEB=<dist/web> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome> \
-//   PORT=<free odd port> node tests/e2e/waiting-reports-split-e2e.mjs <out dir>
+//   [CLAUDE_CLI=<claude>] PORT=<free odd port> node tests/e2e/waiting-reports-split-e2e.mjs <out dir>
+//
+// With CLAUDE_CLI the Assistant's chat (and its footer chip) renders; its API URL is a closed port, so nothing is
+// ever sent to a model. Without it the Assistant shows the waiting list instead, which is checked the same way.
 //
 // Seeds with the sqlite3 command (Node 20 has no node:sqlite). The scratch home is the out dir.
 import assert from "node:assert/strict";
@@ -28,6 +31,8 @@ chmodSync(join(bin, "ppm-server"), 0o755);
 symlinkSync(need("PPM_RS_WEB"), join(bin, "web"));
 
 const env = { HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), SHELL: "/bin/bash", LANG: "C.UTF-8", PATH: "/usr/bin:/bin" };
+const cli = process.env.CLAUDE_CLI;
+if (cli) Object.assign(env, { PPM_RS_CLAUDE_CLI: cli, ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_API_KEY: "fixture-only-key", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
 const server = spawn(join(bin, "ppm-server"), [], { cwd: out, env, stdio: ["ignore", "inherit", "inherit"] });
 process.on("exit", () => { try { process.kill(server.pid, "SIGTERM"); } catch { /* gone */ } });
 const base = "http://127.0.0.1:" + port;
@@ -102,7 +107,7 @@ async function check(pg, name, height) {
   const chip = pg.locator("[data-waiting-dock]:visible").first();
   const list = pg.locator("[data-waiting-list]:visible h3").first();
   const which = await waitFor(name + " chip or list", async () =>
-    ((await chip.count()) && "chip") || ((await list.count()) && "list"));
+    ((await chip.count()) && "chip") || (!cli && (await list.count()) && "list"));
   if (which === "chip") {
     assert.equal(await chip.getAttribute("aria-label"), "Waiting on you: 3 to decide, 4 reports");
     assert.equal((await chip.locator("[data-waiting-split]").innerText()).replace(/\s+/g, " "), "3 to decide · 4 reports");
@@ -117,6 +122,9 @@ async function check(pg, name, height) {
 
 const desktop = await page({ viewport: { width: 1440, height: 900 } });
 const shown = await check(desktop, "desktop", 28);
+// The status bar's Assistant item says the same split rather than "7 waiting".
+const pill = desktop.locator("[data-assistant-status]").first();
+assert.equal((await pill.innerText()).trim(), "3 to decide · 4 reports");
 const phone = await page({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 await check(phone, "phone", 26);
 

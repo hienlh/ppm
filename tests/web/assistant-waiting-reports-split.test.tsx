@@ -8,8 +8,8 @@ import { installDom, installGlobal, mount, uninstallDom } from "./helpers/react-
 installDom();
 const { act } = await import("react");
 const store = await import("../../src/web/stores/assistant-open-cards-store");
-const { parseWaiting } = await import("../../src/web/stores/assistant-waiting-store");
-const { AssistantWaitingChip, waitingSplitText } = await import("../../src/web/components/assistant/assistant-waiting-cards");
+const { parseWaiting, waitingSplitText } = await import("../../src/web/stores/assistant-waiting-store");
+const { AssistantWaitingChip } = await import("../../src/web/components/assistant/assistant-waiting-cards");
 const { managerChatWaitingCards } = await import("../../src/web/components/assistant/manager-chat-waiting-cards");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
 

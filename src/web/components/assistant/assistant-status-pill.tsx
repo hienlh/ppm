@@ -6,7 +6,7 @@
 import { memo } from "react";
 import { Bot } from "@/lib/icons";
 import { cn } from "@/lib/utils";
-import { useAssistantWaitingTotal } from "@/stores/assistant-waiting-store";
+import { useAssistantWaitingTotal, useAssistantWaitingWords } from "@/stores/assistant-waiting-store";
 import { useOpenCards } from "@/stores/assistant-open-cards-store";
 import { useKeybindingsStore } from "@/stores/keybindings-store";
 import { formatShortcut } from "@/lib/commands/format-shortcut";
@@ -14,9 +14,11 @@ import { toggleAssistant } from "./open-assistant";
 
 export const AssistantStatusPill = memo(function AssistantStatusPill() {
   const waiting = useAssistantWaitingTotal();
+  // "3 to decide · 4 reports" once reports wait too, so a report never reads as a decision.
+  const words = useAssistantWaitingWords();
   const urgent = useOpenCards()?.some((c) => c.kind === "urgent" && c.status === "open") ?? false;
   const key = useKeybindingsStore((s) => s.getBinding("open-assistant"));
-  const label = `PPM Assistant${waiting ? ` · ${waiting} waiting` : ""}${key ? ` (${formatShortcut(key)})` : ""}`;
+  const label = `PPM Assistant${words ? ` · ${words}` : ""}${key ? ` (${formatShortcut(key)})` : ""}`;
   return (
     <button
       type="button"
@@ -31,7 +33,7 @@ export const AssistantStatusPill = memo(function AssistantStatusPill() {
       data-waiting={waiting}
     >
       <Bot className={cn("size-[11px]", !urgent && "text-primary")} />
-      <span>{waiting ? `${waiting} waiting` : "Assistant"}</span>
+      <span>{words ?? "Assistant"}</span>
     </button>
   );
 });

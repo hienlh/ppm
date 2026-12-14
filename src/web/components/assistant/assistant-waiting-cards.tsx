@@ -12,7 +12,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { BellRing, ChevronLeft, ChevronRight } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { applyAssistantCard, setAssistantCardFilter, useAssistantCardsStore } from "@/stores/assistant-cards-store";
-import { applyOpenCardResult, orderWaitingCards, useOpenCards, waitingSplit } from "@/stores/assistant-open-cards-store";
+import { applyOpenCardResult, isReportCard, orderWaitingCards, useOpenCards, waitingSplit } from "@/stores/assistant-open-cards-store";
+import { waitingSplitText } from "@/stores/assistant-waiting-store";
 import { jumpToWaitingCard, useWaitingJumpStore } from "@/stores/assistant-waiting-jump-store";
 import type { AssistantCard } from "../../../shared/assistant-cards";
 import { WaitingStreamCard } from "./cards/waiting-stream-card";
@@ -21,17 +22,6 @@ import { isDecisionCard } from "@/lib/decision-set/decision-set-model";
 import { WaitingBadge } from "./manager-chip";
 
 export const WAITING_LABEL = "Waiting on you";
-
-/**
- * How the waiting cards split, in words: "3 to decide · 28 reports". Reports a manager filed wait
- * too until the user dismisses them, but they ask nothing, so they are never added into one number
- * with the decisions. `null` when there is no report (the chip then keeps its single red count).
- */
-export function waitingSplitText(decisions: number, reports: number, separator = " · "): string | null {
-  if (reports <= 0) return null;
-  const reportWords = `${reports} report${reports === 1 ? "" : "s"}`;
-  return decisions > 0 ? `${decisions} to decide${separator}${reportWords}` : reportWords;
-}
 
 /** The split drawn: the decisions in the chip's red, the reports quieter. */
 function WaitingSplit({ decisions, reports }: { decisions: number; reports: number }) {
@@ -206,9 +196,11 @@ export function AssistantWaitingList() {
       <h3 className="text-[13px] font-semibold text-text-primary">
         {WAITING_LABEL} · {waitingSplitText(decisions, reports) ?? shown.length}
       </h3>
-      {/* Decisions are answered together, in the set; every other waiting card is drawn whole. */}
-      {shown.filter((card) => !isDecisionCard(card)).map((card) => <WaitingStreamCard key={card.id} card={card} onCard={takeCard} />)}
+      {/* Decisions are answered together, in the set; every other waiting card is drawn whole, the
+          reports last since they ask nothing. */}
+      {shown.filter((card) => !isDecisionCard(card) && !isReportCard(card)).map((card) => <WaitingStreamCard key={card.id} card={card} onCard={takeCard} />)}
       {shown.some(isDecisionCard) && <DecisionSet scope={scope} />}
+      {shown.filter(isReportCard).map((card) => <WaitingStreamCard key={card.id} card={card} onCard={takeCard} />)}
     </section>
   );
 }
