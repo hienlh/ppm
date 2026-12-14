@@ -3,6 +3,7 @@
  * whether the side panel is shown, hidden or closed, and the same toggle as Ctrl+J on a click.
  * Red ink while an urgent card waits.
  */
+import { AssistantWaitingCounts } from "./waiting-counts";
 import { memo } from "react";
 import { Bot } from "@/lib/icons";
 import { cn } from "@/lib/utils";
@@ -33,7 +34,7 @@ export const AssistantStatusPill = memo(function AssistantStatusPill() {
       data-waiting={waiting}
     >
       <Bot className={cn("size-[11px]", !urgent && "text-primary")} />
-      <span>{words ?? "Assistant"}</span>
+      <span>Assistant</span><AssistantWaitingCounts />
     </button>
   );
 });

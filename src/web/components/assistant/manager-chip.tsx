@@ -5,6 +5,7 @@
  * opens the "Waiting on you" bar on that project's first card. The pill is 28px tall, 26px on a
  * phone (docs/design-guidelines.md rule 3), and is its own press area.
  */
+import { AssistantWaitingCounts } from "./waiting-counts";
 import { cn } from "@/lib/utils";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { MANAGER_DOT_CLASS, MANAGER_DOT_LABEL, managerDotState } from "@/lib/assistant-manager-chip-state";
@@ -52,8 +53,7 @@ export function ManagerChip({ manager, waiting }: { manager: ManagerChatSummary;
         <ManagerDot manager={manager} waiting={waiting} />
         {manager.projectName}
       </button>
-      {waiting > 0 && (
-        <button
+      <button
           type="button"
           onClick={() => focusWaitingCards(manager.projectName)}
           aria-label={showLabel}
@@ -61,9 +61,8 @@ export function ManagerChip({ manager, waiting }: { manager: ManagerChatSummary;
           className="relative flex h-full items-center pr-1.5"
           data-manager-chip-count=""
         >
-          <WaitingBadge count={waiting} />
-        </button>
-      )}
+          <AssistantWaitingCounts project={manager.projectName} />
+      </button>
     </span>
   );
 }

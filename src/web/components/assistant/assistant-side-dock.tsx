@@ -1,3 +1,4 @@
+import { AssistantWaitingCounts } from "./waiting-counts";
 /**
  * The PPM Assistant's side panel on a desktop: a column on the right of the app shell, beside the
  * editor area, never over it. It draws the Assistant's `tab-host` window (marked `assistantDock`,
@@ -148,10 +149,10 @@ function DockStrip() {
           <Bot className="size-4" />
           {waiting > 0 && (
             <span
-              className="absolute -right-2 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full bg-error px-1 text-[10px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--rail)]"
+              className="absolute -right-2 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full bg-surface px-1 text-[10px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--rail)]"
               data-assistant-dock-count=""
             >
-              {waiting}
+              <AssistantWaitingCounts />
             </span>
           )}
         </button>

@@ -5,7 +5,8 @@
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { cn } from "@/lib/utils";
 import type { ManagerChatSummary } from "../../../shared/assistant-managers";
-import { ManagerDot, WaitingBadge } from "./manager-chip";
+import { AssistantWaitingCounts } from "./waiting-counts";
+import { ManagerDot } from "./manager-chip";
 
 export const FILTER_EXPLAINER =
   "When filtered, the stream keeps only that project's cards and the Assistant's turns that asked or messaged its manager chat.";
@@ -44,7 +45,7 @@ export function AssistantFilterSheet({ open, onClose, filter, managers, waiting,
           <Row key={m.projectName} on={filter === m.projectName} onClick={() => pick(m.projectName)}>
             <ManagerDot manager={m} waiting={waiting[m.projectName] ?? 0} />
             <span className="min-w-0 truncate">{m.projectName}</span>
-            <WaitingBadge count={waiting[m.projectName] ?? 0} />
+            <AssistantWaitingCounts project={m.projectName} />
           </Row>
         ))}
         <p className="px-2.5 pt-2 text-xs leading-relaxed text-text-secondary">{FILTER_EXPLAINER}</p>

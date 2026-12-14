@@ -9,6 +9,8 @@ import { useAssistantWaitingByProject } from "@/stores/assistant-waiting-store";
 import { setAssistantCardFilter, useAssistantCardsStore } from "@/stores/assistant-cards-store";
 import { AssistantFilterButton } from "./assistant-filter-button";
 import { ManagerChip } from "./manager-chip";
+import { AssistantWaitingCounts } from "./waiting-counts";
+import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 
 export function ManagerChipRow() {
   const managers = useManagerChats() ?? [];
@@ -24,6 +26,11 @@ export function ManagerChipRow() {
       <AssistantFilterButton filter={filter} managers={managers} waiting={waiting} onPick={setAssistantCardFilter} />
       {managers.length > 0 && <span aria-hidden className="mx-0.5 w-px self-stretch bg-border md:my-0.5" />}
       {managers.map((m) => <ManagerChip key={m.projectName} manager={m} waiting={waiting[m.projectName] ?? 0} />)}
+      {Object.keys(waiting).filter((project) => !managers.some((m) => m.projectName === project)).map((project) => (
+        <span key={project} data-manager-chip={project} className={`${TEXT_CONTROL_HEIGHT} inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border px-2.5 text-xs`}>
+          {project || "Other cards"}<AssistantWaitingCounts project={project} />
+        </span>
+      ))}
       {managers.length === 0 && (
         <span className="whitespace-nowrap text-xs text-text-subtle">No manager chats yet — set one from a chat's menu.</span>
       )}

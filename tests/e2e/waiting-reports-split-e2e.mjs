@@ -11,11 +11,12 @@
 // With CLAUDE_CLI the Assistant's chat (and its footer chip) renders; its API URL is a closed port, so nothing is
 // ever sent to a model. Without it the Assistant shows the waiting list instead, which is checked the same way.
 //
-// Seeds with the sqlite3 command (Node 20 has no node:sqlite). The scratch home is the out dir.
+// Requires Node with node:sqlite. All DB access is inside the fresh scratch output folder.
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
@@ -26,29 +27,43 @@ const { chromium } = await import(need("PLAYWRIGHT_MODULE"));
 const home = join(out, "home"), rsHome = join(out, "rust"), bin = join(out, "bin"), alpha = join(out, "alpha");
 for (const d of [home, rsHome, bin, alpha]) mkdirSync(d, { recursive: true });
 writeFileSync(join(alpha, "README.md"), "# Alpha\n");
-copyFileSync(need("PPM_RS_BINARY"), join(bin, "ppm-server"));
-chmodSync(join(bin, "ppm-server"), 0o755);
-symlinkSync(need("PPM_RS_WEB"), join(bin, "web"));
+const executable = join(bin, process.platform === "win32" ? "ppm-server.exe" : "ppm-server");
+copyFileSync(need("PPM_RS_BINARY"), executable);
+chmodSync(executable, 0o755);
+symlinkSync(need("PPM_RS_WEB"), join(bin, "web"), process.platform === "win32" ? "junction" : "dir");
 
 const env = { HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), SHELL: "/bin/bash", LANG: "C.UTF-8", PATH: "/usr/bin:/bin" };
+if (process.platform === "win32") Object.assign(env, { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, PATH: process.env.PATH, TEMP: home, TMP: home, USERPROFILE: home });
 const cli = process.env.CLAUDE_CLI;
 if (cli) Object.assign(env, { PPM_RS_CLAUDE_CLI: cli, ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_API_KEY: "fixture-only-key", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
-const server = spawn(join(bin, "ppm-server"), [], { cwd: out, env, stdio: ["ignore", "inherit", "inherit"] });
+const server = spawn(executable, [], { cwd: out, env, windowsHide: true, stdio: ["ignore", "ignore", "ignore"] });
+console.log(`Scratch server PID: ${server.pid}`);
 process.on("exit", () => { try { process.kill(server.pid, "SIGTERM"); } catch { /* gone */ } });
 const base = "http://127.0.0.1:" + port;
+let browser;
+try {
 for (let i = 0; ; i++) {
   if (await fetch(base + "/api/health").then((r) => r.ok, () => false)) break;
   if (i > 300) assert.fail("server did not start");
   await new Promise((r) => setTimeout(r, 100));
 }
 const db = join(rsHome, "ppm-rs.db");
-const sql = (q) => execFileSync("/usr/bin/sqlite3", ["-cmd", ".timeout 5000", db, q], { encoding: "utf8" }).trim();
+const sql = (q) => {
+  const connection = new DatabaseSync(db);
+  try {
+    connection.exec("PRAGMA busy_timeout=5000");
+    return /^SELECT/i.test(q) ? Object.values(connection.prepare(q).get())[0] : connection.exec(q);
+  } finally { connection.close(); }
+};
 const token = sql("SELECT token FROM auth");
 const call = async (method, path, body) => {
   const r = await fetch(base + path, { method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
   return [r.status, await r.json().catch(() => null)];
 };
 assert.equal((await call("POST", "/api/projects", { path: alpha, name: "alpha" }))[0], 201);
+const beta = join(out, "beta");
+mkdirSync(beta, { recursive: true });
+assert.equal((await call("POST", "/api/projects", { path: beta, name: "beta" }))[0], 201);
 for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending ?? []) {
   await call("POST", "/api/feature-intros/" + encodeURIComponent(intro.id) + "/answer", { answer: "off" });
 }
@@ -69,15 +84,18 @@ const esc = (s) => s.replaceAll("'", "''");
 cards.forEach(([kind, status, title], i) => {
   const id = `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`;
   sql(`INSERT INTO assistant_cards(id,kind,project_key,title,body,payload_json,status,created_at,updated_at)
-       VALUES('${id}','${kind}','${esc(alpha)}','${esc(title)}','Seeded for the e2e.','{}','${status}',${now - (10 - i) * 60000},${now - (10 - i) * 60000})`);
+       VALUES('${id}','${kind}','${esc(i === 6 ? beta : alpha)}','${esc(title)}','Seeded for the e2e.','{}','${status}',${now - (10 - i) * 60000},${now - (10 - i) * 60000})`);
 });
+sql(`INSERT INTO assistant_cards(id,kind,project_key,title,body,payload_json,status,created_at,updated_at)
+  VALUES('00000000-0000-4000-8000-000000000099','done','${esc(beta)}','Expired report','','{}','open',${now - 10 * 86400000},${now - 10 * 86400000})`);
 
 const [, waiting] = await call("GET", "/api/assistant/waiting");
-assert.deepEqual(waiting.data, { total: 7, byProject: { alpha: 7 }, decisions: 3, reports: 4 });
+assert.deepEqual(waiting.data, { total: 7, byProject: { alpha: 6, beta: 1 }, decisions: 3, reports: 4,
+  byProjectSplit: { alpha: { decisions: 3, reports: 3 }, beta: { decisions: 0, reports: 1 } } });
 const [, open] = await call("GET", "/api/assistant/cards/open");
 assert.equal(open.data.cards.length, 7);
 
-const browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
+browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
 const pageErrors = [];
 const page = async (opts) => {
   const ctx = await browser.newContext({ serviceWorkers: "block", ...opts });
@@ -109,19 +127,34 @@ async function check(pg, name, height) {
   const which = await waitFor(name + " chip or list", async () =>
     ((await chip.count()) && "chip") || (!cli && (await list.count()) && "list"));
   if (which === "chip") {
-    assert.equal(await chip.getAttribute("aria-label"), "Waiting on you: 3 to decide, 4 reports");
-    assert.equal((await chip.locator("[data-waiting-split]").innerText()).replace(/\s+/g, " "), "3 to decide · 4 reports");
+    assert.equal(await chip.locator("[data-waiting-decisions]").innerText(), "3");
+    assert.equal(await chip.locator("[data-waiting-reports]").innerText(), "4");
     // The computed height: the box is a little short while the chip fades in (a scale). design-guidelines rule 3:
-    // 28px, 32px in a desktop chat narrower than 420px (the Assistant's side panel), 26px on a phone.
+    // 28px desktop and 26px on a phone.
     const { css, chat } = await chip.evaluate((el) => ({
       css: parseFloat(getComputedStyle(el).height),
       chat: (el.closest("[class*='@container']") ?? el.parentElement).getBoundingClientRect().width,
     }));
-    assert.equal(css, height === 28 && chat < 420 ? 32 : height, `${name} chip height (chat ${chat}px)`);
+    assert.equal(css, height, `${name} chip height (chat ${chat}px)`);
   } else {
-    assert.equal((await list.innerText()).trim(), "Waiting on you · 3 to decide · 4 reports");
+    assert.equal(await list.locator("[data-waiting-decisions]").innerText(), "3");
+    assert.equal(await list.locator("[data-waiting-reports]").innerText(), "4");
   }
-  await pg.screenshot({ path: join(out, `ppm-233-waiting-${name}.png`) });
+  const parts = await pg.locator("[data-manager-chip-row]:visible [data-waiting-split]").evaluateAll((els) => els.map((el) => ({
+    decisions: Number(el.querySelector("[data-waiting-decisions]").textContent),
+    reports: Number(el.querySelector("[data-waiting-reports]").textContent),
+  })));
+  assert.equal(parts.reduce((n, p) => n + p.decisions, 0), 3);
+  assert.equal(parts.reduce((n, p) => n + p.reports, 0), 4);
+  const explanation = pg.locator("[data-manager-chip-row]:visible [data-waiting-split]").first();
+  assert.match(await explanation.getAttribute("title"), /Needs decision:.*Unread reports:.*not expired/);
+  if (name === "phone") {
+    await explanation.dispatchEvent("touchstart");
+    await pg.waitForTimeout(650);
+    assert.ok(await pg.getByText(/Unread reports:.*not expired/).count(), "long-press explanation is visible");
+    await explanation.dispatchEvent("touchend");
+  }
+  await pg.screenshot({ path: join(out, `ppm-305-waiting-${name}.png`) });
   return which;
 }
 
@@ -129,7 +162,8 @@ const desktop = await page({ viewport: { width: 1440, height: 900 } });
 const shown = await check(desktop, "desktop", 28);
 // The status bar's Assistant item says the same split rather than "7 waiting".
 const pill = desktop.locator("[data-assistant-status]").first();
-assert.equal((await pill.innerText()).trim(), "3 to decide · 4 reports");
+assert.equal(await pill.locator("[data-waiting-decisions]").innerText(), "3");
+assert.equal(await pill.locator("[data-waiting-reports]").innerText(), "4");
 const phone = await page({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 await check(phone, "phone", 26);
 
@@ -137,11 +171,18 @@ await check(phone, "phone", 26);
 assert.equal((await call("POST", "/api/assistant/cards/00000000-0000-4000-8000-000000000004/dismiss", {}))[0], 200);
 await waitFor("count after dismiss", async () => {
   const sel = shown === "chip" ? "[data-waiting-dock]:visible [data-waiting-split]" : "[data-waiting-list]:visible h3";
-  const text = (await desktop.locator(sel).first().innerText()).replace(/\s+/g, " ");
-  return text.includes("3 reports");
+  return await desktop.locator(sel).first().locator("[data-waiting-reports]").innerText() === "3";
 });
-await desktop.screenshot({ path: join(out, "ppm-233-waiting-desktop-after-dismiss.png") });
+await waitFor("project counts after dismiss", async () => {
+  const reports = await desktop.locator("[data-manager-chip-row]:visible [data-waiting-reports]")
+    .evaluateAll((els) => els.reduce((n, el) => n + Number(el.textContent), 0));
+  return reports === 3;
+});
+await desktop.screenshot({ path: join(out, "ppm-305-waiting-desktop-after-dismiss.png") });
 assert.deepEqual(pageErrors, []);
-await browser.close();
 console.log(`ok (${shown})`);
-process.exit(0);
+} finally {
+  await browser?.close();
+  server.kill();
+  console.log(`Stopped scratch server PID: ${server.pid}`);
+}

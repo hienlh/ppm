@@ -70,7 +70,10 @@ export function orderWaitingCards(cards: readonly AssistantCard[]): AssistantCar
 export function countsMatch(cards: readonly AssistantCard[], counts: { total: number; byProject: Record<string, number> }): boolean {
   if (cards.length !== counts.total) return false;
   const mine: Record<string, number> = {};
-  for (const c of cards) if (c.projectName) mine[c.projectName] = (mine[c.projectName] ?? 0) + 1;
+  for (const c of cards) {
+    const project = c.projectName ?? "";
+    mine[project] = (mine[project] ?? 0) + 1;
+  }
   const keys = new Set([...Object.keys(mine), ...Object.keys(counts.byProject)]);
   for (const k of keys) if ((mine[k] ?? 0) !== (counts.byProject[k] ?? 0)) return false;
   return true;

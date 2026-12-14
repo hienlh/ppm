@@ -531,6 +531,15 @@ mod tests {
         let ids = |cards: Vec<Value>| cards.into_iter().map(|c| c["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         // The default of 3 days.
         assert_eq!(expiry_days(&db), DEFAULT_REPORT_EXPIRY_DAYS);
+        let counts = super::super::waiting_summary::summarize(&list_waiting(&db, NOW, false).unwrap());
+        assert_eq!(counts["total"], 2);
+        assert_eq!(counts["decisions"], 1);
+        assert_eq!(counts["reports"], 1);
+        for part in ["decisions", "reports"] {
+            let sum: u64 = counts["byProjectSplit"].as_object().unwrap().values()
+                .map(|v| v[part].as_u64().unwrap()).sum();
+            assert_eq!(sum, counts[part].as_u64().unwrap());
+        }
         let shown = ids(list_waiting(&db, NOW, false).unwrap());
         assert!(!shown.contains(&old), "an old report expired");
         assert!(shown.contains(&fresh) && shown.contains(&old_decision), "a decision never expires");
@@ -617,6 +626,11 @@ mod tests {
         assert_eq!(waiting["data"]["reports"], 1);
         assert_eq!(waiting["data"]["byProject"]["alpha"], 2);
         assert!(waiting["data"]["byProject"].get("beta").is_none());
+        assert_eq!(waiting["data"]["byProjectSplit"]["alpha"], json!({"decisions": 1, "reports": 1}));
+        let attention = super::super::hub_tools::call_attention(&s, &json!({})).await.unwrap();
+        for part in ["total", "decisions", "reports", "byProject", "byProjectSplit"] {
+            assert_eq!(attention["waitingCounts"][part], waiting["data"][part], "same snapshot for {part}");
+        }
         let open = call(&app, "GET", "/api/assistant/cards/open", None).await;
         assert_eq!(open["data"]["cards"].as_array().unwrap().len(), 2);
         let all = call(&app, "GET", "/api/assistant/cards/open?expired=1", None).await;
