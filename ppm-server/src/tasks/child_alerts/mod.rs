@@ -67,40 +67,57 @@ impl TellerEnv for LiveEnv {
     }
     fn wake(&self, project_key: &str, lines: Vec<String>) -> ports::BoxFut<WakeOutcome> {
         let (s, key) = (self.0.clone(), project_key.to_owned());
-        Box::pin(async move {
-            use super::wake::DeliveryOutcome;
-            match super::wake::wake_for_findings(s, key, lines).await {
-                Ok(DeliveryOutcome::Sent { .. }) => WakeOutcome::Sent,
-                Ok(DeliveryOutcome::Busy) => WakeOutcome::Busy,
-                Ok(DeliveryOutcome::Budget(_)) => WakeOutcome::Budget,
-                Ok(DeliveryOutcome::NoSession) => WakeOutcome::NoSession,
-                Ok(DeliveryOutcome::Nothing) => WakeOutcome::Failed("nothing to send".into()),
-                Ok(DeliveryOutcome::Error(e)) => WakeOutcome::Failed(e),
-                Err(e) => WakeOutcome::Failed(e.1),
-            }
-        })
+        Box::pin(async move { wake_outcome(super::wake::wake_for_findings(s, key, lines).await) })
     }
     fn post_card(&self, project_key: &str, project_name: &str, manager: Option<String>, title: String, body: String, tasks: Vec<Value>) {
-        let Some(db) = self.db() else { return };
-        let (id, now) = (uuid::Uuid::new_v4().to_string(), jiff::Timestamp::now().as_millisecond());
-        let payload = json!({"detected": true, "tasks": tasks, "projectName": project_name});
-        let stored = db.execute(
-            "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
-             VALUES(?1,'needs_decision',?2,?3,?4,?5,?6,'open','none',?7,?7)",
-            rusqlite::params![id, project_key, manager, title, body, payload.to_string(), now],
-        );
-        if let Err(e) = stored {
-            log_warn!("ppm-tasks", "could not store the chat alerts' card for {project_key}: {e}");
+        post_ppm_card(&self.0, project_key, project_name, manager, title, body, tasks, "chat alerts");
+    }
+}
+
+/// What one of PPM's own unattended wakes of a manager came to.
+pub(crate) fn wake_outcome(result: Result<super::wake::DeliveryOutcome, crate::api::Failure>) -> WakeOutcome {
+    use super::wake::DeliveryOutcome;
+    match result {
+        Ok(DeliveryOutcome::Sent { .. }) => WakeOutcome::Sent,
+        Ok(DeliveryOutcome::Busy) => WakeOutcome::Busy,
+        Ok(DeliveryOutcome::Budget(_)) => WakeOutcome::Budget,
+        Ok(DeliveryOutcome::NoSession) => WakeOutcome::NoSession,
+        Ok(DeliveryOutcome::Nothing) => WakeOutcome::Failed("nothing to send".into()),
+        Ok(DeliveryOutcome::Error(e)) => WakeOutcome::Failed(e),
+        Err(e) => WakeOutcome::Failed(e.1),
+    }
+}
+
+/// Files one of PPM's own needs-decision cards for a project, when its manager could not be woken: `tasks` (each with
+/// `taskId`, `ref`, `title` and maybe the `sessionId` working on it) tie the card to those tasks. `who` names the
+/// sender in the log.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_ppm_card(s: &Server, project_key: &str, project_name: &str, manager: Option<String>, title: String, body: String, tasks: Vec<Value>, who: &str) {
+    let db = match super::store::open_db(s) {
+        Ok(db) => db,
+        Err(e) => {
+            log_warn!("ppm-tasks", "{who} could not open the database: {e}");
             return;
         }
-        log_info!("assistant-cards", "card {id} needs_decision project={project_name}");
-        if let Ok(Some(card)) = card_store::read(&db, &id) {
-            let s = self.0.clone();
-            tokio::spawn(async move {
-                let moved = card_store::is_waiting(&card);
-                card_store::announce(&s, &card, moved, "created").await;
-            });
-        }
+    };
+    let (id, now) = (uuid::Uuid::new_v4().to_string(), jiff::Timestamp::now().as_millisecond());
+    let payload = json!({"detected": true, "tasks": tasks, "projectName": project_name});
+    let stored = db.execute(
+        "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
+         VALUES(?1,'needs_decision',?2,?3,?4,?5,?6,'open','none',?7,?7)",
+        rusqlite::params![id, project_key, manager, title, body, payload.to_string(), now],
+    );
+    if let Err(e) = stored {
+        log_warn!("ppm-tasks", "could not store the {who} card for {project_key}: {e}");
+        return;
+    }
+    log_info!("assistant-cards", "card {id} needs_decision project={project_name}");
+    if let Ok(Some(card)) = card_store::read(&db, &id) {
+        let s = s.clone();
+        tokio::spawn(async move {
+            let moved = card_store::is_waiting(&card);
+            card_store::announce(&s, &card, moved, "created").await;
+        });
     }
 }
 

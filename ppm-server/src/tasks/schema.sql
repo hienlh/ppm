@@ -180,3 +180,16 @@ CREATE TABLE IF NOT EXISTS task_milestones (
   );
 CREATE INDEX IF NOT EXISTS idx_task_milestones_task ON task_milestones(task_id);
 CREATE INDEX IF NOT EXISTS idx_task_milestones_at ON task_milestones(at_ms);
+
+-- How often PPM reminded a project's manager about a task waiting on the user with nothing in front of the user
+-- (`tasks::wait_nudge`): at most twice per wait. `waiting_key` names the wait the count belongs to (status and when the
+-- wait began); a new wait starts the count again. Kept apart from `tasks` so a reminder is no edit of the task: no
+-- revision bump and no history row.
+CREATE TABLE IF NOT EXISTS task_wait_nudges (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    project_key TEXT NOT NULL,
+    nudges INTEGER NOT NULL,
+    last_at INTEGER NOT NULL,
+    waiting_key TEXT NOT NULL
+  );
+CREATE INDEX IF NOT EXISTS idx_task_wait_nudges_project ON task_wait_nudges(project_key, last_at);
