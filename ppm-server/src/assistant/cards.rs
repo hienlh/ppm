@@ -17,6 +17,13 @@ pub(crate) fn routes() -> Router<Server> {
 
 type ActionReply=Result<(StatusCode,axum::Json<Value>),Failure>;
 
+/// The kinds "Waiting on you" lists and counts while open, for an SQL `IN (...)`: the decisions
+/// ([`super::card_store::WAITING_CARD_KINDS`]) and the reports not seen yet ([`super::card_store::REPORT_CARD_KINDS`]).
+pub(crate) const WAITING_KINDS_SQL:&str="'needs_decision','urgent','approval','question','rules_change','budget','done','failed'";
+
+/// A done or failed report rather than a decision.
+pub(crate) fn is_report_kind(kind:&str)->bool{super::card_store::REPORT_CARD_KINDS.contains(&kind)}
+
 /// The largest body a reply may send: five images of 5 MB as base64 (~6.7 MB each) and the words, with room to spare.
 /// Refused on the declared length before anything is read, so an oversized body is never held in memory whole.
 const MAX_REPLY_BODY_BYTES:usize=40*1024*1024;
@@ -190,7 +197,7 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
     api::db(s,move|db|{
         let select=crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key");
         let mut cards=if open{
-            let mut stmt=db.prepare(&format!("{select} WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') ORDER BY c.created_at,c.kind,c.rowid"))?;
+            let mut stmt=db.prepare(&format!("{select} WHERE c.status='open' AND c.kind IN ({WAITING_KINDS_SQL}) ORDER BY c.created_at,c.kind,c.rowid"))?;
             let mut cards=stmt.query_map([],render)?.collect::<rusqlite::Result<Vec<_>>>()?;
             if let Some(project)=project{cards.retain(|c|c["projectName"]==project);}
             for card in &mut cards{super::card_open_chat::attach(db,card);}

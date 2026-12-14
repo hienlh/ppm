@@ -12,7 +12,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { BellRing, ChevronLeft, ChevronRight } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { applyAssistantCard, setAssistantCardFilter, useAssistantCardsStore } from "@/stores/assistant-cards-store";
-import { applyOpenCardResult, orderWaitingCards, useOpenCards } from "@/stores/assistant-open-cards-store";
+import { applyOpenCardResult, orderWaitingCards, useOpenCards, waitingSplit } from "@/stores/assistant-open-cards-store";
 import { jumpToWaitingCard, useWaitingJumpStore } from "@/stores/assistant-waiting-jump-store";
 import type { AssistantCard } from "../../../shared/assistant-cards";
 import { WaitingStreamCard } from "./cards/waiting-stream-card";
@@ -21,6 +21,32 @@ import { isDecisionCard } from "@/lib/decision-set/decision-set-model";
 import { WaitingBadge } from "./manager-chip";
 
 export const WAITING_LABEL = "Waiting on you";
+
+/**
+ * How the waiting cards split, in words: "3 to decide · 28 reports". Reports a manager filed wait
+ * too until the user dismisses them, but they ask nothing, so they are never added into one number
+ * with the decisions. `null` when there is no report (the chip then keeps its single red count).
+ */
+export function waitingSplitText(decisions: number, reports: number, separator = " · "): string | null {
+  if (reports <= 0) return null;
+  const reportWords = `${reports} report${reports === 1 ? "" : "s"}`;
+  return decisions > 0 ? `${decisions} to decide${separator}${reportWords}` : reportWords;
+}
+
+/** The split drawn: the decisions in the chip's red, the reports quieter. */
+function WaitingSplit({ decisions, reports }: { decisions: number; reports: number }) {
+  return (
+    <span className="inline-flex items-center gap-1 tabular-nums" data-waiting-split="">
+      {decisions > 0 && (
+        <>
+          <span className="font-semibold" data-waiting-decisions={decisions}>{decisions} to decide</span>
+          <span aria-hidden className="text-text-3">·</span>
+        </>
+      )}
+      <span className="text-text-2" data-waiting-reports={reports}>{reports} report{reports === 1 ? "" : "s"}</span>
+    </span>
+  );
+}
 
 /**
  * The chip's shell, sized like the footer's other chips (`FOOTER_CHIP`: 28px, 26px on a phone) and
@@ -84,11 +110,13 @@ function WaitingChip({ cards, elsewhere }: { cards: readonly AssistantCard[]; el
   const current = index >= 0 ? cards[index]! : null;
   const go = (card: AssistantCard) => { setCurrentId(card.id); jumpToWaitingCard(card.id); };
   const step = (by: number) => go(cards[(index + by + cards.length) % cards.length]!);
+  const { decisions, reports } = waitingSplit(cards);
+  const split = waitingSplitText(decisions, reports, ", ");
 
   return (
     <div
       role="group"
-      aria-label={WAITING_LABEL}
+      aria-label={split ? `${WAITING_LABEL}: ${split}` : WAITING_LABEL}
       className={CHIP}
       data-waiting-dock=""
       data-waiting-count={cards.length}
@@ -102,8 +130,14 @@ function WaitingChip({ cards, elsewhere }: { cards: readonly AssistantCard[]; el
           data-waiting-go=""
         >
           <BellRing />
-          <span className="text-text">Waiting</span>
-          <WaitingBadge count={cards.length} />
+          {reports > 0 ? (
+            <WaitingSplit decisions={decisions} reports={reports} />
+          ) : (
+            <>
+              <span className="text-text">Waiting</span>
+              <WaitingBadge count={cards.length} />
+            </>
+          )}
         </button>
       ) : (
         <span className="inline-flex items-center gap-1.5 pl-2.5 pr-1 text-[11.5px] max-md:pl-[7px] [&_svg]:size-3.5"><BellRing /></span>
@@ -166,9 +200,12 @@ export function AssistantWaitingList() {
   const ordered = orderWaitingCards(all);
   const shown = filter ? ordered.filter((c) => c.projectName === filter) : ordered;
   if (!shown.length) return null;
+  const { decisions, reports } = waitingSplit(shown);
   return (
     <section aria-label={WAITING_LABEL} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4" data-waiting-list="">
-      <h3 className="text-[13px] font-semibold text-text-primary">{WAITING_LABEL} · {shown.length}</h3>
+      <h3 className="text-[13px] font-semibold text-text-primary">
+        {WAITING_LABEL} · {waitingSplitText(decisions, reports) ?? shown.length}
+      </h3>
       {/* Decisions are answered together, in the set; every other waiting card is drawn whole. */}
       {shown.filter((card) => !isDecisionCard(card)).map((card) => <WaitingStreamCard key={card.id} card={card} onCard={takeCard} />)}
       {shown.some(isDecisionCard) && <DecisionSet scope={scope} />}

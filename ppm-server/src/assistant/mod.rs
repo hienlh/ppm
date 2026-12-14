@@ -264,13 +264,16 @@ async fn waiting(State(s): State<Server>) -> Reply {
     api::db(s,|db|Ok(api::ok(waiting_counts(db)?))).await
 }
 fn waiting_counts(db:&Connection)->Result<Value,Failure>{
-        let mut stmt=db.prepare(&crate::chat::remembered_approvals::key_join("SELECT coalesce(p.name, json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName')), count(*) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget') GROUP BY 1"))?;
+        // `total` and `byProject` count everything "Waiting on you" lists (decisions and unseen reports alike), so the
+        // web's list always matches them; `decisions` and `reports` say how that total splits.
+        let mut stmt=db.prepare(&crate::chat::remembered_approvals::key_join(&format!("SELECT coalesce(p.name, json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName')), count(*), sum(c.kind IN ('done','failed')) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ({}) GROUP BY 1",cards::WAITING_KINDS_SQL)))?;
         let mut by_project=serde_json::Map::new();
-        let mut total=0;
-        for row in stmt.query_map([],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?)))? {
-            let (name,count)=row?;
+        let (mut total,mut reports)=(0,0);
+        for row in stmt.query_map([],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))? {
+            let (name,count,of_reports)=row?;
             total+=count;
+            reports+=of_reports;
             if let Some(project)=name.filter(|s|!s.is_empty()){by_project.insert(project,json!(count));}
         }
-        Ok(json!({"total":total,"byProject":by_project}))
+        Ok(json!({"total":total,"byProject":by_project,"decisions":total-reports,"reports":reports}))
 }

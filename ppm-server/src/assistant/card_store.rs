@@ -13,6 +13,10 @@ use tokio::sync::broadcast;
 /// Kinds that wait on the user while open: the waiting counts are made of these.
 pub const WAITING_CARD_KINDS: [&str; 6] = ["needs_decision", "urgent", "approval", "question", "rules_change", "budget"];
 
+/// Reports a manager filed (done, failed): open until the user dismisses them, so an open one is a report the user
+/// has not seen yet. They count in "Waiting on you" beside the decisions, and are told apart in every count.
+pub const REPORT_CARD_KINDS: [&str; 2] = ["done", "failed"];
+
 /// Retention window for settled, non-pending cards pruned on startup (`assistant-cards-db.ts::CARD_RETENTION_MS`).
 pub const CARD_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
@@ -289,7 +293,7 @@ pub async fn announce_screens(s: &Server, card: &Value, waiting_moved: bool) {
     let shown = counts.as_ref().map_or(card, |(shown, _, _)| shown);
     let _ = events.send(json!({"type":"assistant:card","card":shown}).to_string());
     if let Ok((_, counts, managers)) = counts {
-        let _ = events.send(json!({"type":"assistant:waiting_changed","total":counts["total"],"byProject":counts["byProject"]}).to_string());
+        let _ = events.send(json!({"type":"assistant:waiting_changed","total":counts["total"],"byProject":counts["byProject"],"decisions":counts["decisions"],"reports":counts["reports"]}).to_string());
         if let Some(list) = managers {
             let _ = events.send(json!({"type":"assistant:managers_changed","managers":list}).to_string());
         }

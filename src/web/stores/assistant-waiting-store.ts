@@ -24,7 +24,13 @@ export function parseWaiting(raw: unknown): AssistantWaiting | null {
   if (r.byProject && typeof r.byProject === "object") {
     for (const [k, v] of Object.entries(r.byProject as Record<string, unknown>)) if (typeof v === "number") byProject[k] = v;
   }
-  return { total: Math.max(0, r.total), byProject };
+  const split = raw as { decisions?: unknown; reports?: unknown };
+  const out: AssistantWaiting = { total: Math.max(0, r.total), byProject };
+  if (typeof split.decisions === "number" && typeof split.reports === "number") {
+    out.decisions = Math.max(0, split.decisions);
+    out.reports = Math.max(0, split.reports);
+  }
+  return out;
 }
 
 let started = false;
