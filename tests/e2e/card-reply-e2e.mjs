@@ -134,7 +134,9 @@ const tool = (name, input) => `VAULTTOOL: ${JSON.stringify({ name, input })}`;
 const cardOf = (title) => waitFor("card " + title, async () => ((await call("GET", "/api/assistant/cards"))[1]?.data?.cards ?? []).find((c) => c.title === title));
 async function file(title, extra = {}) {
   const since = (await requests()).length;
-  await managerTurn(tool("report_to_assistant", { kind: "needs_decision", title, body: "Decide this, please.", ...extra }));
+  // Every button says what it does (ppm/280): the OK through the card's own `does`, each choice through its own.
+  const does = extra.options ? {} : { does: "Tells the manager to go ahead now." };
+  await managerTurn(tool("report_to_assistant", { kind: "needs_decision", title, body: "Decide this, please.", ...does, ...extra }));
   const r = await waitFor("report " + title, () => resultOf("report_to_assistant", since));
   assert.equal(r.isError, false, r.text);
   await waitFor("manager idle after filing", async () => (await phase()) === "idle");
@@ -177,7 +179,7 @@ try {
   console.log("PASS 1 OK on a card with no options");
 
   // 2. A choice.
-  const choice = await file("Which channel?", { options: [{ id: "beta", label: "beta" }, { id: "stable", label: "stable" }] });
+  const choice = await file("Which channel?", { options: [{ id: "beta", label: "beta", does: "Ships to the beta channel tonight." }, { id: "stable", label: "stable", does: "Ships to everyone tonight." }] });
   await answer("choose", `/api/assistant/cards/${choice.id}/choose`, { optionId: "beta", deviceId: "dev-e2e", clientId: "tab-e2e-0001" });
   console.log("PASS 2 a choice");
 

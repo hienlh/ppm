@@ -4,7 +4,7 @@
 // Writes its port to /scratch/peers.json as {ts:{telegram},rust:{telegram}} like notification-peers.ts.
 import { writeFileSync } from "node:fs";
 
-function peer() {
+export function peer() {
   const seen: any[] = [];
   const updates: any[] = [];
   const waiters: (() => void)[] = [];
@@ -114,5 +114,8 @@ function peer() {
   return { port: server.port };
 }
 
-writeFileSync("/scratch/peers.json", JSON.stringify({ ts: { telegram: peer().port, fcm: 0 }, rust: { telegram: peer().port, fcm: 0 } }));
-await new Promise(() => {});
+// Run as a script (the contract runner): two peers, ports in /scratch/peers.json. Imported (an e2e), it starts nothing.
+if (import.meta.main) {
+  writeFileSync("/scratch/peers.json", JSON.stringify({ ts: { telegram: peer().port, fcm: 0 }, rust: { telegram: peer().port, fcm: 0 } }));
+  await new Promise(() => {});
+}
