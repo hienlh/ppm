@@ -1,0 +1,134 @@
+// "Waiting on you" counts the done and failed reports the user has not dismissed beside the decisions, and says how
+// the count splits (ppm/233), in a real browser against a scratch ppm-rs server:
+//   1. GET /api/assistant/waiting and /cards/open count the open reports, with `decisions` and `reports`;
+//   2. desktop (1440px): the Assistant's chip reads "3 to decide · 4 reports" at 28px tall;
+//   3. phone (390px): the same at 26px;
+//   4. dismissing a report takes one off the chip at once.
+//
+//   PPM_RS_BINARY=<ppm-server> PPM_RS_WEB=<dist/web> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome> \
+//   PORT=<free odd port> node tests/e2e/waiting-reports-split-e2e.mjs <out dir>
+//
+// Seeds with the sqlite3 command (Node 20 has no node:sqlite). The scratch home is the out dir.
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const out = resolve(process.argv[2] ?? assert.fail("out dir"));
+const need = (k) => process.env[k] || assert.fail(k + " is not set");
+const port = Number(need("PORT"));
+assert.ok(port % 2 === 1 && ![3210, 8080, 8081, 8291, 3291].includes(port), "an odd scratch port");
+const { chromium } = await import(need("PLAYWRIGHT_MODULE"));
+
+const home = join(out, "home"), rsHome = join(out, "rust"), bin = join(out, "bin"), alpha = join(out, "alpha");
+for (const d of [home, rsHome, bin, alpha]) mkdirSync(d, { recursive: true });
+writeFileSync(join(alpha, "README.md"), "# Alpha\n");
+copyFileSync(need("PPM_RS_BINARY"), join(bin, "ppm-server"));
+chmodSync(join(bin, "ppm-server"), 0o755);
+symlinkSync(need("PPM_RS_WEB"), join(bin, "web"));
+
+const env = { HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), SHELL: "/bin/bash", LANG: "C.UTF-8", PATH: "/usr/bin:/bin" };
+const server = spawn(join(bin, "ppm-server"), [], { cwd: out, env, stdio: ["ignore", "inherit", "inherit"] });
+process.on("exit", () => { try { process.kill(server.pid, "SIGTERM"); } catch { /* gone */ } });
+const base = "http://127.0.0.1:" + port;
+for (let i = 0; ; i++) {
+  if (await fetch(base + "/api/health").then((r) => r.ok, () => false)) break;
+  if (i > 300) assert.fail("server did not start");
+  await new Promise((r) => setTimeout(r, 100));
+}
+const db = join(rsHome, "ppm-rs.db");
+const sql = (q) => execFileSync("/usr/bin/sqlite3", ["-cmd", ".timeout 5000", db, q], { encoding: "utf8" }).trim();
+const token = sql("SELECT token FROM auth");
+const call = async (method, path, body) => {
+  const r = await fetch(base + path, { method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  return [r.status, await r.json().catch(() => null)];
+};
+assert.equal((await call("POST", "/api/projects", { path: alpha, name: "alpha" }))[0], 201);
+for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending ?? []) {
+  await call("POST", "/api/feature-intros/" + encodeURIComponent(intro.id) + "/answer", { answer: "off" });
+}
+
+// Three decisions and four reports the user has not dismissed, plus a dismissed report that must not count.
+const cards = [
+  ["needs_decision", "open", "Merge the login fix?"],
+  ["needs_decision", "open", "Which icon set?"],
+  ["urgent", "open", "The deploy failed twice"],
+  ["done", "open", "Docs updated"],
+  ["done", "open", "Release notes drafted"],
+  ["failed", "open", "Benchmark could not run"],
+  ["done", "open", "Flaky test fixed"],
+  ["done", "dismissed", "Old report"],
+];
+const now = Date.now();
+const esc = (s) => s.replaceAll("'", "''");
+cards.forEach(([kind, status, title], i) => {
+  const id = `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`;
+  sql(`INSERT INTO assistant_cards(id,kind,project_key,title,body,payload_json,status,created_at,updated_at)
+       VALUES('${id}','${kind}','${esc(alpha)}','${esc(title)}','Seeded for the e2e.','{}','${status}',${now - (10 - i) * 60000},${now - (10 - i) * 60000})`);
+});
+
+const [, waiting] = await call("GET", "/api/assistant/waiting");
+assert.deepEqual(waiting.data, { total: 7, byProject: { alpha: 7 }, decisions: 3, reports: 4 });
+const [, open] = await call("GET", "/api/assistant/cards/open");
+assert.equal(open.data.cards.length, 7);
+
+const browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
+const pageErrors = [];
+const page = async (opts) => {
+  const ctx = await browser.newContext({ serviceWorkers: "block", ...opts });
+  await ctx.addInitScript((t) => {
+    try {
+      if (window.top !== window) return;
+      localStorage.setItem("ppm-auth-token", t);
+      localStorage.setItem("ppm-onboarding-v1", JSON.stringify({ version: 1, status: "dismissed", familiarity: null, goal: null, currentStep: null, completed: [], skipped: [], projectName: null, sessionId: null }));
+    } catch { /* opaque origin */ }
+  }, token);
+  const pg = await ctx.newPage();
+  pg.on("pageerror", (e) => pageErrors.push(String(e)));
+  return pg;
+};
+const waitFor = async (what, fn, ms = 45000) => {
+  for (const until = Date.now() + ms; Date.now() < until;) {
+    const v = await fn();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.fail("timed out: " + what);
+};
+
+/** The chip (the Assistant's chat footer) or, with no AI provider, the waiting list's heading. */
+async function check(pg, name, height) {
+  await pg.goto(`${base}/project/alpha/assistant`);
+  const chip = pg.locator("[data-waiting-dock]:visible").first();
+  const list = pg.locator("[data-waiting-list]:visible h3").first();
+  const which = await waitFor(name + " chip or list", async () =>
+    ((await chip.count()) && "chip") || ((await list.count()) && "list"));
+  if (which === "chip") {
+    assert.equal(await chip.getAttribute("aria-label"), "Waiting on you: 3 to decide, 4 reports");
+    assert.equal((await chip.locator("[data-waiting-split]").innerText()).replace(/\s+/g, " "), "3 to decide · 4 reports");
+    const box = await chip.boundingBox();
+    assert.equal(Math.round(box.height), height, name + " chip height");
+  } else {
+    assert.equal((await list.innerText()).trim(), "Waiting on you · 3 to decide · 4 reports");
+  }
+  await pg.screenshot({ path: join(out, `ppm-233-waiting-${name}.png`) });
+  return which;
+}
+
+const desktop = await page({ viewport: { width: 1440, height: 900 } });
+const shown = await check(desktop, "desktop", 28);
+const phone = await page({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+await check(phone, "phone", 26);
+
+// Dismissing a report takes it off the count on the open page, without a reload.
+assert.equal((await call("POST", "/api/assistant/cards/00000000-0000-4000-8000-000000000004/dismiss", {}))[0], 200);
+await waitFor("count after dismiss", async () => {
+  const sel = shown === "chip" ? "[data-waiting-dock]:visible [data-waiting-split]" : "[data-waiting-list]:visible h3";
+  const text = (await desktop.locator(sel).first().innerText()).replace(/\s+/g, " ");
+  return text.includes("3 reports");
+});
+await desktop.screenshot({ path: join(out, "ppm-233-waiting-desktop-after-dismiss.png") });
+assert.deepEqual(pageErrors, []);
+await browser.close();
+console.log(`ok (${shown})`);
+process.exit(0);

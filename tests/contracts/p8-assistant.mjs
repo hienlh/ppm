@@ -15,8 +15,19 @@ for (const [port,home,file,query] of [
   async function request(method,path,body){
     const res=await fetch("http://127.0.0.1:"+port+"/api/assistant/"+path,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
     const value=await res.json();
-    transcript.push([method,path,res.status,JSON.parse(JSON.stringify(value,(k,v)=>["createdAt","updatedAt","approvedAt"].includes(k)&&v!=null?"<time>":v))]);
+    transcript.push([method,path,res.status,JSON.parse(JSON.stringify(await asReference(method,path,value),(k,v)=>["createdAt","updatedAt","approvedAt"].includes(k)&&v!=null?"<time>":v))]);
     return value;
+  }
+  // Rust also lists and counts the open done/failed reports (ppm/233): compared with the reference without them.
+  const isReport=(c)=>c.kind==="done"||c.kind==="failed";
+  async function asReference(method,path,value){
+    if(port!==8303||method!=="GET"||!value?.ok)return value;
+    if(path.startsWith("cards/open"))return {...value,data:{...value.data,cards:value.data.cards.filter((c)=>!isReport(c))}};
+    if(path!=="waiting")return value;
+    const open=await (await fetch("http://127.0.0.1:"+port+"/api/assistant/cards/open",{headers:{Authorization:"Bearer "+token}})).json();
+    const byProject={...value.data.byProject};
+    for(const c of open.data.cards)if(isReport(c)&&c.projectName&&byProject[c.projectName]!=null&&--byProject[c.projectName]===0)delete byProject[c.projectName];
+    return {...value,data:{total:value.data.decisions,byProject}};
   }
   const settings=(await request("GET","settings")).data;
   assert.equal(settings.settings.act_on_own,false);
@@ -37,7 +48,9 @@ for (const [port,home,file,query] of [
   await request("POST","notes",{text:"a".repeat(101)});
   assert.ok((await request("POST","notes",{text:"a".repeat(100)})).ok);
   assert.equal((await request("GET","notes")).data.used,4000);
-  assert.deepEqual((await request("GET","waiting")).data,{total:0,byProject:{}});
+  // Rust counts the open done/failed reports too and says how the total splits (ppm/233); TS counts decisions only.
+  const rust=port===8303;
+  assert.deepEqual((await request("GET","waiting")).data,rust?{total:0,byProject:{},decisions:0,reports:0}:{total:0,byProject:{}});
   const seed=new Database(home+"/"+file);
   let cardNumber=0;
   const insert=seed.query("INSERT INTO assistant_cards(id,kind,status,title,payload_json,created_at,updated_at) VALUES(?,?,?,'Fixture',?,1,1)");
@@ -46,8 +59,8 @@ for (const [port,home,file,query] of [
     insert.run(id,kind,status,JSON.stringify({projectName}));
   }
   seed.close();
-  assert.deepEqual((await request("GET","waiting")).data,{total:4,byProject:{alpha:2,beta:1}});
-  assert.equal((await request("GET","cards/open")).data.cards.length,4);
+  assert.deepEqual((await request("GET","waiting")).data,rust?{total:5,byProject:{alpha:2,beta:2},decisions:4,reports:1}:{total:4,byProject:{alpha:2,beta:1}});
+  assert.equal((await request("GET","cards/open")).data.cards.length,rust?5:4);
   assert.equal((await request("GET","cards/open?project=alpha")).data.cards.length,2);
   assert.equal((await request("GET","cards?limit=2")).data.nextBefore,1);
   assert.equal((await request("GET","cards?before=1")).data.cards.length,0);
