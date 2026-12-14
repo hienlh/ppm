@@ -1,6 +1,6 @@
 use super::{
     accounts, clear_auth_failure,
-    connection::{agy_command, stop_managed_language_server_wait},
+    connection::{agy_command, has_oauth_token, stop_managed_language_server_wait},
     get_account, update_account_meta, usage,
 };
 use crate::{api, Server};
@@ -49,6 +49,10 @@ struct Flow {
 
 type Key = (PathBuf, String);
 static FLOWS: LazyLock<Mutex<HashMap<Key, Flow>>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+#[path = "login-tests.rs"]
+mod tests;
 
 pub(super) fn routes() -> Router<Server> {
     Router::new()
@@ -398,7 +402,7 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
             match tokio::time::timeout(Duration::from_secs(30), drain_output).await {
                 Ok(Ok(status))
                     if status.success()
-                        && home.join(".gemini/jetski-standalone-oauth-token").is_file() =>
+                        && has_oauth_token(&home) =>
                 {
                     if is_relogin {
                         stop_managed_language_server_wait(&home).await;
