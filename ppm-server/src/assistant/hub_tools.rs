@@ -321,12 +321,8 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
         // Done and failed reports the user has not dismissed yet: they wait on the user too, apart from decisions.
         let mut unseen_reports: Vec<Value> = Vec::new();
         {
-            let select = crate::chat::remembered_approvals::key_join(&format!(
-                "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ({}) ORDER BY c.created_at,c.kind,c.rowid",
-                cards::WAITING_KINDS_SQL
-            ))
-            .into_owned();
-            match db.prepare(&select).and_then(|mut st| st.query_map([], cards::render)?.collect::<rusqlite::Result<Vec<_>>>()) {
+            // Reports past `report_expiry_days` have left "Waiting on you", so they are not listed here either.
+            match super::report_cleanup::list_waiting(db, now_ms, false) {
                 Ok(open) => {
                     for card in open {
                         if let Some(ref filter) = project_filter {

@@ -6,6 +6,8 @@ pub(crate) fn routes() -> Router<Server> {
     use axum::routing::post;
     Router::new().route("/api/assistant/cards",get(list)).route("/api/assistant/cards/open",get(open))
         .route("/api/assistant/cards/mcp-sign-in",get(super::mcp_sign_in_notice::list_route))
+        .route("/api/assistant/cards/dismiss-reports",post(dismiss_reports_route))
+        .route("/api/assistant/cards/restore-reports",post(restore_reports_route))
         .route("/api/assistant/cards/{id}/rules-change",get(rules_change))
         .route("/api/assistant/cards/{id}/answer",post(answer))
         .route("/api/assistant/cards/{id}/ok",post(ok_route))
@@ -89,6 +91,39 @@ async fn restore(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
     let live=card_live::Live::open(s.clone()).await;
     Ok(shown(&s,changed(card_actions::restore_card(&id,&live).await)).await)
 }
+/// "Dismiss reports older than N days" from "Waiting on you": `{olderThan, project?, kinds?, dryRun?}`. Only done and
+/// failed reports are ever dismissed (`report_cleanup`); a dry run answers the count the pane confirms before acting.
+async fn dismiss_reports_route(State(s):State<Server>,raw:Bytes)->Reply{
+    let body=json_body(&raw)?;
+    let req=super::report_cleanup::parse_request(&body).map_err(api::bad)?;
+    let out=api::db(s.clone(),move|db|{
+        let now=jiff::Timestamp::now().as_millisecond();
+        Ok(super::report_cleanup::dismiss_reports(db,&req,super::report_cleanup::By::User,now).map(|d|(d,req.dry_run))?)
+    }).await?;
+    let (done,dry_run)=out;
+    if !dry_run{announce_cleanup(&s,&done.cards,"changed").await;}
+    Ok(api::ok(super::report_cleanup::dismissed_json(&done,dry_run)))
+}
+
+/// Brings back reports a bulk dismissal took: `{cards?, batch?}` (the Undo after "Dismiss reports older than…").
+async fn restore_reports_route(State(s):State<Server>,raw:Bytes)->Reply{
+    let body=json_body(&raw)?;
+    let (ids,batch)=super::report_cleanup::parse_restore(&body).map_err(api::bad)?;
+    let out=api::db(s.clone(),move|db|{
+        Ok(super::report_cleanup::restore_reports(db,&ids,batch.as_deref(),jiff::Timestamp::now().as_millisecond())?)
+    }).await?;
+    // "changed", not "restored": a restore of a whole batch must not send every report to Telegram again.
+    announce_cleanup(&s,&out.cards,"changed").await;
+    let ids:Vec<&Value>=out.cards.iter().map(|c|&c["id"]).collect();
+    Ok(api::ok(json!({"count":out.cards.len(),"ids":ids,"skipped":out.skipped})))
+}
+
+/// Tells every screen and the card listeners (the Telegram desk) about each card a bulk change moved. The managers'
+/// rows count decisions only, so a report never moves them.
+pub(crate) async fn announce_cleanup(s:&Server,cards:&[Value],change:&'static str){
+    for card in cards{card_store::announce(s,card,false,change).await;}
+}
+
 async fn rules_change(State(s):State<Server>,Path(id):Path<String>)->Reply{
     card_id(&id)?;
     api::db(s,move|db|{
@@ -201,12 +236,13 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
         if let Some(v)=q.get("limit"){limit=number(v).filter(|n|n.fract()==0. && (1.0..=100.).contains(n)).ok_or_else(||api::bad("limit must be 1–100"))? as usize;}
     }
     let project=q.get("project").cloned();
+    let include_expired=open && q.get("expired").is_some_and(|v|v=="1"||v=="true");
     if project.as_ref().is_some_and(|s|s.is_empty()||s.encode_utf16().count()>200){return Err(api::bad("project is a project's name"));}
     api::db(s,move|db|{
         let select=crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key");
         let mut cards=if open{
-            let mut stmt=db.prepare(&format!("{select} WHERE c.status='open' AND c.kind IN ({WAITING_KINDS_SQL}) ORDER BY c.created_at,c.kind,c.rowid"))?;
-            let mut cards=stmt.query_map([],render)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            // Reports the user left past `report_expiry_days` are not in the default list; `?expired=1` keeps them.
+            let mut cards=super::report_cleanup::list_waiting(db,jiff::Timestamp::now().as_millisecond(),include_expired)?;
             if let Some(project)=project{cards.retain(|c|c["projectName"]==project);}
             for card in &mut cards{super::card_open_chat::attach(db,card);}
             return Ok(api::ok(json!({"cards":cards})));

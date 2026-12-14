@@ -113,6 +113,81 @@
     }
   },
   {
+    "name": "card_dismiss_reports",
+    "title": "Dismiss old reports",
+    "description": "When the user asks you to clean up \"Waiting on you\": dismisses every done or failed report card older than `olderThan` days, in one project or all of them, in one call. Only done and failed reports are ever touched: decision, urgent, approval, question, rules change and budget cards always stay, whatever you ask. Only in a turn the user spoke in. Run it with `dryRun: true` first and tell the user how many it would dismiss when they did not give a number themselves. Answers the count, the ids and a batch id; the user can bring any card back with Restore, and card_restore_reports with the batch brings them all back. At most 500 cards a call (`left` says how many more match).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "olderThan": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3650,
+          "description": "Dismiss reports filed more than this many days ago (0 = every report)."
+        },
+        "project": {
+          "type": "string",
+          "description": "Only this project's reports (a name from projects_list). Leave out for every project."
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "done",
+              "failed"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 2,
+          "description": "Which reports: done, failed or both (default both)."
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Count and list them without dismissing anything."
+        }
+      },
+      "required": [
+        "olderThan"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "card_restore_reports",
+    "title": "Bring back dismissed reports",
+    "description": "Undoes card_dismiss_reports (or the user's own \"Dismiss reports older than…\"): brings the reports of a batch, or the cards named by id, back into Waiting on you. A card the user dismissed one by one stays dismissed.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "batch": {
+          "type": "string",
+          "description": "The batch id a dismissal answered."
+        },
+        "cards": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 500,
+          "description": "Whole card ids, as a dismissal answered them."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "card_lookup",
     "title": "Look up a card",
     "description": "One of your cards in full, by its id or its first 8 characters (from chats_attention, the answered-cards list in your context, or a card the user quotes): kind, project, status, title, body, choices or draft, who answered it, how (OK, which choice, a reply, Allow or Deny, dismissed), when and where (PPM or Telegram), what that answer set off, and what came after (the manager's answer to a reply, cards that chat filed next, a withdrawal). Leave `card` out to list the cards the user answered most recently, latest first: use it when the user says they pressed the wrong card. In a turn from Telegram, a project that shows card titles only there keeps its details out. Never asks.",

@@ -437,11 +437,11 @@ pub async fn dismiss_card<C: Cards, E: Env>(id: &str, cards: &C, env: &E) -> Res
     }
 }
 
-/// Brings back a card its author withdrew: the user's Restore, from PPM. A card the user dismissed themselves, or one that
-/// waits already, is refused.
+/// Brings back a card its author withdrew, or one a bulk dismissal of old reports took: the user's Restore, from PPM. A
+/// card the user dismissed themselves, or one that waits already, is refused.
 pub async fn restore_card<C: Cards>(id: &str, cards: &C) -> Result<Changed, Fail> {
     let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
-    if card["status"] != "dismissed" || !super::card_store::truthy(&card["answer"]["withdrawn"]) {
+    if !super::card_store::restorable(&card) {
         return Err(Fail { status: 409, error: "This card was not withdrawn".into(), card: Some(card), question: None });
     }
     match cards.restore(id).await {

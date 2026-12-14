@@ -143,11 +143,17 @@ pub fn reopen(db: &mut Connection, id: &str, note: Option<&str>, now: i64) -> ru
     Ok(moved)
 }
 
-/// Brings back a card its author withdrew: only from `dismissed`, only when it was withdrawn rather than dismissed by the
-/// user, and compare-and-set, so two presses bring it back once. The answer is cleared: nobody answered it.
+/// Whether a dismissed card may be brought back: its author withdrew it, or it went in a bulk dismissal of old reports
+/// (`report_cleanup`). A card the user dismissed one by one stays dismissed.
+pub fn restorable(card: &Value) -> bool {
+    card["status"] == "dismissed" && (truthy(&card["answer"]["withdrawn"]) || super::report_cleanup::dismissed_in_bulk(card))
+}
+
+/// Brings back a card its author withdrew or a bulk dismissal took: only from `dismissed` ([`restorable`]), and
+/// compare-and-set, so two presses bring it back once. The answer is cleared: nobody answered it.
 pub fn restore(db: &mut Connection, id: &str, now: i64) -> rusqlite::Result<Moved> {
     let Some(before) = read(db, id)? else { return Ok(Moved { ok: false, card: None, waiting_moved: false }) };
-    if before["status"] != "dismissed" || !truthy(&before["answer"]["withdrawn"]) {
+    if !restorable(&before) {
         return Ok(Moved { ok: false, card: Some(before), waiting_moved: false });
     }
     let mut moved = cas(db, id, "dismissed", "open", None, now)?;

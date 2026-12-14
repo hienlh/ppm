@@ -39,6 +39,10 @@ export const CHATS_ATTENTION_TOOL = "chats_attention";
 export const CHAT_ANSWER_APPROVAL_TOOL = "chat_answer_approval";
 /** Withdraws cards in "Waiting on you" the user asked the Assistant to clear (card withdrawal on only). */
 export const CARD_WITHDRAW_TOOL = "card_withdraw";
+/** Dismisses every done/failed report older than N days, in one project or all (never a card that waits for an answer). */
+export const CARD_DISMISS_REPORTS_TOOL = "card_dismiss_reports";
+/** Brings back reports a bulk dismissal took (by batch or ids). */
+export const CARD_RESTORE_REPORTS_TOOL = "card_restore_reports";
 /** Looks up one of the Assistant's cards (or lists the latest the user answered): read-only. */
 export const CARD_LOOKUP_TOOL = "card_lookup";
 /** Sends a waiting card back to the user's Telegram with its real buttons and the Assistant's question above it. */
@@ -66,7 +70,7 @@ export const ASSISTANT_TOOLS = [
   DB_LIST_CONNECTIONS_TOOL, DB_QUERY_TOOL, UI_GET_STATE_TOOL,
   UI_OPEN_TAB_TOOL, UI_FOCUS_TAB_TOOL, UI_SWITCH_PROJECT_TOOL, UI_CLOSE_TAB_TOOL, UI_MOVE_TAB_TOOL, UI_REVEAL_PATH_TOOL,
   UI_OPEN_FILE_BROWSER_TOOL, UI_READ_TAB_TOOL, UI_LIST_COMMANDS_TOOL, UI_RUN_COMMAND_TOOL,
-  CHATS_ATTENTION_TOOL, CHAT_ANSWER_APPROVAL_TOOL, CARD_WITHDRAW_TOOL, CARD_LOOKUP_TOOL, CARD_OFFER_TOOL, RULES_CHANGE_DECIDE_TOOL, PPM_CLI_REFERENCE_TOOL,
+  CHATS_ATTENTION_TOOL, CHAT_ANSWER_APPROVAL_TOOL, CARD_WITHDRAW_TOOL, CARD_DISMISS_REPORTS_TOOL, CARD_RESTORE_REPORTS_TOOL, CARD_LOOKUP_TOOL, CARD_OFFER_TOOL, RULES_CHANGE_DECIDE_TOOL, PPM_CLI_REFERENCE_TOOL,
   CHAT_WATCH_TOOL, CHAT_UNWATCH_TOOL, CHAT_LIST_WATCHES_TOOL,
   NOTEBOOK_ADD_TOOL, NOTEBOOK_EDIT_TOOL, NOTEBOOK_DELETE_TOOL,
   ...GIT_TOOLS, ...SCHEDULE_TOOLS, ...TUNNEL_TOOLS, ...SYSTEM_TOOLS, ...PROJECT_TOOLS, ...CHAT_TOOLS, ...DB_CONNECTION_TOOLS,

@@ -115,6 +115,7 @@ pub(crate) mod card_offer;
 pub(crate) mod rules_change_tool;
 pub(crate) mod report_tools;
 pub(crate) mod report_update;
+pub(crate) mod report_cleanup;
 pub(crate) mod card_button_check;
 pub(crate) mod card_glossary;
 pub(crate) mod held_file;
@@ -274,7 +275,7 @@ async fn waiting(State(s): State<Server>) -> Reply {
 fn waiting_counts(db:&Connection)->Result<Value,Failure>{
         // `total` and `byProject` count everything "Waiting on you" lists (decisions and unseen reports alike), so the
         // web's list always matches them; `decisions` and `reports` say how that total splits.
-        let mut stmt=db.prepare(&crate::chat::remembered_approvals::key_join(&format!("SELECT coalesce(p.name, json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName')), count(*), sum(c.kind IN ('done','failed')) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ({}) GROUP BY 1",cards::WAITING_KINDS_SQL)))?;
+        let mut stmt=db.prepare(&crate::chat::remembered_approvals::key_join(&format!("SELECT coalesce(p.name, json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName')), count(*), sum(c.kind IN ('done','failed')) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.kind IN ({}){} GROUP BY 1",cards::WAITING_KINDS_SQL,report_cleanup::not_expired_sql(report_cleanup::cutoff(db,jiff::Timestamp::now().as_millisecond())))))?;
         let mut by_project=serde_json::Map::new();
         let (mut total,mut reports)=(0,0);
         for row in stmt.query_map([],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))? {

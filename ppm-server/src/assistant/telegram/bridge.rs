@@ -622,17 +622,8 @@ impl Bridge {
                     let Ok(db) = crate::storage::open_known(&open_list_server.home, Some(open_list_server.db_id)) else {
                         return vec![];
                     };
-                    let Ok(mut stmt) = db.prepare(
-                        &crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
-                          WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget','done','failed')
-                          ORDER BY c.created_at, c.rowid"),
-                    ) else {
-                        return vec![];
-                    };
-                    stmt.query_map([], crate::assistant::cards::render)
-                        .ok()
-                        .map(|rows| rows.filter_map(Result::ok).collect())
-                        .unwrap_or_default()
+                    // "Waiting on you" as PPM lists it: reports past `report_expiry_days` are not put back on the desk.
+                    crate::assistant::report_cleanup::list_waiting(&db, jiff::Timestamp::now().as_millisecond(), false).unwrap_or_default()
                 })),
                 scrubber: Some(s.vault.scrubber.clone()),
                 zone: Some(Arc::new(move || zone_backend.assistant_zone())),
