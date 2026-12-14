@@ -45,6 +45,13 @@ pub(crate) fn open(server: &Server) -> crate::storage::Db {
     crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap()
 }
 
+/// Names the held change `hash`, in the rules and on its card alike (a card naming another hash is swept as stale).
+pub(crate) fn hold(r: &Rig, hash: &str) {
+    let db = open(&r.server);
+    db.execute("UPDATE manager_chats SET rules_pending_hash=? WHERE project_key=?", params![hash, r.key]).unwrap();
+    db.execute("UPDATE assistant_cards SET payload_json=json_set(payload_json,'$.rulesHash',?1)", [hash]).unwrap();
+}
+
 /// What an AI's proposal is named by (`propose::proposal_hash`), the form the route refused.
 pub(crate) fn proposed_hash(key: &str) -> String {
     crate::org::rules::propose::proposal_hash("project", key, IN_FORCE, PROPOSED)
@@ -98,11 +105,11 @@ fn a_rules_change_hash_is_a_sha256_or_a_proposals_b_name() {
 async fn approve_on_a_proposed_change_puts_it_in_force_and_closes_its_card() {
     let r = rig("pending");
     let hash = proposed_hash(&r.key);
-    open(&r.server).execute("UPDATE manager_chats SET rules_pending_hash=? WHERE project_key=?", params![hash, r.key]).unwrap();
+    hold(&r, &hash);
     let (status, body) = decide(&r, json!({"action": "approve", "hash": hash})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(stored(&r), (Some(PROPOSED.into()), None, None));
-    assert_eq!(body["rules"]["accepted"], PROPOSED);
+    assert_eq!(body["data"]["rules"]["accepted"], PROPOSED);
     assert_eq!(card_status(&r), "answered");
     let on_disk = std::fs::read_to_string(std::path::Path::new(&r.key).join(".ppm").join("manager.md")).unwrap();
     assert!(on_disk.contains("Open a child chat for every fix"), "{on_disk}");
@@ -112,7 +119,7 @@ async fn approve_on_a_proposed_change_puts_it_in_force_and_closes_its_card() {
 async fn revert_on_a_proposed_change_keeps_the_rules_in_force_and_closes_its_card() {
     let r = rig("pending");
     let hash = proposed_hash(&r.key);
-    open(&r.server).execute("UPDATE manager_chats SET rules_pending_hash=? WHERE project_key=?", params![hash, r.key]).unwrap();
+    hold(&r, &hash);
     let (status, body) = decide(&r, json!({"action": "revert", "hash": hash})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(stored(&r), (Some(IN_FORCE.into()), None, None));
@@ -133,7 +140,7 @@ async fn a_file_edit_named_by_a_plain_sha256_is_still_decided() {
 async fn no_hash_or_a_malformed_one_is_refused_and_nothing_changes() {
     let r = rig("pending");
     let hash = proposed_hash(&r.key);
-    open(&r.server).execute("UPDATE manager_chats SET rules_pending_hash=? WHERE project_key=?", params![hash, r.key]).unwrap();
+    hold(&r, &hash);
     for body in [
         json!({"action": "approve"}),
         json!({"action": "approve", "hash": ""}),
@@ -156,7 +163,7 @@ async fn no_hash_or_a_malformed_one_is_refused_and_nothing_changes() {
 async fn a_hash_that_is_not_the_one_waiting_is_refused_and_nothing_changes() {
     let r = rig("pending");
     let hash = proposed_hash(&r.key);
-    open(&r.server).execute("UPDATE manager_chats SET rules_pending_hash=? WHERE project_key=?", params![hash, r.key]).unwrap();
+    hold(&r, &hash);
     for wrong in [format!("b:{}", "d".repeat(64)), "e".repeat(64)] {
         for action in ["approve", "revert"] {
             let (status, answer) = decide(&r, json!({"action": action, "hash": wrong})).await;
@@ -173,7 +180,7 @@ async fn a_proposal_made_against_older_rules_is_not_approved_over_the_newer_ones
     // Named against rules that were since replaced: approving it would silently undo that edit.
     let r = rig("pending");
     let stale = crate::org::rules::propose::proposal_hash("project", &r.key, "- Old rules\n", PROPOSED);
-    open(&r.server).execute("UPDATE manager_chats SET rules_pending_hash=? WHERE project_key=?", params![stale, r.key]).unwrap();
+    hold(&r, &stale);
     let (status, answer) = decide(&r, json!({"action": "approve", "hash": stale})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(error_of(&answer).starts_with("The rules changed after this was proposed"), "{answer}");

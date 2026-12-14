@@ -1,6 +1,6 @@
 use super::*;
 use crate::assistant::full_mode::TurnOrigin;
-use crate::assistant::managers::rules_decision_tests::{card_status, open, proposed_hash, rig, stored, Rig, IN_FORCE, PROPOSED};
+use crate::assistant::managers::rules_decision_tests::{card_status, hold, open, proposed_hash, rig, stored, Rig, IN_FORCE, PROPOSED};
 use rusqlite::params;
 
 /// A call's outcome as text, for an assertion message (`Refusal` has no `Debug`).
@@ -90,7 +90,7 @@ fn a_held_file_or_org_layer_is_named_by_its_scope() {
 async fn proposed(session: &str) -> (Rig, String) {
     let r = rig("pending");
     let hash = proposed_hash(&r.key);
-    open(&r.server).execute("UPDATE manager_chats SET rules_pending_hash=? WHERE project_key=?", params![hash, r.key]).unwrap();
+    hold(&r, &hash);
     open(&r.server)
         .execute("INSERT INTO settings(key,value) VALUES('assistant',?1)", [json!({"permission_mode": "full"}).to_string()])
         .unwrap();
