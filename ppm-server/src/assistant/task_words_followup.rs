@@ -365,7 +365,7 @@ struct LiveTaskWordsDeps(Server);
 
 impl TaskWordsDeps for LiveTaskWordsDeps {
     fn canonical(&self, session_id: &str) -> String {
-        self.0.chats.canonical_of(session_id)
+        crate::basic::sessions::live_id_for_server(&self.0, session_id)
     }
     fn is_idle(&self, session_id: &str) -> bool {
         !ports::get()

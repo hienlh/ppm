@@ -648,7 +648,7 @@ fn digest_deps(s: &Server, wake_queue: WakeQueue) -> DigestDeps {
             }
             Ok(id)
         }),
-        canonical: Arc::new(move |id| cn.chats.canonical_of(id)),
+        canonical: Arc::new(move |id| crate::basic::sessions::live_id_for_server(&cn, id)),
         waiting_tasks: Some(Arc::new(move |project_key| {
             let db = open(&wt)?;
             digest_sections::waiting_tasks(&db, project_key, now_ms())
@@ -822,7 +822,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     queue.add_source(restart_news::create_source(SourceDeps {
         store: news_row,
         main_session: Arc::new(move || main_session(&mn)),
-        canonical: Arc::new(move |id| cn.chats.canonical_of(id)),
+        canonical: Arc::new(move |id| crate::basic::sessions::live_id_for_server(&cn, id)),
         managers: Arc::new(move || Ok(digest_managers(&ms).into_iter().map(|m| (m.project_name, m.session_id)).collect())),
         still_cut_off: Some(Arc::new(move |c| still_cut_off(&sc, c))),
         task_output_probe: Some(Arc::new(|| {
@@ -878,7 +878,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         overdue_ms: overdue_test_ms.unwrap_or(manager_signals::APPROVAL_OVERDUE_MS),
         // Told again at 20 minutes and an hour: the test's shortened first wait keeps only the first.
         overdue_repeats_ms: if overdue_test_ms.is_some() { Vec::new() } else { crate::chat::approval_overdue::APPROVAL_OVERDUE_REPEATS_MS.to_vec() },
-        canon: Arc::new(move |id| cm.chats.canonical_of(id)),
+        canon: Arc::new(move |id| crate::basic::sessions::live_id_for_server(&cm, id)),
         now: Arc::new(now_ms),
         answers_card_reply: Arc::new(|id| card_followup::tracker().is_some_and(|t| !t.answering(Some(id)).is_empty())),
         late_reply: Arc::new(move |reply| late.add(reply)),

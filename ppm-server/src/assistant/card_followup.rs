@@ -231,8 +231,7 @@ struct LiveTracker(Server);
 
 impl Deps for LiveTracker {
     fn canonical(&self, session_id: &str) -> String {
-        // This server never renames a session; a provider that does reports it as `Migrated`.
-        session_id.to_owned()
+        crate::basic::sessions::live_id_for_server(&self.0, session_id)
     }
 
     fn is_idle(&self, session_id: &str) -> bool {
@@ -359,6 +358,40 @@ pub fn stop() {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn followup_resolves_a_migrated_chat_before_any_live_handle_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        {
+            let db = crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap();
+            db.execute_batch("INSERT INTO chat_sessions(id,project,title,created) VALUES('old-chat',NULL,'Chat','2026-01-01');
+                INSERT INTO codex_sessions(id,thread_id) VALUES('old-chat','new-thread');").unwrap();
+        }
+        let tracker = LiveTracker(server);
+        for id in ["old-chat", "new-thread"] { assert_eq!(tracker.canonical(id), "new-thread"); }
+    }
+
+    #[tokio::test]
+    async fn card_replies_target_the_current_manager_from_either_stored_alias() {
+        use crate::assistant::card_forward::ForwardEnv;
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        {
+            let db = crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap();
+            db.execute_batch("INSERT INTO projects(path,name,sort_order) VALUES('/p/reply','reply',0);
+                INSERT INTO chat_sessions(id,project,title,created) VALUES('old-chat','reply','Manager','2026-01-01');
+                INSERT INTO codex_sessions(id,thread_id) VALUES('old-chat','new-thread');
+                INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+                    VALUES('/p/reply','/p/reply','old-chat','codex','user',1);").unwrap();
+        }
+        let live = crate::assistant::card_live::Live::open(server).await;
+        for id in ["old-chat", "new-thread"] {
+            let target = live.manager_target(&json!({"sessionId":id,"projectKey":"/p/reply","projectName":"reply"})).await.unwrap();
+            assert_eq!(target.session_id, "new-thread");
+            assert_eq!(target.provider_id, "codex");
+        }
+    }
 
     struct Sink(Mutex<Vec<CardFollowupDelivery>>, bool);
     impl CardFollowupSink for Sink {

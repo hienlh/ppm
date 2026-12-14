@@ -20,14 +20,11 @@ fn icon(v: &Value) -> Result<&str, Failure> {
     }
 }
 pub(crate) fn canonical(db: &Connection, id: &str) -> Result<String, Failure> {
-    Ok(db.query_row(
-        "SELECT coalesce((SELECT thread_id FROM codex_sessions WHERE id=?1),?1)",
-        [id],
-        |r| r.get(0),
-    )?)
+    Ok(crate::basic::sessions::resolve_live_id(db, id)?)
 }
 pub(crate) fn row_optional(db: &Connection, id: &str) -> Result<Option<Value>, Failure> {
-    Ok(db.query_row("SELECT * FROM org_members WHERE session_id IN (?1,(SELECT id FROM codex_sessions WHERE thread_id=?1),(SELECT thread_id FROM codex_sessions WHERE id=?1))",[id],|r|Ok(json!({
+    let aliases = json!(crate::basic::sessions::identity_ids(db, id)?).to_string();
+    Ok(db.query_row("SELECT * FROM org_members WHERE session_id IN (SELECT value FROM json_each(?1))",[aliases],|r|Ok(json!({
         "sessionId":r.get::<_,String>("session_id")?,"projectKey":r.get::<_,String>("project_key")?,
         "providerId":r.get::<_,String>("provider_id")?,"title":r.get::<_,String>("title")?,"icon":r.get::<_,String>("icon")?,
         "superiorSessionId":r.get::<_,Option<String>>("superior_session_id")?,"departmentId":r.get::<_,Option<String>>("department_id")?,
@@ -489,10 +486,11 @@ pub(crate) fn lifecycle_tx(db: &mut Connection, id: &str, action: &str) -> Resul
         let up=superior(&tx,key,id,up).ok().flatten();let dept=department(&tx,key,m["departmentId"].as_str().map(str::to_owned)).ok().flatten();
         tx.execute("UPDATE org_members SET archived_at=NULL,updated_at=?,superior_session_id=?,department_id=? WHERE session_id=?",params![now,up,dept,id])?;
     }else{
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=? AND session_id=?)",params![key,id],|r|r.get::<_,bool>(0))?{
+        let aliases = json!(crate::basic::sessions::identity_ids(&tx, id)?).to_string();
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=? AND session_id IN (SELECT value FROM json_each(?)))",params![key,aliases],|r|r.get::<_,bool>(0))?{
             let parent=up.filter(|up|row(&tx,up).is_ok_and(|p|p["archivedAt"].is_null() && p["projectKey"]==key));
-            tx.execute("UPDATE org_members SET superior_session_id=?,updated_at=? WHERE superior_session_id=?",params![parent,now,id])?;
-            tx.execute("UPDATE org_departments SET head_session_id=NULL WHERE head_session_id=?",[id])?;
+            tx.execute("UPDATE org_members SET superior_session_id=?,updated_at=? WHERE superior_session_id IN (SELECT value FROM json_each(?))",params![parent,now,aliases])?;
+            tx.execute("UPDATE org_departments SET head_session_id=NULL WHERE head_session_id IN (SELECT value FROM json_each(?))",[&aliases])?;
         }
         if action=="remove"{tx.execute("DELETE FROM org_members WHERE session_id=?",[id])?;}else{tx.execute("UPDATE org_members SET archived_at=?,updated_at=? WHERE session_id=?",params![now,now,id])?;}
     }

@@ -1089,12 +1089,7 @@ fn manager_card_reaches_phone(s: &Server, session_id: &str, sink: &dyn Sink, bac
     let Ok(db) = crate::storage::open_known(&s.home, Some(s.db_id)) else {
         return false;
     };
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?1 OR session_id=(SELECT thread_id FROM codex_sessions WHERE id=?1))",
-        [session_id],
-        |r| r.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+    crate::assistant::report_tools::is_reporting_manager(&db, session_id).unwrap_or(false)
 }
 
 /// Whether Telegram is already telling the phone about this session (mirror active, sent within

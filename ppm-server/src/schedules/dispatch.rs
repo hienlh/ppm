@@ -175,16 +175,7 @@ fn announce(s: &Server) {
 }
 
 fn canonical(db: &Connection, id: &str) -> String {
-    use rusqlite::OptionalExtension;
-    db.query_row(
-        "SELECT thread_id FROM codex_sessions WHERE id=? AND thread_id IS NOT NULL AND thread_id <> ''",
-        [id],
-        |r| r.get(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| id.to_owned())
+    crate::basic::sessions::live_id(db, id)
 }
 
 /// The target as delivery may use it. A Claude chat whose conversation is gone from disk is refused:

@@ -51,6 +51,13 @@ pub(crate) fn live_id(c: &Connection, id: &str) -> String {
     resolve_live_id(c, id).unwrap_or_else(|_| id.to_owned())
 }
 
+/// Resolve durable aliases even before the chat is opened after a server restart.
+pub(crate) fn live_id_for_server(s: &Server, id: &str) -> String {
+    let current = s.chats.canonical_of(id);
+    crate::storage::open_db_file(&s.home, &s.db_file, Some(s.db_id))
+        .map(|db| live_id(&db, &current)).unwrap_or(current)
+}
+
 /// `resolveMigratedSession`: each move to the id a provider gave followed, at most eight, stopping before an id already
 /// seen, so a chat renamed twice resolves to its last id and a loop cannot spin.
 pub(crate) fn resolve_live_id(c: &Connection, id: &str) -> rusqlite::Result<String> {
@@ -78,6 +85,29 @@ pub(crate) fn resolve_live_id(c: &Connection, id: &str) -> rusqlite::Result<Stri
 /// The row id behind a provider's id, when `id` is one.
 pub(crate) fn row_of_provider_id(c: &Connection, id: &str) -> Option<String> {
     PROVIDER_ID_MAPS.iter().find_map(|(table, column)| c.query_row(&format!("SELECT id FROM {table} WHERE {column}=?1"), [id], |r| r.get(0)).ok())
+}
+
+/// All persisted names of one chat, oldest first. Durable owners use the first id;
+/// runtime delivery uses `resolve_live_id`. Neither changes when a provider starts a thread.
+pub(crate) fn identity_ids(c: &Connection, id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut ids = vec![resolve_live_id(c, id)?];
+    let mut index = 0;
+    while index < ids.len() {
+        let current = ids[index].clone();
+        for (table, column) in PROVIDER_ID_MAPS {
+            let mut q = c.prepare(&format!("SELECT id FROM {table} WHERE {column}=?1 AND id<>?1 ORDER BY id"))?;
+            for previous in q.query_map([&current], |r| r.get::<_, String>(0))? {
+                let previous = previous?;
+                if !ids.contains(&previous) {
+                    if ids.len() >= 64 { return Err(rusqlite::Error::InvalidQuery); }
+                    ids.push(previous);
+                }
+            }
+        }
+        index += 1;
+    }
+    ids.reverse();
+    Ok(ids)
 }
 
 /// The provider a chat row runs on, as `open_session_inner` picks it: a Codex, Antigravity or Cursor row, else the
@@ -587,7 +617,7 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             return Err(Failure(StatusCode::CONFLICT, "Cannot delete: this session has edited versions branched from it".into()));
         }
         if stop {
-            let manager: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE session_id=?1)", [&id], |r| r.get(0))?;
+            let manager = crate::assistant::report_tools::is_reporting_manager(&tx, &id)?;
             if manager {
                 return Err(Failure(StatusCode::CONFLICT, "This is the project's manager chat; delete it from PPM's session list, which ends that role".into()));
             }
@@ -1037,6 +1067,22 @@ mod tests {
         // An empty rename is none.
         rename("e", "");
         assert_eq!(live_id(&db, "e"), "e");
+    }
+
+    #[test]
+    fn identity_ids_are_the_same_from_every_alias_and_include_all_predecessors() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE codex_sessions(id TEXT PRIMARY KEY,thread_id TEXT);
+            CREATE TABLE antigravity_sessions(id TEXT PRIMARY KEY,acp_id TEXT);
+            CREATE TABLE cursor_sessions(id TEXT PRIMARY KEY,cli_id TEXT);
+            INSERT INTO codex_sessions VALUES('old','middle'),('sibling','live');
+            INSERT INTO antigravity_sessions VALUES('middle','live');").unwrap();
+        let ids = identity_ids(&db, "old").unwrap();
+        assert_eq!(ids.first().unwrap(), "old");
+        for id in ["old", "middle", "live", "sibling"] {
+            assert_eq!(identity_ids(&db, id).unwrap(), ids);
+            assert!(ids.contains(&id.to_owned()));
+        }
     }
 
     #[test]

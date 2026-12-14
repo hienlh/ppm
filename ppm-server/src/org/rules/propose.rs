@@ -190,6 +190,8 @@ pub(super) fn read_org_rules_row(
     kind: &str,
     id: &str,
 ) -> Result<Option<guard::StoredRules>, Failure> {
+    let owned = identity::layer_id(db, kind, id)?;
+    let id = owned.as_str();
     Ok(db
         .query_row(
             "SELECT approved,accepted,proposed,pending_hash,approved_at FROM org_rules
@@ -234,6 +236,8 @@ pub(super) fn write_layer_tx(
     if kind == "project" {
         return guard::write_project_rules_tx(tx, id, next, change, actor, history_text, now);
     }
+    let owned = identity::layer_id(tx, kind, id)?;
+    let id = owned.as_str();
     tx.execute(
         "INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,proposed,pending_hash,approved_at,updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
@@ -505,13 +509,14 @@ pub(crate) async fn propose(
                 "The agent org chart is turned off".into(),
             )));
         }
-        let resolved = match resolve_scope(db, &caller, &args) {
+        let mut resolved = match resolve_scope(db, &caller, &args) {
             Ok(r) => r,
             Err(e) => return Ok(Err(e)),
         };
-        if let Err(Failure(_, msg)) = checked_id(db, resolved.kind, &resolved.id) {
-            return Ok(Err(ProposeError::Refusal(msg)));
-        }
+        resolved.id = match checked_id(db, resolved.kind, &resolved.id) {
+            Ok(id) => id,
+            Err(Failure(_, msg)) => return Ok(Err(ProposeError::Refusal(msg))),
+        };
         let parsed = match parse_text(&args) {
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
@@ -778,6 +783,7 @@ async fn decide(
         let id = id.clone();
         let before = before.clone();
         let applied_db = applied.clone();
+        let accepted_db = accepted.clone();
         let next_db = next.clone();
         let hash_db = hash.clone();
         let held_db = held.clone();
@@ -807,6 +813,10 @@ async fn decide(
                     .as_deref()
                     .map(|a| diff::approved_lines_kept(a, &applied_db));
                 updated.accepted = Some(applied_db.clone());
+            } else if managed_db.is_some() && updated.accepted.is_none() && updated.approved.is_none() {
+                // An unedited manager already inherits the template. Keep that effective
+                // baseline with its first held proposal so approval checks the same hash.
+                updated.accepted = Some(accepted_db);
             }
             updated.proposed = held_db.as_ref().map(|_| next_db.clone());
             updated.pending_hash = hash_db.clone();

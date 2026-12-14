@@ -136,8 +136,7 @@ impl ForwardEnv for Live {
                 let manager: Option<(String, String)> = rusqlite::OptionalExtension::optional(db.query_row("SELECT project_path,provider_id FROM manager_chats WHERE project_key=?", [&key], |r| Ok((r.get(0)?, r.get(1)?))))?;
                 let path = project.as_ref().map(|p| p.1.clone()).or(manager.as_ref().map(|m| m.0.clone()));
                 Ok(path.map(|project_path| ForwardTarget {
-                    // The id a session goes by now: this server never renames one, so it is the card's own.
-                    session_id: session,
+                    session_id: crate::basic::sessions::live_id(db, &session),
                     provider_id: manager.map(|m| m.1).unwrap_or_else(|| "claude".into()),
                     project_name: project.map(|p| p.0).or(name).unwrap_or_else(|| "project".into()),
                     project_path,

@@ -778,6 +778,53 @@ async fn announce_agent_created(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn migrated_codex_manager_creates_agents_with_decidable_starting_rules() {
+        for provider in ["claude", "codex"] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = crate::test_server(dir.path().join("home"));
+            let project = dir.path().join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            let parent = "11111111-1111-4111-8111-111111111111";
+            let live = "22222222-2222-4222-8222-222222222222";
+            {
+                let db = server._db_anchor.lock().unwrap();
+                db.execute("INSERT INTO projects(name,path,sort_order) VALUES('identity',?1,0)", [project.to_str().unwrap()]).unwrap();
+                db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'identity','Manager','2026-01-01')", [parent]).unwrap();
+                db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES(?1,?2)", params![parent,live]).unwrap();
+                db.execute("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?1,?1,?2,'codex','user',1)", params![project.to_str().unwrap(),parent]).unwrap();
+                db.execute_batch("INSERT OR REPLACE INTO settings(key,value) VALUES('agent_org','{\"enabled\":true}'),('ai','{\"session_collab\":{\"askBeforeCreate\":false}}');").unwrap();
+            }
+            let out = call_with_deliver(server.clone(), "identity".into(), live.into(),
+                json!({"title":"Designer","task":"Design a screen","provider":provider,"role":{"title":"Designer","rules":"- Ask before publishing."}}),
+                |_| true, |_, _, _, _, _, _, _, _| async { Ok(()) }).await.unwrap();
+            assert_ne!(out["isError"], true, "{out}");
+            let made: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+            let child = made["sessionId"].as_str().unwrap();
+            let thread = "33333333-3333-4333-8333-333333333333";
+            let hash: String;
+            {
+                let db = server._db_anchor.lock().unwrap();
+                hash = db.query_row("SELECT pending_hash FROM org_rules WHERE scope_kind='self' AND scope_id=?1", [child], |r|r.get(0)).unwrap();
+                if provider == "codex" { db.execute("UPDATE codex_sessions SET thread_id=?1 WHERE id=?2", params![thread,child]).unwrap(); }
+                for id in [parent,live] {
+                    assert!(crate::assistant::report_tools::is_reporting_manager(&db, id).unwrap());
+                }
+                for id in [child, if provider == "codex" { thread } else { child }] {
+                    let resolved = super::super::send::session(&db, "identity", id, &json!({})).unwrap();
+                    assert_eq!(resolved.original, child);
+                    assert_eq!(resolved.id, if provider == "codex" { thread } else { child });
+                }
+            }
+            for caller in [parent,live] {
+                let status = super::super::status(server.clone(), "identity".into(), caller.into(), json!({}), false).await.unwrap();
+                let status: Value = serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(status["sessions"][0]["sessionId"], if provider == "codex" { thread } else { child });
+            }
+            crate::org::decide_layer_from_telegram(server, "self", if provider == "codex" {thread} else {child}, "approve", &hash).await.unwrap();
+        }
+    }
+
     #[test]
     fn resolve_design_validates_slug_provider_and_files() {
         let dir = tempfile::tempdir().unwrap();
