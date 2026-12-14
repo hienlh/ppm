@@ -36,7 +36,8 @@ pub fn read_glossary(project_path: &str) -> Option<String> {
     if text.is_empty() {
         return None;
     }
-    let mut out = crate::org::neutralize_block_markers(text);
+    // Text from a file in the project: PPM's own blocks and tags are broken, as in every card and report.
+    let mut out = crate::schedules::neutralize_ppm_tags(&super::report_tools::neutralize_block_markers(text));
     if cut {
         out.push_str("\n…(the rest of the glossary is longer than PPM reads)");
     }

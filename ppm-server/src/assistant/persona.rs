@@ -411,10 +411,22 @@ mod tests {
             ("tools-full-persona-user-mcp", with_all(full), true),
         ];
         assert_eq!(cases.len(), want.as_object().unwrap().len());
+        // Recorded from the pinned TypeScript; a deliberate change to the Assistant's instructions (its `card_offer` line,
+        // 14/12/2026) is written back with this switch and reviewed as a diff of the instructions themselves.
+        let bless = std::env::var_os("PPM_BLESS_INSTRUCTIONS_GOLDEN").is_some();
+        let mut blessed = serde_json::Map::new();
         for (name, settings, tools) in cases {
             let got = build_instructions(&settings, tools);
             let digest: String = Sha256::digest(got.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            if bless {
+                blessed.insert(name.into(), json!({"bytes": got.len(), "sha256": digest}));
+                continue;
+            }
             assert_eq!((got.len() as u64, digest.as_str()), (want[name]["bytes"].as_u64().unwrap(), want[name]["sha256"].as_str().unwrap()), "{name}");
+        }
+        if bless {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/contracts/instructions-golden/variants.json");
+            std::fs::write(path, serde_json::to_string_pretty(&Value::Object(blessed)).unwrap() + "\n").unwrap();
         }
     }
 }

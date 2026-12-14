@@ -13,11 +13,15 @@
 //
 //   PPM_RS_BINARY=<ppm-server> CLAUDE_CLI=<claude> PORT=<free odd port> node tests/e2e/card-clarity-e2e.mjs <out dir>
 //
+// With PPM_RS_WEB=<dist/web> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome> it also takes screenshots
+// into the out dir before step 6: the card in PPM (desktop 1440 and phone 390, the manager chat's card and the
+// Assistant's decision set, each with its second press open) and the Telegram messages it captured, drawn as a chat.
+//
 // Run it under `env -i` (only what the server needs reaches it); the scratch home is the out dir. Needs Node 22.5+ and
 // bun on PATH (the fakes run in it).
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +41,8 @@ git("add", ".");
 git("commit", "-q", "-m", "init");
 copyFileSync(need("PPM_RS_BINARY"), join(bin, "ppm-server"));
 chmodSync(join(bin, "ppm-server"), 0o755);
+const shots = !!(process.env.PPM_RS_WEB && process.env.PLAYWRIGHT_MODULE && process.env.CHROME);
+if (shots) symlinkSync(process.env.PPM_RS_WEB, join(bin, "web"));
 
 const children = [];
 const stop = () => { for (const c of children) { try { process.kill(c.pid, "SIGTERM"); } catch { /* gone */ } } };
@@ -113,6 +119,92 @@ const tgPress = async (data, messageId) => (await fetch(tgApi + "/__push_callbac
 const tgWait = (what, from, pred, ms = 30000) => waitFor("telegram " + what, async () => (await tgCalls()).slice(from).find(pred), ms);
 const buttons = (c) => (c.body.reply_markup?.inline_keyboard ?? []).flat();
 const buttonData = (c, text) => buttons(c).find((b) => b.text === text)?.callback_data ?? assert.fail(`no button “${text}” in ${JSON.stringify(buttons(c))}`);
+
+/** Telegram's HTML as the app draws it: a bubble per message, its buttons under it, a reply quoting what it answers. */
+function telegramPage(messages) {
+  const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  const bubble = (m) => `<div class="msg ${m.mine ? "mine" : ""}">${m.quote ? `<div class="quote">${esc(m.quote)}</div>` : ""}<div class="text">${m.mine ? esc(m.html) : m.html.replace(/\n/g, "<br>")}</div>${(m.buttons ?? []).map((row) => `<div class="row">${row.map((b) => `<span class="btn">${esc(b.text)}</span>`).join("")}</div>`).join("")}</div>`;
+  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>
+    body{margin:0;background:#8fb1d2;font:15px/1.35 -apple-system,system-ui,sans-serif;padding:12px}
+    .msg{background:#fff;border-radius:12px;padding:8px 10px;margin:8px 0;max-width:min(560px,92%);box-shadow:0 1px 1px #0002}
+    .mine{background:#e1ffc7;margin-left:auto}.quote{border-left:3px solid #3a8bd1;padding-left:6px;color:#3a8bd1;font-size:13px;margin-bottom:4px}
+    .row{display:flex;gap:4px;margin-top:4px}.btn{flex:1;text-align:center;background:#5a8fbf22;color:#2b6ca3;border-radius:8px;padding:7px 4px;font-size:14px}
+    pre,code{white-space:pre-wrap}blockquote{margin:4px 0;border-left:3px solid #ccc;padding-left:6px}</style>${messages.map(bubble).join("")}`;
+}
+
+/** The screenshots: the card in PPM (desktop and phone) and on Telegram. */
+async function screenshots({ cardId, sent, offered, manager }) {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
+  const browser = await chromium.launch({ executablePath: process.env.CHROME, headless: true });
+  const seed = (ctx) => ctx.addInitScript((t) => {
+    try {
+      if (window.top !== window) return;
+      localStorage.setItem("ppm-auth-token", t);
+      localStorage.setItem("ppm-onboarding-v1", JSON.stringify({ version: 1, status: "dismissed", familiarity: null, goal: null, currentStep: null, completed: [], skipped: [], projectName: null, sessionId: null }));
+    } catch { /* opaque origin */ }
+  }, token);
+  try {
+    for (const [name, viewport, mobile] of [["desktop", { width: 1440, height: 1000 }, false], ["phone", { width: 390, height: 844 }, true]]) {
+      const ctx = await browser.newContext({ serviceWorkers: "block", viewport, isMobile: mobile, hasTouch: mobile, deviceScaleFactor: mobile ? 3 : 1 });
+      await seed(ctx);
+      const pg = await ctx.newPage();
+      // The manager chat's own card: the second press open on the choice that cannot be undone.
+      await pg.goto(`${base}/project/alpha/chat/claude/${manager}`);
+      const choice = pg.locator(`[data-card-choice="back"]:visible`).first();
+      await choice.waitFor({ timeout: 45000 });
+      const box = await pg.locator(`[data-card-choice="wait"]:visible`).first().boundingBox();
+      console.log(`${name}: a choice button is ${box?.height}px tall`);
+      await choice.scrollIntoViewIfNeeded();
+      await pg.screenshot({ path: join(out, `card-clarity-${name}-manager-card.png`) });
+      if (mobile) await choice.tap(); else await choice.click();
+      const confirm = pg.locator("[data-card-confirm]:visible").first();
+      await confirm.waitFor({ timeout: 10000 });
+      await confirm.scrollIntoViewIfNeeded();
+      const yes = await confirm.getByRole("button", { name: "Yes, do it" }).boundingBox();
+      console.log(`${name}: "Yes, do it" is ${yes?.height}px tall`);
+      await pg.screenshot({ path: join(out, `card-clarity-${name}-manager-confirm.png`) });
+      await confirm.getByRole("button", { name: "Cancel" }).click();
+      // The Assistant's decision set: the tile's warning, then Send asks again.
+      await pg.goto(`${base}/project/alpha/assistant`);
+      const set = pg.locator("[data-assistant-body]:visible").first().locator(`[data-decision-card="${cardId}"]`).first();
+      await set.waitFor({ timeout: 45000 });
+      await set.scrollIntoViewIfNeeded();
+      await pg.screenshot({ path: join(out, `card-clarity-${name}-assistant-set.png`) });
+      await ctx.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+/** The Telegram side of the screenshots, once the confirm message has been sent too. */
+async function telegramShots({ sent, offered }) {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
+  const browser = await chromium.launch({ executablePath: process.env.CHROME, headless: true });
+  try {
+    const tg = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3 });
+    const page = await tg.newPage();
+    const asked = (await tgCalls()).filter((c) => c.method === "sendMessage" && c.body.text.includes("This cannot be undone.")).at(-1);
+    const edits = (await tgCalls()).filter((c) => c.method === "editMessageText" && c.body.message_id === sent.message_id);
+    const updatedLine = (await tgCalls()).filter((c) => c.method === "sendMessage" && /Card \w+ updated/.test(c.body.text)).at(-1);
+    const msgs = [
+      { html: sent.body.text, buttons: sent.body.reply_markup?.inline_keyboard },
+      { mine: true, html: "patch 1.5", quote: "Site down: which way?" },
+      { html: offered.body.text, buttons: offered.body.reply_markup?.inline_keyboard, quote: "patch 1.5" },
+    ];
+    await page.setContent(telegramPage(msgs));
+    await page.screenshot({ path: join(out, "card-clarity-telegram-card-and-reply.png"), fullPage: true });
+    const after = [
+      { html: edits.at(-1)?.body.text ?? "", buttons: edits.at(-1)?.body.reply_markup?.inline_keyboard },
+      ...(updatedLine ? [{ html: updatedLine.body.text, quote: "Site down: which way?" }] : []),
+      ...(asked ? [{ html: asked.body.text, buttons: asked.body.reply_markup?.inline_keyboard }] : []),
+    ];
+    await page.setContent(telegramPage(after));
+    await page.screenshot({ path: join(out, "card-clarity-telegram-updated-and-confirm.png"), fullPage: true });
+  } finally {
+    await browser.close();
+  }
+}
 
 try {
   assert.equal((await call("POST", "/api/projects", { path: alpha, name: "alpha" }))[0], 201);
@@ -247,6 +339,8 @@ try {
   assert.match(third.text, /report_update/);
   console.log("PASS 5 a third urgent card in ten minutes is refused, pointing at the card to update");
 
+  if (shots) await screenshots({ cardId, sent, offered, manager });
+
   // 6. The irreversible button asks again: Cancel keeps the card, Yes answers it.
   const fresh = (await tgCalls()).filter((c) => c.method === "editMessageText" && c.body.message_id === sent.message_id).at(-1);
   const back = buttonData(fresh, "⚠️ 1. Restore 1.4");
@@ -267,6 +361,7 @@ try {
   assert.equal(answered.answer.choice.id, "back");
   assert.equal(answered.answer.channel, "telegram");
   console.log("PASS 6 the irreversible button acts only after Yes; Cancel keeps the card");
+  if (shots) await telegramShots({ sent, offered });
 
   assert.equal(serverExit, null, "the server is still running");
   console.log("ALL PASS");

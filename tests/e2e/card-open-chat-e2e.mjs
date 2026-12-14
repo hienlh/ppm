@@ -186,7 +186,7 @@ try {
   // 1. The manager files a decision about the worker chat, with a file of the project.
   const DECISION = "Merge the login fix?";
   let since = (await requests()).length;
-  await managerTurn(page, tool("report_to_assistant", { kind: "needs_decision", title: DECISION, body: "The fix is ready for review.", chat: worker, files: ["src/app.ts"] }));
+  await managerTurn(page, tool("report_to_assistant", { kind: "needs_decision", title: DECISION, body: "The fix is ready for review.", does: "Merges the login fix into main now.", chat: worker, files: ["src/app.ts"] }));
   const reported = await waitFor("report filed", () => resultOf("report_to_assistant", since));
   assert.equal(reported.isError, false, reported.text);
   const card = await cardOf(DECISION);
@@ -237,7 +237,7 @@ try {
   const phone = await context({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const DOCS = "Ship the README change?";
   since = (await requests()).length;
-  await managerTurn(page, tool("report_to_assistant", { kind: "needs_decision", title: DOCS, body: "Small docs fix.", chat: worker }));
+  await managerTurn(page, tool("report_to_assistant", { kind: "needs_decision", title: DOCS, body: "Small docs fix.", does: "Merges the docs fix now.", chat: worker }));
   await waitFor("second report filed", () => resultOf("report_to_assistant", since));
   await phone.goto(`${base}/project/alpha/assistant`);
   const phoneCard = phone.locator("[data-assistant-body]:visible").first().locator("[data-decision-card]", { hasText: DOCS }).first();

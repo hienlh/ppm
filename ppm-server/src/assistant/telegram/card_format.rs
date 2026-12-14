@@ -712,7 +712,8 @@ mod tests {
     /// entirely), keeping every label, its `does` and its button. One that cannot be undone carries the warning mark.
     #[test]
     fn what_a_button_does_is_never_cut_the_body_goes_first() {
-        let does = |c: char| format!("{} then the site is down about thirty minutes", c.to_string().repeat(100));
+        // Longer than a real `does` (160) so that, with a full body, the card cannot fit one message whole.
+        let does = |c: char| format!("{} then the site is down about thirty minutes", c.to_string().repeat(400));
         let options: Vec<Value> = ['a', 'b', 'c', 'd', 'e', 'f']
             .iter()
             .enumerate()
