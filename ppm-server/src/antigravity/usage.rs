@@ -839,9 +839,7 @@ async fn fetch_source(s: &Server, account_id: &str) -> Result<Value, String> {
 
     let home_str = account["home"].as_str().unwrap_or("").to_owned();
     if !home_str.is_empty()
-        && !Path::new(&home_str)
-            .join(".gemini/jetski-standalone-oauth-token")
-            .is_file()
+        && !super::connection::has_oauth_token(Path::new(&home_str))
     {
         super::mark_auth_failed(&s.home, account_id, "OAuth token file missing");
         return Err("Antigravity account is signed out".into());
