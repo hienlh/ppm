@@ -111,36 +111,70 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
     let started = std::time::Instant::now();
     let settings = api::db(s.clone(), |db| Ok(crate::speech::tts::settings::read(db))).await.map_err(|e| Failed::NotRead(e.1))?;
     let hint = lang_memo::language_of(&job.session_id, jiff::Timestamp::now().as_millisecond());
-    let scrub = |t: &str| s.vault.scrubber.scrub(t, Some(&job.session_id));
-    let ask_seam = seams.ask.clone();
-    let built = spoken::build_spoken_text(speech_part(&job.answer), hint.as_deref(), &scrub, |system, prompt| async move {
-        match ask_seam {
-            Some(f) => f(system, prompt),
-            None => crate::speech::voice::ask_claude_haiku(s, &system, &prompt, spoken::SPOKEN_HAIKU_TIMEOUT_MS).await,
+    let hint = hint.as_deref();
+    // What reaches Haiku and the voice: vault values out, then secrets, home paths and emails, as the next-step
+    // suggestions do (`suggestions/live.rs`).
+    let scrub = |t: &str| crate::logs::redact::redact_log_text_keeping_chats(&s.vault.scrubber.scrub(t, Some(&job.session_id)));
+    // One Haiku call; the tests' seam stands in for it.
+    let Seams { audio: audio_opts, ask: ask_seam } = seams;
+    let ask = {
+        let s = s.clone();
+        move |system: String, prompt: String| {
+            let (ask_seam, s) = (ask_seam.clone(), s.clone());
+            async move {
+                match ask_seam {
+                    Some(f) => f(system, prompt),
+                    None => crate::speech::voice::ask_claude_haiku(&s, &system, &prompt, spoken::SPOKEN_HAIKU_TIMEOUT_MS).await,
+                }
+            }
         }
-    })
-    .await;
-    let Some(spoken) = built else { return Err(Failed::NothingToRead) };
-    let built_ms = started.elapsed().as_millis();
-    let input = SynthInput {
-        text: &spoken.text,
-        lang: &spoken.lang,
-        sid: settings["sid"].as_i64().unwrap_or(0),
-        speed: settings["speed"].as_f64().unwrap_or(1.0),
-        steps: crate::speech::tts::settings::steps(&settings),
     };
+    let Some(plan) = spoken::plan(speech_part(&job.answer), hint, &scrub) else { return Err(Failed::NothingToRead) };
+    // A long answer: Haiku writes the rest while its opening is made speakable and read (review N2: Haiku took
+    // ~10 s for 1,400 characters, so 4,000 at once kept the listener waiting ~25 s for the first sound).
+    let (opening, rest) = match plan {
+        spoken::Plan::Ready(t) => (Ok(t), None),
+        spoken::Plan::Whole(stripped) => (Err(stripped), None),
+        spoken::Plan::Split { opening, rest } => (Err(opening), Some(rest)),
+    };
+    let rest = rest.map(|rest| {
+        let (ask, scrub) = (ask.clone(), &scrub);
+        async move { spoken::spoken_by_haiku(&rest, hint, scrub, ask).await }
+    });
+    let (sid, speed, steps) = (settings["sid"].as_i64().unwrap_or(0), settings["speed"].as_f64().unwrap_or(1.0), crate::speech::tts::settings::steps(&settings));
     let first_audio_ms = Arc::new(std::sync::OnceLock::<u128>::new());
     let first = first_audio_ms.clone();
     let on_chunk: crate::speech::tts::runner::OnChunk = Box::new(move |pcm, sample_rate| {
         first.get_or_init(|| started.elapsed().as_millis());
         sink.chunk(pcm, sample_rate);
     });
-    let made = audio::synthesize(&s.home, &input, seams.audio, Some(on_chunk)).await.map_err(Failed::NotRead)?;
+    let read_opening = async {
+        let spoken = match opening {
+            Ok(ready) => Some(ready),
+            Err(text) => spoken::spoken_by_haiku(&text, hint, &scrub, ask).await,
+        };
+        let spoken = spoken.ok_or(Failed::NothingToRead)?;
+        let built_ms = started.elapsed().as_millis();
+        let mut reading = audio::Reading::start(&s.home, audio_opts, Some(on_chunk)).await.map_err(Failed::NotRead)?;
+        reading.read(&SynthInput { text: &spoken.text, lang: &spoken.lang, sid, speed, steps }).await.map_err(Failed::NotRead)?;
+        Ok::<_, Failed>((spoken, built_ms, reading))
+    };
+    // A failed opening ends the reading at once, the rest's Haiku call with it.
+    let ((spoken, built_ms, mut reading), more) = match rest {
+        None => (read_opening.await?, None),
+        Some(rest) => tokio::try_join!(read_opening, async { Ok(rest.await) })?,
+    };
+    if let Some(more) = more {
+        // The rest in the opening's language: one reply is one voice. When it cannot be read, the opening the
+        // listener has already heard is still the reply (`read` logs why).
+        let _ = reading.read(&SynthInput { text: &more.text, lang: &spoken.lang, sid, speed, steps }).await;
+    }
+    let made = reading.finish().await.map_err(Failed::NotRead)?;
     let entry = Entry {
         path: made.path.to_string_lossy().into_owned(),
         duration_sec: (made.duration_sec * 10.0).round() / 10.0,
         lang: spoken.lang.clone(),
-        sid: input.sid,
+        sid,
         created_at: now_iso(),
     };
     let (home, sid, keys, stored) = (s.home.clone(), job.session_id.clone(), job.keys.clone(), entry.clone());
@@ -205,6 +239,31 @@ mod tests {
         let (stream, new) = start(&s, job, seams);
         assert!(new);
         assert_eq!(stream.wait().await, Outcome::Made(Made { entry: stored, keys }));
+    }
+
+    #[tokio::test]
+    async fn haiku_never_sees_a_secret_an_email_or_a_home_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        let asked = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = asked.clone();
+        let seams = Seams {
+            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true },
+            ask: Some(Arc::new(move |_, prompt| {
+                *seen.lock().unwrap() = prompt;
+                Err("no account".into())
+            })),
+        };
+        let answer = "I rotated the key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123 for you. Mail ann@example.com if it fails, \
+            the log sits in /home/ann/logs. Step 1 is done and step 2 starts tomorrow at 9.";
+        let job = Job { session_id: uuid::Uuid::new_v4().to_string(), answer: answer.into(), keys: events::keys_of(answer, None, None), source: "ws", anchor: None, requested: true };
+        let (stream, _) = start(&s, job, seams);
+        let _ = stream.wait().await;
+        let prompt = asked.lock().unwrap().clone();
+        assert!(prompt.contains("Step 1 is done"), "{prompt}");
+        for leaked in ["sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123", "ann@example.com", "/home/ann"] {
+            assert!(!prompt.contains(leaked), "{leaked} reached Haiku: {prompt}");
+        }
     }
 
     #[test]
