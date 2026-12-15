@@ -1,7 +1,7 @@
 use regex::{Captures, Regex};
 use std::sync::LazyLock;
 
-pub(super) fn clean(text: &str) -> (String, usize) {
+pub(crate) fn clean(text: &str) -> (String, usize) {
     static RULES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         [
         r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",

@@ -1,0 +1,144 @@
+//! Schema 7 (ppm/154 phase B): what PPM learned (`learn_items`), what learning spent (`learn_spend`), and the `lesson`
+//! card kind. Every step is safe to run again: the tables are `IF NOT EXISTS`, and the card table is rebuilt only while
+//! its recorded SQL lacks the kind.
+
+use rusqlite::Connection;
+
+pub(crate) fn ensure(db: &Connection) -> rusqlite::Result<()> {
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS learn_items(
+           id TEXT PRIMARY KEY,
+           project TEXT NOT NULL,
+           scope_kind TEXT NOT NULL,
+           scope_id TEXT NOT NULL,
+           target TEXT NOT NULL CHECK (target IN ('memory','agent_rules','project_rules')),
+           target_ref TEXT,
+           cue TEXT,
+           cue_hash TEXT NOT NULL,
+           lesson TEXT,
+           evidence TEXT,
+           confidence TEXT,
+           status TEXT NOT NULL CHECK (status IN ('proposed','blocked','adopted','rejected','retired','superseded')),
+           lint_json TEXT,
+           card_id TEXT,
+           base_revision TEXT,
+           adopted_ref TEXT,
+           locked INTEGER NOT NULL DEFAULT 0,
+           source_session TEXT,
+           source_turns_json TEXT,
+           created_at INTEGER NOT NULL,
+           decided_at INTEGER,
+           retired_at INTEGER,
+           retire_reason TEXT,
+           cost_usd REAL)",
+        "CREATE INDEX IF NOT EXISTS idx_learn_items_project ON learn_items(project, status)",
+        "CREATE INDEX IF NOT EXISTS idx_learn_items_cue ON learn_items(project, cue_hash)",
+        "CREATE INDEX IF NOT EXISTS idx_learn_items_session ON learn_items(source_session, created_at)",
+        "CREATE TABLE IF NOT EXISTS learn_spend(day TEXT PRIMARY KEY, usd REAL NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0)",
+        // One row per project: answers in a row that were NO_ENTRY or Not useful, for the back-off.
+        "CREATE TABLE IF NOT EXISTS learn_backoff(project TEXT PRIMARY KEY, misses INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0)",
+        // When each chat was last reviewed: one review per chat per 6 h.
+        "CREATE TABLE IF NOT EXISTS learn_reviews(session_id TEXT PRIMARY KEY, at INTEGER NOT NULL)",
+    ] {
+        db.execute(sql, [])?;
+    }
+    allow_lesson_cards(db)
+}
+
+const OLD_KINDS: &str = "'rules_change','budget'))";
+const NEW_KINDS: &str = "'rules_change','budget','lesson'))";
+
+/// `assistant_cards.kind` is a CHECK list, so a new kind means rebuilding the table: from its own recorded SQL with
+/// only that list replaced (a column a later step added is carried over), its indexes and triggers put back. Foreign
+/// keys are switched off before `BEGIN` (the pragma is a no-op inside a transaction), read back, and restored after.
+pub(crate) fn allow_lesson_cards(db: &Connection) -> rusqlite::Result<()> {
+    let sql: Option<String> = db
+        .query_row("SELECT sql FROM sqlite_schema WHERE type='table' AND name='assistant_cards'", [], |r| r.get(0))
+        .ok();
+    let Some(sql) = sql else { return Ok(()) };
+    if sql.contains("'lesson'") {
+        return Ok(());
+    }
+    if !sql.contains(OLD_KINDS) {
+        // A list this step does not know: leave it rather than guess, and say so.
+        log_warn!("learn", "assistant_cards has an unexpected kind list; lesson cards are not enabled");
+        return Ok(());
+    }
+    let fk: bool = db.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+    db.execute_batch("PRAGMA foreign_keys=OFF")?;
+    if db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))? {
+        // A caller's transaction kept it on: rebuilding now could cascade deletes.
+        return Err(rusqlite::Error::InvalidParameterName("assistant_cards rebuild needs foreign keys off".into()));
+    }
+    let result = (|| {
+        db.execute_batch("PRAGMA legacy_alter_table=ON; BEGIN IMMEDIATE")?;
+        let objects = db
+            .prepare("SELECT sql FROM sqlite_schema WHERE tbl_name='assistant_cards' AND type IN ('trigger','index') AND sql IS NOT NULL")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let create = sql.replacen("assistant_cards", "assistant_cards_v7", 1).replace(OLD_KINDS, NEW_KINDS);
+        db.execute_batch(&create)?;
+        db.execute_batch(
+            "INSERT INTO assistant_cards_v7 SELECT * FROM assistant_cards;
+             DROP TABLE assistant_cards;
+             ALTER TABLE assistant_cards_v7 RENAME TO assistant_cards;",
+        )?;
+        for o in objects {
+            db.execute_batch(&o)?;
+        }
+        db.execute_batch("COMMIT")
+    })();
+    if result.is_err() {
+        let _ = db.execute_batch("ROLLBACK");
+    }
+    db.execute_batch("PRAGMA legacy_alter_table=OFF")?;
+    if fk {
+        db.execute_batch("PRAGMA foreign_keys=ON")?;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_card_table_is_rebuilt_once_keeping_rows_indexes_and_added_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        // The table as schema 6 has it (the CHECK list from `assistant/schema.sql` before `lesson`), with the column a
+        // later step added.
+        db.execute_batch(
+            "CREATE TABLE assistant_cards (
+               id TEXT PRIMARY KEY,
+               kind TEXT NOT NULL CHECK (kind IN ('needs_decision','urgent','approval','question','done','failed','digest','rules_note','rules_change','budget')),
+               title TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             ALTER TABLE assistant_cards ADD COLUMN outbound_error TEXT;
+             CREATE INDEX idx_assistant_cards_open ON assistant_cards(status, kind);
+             INSERT INTO assistant_cards VALUES('c1','budget','Over budget','open',1,1,'boom');",
+        )
+        .unwrap();
+        assert!(db.execute("INSERT INTO assistant_cards VALUES('c2','lesson','L','open',1,1,NULL)", []).is_err());
+        ensure(&db).unwrap();
+        db.execute("INSERT INTO assistant_cards VALUES('c2','lesson','L','open',1,1,NULL)", []).unwrap();
+        let kept: String = db.query_row("SELECT outbound_error FROM assistant_cards WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "boom");
+        let index: i64 = db.query_row("SELECT count(*) FROM sqlite_schema WHERE name='idx_assistant_cards_open'", [], |r| r.get(0)).unwrap();
+        assert_eq!(index, 1);
+        assert!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0)).unwrap(), "foreign keys back on");
+        assert!(db.execute("INSERT INTO assistant_cards VALUES('c3','nope','x','open',1,1,NULL)", []).is_err(), "the CHECK still holds");
+        ensure(&db).unwrap(); // a second run changes nothing
+        let rows: i64 = db.query_row("SELECT count(*) FROM assistant_cards", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn a_fresh_database_takes_lesson_cards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name='assistant_cards'", [], |r| r.get(0)).unwrap();
+        assert!(sql.contains("'lesson'"));
+        let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, crate::storage::SCHEMA_VERSION);
+    }
+}

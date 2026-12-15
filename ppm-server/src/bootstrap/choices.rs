@@ -41,6 +41,7 @@ fn key(item: &Value) -> Option<(&str, &str)> {
         "next_message_suggestions" => ("ai", NEXT_MESSAGE_SUGGESTIONS),
         "next_step_fallback" => ("ai", NEXT_STEP_FALLBACK),
         "voice_replies" => ("voice_reply", "enabled"),
+        "learn_reflector" => ("learn", "reflector"),
         _ => return None,
     })
 }

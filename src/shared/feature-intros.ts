@@ -71,7 +71,7 @@ export interface FeatureIntro {
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
   | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies"
-  | "next_message_suggestions" | "next_step_fallback";
+  | "next_message_suggestions" | "next_step_fallback" | "learn_reflector";
 
 /**
  * Settings that matter little until voice messages are on: the new-features screen asks about
@@ -310,6 +310,19 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     tools: OPEN_FOR_USER_TOOLS,
     since: "2026-12",
     recommended: "on", // opens only what the user asked for, of the manager's own project, on the device they used
+  },
+  {
+    // ppm-rs only (ppm/154 phase B): TS has no Learning.
+    id: "learning-2026-12",
+    title: "PPM learns from rough runs",
+    body: "When a run goes badly (errors, a denied approval, you correcting it), PPM can review it once the chat is "
+      + "quiet and propose one lesson for next time: a card you Save to memory or rules, or mark Not useful. Nothi"
+      + "ng is kept without your Save. Each review is one Claude Haiku call on your account (about 2 cents), cappe"
+      + "d at $0.50 a day; the cap and the model are in Settings \u2192 Learning.",
+    tools: [],
+    setting: "learn_reflector",
+    since: "2026-12",
+    recommended: "off", // reviews spend a Haiku call each on the user's account, with nobody watching
   },
 ];
 

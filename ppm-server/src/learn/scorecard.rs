@@ -166,7 +166,7 @@ fn take_spec(db: &Connection, session: &str) -> rusqlite::Result<Option<(String,
 
 /// The scorecard switch (`learn.scorecard`, on unless set off).
 pub(crate) fn enabled(db: &Connection) -> bool {
-    crate::basic::settings_store::get(db, "learn").ok().flatten().is_none_or(|v| v["scorecard"] != false)
+    super::settings::read(db).scorecard
 }
 
 /// Stores one finished turn and answers the row as the browser gets it.

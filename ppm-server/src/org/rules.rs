@@ -1,5 +1,6 @@
 pub(crate) mod change_cards;
 pub(crate) mod guard;
+pub(crate) mod learned;
 pub(crate) mod own_rules;
 pub(crate) mod propose;
 pub(crate) mod review;
@@ -8,6 +9,8 @@ mod managed_file;
 pub(crate) mod merged;
 pub(super) mod sentinels;
 pub(super) mod diff;
+/// The hidden-character check the lesson lint shares (ppm/154).
+pub(crate) use diff::has_hidden_char;
 mod layer;
 mod subjects;
 use super::*;

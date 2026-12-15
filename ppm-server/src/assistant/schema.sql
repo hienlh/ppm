@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS assistant_notes (
 
 CREATE TABLE IF NOT EXISTS assistant_cards (
   id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('needs_decision','urgent','approval','question','done','failed','digest','rules_note','rules_change','budget')),
+  kind TEXT NOT NULL CHECK (kind IN ('needs_decision','urgent','approval','question','done','failed','digest','rules_note','rules_change','budget','lesson')),
   project_key TEXT,
   session_id TEXT,
   title TEXT NOT NULL,

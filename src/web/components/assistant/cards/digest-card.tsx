@@ -167,6 +167,12 @@ export function DigestCard({ card }: { card: AssistantCard }) {
         {projects.map((p, i) => <ProjectSection key={`${i}:${p.name}`} project={p} />)}
         {!!card.payload.journalSuggestions?.length && <JournalSuggestionsSection items={card.payload.journalSuggestions} />}
         {!!card.payload.voiceLearned?.length && <VoiceLearnedSection words={card.payload.voiceLearned} />}
+        {!!card.payload.learning?.waiting && (
+          <p className="text-sm text-text-secondary" data-digest-learning="">
+            <span className="font-medium text-text-primary">Learning:</span>{" "}
+            {card.payload.learning.waiting} lesson{card.payload.learning.waiting === 1 ? "" : "s"} waiting
+          </p>
+        )}
       </div>
     </CardShell>
   );

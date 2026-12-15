@@ -1,8 +1,9 @@
 /**
- * The Learning window (ppm/154 phase A: Runs). How chats have gone over the last 7 or 30 days, per
+ * The Learning window (ppm/154). Runs (phase A): how chats have gone over the last 7 or 30 days, per
  * project or all of them: the share of clean, rough and failed turns, corrections, the average cost
- * of a closed task, and the rough and failed turns themselves, each opening its chat. The scorecard
- * switch lives here too. A phone gets the same as a tab, in one column.
+ * of a closed task, and the rough and failed turns themselves, each opening its chat; the scorecard
+ * switch lives there too. Proposals, Learned and Settings (phase B): the lessons PPM proposed and
+ * kept (`learning-lessons.tsx`). A phone gets the same as a tab, in one column.
  */
 import { useCallback, useEffect, useState } from "react";
 import { Gauge } from "@/lib/icons";
@@ -13,8 +14,15 @@ import { openChatSession } from "@/lib/open-chat-session";
 import { toast } from "sonner";
 import { describeRunOutcome, describeTotals, type RunOutcome, type RunSummary } from "../../../shared/run-outcome";
 import { LEARNING_PROJECT_EVENT, learningProject } from "./open-learning";
+import { LearnedList, LearningSettings, lessonLists, ProposalsList, useLearnItems } from "./learning-lessons";
+
+const TABS = ["runs", "proposals", "learned", "settings"] as const;
+type Tab = (typeof TABS)[number];
+const TAB_LABEL: Record<Tab, string> = { runs: "Runs", proposals: "Proposals", learned: "Learned", settings: "Settings" };
 
 const DAYS = [7, 30] as const;
+/** Re-dispatched by `use-global-events` whenever a run is graded or corrected on the server. */
+const LEARN_CHANGED_EVENT = "learn:changed";
 
 function when(ms: number): string {
   const d = new Date(ms);
@@ -33,6 +41,9 @@ export function LearningApp({ mode }: { mode: "window" | "phone" }) {
   const [days, setDays] = useState<number>(7);
   const [data, setData] = useState<RunSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [tab, setTab] = useState<Tab>("runs");
+  const lessons = useLearnItems(project);
+  const { proposals, learned, removed } = lessonLists(lessons.view);
 
   const load = useCallback(() => {
     const q = new URLSearchParams({ days: String(days) });
@@ -47,7 +58,12 @@ export function LearningApp({ mode }: { mode: "window" | "phone" }) {
     const onProject = () => setProject(learningProject());
     window.addEventListener(LEARNING_PROJECT_EVENT, onProject);
     window.addEventListener("focus", load);
-    return () => { window.removeEventListener(LEARNING_PROJECT_EVENT, onProject); window.removeEventListener("focus", load); };
+    window.addEventListener(LEARN_CHANGED_EVENT, load);
+    return () => {
+      window.removeEventListener(LEARNING_PROJECT_EVENT, onProject);
+      window.removeEventListener("focus", load);
+      window.removeEventListener(LEARN_CHANGED_EVENT, load);
+    };
   }, [load]);
 
   const setScorecard = (on: boolean) => {
@@ -65,6 +81,25 @@ export function LearningApp({ mode }: { mode: "window" | "phone" }) {
 
   return (
     <div data-learning-app={mode} className="flex h-full min-h-0 flex-col bg-background text-foreground">
+      <div role="tablist" aria-label="Learning" className="flex gap-1 border-b border-border px-3 pt-2">
+        {TABS.map((t) => (
+          <button
+            key={t}
+            type="button"
+            role="tab"
+            aria-selected={tab === t}
+            data-testid={"learning-tab-" + t}
+            onClick={() => setTab(t)}
+            className={cn(
+              "-mb-px border-b-2 px-2 pb-1.5 text-xs transition-colors max-md:min-h-10 max-md:px-3",
+              tab === t ? "border-primary text-text-primary" : "border-transparent text-text-secondary hover:text-text-primary",
+            )}
+          >
+            {TAB_LABEL[t]}
+            {t === "proposals" && proposals.length > 0 && <span className="ml-1 rounded-full bg-primary/15 px-1.5 text-[10.5px] text-primary">{proposals.length}</span>}
+          </button>
+        ))}
+      </div>
       <div className={cn("flex flex-wrap items-center gap-2 px-3 pb-2 pt-3", phone && "gap-2.5")}>
         <select
           aria-label="Project"
@@ -76,16 +111,27 @@ export function LearningApp({ mode }: { mode: "window" | "phone" }) {
           <option value="">All projects</option>
           {projects.map((p) => <option key={p} value={p}>{p}</option>)}
         </select>
-        {DAYS.map((d) => (
+        {tab === "runs" && DAYS.map((d) => (
           <button key={d} type="button" className={chip(days === d)} aria-pressed={days === d} onClick={() => setDays(d)}>
             {d} days
           </button>
         ))}
-        <label className="ml-auto flex items-center gap-2 text-xs text-text-secondary max-md:w-full max-md:justify-between">
+        {tab === "runs" && <label className="ml-auto flex items-center gap-2 text-xs text-text-secondary max-md:w-full max-md:justify-between">
           Grade each run
           <Switch checked={data?.enabled ?? true} onCheckedChange={setScorecard} aria-label="Grade each run" data-testid="learning-scorecard-switch" />
-        </label>
+        </label>}
       </div>
+
+      {tab !== "runs" && (
+        <div className="min-h-0 flex-1 overflow-y-auto border-t border-border" aria-label={TAB_LABEL[tab]}>
+          {!lessons.view && !lessons.error && <p className="p-6 text-center text-xs text-text-3">Loading…</p>}
+          {lessons.error && <p className="p-6 text-center text-xs text-error-ink">{lessons.error}</p>}
+          {lessons.view && tab === "proposals" && <ProposalsList items={proposals} load={lessons.load} showProject={!project} phone={phone} />}
+          {lessons.view && tab === "learned" && <LearnedList items={learned} removed={removed} load={lessons.load} showProject={!project} phone={phone} />}
+          {lessons.view && tab === "settings" && <LearningSettings view={lessons.view} load={lessons.load} />}
+        </div>
+      )}
+      {tab === "runs" && <>
 
       {t && (
         <div data-testid="learning-totals" className="flex flex-wrap gap-x-3 gap-y-0.5 px-3 pb-2 text-[11.5px] text-text-2">
@@ -133,6 +179,7 @@ export function LearningApp({ mode }: { mode: "window" | "phone" }) {
           </button>
         ))}
       </div>
+      </>}
     </div>
   );
 }

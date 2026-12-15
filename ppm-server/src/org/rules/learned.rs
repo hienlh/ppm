@@ -1,0 +1,141 @@
+//! A lesson PPM learned, kept as a rules line (ppm/154 phase B): never in force when saved. The line is appended to
+//! the layer as a held change with a `rules_change` card (reason `approval_required`), exactly as an agent's starting
+//! rules wait when approval is required (`own_rules.rs`), and it takes effect only when the person approves that card.
+//! Whether it did is read back from the layer itself, so every way of deciding (PPM, Telegram, the manager rules
+//! dialog, an edit) is seen without hooks in each.
+use super::*;
+use crate::assistant::card_store;
+
+/// Where a held line stands.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// Still waiting on its card.
+    Waiting,
+    /// Approved: the line is in the layer's rules.
+    InForce,
+    /// Declined, or the rules were changed some other way: the line is not in force.
+    Gone,
+}
+
+pub(crate) const LEARNED_NOTE: &str = "A lesson PPM learned from a rough run, saved by the user from its card.";
+
+/// Holds `line` for `kind` (`self` or `project`) `id`. Answers the change's hash; an `Err` is the reason it was not
+/// held, for the person (another change already waits on this layer, the layer would grow past its limit).
+pub(crate) async fn hold_line(s: &Server, kind: &'static str, id: &str, line: &str) -> Result<String, String> {
+    let (id, line) = (id.to_owned(), line.trim().to_owned());
+    let _guard = if kind == "project" { Some(s.rules_guard.lock(&id).await) } else { None };
+    let stored = api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cur = propose::read_stored(&tx, kind, &id)?.unwrap_or_default();
+        if cur.pending_hash.is_some() {
+            return Ok(Err("Another change to these rules is waiting for approval. Decide that one first.".to_owned()));
+        }
+        let base = cur.accepted.clone().or_else(|| cur.approved.clone()).unwrap_or_default();
+        let next = if base.trim().is_empty() { format!("- {line}\n") } else { format!("{}\n- {line}\n", base.trim_end()) };
+        if let Err(Failure(status, message)) = write::check_limits(&tx, kind, &id, &next, &base) {
+            if status.is_client_error() {
+                return Ok(Err(message));
+            }
+            return Err(Failure(status, message));
+        }
+        let now = jiff::Timestamp::now().as_millisecond();
+        let hash = propose::proposal_hash(kind, &id, &base, &next);
+        let held = guard::StoredRules { proposed: Some(next.clone()), pending_hash: Some(hash.clone()), ..cur };
+        propose::write_layer_tx(&tx, kind, &id, &held, "ai_proposed", "ppm", &next, now)?;
+        let project_key: Option<String> = match kind {
+            "project" => Some(id.clone()),
+            _ => tx.query_row("SELECT project_key FROM org_members WHERE session_id=?", [&id], |r| r.get(0)).optional()?,
+        };
+        let project_name = match &project_key {
+            Some(key) => Some(crate::org::project_name_for_key(&tx, key)?),
+            None => None,
+        };
+        let label = layer::label(&tx, kind, &id)?;
+        let diff_lines = diff::held_change_lines(&base, &next);
+        let mut payload = guard::held_change_payload(diff_lines.as_deref());
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("rulesHash".into(), json!(hash));
+            obj.insert("rulesReason".into(), json!("approval_required"));
+            obj.insert("rulesScope".into(), json!({"kind": kind, "id": id}));
+            if let Some(name) = &project_name {
+                obj.insert("projectName".into(), json!(name));
+            }
+        }
+        let title = format!("PPM learned a rule for {}", guard::clean_card_body(&label, 80));
+        let body = format!("Approve to add it to these rules; until then it is not in force. {LEARNED_NOTE}");
+        let card = guard::insert_card_in(&tx, "rules_change", "open", project_key.as_deref(), None, &title, &body, &payload, now)?;
+        tx.commit()?;
+        Ok(Ok((hash, card)))
+    })
+    .await
+    .map_err(|e| e.1)??;
+    let (hash, card) = stored;
+    if let Some(card) = card {
+        card_store::announce(s, &card, true, "created").await;
+    }
+    Ok(hash)
+}
+
+/// Where the line held under `hash` stands now.
+pub(crate) fn held_state(db: &Connection, kind: &str, id: &str, hash: &str, line: &str) -> Result<Held, Failure> {
+    let cur = propose::read_stored(db, kind, id)?.unwrap_or_default();
+    if cur.pending_hash.as_deref() == Some(hash) {
+        return Ok(Held::Waiting);
+    }
+    let text = cur.accepted.or(cur.approved).unwrap_or_default();
+    let wanted = format!("- {}", line.trim());
+    Ok(if text.lines().any(|l| l.trim() == wanted) { Held::InForce } else { Held::Gone })
+}
+
+/// Takes an adopted line out again (Learning → Remove): an edit by the user, recorded in the layer's history.
+pub(crate) async fn remove_line(s: &Server, kind: &'static str, id: &str, line: &str) -> Result<bool, String> {
+    let (id, wanted) = (id.to_owned(), format!("- {}", line.trim()));
+    let _guard = if kind == "project" { Some(s.rules_guard.lock(&id).await) } else { None };
+    api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cur = propose::read_stored(&tx, kind, &id)?.unwrap_or_default();
+        let text = cur.accepted.clone().or_else(|| cur.approved.clone()).unwrap_or_default();
+        if !text.lines().any(|l| l.trim() == wanted) {
+            return Ok(false);
+        }
+        let next: String = text.lines().filter(|l| l.trim() != wanted).map(|l| format!("{l}\n")).collect();
+        let now = jiff::Timestamp::now().as_millisecond();
+        let written = guard::StoredRules { approved: Some(next.clone()), accepted: Some(next.clone()), approved_at: Some(now), ..cur };
+        propose::write_layer_tx(&tx, kind, &id, &written, "user_edit", "user", &next, now)?;
+        tx.commit()?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_held_line_is_out_of_force_until_approved_and_then_found_in_the_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let db = crate::storage::open(tmp.path()).unwrap();
+        db.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,updated_at) VALUES('self','a1','- Be brief\n','- Be brief\n',1)", []).unwrap();
+        let hash = hold_line(&s, "self", "a1", "Take the lock before cargo.").await.unwrap();
+        assert_eq!(held_state(&db, "self", "a1", &hash, "Take the lock before cargo.").unwrap(), Held::Waiting);
+        let accepted: String = db.query_row("SELECT accepted FROM org_rules WHERE scope_id='a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(accepted, "- Be brief\n", "nothing in force while it waits");
+        let card: String = db
+            .query_row("SELECT json_extract(payload_json,'$.rulesReason') FROM assistant_cards WHERE kind='rules_change' AND json_extract(payload_json,'$.rulesHash')=?1", [&hash], |r| r.get(0))
+            .unwrap();
+        assert_eq!(card, "approval_required");
+        assert!(hold_line(&s, "self", "a1", "Another.").await.unwrap_err().contains("waiting"), "one held change per layer");
+        // Approved (as `write::apply` writes it): the line is in force; removed again by the person: gone.
+        let proposed: String = db.query_row("SELECT proposed FROM org_rules WHERE scope_id='a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(proposed, "- Be brief\n- Take the lock before cargo.\n");
+        db.execute("UPDATE org_rules SET approved=proposed, accepted=proposed, proposed=NULL, pending_hash=NULL WHERE scope_id='a1'", []).unwrap();
+        assert_eq!(held_state(&db, "self", "a1", &hash, "Take the lock before cargo.").unwrap(), Held::InForce);
+        assert!(remove_line(&s, "self", "a1", "Take the lock before cargo.").await.unwrap());
+        assert_eq!(held_state(&db, "self", "a1", &hash, "Take the lock before cargo.").unwrap(), Held::Gone);
+        let accepted: String = db.query_row("SELECT accepted FROM org_rules WHERE scope_id='a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(accepted, "- Be brief\n");
+    }
+}

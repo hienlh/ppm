@@ -1,0 +1,185 @@
+/**
+ * The Learning window's lesson tabs (ppm/154 phase B): Proposals (what waits on the person: a
+ * lesson to Save or mark Not useful, a blocked one to Dismiss, one saved to rules waiting for that
+ * change's approval) and Learned (lessons in force, with Lock and Remove; removed ones with
+ * Restore). The settings for the reviewer sit under them.
+ */
+import { useCallback, useEffect, useState } from "react";
+import { Lightbulb, Lock, ShieldAlert } from "@/lib/icons";
+import { cn } from "@/lib/utils";
+import { Switch } from "@/components/ui/switch";
+import { toast } from "sonner";
+import { api } from "@/lib/api-client";
+import { fetchLearnItems, lockLesson, rejectLesson, restoreLesson, retireLesson, saveLesson } from "@/lib/learn-api";
+import { isHeld, LESSON_TARGET_LABEL, splitItems, type LearnItem, type LearnItemsView, type LessonTarget } from "../../../shared/learn-items";
+
+const LEARN_CHANGED_EVENT = "learn:changed";
+
+const BUTTON = "rounded border border-border px-2 py-0.5 text-xs text-text-secondary hover:bg-panel-2 disabled:opacity-50 max-md:min-h-9 max-md:px-3";
+const PRIMARY = "rounded border border-primary bg-primary/10 px-2 py-0.5 text-xs text-text-primary hover:bg-primary/20 disabled:opacity-50 max-md:min-h-9 max-md:px-3";
+
+export function useLearnItems(project: string | null) {
+  const [view, setView] = useState<LearnItemsView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => {
+    fetchLearnItems(project)
+      .then((v) => { setView(v); setError(null); })
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : "Could not load the lessons."));
+  }, [project]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    window.addEventListener(LEARN_CHANGED_EVENT, load);
+    window.addEventListener("focus", load);
+    return () => {
+      window.removeEventListener(LEARN_CHANGED_EVENT, load);
+      window.removeEventListener("focus", load);
+    };
+  }, [load]);
+  return { view, error, load };
+}
+
+function useAct(load: () => void) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const act = (id: string, call: () => Promise<unknown>) => {
+    setBusy(id);
+    call()
+      .then(load)
+      .catch((e: unknown) => toast.error(e instanceof Error ? e.message : "That did not work."))
+      .finally(() => setBusy(null));
+  };
+  return { busy, act };
+}
+
+function LessonText({ item, showProject }: { item: LearnItem; showProject: boolean }) {
+  return (
+    <span className="min-w-0 flex-1">
+      <span className="block text-[13px] text-text-primary" data-lesson-text="">{item.lesson ?? "(text forgotten)"}</span>
+      <span className="block text-xs text-text-secondary">When: {item.cue ?? "—"}</span>
+      {item.evidence && <span className="block text-xs text-text-3">Evidence: {item.evidence}</span>}
+      {showProject && <span className="block text-[11px] text-text-3">{item.project}</span>}
+    </span>
+  );
+}
+
+export function ProposalsList({ items, load, showProject, phone }: { items: LearnItem[]; load: () => void; showProject: boolean; phone: boolean }) {
+  const { busy, act } = useAct(load);
+  const [targets, setTargets] = useState<Record<string, LessonTarget>>({});
+  if (!items.length) {
+    return (
+      <div className="flex flex-col items-center gap-2 p-10 text-center text-xs text-text-3">
+        <Lightbulb className="size-8 opacity-50" />
+        No lessons waiting. With Learn from rough runs on, PPM proposes one after a run goes badly.
+      </div>
+    );
+  }
+  return (
+    <>
+      {items.map((it) => {
+        const held = isHeld(it);
+        const blocked = it.status === "blocked";
+        const target = targets[it.id] ?? it.target;
+        return (
+          <div key={it.id} data-testid="learning-proposal" data-status={held ? "held" : it.status} className={cn("flex flex-col gap-1.5 border-b border-border-soft px-3 py-2.5", phone && "py-3")}>
+            <div className="flex items-start gap-2">
+              {blocked ? <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-error" /> : <Lightbulb className="mt-0.5 size-3.5 shrink-0 text-warning" />}
+              <LessonText item={it} showProject={showProject} />
+            </div>
+            {blocked && <p className="pl-6 text-xs text-error">Blocked: {(it.lint ?? []).map((h) => h.reason).join("; ")}</p>}
+            {held && <p className="pl-6 text-xs text-text-3">Saved to {LESSON_TARGET_LABEL[it.target].toLowerCase()}: waiting for you to approve the rules change.</p>}
+            {!held && (
+              <div className="flex flex-wrap items-center gap-1.5 pl-6">
+                {!blocked && (
+                  <>
+                    <select
+                      aria-label="Keep it in"
+                      value={target}
+                      onChange={(e) => setTargets((t) => ({ ...t, [it.id]: e.target.value as LessonTarget }))}
+                      className="h-6 rounded border border-border bg-background px-1 text-xs max-md:h-9"
+                    >
+                      {Array.from(new Set<LessonTarget>(["memory", it.target])).map((t) => <option key={t} value={t}>{LESSON_TARGET_LABEL[t]}</option>)}
+                    </select>
+                    <button type="button" className={PRIMARY} disabled={busy === it.id} onClick={() => act(it.id, () => saveLesson(it.id, target))}>Save</button>
+                  </>
+                )}
+                <button type="button" className={BUTTON} disabled={busy === it.id} onClick={() => act(it.id, () => rejectLesson(it.id))}>
+                  {blocked ? "Dismiss" : "Not useful"}
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+export function LearnedList({ items, removed, load, showProject, phone }: { items: LearnItem[]; removed: LearnItem[]; load: () => void; showProject: boolean; phone: boolean }) {
+  const { busy, act } = useAct(load);
+  if (!items.length && !removed.length) {
+    return <p className="p-10 text-center text-xs text-text-3">Nothing learned yet. A lesson you Save shows here, with Remove.</p>;
+  }
+  const row = (it: LearnItem, inForce: boolean) => (
+    <div key={it.id} data-testid={inForce ? "learning-learned" : "learning-removed"} className={cn("flex items-start gap-2 border-b border-border-soft px-3 py-2.5", !inForce && "opacity-70", phone && "py-3")}>
+      <span className="mt-0.5 shrink-0 rounded-full bg-panel-2 px-1.5 py-0.5 text-[10.5px] text-text-secondary">{LESSON_TARGET_LABEL[it.target]}</span>
+      <LessonText item={it} showProject={showProject} />
+      <span className="flex shrink-0 flex-col items-end gap-1.5">
+        {inForce ? (
+          <>
+            <label className="flex items-center gap-1 text-[11px] text-text-3" title="A locked lesson is never retired">
+              <Lock className="size-3" />Lock
+              <Switch checked={it.locked} disabled={busy === it.id} onCheckedChange={(on) => act(it.id, () => lockLesson(it.id, on))} aria-label="Lock" />
+            </label>
+            <button type="button" className={BUTTON} disabled={busy === it.id || it.locked} onClick={() => act(it.id, () => retireLesson(it.id))}>Remove</button>
+          </>
+        ) : (
+          <button type="button" className={BUTTON} disabled={busy === it.id || !it.lesson} onClick={() => act(it.id, () => restoreLesson(it.id))}>Restore</button>
+        )}
+      </span>
+    </div>
+  );
+  return (
+    <>
+      {items.map((it) => row(it, true))}
+      {removed.length > 0 && <h3 className="px-3 pb-1 pt-3 text-[10.5px] font-semibold uppercase tracking-wider text-text-3">Removed · {removed.length}</h3>}
+      {removed.map((it) => row(it, false))}
+    </>
+  );
+}
+
+export function LearningSettings({ view, load }: { view: LearnItemsView; load: () => void }) {
+  const [cap, setCap] = useState(String(view.settings.daily_usd));
+  useEffect(() => setCap(String(view.settings.daily_usd)), [view.settings.daily_usd]);
+  const put = (body: Record<string, unknown>) =>
+    api.put("/api/settings/learn", body).then(load).catch((e: unknown) => toast.error(e instanceof Error ? e.message : "Could not save the setting."));
+  return (
+    <div className="flex flex-col gap-3 p-3 text-xs text-text-secondary" data-testid="learning-settings">
+      <label className="flex items-center justify-between gap-3">
+        <span>
+          <span className="block text-[13px] text-text-primary">Learn from rough runs</span>
+          Once a chat is quiet after a run went badly, one Claude Haiku call proposes a lesson. Nothing is kept until you Save it.
+        </span>
+        <Switch checked={view.settings.reflector} onCheckedChange={(on) => void put({ reflector: on })} aria-label="Learn from rough runs" data-testid="learning-reflector-switch" />
+      </label>
+      <label className="flex items-center justify-between gap-3">
+        <span className="text-[13px] text-text-primary">Daily cap (USD)</span>
+        <input
+          aria-label="Daily cap"
+          inputMode="decimal"
+          value={cap}
+          onChange={(e) => setCap(e.target.value)}
+          onBlur={() => { const n = Number(cap); if (Number.isFinite(n) && n !== view.settings.daily_usd) void put({ daily_usd: n }); }}
+          className="h-7 w-20 rounded border border-border bg-background px-1.5 text-right max-md:h-10"
+        />
+      </label>
+      <p data-testid="learning-spend">
+        Today: ${view.spend.usd.toFixed(2)} of ${view.spend.capUsd.toFixed(2)}, {view.spend.calls} of {view.spend.maxCalls} reviews. Model: {view.settings.model}.
+      </p>
+    </div>
+  );
+}
+
+export function lessonLists(view: LearnItemsView | null) {
+  const items = view?.items ?? [];
+  const { proposals, learned } = splitItems(items);
+  return { proposals, learned, removed: items.filter((i) => i.status === "retired") };
+}
