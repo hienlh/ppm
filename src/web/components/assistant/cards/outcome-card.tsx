@@ -5,30 +5,41 @@ import { ReportActions } from "./report-actions";
  * messages. The morning digest has its own card (`digest-card.tsx`).
  */
 import { useCardWindow } from "./card-window-context";
-import { CircleCheckIcon, ExternalLink, Pause, X, XCircle } from "@/lib/icons";
+import { CircleCheckIcon, Clock, ExternalLink, Pause, TriangleAlert, X, XCircle } from "@/lib/icons";
 import { CardImages } from "./card-images";
 import { CardFiles } from "./card-files";
 import { dismissAssistantCard } from "@/lib/assistant-cards-api";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
-import { CardButton, CardShell, CardText } from "./card-shell";
+import { CardButton, CardShell, CardText, type CardLook } from "./card-shell";
 import { openCardManagerChat, useCardAction } from "./use-card-action";
 import { CardTaskChanges } from "./card-task-items";
 import { isAiPairPause } from "@/lib/card-handed-to";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
 
+/** The pill: an Overnight report follows how the night went, not the card's kind ("0 of 1 done" is not Done). */
+function outcomeLook(card: AssistantCard): CardLook {
+  if (card.kind === "failed") return { label: "Failed", Icon: XCircle, tone: "fail" };
+  switch (card.payload.overnight?.outcome) {
+    case "waiting": return { label: "Waiting for you", Icon: Clock, tone: "need" };
+    case "partly": return { label: "Partly done", Icon: TriangleAlert, tone: "info" };
+    case "not_done": return { label: "Not done", Icon: TriangleAlert, tone: "fail" };
+    default: return { label: "Done", Icon: CircleCheckIcon, tone: "ok" };
+  }
+}
+
 export function OutcomeCard({ card, onCard }: Props) {
   const windowCard = useCardWindow();
-  const failed = card.kind === "failed";
+  const overnight = !!card.payload.overnight;
   return (
     <CardShell
       card={card}
-      look={failed ? { label: "Failed", Icon: XCircle, tone: "fail" } : { label: "Done", Icon: CircleCheckIcon, tone: "ok" }}
-      actions={!windowCard && (
-        <CardButton title="Open manager chat" onClick={() => openCardManagerChat(card)} disabled={!card.sessionId}>
+      look={outcomeLook(card)}
+      actions={!windowCard && card.sessionId ? (
+        <CardButton title="Open manager chat" onClick={() => openCardManagerChat(card)}>
           <ExternalLink className="size-3.5" />Open chat
         </CardButton>
-      )}
+      ) : undefined}
       secondary={<ReportActions card={card} onCard={onCard} />}
     >
       {!windowCard && <h4 className="text-[15px] font-semibold leading-snug text-text-primary" data-card-title="">{card.title}</h4>}
@@ -40,7 +51,9 @@ export function OutcomeCard({ card, onCard }: Props) {
       <CardFiles files={card.payload.files} />
       {card.payload.taskChanges && <CardTaskChanges changes={card.payload.taskChanges} />}
       {!!card.payload.taskChangesMore && <p className="text-xs text-text-subtle">…and {card.payload.taskChangesMore} more: see each task's History in PPM.</p>}
-      {card.payload.detected && <p className="text-xs text-text-subtle">Seen by PPM: the manager chat has not reported on it.</p>}
+      {overnight
+        ? <p className="text-xs text-text-subtle">Written by PPM Overnight.</p>
+        : card.payload.detected && <p className="text-xs text-text-subtle">Seen by PPM: the manager chat has not reported on it.</p>}
     </CardShell>
   );
 }

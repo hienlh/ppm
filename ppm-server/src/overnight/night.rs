@@ -892,7 +892,9 @@ pub(crate) async fn finish(s: &Server, night: &Night, state: &'static str, reaso
     .unwrap_or_default();
     let (title, body) = report(&n, &items, &events.0, &events.1, events.2.len(), reason);
     let level = n.autonomy;
-    if let Ok(id) = new_card(s, &n.project, "done", title, body, card_payload(&n, level, json!({"report": true}))).await {
+    let mut payload = card_payload(&n, level, json!({"report": true}));
+    payload["overnight"]["outcome"] = json!(report_outcome(&items, &events.0));
+    if let Ok(id) = new_card(s, &n.project, "done", title, body, payload).await {
         let nid = n.id.clone();
         let _ = api::db(s.clone(), move |db| Ok(store::set_night_field(db, &nid, "report_card", &id)?)).await;
     }
@@ -903,6 +905,20 @@ pub(crate) async fn finish(s: &Server, night: &Night, state: &'static str, reaso
 }
 
 /// The morning report: what waits for the user first, then each item, then what was done outside the worktrees.
+/// What the morning card's pill says (review M3): a night is *done* only when every item is done and nothing waits.
+pub(crate) fn report_outcome(items: &[Item], waiting: &[Value]) -> &'static str {
+    let done = items.iter().filter(|i| i.state == "done").count();
+    if !waiting.is_empty() || items.iter().any(|i| i.state == "needs_you") {
+        "waiting"
+    } else if done == items.len() {
+        "done"
+    } else if done == 0 {
+        "not_done"
+    } else {
+        "partly"
+    }
+}
+
 pub(crate) fn report(n: &Night, items: &[Item], waiting: &[Value], outbound: &[Value], refused: usize, reason: &str) -> (String, String) {
     let level = n.autonomy;
     let done = items.iter().filter(|i| i.state == "done").count();
