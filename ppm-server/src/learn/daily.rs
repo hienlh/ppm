@@ -106,10 +106,21 @@ fn title(payload: &Value) -> String {
     }
 }
 
+/// The newest daily card still open, of any day: yesterday's is closed and carried over.
 fn open_card(db: &Connection) -> rusqlite::Result<Option<(String, String)>> {
     db.query_row(
         &format!("SELECT id, json_extract(payload_json,'$.daily.day') FROM assistant_cards WHERE {KIND_FILTER} AND status='open' ORDER BY created_at DESC LIMIT 1"),
         [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+/// The card of `day` in any status (one a day: answered, it is opened again rather than a second one made).
+fn card_of_day(db: &Connection, day: &str) -> rusqlite::Result<Option<(String, String)>> {
+    db.query_row(
+        &format!("SELECT id, status FROM assistant_cards WHERE {KIND_FILTER} AND json_extract(payload_json,'$.daily.day')=?1 ORDER BY created_at DESC LIMIT 1"),
+        [day],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .optional()
@@ -120,47 +131,66 @@ fn open_card(db: &Connection) -> rusqlite::Result<Option<(String, String)>> {
 pub(crate) async fn refresh(s: &Server) {
     let today = day();
     let done = api::db(s.clone(), move |db| {
-        let on = settings::read(db).daily_card;
+        // One writer at a time from the read to the write: refresh is called from several places at once, each on a
+        // connection of its own, and two reads of "no card yet" must not make two cards.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let on = settings::read(&tx).daily_card;
         let now = now_ms();
         let mut changed: Vec<(String, &'static str, bool)> = Vec::new();
-        let mut current = open_card(db)?;
         // Yesterday's card: closed, and what it still held is on today's.
-        if current.as_ref().is_some_and(|(_, d)| *d != today) {
-            let (id, _) = current.take().unwrap_or_default();
+        if let Some((id, _)) = open_card(&tx)?.filter(|(_, d)| *d != today) {
             let answer = json!({"by": "ppm", "channel": "ppm", "at": now, "note": "Carried to today's card"});
-            if let Ok(card_store::Moved { ok: true, waiting_moved, .. }) = card_store::cas(db, &id, "open", "answered", Some(&answer), now) {
+            if let card_store::Moved { ok: true, waiting_moved, .. } = card_store::cas_in(&tx, &id, "open", "answered", Some(&answer), now)? {
                 changed.push((id, "changed", waiting_moved));
             }
         }
-        let (payload, body, any) = content(db, &today)?;
+        let (payload, body, any) = content(&tx, &today)?;
         // What auto-save kept is shown with its Undo whatever the switch says (phase D4).
         let auto = payload["daily"]["autoSaved"].as_array().is_some_and(|a| !a.is_empty());
-        match (current, any && (on || auto)) {
-            (Some((id, _)), true) => {
-                db.execute(
-                    "UPDATE assistant_cards SET title=?2, body=?3, payload_json=?4, updated_at=?5 WHERE id=?1 AND status='open'",
+        let waits = payload["daily"]["waitingCount"].as_u64().unwrap_or(0) > 0;
+        match (card_of_day(&tx, &today)?, any && (on || auto)) {
+            (Some((id, status)), true) => {
+                // Answered earlier today and something new since: the same card again, open while anything waits.
+                let mut moved = false;
+                if status != "open" && waits {
+                    moved = card_store::cas_in(&tx, &id, &status, "open", None, now)?.ok;
+                }
+                tx.execute(
+                    "UPDATE assistant_cards SET title=?2, body=?3, payload_json=?4, updated_at=?5 WHERE id=?1",
                     params![id, title(&payload), body, payload.to_string(), now],
                 )?;
-                changed.push((id, "changed", false));
+                // Nothing waits (only what auto-save kept): an open card is closed, as with nothing at all.
+                if !waits && (status == "open" || moved) {
+                    let answer = json!({"by": "ppm", "channel": "ppm", "at": now, "note": "All reviewed"});
+                    moved = card_store::cas_in(&tx, &id, "open", "answered", Some(&answer), now)?.waiting_moved || moved;
+                }
+                changed.push((id, "changed", moved));
             }
-            (Some((id, _)), false) => {
-                let answer = json!({"by": "ppm", "channel": "ppm", "at": now, "note": "All reviewed"});
-                if let Ok(card_store::Moved { ok: true, waiting_moved, .. }) = card_store::cas(db, &id, "open", "answered", Some(&answer), now) {
-                    changed.push((id, "changed", waiting_moved));
+            (Some((id, status)), false) => {
+                if status == "open" {
+                    let answer = json!({"by": "ppm", "channel": "ppm", "at": now, "note": "All reviewed"});
+                    if let card_store::Moved { ok: true, waiting_moved, .. } = card_store::cas_in(&tx, &id, "open", "answered", Some(&answer), now)? {
+                        changed.push((id, "changed", waiting_moved));
+                    }
                 }
             }
             (None, true) => {
                 let id = card_store::insert(
-                    db,
+                    &tx,
                     &card_store::NewCardRow {
                         kind: "lesson", project_key: None, session_id: None, title: &title(&payload), body: &body, payload: &payload,
                         wake: "none", at: now,
                     },
                 )?;
+                if !waits {
+                    let answer = json!({"by": "ppm", "channel": "ppm", "at": now, "note": "All reviewed"});
+                    card_store::cas_in(&tx, &id, "open", "answered", Some(&answer), now)?;
+                }
                 changed.push((id, "created", true));
             }
             (None, false) => {}
         }
+        tx.commit()?;
         let mut out = Vec::new();
         for (id, change, moved) in changed {
             if let Some(card) = card_store::read(db, &id)? {
@@ -351,5 +381,36 @@ mod tests {
         assert_eq!((list[0].1.as_str(), list[1].1.as_str()), ("answered", "open"));
         assert_eq!(list[1].2["daily"]["day"], day());
         assert_eq!(list[1].2["daily"]["waiting"][0]["id"], a.as_str());
+    }
+
+    /// Refresh runs from several places at once, each on its own connection: still one card for the day.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refreshes_at_once_make_one_card() {
+        let (_tmp, s, db) = seed();
+        proposed(&db, "running cargo", "chat-1");
+        let runs: Vec<_> = (0..8).map(|_| tokio::spawn({ let s = s.clone(); async move { refresh(&s).await } })).collect();
+        for r in runs {
+            r.await.unwrap();
+        }
+        let list = daily_cards(&db);
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].1, "open");
+    }
+
+    /// A person answered today's card, then the reviewer proposed another lesson: the same card opens again.
+    #[tokio::test]
+    async fn an_answered_card_opens_again_for_a_new_lesson() {
+        let (_tmp, s, mut db) = seed();
+        let a = proposed(&db, "running cargo", "chat-1");
+        queue(&s, &items::get(&db, &a).unwrap().unwrap()).await;
+        let first = daily_cards(&db)[0].0.clone();
+        let answer = json!({"by": "person", "channel": "ppm", "at": 1});
+        assert!(card_store::cas(&mut db, &first, "open", "answered", Some(&answer), 2).unwrap().ok);
+        let b = proposed(&db, "pushing a branch", "chat-2");
+        queue(&s, &items::get(&db, &b).unwrap().unwrap()).await;
+        let list = daily_cards(&db);
+        assert_eq!(list.len(), 1, "no second card for the day: {list:?}");
+        assert_eq!((list[0].0.as_str(), list[0].1.as_str()), (first.as_str(), "open"));
+        assert_eq!(list[0].2["daily"]["waitingCount"], 2);
     }
 }
