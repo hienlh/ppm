@@ -1,8 +1,8 @@
 // End-to-end check of effect lines, retire cards and consolidation (ppm/154 phase C) in a real browser against a
 // scratch ppm-rs server. No provider is called: the scorecard rows and the lessons in force are seeded into the
 // scratch database, and the effects job is SQL only.
-//   1. A project rules lesson whose runs went worse after it (rough 10% → 35%, corrections 1 → 5: of the 21 runs since, the
-//      newest 20 count, which leaves out the oldest, rough and corrected), and a memory never
+//   1. A project rules lesson whose runs went worse after it (rough 10% → 40%, corrections 1 → 6: of the 21 runs since, the
+//      first 20 count), and a memory never
 //      read in 41 runs. Learning → Learned → Measure now: each gets its effect line, and two retire cards go out.
 //   2. In the PPM Assistant: the rules lesson's card → Remove takes the line out of the project's rules; the memory's
 //      card → Keep leaves it in force.
@@ -138,7 +138,7 @@ try {
   await waitFor("effect lines", async () => (await learning.locator('[data-effect-line][data-verdict="hurt"]').count()) === 1);
   const lines = await learning.locator("[data-effect-line]").allInnerTexts();
   const hurt = lines.find((l) => l.includes("probably hurt"));
-  assert.match(hurt ?? "", /^Since \w{3} \d+ · 21 runs · rough 10% → 35% · corrections 1 → 5 · probably hurt$/, lines.join(" | "));
+  assert.match(hurt ?? "", /^Since \w{3} \d+ · 21 runs · rough 10% → 40% · corrections 1 → 6 · probably hurt$/, lines.join(" | "));
   assert.ok(lines.includes("41 runs · never used"), lines.join(" | "));
   assert.equal((await item("li-rules")).effect.verdict, "hurt");
   await shot(pg, "desktop-learned-effect-lines.png");
@@ -150,7 +150,7 @@ try {
   const rulesCard = asst.locator('[data-assistant-card="lesson"]').filter({ hasText: "This lesson may not be helping" }).first();
   const memCard = asst.locator('[data-assistant-card="lesson"]').filter({ hasText: "This lesson is never used" }).first();
   await rulesCard.scrollIntoViewIfNeeded();
-  assert.match(await rulesCard.innerText(), /21 runs · rough 10% → 35% · corrections 1 → 5 · probably hurt/);
+  assert.match(await rulesCard.innerText(), /21 runs · rough 10% → 40% · corrections 1 → 6 · probably hurt/);
   for (const b of ["Remove", "Keep", "Lock"]) assert.ok(await rulesCard.getByRole("button", { name: b }).isVisible(), b);
   await shot(asst, "desktop-retire-card.png");
   await rulesCard.getByRole("button", { name: "Remove" }).click();
