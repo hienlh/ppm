@@ -113,6 +113,9 @@ pub(crate) async fn call(s: Server, project: String, caller: String, args: Value
         Ok(subject) => subject,
         Err(message) => return Ok(text_result(&message, true)),
     };
+    if !model_change::provider_has_picks(&subject.provider_id) {
+        return Ok(text_result("PPM changes the model and effort of Claude and Codex chats only.", true));
+    }
     // The model must be one the chat's own provider offers; a chat never changes provider here.
     if let Some(model) = &model {
         if let Err(message) = model_change::check_model(&s, &subject.provider_id, &subject.project_name, model).await {
@@ -124,8 +127,6 @@ pub(crate) async fn call(s: Server, project: String, caller: String, args: Value
                 true,
             ));
         }
-    } else if !matches!(subject.provider_id.as_str(), "claude" | "codex") {
-        return Ok(text_result("Only Claude and Codex chats have an effort PPM can change.", true));
     }
     let result = model_change::change(&s, &subject, Picks { model: model.clone(), effort }).await?;
     let base = json!({

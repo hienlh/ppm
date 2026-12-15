@@ -81,7 +81,20 @@ pub(crate) async fn check_model(s: &Server, provider: &str, project: &str, model
                 ))
             }
         }
-        _ => Err("Only Claude and Codex chats have a model PPM can change.".into()),
+        "antigravity" | "cursor" => Err(NO_PICKS.into()),
+        _ => Err(NO_PICKS.into()),
+    }
+}
+
+const NO_PICKS: &str = "PPM changes the model and effort of Claude and Codex chats only.";
+
+/// Whether this provider's chats have a model and effort PPM can change. Names every provider, so a new one is a
+/// decision here and never silently one of the two.
+pub(crate) fn provider_has_picks(provider: &str) -> bool {
+    match provider {
+        "claude" | "codex" => true,
+        "antigravity" | "cursor" => false,
+        _ => false,
     }
 }
 
