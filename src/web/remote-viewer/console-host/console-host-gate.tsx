@@ -16,6 +16,7 @@ import type { Path, ReclaimOffer } from "../transport/sealed-channel-format";
 import { takeEnrolCode } from "./console-host-enrol-link";
 import { formatEnrollCode } from "../transport/enroll-code-format";
 import { ConsoleHostTailscaleLink } from "./console-host-tailscale-link";
+import { PASSKEY_FAILURE_TEXT, isPasskeyFailure, enrolmentSteps } from "./passkey-failure";
 
 const BYE_TEXT: Record<string, string> = {
   closed: "The connection closed.",
@@ -24,7 +25,7 @@ const BYE_TEXT: Record<string, string> = {
   off: "The console host was turned off at the machine.",
   "service-stopping": "The console host is restarting. Try again in a moment.",
   protocol: "The connection broke off. Try again.",
-  "auth-failed": "The machine did not accept that. Scan or enrol again.",
+  ...PASSKEY_FAILURE_TEXT,
   "locked-out": "Too many failed attempts on this path. It is locked for now; the other path still works.",
   busy: "The machine is busy with other connection attempts. Try again in a moment.",
   version: "This page is out of date. Reload the page.",
@@ -69,10 +70,9 @@ export function embeddingOrigin(): string {
   return location.origin;
 }
 
-/** Whether a device with no pin for this path is offered a scan beside enrolment. Not on the
- *  relay: a scan there without a relay passkey only adds a failed attempt toward its lockout. */
+/** A synced passkey can authenticate on a new browser with no locally stored pin. */
 export function offersScanWithoutPin(path: Path): boolean {
-  return path !== "relay";
+  return path === "direct" || path === "relay" || path === "tunnel";
 }
 
 function hostLabel(origin: string): string {
@@ -116,6 +116,7 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmingReclaim, setConfirmingReclaim] = useState(false);
+  const [showCode, setShowCode] = useState(false);
   const canReclaim = state === "closed" && !!onReclaim && offersReclaim(path, detail, reclaimOffer);
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -163,11 +164,9 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
         {state === "needs-enroll" && (() => {
           const enrol = (
             <div className="flex flex-col gap-2" key="enrol">
-              <Status icon={<KeyRound className="size-5" />} title={preferScan ? "First time on this device? Enrol it" : "Enrol this device"} />
+              <Status icon={<KeyRound className="size-5" />} title="Use a one-time code" />
               <p className="text-muted-foreground">
-                {path === "direct"
-                  ? "Enter the one-time code the installer showed at the machine, or run the console host's enroll-code command as an administrator."
-                  : "Enter a one-time code for Remote Desktop through PPM. Get one on a device already enrolled: Add a device in its Remote Desktop, then scan the QR code it shows with this device. Or ask the installer for one."}
+                {enrolmentSteps(path)}
               </p>
               <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
             </div>
@@ -176,7 +175,7 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
             <div className="flex flex-col gap-1" key="scan">
               {preferScan && <Status icon={<Fingerprint className="size-5" />} title="Scan your fingerprint to open Remote Desktop" />}
               <p className="text-muted-foreground" data-testid="console-host-embedder-enrolled">
-                {preferScan ? "If this device is already enrolled with this machine, scan." : "Already enrolled this device with this machine, in another tab or app? Scan instead."}
+                Have a Remote Desktop passkey in 1Password, iCloud or another manager? Use it here, even on a new device.
                 {" "}Opened inside <span className="font-medium text-foreground">{hostLabel(embeddingOrigin())}</span>.
               </p>
               <Button variant={preferScan ? "default" : "secondary"} className={cn(TEXT_BUTTON, "self-start")} disabled={busy} onClick={() => void run(onScan)} data-testid="console-host-scan-enrolled">
@@ -186,9 +185,8 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
           );
           // Inside PPM's frame the browser may keep no storage at all (third-party storage blocked),
           // so a device enrolled before arrives here every time: the scan comes first.
-          // On the relay there is no such frame: PPM's page keeps its storage, so no relay pin means
-          // no relay passkey, and a scan could only fail and count toward locking the relay.
-          const sections = !offersScanWithoutPin(path) ? [enrol] : preferScan ? [scan, enrol] : [enrol, scan];
+          // A synced credential works even when this browser has never stored a pin.
+          const sections = [scan, enrol];
           return (
             <div className="flex flex-col gap-3 [&>*+*]:border-t [&>*+*]:border-border [&>*+*]:pt-3">
               {sections}
@@ -198,6 +196,19 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
         {state === "closed" && (
           <>
             <Status icon={<MonitorX className="size-5" />} title={closedTitle(detail, reclaimOffer)} />
+            {isPasskeyFailure(detail) && (
+              <>
+                <Button className={cn(TEXT_BUTTON, "self-start")} onClick={() => setShowCode(true)} data-testid="console-host-use-code">
+                  <KeyRound className="size-3.5" /> Enrol this device
+                </Button>
+                {showCode && (
+                  <>
+                    <p className="text-muted-foreground" data-testid="console-host-code-steps">{enrolmentSteps(path)}</p>
+                    <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
+                  </>
+                )}
+              </>
+            )}
             {detail === "no-console-user" && reclaimOffer === "none" && path === "relay" && (
               <ol className="list-decimal space-y-1 pl-5 text-muted-foreground" data-testid="console-host-no-session-steps">
                 <li>Sign in to Windows: at the machine itself, or over Tailscale, where Remote Desktop shows the Windows sign-in screen.</li>

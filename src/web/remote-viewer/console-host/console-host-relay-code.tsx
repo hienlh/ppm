@@ -24,7 +24,7 @@ export type RelayCodeState =
   /** The relay: the machine asks for a fresh scan before it gives the code. */
   | { status: "scan" }
   | { status: "scanning" }
-  | { status: "ready"; code: string; expiresAt: number }
+  | { status: "ready"; code: string; path?: "direct" | "relay"; expiresAt: number }
   | { status: "error"; message: string };
 
 /** What the button and the dialog are called, in the strip, the menu and the dialog alike. */
@@ -46,6 +46,7 @@ export function relayCodeExpiry(expiresAt: number, now: number, locale?: string)
 }
 
 export interface ConsoleHostRelayCodeProps {
+  directOrigin?: string;
   state: RelayCodeState;
   onRetry: () => void;
   /** The relay's fresh scan before the code (`scan` state). */
@@ -58,11 +59,14 @@ export interface ConsoleHostRelayCodeProps {
 
 type Copied = { what: "code" | "link"; ok: boolean } | null;
 
-export function ConsoleHostRelayCode({ state, onRetry, onScan, onClose, ppmOrigin, compact }: ConsoleHostRelayCodeProps) {
+export function ConsoleHostRelayCode({ state, onRetry, onScan, onClose, ppmOrigin, directOrigin, compact }: ConsoleHostRelayCodeProps) {
   const [copied, setCopied] = useState<Copied>(null);
   if (state.status === "idle") return null;
   const code = state.status === "ready" ? displayRelayCode(state.code) : null;
-  const link = state.status === "ready" ? relayEnrolLink(ppmOrigin, state.code) : null;
+  const direct = state.status === "ready" && state.path === "direct";
+  const link = state.status === "ready" ? (direct && directOrigin
+    ? `${new URL(directOrigin).origin}/#code=${normalizeEnrollCode(state.code)}`
+    : direct ? null : relayEnrolLink(ppmOrigin, state.code)) : null;
   const copy = async (what: "code" | "link", text: string) => setCopied({ what, ok: await copyText(text) });
   return (
     <div
@@ -82,7 +86,8 @@ export function ConsoleHostRelayCode({ state, onRetry, onScan, onClose, ppmOrigi
         <div className="min-w-0 flex-1">
           <p className="font-medium">{ADD_DEVICE_LABEL}</p>
           <p className="mt-0.5 text-xs text-text-2">
-            A one-time code that lets another phone or computer into Remote Desktop through PPM. It needs no Tailscale.
+            {direct ? "For this Tailscale address only. The new device needs Tailscale signed in to your account."
+              : "For Remote Desktop through PPM only. This code does not work at the Tailscale address on port 8444."}
           </p>
         </div>
         <button type="button" onClick={onClose} aria-label="Close" className="flex size-6 shrink-0 items-center justify-center rounded text-text-3 hover:bg-panel-2 max-md:size-[22px]">
@@ -126,9 +131,9 @@ export function ConsoleHostRelayCode({ state, onRetry, onScan, onClose, ppmOrigi
               </div>
               <p className="text-center text-xs text-text-2">
                 Scan it with the new device&apos;s camera. It opens <span className="font-medium text-text">{displayHost(link)}</span> with the code filled in;
-                sign in to PPM there if asked, then enrol. Check that this is your PPM&apos;s address.
+                {direct ? "then choose Enrol and scan." : "sign in to PPM there if asked, then enrol."} Check that this is your machine&apos;s address.
               </p>
-              {needsTailscale(link) && (
+              {!direct && needsTailscale(link) && (
                 <p className="text-center text-xs text-amber-600 dark:text-amber-400" data-testid="console-host-add-device-tailnet-note">
                   This address only opens on a device with Tailscale. Without it, open PPM&apos;s public address and type the code.
                 </p>
@@ -136,7 +141,8 @@ export function ConsoleHostRelayCode({ state, onRetry, onScan, onClose, ppmOrigi
             </div>
           ) : (
             <p className="mt-3 text-xs text-text-2" data-testid="console-host-add-device-steps">
-              On the new device, open PPM, then Remote Desktop, and enter this code.
+              {direct ? "On the new device, open this same Tailscale address and enter this code."
+                : "On the new device, open PPM, then Remote Desktop through PPM, and enter this code."}
             </p>
           )}
           <p
