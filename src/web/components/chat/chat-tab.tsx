@@ -57,6 +57,7 @@ import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";
 import { useEscapeStopsTurn } from "@/lib/chat-escape-stop";
 import { UsageLimitBanner } from "./usage-limit-banner";
+import { sideQuestionDraft } from "@/lib/selection-quote";
 import { QueuedMessagesStack } from "./queued-messages-stack";
 import { SlashCommandPicker, type SlashItem } from "./slash-command-picker";
 import { FilePicker } from "./file-picker";
@@ -1353,6 +1354,14 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   slashItemsRef.current = slashItems;
 
   const sideQuestion = useSideQuestion(projectName, sessionId);
+  /** Ask on the side about a selected excerpt: a `/btw` draft, only into an empty box. */
+  const handleAskSide = useCallback((text: string) => {
+    if (composerDraftRef.current.text.trim()) {
+      toast.info("Send or clear your message first, then ask on the side");
+      return;
+    }
+    setRestore({ text: sideQuestionDraft(text), nonce: Date.now(), replace: true });
+  }, []);
 
   /**
    * Stable wrapper for MessageInput onSend — drops the prefill and delegates.
@@ -1685,6 +1694,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         onFork={!isStreaming ? handleFork : undefined}
         onEdit={!isStreaming ? handleEdit : undefined}
         onReply={sessionId && !draftLoading && !editForking ? handleReply : undefined}
+        onAskSide={sessionId && providerId === "claude" && !draftLoading && !editForking ? handleAskSide : undefined}
         editingMsgId={editFork?.ownMsgId}
         sessionId={sessionId ?? undefined}
         providerId={providerId}
