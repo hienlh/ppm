@@ -1,5 +1,6 @@
 use crate::api;
 pub(crate) mod cli;
+pub(crate) mod managed;
 use serde_json::{json, Value};
 
 /// Translate a validated PPM mode into the policy for a Codex thread (`permissionModeToCodex`).

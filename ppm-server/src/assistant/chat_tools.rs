@@ -25,6 +25,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+#[path = "chat_media.rs"]
+mod media;
+
 pub(crate) const CHAT_STOP: &str = "chat_stop";
 pub(crate) const CHAT_ORGANIZE: &str = "chat_organize";
 pub(crate) const CHAT_DELETE: &str = "chat_delete";
@@ -32,6 +35,7 @@ pub(crate) const CHAT_CHANGES: &str = "chat_changes";
 pub(crate) const CHAT_CHANGES_ANSWER: &str = "chat_changes_answer";
 
 pub(crate) const TOOLS: &[&str] = &[
+    "chat_send_media",
     CHAT_STOP,
     CHAT_ORGANIZE,
     CHAT_DELETE,
@@ -623,6 +627,7 @@ pub(crate) async fn call(
         route: route_call::caller(s.clone(), CHAT_ROUTES),
     };
     match name {
+        "chat_send_media" => media::send(&ctx, &args).await.map(|v| (v, None)),
         CHAT_STOP => chat_stop(&ctx, &args).await.map(|v| (v, None)),
         CHAT_ORGANIZE => chat_organize(&ctx, &args, clean_before_call).await.map(|v| (v, None)),
         CHAT_DELETE => chat_delete(&ctx, &args).await.map(|v| (v, None)),

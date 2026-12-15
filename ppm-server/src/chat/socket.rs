@@ -8484,7 +8484,7 @@ impl Turn {
         if !accepted && !self.accept(&msg, false).await? {return Ok(());}
         self.trace_message(&msg);
         let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
-        let initial_input = codex_turn_input(&msg, initial_ctx.as_deref());
+        let mut initial_input = codex_turn_input(&msg, initial_ctx.as_deref());
         self.preview.lock().unwrap().teardown_reason = None;
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         // TS `dailyGuardError`: a chat whose app-server the reference still holds (warm) checks its own account's daily
@@ -8534,10 +8534,23 @@ impl Turn {
         let fake_cli=test_cli_for(&self.cwd);
         #[cfg(not(test))]
         let fake_cli:Option<std::ffi::OsString>=None;
-        let mut rpc=match fake_cli {
-            Some(cli)=>crate::codex::Client::open_with_cli_env(&cli,&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
-            None=>crate::codex::Client::open_scoped_with_env(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
-        };
+        let selected_cli = match fake_cli { Some(cli) => cli, None => crate::codex::managed::resolve(&self.server).await? };
+        let mut rpc=crate::codex::Client::open_with_cli_env(&selected_cli,&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
+        if msg["mediaPaths"].as_array().is_some_and(|p| !p.is_empty()) {
+            let cfg = crate::codex::managed::settings(&self.server).await?;
+            if cfg["codex_media_enabled"] == false { return Err(io::Error::other("Audio/video attachments are disabled in Settings")); }
+            let schema = crate::codex::managed::audio_schema(&selected_cli, &self.server.home).await?;
+            let catalog = rpc.request("model/list", json!({})).await?;
+            let audio = schema && super::media::model_audio(&catalog, effective_codex_model.as_deref().unwrap_or(""));
+            let cap = cfg["codex_media_frame_cap"].as_u64().unwrap_or(40).clamp(1,120) as usize;
+            let media = super::media::inputs(&self.server.home, &msg["mediaPaths"], audio, cap).await?;
+            for item in media.iter().filter(|item|item["type"]=="text") {
+                if let Some(note) = item["text"].as_str().filter(|s|s.starts_with("[Media attachment:")) {
+                    self.emit(json!({"type":"status_update","phase":"media","message":note}));
+                }
+            }
+            initial_input.as_array_mut().expect("Codex input array").extend(media);
+        }
         if self.project!="__assistant__" {
             if let Err(refused)=super::codex_mcp_approval::plan_prompts(&mut rpc,&self.cwd,&mut params).await {
                 rpc.close().await;
@@ -8811,7 +8824,7 @@ impl Turn {
                             // A stop for a new mode is on its way (or sent): the message waits and opens the next turn, in the new mode,
                             // rather than being steered into a turn that is about to end in the old one.
                             if mode_state.stopping() { break; }
-                            if next["_extension"].is_string() || msg["_extension"].is_string() || next["permissionMode"].as_str().is_some_and(|m|m!=active_mode){
+                            if next["mediaPaths"].as_array().is_some_and(|p| !p.is_empty()) || next["_extension"].is_string() || msg["_extension"].is_string() || next["permissionMode"].as_str().is_some_and(|m|m!=active_mode){
                                 rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
                                 break;
                             }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { X, FileText, Image as ImageIcon, Loader2, TerminalSquare, ChevronDown } from "@/lib/icons";
 import { useImageOverlay } from "@/stores/image-overlay-store";
 import { collectGallery, GALLERY_ITEM_ATTR, GALLERY_ROOT_ATTR } from "@/lib/image-gallery";
-import { usePrefersCoarsePointer } from "@/components/os-explorer/use-coarse-long-press";
+import { ICON_CONTROL_SIZE, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import type { ChatAttachment } from "./message-input";
 
@@ -32,7 +32,6 @@ export function chipBodyAction(att: ChatAttachment): "expand" | "preview" | "non
 
 export function AttachmentChips({ attachments, onRemove, extra }: AttachmentChipsProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const coarse = usePrefersCoarsePointer();
 
   // Every preview URL this component has handed to the lightbox, mapped back to the
   // attachment it belongs to. Keyed by URL rather than tracking one "currently
@@ -82,25 +81,16 @@ export function AttachmentChips({ attachments, onRemove, extra }: AttachmentChip
 
   return (
     <div className="px-2 md:px-4 pt-2">
-      {/*
-        The row gap is the wrapped case of the target arithmetic below. A chip is
-        26-30px tall and its targets are 44, so each one reaches ~7-9px past the
-        chip on both sides — which is fine along a single row, where the spacing
-        was measured, and is not fine once the chips wrap: at `gap-1.5` two rows'
-        targets overlapped by about 8px, and a tap under one chip's X landed on
-        the preview of the chip below it. 20px clears the worst case (a chip with
-        no thumbnail, which is shortest and still carries a 44px remove target),
-        and only on a coarse pointer, where the targets exist at all.
-      */}
       <div
-        className={cn("flex flex-wrap gap-1.5", coarse && "gap-y-5")}
+        className="flex flex-wrap gap-1.5"
         {...{ [GALLERY_ROOT_ATTR]: "" }}
       >
         {attachments.map((att) => (
           <div
             key={att.id}
             className={cn(
-              "flex items-center gap-1.5 rounded-md border border-border bg-surface px-2 py-1 text-xs text-text-secondary max-w-48",
+              "flex items-center gap-1.5 rounded-md border border-border bg-surface px-2 text-xs text-text-secondary max-w-48",
+              TEXT_CONTROL_HEIGHT,
               chipBodyAction(att) !== "none" && "cursor-pointer hover:border-primary/50",
               expandedId === att.id && "border-primary/50 bg-surface-elevated",
             )}
@@ -121,23 +111,6 @@ export function AttachmentChips({ attachments, onRemove, extra }: AttachmentChip
               // The chip has to stay a `div` — it carries the remove button, and a button
               // inside a button is invalid — so this is the only focusable way in.
               //
-              // The visible thumbnail stays 20px and only the tap-registering area grows,
-              // through the same invisible `::before` the explorer toolbar uses — a chip
-              // that changed size on a phone would push the composer around.
-              //
-              // Vertical and horizontal are deliberately different. A symmetric `-inset-3`
-              // is 44x44, and was fine while it was the only grown target — but the remove
-              // button below now needs one too, and a chip row is horizontally dense by
-              // construction. Two targets each reaching 12px towards the other overlap, and
-              // an overlap means the tap goes to whichever paints last.
-              //
-              // So the full 44px goes on the axis a finger actually misses on — a list
-              // scrolls vertically — and horizontal takes what is left over. Measured in a
-              // browser at the real metrics, worst case being a one-character filename:
-              // thumbnail target 32x44, remove target 28x44, 7px clear between them and
-              // 12px to the next chip's thumbnail. That is within one row; the gap between
-              // wrapped rows is what keeps the vertical bleed from reaching the row below,
-              // and it is set on the container above.
               <button
                 type="button"
                 title={`Preview ${att.name}`}
@@ -146,7 +119,7 @@ export function AttachmentChips({ attachments, onRemove, extra }: AttachmentChip
                 className={cn(
                   "relative shrink-0 rounded",
                   "can-hover:hover:ring-2 can-hover:hover:ring-primary/60 transition-shadow",
-                  coarse && "before:absolute before:-inset-y-3 before:-inset-x-1.5 before:content-['']",
+                  ICON_CONTROL_SIZE,
                 )}
               >
                 <img
@@ -164,7 +137,8 @@ export function AttachmentChips({ attachments, onRemove, extra }: AttachmentChip
               <FileText className="size-3.5 shrink-0 text-text-subtle" />
             )}
 
-            <span className="truncate">{att.name}</span>
+            <span className="truncate" title={att.name}>{att.name}</span>
+            {/\.(mp3|wav|m4a|ogg|mp4|mov|webm)$/i.test(att.name) && <span className="shrink-0 text-[10px] text-text-subtle">{/\.(mp4|mov|webm)$/i.test(att.name) ? "Video" : "Audio"}</span>}
 
             {/* Expand indicator for text attachments */}
             {att.textContent && (
@@ -188,20 +162,12 @@ export function AttachmentChips({ attachments, onRemove, extra }: AttachmentChip
             ) : null}
 
             {/* Remove button */}
-            {/*
-              16x16 of ink, and until now 16x16 of target — the smallest thing a finger
-              was asked to hit anywhere in the composer, on the one control that throws
-              work away. Same treatment as the thumbnail above: 14px of vertical bleed
-              takes it to the full 44px, and 6px horizontal keeps it clear of both the
-              thumbnail to its left and the next chip's thumbnail to its right. 28x44
-              measured, not 44x44 — see the note above for why the width gives way.
-            */}
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onRemove(att.id); if (expandedId === att.id) setExpandedId(null); }}
               className={cn(
                 "relative shrink-0 rounded-sm p-0.5 hover:bg-border/50 transition-colors",
-                coarse && "before:absolute before:-inset-y-3.5 before:-inset-x-1.5 before:content-['']",
+                ICON_CONTROL_SIZE,
               )}
               aria-label={`Remove ${att.name}`}
             >

@@ -1,3 +1,4 @@
+import { ICON_CONTROL_SIZE, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { usePanelStore } from "@/stores/panel-store";
 import { useProjectStore } from "@/stores/project-store";
 import { useState, useRef, useCallback, useEffect, useId, memo, type KeyboardEvent, type DragEvent, type ClipboardEvent } from "react";
@@ -12,7 +13,7 @@ import { api } from "@/lib/api-client";
 import { discardChatUpload, uploadChatFile } from "@/lib/chat-upload-client";
 import { downscaleImage } from "@/lib/image-resize";
 import { INLINE_IMAGE_LIMITS } from "@/lib/image-resize-limits";
-import { randomId } from "@/lib/utils";
+import { cn, randomId } from "@/lib/utils";
 import { autoListenReady, voiceEngineInstalled } from "@/lib/voice-reply-client";
 import { ensureVoiceReplyListening, primeVoiceReplyAudio } from "@/lib/voice-reply-store";
 import { ownsGlobalShortcut } from "@/lib/owns-global-shortcut";
@@ -1388,7 +1389,7 @@ export const MessageInput = memo(function MessageInput({
           {showCancel ? (
             <button
               onClick={(e) => { e.stopPropagation(); onCancel?.(); }}
-              className="footer-fade-in flex size-9 items-center justify-center rounded-[11px] max-md:size-8 max-md:rounded-[10px] bg-error text-white shadow-[var(--shadow-float)] transition-[background-color,transform] duration-150 motion-safe:active:scale-[0.97] hover:bg-error/80"
+              className={cn(ICON_CONTROL_SIZE, "footer-fade-in flex items-center justify-center rounded-md bg-error text-white hover:bg-error/80")}
               aria-label="Stop response"
               title="Stop"
             >
@@ -1398,7 +1399,7 @@ export const MessageInput = memo(function MessageInput({
             <button
               onClick={(e) => { e.stopPropagation(); pendingSend ? setPendingSend(false) : handleSend(); }}
               disabled={disabled || !hasContent || !!turnChipsBlockedReason || voiceHolds}
-              className="flex size-9 items-center justify-center rounded-[11px] max-md:size-8 max-md:rounded-[10px] bg-primary text-primary-foreground shadow-[var(--shadow-float)] transition-[background-color,transform] duration-150 motion-safe:active:scale-[0.97] hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-30 disabled:shadow-none disabled:active:scale-100"
+              className={cn(ICON_CONTROL_SIZE, "flex items-center justify-center rounded-md bg-primary text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-30")}
               aria-label={pendingSend ? "Cancel queued send" : "Send message"}
               title="Send"
             >
@@ -1422,11 +1423,11 @@ function toastVoiceNotSendable(): void {
 
 /** The composer bar's square icon buttons: Attach and the mic. */
 const SQUARE_BUTTON =
-  "flex size-[34px] items-center justify-center rounded-[10px] text-text-3 transition-[background-color,color,transform] duration-150 motion-safe:active:scale-[0.97] can-hover:hover:bg-surface-hover can-hover:hover:text-text disabled:opacity-50 max-md:size-8";
+  ICON_CONTROL_SIZE + " flex items-center justify-center rounded-[10px] text-text-3 transition-[background-color,color,transform] duration-150 motion-safe:active:scale-[0.97] can-hover:hover:bg-surface-hover can-hover:hover:text-text disabled:opacity-50";
 
 /** A borderless chip of the composer bar: the mode and, while a turn runs, Queue. */
 const BAR_CHIP =
-  "inline-flex h-[30px] items-center gap-1.5 whitespace-nowrap rounded-full px-[9px] text-[11.5px] text-text-2 transition-[background-color,color,transform] duration-150 motion-safe:active:scale-[0.97] can-hover:hover:bg-surface-hover can-hover:hover:text-text @max-[420px]/chat:gap-1 @max-[420px]/chat:px-1.5 max-md:h-7 max-md:gap-1 max-md:px-1.5";
+  TEXT_CONTROL_HEIGHT + " inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-[9px] text-[11.5px] text-text-2 transition-[background-color,color,transform] duration-150 motion-safe:active:scale-[0.97] can-hover:hover:bg-surface-hover can-hover:hover:text-text @max-[420px]/chat:gap-1 @max-[420px]/chat:px-1.5 max-md:gap-1 max-md:px-1.5";
 
 /** The permission mode in one word ("Bypass"), its icon alone on a narrow chat. */
 function ModeChip({ mode, onClick }: { mode: string; onClick: () => void }) {

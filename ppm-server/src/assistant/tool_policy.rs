@@ -94,6 +94,7 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-assistant__project_update",
         "mcp__ppm-assistant__project_remove",
         // CHAT_TOOLS
+        "mcp__ppm-assistant__chat_send_media",
         "mcp__ppm-assistant__chat_stop",
         "mcp__ppm-assistant__chat_organize",
         "mcp__ppm-assistant__chat_delete",

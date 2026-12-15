@@ -326,6 +326,21 @@ fn apply_changes(
     let default_changed = changes.contains_key("default_provider");
     for (key, mut item) in changes {
         match key.as_str() {
+            "codex_cli_version" => {
+                if !item.as_str().is_some_and(crate::codex::managed::valid_pin) {
+                    return Err(api::bad("codex_cli_version must be a version >= 0.177.4 or path"));
+                }
+            }
+            "codex_media_enabled" => {
+                if !item.is_boolean() {
+                    return Err(api::bad("codex_media_enabled must be a boolean"));
+                }
+            }
+            "codex_media_frame_cap" => {
+                if !item.as_u64().is_some_and(|n| (1..=120).contains(&n)) {
+                    return Err(api::bad("codex_media_frame_cap must be an integer from 1 to 120"));
+                }
+            }
             "providers" => {
                 let providers = item
                     .as_object_mut()
@@ -615,6 +630,19 @@ fn config_for_prepare(db: &mut rusqlite::Connection) -> Result<Value, api::Failu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_media_settings_reject_invalid_limits_and_unpinned_channels() {
+        let mut value = json!({});
+        let patch = json!({"codex_cli_version":"0.177.4","codex_media_enabled":true,"codex_media_frame_cap":40});
+        super::apply_changes(&mut value, patch.as_object().unwrap().clone()).unwrap();
+        assert_eq!(value, patch);
+        for bad in [json!({"codex_cli_version":"latest"}), json!({"codex_media_enabled":"yes"}),
+            json!({"codex_media_frame_cap":0}), json!({"codex_media_frame_cap":121}), json!({"codex_media_frame_cap":1.5})] {
+            assert!(super::apply_changes(&mut value.clone(), bad.as_object().unwrap().clone()).is_err());
+        }
+        super::apply_changes(&mut value, json!({"codex_cli_version":"path"}).as_object().unwrap().clone()).unwrap();
+        assert_eq!(value["codex_cli_version"], "path");
+    }
     /// The pair-limit maps are stored whole: a number is added or changed, `null` drops it, a bad one refuses the save.
     #[test]
     fn session_collab_pair_limits_are_checked_and_stored_whole() {
