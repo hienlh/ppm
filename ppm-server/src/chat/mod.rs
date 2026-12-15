@@ -17,6 +17,7 @@ pub mod prepare;
 pub(crate) mod codex_usage;
 pub(crate) mod codex_events;
 pub(crate) mod codex_mcp_approval;
+pub(crate) mod codex_user_input;
 pub(crate) mod rollout;
 pub(crate) mod codex_history;
 pub mod codex_catalog;

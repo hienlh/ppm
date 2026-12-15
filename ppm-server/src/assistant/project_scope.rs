@@ -2,11 +2,7 @@
 //! target, and a name that is merely a path inside a project is not a name (`assistant-project-scope.ts`).
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
-use std::{
-    fs::File,
-    io::{BufRead, BufReader, Read},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Listed {
@@ -85,42 +81,28 @@ pub(crate) fn has_claude_transcript(session_id: &str, project_path: &str) -> boo
     claude_transcript_path(session_id, project_path).is_some()
 }
 
-fn has_codex_rollout(session_id: &str, project_path: &str) -> bool {
-    let Some(file_path) = crate::chat::rollout::find(session_id) else {
-        return false;
-    };
-    let Ok(file) = File::open(&file_path) else { return false };
-    let mut line = String::new();
-    if BufReader::new(file.take(1024 * 1024)).read_line(&mut line).is_err() {
-        return false;
-    }
-    let Ok(first) = serde_json::from_str::<Value>(&line) else { return false };
-    if first["type"] != "session_meta" || first["payload"]["id"].as_str() != Some(session_id) {
-        return false;
-    }
-    let Some(cwd) = first["payload"]["cwd"].as_str() else { return false };
-    if cwd == project_path {
-        return true;
-    }
-    match (std::fs::canonicalize(cwd), std::fs::canonicalize(project_path)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+/// Whether the thread's rollout records `project_path` as its folder. PPM runs Codex chats in its account homes
+/// (`<ppm dir>/codex-accounts/<id>/sessions`), so they are looked at first, then the default folder — the lookup
+/// `read_session_turns` and the chat history use. The default folder alone missed every chat PPM started.
+fn has_codex_rollout(ppm_home: &Path, session_id: &str, project_path: &str) -> bool {
+    crate::tab_tools::codex_turns::owned_rollout(ppm_home, crate::tab_tools::codex_turns::default_sessions_root(), project_path, session_id).is_some()
 }
 
 /// Resolves `session_id` (and optional `provider_id`) and proves it belongs to `project` via its
-/// provider transcript/rollout, matching TS `resolveAssistantSessionTarget`.
+/// provider transcript/rollout, matching TS `resolveAssistantSessionTarget`. `ppm_home` is the server's PPM folder.
 pub(crate) fn resolve_session_target(
     db: &Connection,
+    ppm_home: &Path,
     project: &Listed,
     session_id: &Value,
     provider_id: Option<&Value>,
 ) -> Result<SessionTarget, String> {
-    resolve_session_target_in(db, project, session_id, provider_id, None)
+    resolve_session_target_in(db, ppm_home, project, session_id, provider_id, None)
 }
 
 pub(crate) fn resolve_session_target_in(
     db: &Connection,
+    ppm_home: &Path,
     project: &Listed,
     session_id: &Value,
     provider_id: Option<&Value>,
@@ -177,7 +159,7 @@ pub(crate) fn resolve_session_target_in(
                 Some(r) => claude_transcript_path_in(r, id, &project.path).is_some(),
                 None => has_claude_transcript(id, &project.path),
             },
-            "codex" => has_codex_rollout(id, &project.path),
+            "codex" => has_codex_rollout(ppm_home, id, &project.path),
             _ => false,
         };
         if ok {
@@ -214,6 +196,42 @@ pub(crate) fn registered_problem(db: &Connection, name: &str) -> Option<String> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// PPM runs a Codex chat on one of its accounts, so the rollout is under `<ppm dir>/codex-accounts/<id>/sessions`,
+    /// never in `~/.codex`. `chat_read_messages` and `ui_read_tab` refused every such chat as "not a chat of project".
+    #[test]
+    fn a_codex_chat_run_on_a_ppm_account_is_a_chat_of_its_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ppm_home = tmp.path().join("ppm");
+        let project_dir = tmp.path().join("work").join("nxsys");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project = Listed { name: "Nxsys".into(), path: project_dir.to_string_lossy().into_owned() };
+        let thread = "01a2794d-5199-78a3-9503-3ca6abb86931";
+        let rollout = ppm_home.join(format!("codex-accounts/acct-1/sessions/2026/12/15/rollout-2026-12-15T17-44-00-{thread}.jsonl"));
+        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        let meta = json!({"type":"session_meta","payload":{"id":thread,"session_id":thread,"cwd":project.path}});
+        std::fs::write(&rollout, format!("{meta}\n")).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE codex_sessions(id TEXT PRIMARY KEY, thread_id TEXT);
+             CREATE TABLE assistant_sessions(id TEXT PRIMARY KEY);
+             CREATE TABLE internal_chats(id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+        let none = tmp.path().join("no-claude");
+        // Named as Codex (the Assistant passes providerId "codex"), and unnamed.
+        for provider in [Some(json!("codex")), None] {
+            let target = resolve_session_target_in(&db, &ppm_home, &project, &json!(thread), provider.as_ref(), Some(&none)).unwrap();
+            assert_eq!(target, SessionTarget { session_id: thread.into(), provider_id: "codex" });
+        }
+        // Its own folder still decides: another project does not own it.
+        let other = Listed { name: "Other".into(), path: tmp.path().join("work").join("other").to_string_lossy().into_owned() };
+        std::fs::create_dir_all(&other.path).unwrap();
+        assert_eq!(
+            resolve_session_target_in(&db, &ppm_home, &other, &json!(thread), Some(&json!("codex")), Some(&none)).unwrap_err(),
+            format!("Session {thread} is not a chat of project \"Other\".")
+        );
+    }
 
     fn list() -> Vec<Listed> {
         vec![Listed { name: "app".into(), path: "/w/app".into() }, Listed { name: "__assistant__".into(), path: "/x".into() }]

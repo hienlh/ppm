@@ -270,6 +270,7 @@ async fn assign_by_assistant_expected_with_root(
     let project_for_tx = project_name.clone();
     let key_for_tx = expected_project_key.clone();
     let sid_for_tx = session_id.clone();
+    let ppm_home = s.home.clone();
     let outcome = api::db(s.clone(), move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current_key: Option<String> = tx
@@ -286,6 +287,7 @@ async fn assign_by_assistant_expected_with_root(
         };
         if let Err(msg) = super::project_scope::resolve_session_target_in(
             &tx,
+            &ppm_home,
             &listed,
             &Value::String(sid_for_tx.clone()),
             Some(&Value::String("claude".into())),

@@ -445,7 +445,9 @@ fn normalize_questions(value: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn async_question(item: &Value) -> Option<Value> {
+/// `codexAsyncQuestionEvent`: an agent message carrying `questions` (`request_user_input_async`) as an inline card. Read
+/// from the rollout here and from the live `item/completed` in `codex_events::item_event`.
+pub(crate) fn async_question(item: &Value) -> Option<Value> {
     let questions = normalize_questions(field(item, "questions").unwrap_or(&Value::Null));
     let id = item_id(item)?;
     (!questions.is_empty()).then(|| json!({"type": "tool_use", "tool": ASYNC_QUESTION_TOOL, "toolUseId": id, "input": {"questions": questions}}))

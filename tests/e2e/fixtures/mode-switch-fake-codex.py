@@ -3,6 +3,7 @@
 # request of its own is written down. A turn whose text holds:
 # - TOOL: starts a command (`cmd-1`) that finishes 1.5 s later; the turn stays open until `turn/interrupt`;
 # - ASK: asks to approve a file change (`edit-1`, request id 900) and stays open until `turn/interrupt`;
+# - QUESTION: asks the user `item/tool/requestUserInput` (request id 901) and stays open until `turn/interrupt`;
 # - anything else: ends at once.
 # A held turn whose text also holds SLOW ends 1 s after its `turn/interrupt` rather than at once.
 # Writes nothing under any Codex home.
@@ -57,6 +58,10 @@ for line in sys.stdin:
             held = turn
             command(turn, "inProgress")
             threading.Timer(1.5, command, (turn, "completed")).start()
+        elif "QUESTION" in text:
+            held = turn
+            emit({"id": 901, "method": "item/tool/requestUserInput", "params": {"threadId": thread, "turnId": turn, "itemId": "ask-1",
+                "questions": [{"id": "color", "header": "Color", "question": "Which color?", "options": [{"label": "red", "description": ""}, {"label": "blue", "description": ""}]}]}})
         elif "ASK" in text:
             held = turn
             notice("item/started", {"item": {"type": "fileChange", "id": "edit-1", "changes": [{"path": "/tmp/x", "kind": {"type": "update"}, "diff": "-a\n+b"}], "status": "inProgress"}, "turnId": turn})

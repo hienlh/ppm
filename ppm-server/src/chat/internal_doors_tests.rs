@@ -26,7 +26,7 @@ async fn session_id_doors_answer_an_internal_chat_as_no_chat_of_theirs() {
         // Session-schedule targets: `?session=`, `--session` and the `session_schedule_*` tools all resolve here.
         assert!(crate::schedules::session::resolve_target(&db, id).is_err());
         // The Assistant's project-scoped session tools (`chat_answer_approval`, `chat_read`, …).
-        assert!(crate::assistant::project_scope::resolve_session_target_in(&db, &demo, &json!(id), None, None).is_err());
+        assert!(crate::assistant::project_scope::resolve_session_target_in(&db, std::path::Path::new("/nonexistent-ppm-home"), &demo, &json!(id), None, None).is_err());
         // A manager chat cannot be one.
         assert!(crate::assistant::managers::check_assign_in_db(&db, "demo", &demo.path, id).is_err());
     }

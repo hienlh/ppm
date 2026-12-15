@@ -240,11 +240,12 @@ struct AssignSnap {
 
 fn check_assign_target(
     db: &Connection,
+    ppm_home: &std::path::Path,
     project: &Listed,
     session_id: &Value,
     provider_id: Option<&Value>,
 ) -> Result<(String, &'static str, Option<String>), String> {
-    let target = resolve_session_target(db, project, session_id, provider_id)?;
+    let target = resolve_session_target(db, ppm_home, project, session_id, provider_id)?;
     if target.provider_id != "claude" { // provider-lint: allow(a manager chat must be Claude)
         return Err(format!("{MANAGER_CLAUDE_ONLY}; that chat runs on Codex."));
     }
@@ -258,6 +259,7 @@ async fn run_assign(s: &Server, caller: &str, args: Value) -> Result<Value, Refu
     if is_unattended_turn(s, caller) {
         return Err(Refusal::Text(UNATTENDED_TURN_REFUSAL.into()));
     }
+    let ppm_home = s.home.clone();
     let snap: Result<AssignSnap, String> = api::db(s.clone(), move |db| {
         let projects = projects_in_db(db)?;
         let project = match resolve_in(&args["project"], &projects) {
@@ -276,6 +278,7 @@ async fn run_assign(s: &Server, caller: &str, args: Value) -> Result<Value, Refu
         };
         let (session_id, provider_id, title) = match check_assign_target(
             db,
+            &ppm_home,
             &project,
             &args["sessionId"],
             args.get("providerId"),

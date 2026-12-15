@@ -66,15 +66,30 @@ pub enum CodexApprovalAnswer {
     Legacy,
     V2,
     Mcp(Box<CodexMcpApproval>),
+    /// A `request_user_input` question card, with the questions it showed (`codex_user_input`).
+    Questions(Vec<Value>),
 }
 
 impl CodexApprovalAnswer {
-    /// The `result` of the JSON-RPC response for a person's (or Smart's) allow or deny.
+    /// The `result` of the JSON-RPC response for a person's (or Smart's) allow or deny. A question card answered with
+    /// no answers (a decline, a withdrawn card) is an empty answer map.
     pub fn result(&self, approved: bool) -> Value {
         match self {
             Self::Legacy => json!({"decision": if approved { "approved" } else { "denied" }}),
             Self::V2 => json!({"decision": if approved { "accept" } else { "decline" }}),
             Self::Mcp(approval) => approval.response(approved, false),
+            Self::Questions(questions) => super::codex_user_input::response(questions, None),
+        }
+    }
+
+    /// The `result` for a card the user answered: a question card carries the answers in `cmd`, a skip carries none.
+    pub fn result_for(&self, approved: bool, cmd: &Value) -> Value {
+        match self {
+            Self::Questions(questions) if approved => {
+                let by_id = super::codex_user_input::answers_by_id(questions, cmd);
+                super::codex_user_input::response(questions, Some(&by_id))
+            }
+            _ => self.result(approved),
         }
     }
 }
@@ -356,6 +371,13 @@ mod tests {
         let mcp = CodexApprovalAnswer::Mcp(Box::new(codex_mcp_approval("mcpServer/elicitation/request", &p).unwrap()));
         assert_eq!(mcp.result(true), json!({"action":"accept","content":{},"_meta":null}));
         assert_eq!(mcp.result(false), json!({"action":"decline","content":null,"_meta":null}));
+        let qs = super::super::codex_user_input::normalize_request(&json!({"questions":[{"id":"a","question":"Pick?","options":[{"label":"x"}]}]}));
+        let ask = CodexApprovalAnswer::Questions(qs);
+        assert_eq!(ask.result_for(true, &json!({"answersById":{"a":["x"]}})), json!({"answers":{"a":{"answers":["x"]}}}));
+        // A skip and a forced decline (superseded, withdrawn, mode change) answer nothing.
+        assert_eq!(ask.result_for(false, &json!({"answersById":{"a":["x"]}})), json!({"answers":{}}));
+        assert_eq!(ask.result(false), json!({"answers":{}}));
+        assert_eq!(CodexApprovalAnswer::V2.result_for(true, &json!({})), json!({"decision":"accept"}));
     }
 
     #[test]

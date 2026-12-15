@@ -431,6 +431,53 @@ async fn a_codex_turn_the_user_opened_still_shows_its_approval_card() {
     f.idle().await;
 }
 
+/// Codex asking the user (`item/tool/requestUserInput`) in a turn PPM opened with nobody in it: no card, and Codex hears
+/// the question skipped (no answers), as every other door of such a turn answers (306b018d).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codex_question_in_a_turn_ppm_opened_with_nobody_in_it_is_skipped_without_a_card() {
+    let mut f = fixture("codex").await;
+    f.chat
+        .submit(json!({"type":"message","content":"QUESTION","permissionMode":"default","clientMessageId":"c-1","_systemTurn":true,"_unattendedTurn":true}))
+        .unwrap();
+    let answers = f.until_lines("requests.jsonl", "the skip", 1, |r| r["id"] == 901 && r.get("method").is_none()).await;
+    assert_eq!(answers[0]["result"], json!({"answers":{}}));
+    let mut seen = Vec::new();
+    while let Ok(ev) = f.events.try_recv() {
+        seen.push(ev);
+    }
+    assert!(seen.iter().all(|e| e["type"] != "approval_request"), "{seen:?}");
+    assert!(f.chat.state()["pendingApproval"].is_null());
+    f.chat.submit(json!({"type":"cancel"})).unwrap();
+    f.idle().await;
+}
+
+/// The same question in a turn the user opened is PPM's question card, and the answer goes back under Codex's id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codex_question_the_user_is_asked_is_a_card_answered_under_codexs_id() {
+    let mut f = fixture("codex").await;
+    f.send("QUESTION", "default", "c-1");
+    let card = f.until("the question card", |e| e["type"] == "approval_request").await;
+    assert_eq!(card["tool"], "AskUserQuestion");
+    assert_eq!(card["questions"][0]["id"], "color");
+    assert!(!f.chat.state()["pendingApproval"].is_null());
+    assert!(f.lines("requests.jsonl").iter().all(|r| !(r["id"] == 901 && r.get("method").is_none())), "answered before the user");
+    let request = card["requestId"].as_str().unwrap().to_owned();
+    let handle = f.server.chats.handle(&format!("demo/{}", f.sid)).expect("live chat");
+    let token = match handle.cards.lock().unwrap().claim(&handle.state.lock().unwrap(), &request) {
+        ClaimOutcome::Claimed { token, .. } => token,
+        _ => panic!("the chat's own socket can claim {request}"),
+    };
+    handle
+        .commands
+        .send(json!({"type":"approval_response","requestId":request,"_claimToken":token,"approved":true,"answersById":{"color":["blue"]},"_fromUserSocket":true,"_answerBy":"ws"}))
+        .await
+        .unwrap();
+    let answers = f.until_lines("requests.jsonl", "the answer", 1, |r| r["id"] == 901 && r.get("method").is_none()).await;
+    assert_eq!(answers[0]["result"], json!({"answers":{"color":{"answers":["blue"]}}}));
+    f.chat.submit(json!({"type":"cancel"})).unwrap();
+    f.idle().await;
+}
+
 /// The permission answer the fake Antigravity CLI was sent, once it was sent.
 fn agy_answer(f: &Fixture) -> Option<Value> {
     f.lines("requests.jsonl").into_iter().find(|r| r["id"] == "perm-1" && r.get("method").is_none()).map(|r| r["result"].clone())

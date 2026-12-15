@@ -263,8 +263,9 @@ fn chat_facts_in_db(db: &Connection, session_id: &str) -> rusqlite::Result<ChatF
 async fn resolve_chat_in(ctx: &Ctx<'_>, project: &Listed, session_id: &Value) -> Result<ChatTarget, String> {
     let proj = project.clone();
     let sid = session_id.clone();
+    let ppm_home = ctx.s.home.clone();
     api::db(ctx.s.clone(), move |db| {
-        let target = match resolve_session_target(db, &proj, &sid, None) {
+        let target = match resolve_session_target(db, &ppm_home, &proj, &sid, None) {
             Ok(t) => t,
             Err(e) => return Ok(Err(e)),
         };
