@@ -13,6 +13,8 @@
 
 pub(crate) mod budget;
 pub(crate) mod danger;
+#[cfg(test)]
+mod e2e_tests;
 pub(crate) mod hook;
 pub(crate) mod night;
 pub(crate) mod policy;

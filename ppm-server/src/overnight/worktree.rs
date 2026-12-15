@@ -11,7 +11,11 @@ use std::process::Command;
 
 /// Below this much free space on the worktree's disk, no new worktree is made (`/home` is btrfs on this host and has
 /// run out of metadata twice).
+#[cfg(not(test))]
 pub(crate) const MIN_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+/// A test's temporary disk is not the one a night runs on.
+#[cfg(test)]
+pub(crate) const MIN_FREE_BYTES: u64 = 0;
 /// Files larger than this are left out of a checkpoint.
 pub(crate) const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub(crate) const BRANCH_PREFIX: &str = "overnight/";
