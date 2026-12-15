@@ -10,7 +10,7 @@
 //! is canonicalised, so a symlink inside the worktree that points out of it is followed.
 //!
 //! What this cannot see (a script file that writes elsewhere, a program that picks its own paths) is listed in the
-//! design (§7.4); a sandbox for night chats comes later.
+//! design (§5.5); a sandbox for night chats comes later.
 
 use super::danger::CallContext;
 use crate::smart_approval::smart_call::SmartCall;

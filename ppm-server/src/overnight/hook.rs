@@ -109,6 +109,38 @@ fn check_blocking(s: &Server, session: &str, tool: &str, input: &Value, hook_cwd
     }
 }
 
+/// What a night's chat CLI is started with at *Off* and *Manager decides* (review M1): no way to authenticate to a
+/// remote. The hook refuses a push it recognises; this is for the one it does not (a script, a tool that pushes on
+/// its own). ssh and gh read an empty `SSH_AUTH_SOCK`/`GH_TOKEN`/`GITHUB_TOKEN` as unset; git gets `false` for its ssh
+/// and askpass programs, no terminal prompt, and its credential helpers cleared (an empty `credential.helper` resets
+/// the list). A stored `gh auth login` or a key without a passphrase is still on the disk: a sandbox comes later
+/// (design §5.5).
+pub(crate) const NIGHT_ENV: &[(&str, &str)] = &[
+    ("SSH_AUTH_SOCK", ""),
+    ("GH_TOKEN", ""),
+    ("GITHUB_TOKEN", ""),
+    ("GIT_SSH_COMMAND", "false"),
+    ("GIT_ASKPASS", "false"),
+    ("SSH_ASKPASS", "false"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "credential.helper"),
+    ("GIT_CONFIG_VALUE_0", ""),
+];
+
+/// [`NIGHT_ENV`] when `session` is the chat of a night item below *No limits*; nothing otherwise, or when the
+/// database cannot be read (the hook then refuses every call of a night's folder anyway).
+pub(crate) fn chat_env(s: &Server, session: &str) -> Vec<(&'static str, String)> {
+    let level = crate::storage::open_known(&s.home, Some(s.db_id))
+        .ok()
+        .and_then(|db| store::binding(&db, session).ok().flatten())
+        .map(|b| b.settings.autonomy);
+    match level {
+        Some(l) if l != Autonomy::NoLimits => NIGHT_ENV.iter().map(|(k, v)| (*k, (*v).to_owned())).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The repository's common git dir (its config, hooks and every branch) and, when that is `<repo>/.git`, the main
 /// checkout. A night's worktree shares both with the user's own work.
 fn shared_git_dirs(worktree: &Path) -> Vec<PathBuf> {

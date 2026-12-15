@@ -6029,7 +6029,8 @@ impl Turn {
         let design_now=||design_capable && live.cli()=="acceptEdits";
         let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
         let mut retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
-        let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
+        let mut claude_env = super::claude_spawn::child_env(&self.server, &self.project);
+        claude_env.extend(crate::overnight::hook::chat_env(&self.server, &self.id));
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake.
         // A switchable CLI gets every mode's hooks, each standing aside in the modes it is not for, read per call.
         let hooks_init = crate::suggestions::live::with_native_suggestions(crate::basic::file_changes::capture::hooks(switchable), &ai);
