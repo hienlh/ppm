@@ -3428,7 +3428,9 @@ pub fn find_port_listener_pid(port: u16) -> u32 {
     }
     #[cfg(windows)]
     {
-        let Ok(out) = std::process::Command::new("netstat").args(["-ano"]).output() else {
+        let mut cmd = std::process::Command::new("netstat");
+        cmd.args(["-ano"]);
+        let Ok(out) = crate::platform::hide_console(&mut cmd).output() else {
             return 0;
         };
         let text = String::from_utf8_lossy(&out.stdout);
@@ -3472,15 +3474,14 @@ pub fn is_ppm_process(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        let Ok(out) = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine"),
-            ])
-            .output()
-        else {
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine"),
+        ]);
+        let Ok(out) = crate::platform::hide_console(&mut cmd).output() else {
             return false;
         };
         let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
