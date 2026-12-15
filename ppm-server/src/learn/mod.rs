@@ -396,8 +396,19 @@ async fn daily_action(State(s): State<Server>, Path(action): Path<String>) -> Re
 
 /// The line under a chat (phase D3): lessons suggested from it that wait, and what PPM saved from it on its own today.
 async fn session_lessons(State(s): State<Server>, Path(id): Path<String>) -> Reply {
+    // A Codex tab asks by its thread's id after the first turn; the lessons are under the chat's own id.
     let canonical = s.chats.canonical_of(&id);
-    api::db(s, move |db| Ok(ok(daily::for_session(db, &[id.as_str(), canonical.as_str()])?))).await
+    api::db(s, move |db| {
+        let mut ids = crate::basic::sessions::session_aliases_in_db(db, &id)?;
+        for alias in crate::basic::sessions::session_aliases_in_db(db, &canonical)? {
+            if !ids.contains(&alias) {
+                ids.push(alias);
+            }
+        }
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        Ok(ok(daily::for_session(db, &ids)?))
+    })
+    .await
 }
 
 /// Learn from this turn: the chat's newest graded turn reviewed now (one call), whatever its grade. The day's budget
@@ -518,6 +529,29 @@ mod tests {
         assert_eq!(state.lock().unwrap()["runOutcome"]["sessionId"], "chat-1");
         assert_eq!(greeting_outcome(&s, "chat-1".into(), true).await["grade"], "rough");
         assert!(greeting_outcome(&s, "chat-1".into(), false).await.is_null(), "nothing while a turn runs");
+    }
+
+    /// The line under a Codex chat asks by its thread's id once the first turn named it; its lessons are under the chat's id.
+    #[tokio::test]
+    async fn a_chats_lessons_are_found_by_its_providers_id_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let db = crate::storage::open(tmp.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha','/alpha',0)", []).unwrap();
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('chat-1','alpha','t','2026-12-15')", []).unwrap();
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('chat-1','thread-9')", []).unwrap();
+        let lesson = reflect::Lesson {
+            cue: "c".into(), lesson: "Run the tests.".into(), evidence: "e".into(), confidence: "high".into(), target: reflect::Target::Memory,
+        };
+        items::insert(&db, &items::NewItem {
+            project: "alpha", scope_kind: "project", scope_id: "alpha", lesson: &lesson, status: "proposed", lint: &[],
+            source_session: "chat-1", source_turns: &[], cost_usd: None, now: 1,
+        })
+        .unwrap();
+        for asked in ["chat-1", "thread-9"] {
+            let (status, body) = call(routes().with_state(s.clone()), "GET", &format!("/api/learn/sessions/{asked}/lessons"), None).await;
+            assert_eq!((status, body["data"]["suggested"].as_i64()), (200, Some(1)), "asked by {asked}: {body}");
+        }
     }
 
     /// A correction sent right behind the turn it marks lands after that turn's row, every time (one writer per chat).
