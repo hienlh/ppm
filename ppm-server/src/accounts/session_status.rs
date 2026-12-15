@@ -40,12 +40,14 @@ pub(super) async fn write_card(s: &Server, project: &str, session: &str, message
 }
 
 /// A real provider turn started: the prior hold is no longer waiting on the user.
-pub(crate) async fn resumed(s: Server, session: String, started_at: i64) {
+pub(crate) async fn resumed(s: Server, session: String) {
     let changed=api::db(s.clone(),move|db| {
+        // Timer writes check their generation under the same write lock. Whichever
+        // transaction wins first, this resume resolves all of the prior incident.
         let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::hold_reports::clear(&session);
-        let ids={let mut q=tx.prepare("SELECT id FROM assistant_cards WHERE session_id=?1 AND status='open' AND updated_at<?2 AND json_extract(payload_json,'$.chatHold')=1")?;
-            let ids=q.query_map(rusqlite::params![session,started_at],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;ids};
+        let ids={let mut q=tx.prepare("SELECT id FROM assistant_cards WHERE session_id=?1 AND status='open' AND json_extract(payload_json,'$.chatHold')=1")?;
+            let ids=q.query_map([session],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;ids};
         let mut cards=Vec::new();
         for id in ids {
             let moved=crate::assistant::card_store::cas_in(&tx,&id,"open","resolved",Some(&json!({"reason":"chat_resumed"})),chrono::Utc::now().timestamp_millis())?;
@@ -78,9 +80,9 @@ mod tests {
         assert_eq!(count(),1);
         let refreshed=chrono::Utc::now().timestamp_millis()+10;
         {let db=server._db_anchor.lock().unwrap();db.execute("UPDATE assistant_cards SET updated_at=?1 WHERE session_id=?2",rusqlite::params![refreshed,sid]).unwrap();}
-        resumed(server.clone(),sid.clone(),refreshed).await;
-        assert_eq!(count(),1,"a hold refreshed at the cutoff is not an old incident");
-        resumed(server.clone(),sid.clone(),refreshed+1).await;
+        resumed(server.clone(),sid.clone()).await;
+        assert_eq!(count(),0,"a timer committed before resume is resolved regardless of its timestamp");
+        resumed(server.clone(),sid.clone()).await;
         assert_eq!(count(),0);
         waiting(&server,"demo",&sid,"Claude did not report a process start.","error_startup_timeout").await.unwrap();
         let db=server._db_anchor.lock().unwrap();

@@ -6469,7 +6469,7 @@ impl Turn {
         let mut usage_limited=Vec::<String>::new();
         let mut rate_limited=Vec::<String>::new();
         let mut retry_at=None::<tokio::time::Instant>;
-        if !host_turns{crate::accounts::session_status::resumed(self.server.clone(),self.id.clone(),chrono::Utc::now().timestamp_millis()).await;
+        if !host_turns{crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));}
         // The reference learns a turn's id from the CLI's prompt hook, which runs once the CLI has started the turn
         // (when its `init` arrives); the trace writes it there. Through the host, the hook itself does.
@@ -6747,7 +6747,7 @@ impl Turn {
                             self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
                             if !host_turns{
-                            crate::accounts::session_status::resumed(self.server.clone(),self.id.clone(),chrono::Utc::now().timestamp_millis()).await;
+                            crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             trace_turn_started=Some(json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
                             }
@@ -7189,7 +7189,7 @@ impl Turn {
                                 self.preview.lock().unwrap().origin = Some(turn_origin);
                                 turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;notification_turn=false;
                                 if !host_turns{
-                                crate::accounts::session_status::resumed(self.server.clone(),self.id.clone(),chrono::Utc::now().timestamp_millis()).await;
+                                crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":msg["clientMessageId"]}));
                                 self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":msg["clientMessageId"]}));
                                 }
@@ -7417,7 +7417,7 @@ impl Turn {
                                 // TS `waitForTurnBinding` resolves here.
                                 if let Some(client)=client_id.as_deref(){super::turn_bindings::bound(client);}
                                 self.trace.lock().unwrap().observe(&started);
-                                crate::accounts::session_status::resumed(self.server.clone(),self.id.clone(),chrono::Utc::now().timestamp_millis()).await;
+                                crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
                                 if client_id.is_some() {self.emit(started);} else {self.open_turn_without_message(started);}
                             }
                             conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
@@ -7973,7 +7973,7 @@ impl Turn {
                             self.preview.lock().unwrap().origin = Some(turn_origin);
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
                             if !host_turns{
-                            crate::accounts::session_status::resumed(self.server.clone(),self.id.clone(),chrono::Utc::now().timestamp_millis()).await;
+                            crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
                             }
@@ -8752,7 +8752,7 @@ impl Turn {
         match rpc.request("turn/start", turn_params).await{
             Ok(start)=>{
                 turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
-                crate::accounts::session_status::resumed(self.server.clone(),self.id.clone(),chrono::Utc::now().timestamp_millis()).await;
+                crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
                 // TS `rememberTurnBinding` runs on every provider's `turn_started`: `waitForTurnBinding` resolves.
                 super::turn_bindings::bound(client);
@@ -8853,7 +8853,7 @@ impl Turn {
                             match rpc.request("turn/start", turn_params).await{
                                 Ok(start)=>{
                                     turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
-                                    crate::accounts::session_status::resumed(self.server.clone(),self.id.clone(),chrono::Utc::now().timestamp_millis()).await;
+                                    crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
                                     // TS `rememberTurnBinding` runs on every provider's `turn_started`: `waitForTurnBinding` resolves.
                                     super::turn_bindings::bound(client);
@@ -9429,7 +9429,7 @@ impl Turn {
                             if let Some(error)=f.get("error"){self.emit(json!({"type":"error","message":error["message"]}));}
                             else{
                                 if !replay{
-                                    crate::accounts::session_status::resumed(self.server.clone(),self.id.clone(),chrono::Utc::now().timestamp_millis()).await;
+                                    crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                                     if let Some(client)=next["clientMessageId"].as_str(){super::turn_bindings::bound(client);}
                                 }

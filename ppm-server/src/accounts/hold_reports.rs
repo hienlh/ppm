@@ -19,6 +19,7 @@ async fn publish(s: &Server, project: &str, session: &str, message: &str, subtyp
     let age={let holds=HOLDS.lock().unwrap();
         let Some(h)=holds.get(session).filter(|h|h.generation==generation) else {return Ok(true)};
         if h.published {return Ok(true)} h.since.elapsed()};
+    if age >= Duration::from_secs(24*60*60) {clear(session);return Ok(true)}
     let sid=session.to_owned();
     let unattended=api::db(s.clone(),move|db| {
         Ok(db.query_row("SELECT 1 WHERE EXISTS(SELECT 1 FROM chat_spawns WHERE child=?1) OR EXISTS(SELECT 1 FROM schedule_runs WHERE session_id=?1 OR rotated_to_session_id=?1) OR EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1)",[sid],|_|Ok(())).optional()?.is_some())
@@ -84,7 +85,7 @@ mod tests {
         server.devices.disconnect(&sid,1);
         assert!(publish(&server,"demo",&sid,"held","error_startup_timeout",generation).await.unwrap());
         assert_eq!(count(),1);
-        super::super::session_status::resumed(server.clone(),sid.clone(),chrono::Utc::now().timestamp_millis()+1).await;
+        super::super::session_status::resumed(server.clone(),sid.clone()).await;
         assert!(!current(&sid,generation));
         // An old timer cannot recreate an incident after resume.
         assert!(publish(&server,"demo",&sid,"stale","error_startup_timeout",generation).await.unwrap());

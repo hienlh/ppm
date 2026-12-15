@@ -865,7 +865,7 @@ mod tests {
         for id in ["a","b","c"] { crate::accounts::seed_claude_account(&server,id,&format!("sk-ant-oat-test-{id}")); }
         let call=|project:&str,body:Value|account(State(server.clone()),Path((project.to_owned(),sid.clone())),Bytes::from(body.to_string()));
         assert!(call("other",json!({"accountId":"a"})).await.is_err());
-        call("demo",json!({"accountId":"a","expectedAccountId":null})).await.unwrap();
+        let _=call("demo",json!({"accountId":"a","expectedAccountId":null})).await.unwrap();
         assert!(call("demo",json!({"accountId":"b","expectedAccountId":null})).await.is_err());
         let (first,second)=tokio::join!(call("demo",json!({"accountId":"b","expectedAccountId":"a"})),call("demo",json!({"accountId":"c","expectedAccountId":"a"})));
         assert_ne!(first.is_ok(),second.is_ok(),"exactly one concurrent compare-and-set wins");
