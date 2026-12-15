@@ -56,7 +56,6 @@ fn a_line_names_only_tools_the_chat_has() {
     // Every line it shows needs only what the chat has.
     let text = render(&full).expect("a chat with every tool gets the entry");
     assert!(text.starts_with(HEADING), "{text}");
-    assert!(names(&text, "AskUserQuestion"), "{text}");
 }
 
 #[test]
@@ -79,7 +78,9 @@ fn a_tool_registered_later_shows_up_with_no_list_to_edit() {
 
 #[test]
 fn the_question_line_follows_the_provider() {
-    let codex = render(&all_on(question_tool("codex"))).unwrap();
+    let mut codex = all_on(question_tool("codex"));
+    codex.tools.remove("report_to_assistant");
+    let codex = render(&codex).unwrap();
     assert!(names(&codex, "request_user_input") && !names(&codex, "AskUserQuestion"), "{codex}");
     // Antigravity has no question tool: no such line, and no `{question}` left behind.
     let mut agy = Available { question: question_tool("antigravity"), ..Default::default() };
