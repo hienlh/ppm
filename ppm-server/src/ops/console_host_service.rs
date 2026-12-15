@@ -234,11 +234,16 @@ fn refused(answer: &Map<String, Value>) -> bool {
 
 /// TS `getConsoleHostStatus`.
 pub(crate) async fn status() -> Value {
+    status_within(CONTROL_TIMEOUT).await
+}
+
+/// TS `getConsoleHostStatus({ timeoutMs })`: `timeout` is per control request (`hello`, then `status`).
+pub(crate) async fn status_within(timeout: Duration) -> Value {
     let p = pipes();
     if !p.supported {
         return json!({ "supported": false, "service": "absent" });
     }
-    status_at(&p.control, CONTROL_TIMEOUT).await
+    status_at(&p.control, timeout).await
 }
 
 pub(crate) async fn status_at(control: &str, timeout: Duration) -> Value {
@@ -350,10 +355,33 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    /// A control pipe that answers each command from a table (`None` = never answers); records what it was asked.
-    #[cfg(unix)]
-    async fn fake_control(answers: Vec<(&'static str, Option<String>)>) -> (tempfile::TempDir, String, Arc<Mutex<Vec<String>>>) {
+    type Answers = Vec<(&'static str, Option<String>)>;
+
+    /// Answers one connection: reads one line, records its `cmd`, writes the table's answer (`None` = never answers).
+    async fn answer_one<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream: S, answers: Answers, seen: Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (r, mut w) = tokio::io::split(stream);
+        let mut line = String::new();
+        if BufReader::new(r).read_line(&mut line).await.is_err() {
+            return;
+        }
+        let cmd = serde_json::from_str::<Value>(&line).ok().and_then(|v| v["cmd"].as_str().map(str::to_owned)).unwrap_or_default();
+        seen.lock().unwrap().push(cmd.clone());
+        match answers.iter().find(|(c, _)| *c == cmd).map(|(_, a)| a.clone()) {
+            Some(None) => tokio::time::sleep(Duration::from_secs(30)).await,
+            Some(Some(a)) => {
+                let _ = w.write_all(format!("{a}\n").as_bytes()).await;
+            }
+            None => {
+                let _ = w.write_all(b"{\"error\":\"unknown\"}\n").await;
+            }
+        }
+    }
+
+    /// A control pipe that answers each command from a table (`None` = never answers); records what it was asked.
+    /// A Unix socket off Windows, a named pipe on Windows (the same transport the service uses).
+    #[cfg(unix)]
+    async fn fake_control(answers: Answers) -> (tempfile::TempDir, String, Arc<Mutex<Vec<String>>>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.sock").to_string_lossy().into_owned();
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -361,32 +389,32 @@ mod tests {
         let seen = asked.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let answers = answers.clone();
-                let seen = seen.clone();
-                tokio::spawn(async move {
-                    let (r, mut w) = stream.into_split();
-                    let mut line = String::new();
-                    if BufReader::new(r).read_line(&mut line).await.is_err() {
-                        return;
-                    }
-                    let cmd = serde_json::from_str::<Value>(&line).ok().and_then(|v| v["cmd"].as_str().map(str::to_owned)).unwrap_or_default();
-                    seen.lock().unwrap().push(cmd.clone());
-                    match answers.iter().find(|(c, _)| *c == cmd).map(|(_, a)| a.clone()) {
-                        Some(None) => tokio::time::sleep(Duration::from_secs(30)).await,
-                        Some(Some(a)) => {
-                            let _ = w.write_all(format!("{a}\n").as_bytes()).await;
-                        }
-                        None => {
-                            let _ = w.write_all(b"{\"error\":\"unknown\"}\n").await;
-                        }
-                    }
-                });
+                tokio::spawn(answer_one(stream, answers.clone(), seen.clone()));
             }
         });
         (dir, path, asked)
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    async fn fake_control(answers: Answers) -> (tempfile::TempDir, String, Arc<Mutex<Vec<String>>>) {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!(r"\\.\pipe\ppm-rs-test-control-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let mut server = ServerOptions::new().first_pipe_instance(true).create(&path).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (seen, name) = (asked.clone(), path.clone());
+        tokio::spawn(async move {
+            while server.connect().await.is_ok() {
+                // The next instance exists before this one is answered, so a second connection never finds no pipe.
+                let Ok(next) = ServerOptions::new().create(&name) else { break };
+                let connected = std::mem::replace(&mut server, next);
+                tokio::spawn(answer_one(connected, answers.clone(), seen.clone()));
+            }
+        });
+        (dir, path, asked)
+    }
+
     #[tokio::test]
     async fn the_control_client_sends_one_line_and_reads_one_answer_like_ts() {
         let (_d, path, asked) = fake_control(vec![("hello", Some(r#"{"ok":true,"coreVersion":"1.0.0"}"#.into())), ("x", None), ("arr", Some("[1,2]".into()))]).await;
@@ -398,7 +426,6 @@ mod tests {
         assert_eq!(control_request("arr", &path, CONTROL_TIMEOUT).await, Err(Fail::BadAnswer));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn an_answer_over_64k_or_empty_is_a_bad_answer() {
         let (_d, path, _) = fake_control(vec![("big", Some(format!("{{\"ok\":true,\"x\":\"{}\"}}", "a".repeat(70_000)))), ("none", Some(String::new()))]).await;
@@ -407,7 +434,6 @@ mod tests {
         assert_eq!(control_request("none", &path, CONTROL_TIMEOUT).await, Err(Fail::BadAnswer));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn hello_and_status_become_what_settings_shows() {
         let status = json!({
@@ -439,7 +465,41 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    /// `ppm_status` → `remoteDesktop` from a service that answers, one that does not, and none at all: the links are
+    /// read from the status the control pipe gives (TS f04c72f11), and a service that hangs costs at most the timeout.
+    #[tokio::test]
+    async fn the_remote_desktop_links_come_from_the_live_status() {
+        use crate::ops::console_host_links::remote_desktop_links;
+        let status = json!({ "ok": true, "direct": { "listening": true, "url": "https://hien-pc.tail1.ts.net:8444" }, "relay": { "enabled": true } });
+        let hello = json!({ "ok": true, "coreVersion": "1.0.0", "relay": true });
+        let (_d, path, _) = fake_control(vec![("hello", Some(hello.to_string())), ("status", Some(status.to_string()))]).await;
+        let on = status_at(&path, Duration::from_millis(1_500)).await;
+        let links = remote_desktop_links(&on, Some("https://pc.example.com/x?token=t"));
+        assert_eq!(
+            links.to_string(),
+            json!({
+                "consoleHost": "on",
+                "tailscale": { "url": "https://hien-pc.tail1.ts.net:8444/", "listening": true,
+                    "needs": "the Tailscale app on the device, signed in to the owner's Tailscale account; this page also enrols a new device's fingerprint" },
+                "throughPpm": { "url": "https://pc.example.com/", "usable": true,
+                    "needs": "open the address, sign in to PPM, then Remote Desktop; a new device enrols with a one-time code from Add a device on a device already enrolled (QR code, fingerprint scan first)" },
+                "addDevice": "In Remote Desktop on a device already enrolled: the Add a device button above the picture.",
+            })
+            .to_string()
+        );
+
+        let (_d2, silent, _) = fake_control(vec![("hello", None)]).await;
+        let started = std::time::Instant::now();
+        let hung = status_at(&silent, Duration::from_millis(300)).await;
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(remote_desktop_links(&hung, Some("https://pc.example.com"))["consoleHost"], "error");
+        let absent = status_at(&format!("{path}.none"), Duration::from_millis(300)).await;
+        assert_eq!(
+            remote_desktop_links(&absent, Some("https://pc.example.com")),
+            json!({ "consoleHost": "absent", "tailscale": null, "throughPpm": null, "addDevice": null })
+        );
+    }
+
     #[tokio::test]
     async fn off_is_sent_and_reported() {
         let (_d, path, asked) = fake_control(vec![("off", Some(r#"{"ok":true}"#.into()))]).await;

@@ -9,6 +9,8 @@
 #   - P (next-message suggestions): 9c73a70ca, dace4fc16, def5c341a, ddb0bdbf3, 061d92ede
 #   - S (open_for_user & language): 400dbbd78, 4d62fae81, 561ea11fb, 49f493d8c, 0105214e4, 09b5ecab4,
 #                                   278756f6b, 6de2f192e, 3c3541dbc, 622c8b442, 1824e9b41
+#   - L (ppm_status → remoteDesktop): f04c72f11, 60bac5a35 (their server half; the ref's Console Host web,
+#                                   which lacks M, is kept where they conflict)
 #
 # NEVER touches ~/Projects/ppm (reads objects read-only through git alternates into a separate repo).
 # Output is bit-for-bit deterministic (fixed committer metadata, core.autocrlf=false) and verified
@@ -25,8 +27,8 @@ set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
 
 BASE_COMMIT=62d8b6e2b763845bdf0d4aaa6c7f339f6fc6a124
-EXPECTED_COMMIT=749412618bf13cb585e5966e20507496911542a9
-EXPECTED_TREE=b2dd0bc74105f8f641120d455b7f223130ec420d
+EXPECTED_COMMIT=fe9e87adf8e5b40f5d5b86d32920df023348fb2e
+EXPECTED_TREE=75147d9e8626d3a1b5c6a012cb5fbbed53ee530c
 
 # Committer identity pinned so every rebuild produces the exact same commit SHA.
 COMMITTER_NAME="ppm-rs ts-ref"
@@ -158,6 +160,9 @@ COMMITS=(
   3c3541dbcf8d3eb27f8bb524f7a74cc02af0e5ac
   622c8b4426c5b11c9478ec8752dcb3fa098f6fb7
   1824e9b41ad94a8d46f566c15b47271de21a9f58
+  # L: ppm_status → remoteDesktop (Console Host links)
+  f04c72f11902c6a473694d7c5e70643026664629
+  60bac5a35205ce1058b2a6ea0e2e2fedfbe104cc
 )
 
 git -C "$ts_repo" cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null \
@@ -465,6 +470,24 @@ cp_finish 3c3541dbcf8d3eb27f8bb524f7a74cc02af0e5ac
 
 cp_clean 622c8b4426c5b11c9478ec8752dcb3fa098f6fb7
 cp_clean 1824e9b41ad94a8d46f566c15b47271de21a9f58
+
+# --- 6. L: ppm_status → remoteDesktop (server); the Console Host web of the ref is kept where it conflicts,
+# since the ref lacks M (66df9ffcb, cd8225591, a6c5708be), which those web files build on. ---
+cp_start f04c72f11902c6a473694d7c5e70643026664629
+g checkout --ours -- src/web/components/console-host/console-host-container.tsx \
+  src/web/remote-viewer/console-host/console-host-session-bar.tsx \
+  src/web/remote-viewer/console-host/console-host-viewer.tsx
+g add src/web/components/console-host/console-host-container.tsx \
+  src/web/remote-viewer/console-host/console-host-session-bar.tsx \
+  src/web/remote-viewer/console-host/console-host-viewer.tsx
+cp_finish f04c72f11902c6a473694d7c5e70643026664629
+
+cp_start 60bac5a35205ce1058b2a6ea0e2e2fedfbe104cc
+g checkout --ours -- src/web/components/console-host/console-host-container.tsx \
+  src/web/remote-viewer/console-host/console-host-viewer.tsx
+g add src/web/components/console-host/console-host-container.tsx \
+  src/web/remote-viewer/console-host/console-host-viewer.tsx
+cp_finish 60bac5a35205ce1058b2a6ea0e2e2fedfbe104cc
 
 actual_commit=$(g rev-parse HEAD)
 actual_tree=$(g rev-parse HEAD^{tree})

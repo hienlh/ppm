@@ -2,9 +2,8 @@
 // Run it inside a checkout of the reference (src/ of TS bf4c50172), with a scratch PPM_HOME:
 //   git -C ~/Projects/ppm archive bf4c50172 src/services/assistant src/shared | tar -x -C <dir>
 //   cp gen.ts <dir>/ && cd <dir> && PPM_HOME=$(mktemp -d) bun gen.ts > variants.json
-// Then, until batch G (Console Host) is ported, delete from <dir>/src/services/assistant/assistant-instructions-ops.ts
-// the bullet f04c72f11 added ("- Asked for the Remote Desktop link …", up to "- PPM's own settings and data"), and
-// run gen.ts on that: ppm-rs has no `ppm_status` → `remoteDesktop` yet, so it does not tell the Assistant about it.
+// The blocks are TS's as they are, the Remote Desktop bullet of f04c72f11 included (`ppm_status` → `remoteDesktop`,
+// ported with group L).
 // The Rust test (`persona::tests::every_instruction_block_is_the_one_ts_builds`) builds the same variants from the
 // same settings and compares length and hash.
 import { createHash } from "node:crypto";
