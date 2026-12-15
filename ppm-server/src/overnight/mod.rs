@@ -135,12 +135,7 @@ async fn write_settings(State(s): State<Server>, Path(name): Path<String>, heade
         out["pending"] = json!({"cardId": card});
         return Ok(api::ok(out));
     }
-    let saved = api::db(s.clone(), move |db| {
-        // A request is never "the user": Settings and a chat's own `curl` send the same thing.
-        let by = if who == Actor::Person { "request" } else { "ai" };
-        Ok(store::save_settings(db, &project, new, who, confirmed, by, None, now_ms())?)
-    })
-    .await?;
+    let saved = api::db(s.clone(), move |db| Ok(save_request(db, &project, new, who, confirmed, now_ms())?)).await?;
     match saved {
         Ok(st) => {
             announce(&s, &name);
@@ -153,6 +148,21 @@ async fn write_settings(State(s): State<Server>, Path(name): Path<String>, heade
         }
         Err(e) => Err(forbidden(e)),
     }
+}
+
+/// Saves a request's settings that raised no card, judged again on the settings as they are when written, in one write
+/// transaction (review L1 round 3): the settings read before may have been tightened since, and writing this request
+/// over them would loosen them with no card.
+fn save_request(db: &rusqlite::Connection, project: &str, new: Settings, who: Actor, confirmed: bool, now: i64) -> rusqlite::Result<Result<Settings, String>> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    if who == Actor::Person && !settings::card_lines(&store::load_settings(&tx, project)?, &new).is_empty() {
+        return Ok(Err("Overnight's settings changed while this was being saved; reload them and try again".to_owned()));
+    }
+    // A request is never "the user": Settings and a chat's own `curl` send the same thing.
+    let by = if who == Actor::Person { "request" } else { "ai" };
+    let saved = store::save_settings(&tx, project, new, who, confirmed, by, None, now)?;
+    tx.commit()?;
+    Ok(saved)
 }
 
 pub(crate) fn night_json(db: &rusqlite::Connection, n: &store::Night) -> rusqlite::Result<Value> {
@@ -430,6 +440,22 @@ mod route_tests {
         assert_eq!(st, StatusCode::OK, "{reply}");
         assert!(reply["data"]["pending"].is_null(), "{reply}");
         assert_eq!(get(&app).await["settings"]["weeklyCap"], 10.0);
+    }
+
+    /// Review L1 round 4: a request judged against settings that were then tightened is refused when it is written,
+    /// not saved over them (the check and the write share one transaction).
+    #[tokio::test]
+    async fn a_request_judged_before_a_tightening_is_not_written_over_it() {
+        let (_tmp, s, _app) = demo();
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        let old = Settings { enabled: true, weekly_cap: 20.0, ..Settings::default() };
+        store::save_settings(&db, "demo", old.clone(), Actor::Person, true, "user", None, 0).unwrap().unwrap();
+        // The request was judged against weeklyCap 20 (no change, so no card); the user then lowered it to 10.
+        let tightened = Settings { weekly_cap: 10.0, ..old.clone() };
+        save_request(&db, "demo", tightened, Actor::Person, false, 1).unwrap().unwrap();
+        let stale = save_request(&db, "demo", old.clone(), Actor::Person, false, 2).unwrap();
+        assert!(stale.unwrap_err().contains("changed while this was being saved"));
+        assert_eq!(store::load_settings(&db, "demo").unwrap().weekly_cap, 10.0);
     }
 
     /// The stored settings as `GET` shows them, for comparing.

@@ -242,20 +242,18 @@ pub(crate) fn loosenings(old: &Settings, new: &Settings) -> Vec<(&'static str, S
     for c in n.off.iter().filter(|c| !o.off.contains(c)) {
         out.push(("switch a dangerous category off", format!("Night chats may do \"{}\" without asking.", c.label())));
     }
-    let gone: Vec<&str> = o
-        .extra_commands
-        .iter()
-        .chain(&o.extra_paths)
-        .filter(|c| !n.extra_commands.contains(c) && !n.extra_paths.contains(c))
-        .map(String::as_str)
-        .chain(
-            o.manager_commands
-                .iter()
-                .chain(&o.manager_paths)
-                .filter(|e| !n.manager_commands.contains(e) && !n.manager_paths.contains(e))
-                .map(|e| e.value.as_str()),
-        )
-        .collect();
+    // Each list on its own: an entry moved from the commands to the paths no longer matches a command (review n1).
+    let gone_from = |o: &[String], n: &[String]| o.iter().filter(|c| !n.contains(c)).cloned().collect::<Vec<String>>();
+    let gone_entry = |o: &[ManagerEntry], n: &[ManagerEntry]| {
+        o.iter().filter(|e| !n.iter().any(|m| m.value == e.value)).map(|e| e.value.clone()).collect::<Vec<String>>()
+    };
+    let gone: Vec<String> = [
+        gone_from(&o.extra_commands, &n.extra_commands),
+        gone_from(&o.extra_paths, &n.extra_paths),
+        gone_entry(&o.manager_commands, &n.manager_commands),
+        gone_entry(&o.manager_paths, &n.manager_paths),
+    ]
+    .concat();
     if !gone.is_empty() {
         out.push(("remove an entry from the dangerous list", format!("No longer on the dangerous list: {}.", gone.join(", "))));
     }
@@ -359,7 +357,14 @@ mod tests {
         assert!(apply(&add, old.clone(), Actor::Ai, false).is_err(), "removing needs a person");
         let mut user = old.clone();
         user.dangerous.extra_commands.push("seed".into());
-        assert!(apply(&old, user, Actor::Ai, false).is_err());
+        assert!(apply(&old, user.clone(), Actor::Ai, false).is_err());
+        // Review n1 round 4: an entry moved to the other list no longer matches as it did, so it is a removal.
+        let mut moved = old.clone();
+        moved.dangerous.extra_paths.push("seed".into());
+        assert!(loosenings(&user, &moved).iter().any(|(_, l)| l.contains("No longer on the dangerous list: seed")));
+        let mut manager_moved = add.clone();
+        manager_moved.dangerous.manager_commands = std::mem::take(&mut manager_moved.dangerous.manager_paths);
+        assert!(!loosenings(&add, &manager_moved).is_empty());
     }
 
     #[test]
