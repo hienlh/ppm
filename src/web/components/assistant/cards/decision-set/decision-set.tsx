@@ -116,7 +116,8 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
 
   // A card with no manager chat has no answer box either: nothing to move over, Dismiss is what is left.
   const noManager = !!card && !cardHasManager(card);
-  const rows = card && !noManager ? decisionTiles(card).length + 1 : 0;
+  // An Overnight card takes no words, so it has no reply row.
+  const rows = card && !noManager ? decisionTiles(card).length + (card.sessionId ? 1 : 0) : 0;
   const pickRow = useCallback((row: number) => {
     if (!card) return;
     const tiles = decisionTiles(card);

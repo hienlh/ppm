@@ -299,6 +299,11 @@ export interface AssistantCardPayload {
   /** Failed cards PPM raised: how the turn ended. */
   detected?: boolean;
   /**
+   * Overnight cards (ppm/162): the night and its level; on the morning report, how it went
+   * (`waiting` when something waits for the user, `partly` and `not_done` when items are left).
+   */
+  overnight?: { nightId?: string; night?: string; autonomy?: string; badge?: string; outcome?: "done" | "waiting" | "partly" | "not_done"; project?: string };
+  /**
    * Cards the handed-off work checker raised: the tasks it found, each with the chat working on it,
    * so every surface can offer "Open chat" per task (and open the task by id).
    */

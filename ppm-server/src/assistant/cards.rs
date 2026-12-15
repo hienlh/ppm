@@ -88,12 +88,14 @@ async fn rules_change(State(s):State<Server>,Path(id):Path<String>)->Reply{
 }
 
 /// The person's device and how the request reached PPM, for the session trace.
-fn actor_of(headers:&axum::http::HeaderMap,body:&Value)->card_actions::Actor{
+/// Who pressed, as far as the request shows. A `clientId` counts only while that tab has a `/ws/global` socket open
+/// (ppm/162 review H1 round 3): any request with PPM's token can name one, so an id with no live tab is dropped.
+fn actor_of(s:&Server,headers:&axum::http::HeaderMap,body:&Value)->card_actions::Actor{
     let device=body["deviceId"].as_str().filter(|d|(1..=64).contains(&d.len()) && d.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'));
     let site=headers.get("sec-fetch-site").and_then(|v|v.to_str().ok()).filter(|v|(1..=20).contains(&v.len()) && v.bytes().all(|b|b.is_ascii_lowercase()||b==b'-'));
     let mut actor=card_actions::Actor::ppm();
     actor.device_id=device.map(str::to_owned);
-    actor.client_id=crate::assistant::open_for_user::client_id_from(body["clientId"].as_str());
+    actor.client_id=crate::assistant::open_for_user::client_id_from(body["clientId"].as_str()).filter(|c|s.open_for_user.globals.is_live(c));
     actor.fetch_site=site.map(str::to_owned);
     actor
 }
@@ -107,15 +109,29 @@ async fn press(s:Server,id:String,req:axum::extract::Request,which:Press)->Actio
     let headers=req.headers().clone();
     let raw=axum::body::to_bytes(req.into_body(),MAX_REPLY_BODY_BYTES+1024*1024).await.map_err(|_|too_large())?;
     let body=json_body(&raw)?;
-    let actor=actor_of(&headers,&body);
-    let live=card_live::Live::open(s).await;
+    let actor=actor_of(&s,&headers,&body);
+    if matches!(which,Press::Choose){overnight_tab_check(&s,&id,&actor).await?;}
+    let live=card_live::Live::open(s.clone()).await;
     let forward=live.forward();
-    Ok(sent(match which{
+    let result=match which{
         Press::Ok=>card_actions::ok_card(&id,&body,actor,&live,&live,&forward).await,
         Press::Choose=>card_actions::choose_card_option(&id,&body,actor,&live,&live,&forward).await,
         Press::Reply=>card_actions::reply_to_card(&id,&body,actor,&live,&live,&forward).await,
-    }))
+    };
+    // An Overnight raise a person just allowed reaches the project's settings now, not at the next tick.
+    if result.as_ref().is_ok_and(|x|x.card["payload"]["raise"].is_object()){crate::overnight::raise::apply_now(&s).await;}
+    Ok(sent(result))
 }
+/// An Overnight card (ppm/162, review H1 round 3) changes what a night may do, so a press on it from PPM must come from
+/// a browser tab that is connected to PPM at that moment: the tab's own id, with a `/ws/global` socket open. A request
+/// with PPM's token alone (a `curl`, whatever headers it sets) is refused; Telegram does not come through this route.
+async fn overnight_tab_check(s:&Server,id:&str,actor:&card_actions::Actor)->Result<(),Failure>{
+    let id=id.to_owned();
+    let card=api::db(s.clone(),move|db|Ok(card_store::read(db,&id)?)).await?;
+    if !card.as_ref().is_some_and(card_actions::overnight_pressable){return Ok(());}
+    if actor.client_id.is_some(){Ok(())}else{Err(Failure(StatusCode::FORBIDDEN,"Press this card in an open PPM window, or on Telegram.".into()))}
+}
+
 async fn ok_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Ok).await}
 async fn choose_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Choose).await}
 async fn reply_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Reply).await}

@@ -10,7 +10,7 @@ mod notify;
 pub(crate) mod owner;
 mod problem;
 pub(crate) mod proposals;
-mod providers;
+pub(crate) mod providers;
 pub(crate) use providers::{insert_provider_session, record_provider};
 mod run;
 pub(crate) mod run_block;

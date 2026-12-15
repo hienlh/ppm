@@ -54,7 +54,7 @@ pub fn card_ok_offered(card: &Value) -> bool {
 /// chat"), so a card with no `sessionId` (the handed-off work checker's card in a project with no manager chat, ppm/121)
 /// offered buttons that could only fail. The fit rule stays apart because the pinned TS corpus records it alone.
 pub fn card_ok_shown(card: &Value) -> bool {
-    card_ok_offered(card) && super::card_actions::replies_to_manager(card)
+    card_ok_offered(card) && (super::card_actions::replies_to_manager(card) || super::card_actions::overnight_pressable(card))
 }
 
 #[cfg(test)]

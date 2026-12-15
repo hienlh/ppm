@@ -231,6 +231,16 @@ pub fn replies_to_manager(card: &Value) -> bool {
     card["kind"].as_str().is_some_and(|k| MANAGER_REPLY_CARD_KINDS.contains(&k)) && is_object_str(card, "sessionId")
 }
 
+/// An Overnight card PPM itself asks (ppm/162: the evening card, a level or dangerous-list change): no manager chat
+/// takes the answer, PPM reads the pressed choice from the card. Only its choices can be pressed; there are no words
+/// to forward.
+pub fn overnight_pressable(card: &Value) -> bool {
+    card["kind"] == "needs_decision"
+        && card["payload"]["overnight"].is_object()
+        && !is_object_str(card, "sessionId")
+        && card["payload"]["options"].as_array().is_some_and(|o| !o.is_empty())
+}
+
 /// The Telegram chat or the PPM card the manager's answer to a reply goes back to; an OK gets none.
 pub fn followup_origin(actor: &Actor) -> Option<Value> {
     if actor.channel == "ppm" {
@@ -590,9 +600,33 @@ pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &V
     let Some(option_id) = body["optionId"].as_str() else { return Err(fail(400, "optionId is required")) };
     let Some(option) = options.iter().find(|o| o["id"] == option_id) else { return Err(fail(400, "That is not one of this card's choices.")) };
     let label = option["label"].as_str().unwrap_or("").to_owned();
+    if overnight_pressable(&card) {
+        return answer_overnight(&card, option_id, &label, &actor, cards, env).await;
+    }
     let how = How { actor: actor.clone(), choice: Some((option_id.to_owned(), label.clone())), ..How::default() };
     let answer = json!({"choice":{"id":option_id,"label":label},"note":format!("Chose \"{label}\" {}", actor.where_())});
     answer_by_press(&card, answer, &choice_text(&label), how, Via::Forward, cards, env, forward).await
+}
+
+/// Stores the pressed choice on an Overnight card, with where the press came from: PPM reads it from the card
+/// (`overnight::night`, `overnight::raise`) and decides by the channel whether a person pressed it.
+async fn answer_overnight<C: Cards, E: Env>(card: &Value, option_id: &str, label: &str, actor: &Actor, cards: &C, env: &E) -> Result<Sent, Fail> {
+    let id = card["id"].as_str().unwrap_or("");
+    let mut answer = json!({"by":"user","channel":actor.channel,"at":env.now(),"choice":{"id":option_id,"label":label},
+        "note":format!("Chose \"{label}\" {}", actor.where_())});
+    if let Some(f) = &actor.fetch_site {
+        answer["fetchSite"] = json!(f);
+    }
+    if let Some(c) = &actor.client_id {
+        answer["clientId"] = json!(c);
+    }
+    if let Some(t) = &actor.telegram_chat_id {
+        answer["telegramChatId"] = json!(t);
+    }
+    match cards.transition(id, "answered", Some(answer)).await {
+        Transition { ok: true, card: Some(answered) } => Ok(Sent { card: answered, to: "ppm", project_name: None }),
+        other => Err(already_answered(other.card.unwrap_or_else(|| card.clone()), env.now(), env.zone().as_deref())),
+    }
 }
 
 /// A reply's `voice`: `Ok(None)` when there is none, `Err` when it is not acceptable. Two sources may claim a reply

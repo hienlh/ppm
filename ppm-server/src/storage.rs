@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 10; // 10: `learn_items.replaces_item` and the rest of ppm/154 D (ppm-rs only; 9 is p162's); 8: `learn_effects`, `run_outcomes.in_force_json` (ppm/154 C, ppm-rs only); 7: `learn_items`, `learn_spend`, `learn_backoff`, the `lesson` card kind (ppm/154 B, ppm-rs only); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
+pub const SCHEMA_VERSION: i64 = 10; // 10: `learn_items.replaces_item` and the rest of ppm/154 D (ppm-rs only); 9: `overnight_*` (ppm/162, ppm-rs only); 8: `learn_effects`, `run_outcomes.in_force_json` (ppm/154 C, ppm-rs only); 7: `learn_items`, `learn_spend`, `learn_backoff`, the `lesson` card kind (ppm/154 B, ppm-rs only); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -513,6 +513,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     db.execute_batch(include_str!("jira/schema.sql"))?;
     db.execute_batch(include_str!("tasks/schema.sql"))?;
     crate::learn::ensure_schema(&db)?;
+    crate::overnight::ensure_schema(&db)?;
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {
         db.execute("ALTER TABLE manager_chats ADD COLUMN approves INTEGER NOT NULL DEFAULT 0", [])?;
     }
@@ -561,6 +562,37 @@ mod tests {
         let db = super::open(dir.path()).unwrap().detach();
         assert!(has_turn(&db), "a database from before version 5 gets the column at its next open");
         assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn overnight_tables_reach_a_database_at_versions_6_7_8_and_9() {
+        // Schema 10 is ppm/154 D's, 9 is ppm/162's, 7 and 8 are ppm/154 B's and C's (`learn_*`). Whichever version a
+        // database is at, the next open creates the overnight tables (a database is only skipped at or above the
+        // current version), keeps every learn table and the D column, and ends at the current version.
+        let has = |db: &rusqlite::Connection, table: &str| {
+            db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1").unwrap().exists([table]).unwrap()
+        };
+        for older in [6, 7, 8, 9] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let db = super::open(dir.path()).unwrap().detach();
+                db.execute_batch(&format!(
+                    "DROP TABLE overnight_events; DROP TABLE overnight_items; DROP TABLE overnight_nights; DROP TABLE overnight_settings;
+                     PRAGMA user_version = {older};"
+                ))
+                .unwrap();
+                assert!(!has(&db, "overnight_nights"));
+            }
+            let db = super::open(dir.path()).unwrap().detach();
+            for table in ["learn_items", "learn_effects", "learn_ledger", "overnight_settings", "overnight_nights", "overnight_items", "overnight_events"] {
+                assert!(has(&db, table), "a database at version {older} has {table} after its next open");
+            }
+            let replaces: bool = db
+                .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('learn_items') WHERE name='replaces_item')", [], |r| r.get(0))
+                .unwrap();
+            assert!(replaces, "a database at version {older} has learn_items.replaces_item after its next open");
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
+        }
     }
 
     #[test]
