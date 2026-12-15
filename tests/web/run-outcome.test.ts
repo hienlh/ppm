@@ -35,7 +35,7 @@ it("shows a line only for a rough or failed run", () => {
 it("sums a period without counting stopped runs in the shares", () => {
   const totals = { runs: 11, clean: 8, rough: 1, failed: 1, cancelled: 1, corrections: 2, approvalsDenied: 0, toolErrors: 3, costUsd: 1 };
   expect(describeTotals({ totals, costPerClosedTask: 0.414 })).toEqual([
-    "Clean 80%", "Rough 10%", "Failed 10%", "Corrections 2", "Avg cost per closed task $0.41",
+    "Clean 80%", "Rough 10%", "Failed 10%", "Corrections 2", "Avg cost per closed task $0.41 (API-equivalent on a subscription)",
   ]);
   const none = { ...totals, runs: 0, clean: 0, rough: 0, failed: 0, cancelled: 0, corrections: 0 };
   expect(describeTotals({ totals: none, costPerClosedTask: null })).toEqual(["Clean –", "Rough –", "Failed –", "Corrections 0"]);

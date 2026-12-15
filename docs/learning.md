@@ -23,8 +23,15 @@ PPM measuring how chats go and, in later phases, learning from it. The plan and 
   command palette ("Learning") or a chat's **Runs** (which picks that chat's project). A floating window on a desktop,
   a tab on a phone. It has:
   - a project picker (All projects or one) and 7 / 30 day chips;
-  - a totals line: `12 runs · Clean 82% · Rough 9% · Failed 9% · Corrections 2 · Avg cost per closed task $0.41`
-    (shares leave out stopped turns; the cost appears once a closed PPM task has a linked chat with a known cost);
+  - a totals line: `12 runs · Clean 82% · Rough 9% · Failed 9% · Corrections 2 · Avg cost per closed task $0.41 (API-equivalent on a subscription)`
+    (shares leave out stopped turns; the cost appears once a closed PPM task has a linked chat with a known cost). The
+    cost is the provider's figure at API prices, which a subscription does not bill. A task is charged only the turns
+    its linked chats ran while it was open, and a turn of a chat linked to several open tasks is split evenly between
+    them. A Claude turn reports the chat's running total (`total_cost_usd`, kept across a restart), so each row stores
+    the turn's own part: its total less the largest earlier total below it (a restarted CLI can restore a lower total
+    than it had reached), with the chat's `turn_usage` rows as the earlier totals of a chat older than the scorecard.
+    Tokens are stored the same way, and rows recorded before schema 8 are put right once when it runs. Not handled: a
+    forked chat's first turn, with no earlier totals of its own, carries its parent's total;
   - the rough and failed turns, newest first, each with its chat's title, why, the project and when; a click opens the chat;
   - **Grade each run**, the scorecard's switch (on by default). Off: nothing new is recorded, rows already kept stay.
 
@@ -216,9 +223,14 @@ or is never used, a card asks the person whether to remove it. Nothing is remove
   (the rough+failed rate moved by 0.15 or more **and** the correction rate moved the same way), otherwise
   `no_effect`. Fewer than 10 runs before is `no_effect` too ("no runs before to compare", or "only N runs before, too
   few to compare"): three clean runs then two rough ones in ten is not evidence of harm. Because the after window is
-  the first 20 runs, a lesson adopted after those is no confound, however many runs follow.
+  the first 20 runs, a lesson adopted after those is no confound, however many runs follow. The same choice means a
+  lesson that starts hurting only after its first 20 runs is not detected: a deliberate trade-off for a verdict that
+  settles and cannot be confounded for ever.
 - **Retire cards** for `hurt`, and for `unused` from 40 runs on; at most 3 a week across projects; never for a locked
   lesson; never twice for one lesson within 30 days, whatever the answer. Hurting lessons go first, then the oldest.
+  After **Keep**, a lesson is asked about again only when the verdict or the numbers its card was raised on (both
+  windows, kept in `payload.retire.basis`) have changed: new runs in an after window that was not yet full. Once the
+  after window has its 20 runs those numbers never move, so Keep on a settled verdict holds like Lock.
 - The job runs 5 minutes after start when the last run is a day old, then every 24 hours. It measures whatever the
   switch says; with `effects` off it sends no cards. One job runs at a time (the daily run and Measure now share a
   lock), so the cards it counts against the week's three include every card the other one raised.
@@ -230,7 +242,9 @@ or is never used, a card asks the person whether to remove it. Nothing is remove
 Schema 8: `learn_effects` (one row per lesson per run: the two windows, rates, corrections, runs since, in play,
 confounded count, verdict and the line; the newest 30 per lesson, rows of deleted lessons dropped) and
 `run_outcomes.in_force_json` (`{items, inPlay}`, absent when nothing was in force). A retire card is a `lesson` card with
-`payload.retire` (`verdict`, `line`, `lesson`, `target`), so no card kind was added.
+`payload.retire` (`verdict`, `line`, `lesson`, `target`, `basis`), so no card kind was added. Schema 8 also adds
+`run_outcomes.cost_total_usd`, `tokens_in_total` and `tokens_out_total`: a Claude turn's running totals, from which its
+own `cost_usd` and tokens are taken (see the totals line above).
 
 ### API
 

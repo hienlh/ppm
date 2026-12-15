@@ -37,7 +37,8 @@ const MOVE: f64 = 0.15;
 const KEEP_ROWS: i64 = 30;
 /// Retire cards across every project in 7 days.
 pub(crate) const RETIRE_CARDS_PER_WEEK: i64 = 3;
-/// A lesson asked about is not asked about again for this long, whatever the answer.
+/// A lesson asked about is not asked about again for this long, whatever the answer. After Keep, it is asked about
+/// again only once the numbers its card showed have changed ([`kept_same`]).
 const ASK_AGAIN_MS: i64 = 30 * DAY_MS;
 /// Where a run counts for project rules and memory: started by a person (or a spec task, read from `spec_slug`).
 pub(crate) const PERSON_ORIGINS: &[&str] = &["ws", "telegram", "watch"];
@@ -317,7 +318,8 @@ pub(crate) fn run(db: &Connection, now: i64) -> rusqlite::Result<(usize, Vec<Can
     for item in &adopted {
         let e = compute(db, item)?;
         store(db, item, &e, now)?;
-        if wants_retire(&e) && item["locked"] != true && !asked_recently(db, item["id"].as_str().unwrap_or(""), now)? {
+        let id = item["id"].as_str().unwrap_or("");
+        if wants_retire(&e) && item["locked"] != true && !asked_recently(db, id, now)? && !kept_same(db, id, &e)? {
             wanted.push(Candidate { item: item.clone(), effect: e });
         }
     }
@@ -339,6 +341,41 @@ fn asked_recently(db: &Connection, item_id: &str, now: i64) -> rusqlite::Result<
         params![item_id, now - ASK_AGAIN_MS],
         |r| r.get(0),
     )
+}
+
+/// The numbers a retire card was raised on: both windows. With the after window fixed at the first 20 runs, they stop
+/// changing once a lesson has those runs, so an unchanged basis means the person already answered this evidence.
+fn basis(e: &Effect) -> Value {
+    let w = |w: Window| json!([w.runs, w.bad, w.corrections]);
+    json!({"before": w(e.before), "after": w(e.after)})
+}
+
+/// The lesson's last retire card was answered Keep on the same verdict and the same numbers: asking again would only
+/// repeat it. New runs in a window that was not yet full, or another verdict, make it worth asking again.
+fn kept_same(db: &Connection, item_id: &str, e: &Effect) -> rusqlite::Result<bool> {
+    let last: Option<(Option<String>, String)> = db
+        .query_row(
+            &format!(
+                "SELECT json_extract(answer_json,'$.note'), payload_json FROM assistant_cards
+                 WHERE {IS_RETIRE} AND json_extract(payload_json,'$.learnItem')=?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ),
+            [item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(note), payload)) = last else { return Ok(false) };
+    let retire = serde_json::from_str::<Value>(&payload).unwrap_or_default()["retire"].take();
+    Ok(note == "Kept" && retire["verdict"] == e.verdict && retire["basis"] == basis(e))
+}
+
+/// A retire card's payload: the lesson, and the verdict, line and numbers it was raised on.
+pub(crate) fn retire_payload(item: &Value, e: &Effect) -> Value {
+    let line = line(e, item["decidedAt"].as_i64().unwrap_or(0), item["target"] == "memory");
+    json!({
+        "learnItem": item["id"],
+        "projectName": item["project"],
+        "retire": {"verdict": e.verdict, "line": line, "lesson": item["lesson"], "target": item["target"], "basis": basis(e)},
+    })
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -366,12 +403,7 @@ pub(crate) async fn raise_retire(s: &Server, c: &Candidate) {
     let stored = api::db(s.clone(), move |db| {
         let (title, body) = retire_text(&item, &e);
         let project_key = api::project_path(db, item["project"].as_str().unwrap_or("")).ok();
-        let line = line(&e, item["decidedAt"].as_i64().unwrap_or(0), item["target"] == "memory");
-        let payload = json!({
-            "learnItem": item["id"],
-            "projectName": item["project"],
-            "retire": {"verdict": e.verdict, "line": line, "lesson": item["lesson"], "target": item["target"]},
-        });
+        let payload = retire_payload(&item, &e);
         let card = card_store::insert(
             db,
             &card_store::NewCardRow {
@@ -696,6 +728,35 @@ mod tests {
         assert!(run(&db, now).unwrap().1.is_empty(), "the week's three are spent");
         let later = run(&db, now + 8 * DAY_MS).unwrap().1;
         assert_eq!(later.len(), 2, "a week on: only the two never asked about");
+    }
+
+    #[test]
+    fn keep_holds_until_the_numbers_the_card_showed_change() {
+        let (_tmp, db) = seed();
+        let now = jiff::Timestamp::now().as_millisecond();
+        let at = now - 100 * DAY_MS;
+        adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", at, None);
+        runs(&db, "agent-1", "ws", at - DAY_MS, 20, 0, 0, None);
+        // 12 of the 20 runs the after window will count: hurt already, not settled yet.
+        runs(&db, "agent-1", "ws", at + DAY_MS, 12, 8, 8, None);
+        let ask = |when: i64, note: &str| {
+            let c = run(&db, when).unwrap().1.pop().expect("a retire card is due");
+            let card = card_store::insert(&db, &card_store::NewCardRow {
+                kind: "lesson", project_key: None, session_id: None, title: "t", body: "b", payload: &retire_payload(&c.item, &c.effect), wake: "none", at: when,
+            }).unwrap();
+            db.execute("UPDATE assistant_cards SET status='answered', answer_json=?2 WHERE id=?1", params![card, json!({"by": "user", "note": note}).to_string()]).unwrap();
+        };
+        ask(now, "Kept");
+        assert!(run(&db, now + 31 * DAY_MS).unwrap().1.is_empty(), "the same numbers, already answered Keep");
+        // The window fills: new evidence, so it is worth asking again.
+        runs(&db, "agent-1", "ws", at + 2 * DAY_MS, 8, 8, 8, None);
+        ask(now + 31 * DAY_MS, "Kept");
+        // Now the first 20 runs are in and the numbers never move again: Keep on them holds like Lock.
+        runs(&db, "agent-1", "ws", at + 3 * DAY_MS, 20, 20, 20, None);
+        assert!(run(&db, now + 400 * DAY_MS).unwrap().1.is_empty(), "a settled verdict answered Keep is not asked again");
+        // An answer other than Keep (a card that was only dismissed, say) does not hold it back.
+        db.execute("UPDATE assistant_cards SET answer_json=json_set(answer_json,'$.note','Dismissed')", []).unwrap();
+        assert_eq!(run(&db, now + 400 * DAY_MS).unwrap().1.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

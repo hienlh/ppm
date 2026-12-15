@@ -231,19 +231,82 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     let grade = grade(o, false, verdict.as_deref());
     let t = &o.tally;
     let in_force = super::effects::in_force_json(db, session, project, &t.memory_refs)?;
+    // Claude reports the chat's running totals (`total_cost_usd`, and the usage summed over its life, kept across a
+    // restart), not the turn's own: the row keeps the turn's part and the totals it was taken from.
+    let (cost, tokens_in, tokens_out, totals) = if provider == "claude" {
+        let part = |total: Option<f64>, (ours, theirs): (&str, &str)| -> rusqlite::Result<Option<f64>> {
+            let Some(total) = total else { return Ok(None) };
+            Ok(Some(total - previous_total(db, session, ours, theirs, total, None)?.unwrap_or(0.0)))
+        };
+        let cost = part(t.cost_usd, COST_TOTALS)?;
+        let tin = part(t.tokens_in.map(|n| n as f64), TOKENS_IN_TOTALS)?.map(|n| n.round() as i64);
+        let tout = part(t.tokens_out.map(|n| n as f64), TOKENS_OUT_TOTALS)?.map(|n| n.round() as i64);
+        (cost, tin, tout, (t.cost_usd, t.tokens_in, t.tokens_out))
+    } else {
+        (t.cost_usd, t.tokens_in, t.tokens_out, (None, None, None))
+    };
     db.execute(
         "INSERT INTO run_outcomes(session_id,project,provider_id,turn_id,origin,started_at,ended_at,grade,end_kind,subtype,
-           tool_errors,errors,approvals_denied,hard_limits,corrected,cost_usd,tokens_in,tokens_out,spec_slug,spec_task,spec_verdict,in_force_json)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)",
+           tool_errors,errors,approvals_denied,hard_limits,corrected,cost_usd,tokens_in,tokens_out,spec_slug,spec_task,spec_verdict,in_force_json,
+           cost_total_usd,tokens_in_total,tokens_out_total)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)",
         params![
             session, project, provider, o.turn_id, o.origin, t.started_at, o.ended_at, grade, o.end_kind, t.subtype,
-            t.tool_errors, t.errors, t.approvals_denied, t.hard_limits, t.cost_usd, t.tokens_in, t.tokens_out,
-            spec.as_ref().map(|s| &s.0), spec.as_ref().map(|s| &s.1), verdict, in_force
+            t.tool_errors, t.errors, t.approvals_denied, t.hard_limits, cost, tokens_in, tokens_out,
+            spec.as_ref().map(|s| &s.0), spec.as_ref().map(|s| &s.1), verdict, in_force, totals.0, totals.1, totals.2
         ],
     )?;
     let id = db.last_insert_rowid();
     maybe_prune(db, o.ended_at);
     row_by_id(db, id).map(|r| r.unwrap_or(Value::Null))
+}
+
+/// Where a Claude chat's running totals are kept: this table's column, and `turn_usage`'s, which has every turn of the
+/// chat from before the scorecard existed.
+const COST_TOTALS: (&str, &str) = ("cost_total_usd", "cost_usd");
+const TOKENS_IN_TOTALS: (&str, &str) = ("tokens_in_total", "input_tokens");
+const TOKENS_OUT_TOTALS: (&str, &str) = ("tokens_out_total", "output_tokens");
+
+/// The chat's running total before this turn: the largest earlier total below `total`. Not simply the last one: a
+/// restarted CLI can restore a lower total than it reached (the manager chat went $793.90 → $787.25), and the turn's
+/// part is then what it added to the restored total. None for a chat's first turn anywhere; `before` limits the rows of
+/// this table to those stored before it (the backfill).
+fn previous_total(db: &Connection, session: &str, ours: &str, theirs: &str, total: f64, before: Option<i64>) -> rusqlite::Result<Option<f64>> {
+    db.query_row(
+        &format!(
+            "SELECT max(v) FROM (
+               SELECT {ours} v FROM run_outcomes WHERE session_id=?1 AND provider_id='claude' AND {ours}<=?2 AND (?3 IS NULL OR id<?3)
+               UNION ALL SELECT {theirs} FROM turn_usage WHERE session_id=?1 AND {theirs}<?2)"
+        ),
+        params![session, total, before],
+        |r| r.get(0),
+    )
+}
+
+/// Rows stored before the totals had columns hold Claude's running totals as their cost and tokens: keep those as the
+/// totals and put each row's own part in their place.
+pub(crate) fn backfill_turn_parts(db: &Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE run_outcomes SET cost_total_usd=cost_usd, tokens_in_total=tokens_in, tokens_out_total=tokens_out
+         WHERE provider_id='claude' AND cost_total_usd IS NULL AND tokens_in_total IS NULL AND tokens_out_total IS NULL",
+        [],
+    )?;
+    let rows: Vec<(i64, String, Option<f64>, Option<f64>, Option<f64>)> = db
+        .prepare("SELECT id, session_id, cost_total_usd, tokens_in_total, tokens_out_total FROM run_outcomes WHERE provider_id='claude'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, session, cost, tin, tout) in rows {
+        let part = |total: Option<f64>, (ours, theirs): (&str, &str)| -> rusqlite::Result<Option<f64>> {
+            let Some(total) = total else { return Ok(None) };
+            Ok(Some(total - previous_total(db, &session, ours, theirs, total, Some(id))?.unwrap_or(0.0)))
+        };
+        let (c, i, o) = (part(cost, COST_TOTALS)?, part(tin, TOKENS_IN_TOTALS)?, part(tout, TOKENS_OUT_TOTALS)?);
+        db.execute(
+            "UPDATE run_outcomes SET cost_usd=?2, tokens_in=?3, tokens_out=?4 WHERE id=?1",
+            params![id, c, i.map(|n| n.round() as i64), o.map(|n| n.round() as i64)],
+        )?;
+    }
+    Ok(())
 }
 
 /// The turn `turn_id` of `session` was corrected; a clean turn becomes rough. Answers the row when there was one.
@@ -333,14 +396,21 @@ pub(crate) fn summary(db: &Connection, project: Option<&str>, since: i64, limit:
             }))
         },
     )?;
-    // Cost per closed task: tasks closed in the window, each costing what the runs of its linked chats cost.
+    // Cost per closed task: tasks closed in the window, each costing the runs of its linked chats made while it was
+    // open. A run of a chat several open tasks link (a manager, a reviewer) is shared out between them, not charged
+    // to each in full.
     let per_task: Option<f64> = db
         .query_row(
             &format!(
-                "SELECT avg(c) FROM (SELECT t.id, sum(coalesce(r.cost_usd,0)) c FROM tasks t
-                   JOIN task_links l ON l.task_id=t.id AND l.kind='session'
-                   JOIN run_outcomes r ON r.session_id=l.ref
-                 WHERE t.closed_at>=? AND t.deleted_at IS NULL AND {} GROUP BY t.id)",
+                "WITH share AS (
+                   SELECT DISTINCT t.id task, r.id run, coalesce(r.cost_usd,0) cost FROM tasks t
+                     JOIN task_links l ON l.task_id=t.id AND l.kind='session'
+                     JOIN run_outcomes r ON r.session_id=l.ref AND r.ended_at>=t.created_at AND (t.closed_at IS NULL OR r.ended_at<=t.closed_at)
+                   WHERE t.deleted_at IS NULL),
+                 ways AS (SELECT run, count(*) n FROM share GROUP BY run)
+                 SELECT avg(c) FROM (SELECT s.task, sum(s.cost / w.n) c FROM share s JOIN ways w ON w.run=s.run
+                   JOIN tasks t ON t.id=s.task JOIN run_outcomes r ON r.id=s.run
+                 WHERE t.closed_at>=? AND {} GROUP BY s.task)",
                 if project.is_some() { "r.project=?" } else { "1" }
             ),
             p.as_slice(),
@@ -484,6 +554,101 @@ mod tests {
         assert_eq!(alpha["runs"][0]["sessionId"], "s1");
         assert_eq!(latest_for_session(&db, &["s0", "s1"]).unwrap().unwrap()["sessionId"], "s1");
         assert_eq!(prune(&db, 2 + RETENTION_MS + 1).unwrap(), 2);
+    }
+
+    /// A Claude turn reports the chat's running totals; a row keeps the turn's own part.
+    #[test]
+    fn a_claude_row_keeps_its_own_turns_cost_not_the_chats_running_total() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let turn = |cost: f64, tin: i64, tout: i64| {
+            outcome("done", move |t| {
+                t.see(&json!({"type": "done", "resultSubtype": "success", "costUsd": cost, "usage": {"inputTokens": tin, "outputTokens": tout}}))
+            })
+        };
+        let parts = |rows: Vec<Value>| rows.iter().map(|r| (r["costUsd"].as_f64().unwrap(), r["tokensIn"].as_i64().unwrap())).collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        for (cost, tin) in [(1.0, 100), (1.5, 160), (1.75, 200)] {
+            rows.push(insert(&db, "s1", "alpha", "claude", &turn(cost, tin, 10)).unwrap());
+        }
+        // A restarted CLI restored a lower total than it had reached: the turn is what it added to that.
+        rows.push(insert(&db, "s1", "alpha", "claude", &turn(1.625, 170, 12)).unwrap());
+        let got = parts(rows);
+        let want = [(1.0, 100), (0.5, 60), (0.25, 40), (0.125, 10)];
+        for (g, w) in got.iter().zip(want) {
+            assert!((g.0 - w.0).abs() < 1e-9 && g.1 == w.1, "{got:?}");
+        }
+        // A chat older than the scorecard: its first row takes off what `turn_usage` had before this turn.
+        for c in [300.0, 300.5] {
+            db.execute("INSERT INTO turn_usage(session_id, input_tokens, output_tokens, cost_usd) VALUES('s2', 9000, 900, ?1)", [c]).unwrap();
+        }
+        let first = insert(&db, "s2", "alpha", "claude", &turn(300.5, 9000, 900)).unwrap();
+        assert!((first["costUsd"].as_f64().unwrap() - 0.5).abs() < 1e-9, "{first}");
+        // Another provider's cost is its turn's already.
+        let codex = insert(&db, "s3", "alpha", "codex", &turn(0.25, 5, 5)).unwrap();
+        assert_eq!(codex["costUsd"], 0.25);
+        let summed = summary(&db, Some("alpha"), 0, 50).unwrap()["totals"]["costUsd"].as_f64().unwrap();
+        // s1 spent 1.75, then 0.125 on top of the restored 1.625.
+        assert!((summed - (1.875 + 0.5 + 0.25)).abs() < 1e-9, "{summed}");
+    }
+
+    #[test]
+    fn rows_stored_with_running_totals_are_put_right_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        for (session, provider, cost, tin) in [("s1", "claude", 10.0, 1000), ("s1", "claude", 10.25, 1040), ("s1", "claude", 9.75, 980), ("s2", "codex", 0.5, 7)] {
+            db.execute(
+                "INSERT INTO run_outcomes(session_id,project,provider_id,origin,started_at,ended_at,grade,end_kind,cost_usd,tokens_in,tokens_out)
+                 VALUES(?1,'alpha',?2,'ws',1,1,'clean','done',?3,?4,1)",
+                params![session, provider, cost, tin],
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO turn_usage(session_id, input_tokens, output_tokens, cost_usd) VALUES('s1', 950, 1, 9.5)", []).unwrap();
+        db.execute("UPDATE run_outcomes SET cost_total_usd=NULL, tokens_in_total=NULL, tokens_out_total=NULL", []).unwrap();
+        backfill_turn_parts(&db).unwrap();
+        backfill_turn_parts(&db).unwrap();
+        let got: Vec<(f64, i64, Option<f64>)> = db
+            .prepare("SELECT cost_usd, tokens_in, cost_total_usd FROM run_outcomes ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // 10.0 after turn_usage's 9.5; 0.25 more; a restore to 9.75 added 0.25 to 9.5; codex untouched.
+        assert_eq!(got, vec![(0.5, 50, Some(10.0)), (0.25, 40, Some(10.25)), (0.25, 30, Some(9.75)), (0.5, 7, None)]);
+    }
+
+    #[test]
+    fn a_chat_linked_to_several_tasks_is_shared_out_and_only_while_each_was_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let task = |id: &str, n: i64, created: i64, closed: Option<i64>| {
+            db.execute(
+                "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,created_at,updated_at,closed_at)
+                 VALUES(?1,'/alpha',?2,'t','done','week','should',?3,?3,?4)",
+                params![id, n, created, closed],
+            )
+            .unwrap();
+            db.execute("INSERT INTO task_links(id,task_id,kind,ref,added_at) VALUES(?1,?2,'session','reviewer',0)", params![format!("l{n}"), id]).unwrap();
+        };
+        let run = |at: i64, cost: f64| {
+            db.execute(
+                "INSERT INTO run_outcomes(session_id,project,provider_id,origin,started_at,ended_at,grade,end_kind,cost_usd)
+                 VALUES('reviewer','alpha','codex','session',?1,?1,'clean','done',?2)",
+                params![at, cost],
+            )
+            .unwrap();
+        };
+        // Three tasks open together, closed at 200: the reviewer's 3.0 at 150 is a third each.
+        task("a", 1, 100, Some(200));
+        task("b", 2, 100, Some(200));
+        task("c", 3, 100, Some(200));
+        run(150, 3.0);
+        // After they closed, the same chat works on: none of it is theirs.
+        run(500, 90.0);
+        let per = summary(&db, None, 0, 50).unwrap()["costPerClosedTask"].as_f64().unwrap();
+        assert!((per - 1.0).abs() < 1e-9, "{per}");
     }
 
     #[test]
