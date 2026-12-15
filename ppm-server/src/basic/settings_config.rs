@@ -22,6 +22,42 @@ pub fn routes() -> Router<Server> {
         .route("/api/settings/storage", get(storage))
         .route("/api/settings/session-trace", put(session_trace))
         .route("/api/settings/config-key", put(config_key))
+        .route("/api/settings/next-step", get(next_step_get).put(next_step_put))
+}
+
+// ---- next-step box (ppm/155)
+
+/// The `next_step` tool's switch, the fallback's settings, and what the fallback spent today.
+fn next_step_reply(s: &Server, ai: &Value) -> Value {
+    let fallback = crate::next_step::fallback_from_ai(ai);
+    json!({
+        "tool": crate::tab_tools::tool_on(ai, crate::next_step::TOOL),
+        "fallback": fallback.enabled,
+        "daily_budget_usd": fallback.daily_budget_usd,
+        "spentTodayUsd": crate::next_step::live::spent_today(s),
+    })
+}
+
+/// `GET /api/settings/next-step`.
+async fn next_step_get(State(s): State<Server>) -> Reply {
+    let ai = db(s.clone(), |c| Ok(store::get(c, "ai")?.unwrap_or(Value::Null)))
+        .await
+        .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.1))?;
+    Ok(ok(next_step_reply(&s, &ai)))
+}
+
+/// `PUT /api/settings/next-step`: any of `tool`, `fallback`, `daily_budget_usd`; unknown fields are refused.
+async fn next_step_put(State(s): State<Server>, body: Bytes) -> Reply {
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let patch = crate::next_step::validate_patch(&body).map_err(|e| bad(&e))?;
+    let ai = db(s.clone(), move |c| {
+        let mut ai = store::get(c, "ai")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+        crate::next_step::apply_patch(&mut ai, &patch);
+        store::put(c, "ai", &ai)?;
+        Ok(ai)
+    })
+    .await?;
+    Ok(ok(next_step_reply(&s, &ai)))
 }
 
 /// A JavaScript number as JSON: whole values print without a fraction.

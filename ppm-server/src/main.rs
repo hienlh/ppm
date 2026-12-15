@@ -70,6 +70,7 @@ mod android;
 mod speech;
 mod suggestions;
 mod usage_breakdown;
+mod next_step;
 mod remote_desktop;
 mod static_files;
 mod user_scope;
@@ -616,6 +617,8 @@ async fn run() -> storage::Result<()> {
     learn::triggers::start((*root).clone());
     // ppm/154 phase C: each lesson's effect measured once a day (SQL only), retire cards when effects are on.
     learn::effects::start((*root).clone());
+    // The next-step box (ppm/155) listens to every chat through the lifecycle bus, as the suggestions do.
+    next_step::live::start((*root).clone());
     let shutdown_signals = ShutdownSignals::install(&root.home);
     assistant::startup::start((*root).clone());
     // Chats a manager handed work to that stopped where nothing will start them again: told to that manager.

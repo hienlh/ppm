@@ -28,6 +28,7 @@ import { MemoryGuardSettingsFields } from "./memory-guard-settings";
 import { ChatWakeSettingsFields } from "./chat-wake-settings";
 import { MachineGuardSettingsFields } from "./machine-guard-settings";
 import { NextMessageSuggestionsSettings } from "./next-message-suggestions-settings";
+import { NextStepSettingsBlock } from "./next-step-settings";
 import type { ProviderProbeStatus } from "../../../shared/provider-probe-status";
 
 const PERMISSION_MODE_OPTIONS = [
@@ -341,6 +342,8 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
         labelSize={labelSize}
         fieldGap={fieldGap}
       />
+
+      <NextStepSettingsBlock compact={compact} labelSize={labelSize} fieldGap={fieldGap} />
 
       {/* Provider tabs */}
       {providerTabs.length > 1 && (

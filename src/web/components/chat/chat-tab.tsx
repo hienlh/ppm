@@ -74,6 +74,8 @@ import { ComposerSuggestionChip } from "./composer-suggestion-chip";
 import { feedbackToSend, suggestionToShow, type ChatSuggestion, type SuggestionFeedbackSent } from "@/lib/next-message-suggestion";
 
 import { useIsMobile } from "@/hooks/use-is-mobile";
+import { nextStepToShow } from "@/lib/next-step";
+import { NextStepBox } from "./next-step-box";
 import { buildMessageWithAttachments } from "./build-message-with-attachments";
 import { NewChatProviderGate, useNewChatPreparation } from "./new-chat-provider-gate";
 import { UserBubble } from "./message-user-bubble";
@@ -633,6 +635,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     runOutcome,
     aiApprovedMarks,
     promptSuggestion,
+    nextStep,
     sessionPermission,
     boundPermissionMode,
     statusMessage,
@@ -907,7 +910,12 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     () => (providerId === "claude" && promptSuggestion ? { id: `${CLAUDE_PROMPT_SUGGESTION_ID}${promptSuggestion}`, text: promptSuggestion } : null),
     [providerId, promptSuggestion],
   );
-  const shownSuggestion = suggestionToShow({
+  // The next-step box under the last answer (ppm/155): its buttons send their label as a message, and while it shows
+  // the suggestion stays hidden — the box's first reply is the AI's own pick for the same moment.
+  const shownNextStep = nextStepToShow({ box: nextStep, idle: phase === "idle", disabled: firstSendPending || !!composerOverride || !isConnected });
+  // Sent the way Continue under a stopped turn is: the label alone, in the chat's mode. The server withdraws the box.
+  const sendNextStepReply = useCallback((label: string) => sendMessage(label, { permissionMode }), [sendMessage, permissionMode]);
+  const shownSuggestion = shownNextStep ? null : suggestionToShow({
     suggestion: suggestion ?? claudePromptSuggestion,
     hiddenId: hiddenSuggestionId,
     idle: phase === "idle",
@@ -1807,6 +1815,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
       )}
       {/* What PPM suggested or learned from this chat (ppm/154 phase D3) */}
       {!assistant && <LessonsLine sessionId={sessionId} projectName={projectName} idle={phase === "idle"} />}
+      <NextStepBox box={shownNextStep} onReply={sendNextStepReply} />
 
       {/* MCP servers this session cannot use until someone signs in (a project-scoped flow) */}
       {!assistant && <McpSignInBar key={sessionId ?? "draft"} needsAuth={mcpNeedsAuth} notices={mcpSignInNotices} projectName={projectName || undefined} />}
@@ -2035,6 +2044,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             promptCache={promptCache}
             offline={connectionStage !== "hidden"}
             idlePlaceholder={phase === "idle" && turnStop && isSessionMissingStop(turnStop) ? "Message to start fresh…" : undefined}
+            onQuickReply={shownNextStep ? () => sendNextStepReply(shownNextStep.replies[0]!) : undefined}
             suggestion={shownSuggestion}
             onSuggestionUsed={handleSuggestionUsed}
             onSuggestionDismissed={handleSuggestionDismissed}

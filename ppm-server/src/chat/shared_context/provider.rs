@@ -30,6 +30,18 @@ PPM keeps a daily journal for this project: one page per day that the user reads
 The tools are on PPM's tab tools MCP server: ppm-tabs in Claude, where they are named mcp__ppm-tabs__journal_append and mcp__ppm-tabs__journal_read (load them with ToolSearch if they are deferred); ppm_tabs in Codex.
 </ppm_journal_guide>";
 
+/// `<ppm_next_step_guide>` (ppm/155, ppm-rs's own): when to fill the next-step box, adapted from Claude desktop's
+/// `wrap_up` instruction.
+pub(crate) const NEXT_STEP_GUIDE: &str = "\
+<ppm_next_step_guide>
+PPM draws a next-step box under your answer: a short recap and, when the turn leaves the user a decision or a step to take, one short question with one to three reply buttons they can press instead of typing.
+- Close every turn in which you changed files, ran commands or finished a piece of work with one next_step call, after your full answer (the box never replaces it). Skip it for short answers and plain conversation.
+- recap: two or three short sentences on what is now true and what is not done or not verified.
+- ask (only when something waits on the user): the decision alone, no reason, no recommendation, no list of the options. Ask it in your answer too. replies: one to three buttons of one to three words that answer it, in the user's language, your recommendation first.
+- A turn with nothing pending sends the recap alone, and PPM then draws no box. Never repeat an offer the user passed over.
+The tool is on PPM's tab tools MCP server: mcp__ppm-tabs__next_step in Claude (load it with ToolSearch if it is deferred); ppm_tabs in Codex.
+</ppm_next_step_guide>";
+
 /// Exact `<ppm_memory_guide>` block (`src/services/memory/memory-context.ts`).
 pub(crate) const MEMORY_GUIDE: &str = "\
 <ppm_memory_guide>
