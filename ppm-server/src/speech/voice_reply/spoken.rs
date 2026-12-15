@@ -307,12 +307,26 @@ fn language_for(text: &str, hint: Option<&str>) -> Option<String> {
 /// short is back in about 2 s.
 pub(crate) const OPENING_CHARS: usize = 300;
 
-/// How an answer is read: as it is, or through Haiku whole, or through Haiku in two pieces (the opening first).
+/// After the opening, up to about this many characters are a piece of their own when more follows. Measured (ppm/156
+/// n2): Haiku writes about 170 characters a second while the voice reads about 16, so the opening's ~11 s of speech
+/// covered a 1,200-character piece but not the 3,600 that followed it (9 s of silence); the middle's own minute and
+/// more of speech then covers the rest at any length up to the cap.
+pub(crate) const MIDDLE_CHARS: usize = 1_200;
+
+/// How an answer is read: as it is, or through Haiku whole, or through Haiku in pieces (two or three, the opening
+/// first), every piece's call started at once and the pieces read in order.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Plan {
     Ready(SpokenText),
     Whole(String),
-    Split { opening: String, rest: String },
+    Pieces(Vec<String>),
+}
+
+/// `text`'s leading sentences up to about `max_chars`, and what follows them; `None` when either would be empty.
+fn split_lead(text: &str, max_chars: usize) -> Option<(String, String)> {
+    let lead = leading_sentences(text, max_chars);
+    let rest = js_trim(flat(text).strip_prefix(lead.as_str())?).to_owned();
+    (!lead.is_empty() && !rest.is_empty()).then_some((lead, rest))
 }
 
 /// What to read for `answer`, or `None` when there is nothing to say or only in a language the voice cannot read.
@@ -331,11 +345,14 @@ pub(crate) fn plan(answer: &str, hint_lang: Option<&str>, scrub: &(dyn Fn(&str) 
     if stripped.chars().count() <= OPENING_CHARS * 2 {
         return Some(Plan::Whole(stripped));
     }
-    let opening = leading_sentences(&stripped, OPENING_CHARS);
-    match flat(&stripped).strip_prefix(opening.as_str()).map(|r| js_trim(r).to_owned()) {
-        Some(rest) if !opening.is_empty() && !rest.is_empty() => Some(Plan::Split { opening, rest }),
-        _ => Some(Plan::Whole(stripped)),
+    let Some((opening, rest)) = split_lead(&stripped, OPENING_CHARS) else { return Some(Plan::Whole(stripped)) };
+    if rest.chars().count() <= MIDDLE_CHARS {
+        return Some(Plan::Pieces(vec![opening, rest]));
     }
+    Some(match split_lead(&rest, MIDDLE_CHARS) {
+        Some((middle, last)) => Plan::Pieces(vec![opening, middle, last]),
+        None => Plan::Pieces(vec![opening, rest]),
+    })
 }
 
 /// One piece made speakable by Haiku (`ask` is one call `(system, prompt)`), or read as it is when Haiku cannot.
@@ -377,7 +394,7 @@ where
     match plan(answer, hint_lang, scrub)? {
         Plan::Ready(t) => Some(t),
         Plan::Whole(stripped) => spoken_by_haiku(&stripped, hint_lang, scrub, ask).await,
-        Plan::Split { opening, rest } => spoken_by_haiku(&format!("{opening} {rest}"), hint_lang, scrub, ask).await,
+        Plan::Pieces(pieces) => spoken_by_haiku(&pieces.join(" "), hint_lang, scrub, ask).await,
     }
 }
 
@@ -502,12 +519,39 @@ mod tests {
     #[test]
     fn a_long_answer_is_read_from_its_opening_while_haiku_writes_the_rest() {
         let scrub = |t: &str| t.to_owned();
+        let pieces = |text: &str| match plan(text, Some("en"), &scrub) {
+            Some(Plan::Pieces(p)) => p,
+            other => panic!("not in pieces: {other:?}"),
+        };
+        // One piece: short enough for one Haiku call.
         let short = "The release 0.26 went out today. All 42 tests pass and the docs are updated.";
-        assert!(!matches!(plan(short, Some("en"), &scrub), Some(Plan::Split { .. })), "a short answer is not split");
-        let long = "The step number 1 is done. ".repeat(40);
-        let Some(Plan::Split { opening, rest }) = plan(&long, Some("en"), &scrub) else { panic!("not split") };
-        assert!(opening.chars().count() <= OPENING_CHARS && opening.ends_with("is done."), "{opening}");
-        assert_eq!(format!("{opening} {rest}"), long.trim_end(), "nothing lost or repeated between the two");
-        assert!(rest.starts_with("The step"), "{rest}");
+        assert!(matches!(plan(short, Some("en"), &scrub), Some(Plan::Whole(_))));
+        let sentence = "The step number 1 is done. "; // 27 characters
+        assert!(matches!(plan(&sentence.repeat(22), Some("en"), &scrub), Some(Plan::Whole(_))), "594 characters are one piece");
+
+        // Two pieces: the opening, then a rest that fits in the middle's size.
+        let two = sentence.repeat(40);
+        let p = pieces(&two);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p[0].chars().count() <= OPENING_CHARS && p[0].ends_with("is done."), "{}", p[0]);
+        assert!(p[1].starts_with("The step") && p[1].chars().count() <= MIDDLE_CHARS);
+        assert_eq!(p.join(" "), two.trim_end(), "nothing lost or repeated between the pieces");
+
+        // Three pieces: the opening, a middle cut at a sentence near MIDDLE_CHARS, and the rest.
+        let three = sentence.repeat(140);
+        let p = pieces(&three);
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(p[0].chars().count() <= OPENING_CHARS && p[0].ends_with("is done."));
+        let middle = p[1].chars().count();
+        assert!(middle <= MIDDLE_CHARS && middle as f64 > MIDDLE_CHARS as f64 * 0.9 && p[1].ends_with("is done."), "{middle}");
+        assert!(p[2].starts_with("The step"), "{}", p[2]);
+        assert_eq!(p.join(" "), three.trim_end(), "nothing lost or repeated between the pieces");
+
+        // The rest just past the middle's size is still three pieces; the cap keeps a huge answer at three.
+        let edge = sentence.repeat(11 + MIDDLE_CHARS / sentence.len() + 2);
+        assert_eq!(pieces(&edge).len(), 3);
+        let huge = pieces(&sentence.repeat(1_000));
+        assert_eq!(huge.len(), 3);
+        assert!(huge.join(" ").chars().count() <= READ_MAX_CHARS);
     }
 }
