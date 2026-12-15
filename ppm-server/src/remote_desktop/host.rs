@@ -790,6 +790,16 @@ pub struct ClipboardTool {
     pub install: Option<&'static str>,
 }
 
+/// pbcopy/pbpaste read the text in the locale's encoding, and a server started by launchd has no `LANG`: Unicode
+/// then round-trips as MacRoman mojibake or `?` (measured on macOS 15). Every other helper is UTF-8 already.
+fn clipboard_locale_env(plat: &str) -> &'static [(&'static str, &'static str)] {
+    if plat == "darwin" {
+        &[("LANG", "en_US.UTF-8"), ("LC_CTYPE", "en_US.UTF-8")]
+    } else {
+        &[]
+    }
+}
+
 pub fn clipboard_tool(session: Option<&LinuxSession>) -> Option<ClipboardTool> {
     clipboard_tool_for_platform(node_platform(), session)
 }
@@ -940,7 +950,8 @@ pub async fn read_host_clipboard() -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .envs(clipboard_locale_env(node_platform()).iter().copied());
     if let Some(ref s) = session {
         for (k, v) in linux_session_env(s) {
             cmd.env(k, v);
@@ -981,7 +992,8 @@ async fn write_clipboard_with_tool(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .envs(clipboard_locale_env(node_platform()).iter().copied());
     if let Some(s) = session {
         for (k, v) in linux_session_env(s) {
             cmd.env(k, v);
@@ -2156,6 +2168,9 @@ mod win32_caps_tests {
         assert!(tool.read.last().unwrap().contains("Get-Clipboard -Raw"));
         assert_eq!(tool.write[0], "powershell");
         assert!(tool.write.last().unwrap().contains("Set-Clipboard -Value"));
+
+        assert_eq!(clipboard_locale_env("darwin"), &[("LANG", "en_US.UTF-8"), ("LC_CTYPE", "en_US.UTF-8")]);
+        assert!(clipboard_locale_env("linux").is_empty() && clipboard_locale_env("win32").is_empty());
 
         // Unsupported platforms stay unsupported.
         let freebsd =

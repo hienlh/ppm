@@ -2,6 +2,8 @@
 //! `/ws/remote-desktop` WebSocket endpoint (`src/server/routes/remote-desktop.ts`,
 //! `src/server/ws/remote-desktop.ts`, `src/services/remote-desktop/*`).
 pub(crate) mod backend;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod darwin_input;
 pub(crate) mod displays_win32;
 pub(crate) mod host;
 pub(crate) mod quality;

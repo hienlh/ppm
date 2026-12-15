@@ -426,7 +426,21 @@ async fn hardware() -> Json<Value> {
     {
         ok(hardware_linux::read_linux_hardware(now_ms(), cpu_info(), memory_info()).await)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use crate::metrics_full::darwin_collect::inventory::native;
+        let (mut disks, nics, gpus, cpu, memory) = tokio::task::spawn_blocking(native::read).await.unwrap_or_default();
+        hardware_linux::attach_partition_usage(&mut disks, native::statfs).await;
+        let mut out = json!({"platform": "darwin", "ts": now_ms(), "disks": disks, "nics": nics, "gpus": gpus});
+        if let Some(c) = cpu {
+            out["cpu"] = c;
+        }
+        if let Some(m) = memory {
+            out["memory"] = m;
+        }
+        ok(out)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         ok(json!({
             "platform": crate::metrics_full::current_platform(),
@@ -1169,10 +1183,12 @@ pub(crate) async fn host_drives() -> Vec<Value> {
 
 // ---- an app's icon
 
+#[cfg(not(target_os = "macos"))] // macOS reads bundle icons (`darwin_collect::apps`)
 struct DesktopEntry {
     icon: Option<String>,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn parse_desktop_entry(text: &str) -> Option<DesktopEntry> {
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut in_group = false;
@@ -1201,6 +1217,7 @@ fn parse_desktop_entry(text: &str) -> Option<DesktopEntry> {
     Some(DesktopEntry { icon: fields.get("Icon").map(|i| js_trim(i).to_string()).filter(|i| !i.is_empty()) })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn data_dirs() -> (String, Vec<String>, String) {
     let home = std::env::var("HOME").ok().unwrap_or_else(|| "/root".into());
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -1209,6 +1226,7 @@ fn data_dirs() -> (String, Vec<String>, String) {
     (data_home, dirs, home)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn desktop_entries() -> &'static HashMap<String, DesktopEntry> {
     static ENTRIES: OnceLock<HashMap<String, DesktopEntry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
@@ -1234,8 +1252,10 @@ fn desktop_entries() -> &'static HashMap<String, DesktopEntry> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 const ICON_EXTENSIONS: [&str; 3] = [".svg", ".png", ".xpm"];
 
+#[cfg(not(target_os = "macos"))]
 fn icon_index() -> &'static HashMap<String, String> {
     static INDEX: OnceLock<HashMap<String, String>> = OnceLock::new();
     INDEX.get_or_init(|| {
@@ -1275,12 +1295,14 @@ fn icon_index() -> &'static HashMap<String, String> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn image_extension(path: &str) -> Option<String> {
     let dot = path.rfind('.').filter(|d| *d > 0)?;
     let ext = path[dot..].to_lowercase();
     ICON_EXTENSIONS.contains(&ext.as_str()).then_some(ext)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn resolve_icon(icon: Option<&str>) -> Option<String> {
     let icon = icon?;
     if icon.starts_with('/') {
@@ -1294,6 +1316,25 @@ fn resolve_icon(icon: Option<&str>) -> Option<String> {
     index.get(stem).or_else(|| index.get(icon)).cloned()
 }
 
+/// macOS: the bundle's icon, converted to PNG once and cached under the PPM home (`app-icons-darwin.ts`).
+#[cfg(target_os = "macos")]
+async fn app_icon(Path(id): Path<String>) -> Response {
+    let found = tokio::task::spawn_blocking(move || {
+        let home = crate::storage::resolve_data_home().ok()?.0;
+        let png = crate::metrics_full::darwin_collect::apps::native::icon_png(&id, &home)?;
+        std::fs::read(png).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(bytes) = found else { return failure(StatusCode::NOT_FOUND, "No icon for that app").into_response() };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "image/png".parse().expect("type"));
+    headers.insert(header::CACHE_CONTROL, "public, max-age=86400".parse().expect("cache"));
+    (headers, bytes).into_response()
+}
+
+#[cfg(not(target_os = "macos"))]
 async fn app_icon(Path(id): Path<String>) -> Response {
     let found = tokio::task::spawn_blocking(move || {
         if id.is_empty() || id.contains('/') || id.contains("..") {
