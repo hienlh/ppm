@@ -42,6 +42,8 @@ mod logs;
 mod ops;
 mod session_trace;
 mod files;
+#[cfg(any(target_os = "macos", test))]
+mod darwin_plist;
 mod metrics;
 mod voice_settings;
 mod metrics_full;
