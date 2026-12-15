@@ -94,6 +94,17 @@ pub(crate) struct Settings {
     /// Equivalent list-price dollars per night: a runaway brake, not money spent.
     pub usd_cap: f64,
     pub dangerous: Dangerous,
+    /// Who last changed the level, and when. Written by the server from the request's sender; a request's own value is
+    /// ignored. The evening and FYI cards show it.
+    pub level_set: Option<LevelSet>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct LevelSet {
+    /// `user` or `ai`.
+    pub by: String,
+    pub at: i64,
 }
 
 impl Default for Settings {
@@ -114,6 +125,7 @@ impl Default for Settings {
             five_hour_stop: 90.0,
             usd_cap: 40.0,
             dangerous: Dangerous::default(),
+            level_set: None,
         }
     }
 }
@@ -186,10 +198,21 @@ fn validate(s: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-/// The settings after `actor` asks for `new`, or why not.
-pub(crate) fn apply(old: &Settings, new: Settings, actor: Actor) -> Result<Settings, String> {
+/// The settings after `actor` asks for `new`, or why not. `confirmed`: the request carried the project's name as
+/// `confirm`, which a person types in Settings; the two riskiest changes need it even from a person, because a request
+/// that merely lacks the AI-chat header is not proof that a person sent it.
+/// Raising the level to No limits, or switching a dangerous category off.
+pub(crate) fn needs_confirm(old: &Settings, new: &Settings) -> bool {
+    (new.autonomy == Autonomy::NoLimits && old.autonomy != Autonomy::NoLimits)
+        || new.dangerous.off.iter().any(|c| !old.dangerous.off.contains(c))
+}
+
+pub(crate) fn apply(old: &Settings, new: Settings, actor: Actor, confirmed: bool) -> Result<Settings, String> {
     validate(&new)?;
     if actor == Actor::Person {
+        if needs_confirm(old, &new) && !confirmed {
+            return Err("No limits, and switching a dangerous category off, need the project's name typed to confirm (`confirm`).".into());
+        }
         return Ok(new);
     }
     let refuse = |what: &str| Err(format!("only a person can {what}; ask the user to change it in Settings → Overnight"));
@@ -254,21 +277,23 @@ mod tests {
     fn only_a_person_raises() {
         let old = Settings { enabled: true, ..Settings::default() };
         let raised = Settings { autonomy: Autonomy::NoLimits, ..old.clone() };
-        assert!(apply(&old, raised.clone(), Actor::Ai).unwrap_err().contains("only a person"));
-        assert_eq!(apply(&old, raised.clone(), Actor::Person).unwrap().autonomy, Autonomy::NoLimits);
+        assert!(apply(&old, raised.clone(), Actor::Ai, false).unwrap_err().contains("only a person"));
+        assert_eq!(apply(&old, raised.clone(), Actor::Person, true).unwrap().autonomy, Autonomy::NoLimits);
+        // A request that only lacks the AI-chat header (a chat's own curl) is not enough: No limits needs the name.
+        assert!(apply(&old, raised.clone(), Actor::Person, false).unwrap_err().contains("confirm"));
         // Lowering is fine for anyone.
         let lowered = Settings { autonomy: Autonomy::Off, ..raised.clone() };
-        assert!(apply(&raised, lowered, Actor::Ai).is_ok());
+        assert!(apply(&raised, lowered, Actor::Ai, false).is_ok());
         // Turning on, switching a category off, removing an entry, raising a cap: person only.
         let off = Settings::default();
-        assert!(apply(&off, Settings { enabled: true, ..off.clone() }, Actor::Ai).is_err());
+        assert!(apply(&off, Settings { enabled: true, ..off.clone() }, Actor::Ai, false).is_err());
         let mut no_push = old.clone();
         no_push.dangerous.off.push(Category::Push);
-        assert!(apply(&old, no_push.clone(), Actor::Ai).is_err());
-        assert!(apply(&no_push, old.clone(), Actor::Ai).is_ok(), "switching a category back on is safer");
-        assert!(apply(&old, Settings { weekly_cap: 50.0, ..old.clone() }, Actor::Ai).is_err());
-        assert!(apply(&old, Settings { weekly_cap: 10.0, ..old.clone() }, Actor::Ai).is_ok());
-        assert!(apply(&old, Settings { wake_at: "07:45".into(), ..old.clone() }, Actor::Ai).is_err());
+        assert!(apply(&old, no_push.clone(), Actor::Ai, false).is_err());
+        assert!(apply(&no_push, old.clone(), Actor::Ai, false).is_ok(), "switching a category back on is safer");
+        assert!(apply(&old, Settings { weekly_cap: 50.0, ..old.clone() }, Actor::Ai, false).is_err());
+        assert!(apply(&old, Settings { weekly_cap: 10.0, ..old.clone() }, Actor::Ai, false).is_ok());
+        assert!(apply(&old, Settings { wake_at: "07:45".into(), ..old.clone() }, Actor::Ai, false).is_err());
     }
 
     #[test]
@@ -276,26 +301,26 @@ mod tests {
         let old = Settings::default();
         let mut add = old.clone();
         add.dangerous.manager_paths.push(ManagerEntry { value: "migrations/".into(), reason: "schema".into() });
-        assert!(apply(&old, add.clone(), Actor::Ai).is_ok());
+        assert!(apply(&old, add.clone(), Actor::Ai, false).is_ok());
         let mut no_reason = old.clone();
         no_reason.dangerous.manager_paths.push(ManagerEntry { value: "x".into(), reason: " ".into() });
-        assert!(apply(&old, no_reason, Actor::Ai).is_err());
-        assert!(apply(&add, old.clone(), Actor::Ai).is_err(), "removing needs a person");
+        assert!(apply(&old, no_reason, Actor::Ai, false).is_err());
+        assert!(apply(&add, old.clone(), Actor::Ai, false).is_err(), "removing needs a person");
         let mut user = old.clone();
         user.dangerous.extra_commands.push("seed".into());
-        assert!(apply(&old, user, Actor::Ai).is_err());
+        assert!(apply(&old, user, Actor::Ai, false).is_err());
     }
 
     #[test]
     fn times_and_limits_are_checked() {
         let s = Settings::default();
-        assert!(apply(&s, Settings { wake_at: "08:30".into(), ..s.clone() }, Actor::Person).is_err());
-        assert!(apply(&s, Settings { start_at: "08:00".into(), ..s.clone() }, Actor::Person).is_err());
-        assert!(apply(&s, Settings { plan_at: "7pm".into(), ..s.clone() }, Actor::Person).is_err());
-        assert!(apply(&s, Settings { providers: vec!["gemini".into()], ..s.clone() }, Actor::Person).is_err());
+        assert!(apply(&s, Settings { wake_at: "08:30".into(), ..s.clone() }, Actor::Person, true).is_err());
+        assert!(apply(&s, Settings { start_at: "08:00".into(), ..s.clone() }, Actor::Person, true).is_err());
+        assert!(apply(&s, Settings { plan_at: "7pm".into(), ..s.clone() }, Actor::Person, true).is_err());
+        assert!(apply(&s, Settings { providers: vec!["gemini".into()], ..s.clone() }, Actor::Person, true).is_err());
         let mut custom_off = s.clone();
         custom_off.dangerous.off.push(Category::Custom);
-        assert!(apply(&s, custom_off, Actor::Person).is_err());
+        assert!(apply(&s, custom_off, Actor::Person, true).is_err());
         assert_eq!(minutes("23:30"), Some(1410));
         assert_eq!(minutes("24:00"), None);
     }

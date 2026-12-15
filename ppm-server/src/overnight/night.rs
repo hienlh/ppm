@@ -357,11 +357,12 @@ async fn send_evening_card(s: &Server, n: &Night, settings: &Settings) -> Result
     let items = night_items(s, &n.id).await?;
     let level = settings.autonomy.min(n.autonomy);
     let body = format!(
-        "{}\n\nStarts {} in separate worktrees, ends {}. {}.",
+        "{}\n\nStarts {} in separate worktrees, ends {}. {}.\n\n{}",
         items_list(&items),
         fmt_time(n.starts_at),
         fmt_time(n.wake_at),
         capitalise(level_rule(level)),
+        level_line(level, settings),
     );
     let options = json!([{"id": CARD_START, "label": "Start tonight"}, {"id": CARD_SKIP, "label": "Not tonight"}]);
     let id = new_card(s, &n.project, "needs_decision", format!("Overnight tonight? [{}]", level.badge()), body, card_payload(n, level, json!({"options": options}))).await?;
@@ -376,6 +377,20 @@ async fn send_evening_card(s: &Server, n: &Night, settings: &Settings) -> Result
     .map_err(|e| e.1)?;
     super::announce(s, &n.project);
     Ok(())
+}
+
+/// Tonight's level and who set it when (design §5.4: a level nobody remembers choosing is the risk).
+pub(crate) fn level_line(level: Autonomy, settings: &Settings) -> String {
+    let who = |by: &str| if by == "user" { "you" } else { "an AI chat" };
+    match &settings.level_set {
+        Some(set) => {
+            let when = jiff::Timestamp::from_millisecond(set.at)
+                .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_default();
+            format!("Level [{}], set by {} on {when}.", level.badge(), who(&set.by))
+        }
+        None => format!("Level [{}], never changed from the default.", level.badge()),
+    }
 }
 
 fn capitalise(s: &str) -> String {
@@ -403,11 +418,12 @@ async fn auto_arm(s: &Server, n: &Night, settings: &Settings) -> Result<(), Stri
         return Ok(());
     }
     let body = format!(
-        "The manager chose tonight's work; it starts {} and ends {}.\n\n{}\n\n{}. Stop it any time from Settings → Overnight.",
+        "The manager chose tonight's work; it starts {} and ends {}.\n\n{}\n\n{}. Stop it any time from Settings → Overnight.\n\n{}",
         fmt_time(n.starts_at),
         fmt_time(n.wake_at),
         items_list(&items),
         capitalise(level_rule(level)),
+        level_line(level, settings),
     );
     let id = new_card(s, &n.project, "done", format!("Overnight tonight: {} item(s) [{}]", items.len(), level.badge()), body, card_payload(n, level, json!({}))).await?;
     let nid = n.id.clone();
