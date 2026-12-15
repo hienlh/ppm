@@ -129,7 +129,7 @@ interface SettingsState {
   /** Chat: Escape stops the running turn (menus and pickers close first). Device-local: whether
    *  a device has an Escape key worth trusting is a property of that device. */
   escapeStopsTurn: boolean;
-  /** Chat: MCP, shell, web and Grep calls as one row with their output's first lines under it;
+  /** Chat: MCP, web and Grep calls as one row with their output's first lines under it;
    *  off brings back the bordered card. Device-local. */
   compactToolRows: boolean;
   /** User ticked "don't show again" on the remote-desktop warning that precedes every open

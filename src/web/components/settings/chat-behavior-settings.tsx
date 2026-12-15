@@ -30,7 +30,7 @@ export function ChatBehaviorSettings() {
         <span className="min-w-0">
           <span className="block text-sm">Compact tool rows</span>
           <span className="block text-xs text-muted-foreground">
-            MCP, shell, web and search calls as one line with the first lines of their output under it. Off shows the bordered card.
+            MCP, web and search calls as one line with the first lines of their output under it. Off shows the bordered card.
           </span>
         </span>
         <Switch checked={compactToolRows} onCheckedChange={setCompactToolRows} aria-label="Compact tool rows" />
