@@ -34,7 +34,8 @@ export function LessonCard({ card, onCard }: Props) {
   const [text, setText] = useState(learn?.lesson ?? "");
   const [retire, setRetire] = useState<string | null>(null);
   const open = card.status === "open";
-  const room = useLessonRoom(itemId, target, open && learn?.status === "proposed");
+  // A fix takes the place of the lesson it corrects (phase D), so it never needs room.
+  const room = useLessonRoom(itemId, target, open && learn?.status === "proposed" && !learn?.replaces);
   if (!learn || !itemId) return null;
   const blocked = learn.status === "blocked";
   const edited = text.trim() !== learn.lesson.trim();
@@ -78,6 +79,7 @@ export function LessonCard({ card, onCard }: Props) {
         ) : (
           <Field label="Lesson">{text}</Field>
         )}
+        {learn.replacesLesson && <Field label="Replaces">{learn.replacesLesson}</Field>}
         <Field label="Evidence">{learn.evidence}</Field>
         <Field label="Confidence">{learn.confidence}</Field>
         {blocked && (

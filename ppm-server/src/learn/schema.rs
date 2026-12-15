@@ -45,6 +45,25 @@ pub(crate) fn ensure(db: &Connection) -> rusqlite::Result<()> {
     allow_lesson_cards(db)
 }
 
+/// Schema 10 (ppm/154 phase D). Each column is added only when missing, so the step is safe to run again.
+pub(crate) fn ensure_d(db: &Connection) -> rusqlite::Result<()> {
+    // The lesson in force a new one corrects ("fix in place").
+    add_column(db, "learn_items", "replaces_item", "TEXT")?;
+    Ok(())
+}
+
+fn add_column(db: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
+    let present: bool = db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
+        [column],
+        |r| r.get(0),
+    )?;
+    if !present {
+        db.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
+    }
+    Ok(())
+}
+
 const OLD_KINDS: &str = "'rules_change','budget'))";
 const NEW_KINDS: &str = "'rules_change','budget','lesson'))";
 

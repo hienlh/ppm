@@ -99,7 +99,7 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
         scorecard::backfill_turn_parts(&tx)?;
         tx.commit()?;
     }
-    Ok(())
+    schema::ensure_d(db)
 }
 
 /// A deleted chat's graded turns go with it.

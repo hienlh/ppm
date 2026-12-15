@@ -8,7 +8,7 @@ PPM measuring how chats go and, in later phases, learning from it. The plan and 
 | A | Run scorecard: a grade per finished turn, a line under a rough or failed turn, the Learning window | built (`feat/p154a-scorecard`) |
 | B | Lesson cards after rough runs, approved before they reach any rules | built (`feat/p154b-lessons`) |
 | C | Lesson effects, retire cards, caps and consolidation | built (`feat/p154c-effects`) |
-| D | Project skills written by the AI, behind a card | planned |
+| D | What Hermes Agent taught: prompt guardrails, fix in place, skill patches, one daily card, an auto-save lane with Undo, a ledger and forgetting | built (`feat/p154d-learn`) |
 | E | Probes | planned |
 
 ## Phase A: the run scorecard
@@ -275,3 +275,24 @@ own `cost_usd` and tokens are taken (see the totals line above).
   `learning-lessons.tsx` (effect lines, Measure now, the pick, the switch), `src/shared/learn-items.ts`.
 - Tests: `cargo test learn:: assistant::telegram` (12G lock: the verdict table, `confounded` and `unused`, the weekly cap,
   `in_force_json`, memory reads), `bun test tests/web/learn-effects.test.tsx`, e2e `tests/e2e/learn-effects-e2e.mjs`.
+
+## Phase D: what Hermes Agent taught
+
+Five changes from the Hermes Agent study (`plans/reports/research-261215-hermes-self-improve.md` in the TS repo),
+chosen by the user on card ba16663b. Schema 10 (`learn/schema.rs` `ensure_d`).
+
+### Reviewer guardrails and fix in place
+
+- The reviewer's prompt (`reflect.rs` `SYSTEM`) carries Hermes' "do not keep" list, each item born of a real incident:
+  environment problems, claims that a tool is broken (they harden into refusals), transient failures, one-off tasks and
+  failure chains that were never resolved. Also "grounded only" (no inferred personality or taste; a one-time request is
+  a preference only when the person said "always", "from now on", "remember"), "one lesson, one place" and "fix in
+  place". Hermes' "Be ACTIVE" is not copied: `NO_ENTRY` stays the default answer.
+- Lessons in force are numbered in `<in_force>` (`L1`, `L2`…). A lesson that corrects one says `replaces: L2`. It is
+  kept only when that lesson is still in force, not locked, and in the same place; a fix is a repeat only when the same
+  corrected text was seen (`items::seen_fix`), since it keeps its lesson's cue. `learn_items.replaces_item` records it.
+- The card shows `Replaces: <old lesson>` and offers only the old lesson's place. Saved to memory, the new memory is
+  written and the old one archived (`retire_reason = replaced`). Saved to rules, the held change puts the new line where
+  the old one stands (`learned::hold_line_replacing`), so declining it leaves the old line in force and approving it
+  swaps them; `reconcile` then retires the old lesson. A fix never needs room. A locked lesson is never replaced.
+

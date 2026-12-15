@@ -57,6 +57,7 @@ function LessonText({ item, showProject }: { item: LearnItem; showProject: boole
     <span className="min-w-0 flex-1">
       <span className="block text-[13px] text-text-primary" data-lesson-text="">{item.lesson ?? "(text forgotten)"}</span>
       <span className="block text-xs text-text-secondary">When: {item.cue ?? "—"}</span>
+      {item.replacesLesson && <span className="block text-xs text-text-secondary" data-lesson-replaces="">Replaces: {item.replacesLesson}</span>}
       {item.evidence && <span className="block text-xs text-text-3">Evidence: {item.evidence}</span>}
       {showProject && <span className="block text-[11px] text-text-3">{item.project}</span>}
     </span>
@@ -98,7 +99,8 @@ export function ProposalsList({ items, load, showProject, phone }: { items: Lear
                       onChange={(e) => setTargets((t) => ({ ...t, [it.id]: e.target.value as LessonTarget }))}
                       className="h-6 rounded border border-border bg-background px-1 text-xs max-md:h-9"
                     >
-                      {Array.from(new Set<LessonTarget>(["memory", it.target])).map((t) => <option key={t} value={t}>{LESSON_TARGET_LABEL[t]}</option>)}
+                      {/* A fix is kept where the lesson it corrects is (phase D). */}
+                      {Array.from(new Set<LessonTarget>(it.replaces ? [it.target] : ["memory", it.target])).map((t) => <option key={t} value={t}>{LESSON_TARGET_LABEL[t]}</option>)}
                     </select>
                     <ProposalSave item={it} target={target} busy={busy === it.id} act={act} />
                   </>
@@ -117,7 +119,8 @@ export function ProposalsList({ items, load, showProject, phone }: { items: Lear
 
 /** Save on a proposal; when the place is full it first asks which lesson in force to retire (phase C). */
 function ProposalSave({ item, target, busy, act }: { item: LearnItem; target: LessonTarget; busy: boolean; act: (id: string, call: () => Promise<unknown>) => void }) {
-  const room = useLessonRoom(item.id, target, true);
+  // A fix takes the place of the lesson it corrects, so it never needs room.
+  const room = useLessonRoom(item.id, target, !item.replaces);
   const [retire, setRetire] = useState<string | null>(null);
   useEffect(() => setRetire(null), [target]);
   const needsPick = !!room?.full && !retire;
