@@ -1,7 +1,8 @@
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
-  MAX_CHAT_MEMORY_MAX_GB, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB, memoryGuardSettings,
+  MAX_CHAT_MEMORY_MAX_GB, MAX_HEAVY_JOBS_MAX, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB, MIN_HEAVY_JOBS_MAX,
+  memoryGuardSettings,
   type MemoryGuardConfig,
 } from "../../../shared/memory-guard";
 
@@ -32,6 +33,7 @@ export function MemoryGuardSettingsFields({
     step: number,
     description: string,
     save: (n: number) => void,
+    min = 0,
   ) => (
     <div className={fieldGap}>
       <Label htmlFor={id} className={compact ? labelSize : undefined}>{label}</Label>
@@ -39,7 +41,7 @@ export function MemoryGuardSettingsFields({
         key={`${id}-${revision}`}
         id={id}
         type="number"
-        min={0}
+        min={min}
         max={max}
         step={step}
         defaultValue={value}
@@ -48,7 +50,7 @@ export function MemoryGuardSettingsFields({
         onBlur={(e) => {
           const raw = Number(e.target.value);
           const parsed = e.target.value.trim() === "" || !Number.isFinite(raw) ? null : Math.round(raw / step) * step;
-          const n = parsed === null ? null : Math.min(max, Math.max(0, parsed));
+          const n = parsed === null ? null : Math.min(max, Math.max(min, parsed));
           e.target.value = String(n ?? value);
           if (n !== null && n !== value) save(n);
         }}
@@ -68,6 +70,12 @@ export function MemoryGuardSettingsFields({
         "ai-memory-block", "Hold heavy commands under (GB, 0 = off)", current.blockFreeGB, MAX_MEMORY_FREE_GB, 0.5,
         "Under this, test runs, type checks, builds and e2e runs a chat starts are refused with a note to wait for memory, chats quiet for 2 minutes are released, and PPM waits for memory before restarting itself.",
         (n) => onSave({ memory_block_free_gb: n }),
+      )}
+      {field(
+        "ai-heavy-jobs-max", "Heavy jobs at once (1 = one at a time)", current.heavyJobsMax, MAX_HEAVY_JOBS_MAX, 1,
+        "How many test runs, type checks, builds and e2e runs may run side by side across all chats, while free memory is at or above the warn level above. Under it they run one at a time, and under the hold level they are refused. A wrapper and the tool it starts count as one job. 1 keeps one at a time.",
+        (n) => onSave({ heavy_jobs_max: n }),
+        MIN_HEAVY_JOBS_MAX,
       )}
       {field(
         "ai-idle-cli-release", "Release a quiet chat's subprocess after (minutes, 0 = never)", current.idleCliReleaseMinutes, MAX_IDLE_CLI_RELEASE_MINUTES, 1,

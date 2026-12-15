@@ -445,6 +445,11 @@ fn apply_changes(
                     ));
                 }
             }
+            "heavy_jobs_max" => {
+                if crate::memory_guard::config::valid_heavy_jobs_max(&item).is_none() {
+                    return Err(api::bad("heavy_jobs_max must be a whole number from 1 to 8, 1 for one at a time"));
+                }
+            }
             "memory_warn_free_gb" | "memory_block_free_gb" => {
                 if !item
                     .as_f64()
