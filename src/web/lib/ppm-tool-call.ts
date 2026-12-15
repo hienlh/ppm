@@ -133,7 +133,7 @@ export function ppmToolIcon(toolName: string): PpmToolIcon | null {
   if (t.startsWith("session_schedule_")) return "schedule";
   if (t === "report_to_assistant" || t === "report_withdraw" || t === "report_update") return "report";
   if (t.startsWith("org_")) return "org";
-  if (t === "session_set_mode") return "mode";
+  if (t === "session_set_mode" || t === "session_set_model") return "mode";
   if (t.startsWith("journal_") || t === "work_stats") return "journal";
   if (t.startsWith("manager_spec_")) return "spec";
   if (name.server === "design" || t.startsWith("design_")) return "design";

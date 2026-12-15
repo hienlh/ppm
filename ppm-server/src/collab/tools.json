@@ -2205,6 +2205,47 @@
     }
   },
   {
+    "name": "session_set_model",
+    "description": "Change one chat's model and/or effort: the same change the chat footer's model chip makes (for example Opus 5.5 · High). Only the PPM Assistant (any project) and a project's manager chat (its own project) may call it. The chat keeps its provider: give a model that chat's provider offers (Claude model ids for a Claude chat, Codex model ids for a Codex chat). `effort` is optional: low, medium, high, xhigh or max (Haiku takes none). Nothing asks the user first, up or down; the user is told afterwards on a card that names you and shows each value before and after, so give a `reason`. An idle chat starts its next message on the new picks (a Claude process kept for it is restarted); a running turn finishes on the old ones and its next turn uses the new. `takes_effect` says which (`now` or `next_turn`). To undo, call this tool again with the old values the result returns in `undo`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "The chat to change (a manager may also name its own id)."
+        },
+        "model": {
+          "type": "string",
+          "description": "The model id the chat should use, one its own provider offers (e.g. claude-sonnet-5-5). Leave it out to change only the effort."
+        },
+        "effort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "description": "The effort level to run at. Optional."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why, in one or two sentences the user reads on the card (at most 300 characters)."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "memory_wait",
     "description": "Wait for free memory without holding this chat's process. Call it when a heavy job (tests, a type check, a build, an e2e or release run) needs more free memory than the machine has now, or when PPM held a heavy command for low memory. Then END YOUR TURN: PPM sends you a message once at least `free_gb` GB is free (or when the wait runs out), and meanwhile frees this chat's Claude process and MCP servers (~1.2 GB). Never wait for memory with a sleep loop, a background watcher or Monitor: a chat with background work keeps its process, and that memory is often exactly what you are waiting for. Calling it again replaces your wait; `free_gb: 0` cancels it. Chats are woken one at a time, oldest wait first.",
     "inputSchema": {

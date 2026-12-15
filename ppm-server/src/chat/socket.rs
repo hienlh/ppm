@@ -367,6 +367,13 @@ impl Drop for AssistantDeleteLock {
     }
 }
 
+/// Where a chat's new model or effort took effect (`Chats::apply_picks`).
+pub(crate) struct AppliedPicks {
+    pub(crate) session_id: String,
+    /// The chat is open in PPM and a turn is running: that turn finishes on the old picks.
+    pub(crate) running: bool,
+}
+
 /// Where a chat's new mode took effect (`AppliedChatMode`).
 pub(crate) struct AppliedMode {
     pub(crate) session_id: String,
@@ -1376,6 +1383,64 @@ impl Chats {
             }
         }
     }
+    /// A model and/or effort pick for a chat, from a caller that is not the chat's own tab (`session_set_model`). It
+    /// takes the footer chip's path: the picks are kept for the chat under every id it has had (the turn reads them back
+    /// at its start), an open chat follows through `take_pick`, and every tab is sent the chat's `session_state` so the
+    /// chip shows them. A running turn is not touched: it finishes on the old picks and the next one starts on these.
+    pub(crate) async fn apply_picks(
+        &self,
+        server: &Server,
+        session: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<AppliedPicks, api::Failure> {
+        let id = self.canonical_of(session);
+        let (store_id, chosen_model, chosen_effort) = (id.clone(), model.map(str::to_owned), effort.map(str::to_owned));
+        let aliases = api::db(server.clone(), move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut aliases = super::permission_mode::mode_ids(&tx, &store_id)?;
+            if !aliases.contains(&store_id) {
+                aliases.push(store_id.clone());
+            }
+            for alias in &aliases {
+                if let Some(m) = &chosen_model {
+                    super::session_picks::store_model(&tx, alias, m)?;
+                }
+                if let Some(e) = &chosen_effort {
+                    super::session_picks::store_effort(&tx, alias, e)?;
+                }
+            }
+            tx.commit()?;
+            Ok(aliases)
+        })
+        .await?;
+        let open: Vec<String> =
+            self.entries().into_iter().filter_map(|(key, _)| key.rsplit_once('/').map(|(_, raw)| raw.to_owned())).collect();
+        let live = aliases.iter().find(|a| open.contains(a)).map_or(session, String::as_str);
+        let Some((_, handle)) = self.open_entry(live, &id) else {
+            return Ok(AppliedPicks { session_id: id, running: false });
+        };
+        let running = handle.state.lock().unwrap()["phase"] != "idle";
+        if model.is_some() {
+            take_pick(server, &handle, "set_model");
+        }
+        if effort.is_some() {
+            take_pick(server, &handle, "set_effort");
+        }
+        if running && handle.provider == Provider::Claude {
+            // The CLI that runs the turn is parked when it ends: the turn after it must not reuse it as it is.
+            handle.preview.lock().unwrap().picks_stale = true;
+        }
+        let assistant = handle.project == "__assistant__";
+        let mut frame = pick_answer(server, &handle, assistant).await;
+        // A sequence number would make a tab that already holds it drop the frame (`replayed_through`).
+        if let Some(o) = frame.as_object_mut() {
+            o.remove("streamSeq");
+        }
+        let _ = handle.events.send(frame);
+        log_info!("chat", "session={id} model/effort picks set from a session tool: model={:?} effort={:?}", model, effort);
+        Ok(AppliedPicks { session_id: id, running })
+    }
     /// A mode, stored for the chat under every id it has had. Answers those ids.
     async fn store_mode_under_aliases(&self, server: &Server, id: &str, mode: &str) -> Result<Vec<String>, api::Failure> {
         let (store_id, chosen) = (id.to_owned(), mode.to_owned());
@@ -1744,6 +1809,18 @@ fn release_warm_for_pick(server: &Server, handle: &Handle, why: &str) {
     let mut preview = handle.preview.lock().unwrap();
     if preview.warm && state["phase"] == "idle" {
         preview.picks_stale = true;
+    }
+}
+
+/// What a model or effort pick does to the chat it was made for, the same whether the footer chip sent it (`set_model`,
+/// `set_effort`) or `session_set_model` did: a new model drops what the chat's CLI said of its effort levels, and a
+/// Claude CLI kept between turns goes (`release_warm_for_pick`), so the next turn starts on the chat's picks.
+fn take_pick(server: &Server, handle: &Handle, why: &str) {
+    if why == "set_model" {
+        handle.preview.lock().unwrap().effort_status = None;
+    }
+    if handle.provider == Provider::Claude {
+        release_warm_for_pick(server, handle, why);
     }
 }
 
@@ -4749,8 +4826,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 log_warn!("chat", "session={session} could not save its model: {}",e.1);
                             }
                             // Its levels and limits were the old model's; the settings files stand in until the next turn asks.
-                            h.preview.lock().unwrap().effort_status=None;
-                            if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_model");}
+                            take_pick(&server,&h,"set_model");
                             log_info!("chat", "session={session} model switched to {model}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
@@ -4768,7 +4844,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             if let Err(e)=api::db(server.clone(),move|db|Ok(super::session_picks::store_effort(db,&id,&e)?)).await{
                                 log_warn!("chat", "session={session} could not save its effort: {}",e.1);
                             }
-                            if h.provider==Provider::Claude{release_warm_for_pick(&server,&h,"set_effort");}
+                            take_pick(&server,&h,"set_effort");
                             log_info!("chat", "session={session} effort switched to {effort}");
                             let reply=pick_answer(&server,&h,assistant).await;
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
@@ -15596,6 +15672,10 @@ mod send_now_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_mode_tests.rs"]
 mod mode_tests;
+
+#[cfg(test)]
+#[path = "socket_picks_tests.rs"]
+mod picks_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_prompt_cache_tests.rs"]

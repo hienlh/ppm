@@ -3,6 +3,7 @@ pub(crate) mod org_tools;
 pub(crate) mod org_member_add;
 pub(crate) mod schedules;
 pub(crate) mod set_mode;
+pub(crate) mod set_model;
 pub(crate) mod unread;
 pub(crate) mod pair_limit;
 pub(crate) use assistant_guards::AssistantSendGuards;

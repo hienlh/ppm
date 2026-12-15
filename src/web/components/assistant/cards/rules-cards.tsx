@@ -67,7 +67,7 @@ export function RulesNoteCard({ card }: Props) {
           what happened on its own line below, whole, never cut to fit beside them. */}
       <p className="flex min-w-0 items-center gap-1.5" data-note-head="">
         {team ? <Users className="size-3.5 shrink-0" /> : <ScrollText className="size-3.5 shrink-0" />}
-        <span className="shrink-0 whitespace-nowrap font-medium">{team ? "Team changed" : "Rules updated"}</span>
+        <span className="shrink-0 whitespace-nowrap font-medium">{team ? (team.heading ?? "Team changed") : "Rules updated"}</span>
         {card.projectName && (
           <span className="min-w-0 truncate rounded-full border border-border bg-panel-2 px-2 py-0.5 font-medium text-text-primary" data-note-project="">
             {card.projectName}

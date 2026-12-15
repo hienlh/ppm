@@ -8,6 +8,7 @@ pub(crate) mod codex_redact;
 pub(crate) mod smart;
 pub(crate) mod shared_context;
 pub(crate) mod mode_change;
+pub(crate) mod model_change;
 pub(crate) mod permission_mode;
 pub mod headless;
 pub mod prepare;

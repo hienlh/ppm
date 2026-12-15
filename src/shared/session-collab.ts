@@ -14,7 +14,7 @@ import { SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
 import { VAULT_TOOLS } from "./vault.ts";
 import { PPM_TASK_TOOLS } from "./ppm-task-tools.ts";
 import { ORG_SESSION_TOOLS } from "./org-tools.ts";
-import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
+import { CHAT_MODE_TOOLS, CHAT_MODEL_TOOLS } from "./chat-mode-tool.ts";
 import { MANAGER_SPEC_TOOLS } from "./manager-approvals.ts";
 import { OPEN_FOR_USER_TOOLS } from "./open-for-user.ts";
 
@@ -40,7 +40,7 @@ export const REPORT_TO_ASSISTANT_TOOL = "report_to_assistant";
  * asked inside the tool) must not open a second "allow this tool" card on top.
  */
 export const SESSION_SERVER_TOOLS = [
-  ...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS, ...OPEN_FOR_USER_TOOLS,
+  ...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS, ...CHAT_MODEL_TOOLS, ...OPEN_FOR_USER_TOOLS,
   ...MANAGER_SPEC_TOOLS,
 ] as const;
 
