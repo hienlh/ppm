@@ -123,6 +123,8 @@ pub(crate) async fn serve(s: Server) {
 
 /// One tick at `zoned` (the clock's time; tests move it).
 pub(crate) async fn tick_at(s: &Server, zoned: &jiff::Zoned) {
+    // A raise a person allowed on Telegram reaches the settings here (a press in PPM applies at once).
+    super::raise::apply_now(s).await;
     let key = night_key(zoned);
     let tz = zoned.time_zone().clone();
     let now = zoned.timestamp().as_millisecond();
@@ -319,7 +321,7 @@ fn items_list(items: &[Item]) -> String {
 }
 
 /// Stores a card and tells every screen; answers its id.
-async fn new_card(s: &Server, project: &str, kind: &'static str, title: String, body: String, payload: Value) -> Result<String, String> {
+pub(crate) async fn new_card(s: &Server, project: &str, kind: &'static str, title: String, body: String, payload: Value) -> Result<String, String> {
     let p = project.to_owned();
     let (id, card) = api::db(s.clone(), move |db| {
         let key = api::project_path(db, &p)?;
@@ -381,13 +383,19 @@ async fn send_evening_card(s: &Server, n: &Night, settings: &Settings) -> Result
 
 /// Tonight's level and who set it when (design §5.4: a level nobody remembers choosing is the risk).
 pub(crate) fn level_line(level: Autonomy, settings: &Settings) -> String {
-    let who = |by: &str| if by == "user" { "you" } else { "an AI chat" };
+    // Only a press on a card is the user; a request with no AI header may be a chat's own `curl` (review H1).
+    let who = |set: &super::settings::LevelSet| match (set.by.as_str(), set.via.as_deref()) {
+        ("user", Some("telegram")) => "you (on Telegram)".to_owned(),
+        ("user", _) => "you (on a card)".to_owned(),
+        ("ai", _) => "an AI chat".to_owned(),
+        _ => "a request to Settings or the API, not confirmed on a card".to_owned(),
+    };
     match &settings.level_set {
         Some(set) => {
             let when = jiff::Timestamp::from_millisecond(set.at)
                 .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
                 .unwrap_or_default();
-            format!("Level [{}], set by {} on {when}.", level.badge(), who(&set.by))
+            format!("Level [{}], set by {} on {when}.", level.badge(), who(set))
         }
         None => format!("Level [{}], never changed from the default.", level.badge()),
     }

@@ -100,9 +100,13 @@ pub(crate) struct Settings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct LevelSet {
-    /// `user` or `ai`.
+    /// `user` (a person pressed Allow on the change's card), `request` (a request without the AI chat's header, which a
+    /// chat's own `curl` can send too: never shown as the user) or `ai`.
     pub by: String,
     pub at: i64,
+    /// Where the person pressed: `ppm` or `telegram`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 impl Default for Settings {

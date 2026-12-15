@@ -31,8 +31,9 @@ export interface OvernightSettings {
   morningReserve: number;
   fiveHourStop: number;
   dangerous: OvernightDangerous;
-  /** Who last changed the level and when; written by the server. */
-  levelSet?: { by: string; at: number } | null;
+  /** Who last changed the level and when; written by the server. `by`: `user` (pressed Allow on the change's card),
+   *  `request` (a request with no AI header: Settings, or a chat's own curl), `ai`. `via`: `ppm` or `telegram`. */
+  levelSet?: { by: string; at: number; via?: string } | null;
 }
 
 export interface OvernightSettingsResponse {
@@ -41,6 +42,17 @@ export interface OvernightSettingsResponse {
   badge: string;
   latestWake: string;
   categories: Array<{ key: string; label: string; on: boolean }>;
+  /** An open card asking the user to allow No limits or a category switched off for this project. */
+  pendingCard?: string | null;
+  /** On a save that raised such a card instead of saving: the card. */
+  pending?: { cardId: string };
+}
+
+/** Who set the level, as Settings says it: only a press on a card is "you". */
+export function levelSetBy(set: { by: string; via?: string }): string {
+  if (set.by === "user") return set.via === "telegram" ? "you (on Telegram)" : "you (on a card)";
+  if (set.by === "ai") return "an AI chat";
+  return "a request to Settings or the API";
 }
 
 export interface OvernightEvent { id: number; itemId: string | null; at: number; kind: string; detail: Record<string, unknown> }
@@ -61,7 +73,7 @@ const q = (project: string) => encodeURIComponent(project);
 export const overnightClient = {
   settings: (project: string) => api.get<OvernightSettingsResponse>(`/api/overnight/projects/${q(project)}/settings`),
   /** `confirm`: the project's name as typed in the confirm dialog; the server needs it for No limits and for switching a
-   *  dangerous category off. */
+   *  dangerous category off, and then raises a card the user must press Allow on rather than saving (`pending`). */
   save: (project: string, settings: OvernightSettings, confirm?: string) =>
     api.put<OvernightSettingsResponse>(`/api/overnight/projects/${q(project)}/settings`, confirm ? { ...settings, confirm } : settings),
   nights: (project: string) => api.get<OvernightNight[]>(`/api/overnight/nights?project=${q(project)}`),
