@@ -338,6 +338,16 @@ pub(crate) fn archive_tool(root: &Path, id: &str, scope: &'static str, project_p
     write_atomic(&dir, &Record { archived: true, updated: stamp(), ..existing })
 }
 
+/// Takes a memory out of the archive again (an Undo in Learning, ppm/154 D5), keeping its text.
+pub(crate) fn unarchive_tool(root: &Path, id: &str, scope: &'static str, project_path: Option<&str>) -> Result<Record> {
+    check_id(id)?;
+    let dir = dir(root, scope, project_path)?;
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = read_in(&dir, id, scope)?.ok_or_else(|| Error::NotFound(format!("No memory \"{id}\" in the {scope} store.")))?;
+    refuse_imported(&existing)?;
+    write_atomic(&dir, &Record { archived: false, updated: stamp(), ..existing })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

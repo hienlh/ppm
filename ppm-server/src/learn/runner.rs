@@ -3,7 +3,7 @@
 //! answer stored as a proposed or blocked lesson. Nothing here adopts anything: a lesson becomes a card, and only a
 //! person's Save writes memory or rules.
 
-use super::{items, lint, reflect, settings, turn_text};
+use super::{items, lint, reflect, settings, skills, turn_text};
 use crate::suggestions::target::{OneShotInput, Provider};
 use crate::{api, Server};
 use serde_json::Value;
@@ -106,17 +106,30 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     let Some(turn) = turn else { return Ok(Verdict::Skipped("no_turn")) };
-    let hosts = match path {
+    let hosts = match path.clone() {
         Some(p) => tokio::task::spawn_blocking(move || remote_hosts(std::path::Path::new(&p))).await.unwrap_or_default(),
         None => Vec::new(),
+    };
+    // The project skills this turn loaded (phase D): the only skills a lesson may be kept in.
+    let loaded = match (path.clone(), turn.skills.is_empty()) {
+        (Some(p), false) => {
+            let refs = turn.skills.clone();
+            tokio::task::spawn_blocking(move || skills::loaded(std::path::Path::new(&p), &refs)).await.unwrap_or_default()
+        }
+        _ => Vec::new(),
     };
     // What leaves the machine: vault values held for the chat, then anything shaped like a secret (as suggestions do).
     let clean = |t: &str| crate::logs::redact::redact_log_text_keeping_chats(&s.vault.scrubber.scrub(t, Some(&ask.session)));
     let next = turn.next_message.as_deref().map(clean);
     // The lessons and rules quoted back are PPM's own text, but a person may have pasted anything into them.
-    let in_force: Vec<String> = in_force.iter().map(|l| clean(l)).collect();
+    let in_force_ids: Vec<String> = in_force.iter().map(|(id, _)| id.clone()).collect();
+    let in_force: Vec<String> = in_force.iter().map(|(_, l)| clean(l)).collect();
     let rule_lines: Vec<String> = rule_lines(rules.as_deref()).iter().map(|l| clean(l)).collect();
-    let prompt = reflect::prompt(&ask.run, &clean(&turn.turn), next.as_deref(), &in_force, &rule_lines);
+    let views: Vec<reflect::SkillView> = loaded
+        .iter()
+        .map(|(v, _)| reflect::SkillView { name: v.name.clone(), description: clean(&v.description), text: clean(&v.text) })
+        .collect();
+    let prompt = reflect::prompt(&ask.run, &clean(&turn.turn), next.as_deref(), &in_force, &rule_lines, &views);
 
     // The gate's budget check only refuses early; the place is taken here, in one statement, so parallel presses of
     // "Learn from this turn" cannot all pass a cap that only one more call fits under.
@@ -143,8 +156,8 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
 
     let (project, session, turn_id) = (ask.project.clone(), ask.session.clone(), ask.run["turnId"].as_str().unwrap_or("").to_owned());
     let verdict = api::db(s.clone(), move |db| {
-        let lesson = match reflect::parse(&text) {
-            reflect::Answer::Lesson(l) => l,
+        let (lesson, extra) = match reflect::parse(&text) {
+            reflect::Answer::Lesson(l, extra) => (l, extra),
             reflect::Answer::NoEntry => {
                 items::note_answer(db, &project, false)?;
                 return Ok(Verdict::NoEntry);
@@ -155,7 +168,37 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
                 return Ok(Verdict::NoEntry);
             }
         };
-        if items::seen_cue(db, &project, &lesson.cue)? {
+        // A fix names a lesson in force by its number in the list shown; it stands only for one still in force, not
+        // locked, and kept in the same place (a fix lands where the wrong lesson is, never beside it elsewhere).
+        // A skill lesson: one of the skills this turn loaded, and a fix's sentence there exactly once.
+        let skill = match (&lesson.target, &extra.skill) {
+            (reflect::Target::Skill, Some(name)) => {
+                let Some((_, md)) = loaded.iter().find(|(v, _)| v.name == *name) else {
+                    log_info!("learn", "session={session} the reviewer named a skill this turn did not load");
+                    items::note_answer(db, &project, false)?;
+                    return Ok(Verdict::NoEntry);
+                };
+                let full = path.as_deref().and_then(|p| skills::read(std::path::Path::new(p), md)).unwrap_or_default();
+                if extra.replace.as_deref().is_some_and(|old| skills::count(&full, old) != 1) {
+                    log_info!("learn", "session={session} the sentence the reviewer would replace is not in the skill exactly once");
+                    items::note_answer(db, &project, false)?;
+                    return Ok(Verdict::NoEntry);
+                }
+                Some((name.clone(), md.to_string_lossy().into_owned(), extra.replace.clone()))
+            }
+            _ => None,
+        };
+        let replaces = match extra.replaces.filter(|_| skill.is_none()).and_then(|n| in_force_ids.get(n - 1)) {
+            Some(old) => items::get(db, old)?
+                .filter(|o| o["status"] == "adopted" && o["locked"] != true && o["target"] == lesson.target.as_str())
+                .map(|_| old.clone()),
+            None => None,
+        };
+        let repeat = match &replaces {
+            Some(_) => items::seen_fix(db, &project, &lesson.cue, &lesson.lesson)?,
+            None => items::seen_cue(db, &project, &lesson.cue)?,
+        };
+        if repeat {
             items::note_answer(db, &project, false)?;
             return Ok(Verdict::Duplicate);
         }
@@ -179,6 +222,12 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
                 now,
             },
         )?;
+        if let Some(old) = &replaces {
+            items::set_replaces(db, &id, old)?;
+        }
+        if let Some((name, md, old)) = &skill {
+            items::set_skill(db, &id, name, md, old.as_deref())?;
+        }
         Ok(Verdict::Lesson(items::get(db, &id)?.unwrap_or(Value::Null)))
     })
     .await
@@ -356,6 +405,55 @@ lesson: Take the 12G lock before any cargo build.\nevidence: turn t1: OOM kill (
         assert_eq!(item["status"], "blocked");
         assert_eq!(item["lint"][0]["code"], "override");
         assert_eq!(spend(tmp.path()).1, 3, "every call is counted, a failed one too");
+    }
+
+    /// A fix names the lesson it corrects by its number in `<in_force>`; it keeps the cue, so it is no repeat.
+    #[tokio::test]
+    async fn a_fix_is_proposed_in_place_of_the_lesson_it_corrects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = seed(tmp.path());
+        let p = Scripted::new(vec![Ok(LESSON.into())]);
+        let Verdict::Lesson(first) = review(&s, p, ask(true)).await else { panic!() };
+        let db = crate::storage::open(tmp.path()).unwrap();
+        items::transition(&db, first["id"].as_str().unwrap(), &["proposed"], "adopted", 5, &[]).unwrap();
+        let fix = LESSON.replace("Take the 12G lock before any cargo build.", "Take the 12G lock (scripts/locked-cargo.sh) before any cargo command.")
+            .replace("target: memory", "target: memory\nreplaces: L1");
+        let p = Scripted::new(vec![Ok(fix.clone())]);
+        let Verdict::Lesson(item) = review(&s, p.clone(), ask(true)).await else { panic!() };
+        assert!(p.prompts.lock().unwrap()[0].prompt.contains("L1: running cargo while other chats build → Take the 12G lock"));
+        assert_eq!(item["replaces"], first["id"]);
+        assert_eq!(item["replacesLesson"], "Take the 12G lock before any cargo build.");
+        // The same fix again is a repeat.
+        assert_eq!(review(&s, Scripted::new(vec![Ok(fix)]), ask(true)).await, Verdict::Duplicate);
+    }
+
+    /// Phase D: a skill the turn loaded is shown to the reviewer and may take the lesson; one it did not load may not.
+    #[tokio::test]
+    async fn a_lesson_may_go_to_a_skill_the_turn_loaded_and_only_to_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = seed(tmp.path());
+        let project = tmp.path().join("alpha");
+        let md = project.join(".claude/skills/deploy/SKILL.md");
+        std::fs::create_dir_all(md.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(&md, "---\ndescription: Ship the app\n---\nRun make ship.\n").unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha',?1,0)", [project.to_string_lossy()]).unwrap();
+        let trace = crate::session_trace::open(tmp.path()).unwrap();
+        trace
+            .execute(
+                "INSERT INTO session_events(trace_id,seq,turn_id,ts,source,origin,provider_id,ref_id,type,payload_json) VALUES('chat-1',-1,'t1',0,'agent','ws','claude',NULL,'tool_use',?1)",
+                [json!({"type":"tool_use","tool":"Skill","toolUseId":"u0","input":{"skill":"deploy"}}).to_string()],
+            )
+            .unwrap();
+        let fix = LESSON.replace("target: memory", "target: skill\nskill: deploy\nreplace: Run make ship.");
+        let p = Scripted::new(vec![Ok(fix.replace("skill: deploy", "skill: release")), Ok(fix.replace("Run make ship.", "Run make deploy.")), Ok(fix)]);
+        assert_eq!(review(&s, p.clone(), ask(true)).await, Verdict::NoEntry, "a skill the turn did not load");
+        assert!(p.prompts.lock().unwrap()[0].prompt.contains("<skill name=\"deploy\" description=\"Ship the app\">"));
+        assert_eq!(review(&s, p.clone(), ask(true)).await, Verdict::NoEntry, "a sentence the skill does not hold");
+        let Verdict::Lesson(item) = review(&s, p, ask(true)).await else { panic!() };
+        assert_eq!((item["target"].as_str(), item["skill"].as_str(), item["patchOld"].as_str()), (Some("skill"), Some("deploy"), Some("Run make ship.")));
+        assert_eq!(item["skillPath"].as_str(), Some(md.to_string_lossy().as_ref()));
     }
 
     #[test]

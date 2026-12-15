@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 import { rejectLesson, saveLesson } from "@/lib/learn-api";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { LESSON_TARGET_LABEL, type LessonTarget } from "../../../../shared/learn-items";
+import { RoomPicker, useLessonRoom } from "../../learning/lesson-room";
 import { CardButton, CardShell } from "./card-shell";
 import { useCardAction } from "./use-card-action";
 
@@ -31,11 +32,17 @@ export function LessonCard({ card, onCard }: Props) {
   const [target, setTarget] = useState<LessonTarget>(learn?.target ?? "memory");
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(learn?.lesson ?? "");
+  const [retire, setRetire] = useState<string | null>(null);
+  const open = card.status === "open";
+  // A fix takes the place of the lesson it corrects (phase D), so it never needs room.
+  // A patch to a skill's own sentence adds nothing to count either.
+  const room = useLessonRoom(itemId, target, open && learn?.status === "proposed" && !learn?.replaces && !learn?.patchOld);
   if (!learn || !itemId) return null;
   const blocked = learn.status === "blocked";
-  const open = card.status === "open";
   const edited = text.trim() !== learn.lesson.trim();
-  const save = () => run(() => saveLesson(itemId, target, edited ? text.trim() : undefined));
+  // A full place needs one lesson in force ticked to retire before Save (phase C).
+  const needsPick = !!room?.full && !retire;
+  const save = () => run(() => saveLesson(itemId, target, edited ? text.trim() : undefined, room?.full ? retire ?? undefined : undefined));
   return (
     <CardShell
       card={card}
@@ -43,7 +50,7 @@ export function LessonCard({ card, onCard }: Props) {
       error={error}
       actions={open && !blocked ? (
         <>
-          <CardButton variant="primary" disabled={busy || !text.trim()} onClick={() => void save()}>
+          <CardButton variant="primary" disabled={busy || !text.trim() || needsPick} onClick={() => void save()}>
             <Save className="size-3.5" />Save
           </CardButton>
           <CardButton disabled={busy} onClick={() => setEditing((e) => !e)}>
@@ -73,6 +80,9 @@ export function LessonCard({ card, onCard }: Props) {
         ) : (
           <Field label="Lesson">{text}</Field>
         )}
+        {learn.replacesLesson && <Field label="Replaces">{learn.replacesLesson}</Field>}
+        {learn.skill && <Field label="Skill">{learn.skill}</Field>}
+        {learn.patchOld && <Field label="In the skill, replaces">{learn.patchOld}</Field>}
         <Field label="Evidence">{learn.evidence}</Field>
         <Field label="Confidence">{learn.confidence}</Field>
         {blocked && (
@@ -92,19 +102,25 @@ export function LessonCard({ card, onCard }: Props) {
               role="radio"
               aria-checked={target === t}
               disabled={busy}
-              onClick={() => setTarget(t)}
+              onClick={() => { setTarget(t); setRetire(null); }}
               className={cn(
                 "rounded-full border px-2.5 py-0.5 text-xs",
                 target === t ? "border-primary bg-accent-wash text-primary" : "border-border text-text-secondary hover:bg-panel-2",
               )}
             >
-              {LESSON_TARGET_LABEL[t]}
+              {t === "skill" && learn.skill ? "Skill: " + learn.skill : LESSON_TARGET_LABEL[t]}
             </button>
           ))}
         </fieldset>
       )}
-      {open && !blocked && target !== "memory" && (
+      {open && !blocked && room && <RoomPicker room={room} value={retire} onChange={setRetire} disabled={busy} />}
+      {open && !blocked && (target === "agent_rules" || target === "project_rules") && (
         <p className="text-xs text-text-subtle">Saving opens a rules change for you to approve; it is not in force until then.</p>
+      )}
+      {open && !blocked && target === "skill" && (
+        <p className="text-xs text-text-subtle" data-lesson-skill-note="">
+          {learn.patchOld ? "Saving changes that sentence in the skill's SKILL.md." : "Saving adds it to the skill's references/ppm-lessons.md."} Remove in Learning undoes it.
+        </p>
       )}
     </CardShell>
   );

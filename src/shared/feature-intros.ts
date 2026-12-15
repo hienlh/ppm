@@ -71,7 +71,7 @@ export interface FeatureIntro {
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
   | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals" | "voice_replies"
-  | "next_message_suggestions" | "next_step_fallback" | "learn_reflector";
+  | "next_message_suggestions" | "next_step_fallback" | "learn_reflector" | "learn_daily_card" | "learn_auto_save" | "learn_archive_offers";
 
 /**
  * Settings that matter little until voice messages are on: the new-features screen asks about
@@ -323,6 +323,44 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     setting: "learn_reflector",
     since: "2026-12",
     recommended: "off", // reviews spend a Haiku call each on the user's account, with nobody watching
+  },
+  {
+    // ppm-rs only (ppm/154 phase D).
+    id: "learning-daily-card-2026-12",
+    title: "One “Lessons today” card a day",
+    body: "Lessons PPM proposes on its own wait on one card a day, with Save all and Review each, instead of a card "
+      + "each. A light line under a chat says when PPM suggested a lesson from it. No tokens; switch it in Learnin"
+      + "g → Settings.",
+    tools: [],
+    setting: "learn_daily_card",
+    since: "2026-12",
+    recommended: "on", // no tokens, nothing kept without a press
+  },
+  {
+    // ppm-rs only (ppm/154 phase D).
+    id: "learning-auto-save-2026-12",
+    title: "PPM saves sure lessons on its own",
+    body: "Only a new lesson with high confidence, after you corrected a run or a spec check judged it. It goes"
+      + " to project memory (every chat of the project reads it), an agent's own rules, or a skill's lessons "
+      + "file — a file in your repository, usually tracked by git, so it shows in your changes. Never the pro"
+      + "ject's rules. Each one shows on the day's card and under its chat with Undo. Editing, merging or rem"
+      + "oving a lesson always asks you.",
+    tools: [],
+    setting: "learn_auto_save",
+    since: "2026-12",
+    recommended: "off", // it keeps lessons with nobody watching
+  },
+  {
+    // ppm-rs only (ppm/154 phase D).
+    id: "learning-unused-archive-2026-12",
+    title: "Archive lessons nobody uses",
+    body: "Every change to what PPM learned is listed in Learning → Changes with Undo. A memory or skill lesson no r"
+      + "un used for 30 days is offered for archive, on Learned and on the day's card; nothing is archived without"
+      + " your press unless you turn on automatic archiving there. No tokens.",
+    tools: [],
+    setting: "learn_archive_offers",
+    since: "2026-12",
+    recommended: "on", // no tokens, archiving waits for a press
   },
 ];
 

@@ -7,6 +7,10 @@
 //! | `daily_usd` | 0.50 | — |
 //! | `model` | `claude-haiku-5-5` | — |
 //! | `effects` | follows `reflector` until set | no |
+//! | `auto_save` (save a sure, add-only lesson to a private place without a card, Undo in the ledger) | off | no |
+//! | `daily_card` (one "Lessons today" card a day instead of a card per lesson) | on | no |
+//! | `archive_offers` (offer lessons unused 30 days for archive) | on | no |
+//! | `auto_archive` (archive them without asking, Undo in the ledger) | off | no |
 //!
 //! A key a later phase adds is refused until that phase exists, so a switch cannot be set before it does anything.
 
@@ -24,6 +28,10 @@ pub(crate) struct Settings {
     pub daily_usd: f64,
     pub model: String,
     pub effects: bool,
+    pub daily_card: bool,
+    pub auto_save: bool,
+    pub archive_offers: bool,
+    pub auto_archive: bool,
 }
 
 pub(crate) fn read(db: &Connection) -> Settings {
@@ -39,13 +47,17 @@ fn from_row(row: &Value) -> Settings {
         daily_usd: row["daily_usd"].as_f64().filter(|v| (0.0..=MAX_DAILY_USD).contains(v)).unwrap_or(DEFAULT_DAILY_USD),
         model: row["model"].as_str().filter(|m| valid_model(m)).unwrap_or(crate::suggestions::DEFAULT_SUGGESTION_MODEL).to_owned(),
         effects: row["effects"].as_bool().unwrap_or(reflector),
+        daily_card: row["daily_card"] != false,
+        auto_save: row["auto_save"] == true,
+        archive_offers: row["archive_offers"] != false,
+        auto_archive: row["auto_archive"] == true,
     }
 }
 
 impl Settings {
     pub(crate) fn to_json(&self) -> Value {
         json!({"scorecard": self.scorecard, "reflector": self.reflector, "daily_usd": self.daily_usd,
-               "model": self.model, "effects": self.effects})
+               "model": self.model, "effects": self.effects, "daily_card": self.daily_card, "auto_save": self.auto_save, "archive_offers": self.archive_offers, "auto_archive": self.auto_archive})
     }
 }
 
@@ -58,7 +70,7 @@ pub(crate) fn patch(stored: &mut Map<String, Value>, body: &Value) -> Result<(),
     let Some(map) = body.as_object() else { return Err("expected an object".into()) };
     for (key, value) in map {
         match key.as_str() {
-            "scorecard" | "reflector" | "effects" => {
+            "scorecard" | "reflector" | "effects" | "daily_card" | "auto_save" | "archive_offers" | "auto_archive" => {
                 if !value.is_boolean() {
                     return Err(format!("{key} must be true or false"));
                 }
@@ -89,7 +101,10 @@ mod tests {
     #[test]
     fn defaults_and_effects_following_the_reflector() {
         let s = from_row(&json!({}));
-        assert_eq!(s, Settings { scorecard: true, reflector: false, daily_usd: 0.5, model: "claude-haiku-5-5".into(), effects: false });
+        assert_eq!(s, Settings {
+            scorecard: true, reflector: false, daily_usd: 0.5, model: "claude-haiku-5-5".into(), effects: false,
+            daily_card: true, auto_save: false, archive_offers: true, auto_archive: false,
+        });
         assert!(from_row(&json!({"reflector": true})).effects, "effects follow the reflector until set");
         assert!(!from_row(&json!({"reflector": true, "effects": false})).effects);
         assert_eq!(from_row(&json!({"daily_usd": 99, "model": "gpt-5"})).daily_usd, 0.5, "a bad stored value falls back");

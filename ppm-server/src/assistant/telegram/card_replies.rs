@@ -35,7 +35,8 @@ const TOAST_MAX_UNITS: usize = 180;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardPress {
     pub card_id: String,
-    /// `ok`, `choose`, `send_anyway`, `approve`, `revert`, `lesson_save` or `lesson_reject`.
+    /// `ok`, `choose`, `send_anyway`, `approve`, `revert`, `lesson_save`, `lesson_reject`, or a retire card's
+    /// `lesson_remove`, `lesson_keep`, `lesson_lock`.
     pub op: String,
     pub draft_sha256: Option<String>,
     pub option_id: Option<String>,
@@ -76,7 +77,8 @@ pub trait Actions: Send + Sync {
     fn decide_layer(&self, _kind: &str, _id: &str, _action: &str, _hash: &str) -> BoxFut<Result<(), String>> {
         Box::pin(async { Err("rules decisions are not available".into()) })
     }
-    /// A lesson card's Save (`save`, to `target`) or Not useful (`reject`): the toast.
+    /// A lesson card's Save (`save`, to `target`) or Not useful (`reject`), or a retire card's `remove`, `keep` or
+    /// `lock`: the toast.
     fn lesson(&self, _item: &str, _action: &str, _target: &str) -> BoxFut<Result<String, String>> {
         Box::pin(async { Err("lessons are not available".into()) })
     }
@@ -402,10 +404,14 @@ impl CardReplies {
                     }
                 }
             }
-            "lesson_save" | "lesson_reject" => {
+            "lesson_save" | "lesson_reject" | "lesson_remove" | "lesson_keep" | "lesson_lock" | "lesson_save_all" | "lesson_review_each" => {
                 drop_group();
                 let Some((item, target)) = &press.lesson else { return "This button is no longer valid.".into() };
-                let action = if press.op == "lesson_save" { "save" } else { "reject" };
+                // A card answered in PPM (or by another press) keeps its old buttons on Telegram: they decide nothing.
+                if !self.actions.get(&press.card_id).await.is_some_and(|c| c["status"] == "open") {
+                    return "This card was already answered.".into();
+                }
+                let action = press.op.trim_start_matches("lesson_");
                 match self.actions.lesson(item, action, target).await {
                     Ok(said) => said,
                     Err(msg) => units_prefix(if msg.trim().is_empty() { "Could not decide the lesson." } else { &msg }, TOAST_MAX_UNITS),
@@ -475,6 +481,21 @@ mod tests {
             let r = self.0.rules.lock().unwrap().remove(0);
             Box::pin(async move { r })
         }
+    }
+
+    #[tokio::test]
+    async fn a_lesson_button_on_a_card_already_answered_decides_nothing() {
+        let press = CardPress {
+            card_id: "c1".into(),
+            op: "lesson_remove".into(),
+            lesson: Some(("li-1".into(), "memory".into())),
+            ..CardPress::default()
+        };
+        let (answered, _) = rig(json!({"id":"c1","status":"answered"}), vec![]);
+        assert_eq!(answered.press("5", &press, &|| (), &|_, _| String::new(), &|_| ()).await, "This card was already answered.");
+        // An open card reaches the lesson action (which this rig does not have).
+        let (open, _) = rig(json!({"id":"c1","status":"open"}), vec![]);
+        assert_eq!(open.press("5", &press, &|| (), &|_, _| String::new(), &|_| ()).await, "lessons are not available");
     }
 
     fn rig(card: Value, replies: Vec<Result<Sent, Fail>>) -> (CardReplies, Arc<Fake>) {

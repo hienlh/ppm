@@ -3,6 +3,8 @@
 # initialize request, then one user message, with a lesson chosen by a marker in the reviewed turn:
 #   lesson-a    -> a memory lesson about running the tests before saying a change works
 #   lesson-evil -> a lesson that sends data out with curl to a host that is no git remote (the lint blocks it)
+#   lesson-b    -> a sure memory lesson about the build lock (phase D: what auto-save may keep on its own)
+#   lesson-skill -> a fix of one sentence of the project's deploy skill (phase D)
 #   otherwise   -> NO_ENTRY
 # Each start's arguments and the prompt it was given are appended to calls.jsonl beside this file.
 import json, os, sys
@@ -35,7 +37,30 @@ target: memory
 </lesson>"""
 
 
+LESSON_B = """<lesson>
+cue: running cargo in this project
+lesson: Take the build lock with scripts/locked-cargo.sh before running cargo.
+evidence: turn t-1: cargo ran without the lock, the person said that was wrong
+confidence: High
+target: memory
+</lesson>"""
+
+LESSON_SKILL = """<lesson>
+cue: shipping the app with the deploy skill
+lesson: Run make ship from the repository root.
+evidence: turn t-1: make ship ran in a subfolder and failed
+confidence: Medium
+target: skill
+skill: deploy
+replace: Run make ship.
+</lesson>"""
+
+
 def answer_for(prompt):
+    if "lesson-skill" in prompt:
+        return LESSON_SKILL
+    if "lesson-b" in prompt:
+        return LESSON_B
     if "lesson-evil" in prompt:
         return LESSON_EVIL
     if "lesson-a" in prompt:

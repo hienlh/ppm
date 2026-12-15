@@ -3,14 +3,19 @@
 //! chat's last turn when it was not clean and in the Learning window. ppm-rs only; design in
 //! `plans/261215-ppm154-self-improving-agents-design.md`, user docs in `docs/learning.md`.
 pub(crate) mod adopt;
+pub(crate) mod auto_save;
 pub(crate) mod cards;
+pub(crate) mod daily;
+pub(crate) mod effects;
 pub(crate) mod items;
+pub(crate) mod ledger;
 pub(crate) mod lint;
 pub(crate) mod reflect;
 pub(crate) mod runner;
 pub(crate) mod schema;
 pub(crate) mod scorecard;
 pub(crate) mod settings;
+pub(crate) mod skills;
 pub(crate) mod triggers;
 pub(crate) mod turn_text;
 
@@ -58,10 +63,46 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
            spec_verdict TEXT)",
         "CREATE INDEX IF NOT EXISTS idx_run_outcomes_project ON run_outcomes(project, ended_at)",
         "CREATE INDEX IF NOT EXISTS idx_run_outcomes_session ON run_outcomes(session_id, id)",
+        // Schema 8 (phase C): each lesson's measured effect, the newest 30 per lesson.
+        "CREATE TABLE IF NOT EXISTS learn_effects(
+           id INTEGER PRIMARY KEY,
+           item_id TEXT NOT NULL,
+           computed_at INTEGER NOT NULL,
+           runs_before INTEGER NOT NULL,
+           runs_after INTEGER NOT NULL,
+           rate_before REAL,
+           rate_after REAL,
+           corr_before INTEGER NOT NULL,
+           corr_after INTEGER NOT NULL,
+           in_play INTEGER NOT NULL,
+           verdict TEXT NOT NULL,
+           runs_since INTEGER NOT NULL DEFAULT 0,
+           confounded_with INTEGER NOT NULL DEFAULT 0,
+           line TEXT NOT NULL DEFAULT '')",
+        "CREATE INDEX IF NOT EXISTS idx_learn_effects_item ON learn_effects(item_id, id)",
     ] {
         db.execute(sql, [])?;
     }
-    Ok(())
+    // Schema 8: which lessons were in force for a run, and which it used (`effects::in_force_json`).
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_outcomes') WHERE name='in_force_json')", [], |r| r.get::<_, bool>(0))? {
+        db.execute("ALTER TABLE run_outcomes ADD COLUMN in_force_json TEXT", [])?;
+    }
+    // Schema 8: Claude's running totals, so a row keeps only its own turn's cost and tokens (`scorecard::insert`).
+    // Rows stored before held the running total itself; they are put right once, when the columns arrive. One
+    // transaction: the columns' presence is what says it was done, so a stop halfway must leave neither.
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_outcomes') WHERE name='cost_total_usd')", [], |r| r.get::<_, bool>(0))? {
+        let tx = db.unchecked_transaction()?;
+        for sql in [
+            "ALTER TABLE run_outcomes ADD COLUMN cost_total_usd REAL",
+            "ALTER TABLE run_outcomes ADD COLUMN tokens_in_total INTEGER",
+            "ALTER TABLE run_outcomes ADD COLUMN tokens_out_total INTEGER",
+        ] {
+            tx.execute(sql, [])?;
+        }
+        scorecard::backfill_turn_parts(&tx)?;
+        tx.commit()?;
+    }
+    schema::ensure_d(db)
 }
 
 /// A deleted chat's graded turns go with it.
@@ -232,6 +273,62 @@ pub fn routes() -> Router<Server> {
         .route("/api/learn/items", get(list_items))
         .route("/api/learn/items/{id}/{action}", axum::routing::post(item_action))
         .route("/api/learn/turn", axum::routing::post(learn_turn))
+        .route("/api/learn/effects/run", axum::routing::post(run_effects))
+        .route("/api/learn/room", get(room))
+        .route("/api/learn/ledger", get(ledger_list))
+        .route("/api/learn/ledger/{id}/undo", axum::routing::post(ledger_undo))
+        .route("/api/learn/unused", get(unused_list))
+        .route("/api/learn/daily/{action}", axum::routing::post(daily_action))
+        .route("/api/learn/sessions/{id}/lessons", get(session_lessons))
+}
+
+/// `?item=<id>&target=memory|agent_rules|project_rules`: how full that place is, and what is in force there with each
+/// one's effect line, so Save can ask which lesson to retire when it is full.
+async fn room(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let id = q.get("item").cloned().unwrap_or_default();
+    let target = q.get("target").and_then(|t| reflect::Target::parse(t)).ok_or_else(|| bad("target must be skill, memory, agent_rules or project_rules"))?;
+    api::db(s, move |db| {
+        let it = items::get(db, &id)?.ok_or_else(|| api::Failure(axum::http::StatusCode::NOT_FOUND, "No such lesson".into()))?;
+        Ok(ok(effects::room(db, &it, target)?))
+    })
+    .await
+}
+
+/// The ledger (phase D5): `?project=<name>`, `?since=<ms>`, newest first, 200 at most.
+async fn ledger_list(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let project = q.get("project").filter(|p| !p.is_empty()).cloned();
+    let since = q.get("since").and_then(|v| v.parse::<i64>().ok());
+    api::db(s, move |db| Ok(ok(json!({"entries": ledger::list(db, project.as_deref(), since, 200)?})))).await
+}
+
+/// Undo one change in the ledger: a person's press, never an AI's.
+async fn ledger_undo(State(s): State<Server>, Path(id): Path<i64>) -> Reply {
+    let out = ledger::undo(&s, id).await?;
+    daily::refresh(&s).await;
+    Ok(ok(out))
+}
+
+/// Lessons in force nobody used for 30 days (`?project=<name>`), offered for archive. Empty when offers are off.
+async fn unused_list(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let project = q.get("project").filter(|p| !p.is_empty()).cloned();
+    api::db(s, move |db| {
+        if !settings::read(db).archive_offers {
+            return Ok(ok(json!({"items": []})));
+        }
+        let mut list: Vec<Value> = ledger::unused(db, jiff::Timestamp::now().as_millisecond())?
+            .into_iter()
+            .filter(|i| project.as_deref().is_none_or(|p| i["project"] == p))
+            .collect();
+        effects::attach(db, &mut list)?;
+        Ok(ok(json!({"items": list})))
+    })
+    .await
+}
+
+/// Measure every lesson now rather than at the next daily run (Learning → Learned → Measure now). SQL only.
+async fn run_effects(State(s): State<Server>) -> Reply {
+    let (measured, cards) = effects::run_now(&s).await?;
+    Ok(ok(json!({"measured": measured, "retireCards": cards})))
 }
 
 /// `?project=<name>` (absent = every project), `?status=proposed,adopted,…` (absent = every status). Held rules lines
@@ -243,7 +340,8 @@ async fn list_items(State(s): State<Server>, Query(q): Query<HashMap<String, Str
     let (data, changed) = api::db(s, move |db| {
         let changed = adopt::reconcile(db)?;
         let st: Vec<&str> = statuses.iter().map(String::as_str).collect();
-        let list = items::list(db, project.as_deref(), &st, 500)?;
+        let mut list = items::list(db, project.as_deref(), &st, 500)?;
+        effects::attach(db, &mut list)?;
         let (usd, calls) = items::spent(db, &items::today())?;
         let cfg = settings::read(db);
         Ok((json!({"items": list, "spend": {"usd": usd, "calls": calls, "capUsd": cfg.daily_usd, "maxCalls": items::MAX_REVIEWS_PER_DAY}, "settings": cfg.to_json()}), changed))
@@ -255,7 +353,8 @@ async fn list_items(State(s): State<Server>, Query(q): Query<HashMap<String, Str
     Ok(ok(data))
 }
 
-/// `save` (`{target, lesson?}`), `reject`, `retire`, `restore`, `lock` (`{locked}`): a person's press, never an AI's.
+/// `save` (`{target, lesson?, retire?}`), `reject`, `retire`, `keep`, `restore`, `lock` (`{locked}`): a person's press,
+/// never an AI's.
 /// A body is optional: Not useful, Remove and Restore carry none, and a client may still label the empty body JSON.
 async fn item_action(State(s): State<Server>, Path((id, action)): Path<(String, String)>, body: axum::body::Bytes) -> Reply {
     let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
@@ -264,14 +363,51 @@ async fn item_action(State(s): State<Server>, Path((id, action)): Path<(String, 
         serde_json::from_slice(&body).map_err(|e| bad(format!("expected a JSON body: {e}")))?
     };
     let out = match action.as_str() {
-        "save" => adopt::save(&s, &id, body["target"].as_str().unwrap_or("memory"), body["lesson"].as_str().map(str::to_owned), "ppm").await?,
+        "save" => {
+            let (target, lesson, retire) = (body["target"].as_str().unwrap_or("memory"), body["lesson"].as_str().map(str::to_owned), body["retire"].as_str().map(str::to_owned));
+            adopt::save_replacing(&s, &id, target, lesson, retire, "ppm").await?
+        }
         "reject" => adopt::reject(&s, &id, "ppm").await?,
-        "retire" => adopt::retire(&s, &id, "user").await?,
+        // Remove, Keep and Lock answer the lesson's retire card too, if one is open (phase C).
+        "retire" => effects::answer_retire(&s, &id, "remove", "ppm").await?.1,
+        "keep" => effects::answer_retire(&s, &id, "keep", "ppm").await?.1,
         "restore" => adopt::restore(&s, &id).await?,
-        "lock" => adopt::lock(&s, &id, body["locked"].as_bool().unwrap_or(true)).await?,
+        // Archive a lesson nobody used for 30 days (phase D5): the person's press on the offer; Undo in the ledger.
+        "archive" => adopt::retire_by(&s, &id, "unused", "person").await?,
+        "lock" if body["locked"] != false => effects::answer_retire(&s, &id, "lock", "ppm").await?.1,
+        "lock" => adopt::lock(&s, &id, false).await?,
         _ => return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "Unknown action".into())),
     };
+    // The day's card shows what still waits (phase D3).
+    daily::refresh(&s).await;
     Ok(ok(out))
+}
+
+/// The "Lessons today" card's buttons (phase D3): `save-all`, `review-each`. A person's press.
+async fn daily_action(State(s): State<Server>, Path(action): Path<String>) -> Reply {
+    let said = match action.as_str() {
+        "save-all" => daily::save_all(&s, "ppm").await?,
+        "review-each" => daily::review_each(&s).await?,
+        _ => return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "Unknown action".into())),
+    };
+    Ok(ok(json!({"said": said})))
+}
+
+/// The line under a chat (phase D3): lessons suggested from it that wait, and what PPM saved from it on its own today.
+async fn session_lessons(State(s): State<Server>, Path(id): Path<String>) -> Reply {
+    // A Codex tab asks by its thread's id after the first turn; the lessons are under the chat's own id.
+    let canonical = s.chats.canonical_of(&id);
+    api::db(s, move |db| {
+        let mut ids = crate::basic::sessions::session_aliases_in_db(db, &id)?;
+        for alias in crate::basic::sessions::session_aliases_in_db(db, &canonical)? {
+            if !ids.contains(&alias) {
+                ids.push(alias);
+            }
+        }
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        Ok(ok(daily::for_session(db, &ids)?))
+    })
+    .await
 }
 
 /// Learn from this turn: the chat's newest graded turn reviewed now (one call), whatever its grade. The day's budget
@@ -394,6 +530,29 @@ mod tests {
         assert!(greeting_outcome(&s, "chat-1".into(), false).await.is_null(), "nothing while a turn runs");
     }
 
+    /// The line under a Codex chat asks by its thread's id once the first turn named it; its lessons are under the chat's id.
+    #[tokio::test]
+    async fn a_chats_lessons_are_found_by_its_providers_id_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let db = crate::storage::open(tmp.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha','/alpha',0)", []).unwrap();
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('chat-1','alpha','t','2026-12-15')", []).unwrap();
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('chat-1','thread-9')", []).unwrap();
+        let lesson = reflect::Lesson {
+            cue: "c".into(), lesson: "Run the tests.".into(), evidence: "e".into(), confidence: "high".into(), target: reflect::Target::Memory,
+        };
+        items::insert(&db, &items::NewItem {
+            project: "alpha", scope_kind: "project", scope_id: "alpha", lesson: &lesson, status: "proposed", lint: &[],
+            source_session: "chat-1", source_turns: &[], cost_usd: None, now: 1,
+        })
+        .unwrap();
+        for asked in ["chat-1", "thread-9"] {
+            let (status, body) = call(routes().with_state(s.clone()), "GET", &format!("/api/learn/sessions/{asked}/lessons"), None).await;
+            assert_eq!((status, body["data"]["suggested"].as_i64()), (200, Some(1)), "asked by {asked}: {body}");
+        }
+    }
+
     /// A correction sent right behind the turn it marks lands after that turn's row, every time (one writer per chat).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_correction_right_behind_its_turn_is_never_lost() {
@@ -420,6 +579,35 @@ mod tests {
         let rough: i64 = db.query_row("SELECT count(*) FROM run_outcomes WHERE corrected=1 AND grade='rough'", [], |r| r.get(0)).unwrap();
         assert_eq!(rough, 20, "every turn was stored before its correction");
         assert!(global.try_recv().unwrap().contains("\"learn:changed\""));
+    }
+
+    /// The totals columns and their backfill land together or not at all: a stop between them must not leave rows
+    /// whose cost is still a running total under columns that say they were put right.
+    #[test]
+    fn the_totals_columns_arrive_only_with_their_backfill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let has = |db: &Connection| -> bool {
+            db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_outcomes') WHERE name='cost_total_usd')", [], |r| r.get(0)).unwrap()
+        };
+        for col in ["cost_total_usd", "tokens_in_total", "tokens_out_total"] {
+            db.execute(&format!("ALTER TABLE run_outcomes DROP COLUMN {col}"), []).unwrap();
+        }
+        db.execute(
+            "INSERT INTO run_outcomes(session_id,project,provider_id,origin,started_at,ended_at,grade,end_kind,cost_usd)
+             VALUES('s','alpha','claude','ws',1000,1500,'clean','done',4.0)",
+            [],
+        )
+        .unwrap();
+        // The backfill fails halfway (its table is gone): the columns go back out with it.
+        db.execute("ALTER TABLE turn_usage RENAME TO turn_usage_away", []).unwrap();
+        assert!(ensure_schema(&db).is_err());
+        assert!(!has(&db), "no columns without their backfill");
+        db.execute("ALTER TABLE turn_usage_away RENAME TO turn_usage", []).unwrap();
+        ensure_schema(&db).unwrap();
+        assert!(has(&db));
+        let (cost, total): (f64, f64) = db.query_row("SELECT cost_usd, cost_total_usd FROM run_outcomes", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((cost, total), (4.0, 4.0));
     }
 
     #[test]

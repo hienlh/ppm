@@ -46,7 +46,8 @@ pub(crate) fn insert(db: &Connection, n: &NewItem<'_>) -> rusqlite::Result<Strin
 }
 
 const COLUMNS: &str = "id,project,scope_kind,scope_id,target,target_ref,cue,lesson,evidence,confidence,status,lint_json,card_id,
-  base_revision,adopted_ref,locked,source_session,source_turns_json,created_at,decided_at,retired_at,retire_reason,cost_usd";
+  base_revision,adopted_ref,locked,source_session,source_turns_json,created_at,decided_at,retired_at,retire_reason,cost_usd,
+  replaces_item,(SELECT r.lesson FROM learn_items r WHERE r.id=learn_items.replaces_item),skill,skill_path,patch_old";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let json_col = |i: usize| -> rusqlite::Result<Value> {
@@ -61,6 +62,8 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "adoptedRef": r.get::<_, Option<String>>(14)?, "locked": r.get::<_, bool>(15)?, "sourceSession": r.get::<_, Option<String>>(16)?,
         "sourceTurns": json_col(17)?, "createdAt": r.get::<_, i64>(18)?, "decidedAt": r.get::<_, Option<i64>>(19)?,
         "retiredAt": r.get::<_, Option<i64>>(20)?, "retireReason": r.get::<_, Option<String>>(21)?, "costUsd": r.get::<_, Option<f64>>(22)?,
+        "replaces": r.get::<_, Option<String>>(23)?, "replacesLesson": r.get::<_, Option<String>>(24)?,
+        "skill": r.get::<_, Option<String>>(25)?, "skillPath": r.get::<_, Option<String>>(26)?, "patchOld": r.get::<_, Option<String>>(27)?,
     }))
 }
 
@@ -132,23 +135,55 @@ pub(crate) fn seen_cue(db: &Connection, project: &str, cue: &str) -> rusqlite::R
     db.query_row("SELECT EXISTS(SELECT 1 FROM learn_items WHERE project=?1 AND cue_hash=?2)", params![project, cue_hash(cue)], |r| r.get(0))
 }
 
-/// The lessons in force for a scope, as "cue → lesson" lines for the reflector's `<in_force>`.
-pub(crate) fn in_force(db: &Connection, project: &str) -> rusqlite::Result<Vec<String>> {
-    let mut st = db.prepare("SELECT coalesce(cue,''), coalesce(lesson,'') FROM learn_items WHERE project=?1 AND status='adopted' ORDER BY created_at DESC LIMIT 60")?;
-    let rows = st.query_map([project], |r| Ok(format!("{} → {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect();
+/// The lessons in force for a scope, as (id, "cue → lesson") for the reflector's `<in_force>`, whose numbers a fix
+/// names (`replaces: L2`).
+pub(crate) fn in_force(db: &Connection, project: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut st = db.prepare("SELECT id, coalesce(cue,''), coalesce(lesson,'') FROM learn_items WHERE project=?1 AND status='adopted' ORDER BY created_at DESC LIMIT 60")?;
+    let rows = st.query_map([project], |r| Ok((r.get::<_, String>(0)?, format!("{} → {}", r.get::<_, String>(1)?, r.get::<_, String>(2)?))))?.collect();
     rows
 }
 
+/// A fix keeps its lesson's cue, so a cue seen before does not make it a repeat; the same corrected text does.
+pub(crate) fn seen_fix(db: &Connection, project: &str, cue: &str, lesson: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM learn_items WHERE project=?1 AND cue_hash=?2 AND lower(trim(lesson))=lower(trim(?3)))",
+        params![project, cue_hash(cue), lesson],
+        |r| r.get(0),
+    )
+}
+
+/// Records the project skill a lesson is for: its name, its SKILL.md, and for a fix the exact text it replaces.
+pub(crate) fn set_skill(db: &Connection, id: &str, name: &str, path: &str, patch_old: Option<&str>) -> rusqlite::Result<()> {
+    db.execute("UPDATE learn_items SET skill=?2, skill_path=?3, patch_old=?4 WHERE id=?1", params![id, name, path, patch_old])?;
+    Ok(())
+}
+
+/// Lessons PPM keeps added to one skill (`references/ppm-lessons.md`), and the cap on them.
+pub(crate) fn adopted_in_skill(db: &Connection, skill_path: &str) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT count(*) FROM learn_items WHERE status='adopted' AND target='skill' AND skill_path=?1 AND patch_old IS NULL",
+        [skill_path],
+        |r| r.get(0),
+    )
+}
+pub(crate) const CAP_SKILL_LESSONS: i64 = 20;
+
+/// Records which lesson in force a new one corrects (`learn_items.replaces_item`, schema 10).
+pub(crate) fn set_replaces(db: &Connection, id: &str, replaced: &str) -> rusqlite::Result<()> {
+    db.execute("UPDATE learn_items SET replaces_item=?2 WHERE id=?1", params![id, replaced])?;
+    Ok(())
+}
+
 /// How many adopted items a target holds in a scope (the caps: 12 rule lines per layer, 30 memories per project).
-pub(crate) fn adopted_count(db: &Connection, project: &str, target: Target, scope_id: &str) -> rusqlite::Result<i64> {
-    match target {
-        Target::Memory => db.query_row("SELECT count(*) FROM learn_items WHERE project=?1 AND status='adopted' AND target='memory'", [project], |r| r.get(0)),
-        _ => db.query_row(
-            "SELECT count(*) FROM learn_items WHERE project=?1 AND status='adopted' AND target=?2 AND scope_id=?3",
-            params![project, target.as_str(), scope_id],
-            |r| r.get(0),
-        ),
-    }
+/// `session`: an agent's own rules are the layer of the chat the lesson was learned in, whatever target the reviewer
+/// first picked (`scope_id` follows that first pick, so it is not read here).
+pub(crate) fn adopted_count(db: &Connection, project: &str, target: Target, session: &str) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT count(*) FROM learn_items WHERE project=?1 AND status='adopted' AND target=?2
+           AND (?2<>'agent_rules' OR source_session=?3)",
+        params![project, target.as_str(), session],
+        |r| r.get(0),
+    )
 }
 
 pub(crate) const CAP_RULE_LINES: i64 = 12;
@@ -311,10 +346,16 @@ mod tests {
         assert!(!transition(&db, &id, &["proposed"], "rejected", 30, &[]).unwrap(), "decided once");
         let v = get(&db, &id).unwrap().unwrap();
         assert_eq!((v["status"].as_str(), v["adoptedRef"].as_str(), v["decidedAt"].as_i64()), (Some("adopted"), Some("m-1"), Some(20)));
-        assert_eq!(in_force(&db, "p").unwrap(), vec!["Running cargo, here! → Take the lock.".to_owned()]);
+        assert_eq!(in_force(&db, "p").unwrap(), vec![(id.clone(), "Running cargo, here! → Take the lock.".to_owned())]);
+        assert!(!seen_fix(&db, "p", "running cargo here", "Take the 12G lock.").unwrap(), "a corrected text is no repeat");
+        assert!(seen_fix(&db, "p", "running cargo here", " take the lock. ").unwrap());
+        let fix = add(&db, "Running cargo, here!", "proposed", 11);
+        set_replaces(&db, &fix, &id).unwrap();
+        let v = get(&db, &fix).unwrap().unwrap();
+        assert_eq!((v["replaces"].as_str(), v["replacesLesson"].as_str()), (Some(id.as_str()), Some("Take the lock.")));
         assert_eq!(adopted_count(&db, "p", Target::AgentRules, "s1").unwrap(), 1);
         assert_eq!(list(&db, Some("p"), &["adopted"], 10).unwrap().len(), 1);
-        assert_eq!(list(&db, None, &["proposed"], 10).unwrap().len(), 0);
+        assert_eq!(list(&db, None, &["proposed"], 10).unwrap().len(), 1, "only the fix waits");
         assert!(set_locked(&db, &id, true).unwrap());
     }
 

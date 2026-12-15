@@ -47,6 +47,16 @@ pub enum Op {
     LessonSave,
     /// A lesson card's Not useful, or Dismiss on a blocked one.
     LessonReject,
+    /// A retire card's Remove: the lesson taken out through its undo path (ppm/154 phase C).
+    LessonRemove,
+    /// A retire card's Keep: nothing changes.
+    LessonKeep,
+    /// A retire card's Lock: kept, and never asked about again.
+    LessonLock,
+    /// The "Lessons today" card's Save all (ppm/154 phase D3).
+    LessonsSaveAll,
+    /// The "Lessons today" card's Review each: a card per lesson.
+    LessonsReviewEach,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -529,16 +539,38 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
             buttons.push(Button { text: "Revert".into(), op: Op::Revert, option_id: None });
         }
     }
-    if kind == "lesson" && full && s(card, "status") == "open" {
+    if kind == "lesson" && full && s(card, "status") == "open" && payload["daily"].is_object() {
+        // The day's card: Save all and Review each when lessons wait; Undo and Archive are PPM's.
+        let daily = &payload["daily"];
+        if daily["waitingCount"].as_u64().unwrap_or(0) > 0 && hidden == 0 {
+            if daily["saveable"].as_u64().unwrap_or(0) > 0 {
+                buttons.push(Button { text: "Save all".into(), op: Op::LessonsSaveAll, option_id: None });
+            }
+            buttons.push(Button { text: "Review each".into(), op: Op::LessonsReviewEach, option_id: None });
+        }
+    } else if kind == "lesson" && full && s(card, "status") == "open" && payload["retire"].is_object() && payload["learnItem"].is_string() {
+        // A retire card: what PPM measured, then the person decides. Nothing is removed without this press.
+        if let Some(line) = payload["retire"]["line"].as_str().filter(|l| !l.is_empty()) {
+            lines.push(format!("<i>{}</i>", clean(line, &mut hidden)));
+        }
+        buttons.push(Button { text: "Remove".into(), op: Op::LessonRemove, option_id: None });
+        buttons.push(Button { text: "Keep".into(), op: Op::LessonKeep, option_id: None });
+        buttons.push(Button { text: "Lock".into(), op: Op::LessonLock, option_id: None });
+    } else if kind == "lesson" && full && s(card, "status") == "open" {
         // Save and Not useful only when the whole lesson was shown as written; editing or another target is PPM's.
         let learn = &payload["learn"];
         let whole = hidden == 0 && units(s(card, "body")) <= REVIEW_FIT_MAX;
         if learn["status"] == "blocked" {
             buttons.push(Button { text: "Dismiss".into(), op: Op::LessonReject, option_id: None });
         } else if whole && payload["learnItem"].is_string() {
+            let skill;
             let target = match learn["target"].as_str() {
                 Some("agent_rules") => "this agent's rules",
                 Some("project_rules") => "project rules",
+                Some("skill") => {
+                    skill = format!("the {} skill", clean(learn["skill"].as_str().unwrap_or(""), &mut hidden));
+                    skill.as_str()
+                }
                 _ => "memory",
             };
             lines.push(format!("<i>Keep it in: {target}. Edit it or keep it elsewhere in PPM.</i>"));
@@ -696,6 +728,31 @@ mod tests {
         assert!(out.html.contains("🔔 <b>Needs your decision</b> · ppm"));
         let secret = json!({"kind":"needs_decision","title":"x","body":"key sk-ant-api03-abcdefghijklmnopqrstuvwx","payload":{}});
         assert!(format_manager_card(view(&secret, true), Detail::Full).html.contains("1 secret-looking value hidden"));
+    }
+
+    /// Phase D3: the day's card offers Save all and Review each while lessons wait, Review each alone when every one is
+    /// blocked, and nothing once only PPM's own saves (Undo is in PPM) are left on it.
+    #[test]
+    fn the_daily_card_offers_save_all_and_review_each_while_lessons_wait() {
+        let card = |waiting: u64, saveable: u64| json!({"kind":"lesson","status":"open","title":"Lessons today: PPM suggested 2 lessons",
+            "body":"• [ppm] Take the lock.\n• [ppm] Push to the fork.",
+            "payload":{"daily":{"day":"2026-12-15","waitingCount":waiting,"saveable":saveable,"waiting":[],"autoSaved":[],"unused":[]}}});
+        let ops = |c: &Value| format_manager_card(view(c, true), Detail::Full).buttons.iter().map(|b| b.op).collect::<Vec<_>>();
+        assert_eq!(ops(&card(2, 2)), vec![Op::LessonsSaveAll, Op::LessonsReviewEach]);
+        assert_eq!(ops(&card(1, 0)), vec![Op::LessonsReviewEach], "a blocked lesson is never saved by Save all");
+        assert!(ops(&card(0, 0)).is_empty());
+    }
+
+    #[test]
+    fn a_retire_card_shows_its_effect_line_and_offers_remove_keep_lock() {
+        let card = json!({"kind":"lesson","status":"open","title":"This lesson may not be helping","body":"\"Take the lock.\" · 30 runs since, rough 18% → 22%.",
+            "payload":{"learnItem":"li-1","retire":{"verdict":"hurt","line":"Since Dec 1 · 30 runs · rough 18% → 22% · corrections 1 → 3 · probably hurt","lesson":"Take the lock.","target":"memory"}}});
+        let out = format_manager_card(view(&card, true), Detail::Full);
+        assert_eq!(out.buttons.iter().map(|b| b.op).collect::<Vec<_>>(), vec![Op::LessonRemove, Op::LessonKeep, Op::LessonLock]);
+        assert!(out.html.contains("<i>Since Dec 1 · 30 runs · rough 18% → 22% · corrections 1 → 3 · probably hurt</i>"), "{}", out.html);
+        assert!(!out.buttons.iter().any(|b| b.op == Op::LessonSave), "a retire card is not a proposal");
+        let answered = json!({"kind":"lesson","status":"answered","title":"t","body":"b","payload":card["payload"].clone()});
+        assert!(format_manager_card(view(&answered, true), Detail::Full).buttons.is_empty());
     }
 
     #[test]

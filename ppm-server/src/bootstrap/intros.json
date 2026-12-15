@@ -207,5 +207,32 @@
     "setting": "learn_reflector",
     "since": "2026-12",
     "recommended": "off"
+  },
+  {
+    "id": "learning-daily-card-2026-12",
+    "title": "One “Lessons today” card a day",
+    "body": "Lessons PPM proposes on its own wait on one card a day, with Save all and Review each, instead of a card each. A light line under a chat says when PPM suggested a lesson from it. No tokens; switch it in Learning → Settings.",
+    "tools": [],
+    "setting": "learn_daily_card",
+    "since": "2026-12",
+    "recommended": "on"
+  },
+  {
+    "id": "learning-auto-save-2026-12",
+    "title": "PPM saves sure lessons on its own",
+    "body": "Only a new lesson with high confidence, after you corrected a run or a spec check judged it. It goes to project memory (every chat of the project reads it), an agent's own rules, or a skill's lessons file — a file in your repository, usually tracked by git, so it shows in your changes. Never the project's rules. Each one shows on the day's card and under its chat with Undo. Editing, merging or removing a lesson always asks you.",
+    "tools": [],
+    "setting": "learn_auto_save",
+    "since": "2026-12",
+    "recommended": "off"
+  },
+  {
+    "id": "learning-unused-archive-2026-12",
+    "title": "Archive lessons nobody uses",
+    "body": "Every change to what PPM learned is listed in Learning → Changes with Undo. A memory or skill lesson no run used for 30 days is offered for archive, on Learned and on the day's card; nothing is archived without your press unless you turn on automatic archiving there. No tokens.",
+    "tools": [],
+    "setting": "learn_archive_offers",
+    "since": "2026-12",
+    "recommended": "on"
   }
 ]

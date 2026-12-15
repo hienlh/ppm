@@ -4,6 +4,8 @@ import { ApprovalMirrorCard, QuestionMirrorCard } from "./approval-mirror-card";
 import { DecisionCard } from "./decision-card";
 import { DigestFold } from "./digest-fold";
 import { LessonCard } from "./lesson-card";
+import { RetireCard } from "./retire-card";
+import { DailyLessonsCard } from "./daily-lessons-card";
 import { BudgetCard, OutcomeCard } from "./outcome-card";
 import { RulesChangeCard, RulesNoteCard } from "./rules-cards";
 
@@ -28,7 +30,9 @@ export function AssistantCard({ card, onCard }: { card: Card; onCard?: (card: Ca
     case "rules_change":
       return <RulesChangeCard card={card} onCard={onCard} />;
     case "lesson":
-      return <LessonCard card={card} onCard={onCard} />;
+      // A retire card is a lesson card about a lesson already in force (phase C).
+      if (card.payload.daily) return <DailyLessonsCard card={card} onCard={onCard} />;
+      return card.payload.retire ? <RetireCard card={card} onCard={onCard} /> : <LessonCard card={card} onCard={onCard} />;
     default:
       return null;
   }

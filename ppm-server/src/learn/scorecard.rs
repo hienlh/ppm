@@ -32,6 +32,14 @@ pub(crate) struct Tally {
     pub cost_usd: Option<f64>,
     pub tokens_in: Option<i64>,
     pub tokens_out: Option<i64>,
+    /// Memories the turn read (`m-…` ids named by a `memory_read` / `memory_search` call or its result), for the
+    /// effect lines (phase C: a memory is judged only on the runs that used it).
+    pub memory_refs: Vec<String>,
+    /// Project skills the turn loaded (phase D: a skill lesson is judged only on the runs that loaded its skill): the
+    /// Skill tool's name, or a SKILL.md read by path.
+    pub skill_refs: Vec<String>,
+    /// The tool-use ids of this turn's memory calls, so their results are read for ids too.
+    pub memory_calls: Vec<String>,
 }
 
 impl Tally {
@@ -41,8 +49,28 @@ impl Tally {
 
     /// One provider event of this turn.
     pub(crate) fn see(&mut self, event: &Value) {
+        if event["type"] == "tool_use" {
+            for r in super::turn_text::skill_refs(event) {
+                if !self.skill_refs.contains(&r) && self.skill_refs.len() < 50 {
+                    self.skill_refs.push(r);
+                }
+            }
+        }
         match event["type"].as_str() {
-            Some("tool_result") if event["isError"] == true => self.tool_errors += 1,
+            Some("tool_use") if is_memory_call(event) => {
+                if let Some(id) = event["toolUseId"].as_str() {
+                    self.memory_calls.push(id.to_owned());
+                }
+                self.note_memory_ids(&event["input"].to_string());
+            }
+            Some("tool_result") => {
+                if event["isError"] == true {
+                    self.tool_errors += 1;
+                } else if event["toolUseId"].as_str().is_some_and(|id| self.memory_calls.iter().any(|c| c == id)) {
+                    let output = event["output"].as_str().map(str::to_owned).unwrap_or_else(|| event["output"].to_string());
+                    self.note_memory_ids(&output);
+                }
+            }
             Some("error") => self.errors += 1,
             Some("done") => {
                 if let Some(sub) = event["resultSubtype"].as_str() {
@@ -66,9 +94,46 @@ impl Tally {
         }
     }
 
+    fn note_memory_ids(&mut self, text: &str) {
+        for id in memory_ids(text) {
+            if !self.memory_refs.contains(&id) && self.memory_refs.len() < 200 {
+                self.memory_refs.push(id);
+            }
+        }
+    }
+
     pub(crate) fn finish(self, turn_id: Option<String>, end_kind: &'static str, ended_at: i64) -> Outcome {
         Outcome { turn_id, origin: self.origin.clone(), end_kind, ended_at, tally: self }
     }
+}
+
+/// A PPM memory read: `mcp__ppm-tabs__memory_read`, Codex's `ppm_tabs:memory_search`, or a call wrapped as
+/// `{server, tool, arguments}`.
+fn is_memory_call(event: &Value) -> bool {
+    let named = |v: &Value| v.as_str().is_some_and(|t| t.ends_with("memory_read") || t.ends_with("memory_search"));
+    named(&event["tool"]) || named(&event["input"]["tool"])
+}
+
+/// Every `m-` + 8 hex digits in `text` standing as a word of its own.
+pub(crate) fn memory_ids(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i + 10 <= b.len() {
+        let starts = b[i] == b'm' && b[i + 1] == b'-' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'-'));
+        let hex = starts && b[i + 2..i + 10].iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+        let ends = hex && b.get(i + 10).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'-'));
+        if ends {
+            let id = text[i..i + 10].to_owned();
+            if !out.contains(&id) {
+                out.push(id);
+            }
+            i += 10;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// A finished turn as the trace saw it. `end_kind`: `done` (the provider said so), `run_failed`, `no_done` (the
@@ -175,19 +240,68 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     let verdict = spec.as_ref().and_then(|s| s.2.clone());
     let grade = grade(o, false, verdict.as_deref());
     let t = &o.tally;
+    let in_force = super::effects::in_force_json(db, session, project, &t.memory_refs, &t.skill_refs)?;
+    // Claude reports the chat's running totals (`total_cost_usd`, and the usage summed over its life, kept across a
+    // restart), not the turn's own: the row keeps the turn's part and the totals it was taken from.
+    // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
+    let (cost, tokens_in, tokens_out, totals) = if provider == "claude" {
+        let (c, i, out) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, t.tokens_in, t.tokens_out))?;
+        (c, i, out, (t.cost_usd, t.tokens_in, t.tokens_out))
+    } else {
+        (t.cost_usd, t.tokens_in, t.tokens_out, (None, None, None))
+    };
     db.execute(
         "INSERT INTO run_outcomes(session_id,project,provider_id,turn_id,origin,started_at,ended_at,grade,end_kind,subtype,
-           tool_errors,errors,approvals_denied,hard_limits,corrected,cost_usd,tokens_in,tokens_out,spec_slug,spec_task,spec_verdict)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)",
+           tool_errors,errors,approvals_denied,hard_limits,corrected,cost_usd,tokens_in,tokens_out,spec_slug,spec_task,spec_verdict,in_force_json,
+           cost_total_usd,tokens_in_total,tokens_out_total)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)",
         params![
             session, project, provider, o.turn_id, o.origin, t.started_at, o.ended_at, grade, o.end_kind, t.subtype,
-            t.tool_errors, t.errors, t.approvals_denied, t.hard_limits, t.cost_usd, t.tokens_in, t.tokens_out,
-            spec.as_ref().map(|s| &s.0), spec.as_ref().map(|s| &s.1), verdict
+            t.tool_errors, t.errors, t.approvals_denied, t.hard_limits, cost, tokens_in, tokens_out,
+            spec.as_ref().map(|s| &s.0), spec.as_ref().map(|s| &s.1), verdict, in_force, totals.0, totals.1, totals.2
         ],
     )?;
     let id = db.last_insert_rowid();
     maybe_prune(db, o.ended_at);
     row_by_id(db, id).map(|r| r.unwrap_or(Value::Null))
+}
+
+/// A Claude turn's own cost and tokens from the running totals it reported (each when known), against the totals
+/// `turn_usage` holds from the turns before it (`basic::turn_usage::turn_part`).
+fn claude_part(
+    db: &Connection,
+    session: &str,
+    started_at: i64,
+    ended_at: i64,
+    (cost, tin, tout): (Option<f64>, Option<i64>, Option<i64>),
+) -> rusqlite::Result<(Option<f64>, Option<i64>, Option<i64>)> {
+    use crate::basic::turn_usage::{totals_before, turn_part, Totals};
+    let (tin, tout) = (tin.map(|n| n as f64), tout.map(|n| n as f64));
+    let earlier = totals_before(db, session, started_at, ended_at, (cost, tin))?;
+    let part = turn_part(&earlier, Totals { cost: cost.unwrap_or(0.0), input: tin.unwrap_or(0.0), output: tout.unwrap_or(0.0), ..Totals::default() });
+    Ok((cost.map(|_| part.cost), tin.map(|_| part.input.round() as i64), tout.map(|_| part.output.round() as i64)))
+}
+
+/// Rows stored before the totals had columns hold Claude's running totals as their cost and tokens: keep those as the
+/// totals and put each row's own part in their place, read against the `turn_usage` rows recorded before it.
+pub(crate) fn backfill_turn_parts(db: &Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE run_outcomes SET cost_total_usd=cost_usd, tokens_in_total=tokens_in, tokens_out_total=tokens_out
+         WHERE provider_id='claude' AND cost_total_usd IS NULL AND tokens_in_total IS NULL AND tokens_out_total IS NULL",
+        [],
+    )?;
+    let rows: Vec<(i64, String, i64, i64, Option<f64>, Option<i64>, Option<i64>)> = db
+        .prepare(
+            "SELECT id, session_id, started_at, ended_at, cost_total_usd, tokens_in_total, tokens_out_total
+             FROM run_outcomes WHERE provider_id='claude'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, session, started, ended, cost, tin, tout) in rows {
+        let (c, i, o) = claude_part(db, &session, started, ended, (cost, tin, tout))?;
+        db.execute("UPDATE run_outcomes SET cost_usd=?2, tokens_in=?3, tokens_out=?4 WHERE id=?1", params![id, c, i, o])?;
+    }
+    Ok(())
 }
 
 /// The turn `turn_id` of `session` was corrected; a clean turn becomes rough. Answers the row when there was one.
@@ -277,14 +391,21 @@ pub(crate) fn summary(db: &Connection, project: Option<&str>, since: i64, limit:
             }))
         },
     )?;
-    // Cost per closed task: tasks closed in the window, each costing what the runs of its linked chats cost.
+    // Cost per closed task: tasks closed in the window, each costing the runs of its linked chats made while it was
+    // open. A run of a chat several open tasks link (a manager, a reviewer) is shared out between them, not charged
+    // to each in full.
     let per_task: Option<f64> = db
         .query_row(
             &format!(
-                "SELECT avg(c) FROM (SELECT t.id, sum(coalesce(r.cost_usd,0)) c FROM tasks t
-                   JOIN task_links l ON l.task_id=t.id AND l.kind='session'
-                   JOIN run_outcomes r ON r.session_id=l.ref
-                 WHERE t.closed_at>=? AND t.deleted_at IS NULL AND {} GROUP BY t.id)",
+                "WITH share AS (
+                   SELECT DISTINCT t.id task, r.id run, coalesce(r.cost_usd,0) cost FROM tasks t
+                     JOIN task_links l ON l.task_id=t.id AND l.kind='session'
+                     JOIN run_outcomes r ON r.session_id=l.ref AND r.ended_at>=t.created_at AND (t.closed_at IS NULL OR r.ended_at<=t.closed_at)
+                   WHERE t.deleted_at IS NULL),
+                 ways AS (SELECT run, count(*) n FROM share GROUP BY run)
+                 SELECT avg(c) FROM (SELECT s.task, sum(s.cost / w.n) c FROM share s JOIN ways w ON w.run=s.run
+                   JOIN tasks t ON t.id=s.task JOIN run_outcomes r ON r.id=s.run
+                 WHERE t.closed_at>=? AND {} GROUP BY s.task)",
                 if project.is_some() { "r.project=?" } else { "1" }
             ),
             p.as_slice(),
@@ -378,6 +499,18 @@ mod tests {
     }
 
     #[test]
+    fn a_tally_notes_the_memories_a_turn_read() {
+        let mut t = Tally::new(5, "ws");
+        t.see(&json!({"type": "tool_use", "tool": "mcp__ppm-tabs__memory_read", "toolUseId": "u1", "input": {"id": "m-0a3d3309"}}));
+        t.see(&json!({"type": "tool_use", "tool": "ppm_tabs:memory_search", "toolUseId": "u2", "input": {"query": "deploy"}}));
+        t.see(&json!({"type": "tool_result", "toolUseId": "u2", "output": "m-d4cd7ddf  scroll jumps\nm-0a3d3309 again; xm-11111111 m-2222222 m-ABCDEF12"}));
+        t.see(&json!({"type": "tool_use", "tool": "Bash", "toolUseId": "u3", "input": {"command": "echo m-99999999"}}));
+        t.see(&json!({"type": "tool_result", "toolUseId": "u3", "output": "m-99999999"}));
+        assert_eq!(t.memory_refs, vec!["m-0a3d3309".to_owned(), "m-d4cd7ddf".to_owned()], "only memory calls, only whole ids");
+        assert_eq!(memory_ids("(m-0123abcd)"), vec!["m-0123abcd".to_owned()]);
+    }
+
+    #[test]
     fn corrections_are_read_from_words() {
         for yes in [
             "Sai rồi, file kia cơ", "không phải, ý anh là cái khác", "Làm lại đi", "nhầm rồi em", "No, I meant the other one",
@@ -416,6 +549,140 @@ mod tests {
         assert_eq!(alpha["runs"][0]["sessionId"], "s1");
         assert_eq!(latest_for_session(&db, &["s0", "s1"]).unwrap().unwrap()["sessionId"], "s1");
         assert_eq!(prune(&db, 2 + RETENTION_MS + 1).unwrap(), 2);
+    }
+
+    /// One Claude turn as the chat handler stores it: its `turn_usage` row (summed over `models`, written before `done`,
+    /// stamped one second after the turn started), then the scorecard row from `done`'s running totals.
+    fn claude_turn(db: &Connection, session: &str, at_s: i64, total: f64, models: &[(&str, f64, i64)], cold: Option<&str>) -> Value {
+        let usage: serde_json::Map<String, Value> =
+            models.iter().map(|(m, c, i)| (m.to_string(), json!({"costUSD": c, "inputTokens": i, "outputTokens": 1}))).collect();
+        let row = crate::basic::turn_usage::record(db, session, &json!({ "modelUsage": usage }), cold, Default::default()).unwrap().unwrap();
+        db.execute("UPDATE turn_usage SET recorded_at=datetime(?1,'unixepoch') WHERE id=last_insert_rowid()", [at_s + 1]).unwrap();
+        let mut t = Tally::new(at_s * 1000, "ws");
+        t.see(&json!({"type": "done", "resultSubtype": "success", "costUsd": total, "usage": row}));
+        insert(db, session, "alpha", "claude", &t.finish(Some(format!("t{at_s}")), "done", at_s * 1000 + 1500)).unwrap()
+    }
+
+    /// A Claude turn reports the chat's running totals; a row keeps the turn's own part, never its own row's reading of
+    /// the same total, and never a mix of two CLIs' totals.
+    #[test]
+    fn a_claude_row_keeps_its_own_turns_cost_not_the_chats_running_total() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let tiny = 1e-14;
+        let mut got = Vec::new();
+        let mut turn = |at: i64, total: f64, models: &[(&str, f64, i64)], cold: Option<&str>| {
+            let r = claude_turn(&db, "s1", at, total, models, cold);
+            got.push((r["costUsd"].as_f64().unwrap(), r["tokensIn"].as_i64().unwrap()));
+        };
+        // Two models summed land 1e-14 under `total_cost_usd`: the turn's own row is not "the total before it".
+        turn(1000, 1.0, &[("opus", 0.6, 70), ("haiku", 0.4 - tiny, 30)], None);
+        turn(1100, 1.5, &[("opus", 0.9, 110), ("haiku", 0.6 - tiny, 50)], None);
+        turn(1200, 3.0, &[("opus", 2.0, 300), ("haiku", 1.0 - tiny, 60)], None);
+        // A turn stopped before it spent anything reports the same totals: nothing more, and the next is charged once.
+        turn(1300, 3.0, &[("opus", 2.0, 300), ("haiku", 1.0 - tiny, 60)], None);
+        // An account switch: a new CLI counting from 0, then climbing through the old CLI's 1.5.
+        turn(1400, 0.8, &[("opus", 0.8, 40)], Some("account_switch"));
+        turn(1500, 1.2, &[("opus", 1.2, 60)], None);
+        turn(1600, 1.9, &[("opus", 1.9, 95)], None);
+        // A drop with no cold mark (a first turn after a server start): a new CLI all the same, read from the newest
+        // earlier total not above it.
+        turn(1700, 1.85, &[("opus", 1.85, 92)], None);
+        let want = [(1.0, 100), (0.5, 60), (1.5, 200), (0.0, 0), (0.8, 40), (0.4, 20), (0.7, 35), (0.65, 32)];
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert!((g.0 - w.0).abs() < 1e-9 && g.1 == w.1, "{got:?}");
+        }
+        // A chat older than the scorecard: its first row takes off what `turn_usage` had before this turn.
+        for c in [300.0, 300.25] {
+            claude_turn(&db, "s2", 500, c, &[("opus", c, 9000)], None);
+            db.execute("DELETE FROM run_outcomes WHERE session_id='s2'", []).unwrap();
+        }
+        let first = claude_turn(&db, "s2", 900, 300.5, &[("opus", 300.5, 9000)], None);
+        assert!((first["costUsd"].as_f64().unwrap() - 0.25).abs() < 1e-9, "{first}");
+        // Another provider's cost is its turn's already.
+        let codex = insert(&db, "s3", "alpha", "codex", &outcome("done", |t| t.see(&json!({"type": "done", "costUsd": 0.25})))).unwrap();
+        assert_eq!(codex["costUsd"], 0.25);
+        let summed = summary(&db, Some("alpha"), 0, 50).unwrap()["totals"]["costUsd"].as_f64().unwrap();
+        assert!((summed - (5.55 + 0.25 + 0.25)).abs() < 1e-9, "{summed}");
+    }
+
+    #[test]
+    fn rows_stored_with_running_totals_are_put_right_once_against_what_came_before_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let usage = |at_s: i64, cost: f64, tin: i64| {
+            db.execute(
+                "INSERT INTO turn_usage(session_id, input_tokens, output_tokens, cost_usd, recorded_at) VALUES('s1', ?1, 1, ?2, datetime(?3,'unixepoch'))",
+                params![tin, cost, at_s],
+            )
+            .unwrap();
+        };
+        let run = |at_s: i64, provider: &str, cost: f64, tin: i64| {
+            db.execute(
+                "INSERT INTO run_outcomes(session_id,project,provider_id,origin,started_at,ended_at,grade,end_kind,cost_usd,tokens_in,tokens_out)
+                 VALUES('s1','alpha',?1,'ws',?2,?3,'clean','done',?4,?5,1)",
+                params![provider, at_s * 1000, at_s * 1000 + 1500, cost, tin],
+            )
+            .unwrap();
+        };
+        usage(900, 9.5, 950);
+        run(1000, "claude", 10.0, 1000);
+        usage(1001, 10.0 - 1e-14, 1000);
+        run(1100, "claude", 10.25, 1040);
+        usage(1101, 10.25, 1040);
+        // A later CLI restored 9.75 and went on to 9.9: neither is before the turns above.
+        run(1200, "claude", 9.75, 980);
+        usage(1201, 9.75, 980);
+        usage(1300, 9.9, 990);
+        run(1400, "codex", 0.5, 7);
+        db.execute("UPDATE run_outcomes SET cost_total_usd=NULL, tokens_in_total=NULL, tokens_out_total=NULL", []).unwrap();
+        backfill_turn_parts(&db).unwrap();
+        backfill_turn_parts(&db).unwrap();
+        let got: Vec<(f64, i64, Option<f64>)> = db
+            .prepare("SELECT cost_usd, tokens_in, cost_total_usd FROM run_outcomes ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // 10.0 after 9.5; 0.25 more; the restore to 9.75 added 0.25 to 9.5; codex untouched.
+        let want = [(0.5, 50, Some(10.0)), (0.25, 40, Some(10.25)), (0.25, 30, Some(9.75)), (0.5, 7, None)];
+        for (g, w) in got.iter().zip(want) {
+            assert!((g.0 - w.0).abs() < 1e-9 && (g.1, g.2) == (w.1, w.2), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn a_chat_linked_to_several_tasks_is_shared_out_and_only_while_each_was_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let task = |id: &str, n: i64, created: i64, closed: Option<i64>| {
+            db.execute(
+                "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,created_at,updated_at,closed_at)
+                 VALUES(?1,'/alpha',?2,'t','done','week','should',?3,?3,?4)",
+                params![id, n, created, closed],
+            )
+            .unwrap();
+            db.execute("INSERT INTO task_links(id,task_id,kind,ref,added_at) VALUES(?1,?2,'session','reviewer',0)", params![format!("l{n}"), id]).unwrap();
+        };
+        let run = |at: i64, cost: f64| {
+            db.execute(
+                "INSERT INTO run_outcomes(session_id,project,provider_id,origin,started_at,ended_at,grade,end_kind,cost_usd)
+                 VALUES('reviewer','alpha','codex','session',?1,?1,'clean','done',?2)",
+                params![at, cost],
+            )
+            .unwrap();
+        };
+        // Three tasks open together, closed at 200: the reviewer's 3.0 at 150 is a third each.
+        task("a", 1, 100, Some(200));
+        task("b", 2, 100, Some(200));
+        task("c", 3, 100, Some(200));
+        run(150, 3.0);
+        // After they closed, the same chat works on: none of it is theirs.
+        run(500, 90.0);
+        let per = summary(&db, None, 0, 50).unwrap()["costPerClosedTask"].as_f64().unwrap();
+        assert!((per - 1.0).abs() < 1e-9, "{per}");
     }
 
     #[test]
