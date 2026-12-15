@@ -43,9 +43,10 @@ pub(crate) fn claude_offers(model: &str) -> bool {
     CLAUDE_MODELS.contains(&bare(model))
 }
 
-/// Whether Codex's model list holds `model` (by id or by name).
+/// Whether Codex's model list holds `model`. The rows are the picker's (`codex_catalog::model_rows`): `value` is the id
+/// a turn is sent with, `label` the name shown.
 pub(crate) fn codex_offers(rows: &[Value], model: &str) -> bool {
-    rows.iter().any(|r| r["id"] == model || r["model"] == model)
+    rows.iter().any(|r| r["value"] == model)
 }
 
 /// Why this provider's chat cannot take `model`, or None when it can. The model must be one the chat's own provider
@@ -74,7 +75,7 @@ pub(crate) async fn check_model(s: &Server, provider: &str, project: &str, model
             if codex_offers(&rows, model) {
                 Ok(())
             } else {
-                let names: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+                let names: Vec<&str> = rows.iter().filter_map(|r| r["value"].as_str()).collect();
                 Err(format!(
                     "\"{model}\" is not a model Codex offers to this chat. A chat keeps its provider; start a new chat to use another one. Codex models: {}.",
                     names.join(", ")
@@ -201,9 +202,11 @@ mod tests {
 
     #[test]
     fn a_codex_chat_takes_only_models_the_catalog_lists() {
-        let rows = vec![json!({"id": "gpt-6.1-sol", "model": "gpt-6.1-sol"}), json!({"id": "x", "model": "gpt-mini"})];
+        // The rows `codex_catalog::model_rows` answers: `value` and `label`, not the provider's raw `id`/`model`.
+        let rows = vec![json!({"value": "gpt-6.1-sol", "label": "GPT-6.1-Sol", "isDefault": true}), json!({"value": "gpt-mini", "label": "Mini"})];
         assert!(codex_offers(&rows, "gpt-6.1-sol"));
-        assert!(codex_offers(&rows, "gpt-mini"), "by model name as well as by id");
+        assert!(codex_offers(&rows, "gpt-mini"));
+        assert!(!codex_offers(&rows, "GPT-6.1-Sol"), "the label is not an id a turn can be sent with");
         assert!(!codex_offers(&rows, "claude-sonnet-5-5"));
     }
 
