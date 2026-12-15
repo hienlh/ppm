@@ -305,7 +305,24 @@ fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
         | "remoteDesktopStatsVisible"
         | "remoteDesktopWarningDismissed"
         | "keepScreenAwake"
+        | "railClassic"
         | "jiraEnabled" => v.is_boolean(),
+        // Where the user moved rail items (`src/web/lib/rail/rail-model.ts`): item id → place.
+        "railPlacements" => v.as_object().is_some_and(|m| {
+            m.len() <= 200
+                && m.iter().all(|(id, at)| {
+                    !id.is_empty()
+                        && id.encode_utf16().count() <= 200
+                        && matches!(at.as_str(), Some("rail" | "more" | "hidden"))
+                })
+        }),
+        // BETA/NEW tags already opened (`src/web/lib/feature-badges.ts`). Ids are not checked
+        // against a list: the web build owns them and drops ids it does not know on read.
+        "seenFeatureBadges" => v.as_array().is_some_and(|a| {
+            a.len() <= 50
+                && a.iter()
+                    .all(|s| s.as_str().is_some_and(|t| !t.is_empty() && t.encode_utf16().count() <= 64))
+        }),
         "mcpSignInDismissed" => v.as_array().is_some_and(|a| {
             a.len() <= 200
                 && a.iter()
@@ -434,6 +451,25 @@ pub async fn prefs(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
                     }
                 }
                 current["recentOpen"] = Value::Object(merged);
+            } else if k == "seenFeatureBadges" {
+                // A tag once seen stays seen: a device that loaded before another opened a
+                // feature sends its older, shorter list, which must not bring the tag back.
+                let mut seen: Vec<Value> = current
+                    .get("seenFeatureBadges")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter(|x| x.is_string()).cloned().collect())
+                    .unwrap_or_default();
+                for id in val.as_array().into_iter().flatten() {
+                    if !seen.contains(id) {
+                        seen.push(id.clone());
+                    }
+                }
+                // Over the cap, the oldest go: a tag added by a later build must still be markable.
+                if seen.len() > 50 {
+                    let extra = seen.len() - 50;
+                    seen.drain(..extra);
+                }
+                current["seenFeatureBadges"] = Value::Array(seen);
             } else {
                 current[k] = val;
             }
@@ -795,6 +831,66 @@ mod ui_prefs_tests {
         // Another preference written alone leaves the merged map as it was.
         let answer = put(&server, json!({"projectSortMode": "recent"})).await;
         assert_eq!(answer["data"]["recentOpen"], want);
+    }
+
+    /// p164: a seen BETA/NEW tag is never unseen by a device that sends an older list.
+    #[tokio::test]
+    async fn seen_feature_badges_only_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        put(&server, json!({"seenFeatureBadges": ["assistant", "web-browser"]})).await;
+        let answer = put(&server, json!({"seenFeatureBadges": ["assistant", "android"]})).await;
+        assert_eq!(answer["data"]["seenFeatureBadges"], json!(["assistant", "web-browser", "android"]));
+    }
+
+    #[test]
+    fn rail_prefs_validation() {
+        assert_eq!(valid_ui_pref("railClassic", &json!(true)), Some(true));
+        assert_eq!(valid_ui_pref("railClassic", &json!("yes")), Some(false));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({})), Some(true));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({"journal": "rail", "w:logs": "hidden", "git": "more"})), Some(true));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({"journal": "pinned"})), Some(false));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({"": "rail"})), Some(false));
+        assert_eq!(valid_ui_pref("railPlacements", &json!(["journal"])), Some(false));
+        let many: serde_json::Map<String, Value> = (0..201).map(|i| (format!("ext:v{i}"), json!("more"))).collect();
+        assert_eq!(valid_ui_pref("railPlacements", &Value::Object(many)), Some(false));
+    }
+
+    #[tokio::test]
+    async fn rail_placements_are_stored_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        put(&server, json!({"railPlacements": {"journal": "rail", "w:logs": "hidden"}})).await;
+        let answer = put(&server, json!({"railPlacements": {"journal": "rail"}, "railClassic": true})).await;
+        // A placement moved back to its default is dropped from the map, so the new map replaces the old.
+        assert_eq!(answer["data"]["railPlacements"], json!({"journal": "rail"}));
+        assert_eq!(answer["data"]["railClassic"], true);
+    }
+
+    /// p164 review n1: past 50 tags the newest are kept, so a new one can still be marked seen.
+    #[tokio::test]
+    async fn seen_feature_badges_keep_the_newest_fifty() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let old: Vec<String> = (0..50).map(|i| format!("old{i}")).collect();
+        put(&server, json!({ "seenFeatureBadges": old })).await;
+        let answer = put(&server, json!({"seenFeatureBadges": ["fresh"]})).await;
+        let seen = answer["data"]["seenFeatureBadges"].as_array().unwrap().clone();
+        assert_eq!(seen.len(), 50);
+        assert_eq!(seen.last().unwrap(), "fresh");
+        assert_eq!(seen.first().unwrap(), "old1", "the oldest one is the one dropped");
+    }
+
+    #[test]
+    fn seen_feature_badges_validation() {
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!(["assistant"])), Some(true));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!([])), Some(true));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!("assistant")), Some(false));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!([1])), Some(false));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!([""])), Some(false));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!(["x".repeat(65)])), Some(false));
+        let many: Vec<String> = (0..51).map(|i| format!("f{i}")).collect();
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!(many)), Some(false));
     }
 }
 

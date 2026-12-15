@@ -81,9 +81,10 @@ export function NotificationBellPopover({ expanded }: { expanded: boolean }) {
       >
         <Bell className="size-4 shrink-0" />
         {expanded && <span className="text-xs whitespace-nowrap">Notifications</span>}
+        {/* Accent, not red: an unread chat is news. Red on the rail is kept for what waits on the user. */}
         {totalUnread > 0 && (
           <span className={cn(
-            "absolute flex items-center justify-center text-[9px] font-bold text-white bg-error rounded-full min-w-[16px] h-4 px-1",
+            "absolute flex items-center justify-center text-[9px] font-bold text-primary-foreground bg-primary rounded-full min-w-[16px] h-4 px-1",
             expanded ? "right-1.5" : "-top-1 -right-1",
           )}>
             {totalUnread}

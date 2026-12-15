@@ -81,9 +81,10 @@ interface FooterTileDef {
  *  optional feature badge. Uniform size, and short labels ("Cloud", not "Cloud & Share") so
  *  every tile stays on one line at the narrowest phone width. */
 function FooterTile({ icon: Icon, label, badge, alert, alertLabel, count, dot, testId, onClick }: FooterTileDef) {
+  const markFeatureSeen = useSettingsStore((s) => s.markFeatureSeen);
   return (
     <button
-      onClick={onClick}
+      onClick={() => { markFeatureSeen(badge); onClick(); }}
       data-drawer-tile={testId}
       aria-label={alert ? `${label} · ${alert} ${alertLabel ?? ""}`.trimEnd()
         : count || dot ? [label, ...(count ? [`${count} in the next 24 h`] : []), ...(dot ? ["needs attention"] : [])].join(" · ") : undefined}
@@ -93,7 +94,7 @@ function FooterTile({ icon: Icon, label, badge, alert, alertLabel, count, dot, t
           tile-corner badge floats away from the thing it is labelling. */}
       <span className="relative flex items-center justify-center">
         <Icon className="size-4" />
-        <FeatureBadge id={badge} variant="corner" className="-top-2 -right-3" />
+        <FeatureBadge id={badge} variant="corner" untilSeen className="-top-2 -right-3" />
         {!!alert && (
           <span aria-hidden className="absolute -right-2.5 -top-1.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-error px-[3px] text-[9px] font-semibold leading-none text-white">
             {alert > 9 ? "9+" : alert}
@@ -124,6 +125,7 @@ export function MobileDrawer({ isOpen, onClose, initialTab }: MobileDrawerProps)
   const jiraEnabled = useSettingsStore((s) => s.jiraEnabled);
   const sidebarTabOrder = useSettingsStore((s) => s.sidebarTabOrder);
   const setSidebarTabOrder = useSettingsStore((s) => s.setSidebarTabOrder);
+  const markFeatureSeen = useSettingsStore((s) => s.markFeatureSeen);
   const contributions = useExtensionStore((s) => s.contributions);
   const { available: remoteDesktopAvailable } = useRemoteDesktopAvailable();
   const openRemoteDesktop = useOpenRemoteDesktop();
@@ -274,7 +276,7 @@ export function MobileDrawer({ isOpen, onClose, initialTab }: MobileDrawerProps)
           <MobileDrawerTabBar
             tabs={tabs}
             activeId={activeTab}
-            onSelect={setActiveTab}
+            onSelect={(id) => { markFeatureSeen(tabs.find((t) => t.id === id)?.badge); setActiveTab(id); }}
             onReorder={setSidebarTabOrder}
           />
 

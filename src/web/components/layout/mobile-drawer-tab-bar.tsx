@@ -144,7 +144,7 @@ export function MobileDrawerTabBar({ tabs, activeId, onSelect, onReorder }: Prop
           >
             <Icon className="size-4" />
             <span>{tab.shortLabel ?? tab.label}</span>
-            <FeatureBadge id={tab.badge} variant="corner" className="top-1 right-2 shadow-none" />
+            <FeatureBadge id={tab.badge} variant="corner" untilSeen className="top-1 right-2 shadow-none" />
           </button>
         );
       })}
