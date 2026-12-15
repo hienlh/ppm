@@ -259,11 +259,6 @@ pub(crate) fn cooling_down(account_id: &str) -> Option<std::time::Duration> {
     let until = *cooldowns().get(account_id)?;
     until.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())
 }
-/// The account's stored access token, for the sweep's checks.
-pub(crate) async fn access_token(s: Server, id: String) -> Option<String> {
-    access(s, id).await.ok().and_then(|(_, t)| t["accessToken"].as_str().map(str::to_owned))
-}
-
 /// Why an account's last usage read failed, by account id, until a read succeeds. Kept in memory only: the card shows
 /// it in place of empty bars, and a restart reads again within one sweep.
 fn read_errors() -> std::sync::MutexGuard<'static, HashMap<String, Value>> {

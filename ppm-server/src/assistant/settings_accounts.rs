@@ -83,7 +83,7 @@ pub(crate) fn claude_usage_status(db: &Connection, id: &str) -> String {
     let usage = crate::accounts::claude_usage_latest(db, id).unwrap_or_default();
     let mut lines = Vec::new();
     match usage["lastFetchedAt"].as_str() {
-        None => lines.push("Usage unknown - used as a last resort after accounts with known usage.".to_owned()),
+        None => lines.push("Usage unknown - fallback under lowest-usage rotation.".to_owned()),
         Some(at) => {
             let windows: Vec<String> = [("5-hour", &usage["session"]), ("weekly", &usage["weekly"])]
                 .into_iter()
@@ -302,7 +302,7 @@ mod tests {
         let db = scratch();
         let none = entry(&db, "accounts.claude.c-1.usage_status");
         assert_eq!(none.label, "Accounts → Claude → Work → Usage reading");
-        assert_eq!((none.read)(&db), json!("Usage unknown - used as a last resort after accounts with known usage."));
+        assert_eq!((none.read)(&db), json!("Usage unknown - fallback under lowest-usage rotation."));
         db.execute_batch(
             r#"CREATE TABLE managed_usage(id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, usage TEXT NOT NULL);
              UPDATE managed_accounts SET metadata='{"id":"c-1","label":"Work","status":"active","usageCaps":{"weekly":95,"fable":90}}' WHERE id='c-1';

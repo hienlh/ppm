@@ -335,7 +335,7 @@ async fn import_with(
             let mut a=a;restore_caps(&mut a,&row["usage_caps"],true);
             store::save(db,&home,provider,&a,&json!({"accessToken":access,"refreshToken":refresh}))?;
             if !refresh.is_empty() && a["status"]!="disabled"{refresh_ids.push(a["id"].as_str().unwrap_or_default().to_owned());}
-            usage_ids.push(a["id"].as_str().unwrap_or_default().to_owned());
+            if a["status"]!="disabled" { usage_ids.push(a["id"].as_str().unwrap_or_default().to_owned()); }
             imported+=1;
         }
         Ok((json!({"imported":imported,"refreshed":0}),refresh_ids,usage_ids))
@@ -346,34 +346,36 @@ async fn import_with(
             refreshed += 1
         }
     }
-    for id in usage_ids { let _ = super::claude_usage::sample(s.clone(), id).await; }
+    refresh_imported_usage(s, usage_ids);
     if provider == "claude" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         answer["refreshed"] = json!(refreshed);
     }
     Ok(api::ok(answer))
 }
 
+/// Match TS import: answer once saved, then read enabled accounts in the background.
+fn refresh_imported_usage(s: Server, ids: Vec<String>) {
+    #[cfg(test)]
+    let test_base=super::claude_usage::TEST_BASE.try_with(Clone::clone).ok();
+    let reads=async move {
+        for (index,id) in ids.into_iter().enumerate() {
+            if index>0 { tokio::time::sleep(super::ACCOUNT_STAGGER).await; }
+            let key=id.clone();
+            let enabled=api::db(s.clone(),move |db| Ok(store::account(db,"claude",&key)?.is_some_and(|a|a["status"]!="disabled"))).await.unwrap_or(false);
+            if !enabled { continue; }
+            let _=super::claude_usage::sample(s.clone(),id).await;
+            let _=s.events.send(json!({"type":"settings:changed","section":"accounts"}).to_string());
+        }
+    };
+    #[cfg(test)]
+    tokio::spawn(async move { if let Some(base)=test_base {super::claude_usage::TEST_BASE.scope(base,reads).await} else {reads.await} });
+    #[cfg(not(test))]
+    tokio::spawn(reads);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn usage_import_samples_a_temporary_account_before_returning() {
-        let app=axum::Router::new().route("/api/oauth/usage",axum::routing::get(|| async {axum::Json(json!({"five_hour":{"utilization":37,"resets_at":"2027-01-01T00:00:00Z"}}))}));
-        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base=format!("http://{}",listener.local_addr().unwrap());
-        let task=tokio::spawn(async move { axum::serve(listener,app).await.unwrap(); });
-        let home=tempfile::tempdir().unwrap(); let server=crate::test_server(home.path().to_path_buf());
-        let backup=seal(&json!([{"id":"temporary-import","label":"Alex","access_token":"sk-ant-oat01-test-only","refresh_token":"","expires_at":chrono::Utc::now().timestamp()+28800}]),"test-password").unwrap();
-        super::super::claude_usage::TEST_BASE.scope(base, async {
-            let result=import_with(server.clone(),OriginalUri("/api/accounts/import".parse().unwrap()),json!({"data":backup.to_string(),"password":"test-password"})).await.unwrap();
-            assert_eq!(result.0["data"]["imported"],1);
-            assert_eq!(result.0["data"]["refreshed"],0);
-        }).await;
-        let db=server._db_anchor.lock().unwrap();
-        assert_eq!(super::super::claude_usage::latest(&db,"temporary-import").unwrap()["session"]["utilization"],0.37);
-        task.abort();
-    }
 
     #[test]
     fn opens_node_ts_scrypt_aes_gcm_backup_vector_and_roundtrips() {
@@ -392,3 +394,7 @@ mod tests {
         assert!(open(&sealed.to_string(), "bad-pw").is_err());
     }
 }
+
+#[cfg(test)]
+#[path="backup_usage_tests.rs"]
+mod usage_tests;

@@ -160,7 +160,7 @@ export function ClaudeAccountsSection() {
                 isActive={entry.accountId === activeAccountId}
                 accountInfo={accountMap.get(entry.accountId)}
                 onToggle={handleToggle}
-                onRefreshUsage={() => void handleRefreshUsage(entry.accountId)}
+                onRefreshUsage={entry.isOAuth ? () => void handleRefreshUsage(entry.accountId) : undefined}
                 refreshingUsage={refreshingUsageId === entry.accountId}
                 toggling={togglingId === entry.accountId}
                 onDelete={(id, display) => setDeleteTarget({ id, display })}

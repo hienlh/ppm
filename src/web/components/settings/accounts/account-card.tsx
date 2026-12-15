@@ -354,11 +354,11 @@ export function AccountCard({
         </p>
       ) : (
         <p className="text-xs text-text-subtle">
-          {entry.isOAuth ? "Usage unknown - used as a last resort" : "Usage tracking not available for API keys"}
+          {entry.isOAuth ? "Usage unknown - fallback under lowest-usage rotation" : "Usage tracking not available for API keys"}
         </p>
       )}
 
-      {!hasBuckets && entry.isOAuth && entry.usageError && <p className="text-xs text-text-subtle">Usage unknown - used as a last resort</p>}
+      {!hasBuckets && entry.isOAuth && entry.usageError && <p className="text-xs text-text-subtle">Usage unknown - fallback under lowest-usage rotation</p>}
       <AccountUsageCapsRow caps={usageCaps} state={capState} windows={capWindows} onEdit={onEditCaps} />
 
       {dailyGuard && (

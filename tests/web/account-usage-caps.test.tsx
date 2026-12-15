@@ -58,7 +58,7 @@ describe("account card", () => {
     const view=await mount(<AccountCard entry={{accountId:"new",accountLabel:"Alex Nxsys",accountStatus:"active",isOAuth:true,usage:{}} as never}
       accountInfo={{email:"alex@example.test",sameAccountAs:[{id:"old",label:"Alex"}],usageCooldownSeconds:120} as never}
       isActive={false} onRefreshUsage={() => {clicks++;}} />);
-    expect(view.container.textContent).toContain("Usage unknown - used as a last resort");
+    expect(view.container.textContent).toContain("Usage unknown - fallback under lowest-usage rotation");
     expect(view.container.textContent).toContain("Same Claude account as Alex");
     expect(view.container.textContent).toContain("alex@example.test");
     expect(view.container.textContent).toContain("retry in 2 min");

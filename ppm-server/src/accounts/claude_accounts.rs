@@ -75,6 +75,7 @@ async fn choose(s: Server, consume: bool, exclude: Vec<String>, fable: bool) -> 
         let order:Vec<Value>=rows.iter().map(|a|a["id"].clone()).collect();
         rows.retain(|a| a["status"]=="active" || (a["status"]=="cooldown" && (!cooldown || a["cooldownUntil"].as_i64().unwrap_or(0)<=now)));
         rows.retain(|a| !exclude.iter().any(|id| a["id"]==id.as_str()));
+        let strategy=settings_store::get(db,"account_strategy")?.unwrap_or(json!("round-robin"));
         let mut ranked=Vec::new();
         let mut unknown=Vec::new();
         for a in rows{
@@ -85,18 +86,19 @@ async fn choose(s: Server, consume: bool, exclude: Vec<String>, fable: bool) -> 
             // An account at its own usage cap is never handed out, not even as the fallback when nothing has room.
             if super::usage_caps::block_for(db,"claude",&a,now*1000,fable).is_some(){continue}
             let u=super::claude_usage::latest(db,id)?;
-            if !usage_known(&u) { unknown.push(a); continue }
-            let short=u["session"]["utilization"].as_f64().unwrap_or(1.);
-            let long=u["weekly"]["utilization"].as_f64().unwrap_or(1.);
+            let oauth=store::tokens(db,&home,"claude",id)?.is_some_and(|t| t["accessToken"].as_str().is_some_and(|t| t.starts_with("sk-ant-oat")));
+            if strategy=="lowest-usage" && oauth && !usage_known(&u) { unknown.push(a); continue }
+            let short=u["session"]["utilization"].as_f64().unwrap_or(if strategy=="lowest-usage" && oauth {1.} else {0.});
+            let long=u["weekly"]["utilization"].as_f64().unwrap_or(if strategy=="lowest-usage" && oauth {1.} else {0.});
             let hours=u["weekly"]["resetsAt"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(168.,|t|(t.timestamp()-now) as f64/3600.);
             ranked.push((a, short<0.95 && long<1., 0.35*(1.-short)+0.325*((1.-long)/(hours/168.).max(0.05)).min(2.)));
         }
-        if ranked.iter().any(|(_,room,_)|*room){ranked.retain(|(_,room,_)|*room)}
+        let room=ranked.iter().any(|(_,room,_)|*room);
+        if room {ranked.retain(|(_,room,_)|*room)}
         let cursor=settings_store::get(db,"account_round_robin_last")?;
-        let strategy=settings_store::get(db,"account_strategy")?.unwrap_or(json!("round-robin"));
         if strategy=="lowest-usage"{ranked.sort_by(|a,b|b.2.total_cmp(&a.2));}
         let mut rows:Vec<_>=ranked.into_iter().map(|(a,_,_)|a).collect();
-        if rows.is_empty() { rows=unknown; }
+        if !room { rows=unknown.into_iter().chain(rows).collect(); }
         let index=if strategy=="round-robin" {round_robin(&order,cursor.as_ref(),&rows)} else {0};
         let Some(a)=rows.get(index) else{return Ok(api::ok(Value::Null))};
         if consume {
@@ -251,7 +253,7 @@ pub(super) async fn add(
             json!({"id":uuid::Uuid::new_v4().to_string(),"label":label,"email":email,"expiresAt":null,"status":"active","cooldownUntil":null,"priority":0,"totalRequests":0,"lastUsedAt":null,"profileData":profile,"createdAt":chrono::Utc::now().timestamp(),"grantedAt":null,"refreshExpiresAt":null,"reauthRequired":false})
         });
         if !email.is_null(){a["email"]=email.clone()}
-        a["profileData"]=profile.clone();
+        if !profile.is_null(){a["profileData"]=profile.clone()}
         if a["status"]!="disabled" {a["status"]=json!("active")}
         a["cooldownUntil"]=Value::Null;
         let mut tokens=store::tokens(db,&home,"claude",a["id"].as_str().unwrap_or_default())?.unwrap_or(json!({"refreshToken":""}));
@@ -341,16 +343,40 @@ mod tests {
             let db=s._db_anchor.lock().unwrap();
             super::settings_store::put(&db,"account_strategy",&json!("lowest-usage")).unwrap();
             for id in ["unknown","known"] {
-                super::store::save(&db,&s.home,"claude",&json!({"id":id,"label":"Alex","status":"active","usageCaps":{"weekly":95}}),&json!({"accessToken":"test-only"})).unwrap();
+                super::store::save(&db,&s.home,"claude",&json!({"id":id,"label":"Alex","status":"active","usageCaps":{"weekly":95}}),&json!({"accessToken":"sk-ant-oat-test-only"})).unwrap();
             }
-            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('known',?)",[json!({"weekly":{"utilization":0.94}}).to_string()]).unwrap();
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('known',?)",[json!({"session":{"utilization":0.2},"weekly":{"utilization":0.94}}).to_string()]).unwrap();
         }
         assert_eq!(super::pick_for(s.clone(),false).await.unwrap()["id"],"known");
         {
             let db=s._db_anchor.lock().unwrap();
-            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('known',?)",[json!({"weekly":{"utilization":0.95}}).to_string()]).unwrap();
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('known',?)",[json!({"session":{"utilization":0.2},"weekly":{"utilization":0.95}}).to_string()]).unwrap();
         }
         assert_eq!(super::pick_for(s.clone(),false).await.unwrap()["id"],"unknown");
+    }
+
+    #[tokio::test]
+    async fn usage_lowest_prefers_unknown_over_nearly_full_and_round_robin_keeps_api_keys() {
+        let home=tempfile::tempdir().unwrap();let s=crate::test_server(home.path().to_path_buf());
+        {
+            let db=s._db_anchor.lock().unwrap();
+            super::settings_store::put(&db,"account_strategy",&json!("lowest-usage")).unwrap();
+            for id in ["known-full","unknown"] {
+                super::store::save(&db,&s.home,"claude",&json!({"id":id,"label":id,"status":"active"}),&json!({"accessToken":"sk-ant-oat-test-only"})).unwrap();
+            }
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('known-full',?)",[json!({"session":{"utilization":0.97},"weekly":{"utilization":0.5}}).to_string()]).unwrap();
+        }
+        assert_eq!(super::pick_for(s.clone(),false).await.unwrap()["id"],"unknown");
+        {
+            let db=s._db_anchor.lock().unwrap();
+            super::settings_store::put(&db,"account_strategy",&json!("round-robin")).unwrap();
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('known-full',?)",[json!({"session":{"utilization":0.2},"weekly":{"utilization":0.5}}).to_string()]).unwrap();
+            super::store::save(&db,&s.home,"claude",&json!({"id":"api-key","label":"API key","status":"active"}),&json!({"accessToken":"sk-ant-api-test-only"})).unwrap();
+        }
+        let mut picked=std::collections::HashSet::new();
+        for _ in 0..3 {picked.insert(super::pick_for(s.clone(),false).await.unwrap()["id"].as_str().unwrap().to_owned());}
+        assert_eq!(picked.len(),3);
+        assert!(picked.contains("unknown") && picked.contains("api-key"));
     }
 
     #[test]

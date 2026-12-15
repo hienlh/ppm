@@ -37,7 +37,7 @@ try {
     await page.goto(base+"/?openSettings=accounts");
     const card=page.locator('[data-testid="account-card"][data-account-id="new"]');
     await card.waitFor({timeout:20000});
-    assert.match(await card.innerText(),/Usage unknown - used as a last resort/);
+    assert.match(await card.innerText(),/Usage unknown - fallback under lowest-usage rotation/);
     assert.match(await card.innerText(),/Same Claude account as Alex/);
     assert.match(await card.innerText(),/alex@example.test/);
     const button=card.getByRole("button",{name:"Refresh usage",exact:true});
@@ -45,7 +45,7 @@ try {
     const response=page.waitForResponse(r=>r.url().endsWith("/api/accounts/new/usage/refresh")&&r.request().method()==="POST");
     await button.click();await response;
     await card.locator('[data-testid="usage-read-error"]').waitFor();
-    assert.match(await card.innerText(),/Usage unknown - used as a last resort/);
+    assert.match(await card.innerText(),/Usage unknown - fallback under lowest-usage rotation/);
     await context.close();console.log(device+": per-account refresh, identity, unknown rule PASS");
   }
   console.log("Windows isolated entry-path PASS");
