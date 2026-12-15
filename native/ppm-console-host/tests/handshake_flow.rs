@@ -130,9 +130,9 @@ fn relay_passkeys_and_direct_passkeys_never_open_each_others_door() {
     enroll(&mut svc, &mut Viewer::new(Path::Direct, 4), &direct_auth, DIRECT_CODE, RP, ORIGIN);
     opened(sign_in(&mut svc, &mut Viewer::new(Path::Relay, 5), &mut relay_auth, RELAY_RP, RELAY_ORIGIN, 1_000));
     let (reason, count, _) = rejected(sign_in(&mut svc, &mut Viewer::new(Path::Direct, 6), &mut relay_auth, RELAY_RP, RELAY_ORIGIN, 2_000));
-    assert_eq!((reason, count), (ByeReason::AuthFailed, true));
+    assert_eq!((reason, count), (ByeReason::AuthWrongPath, true));
     let (reason, _, _) = rejected(sign_in(&mut svc, &mut Viewer::new(Path::Relay, 7), &mut direct_auth, RP, ORIGIN, 3_000));
-    assert_eq!(reason, ByeReason::AuthFailed);
+    assert_eq!(reason, ByeReason::AuthWrongPath);
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn a_code_for_one_path_does_not_enroll_the_other() {
     let th = v.th();
     let proof = code_client_proof(&code_key(DIRECT_CODE, &th), &th);
     let begin = json!({"t":"enroll-begin","codeProof":b64(&proof),"rpId":RELAY_RP,"origin":RELAY_ORIGIN});
-    assert_eq!(rejected(svc.feed(&mut hs, &v.seal(&begin), 10).1).0, ByeReason::AuthFailed);
+    assert_eq!(rejected(svc.feed(&mut hs, &v.seal(&begin), 10).1).0, ByeReason::AuthInvalidCode);
 }
 
 #[test]
@@ -240,7 +240,7 @@ fn a_signature_counter_going_backwards_is_refused() {
     opened(sign_in(&mut svc, &mut Viewer::new(Path::Direct, 23), &mut auth, RP, ORIGIN, 1_000));
     opened(sign_in(&mut svc, &mut Viewer::new(Path::Direct, 24), &mut auth, RP, ORIGIN, 2_000));
     auth.count -= 2; // a cloned authenticator
-    assert_eq!(rejected(sign_in(&mut svc, &mut Viewer::new(Path::Direct, 25), &mut auth, RP, ORIGIN, 3_000)).0, ByeReason::AuthFailed);
+    assert_eq!(rejected(sign_in(&mut svc, &mut Viewer::new(Path::Direct, 25), &mut auth, RP, ORIGIN, 3_000)).0, ByeReason::AuthCounter);
 }
 
 #[test]

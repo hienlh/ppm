@@ -128,7 +128,7 @@ pub enum ViewerMsg {
     Reclaim {},
     /// Ask for a relay enrollment code. Answered with the code on the direct path, and on the relay
     /// with `enroll-code-challenge`: the code comes only after a fresh scan (`enroll-code-confirm`).
-    EnrollCodeRequest {},
+    EnrollCodeRequest { #[serde(default)] path: Option<Path> },
     /// Relay only: the passkey assertion over `enroll_code_challenge(th, sessionId, n, nonce)`.
     #[serde(rename_all = "camelCase")]
     EnrollCodeConfirm {

@@ -101,8 +101,15 @@ four fields of the assertion. The service checks, in this order (`vectors/passke
   (`crossOrigin: true` is allowed on the direct path, where the viewer runs framed inside PPM; on the tunnel door only
   when `topOrigin` is one of the PPM origins given to `set-tunnel`; on the relay it is refused);
 - `authenticatorData`: rpIdHash = SHA-256(enrolled rpId), flags UP **and** UV;
-- signature counter goes up when either side is non-zero (otherwise refused);
+- backup state (BS) requires backup eligibility (BE); BE must match the stored value. Older stores learn
+  BE only after a valid assertion. Synced (BE) credentials may return zero or non-monotonic counters;
+  device-bound credentials still require the counter to advance when either value is non-zero;
 - signature over `authenticatorData || SHA-256(clientDataJSON)`: ES256 (DER, either `s` form) or EdDSA.
+
+Failed passkey checks return a fixed `bye.reason`: `auth-unknown-credential`, `auth-wrong-path`,
+`auth-origin`, `auth-rp-id`, `auth-counter`, `auth-signature`, `auth-user-verification`,
+`auth-challenge`, `auth-backup-flags`, or `auth-invalid-response`. An unusable enrollment code
+returns `auth-invalid-code`. These contain no client-supplied details. Older peers may send `auth-failed`.
 
 ### 2.2 Enrollment
 
@@ -110,10 +117,16 @@ A one-time code, 12 characters of Crockford base32 (`0-9 A-Z` without `I L O U`)
 valid 10 minutes. The viewer normalizes what was typed: upper-case, drop `-` and spaces, `O`→`0`,
 `I`/`L`→`1`; anything else is invalid (`vectors/codes.json`). Codes come from the installer, the admin
 command `enroll-code` (both through the admin pipe, section 5: elevated administrators only), or a session with
-full rights: **direct** or **relay**, never the tunnel door (`enroll-code-request`, gives a relay code, at most
+full rights: **direct** or **relay**, never the tunnel door (`enroll-code-request{path?}`, at most
 three per session, then `blocked{rate-limited}`). PPM never issues one. Codes live only in the service's memory,
 and each remembers who asked for it: the enrollment it leads to logs `<Path> passkey enrolled: <id> (<name>) with
 a code from <issuer>`, the issuer being `an administrator (admin pipe)` or `<Path> passkey <id> (<name>)`.
+
+The optional requested `path` is `direct` or `relay`; omitted means `relay` for older viewers.
+A direct session may request either. A relay session can request only relay (with the fresh scan below).
+The viewer requests its current door and labels the returned code's actual path. A direct invitation does
+not require administrator access, but the new device still needs the owner's Tailscale identity and code.
+Tunnel invitation privileges are unchanged. No device is automatically enrolled.
 
 On the **relay** a code needs a fresh scan, because the viewer there is PPM's page and anything running on it could
 ask. `enroll-code-request` is answered `enroll-code-challenge{n, nonce, windowMs}`, never
@@ -250,7 +263,7 @@ that surface is open. Releases always pass. A session with full rights never ask
 | `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |
-| `enroll-code-request` | Direct and relay sessions: get a relay enrollment code (three per session; the tunnel door gets `blocked{needs-direct}`). On the relay the answer is `enroll-code-challenge` (section 2.2) |
+| `enroll-code-request{path?}` | Direct: invite to direct or relay; omitted path defaults to relay. Relay: relay only, answered `enroll-code-challenge` (section 2.2). Three codes per session; tunnel cannot issue codes. |
 | `enroll-code-confirm{n, credId, authenticatorData, clientDataJSON, signature}` | Relay only: the fresh scan over `enroll-code-challenge`; answered `enroll-code` |
 | `confirm-begin` | A capped session: ask for a confirmation of the current sensitive surface (section 3.1, not offered) |
 | `confirm{n, credId, authenticatorData, clientDataJSON, signature}` | A capped session: the passkey assertion for confirmation `n` |

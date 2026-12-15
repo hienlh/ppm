@@ -94,7 +94,7 @@ export type ViewerSessionMsg =
   | { t: "ack"; seq: number }
   | { t: "keyframe" }
   | { t: "ping"; n: number }
-  | { t: "enroll-code-request" }
+  | { t: "enroll-code-request"; path?: Path }
   | { t: "enroll-code-confirm"; n: number; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u }
   | { t: "confirm-begin" }
   | { t: "confirm"; n: number; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u }
@@ -110,6 +110,8 @@ export type ByeReason =
   | "closed" | "replaced" | "expired" | "off" | "service-stopping" | "protocol" | "auth-failed"
   | "locked-out" | "busy" | "version" | "timeout" | "relay-disabled" | "wrong-user"
   /** The relay: nobody is signed in at the console (sign-in screen, disconnected console, or Remote Desktop holding the user's session). */
+  | "auth-unknown-credential" | "auth-wrong-path" | "auth-origin" | "auth-rp-id" | "auth-counter"
+  | "auth-signature" | "auth-user-verification" | "auth-challenge" | "auth-backup-flags" | "auth-invalid-response" | "auth-invalid-code"
   | "no-console-user"
   /** The relay could not bring the user's session back to the console (Windows refused, it did not
    *  show within 10 s, or it was asked more than once a minute / five times an hour). */

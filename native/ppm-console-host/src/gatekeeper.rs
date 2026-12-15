@@ -231,6 +231,13 @@ impl Gatekeeper {
     /// door never gets one. The code remembers the session's passkey, so the enrollment it
     /// leads to names it in the log.
     pub fn issue_session_code(&self, g: &Grant, now_ms: u64) -> Result<EnrollCode, BlockedReason> {
+        self.issue_session_code_for(g, Path::Relay, now_ms)
+    }
+
+    /// A direct authenticated session may invite to its own door or the relay. A relay/tunnel
+    /// must never mint a direct code. The explicit request and three-code cap remain required.
+    pub fn issue_session_code_for(&self, g: &Grant, target: Path, now_ms: u64) -> Result<EnrollCode, BlockedReason> {
+        if target == Path::Tunnel { return Err(BlockedReason::Unsupported); }
         match g.path {
             Path::Direct => {}
             Path::Relay => return Err(BlockedReason::Unsupported),
@@ -248,7 +255,7 @@ impl Gatekeeper {
             c.codes_issued += 1;
             issuer_label(&st.credentials, c.policy.credential_id(), g.path)
         };
-        Ok(self.issue_code_by(Path::Relay, now_ms, &issued_by))
+        Ok(self.issue_code_by(target, now_ms, &issued_by))
     }
 
     /// A relay session asked for a code: the scan it must answer first. A fresh nonce each time, and
@@ -733,6 +740,7 @@ fn check_code_scan(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: 
     let challenge = enroll_code_challenge(&g.th, &sid, n, &p.nonce);
     let count = verify_assertion(&cred, g.path, crate::webauthn_verify::Framing::for_path(g.path, &[]), &challenge, auth_data, client_data, signature)?;
     st.credentials.set_sign_count(cred_id, count);
+    st.credentials.remember_backup_eligibility(cred_id, auth_data);
     Ok(now_ms.saturating_sub(p.at_ms) <= NONCE_LIFETIME_MS)
 }
 
@@ -754,6 +762,7 @@ fn check_confirm(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[
     // Confirmations are switched off (RELAY_CONFIRMATIONS); were they on, the strictest framing applies.
     let count = verify_assertion(&cred, g.path, crate::webauthn_verify::Framing::for_path(g.path, &[]), &challenge, auth_data, client_data, signature)?;
     st.credentials.set_sign_count(cred_id, count);
+    st.credentials.remember_backup_eligibility(cred_id, auth_data);
     let until = now_ms + CONFIRM_WINDOW_MS;
     let c = st.current.as_mut().expect("checked above");
     c.policy.grant_confirm(p.surface, p.instance, until);

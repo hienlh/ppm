@@ -37,6 +37,13 @@ impl CredentialStore {
         }
     }
 
+    /// Call only after signature verification. This migrates pre-backup-flag stores safely.
+    pub fn remember_backup_eligibility(&mut self, id: &str, auth_data: &[u8]) {
+        if let (Some(c), Some(flags)) = (self.credentials.iter_mut().find(|c| c.id == id), auth_data.get(32)) {
+            c.backup_eligible = Some(flags & crate::webauthn_verify::FLAG_BE != 0);
+        }
+    }
+
     /// A sign-in with `id` checked out: its new counter, and when (Unix seconds).
     pub fn mark_used(&mut self, id: &str, count: u32, now_secs: u64) {
         if let Some(c) = self.credentials.iter_mut().find(|c| c.id == id) {
@@ -112,7 +119,7 @@ mod tests {
     use super::*;
 
     fn cred(id: &str, path: Path) -> Credential {
-        Credential { id: id.into(), path, rp_id: "r".into(), origin: "https://r".into(), alg: -7, public_key: "AA".into(), sign_count: 0, enrolled_at: 0, name: None, last_used_at: None }
+        Credential { id: id.into(), path, rp_id: "r".into(), origin: "https://r".into(), alg: -7, public_key: "AA".into(), sign_count: 0, backup_eligible: None, enrolled_at: 0, name: None, last_used_at: None }
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

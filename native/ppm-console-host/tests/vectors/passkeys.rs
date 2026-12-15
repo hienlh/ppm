@@ -59,7 +59,7 @@ pub fn credentials() -> (Credential, Credential) {
         origin: RELAY_ORIGIN.into(),
         alg: ALG_ES256,
         public_key: b64(&ppm_console_host::handshake::point_bytes(&es256_key().verifying_key().into())),
-        sign_count: 5,
+        sign_count: 5, backup_eligible: None,
         enrolled_at: 1_764_547_200,
         name: None,
         last_used_at: None,

@@ -313,7 +313,7 @@ fn a_removed_passkey_loses_its_session_and_never_signs_in_again() {
     assert_eq!(svc.join().unwrap(), Some(ByeReason::Replaced));
     assert!(w.gate.passkeys().is_empty());
     let (mut l2, mut v2, svc2) = sign_in(&mut auth, 47);
-    assert_eq!(next(&mut l2, &mut v2, "bye")["reason"], "auth-failed", "a removed passkey signs in nowhere");
+    assert_eq!(next(&mut l2, &mut v2, "bye")["reason"], "auth-unknown-credential", "a removed passkey signs in nowhere");
     assert_eq!(svc2.join().unwrap(), None);
 }
 
@@ -600,6 +600,33 @@ fn a_direct_session_can_hand_out_a_relay_code_that_works_once() {
     let begin = json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&code, &th), &th)),"rpId":RELAY_RP,"origin":RELAY_ORIGIN});
     r.send(&rv.seal(&begin)).unwrap();
     next(&mut r, &mut rv, "enroll-options");
+}
+
+#[test]
+fn a_direct_session_can_invite_another_tailscale_device_without_admin() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, _, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 81, &Authenticator::new(81));
+    link.send(&v.seal(&json!({"t":"enroll-code-request","path":"direct"}))).unwrap();
+    let issued = next(&mut link, &mut v, "enroll-code");
+    assert_eq!(issued["path"], "direct");
+    let code = normalize_code(issued["code"].as_str().unwrap()).unwrap();
+    let (mut r, theirs) = memory_pair();
+    let _svc = w.serve(theirs, Path::Direct, Some("nLAPTOP"));
+    let mut rv = Viewer::new(Path::Direct, 82);
+    handshake(&mut r, &mut rv);
+    let th = rv.th();
+    r.send(&rv.seal(&json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&code, &th), &th))}))).unwrap();
+    next(&mut r, &mut rv, "enroll-options");
+}
+
+#[test]
+fn a_relay_session_cannot_issue_a_direct_or_tunnel_code() {
+    for target in ["direct", "tunnel"] {
+        let w = World::new(SurfaceKind::None);
+        let (mut link, mut v, _, _svc) = enroll(&w, Path::Relay, None, 83, &Authenticator::new(83));
+        link.send(&v.seal(&json!({"t":"enroll-code-request","path":target}))).unwrap();
+        assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "needs-direct");
+    }
 }
 
 /// The scan a relay session answers before it is given a code: an assertion by `auth` over the
@@ -940,15 +967,15 @@ fn the_clipboard_works_on_the_desktop_with_control_and_nowhere_else() {
     let w = World::new(SurfaceKind::None);
     let (mut link, mut v, session, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 9, &Authenticator::new(9));
     assert_eq!(session["caps"]["clipboard"], true);
-    link.send(&v.seal(&json!({"t":"clipboard","text":"xin chào"}))).unwrap();
+    link.send(&v.seal(&json!({"t":"clipboard","text":"xin chÃ o"}))).unwrap();
     assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "view-only");
     assert_eq!(*w.screen.clipboard.lock().unwrap(), None);
     link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut link, &mut v, "control");
-    link.send(&v.seal(&json!({"t":"clipboard","text":"xin chào"}))).unwrap();
+    link.send(&v.seal(&json!({"t":"clipboard","text":"xin chÃ o"}))).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     link.send(&v.seal(&json!({"t":"clipboard-pull"}))).unwrap();
-    assert_eq!(next(&mut link, &mut v, "clipboard")["text"], "xin chào", "the paste landed and reads back");
+    assert_eq!(next(&mut link, &mut v, "clipboard")["text"], "xin chÃ o", "the paste landed and reads back");
     *w.screen.surface.lock().unwrap() = SurfaceKind::Lock;
     std::thread::sleep(Duration::from_millis(300));
     link.send(&v.seal(&json!({"t":"clipboard-pull"}))).unwrap();
@@ -1101,7 +1128,7 @@ fn a_passkey_or_code_from_one_door_never_opens_the_tunnel_door() {
     let mut v = Viewer::new(Path::Tunnel, 18);
     handshake(&mut l, &mut v);
     l.send(&v.seal(&auth.assert(&v.th(), TUNNEL_RP, TUNNEL_ORIGIN))).unwrap();
-    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-failed");
+    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-wrong-path");
     assert!(svc.join().unwrap().is_none());
     // A tunnel enrollment code on the direct door: refused.
     let code = w.gate.issue_code(Path::Tunnel, w.now());
@@ -1111,7 +1138,7 @@ fn a_passkey_or_code_from_one_door_never_opens_the_tunnel_door() {
     handshake(&mut l, &mut v);
     let th = v.th();
     l.send(&v.seal(&json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&code.code, &th), &th))}))).unwrap();
-    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-failed");
+    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-invalid-code");
     assert!(svc.join().unwrap().is_none());
     // A viewer that says "direct" on the tunnel door is refused before any key is made.
     let (mut l, theirs) = memory_pair();
@@ -1178,7 +1205,7 @@ fn failed_sign_ins_on_the_tunnel_door_withdraw_its_codes_but_never_close_it() {
         // A passkey nobody enrolled here.
         let mut stranger = Authenticator::new(200 + (i % 50) as u8);
         l.send(&v.seal(&stranger.assert(&v.th(), TUNNEL_RP, TUNNEL_ORIGIN))).unwrap();
-        assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-failed");
+        assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-unknown-credential");
         assert!(svc.join().unwrap().is_none());
     }
     // The code given out before the failures is gone.
@@ -1188,7 +1215,7 @@ fn failed_sign_ins_on_the_tunnel_door_withdraw_its_codes_but_never_close_it() {
     handshake(&mut l, &mut v);
     let th = v.th();
     l.send(&v.seal(&json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&old_code.code, &th), &th))}))).unwrap();
-    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-failed", "the old code was withdrawn");
+    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-invalid-code", "the old code was withdrawn");
     assert!(svc.join().unwrap().is_none());
     // The door itself is open: a fresh code enrolls and opens a session.
     let (_link, _v, session, _svc) = enroll(&w, Path::Tunnel, None, 198, &Authenticator::new(198));
@@ -1231,7 +1258,7 @@ fn changing_the_tunnel_door_ends_its_session_and_a_new_hostname_drops_its_passke
     assert_eq!((change.ended_session, change.removed_passkeys), (true, 1));
     w.gate.set_tunnel(Some(tunnel_door(false)), &|_| {});
     let (mut l, mut v3, s3) = sign_in(&mut auth, 62);
-    assert_eq!(next(&mut l, &mut v3, "bye")["reason"], "auth-failed", "the passkey went with its hostname");
+    assert_eq!(next(&mut l, &mut v3, "bye")["reason"], "auth-unknown-credential", "the passkey went with its hostname");
     assert!(s3.join().unwrap().is_none());
     assert_eq!(w.gate.set_tunnel(None, &|_| {}).removed_passkeys, 0, "nothing left to remove");
 }
