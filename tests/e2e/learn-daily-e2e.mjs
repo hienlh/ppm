@@ -181,9 +181,9 @@ try {
   const skillItem = (await byStatus("proposed")).find((i) => i.target === "skill");
   assert.equal(skillItem.patchOld, "Run make ship.");
   await asst.reload();
-  const card2 = dailyCard(asst).first();
+  // The morning's card closed once everything on it was decided; this lesson opens the day's next one.
+  const card2 = dailyCard(asst).filter({ hasText: /to skill: deploy/i }).first();
   await card2.waitFor({ timeout: 15000 });
-  assert.match(await card2.innerText(), /to skill: deploy/i);
   await card2.getByRole("button", { name: "Review each" }).click();
   const skillCard = asst.locator('[data-assistant-card="lesson"]').filter({ hasText: "In the skill, replaces" }).first();
   await skillCard.waitFor({ timeout: 15000 });
@@ -223,7 +223,7 @@ try {
   assert.match(await lineB.innerText(), /PPM learned: Take the build lock/);
   await shot(pgB, "desktop-lessons-line-learned.png");
   await asst.reload();
-  const card3 = dailyCard(asst).first();
+  const card3 = dailyCard(asst).filter({ hasText: "PPM saved on its own today" }).first();
   await card3.waitFor({ timeout: 15000 });
   assert.match(await card3.innerText(), /PPM saved on its own today/);
   await card3.scrollIntoViewIfNeeded();
@@ -236,7 +236,7 @@ try {
   for (const p of pages.splice(0)) await p.context().close();
   const phoneAsst = await open(base + "/assistant", true, '[data-assistant-card="lesson"]');
   pages.push(phoneAsst);
-  const pcard = dailyCard(phoneAsst).last();
+  const pcard = dailyCard(phoneAsst).filter({ hasText: "PPM saved on its own today" }).last();
   await pcard.scrollIntoViewIfNeeded();
   await shot(phoneAsst, "phone-daily-card.png");
   const phone = await open(chatA.url, true);
