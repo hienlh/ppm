@@ -51,6 +51,10 @@ pub enum Op {
     LessonKeep,
     /// A retire card's Lock: kept, and never asked about again.
     LessonLock,
+    /// The "Lessons today" card's Save all (ppm/154 phase D3).
+    LessonsSaveAll,
+    /// The "Lessons today" card's Review each: a card per lesson.
+    LessonsReviewEach,
 }
 
 /// The tick a toggle button shows, and the text of the Send button for `n` ticked options.
@@ -632,7 +636,16 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
             buttons.push(Button { text: "Revert".into(), op: Op::Revert, option_id: None });
         }
     }
-    if kind == "lesson" && full && s(card, "status") == "open" && payload["retire"].is_object() && payload["learnItem"].is_string() {
+    if kind == "lesson" && full && s(card, "status") == "open" && payload["daily"].is_object() {
+        // The day's card: Save all and Review each when lessons wait; Undo and Archive are PPM's.
+        let daily = &payload["daily"];
+        if daily["waitingCount"].as_u64().unwrap_or(0) > 0 && hidden == 0 {
+            if daily["saveable"].as_u64().unwrap_or(0) > 0 {
+                buttons.push(Button { text: "Save all".into(), op: Op::LessonsSaveAll, option_id: None });
+            }
+            buttons.push(Button { text: "Review each".into(), op: Op::LessonsReviewEach, option_id: None });
+        }
+    } else if kind == "lesson" && full && s(card, "status") == "open" && payload["retire"].is_object() && payload["learnItem"].is_string() {
         // A retire card: what PPM measured, then the person decides. Nothing is removed without this press.
         if let Some(line) = payload["retire"]["line"].as_str().filter(|l| !l.is_empty()) {
             lines.push(format!("<i>{}</i>", clean(line, &mut hidden)));
@@ -812,6 +825,19 @@ mod tests {
         assert!(out.html.contains("🔔 <b>Needs your decision</b> · ppm"));
         let secret = json!({"kind":"needs_decision","title":"x","body":"key sk-ant-api03-abcdefghijklmnopqrstuvwx","payload":{}});
         assert!(format_manager_card(view(&secret, true), Detail::Full).html.contains("1 secret-looking value hidden"));
+    }
+
+    /// Phase D3: the day's card offers Save all and Review each while lessons wait, Review each alone when every one is
+    /// blocked, and nothing once only PPM's own saves (Undo is in PPM) are left on it.
+    #[test]
+    fn the_daily_card_offers_save_all_and_review_each_while_lessons_wait() {
+        let card = |waiting: u64, saveable: u64| json!({"kind":"lesson","status":"open","title":"Lessons today: PPM suggested 2 lessons",
+            "body":"• [ppm] Take the lock.\n• [ppm] Push to the fork.",
+            "payload":{"daily":{"day":"2026-12-15","waitingCount":waiting,"saveable":saveable,"waiting":[],"autoSaved":[],"unused":[]}}});
+        let ops = |c: &Value| format_manager_card(view(c, true), Detail::Full).buttons.iter().map(|b| b.op).collect::<Vec<_>>();
+        assert_eq!(ops(&card(2, 2)), vec![Op::LessonsSaveAll, Op::LessonsReviewEach]);
+        assert_eq!(ops(&card(1, 0)), vec![Op::LessonsReviewEach], "a blocked lesson is never saved by Save all");
+        assert!(ops(&card(0, 0)).is_empty());
     }
 
     #[test]

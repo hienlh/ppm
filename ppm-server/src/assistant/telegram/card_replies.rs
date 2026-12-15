@@ -550,7 +550,7 @@ impl CardReplies {
                     }
                 }
             }
-            "lesson_save" | "lesson_reject" | "lesson_remove" | "lesson_keep" | "lesson_lock" => {
+            "lesson_save" | "lesson_reject" | "lesson_remove" | "lesson_keep" | "lesson_lock" | "lesson_save_all" | "lesson_review_each" => {
                 drop_group();
                 let Some((item, target)) = &press.lesson else { return "This button is no longer valid.".into() };
                 // A card answered in PPM (or by another press) keeps its old buttons on Telegram: they decide nothing.

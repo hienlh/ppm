@@ -104,6 +104,37 @@ export interface LessonCardData {
   patchOld?: string | null;
 }
 
+/** The `daily` block of the "Lessons today" card (phase D3): one card a day for what the reviewer proposed on its
+ * own, what PPM saved on its own today (each with Undo), and what nobody used for 30 days. */
+export interface DailyLessonsData {
+  day: string;
+  waiting: Array<{
+    id: string; project: string; cue: string | null; lesson: string | null; target: LessonTarget; targets: LessonTarget[];
+    status: "proposed" | "blocked"; skill?: string | null; patchOld?: string | null; replacesLesson?: string | null;
+  }>;
+  waitingCount: number;
+  /** Of those, the ones Save all saves (a blocked lesson is only ever dismissed). */
+  saveable: number;
+  autoSaved: Array<{ ledgerId: number; itemId: string; project: string; place: LessonTarget; lesson: string; canUndo: boolean }>;
+  unused: Array<{ id: string; project: string; lesson: string | null; target: LessonTarget; skill?: string | null }>;
+  unusedCount: number;
+}
+
+/** The line under a chat (phase D3, `GET /api/learn/sessions/:id/lessons`). */
+export interface SessionLessons {
+  suggested: number;
+  items: string[];
+  learned: Array<{ ledgerId: number; itemId: string; lesson: string; place: LessonTarget; canUndo: boolean }>;
+}
+
+/** "PPM suggested 2 lessons" / "PPM learned: …" — the words of the line under a chat; null when it has nothing. */
+export function sessionLessonsText(v: SessionLessons | null): string | null {
+  if (!v) return null;
+  if (v.learned.length) return "PPM learned: " + v.learned[0].lesson + (v.learned.length > 1 ? " (+" + (v.learned.length - 1) + " more)" : "");
+  if (v.suggested) return "PPM suggested " + v.suggested + (v.suggested === 1 ? " lesson" : " lessons");
+  return null;
+}
+
 export interface LearnItemsView {
   items: LearnItem[];
   spend: { usd: number; calls: number; capUsd: number; maxCalls: number };
@@ -111,6 +142,8 @@ export interface LearnItemsView {
     scorecard: boolean; reflector: boolean; daily_usd: number; model: string; effects: boolean;
     /** Phase D5: offer lessons unused for 30 days for archive (on), and archive them without asking (off). */
     archive_offers?: boolean; auto_archive?: boolean;
+    /** Phase D3: one "Lessons today" card a day instead of a card per lesson (on). */
+    daily_card?: boolean;
   };
 }
 

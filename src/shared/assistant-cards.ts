@@ -3,7 +3,7 @@
  * what PPM saw in that chat, and stored so every surface (the Assistant window, Telegram, the
  * morning digest) shows the same thing. Shared by the server and the browser.
  */
-import type { LessonCardData, RetireCardData } from "./learn-items.ts";
+import type { DailyLessonsData, LessonCardData, RetireCardData } from "./learn-items.ts";
 import type { DigestJournalSuggestion, DigestProject, DigestResurfacedTask, DigestVoiceLearned } from "./assistant-digest.ts";
 import type { CardFile } from "./card-files.ts";
 
@@ -481,6 +481,8 @@ export interface AssistantCardPayload {
   learn?: LessonCardData;
   /** A retire card (phase C): the lesson PPM measured as hurting or unused, decided Remove / Keep / Lock. */
   retire?: RetireCardData;
+  /** The day's "Lessons today" card (phase D3). */
+  daily?: DailyLessonsData;
 }
 
 export interface AssistantCard {

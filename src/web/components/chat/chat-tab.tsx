@@ -49,6 +49,7 @@ import { useManagerTasksSummary } from "@/components/ppm-tasks/chip/use-manager-
 import { SessionSchedulesChip } from "./session-schedules-chip";
 import { CONTINUE_AFTER_STOP, TurnStopBar } from "./turn-stop-bar";
 import { RunOutcomeLine } from "./run-outcome-line";
+import { LessonsLine } from "./lessons-line";
 import { stopCoversRun } from "../../../shared/run-outcome";
 import { openSettings } from "@/components/settings/open-settings";
 import { isSessionMissingStop } from "../../../shared/turn-stop";
@@ -1782,6 +1783,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
       {!assistant && (
         <RunOutcomeLine outcome={phase === "idle" && !stopCoversRun(turnStop, runOutcome) ? runOutcome : null} />
       )}
+      {/* What PPM suggested or learned from this chat (ppm/154 phase D3) */}
+      {!assistant && <LessonsLine sessionId={sessionId} projectName={projectName} idle={phase === "idle"} />}
 
       {/* MCP servers this session cannot use until someone signs in (a project-scoped flow) */}
       {!assistant && <McpSignInBar key={sessionId ?? "draft"} needsAuth={mcpNeedsAuth} notices={mcpSignInNotices} projectName={projectName || undefined} />}

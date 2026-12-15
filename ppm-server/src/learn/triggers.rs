@@ -89,7 +89,8 @@ pub(crate) fn start(s: Server) {
                 let verdict = runner::review(&s, super::one_shot::claude_one_shot(s.clone()), ask).await;
                 log_info!("learn", "session={session} review: {}", verdict.name());
                 if let Verdict::Lesson(item) = verdict {
-                    super::cards::raise(&s, &item).await;
+                    // Phase D3: on the day's "Lessons today" card, unless that is switched off.
+                    super::daily::queue(&s, &item).await;
                 }
             }
         }
