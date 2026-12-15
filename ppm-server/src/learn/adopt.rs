@@ -177,7 +177,9 @@ pub(crate) async fn save_replacing(
             return Err(e);
         }
     }
-    let written = write_saved(s, id, &lesson, target, &place, fix.as_ref().map(|f| f.1.as_str())).await;
+    // PPM's own auto-save lane (phase D4) presses Save as `auto`; anything else is a person's press.
+    let by = if channel == "auto" { "auto" } else { "person" };
+    let written = write_saved(s, id, &lesson, target, &place, fix.as_ref().map(|f| f.1.as_str()), by).await;
     if written.is_err() {
         let id2 = id.to_owned();
         let _ = api::db(s.clone(), move |db| Ok(release(db, &id2)?)).await;
@@ -231,8 +233,9 @@ fn release(db: &Connection, id: &str) -> rusqlite::Result<()> {
 /// The write a Save makes, after its claim: the memory, the held rules line, or the skill's files. Answers the card's
 /// note.
 async fn write_saved(
-    s: &Server, id: &str, lesson: &reflect::Lesson, target: reflect::Target, place: &Place, replacing: Option<&str>,
+    s: &Server, id: &str, lesson: &reflect::Lesson, target: reflect::Target, place: &Place, replacing: Option<&str>, by: &str,
 ) -> Result<&'static str, api::Failure> {
+    let by = by.to_owned();
     let id = id.to_owned();
     let note = match place {
         Place::Memory { project_path } => {
@@ -261,7 +264,9 @@ async fn write_saved(
                 items::transition(db, &id2, &["proposed"], "adopted", now_ms(), &[
                     ("target", json!("memory")), ("target_ref", json!(rid)), ("adopted_ref", json!(rid)), ("base_revision", json!(rev)), ("lesson", json!(text)),
                 ])?;
-                items::note_answer(db, &project_of(db, &id2)?, true)?;
+                let project = project_of(db, &id2)?;
+                items::note_answer(db, &project, true)?;
+                super::ledger::record(db, &id2, &project, "memory", &by, "saved", Value::Null, json!({"memory": rid, "text": text}))?;
                 Ok(())
             })
             .await?;
@@ -270,6 +275,13 @@ async fn write_saved(
         }
         Place::Skill { project_path, md, old } => {
             let (project, file, old, line) = (project_path.clone(), md.clone(), old.clone(), lesson.lesson.clone());
+            let (before, after) = match &old {
+                Some(o) => (json!({"file": md, "text": o}), json!({"file": md, "text": line})),
+                None => {
+                    let lessons = super::skills::lessons_path(std::path::Path::new(md.as_str()));
+                    (Value::Null, json!({"file": lessons.to_string_lossy(), "line": line}))
+                }
+            };
             tokio::task::spawn_blocking(move || {
                 let (p, m) = (std::path::Path::new(&project), std::path::Path::new(&file));
                 let edits = match &old {
@@ -286,7 +298,9 @@ async fn write_saved(
                 items::transition(db, &id2, &["proposed"], "adopted", now_ms(), &[
                     ("target", json!("skill")), ("target_ref", json!(md)), ("adopted_ref", json!(md)), ("base_revision", Value::Null), ("lesson", json!(text)),
                 ])?;
-                items::note_answer(db, &project_of(db, &id2)?, true)?;
+                let project = project_of(db, &id2)?;
+                items::note_answer(db, &project, true)?;
+                super::ledger::record(db, &id2, &project, "skill", &by, "saved", before, after)?;
                 Ok(())
             })
             .await?;
@@ -346,6 +360,12 @@ pub(crate) async fn reject(s: &Server, id: &str, channel: &str) -> Result<Value,
 
 /// Remove an adopted lesson: the memory archived, or the rules line taken out. A locked lesson stays.
 pub(crate) async fn retire(s: &Server, id: &str, reason: &str) -> Result<Value, api::Failure> {
+    retire_by(s, id, reason, "person").await
+}
+
+/// [`retire`], recorded in the ledger as `by` (`person`, or `auto` for the auto-archive). A lesson that went for being
+/// unused (`reason` `unused`) is recorded as `archived`, anything else as `removed`.
+pub(crate) async fn retire_by(s: &Server, id: &str, reason: &str, by: &str) -> Result<Value, api::Failure> {
     let (id2, reason2) = (id.to_owned(), reason.to_owned());
     let (it, place) = api::db(s.clone(), move |db| {
         let it = item(db, &id2)?;
@@ -382,8 +402,73 @@ pub(crate) async fn retire(s: &Server, id: &str, reason: &str) -> Result<Value, 
         .await;
     }
     removed?;
+    let (id2, it2, by, action) = (id.to_owned(), it.clone(), by.to_owned(), if reason == "unused" { "archived" } else { "removed" });
+    let out = api::db(s.clone(), move |db| {
+        let place = it2["target"].as_str().unwrap_or("");
+        super::ledger::record(db, &id2, it2["project"].as_str().unwrap_or(""), place, &by, action, super::ledger::snapshot(&it2), Value::Null)?;
+        item(db, &id2)
+    })
+    .await?;
+    super::announce(s, it["project"].as_str().unwrap_or(""));
+    Ok(out)
+}
+
+/// Undo of a removal (phase D5): a lesson that left force comes back as it was. A memory is taken out of the archive
+/// and a skill's line or sentence written again (read before write), and the lesson is in force again with its old
+/// adoption date, so its effect line keeps counting from then. A rules line comes back only as a proposal with a
+/// card ([`restore`]): a rules line is never added without one.
+pub(crate) async fn bring_back(s: &Server, id: &str) -> Result<Value, api::Failure> {
     let id2 = id.to_owned();
-    let out = api::db(s.clone(), move |db| item(db, &id2)).await?;
+    let (it, project_path) = api::db(s.clone(), move |db| {
+        let it = item(db, &id2)?;
+        if it["status"] != "retired" {
+            return Err(refuse(StatusCode::CONFLICT, "Only a removed lesson can be brought back"));
+        }
+        let path = api::project_path(db, it["project"].as_str().unwrap_or(""))?;
+        Ok((it, path))
+    })
+    .await?;
+    match it["target"].as_str() {
+        Some("memory") => {
+            let (root, rid, path) = (s.home.join("memory"), it["adoptedRef"].as_str().unwrap_or("").to_owned(), project_path.clone());
+            tokio::task::spawn_blocking(move || crate::memory::store::unarchive_tool(&root, &rid, "project", Some(&path)))
+                .await
+                .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| refuse(StatusCode::CONFLICT, e.message().to_owned()))?;
+            memory_written(s, &project_path).await;
+        }
+        Some("skill") => {
+            let (project, md, line, old) = (
+                project_path.clone(),
+                it["skillPath"].as_str().unwrap_or("").to_owned(),
+                it["lesson"].as_str().unwrap_or("").to_owned(),
+                it["patchOld"].as_str().map(str::to_owned),
+            );
+            tokio::task::spawn_blocking(move || {
+                let (p, m) = (std::path::Path::new(&project), std::path::Path::new(&md));
+                let edits = match &old {
+                    Some(old) => super::skills::plan_fix(p, m, old, &line)?,
+                    None => super::skills::plan_add(p, m, &line)?,
+                };
+                super::skills::apply(&edits)
+            })
+            .await
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|m| refuse(StatusCode::CONFLICT, m))?;
+        }
+        _ => return restore(s, id).await,
+    }
+    let (id2, it2) = (id.to_owned(), it.clone());
+    let out = api::db(s.clone(), move |db| {
+        let n = db.execute("UPDATE learn_items SET status='adopted', retired_at=NULL, retire_reason=NULL WHERE id=?1 AND status='retired'", [&id2])?;
+        if n != 1 {
+            return Err(refuse(StatusCode::CONFLICT, "This lesson changed meanwhile"));
+        }
+        let place = it2["target"].as_str().unwrap_or("");
+        super::ledger::record(db, &id2, it2["project"].as_str().unwrap_or(""), place, "person", "restored", Value::Null, super::ledger::snapshot(&it2))?;
+        item(db, &id2)
+    })
+    .await?;
     super::announce(s, it["project"].as_str().unwrap_or(""));
     Ok(out)
 }
@@ -505,6 +590,12 @@ pub(crate) fn reconcile(db: &Connection) -> Result<Vec<String>, api::Failure> {
         };
         if items::transition(db, &id, &["proposed"], to, now_ms(), &extra)? {
             items::note_answer(db, &project, to == "adopted")?;
+            if to == "adopted" {
+                let it = item(db, &id)?;
+                let before = it["replacesLesson"].as_str().map_or(Value::Null, |l| json!({"layer": target_ref, "line": l}));
+                let place = it["target"].as_str().unwrap_or("project_rules").to_owned();
+                super::ledger::record(db, &id, &project, &place, "person", "saved", before, json!({"layer": target_ref, "line": lesson}))?;
+            }
             // An approved fix took the old line's place: the lesson it corrected is no longer in force.
             if to == "adopted" {
                 db.execute(
@@ -765,5 +856,30 @@ mod tests {
         retire(&s, &add, "user").await.unwrap();
         assert!(!std::fs::read_to_string(dir.join("references/ppm-lessons.md")).unwrap().contains("Take the lock first."));
         assert_eq!(restore(&s, &add).await.unwrap()["status"], "proposed", "Restore offers it again");
+    }
+    /// Phase D5: every Save and Remove is in the ledger with its before and after, and each newest change has an Undo:
+    /// undoing the Save takes the memory out, undoing that removal brings the same memory back.
+    #[tokio::test]
+    async fn the_ledger_records_each_change_and_undoes_the_newest() {
+        let (tmp, s, db, _) = seed();
+        let id = proposed(&db, reflect::Target::Memory);
+        let saved = save(&s, &id, "memory", None, "ppm").await.unwrap();
+        let rid = saved["adoptedRef"].as_str().unwrap().to_owned();
+        let rows = super::super::ledger::list(&db, Some("alpha"), None, 10).unwrap();
+        assert_eq!((rows[0]["action"].as_str(), rows[0]["by"].as_str(), rows[0]["place"].as_str()), (Some("saved"), Some("person"), Some("memory")));
+        assert_eq!(rows[0]["after"]["memory"], rid.as_str());
+        let undo_save = rows[0]["id"].as_i64().unwrap();
+        super::super::ledger::undo(&s, undo_save).await.unwrap();
+        assert_eq!(items::get(&db, &id).unwrap().unwrap()["status"], "retired");
+        let archived = |root: &std::path::Path| walk(root).iter().any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("archived: true")));
+        assert!(archived(&tmp.path().join("memory")), "undoing the Save archived the memory");
+        assert!(super::super::ledger::undo(&s, undo_save).await.is_err(), "undone once");
+        let rows = super::super::ledger::list(&db, Some("alpha"), None, 10).unwrap();
+        assert_eq!((rows[0]["action"].as_str(), rows[0]["before"]["lesson"].as_str()), (Some("removed"), Some("Take the lock first.")));
+        super::super::ledger::undo(&s, rows[0]["id"].as_i64().unwrap()).await.unwrap();
+        let back = items::get(&db, &id).unwrap().unwrap();
+        assert_eq!((back["status"].as_str(), back["adoptedRef"].as_str()), (Some("adopted"), Some(rid.as_str())));
+        assert!(!archived(&tmp.path().join("memory")), "the same memory, out of the archive");
+        assert_eq!(super::super::ledger::list(&db, Some("alpha"), None, 10).unwrap()[0]["action"], "restored");
     }
 }

@@ -549,6 +549,13 @@ pub(crate) fn start(s: Server) {
                 Ok((n, cards)) => log_info!("learn", "effects: {n} lessons measured, {cards} retire cards"),
                 Err(e) => log_warn!("learn", "effects job failed: {}", e.1),
             }
+            // Phase D5: lessons unused for 30 days, archived only with auto-archive on and never on the first pass
+            // after an update.
+            match super::ledger::archive_pass(&s).await {
+                Ok(0) => {}
+                Ok(n) => log_info!("learn", "auto-archive: {n} unused lessons archived (Undo in Learning → Changes)"),
+                Err(e) => log_warn!("learn", "archive pass failed: {}", e.1),
+            }
         }
     });
 }

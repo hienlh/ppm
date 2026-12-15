@@ -317,3 +317,22 @@ chosen by the user on card ba16663b. Schema 10 (`learn/schema.rs` `ensure_d`).
 - A skill lesson counts as used (effect lines, phase C) only in runs that loaded its skill (`in_force_json`'s `inPlay`).
 - Columns `learn_items.skill`, `skill_path`, `patch_old`; `target` accepts `skill` (the table is rebuilt once for its
   CHECK, like `assistant_cards` for `lesson`).
+
+### The ledger, Undo and unused lessons
+
+- Every change to what PPM learned is a row in `learn_ledger` (`learn/ledger.rs`): `saved` (memory written, skill file
+  changed, rules change approved), `removed`, `archived` (left for being unused) and `restored` (brought back by Undo),
+  with the text before and after and `by` = `person` or `auto` (PPM's own lanes). 2,000 rows per project are kept.
+- Learning → **Changes** lists them, newest first, `−` before and `+` after. **Undo** works on a lesson's newest change
+  that is not undone yet: undoing a save removes the lesson; undoing a removal brings it back as it was (the same memory
+  out of the archive, the skill's line or sentence written again after reading the file, adoption date kept). A rules
+  line comes back only as a proposal with its card, because a rules line is never added without one.
+- **Unused for 30 days**: a memory no run read, or a skill lesson whose skill no run loaded, in 30 days (`inPlay` of
+  `run_outcomes.in_force_json`), never a locked one and never a rules line (it applies to every run). Counted from the
+  later of its adoption and the day the ledger first ran (`learn_state.trackedSince`), since older runs never recorded
+  skills. Listed on Learned with **Archive** while `archive_offers` is on (default on), and on the daily card (D3).
+- `auto_archive` (default **off**) archives them in the daily job without asking, each recorded as `by: auto` with its
+  Undo. It never runs on the first pass after an update: the build (version + the binary's write time) is kept in
+  `learn_state.build`, and a pass that sees a new one only records it.
+- Routes: `GET /api/learn/ledger?project&since`, `POST /api/learn/ledger/{id}/undo`, `GET /api/learn/unused?project`,
+  `POST /api/learn/items/{id}/archive`.

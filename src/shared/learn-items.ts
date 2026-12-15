@@ -107,7 +107,11 @@ export interface LessonCardData {
 export interface LearnItemsView {
   items: LearnItem[];
   spend: { usd: number; calls: number; capUsd: number; maxCalls: number };
-  settings: { scorecard: boolean; reflector: boolean; daily_usd: number; model: string; effects: boolean };
+  settings: {
+    scorecard: boolean; reflector: boolean; daily_usd: number; model: string; effects: boolean;
+    /** Phase D5: offer lessons unused for 30 days for archive (on), and archive them without asking (off). */
+    archive_offers?: boolean; auto_archive?: boolean;
+  };
 }
 
 export const LESSON_TARGET_LABEL: Record<LessonTarget, string> = {

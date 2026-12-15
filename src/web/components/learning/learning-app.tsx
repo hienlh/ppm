@@ -15,10 +15,11 @@ import { toast } from "sonner";
 import { describeRunOutcome, describeTotals, type RunOutcome, type RunSummary } from "../../../shared/run-outcome";
 import { LEARNING_PROJECT_EVENT, learningProject } from "./open-learning";
 import { LearnedList, LearningSettings, lessonLists, ProposalsList, useLearnItems } from "./learning-lessons";
+import { ChangesList, UnusedOffers } from "./learning-changes";
 
-const TABS = ["runs", "proposals", "learned", "settings"] as const;
+const TABS = ["runs", "proposals", "learned", "changes", "settings"] as const;
 type Tab = (typeof TABS)[number];
-const TAB_LABEL: Record<Tab, string> = { runs: "Runs", proposals: "Proposals", learned: "Learned", settings: "Settings" };
+const TAB_LABEL: Record<Tab, string> = { runs: "Runs", proposals: "Proposals", learned: "Learned", changes: "Changes", settings: "Settings" };
 
 const DAYS = [7, 30] as const;
 /** Re-dispatched by `use-global-events` whenever a run is graded or corrected on the server. */
@@ -127,7 +128,11 @@ export function LearningApp({ mode }: { mode: "window" | "phone" }) {
           {!lessons.view && !lessons.error && <p className="p-6 text-center text-xs text-text-3">Loading…</p>}
           {lessons.error && <p className="p-6 text-center text-xs text-error-ink">{lessons.error}</p>}
           {lessons.view && tab === "proposals" && <ProposalsList items={proposals} load={lessons.load} showProject={!project} phone={phone} />}
-          {lessons.view && tab === "learned" && <LearnedList items={learned} removed={removed} load={lessons.load} showProject={!project} phone={phone} />}
+          {lessons.view && tab === "learned" && <>
+            <UnusedOffers project={project} showProject={!project} onChanged={lessons.load} />
+            <LearnedList items={learned} removed={removed} load={lessons.load} showProject={!project} phone={phone} />
+          </>}
+          {lessons.view && tab === "changes" && <ChangesList project={project} showProject={!project} phone={phone} onChanged={lessons.load} />}
           {lessons.view && tab === "settings" && <LearningSettings view={lessons.view} load={lessons.load} />}
         </div>
       )}

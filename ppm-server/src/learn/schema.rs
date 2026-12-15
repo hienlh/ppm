@@ -53,7 +53,27 @@ pub(crate) fn ensure_d(db: &Connection) -> rusqlite::Result<()> {
     add_column(db, "learn_items", "skill", "TEXT")?;
     add_column(db, "learn_items", "skill_path", "TEXT")?;
     add_column(db, "learn_items", "patch_old", "TEXT")?;
-    rebuild_check(db, "learn_items", "'skill'", OLD_TARGETS, NEW_TARGETS)
+    rebuild_check(db, "learn_items", "'skill'", OLD_TARGETS, NEW_TARGETS)?;
+    // The ledger: every change to what PPM learned, its before and after, each with its own Undo.
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS learn_ledger(
+           id INTEGER PRIMARY KEY,
+           item_id TEXT NOT NULL,
+           project TEXT NOT NULL,
+           at INTEGER NOT NULL,
+           by TEXT NOT NULL,
+           action TEXT NOT NULL,
+           place TEXT NOT NULL,
+           before_json TEXT,
+           after_json TEXT,
+           undone_at INTEGER
+         )",
+        "CREATE INDEX IF NOT EXISTS idx_learn_ledger_project ON learn_ledger(project, at)",
+        "CREATE INDEX IF NOT EXISTS idx_learn_ledger_item ON learn_ledger(item_id, id)",
+    ] {
+        db.execute(sql, [])?;
+    }
+    Ok(())
 }
 
 const OLD_TARGETS: &str = "'memory','agent_rules','project_rules'))";
