@@ -15,6 +15,7 @@ import {
 } from "../../shared/db-explorer-prefs";
 import { sanitizeLookupDescriptions, withLookupDescription, type DbLookupDescriptions } from "../../shared/db-lookup-prefs";
 import { parseTempUnit, type TempUnit } from "../lib/temperature";
+import { sanitizeSeenFeatureBadges, type FeatureBadgeId } from "../lib/feature-badges";
 import {
   parseCpuGraphMode, parseCpuBottomGraph,
   type CpuGraphMode, type CpuBottomGraph,
@@ -137,6 +138,9 @@ interface SettingsState {
   /** Hold a screen wake lock while any chat turn is running, so a propped-up tablet does not
    *  dim mid-answer. Defaults on; see `hooks/use-wake-lock.ts`. */
   keepScreenAwake: boolean;
+  /** BETA/NEW tags the user has already opened the feature behind; a seen tag is no longer drawn
+   *  on the rail or the phone's icons. Synced, so opening a feature on one device clears it on all. */
+  seenFeatureBadges: FeatureBadgeId[];
   /**
    * Image quality rung to ask for on connect — RustDesk's three, or `"custom"`.
    *
@@ -226,6 +230,8 @@ interface SettingsState {
   setEditorTabStyle: (style: EditorTabStyle) => void;
   setSidebarActiveTab: (tab: SidebarActiveTab) => void;
   setSidebarTabOrder: (order: SidebarActiveTab[]) => void;
+  /** Record that the feature behind a BETA/NEW tag was opened. Does nothing for an untagged one. */
+  markFeatureSeen: (id: FeatureBadgeId | undefined) => void;
   setDockPosition: (position: DockPosition) => void;
   setDbExplorer: (next: DbExplorerPrefs) => void;
   setDbExplorerView: (next: DbExplorerView) => void;
@@ -283,6 +289,7 @@ interface PersistedSettings {
   mcpSignInDismissed?: string[];
   unlinkedSessions?: UnlinkMap;
   keepScreenAwake?: boolean;
+  seenFeatureBadges?: FeatureBadgeId[];
   remoteDesktopQuality?: QualityChoice;
   remoteDesktopViewStyle?: ViewStyle;
   remoteDesktopCustomScale?: number;
@@ -471,6 +478,8 @@ function applyServerUiPrefs(data: Record<string, unknown>) {
   if (mcpDismissed) patch.mcpSignInDismissed = mcpDismissed;
   if (isUnlinkMap(data.unlinkedSessions)) patch.unlinkedSessions = data.unlinkedSessions;
   if (typeof data.keepScreenAwake === "boolean") patch.keepScreenAwake = data.keepScreenAwake;
+  const seenBadges = sanitizeSeenFeatureBadges(data.seenFeatureBadges);
+  if (seenBadges) patch.seenFeatureBadges = seenBadges;
   const dbExplorer = sanitizeDbExplorer(data.dbExplorer);
   if (dbExplorer) patch.dbExplorer = dbExplorer;
   const lookupDescriptions = sanitizeLookupDescriptions(data.dbLookupDescriptions);
@@ -548,6 +557,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   mcpSignInDismissed: sanitizeNameList(_initial.mcpSignInDismissed) ?? [],
   unlinkedSessions: isUnlinkMap(_initial.unlinkedSessions) ? _initial.unlinkedSessions : {},
   keepScreenAwake: _initial.keepScreenAwake ?? true,
+  seenFeatureBadges: sanitizeSeenFeatureBadges(_initial.seenFeatureBadges) ?? [],
   deviceName: null,
   version: null,
   tunnelActive: false,
@@ -854,6 +864,13 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const clean = sanitizeTabOrder(order);
     persistUiPref({ sidebarTabOrder: clean });
     set({ sidebarTabOrder: clean });
+  },
+
+  markFeatureSeen: (id) => {
+    if (!id || get().seenFeatureBadges.includes(id)) return;
+    const next = [...get().seenFeatureBadges, id];
+    persistUiPref({ seenFeatureBadges: next });
+    set({ seenFeatureBadges: next });
   },
 
   setDockPosition: (position) => {

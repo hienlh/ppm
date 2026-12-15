@@ -262,6 +262,13 @@ fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
         | "remoteDesktopWarningDismissed"
         | "keepScreenAwake"
         | "jiraEnabled" => v.is_boolean(),
+        // BETA/NEW tags already opened (`src/web/lib/feature-badges.ts`). Ids are not checked
+        // against a list: the web build owns them and drops ids it does not know on read.
+        "seenFeatureBadges" => v.as_array().is_some_and(|a| {
+            a.len() <= 50
+                && a.iter()
+                    .all(|s| s.as_str().is_some_and(|t| !t.is_empty() && t.encode_utf16().count() <= 64))
+        }),
         "mcpSignInDismissed" => v.as_array().is_some_and(|a| {
             a.len() <= 200
                 && a.iter()
@@ -390,6 +397,21 @@ pub async fn prefs(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
                     }
                 }
                 current["recentOpen"] = Value::Object(merged);
+            } else if k == "seenFeatureBadges" {
+                // A tag once seen stays seen: a device that loaded before another opened a
+                // feature sends its older, shorter list, which must not bring the tag back.
+                let mut seen: Vec<Value> = current
+                    .get("seenFeatureBadges")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter(|x| x.is_string()).cloned().collect())
+                    .unwrap_or_default();
+                for id in val.as_array().into_iter().flatten() {
+                    if !seen.contains(id) {
+                        seen.push(id.clone());
+                    }
+                }
+                seen.truncate(50);
+                current["seenFeatureBadges"] = Value::Array(seen);
             } else {
                 current[k] = val;
             }
@@ -745,6 +767,28 @@ mod ui_prefs_tests {
         // Another preference written alone leaves the merged map as it was.
         let answer = put(&server, json!({"projectSortMode": "recent"})).await;
         assert_eq!(answer["data"]["recentOpen"], want);
+    }
+
+    /// p164: a seen BETA/NEW tag is never unseen by a device that sends an older list.
+    #[tokio::test]
+    async fn seen_feature_badges_only_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        put(&server, json!({"seenFeatureBadges": ["assistant", "web-browser"]})).await;
+        let answer = put(&server, json!({"seenFeatureBadges": ["assistant", "android"]})).await;
+        assert_eq!(answer["data"]["seenFeatureBadges"], json!(["assistant", "web-browser", "android"]));
+    }
+
+    #[test]
+    fn seen_feature_badges_validation() {
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!(["assistant"])), Some(true));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!([])), Some(true));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!("assistant")), Some(false));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!([1])), Some(false));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!([""])), Some(false));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!(["x".repeat(65)])), Some(false));
+        let many: Vec<String> = (0..51).map(|i| format!("f{i}")).collect();
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!(many)), Some(false));
     }
 }
 

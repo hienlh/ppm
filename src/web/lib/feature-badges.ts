@@ -28,3 +28,17 @@ export type FeatureBadgeId = keyof typeof FEATURE_BADGES;
 export function getFeatureBadge(id: FeatureBadgeId | undefined): FeatureBadgeKind | undefined {
   return id ? FEATURE_BADGES[id] : undefined;
 }
+
+/** True for a feature id this build tags. An id from a newer or older build is not one. */
+export function isFeatureBadgeId(id: unknown): id is FeatureBadgeId {
+  return typeof id === "string" && Object.prototype.hasOwnProperty.call(FEATURE_BADGES, id);
+}
+
+/**
+ * The tags already seen, read back from storage or the server: known ids only, each once.
+ * Null when the value is not a list at all, so a caller can tell "nothing seen" from "nothing read".
+ */
+export function sanitizeSeenFeatureBadges(value: unknown): FeatureBadgeId[] | null {
+  if (!Array.isArray(value)) return null;
+  return [...new Set(value.filter(isFeatureBadgeId))];
+}
