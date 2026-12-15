@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 6; // 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
+pub const SCHEMA_VERSION: i64 = 7; // 7: `overnight_*` (ppm/162, ppm-rs only); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -512,6 +512,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     db.execute_batch(include_str!("jira/schema.sql"))?;
     db.execute_batch(include_str!("tasks/schema.sql"))?;
     crate::learn::ensure_schema(&db)?;
+    crate::overnight::ensure_schema(&db)?;
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {
         db.execute("ALTER TABLE manager_chats ADD COLUMN approves INTEGER NOT NULL DEFAULT 0", [])?;
     }
