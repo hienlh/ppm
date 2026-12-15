@@ -70,9 +70,10 @@ describe("the tool's card", () => {
     expect(h.text).not.toContain("undefined");
   });
 
-  it("is a tab tool every chat gets, on unless switched off, with a line of its own", () => {
+  it("is a tab tool, off until its feature introduction is answered, with a line of its own", () => {
     expect(TAB_TOOLS as readonly string[]).toContain("next_step");
-    expect(ppmToolOn({}, "next_step")).toBe(true);
+    expect(ppmToolOn({}, "next_step")).toBe(false);
+    expect(ppmToolOn({ ppm_tools: { next_step: true } }, "next_step")).toBe(true);
     expect(ppmToolOn({ ppm_tools: { next_step: false } }, "next_step")).toBe(false);
     expect(ppmToolHasOwnLine("next_step")).toBe(true);
     for (const name of ["mcp__ppm-tabs__next_step", "ppm_tabs:next_step"]) {
