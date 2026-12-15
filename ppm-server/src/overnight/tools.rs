@@ -55,7 +55,6 @@ pub(crate) fn parse_items(args: &Value, max_items: u32) -> Result<Vec<NewItem>, 
 
 pub(crate) async fn call(s: Server, project: String, session: String, args: Value) -> Result<Value, api::Failure> {
     let canonical = s.chats.canonical_of(&session);
-    let key = night::night_key(&jiff::Zoned::now());
     let answer = api::db(s.clone(), move |db| {
         let manager: Option<String> = rusqlite::OptionalExtension::optional(db.query_row(
             "SELECT m.session_id FROM manager_chats m JOIN projects p ON p.path=m.project_key WHERE p.name=?1",
@@ -72,6 +71,11 @@ pub(crate) async fn call(s: Server, project: String, session: String, args: Valu
         let items = match parse_items(&args, settings.max_items) {
             Ok(i) => i,
             Err(e) => return Ok(Err(e)),
+        };
+        // The night being planned, whatever the clock says: a manager may answer after midnight.
+        let planning = store::open_nights(db)?.into_iter().find(|n| n.project == project && matches!(n.state.as_str(), "planning" | "proposed"));
+        let Some(key) = planning.map(|n| n.night) else {
+            return Ok(Err("No night is being planned for this project now. PPM asks the manager when it is time.".to_owned()));
         };
         Ok(night::propose(db, &project, &key, &items).map(|n| (project, n, items.len())))
     })

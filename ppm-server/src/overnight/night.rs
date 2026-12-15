@@ -117,13 +117,13 @@ pub(crate) async fn serve(s: Server) {
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
-        tick(&s).await;
+        tick_at(&s, &jiff::Zoned::now()).await;
     }
 }
 
-async fn tick(s: &Server) {
-    let zoned = jiff::Zoned::now();
-    let key = night_key(&zoned);
+/// One tick at `zoned` (the clock's time; tests move it).
+pub(crate) async fn tick_at(s: &Server, zoned: &jiff::Zoned) {
+    let key = night_key(zoned);
     let tz = zoned.time_zone().clone();
     let now = zoned.timestamp().as_millisecond();
     let listed = api::db(s.clone(), {
@@ -648,7 +648,7 @@ async fn drive(s: &Server, n: &Night, settings: &Settings, now: i64) -> Result<(
     let room = (settings.max_children as usize).saturating_sub(running);
     for item in items.iter_mut().filter(|i| i.state == "pending").take(room) {
         let Some(acc) = pick_account(&accounts, &allowances, n.wake_at, &b) else { break };
-        launch(s, n, settings, item, &acc.id).await;
+        launch(s, n, settings, item, &acc.id, now).await;
     }
     if items.iter().all(|i| !matches!(i.state.as_str(), "pending" | "running")) {
         finish(s, n, "done", "Every item is finished.").await;
@@ -687,7 +687,7 @@ async fn save_checkpoint(s: &Server, n: &Night, item: &mut Item, dir: &std::path
 }
 
 /// Makes the item's worktree and chat, binds it to `account`, and sends its first turn.
-async fn launch(s: &Server, n: &Night, settings: &Settings, item: &mut Item, account: &str) {
+async fn launch(s: &Server, n: &Night, settings: &Settings, item: &mut Item, account: &str, now: i64) {
     let level = settings.autonomy.min(n.autonomy);
     let p = n.project.clone();
     let Ok(repo) = api::db(s.clone(), move |db| api::project_path(db, &p)).await else { return };
@@ -739,7 +739,7 @@ async fn launch(s: &Server, n: &Night, settings: &Settings, item: &mut Item, acc
     item.account_id = Some(account.to_owned());
     item.state = "running".into();
     item.runs = 1;
-    item.result["lastNudgeAt"] = json!(super::now_ms());
+    item.result["lastNudgeAt"] = json!(now);
     // Saved before the chat opens: the policy hook finds its night by this row.
     save_item(s, item).await;
     event(s, n, Some(item.id.as_str()), "item_started", json!({"session": session, "branch": branch, "account": account})).await;
