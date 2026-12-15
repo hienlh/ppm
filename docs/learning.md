@@ -207,14 +207,23 @@ or is never used, a card asks the person whether to remove it. Nothing is remove
 - **Windows.** Before: the last 20 runs, none older than 30 days before adoption. After: the newest 20 runs since. A
   memory only acts when a run reads it, so its after window is the runs that read it: each scorecard row records the
   lessons in force and the memories that run read through `memory_read` / `memory_search` (`in_force_json`).
+  **Known limitation:** the memory's before window is every run in scope, not the runs that *would* have read it (no
+  run before adoption could), so it compares runs that consulted the memory with all runs before. A memory read only
+  on hard tasks can therefore look as if it hurt; this is one more reason a card only asks and never removes.
 - **Verdict**, in this order: `unused` (a memory never read in 20+ runs), `too_early` (fewer than 10 runs after),
-  `confounded` (another lesson adopted within 3 days in the same scope: the same agent's own rules, or the project's
-  rules and memory together), `helped` / `hurt` (the rough+failed rate moved by 0.15 or more **and** the correction rate
-  moved the same way), otherwise `no_effect`. No runs before: `no_effect`, "no runs before to compare".
+  `confounded` (another lesson adopted in the same scope within 3 days of this one, or at any time before the first run
+  the after window counts: the same agent's own rules, or the project's rules and memory together), `helped` / `hurt`
+  (the rough+failed rate moved by 0.15 or more **and** the correction rate moved the same way), otherwise
+  `no_effect`. Fewer than 10 runs before is `no_effect` too ("no runs before to compare", or "only N runs before, too
+  few to compare"): three clean runs then two rough ones in ten is not evidence of harm. An older lesson whose after
+  window is its newest 20 runs is confounded by every lesson the same scope adopted since it and before those runs.
 - **Retire cards** for `hurt`, and for `unused` from 40 runs on; at most 3 a week across projects; never for a locked
   lesson; never twice for one lesson within 30 days, whatever the answer. Hurting lessons go first, then the oldest.
 - The job runs 5 minutes after start when the last run is a day old, then every 24 hours. It measures whatever the
-  switch says; with `effects` off it sends no cards.
+  switch says; with `effects` off it sends no cards. One job runs at a time (the daily run and Measure now share a
+  lock), so the cards it counts against the week's three include every card the other one raised.
+- Remove takes the lesson out of force (`retired`) in one statement that also checks the lock before anything is
+  taken out, and puts it back if taking it out fails; a Telegram button on a card already answered decides nothing.
 
 ### Data
 

@@ -265,7 +265,7 @@ pub(crate) async fn reject(s: &Server, id: &str, channel: &str) -> Result<Value,
 
 /// Remove an adopted lesson: the memory archived, or the rules line taken out. A locked lesson stays.
 pub(crate) async fn retire(s: &Server, id: &str, reason: &str) -> Result<Value, api::Failure> {
-    let id2 = id.to_owned();
+    let (id2, reason2) = (id.to_owned(), reason.to_owned());
     let (it, place) = api::db(s.clone(), move |db| {
         let it = item(db, &id2)?;
         if it["status"] != "adopted" {
@@ -279,34 +279,54 @@ pub(crate) async fn retire(s: &Server, id: &str, reason: &str) -> Result<Value, 
             Some(t) => layer_of(db, t, &it)?.1,
             None => String::new(),
         };
+        // Retired before anything is taken out, in one statement that also checks the lock, so a Lock pressed
+        // meanwhile either lands first (and this refuses) or finds the lesson no longer in force.
+        let now = now_ms();
+        let claimed = db.execute(
+            "UPDATE learn_items SET status='retired', retired_at=?2, retire_reason=?3 WHERE id=?1 AND status='adopted' AND locked=0",
+            rusqlite::params![id2, now, reason2],
+        )?;
+        if claimed != 1 {
+            return Err(refuse(StatusCode::CONFLICT, "This lesson changed meanwhile"));
+        }
         Ok((it, place))
     })
     .await?;
+    let removed = take_out(s, &it, &place).await;
+    if removed.is_err() {
+        let id2 = id.to_owned();
+        let _ = api::db(s.clone(), move |db| {
+            Ok(db.execute("UPDATE learn_items SET status='adopted', retired_at=NULL, retire_reason=NULL WHERE id=?1 AND status='retired'", [&id2])?)
+        })
+        .await;
+    }
+    removed?;
+    let id2 = id.to_owned();
+    let out = api::db(s.clone(), move |db| item(db, &id2)).await?;
+    super::announce(s, it["project"].as_str().unwrap_or(""));
+    Ok(out)
+}
+
+/// Takes a retired lesson out of where it was kept: the memory archived, the rules line removed.
+async fn take_out(s: &Server, it: &Value, place: &str) -> Result<(), api::Failure> {
     match it["target"].as_str() {
         Some("memory") => {
-            let (root, rid, path) = (s.home.join("memory"), it["adoptedRef"].as_str().unwrap_or("").to_owned(), place.clone());
+            let (root, rid, path) = (s.home.join("memory"), it["adoptedRef"].as_str().unwrap_or("").to_owned(), place.to_owned());
             let gone = tokio::task::spawn_blocking(move || crate::memory::store::archive_tool(&root, &rid, "project", Some(&path))).await;
             match gone {
                 Ok(Ok(_)) | Ok(Err(crate::memory::store::Error::NotFound(_))) => {}
                 Ok(Err(e)) => return Err(refuse(StatusCode::CONFLICT, e.message().to_owned())),
                 Err(e) => return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
             }
-            memory_written(s, &place).await;
+            memory_written(s, place).await;
         }
         Some(t) => {
             let kind = if t == "agent_rules" { "self" } else { "project" };
-            learned::remove_line(s, kind, &place, it["lesson"].as_str().unwrap_or("")).await.map_err(|m| refuse(StatusCode::CONFLICT, m))?;
+            learned::remove_line(s, kind, place, it["lesson"].as_str().unwrap_or("")).await.map_err(|m| refuse(StatusCode::CONFLICT, m))?;
         }
         None => {}
     }
-    let (id2, reason) = (id.to_owned(), reason.to_owned());
-    let out = api::db(s.clone(), move |db| {
-        items::transition(db, &id2, &["adopted"], "retired", now_ms(), &[("retired_at", json!(now_ms())), ("retire_reason", json!(reason))])?;
-        item(db, &id2)
-    })
-    .await?;
-    super::announce(s, it["project"].as_str().unwrap_or(""));
-    Ok(out)
+    Ok(())
 }
 
 /// Restore a removed lesson: proposed again with a new card, so putting it back is the person's Save once more. It is
