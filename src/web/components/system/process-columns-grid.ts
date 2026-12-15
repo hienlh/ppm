@@ -89,6 +89,13 @@ export function buildProcessGrid(
  *  custom properties in `gridCssVars`. */
 export const PROCESS_ROW_GRID_CLASS = "grid-cols-[var(--sysmon-grid-n)] @lg:grid-cols-[var(--sysmon-grid-w)]";
 
+/** The scrolling body reserves a scrollbar gutter on its right; the header and the
+ *  Total row do not scroll, so without the same reservation their columns sit one
+ *  scrollbar-width to the right of the rows'. `overflow-hidden` makes them scroll
+ *  containers, which is what lets `scrollbar-gutter` apply to them. */
+export const PROCESS_TABLE_GUTTER_CLASS = "[scrollbar-gutter:stable]";
+export const PROCESS_TABLE_FIXED_ROW_CLASS = "overflow-hidden [scrollbar-gutter:stable]";
+
 export function gridCssVars(grid: ProcessGridResult): CSSProperties {
   return {
     "--sysmon-grid-n": grid.narrowTemplate,
