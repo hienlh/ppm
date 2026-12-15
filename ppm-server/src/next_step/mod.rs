@@ -113,7 +113,8 @@ pub(crate) fn ends_with_question(text: &str) -> bool {
     end.ends_with('?') || end.ends_with('？')
 }
 
-/// `ai.next_step_fallback`, resolved.
+/// `ai.next_step_fallback`, resolved. Off until someone sets it: the fallback spends the account with nobody watching,
+/// so the feature introduction `next-step-fallback-2026-12` asks first (recommended off) and its answer is `enabled`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FallbackSettings {
     pub enabled: bool,
@@ -125,7 +126,7 @@ pub(crate) const DEFAULT_FALLBACK_BUDGET_USD: f64 = 0.25;
 
 impl Default for FallbackSettings {
     fn default() -> Self {
-        FallbackSettings { enabled: true, daily_budget_usd: DEFAULT_FALLBACK_BUDGET_USD }
+        FallbackSettings { enabled: false, daily_budget_usd: DEFAULT_FALLBACK_BUDGET_USD }
     }
 }
 
@@ -136,7 +137,7 @@ pub(crate) fn fallback_from_ai(ai: &Value) -> FallbackSettings {
         Some(n) if n.is_finite() => n.max(DAILY_BUDGET_USD.0).min(DAILY_BUDGET_USD.1),
         _ => d.daily_budget_usd,
     };
-    FallbackSettings { enabled: raw["enabled"] != false, daily_budget_usd: budget }
+    FallbackSettings { enabled: raw["enabled"] == true, daily_budget_usd: budget }
 }
 
 /// What `PUT /api/settings/next-step` may change. `tool` is the `next_step` switch of Settings → Tools

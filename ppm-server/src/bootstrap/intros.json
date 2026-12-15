@@ -171,6 +171,25 @@
     "recommended": "off"
   },
   {
+    "id": "next-step-box-2026-12",
+    "title": "Next-step box under the answer",
+    "body": "When an answer leaves you a decision, the AI puts its question and up to three reply buttons under it, its recommendation first, in PPM and on Telegram. A button sends its label as your message; Ctrl/⌘+Enter presses the first while the message box is empty. It costs nothing extra: the AI fills the box in the same turn.",
+    "tools": [
+      "next_step"
+    ],
+    "since": "2026-12",
+    "recommended": "on"
+  },
+  {
+    "id": "next-step-fallback-2026-12",
+    "title": "Fill the next-step box when the AI did not",
+    "body": "When an answer to your message ends on a question but the AI left the box empty, one short call on the suggestion model reads that answer and fills the box. It runs on your account by itself, capped at $0.25 a day; the cap is in Settings → AI Provider.",
+    "tools": [],
+    "setting": "next_step_fallback",
+    "since": "2026-12",
+    "recommended": "off"
+  },
+  {
     "id": "open-for-user-2026-12",
     "title": "Manager chats open a chat or file for you",
     "body": "When you ask a project's manager chat to open something (\"open the chat working on this\"), it opens that project's chat or file on the screen you last answered it from, or sends you the link on Telegram if you answered there. It cannot open URLs, terminals or anything of another project, and it does not read your screen.",

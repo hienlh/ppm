@@ -73,7 +73,10 @@ fn an_answer_ends_on_a_question_only_when_its_last_line_does() {
 
 #[test]
 fn the_fallback_is_on_with_a_cap_unless_set() {
-    assert_eq!(fallback_from_ai(&json!({})), FallbackSettings { enabled: true, daily_budget_usd: DEFAULT_FALLBACK_BUDGET_USD });
+    // Off until someone answers: the feature introduction recommends off, and nothing runs before its answer.
+    assert_eq!(fallback_from_ai(&json!({})), FallbackSettings { enabled: false, daily_budget_usd: DEFAULT_FALLBACK_BUDGET_USD });
+    assert_eq!(fallback_from_ai(&json!({"next_step_fallback": {"daily_budget_usd": 1}})).enabled, false, "a saved cap is no answer");
+    assert!(fallback_from_ai(&json!({"next_step_fallback": {"enabled": true}})).enabled);
     assert_eq!(fallback_from_ai(&json!({"next_step_fallback": {"enabled": false, "daily_budget_usd": 99}})), FallbackSettings { enabled: false, daily_budget_usd: 20.0 });
 }
 
@@ -84,7 +87,8 @@ fn a_patch_writes_the_tool_switch_and_the_fallback_apart() {
     apply_patch(&mut ai, &patch);
     assert_eq!(ai, json!({"ppm_tools": {"journal_append": false, "next_step": false}, "other": 1, "next_step_fallback": {"enabled": false, "daily_budget_usd": 1.5}}));
     assert!(!crate::tab_tools::tool_on(&ai, TOOL));
-    assert!(crate::tab_tools::tool_on(&json!({}), TOOL), "on unless the user turns it off");
+    assert!(!crate::tab_tools::tool_on(&json!({}), TOOL), "off until its feature introduction is answered");
+    assert!(crate::tab_tools::tool_on(&json!({"ppm_tools": {"next_step": true}}), TOOL));
     assert!(validate_patch(&json!({"tool": "yes"})).unwrap_err().contains("boolean"));
     assert!(validate_patch(&json!({"enabled": true})).unwrap_err().contains("Unknown setting"));
 }
@@ -194,6 +198,11 @@ struct H {
     fake: Arc<Fake>,
 }
 
+/// The fallback switched on, as a user who answered its introduction "on" has it.
+fn fallback_on() -> FallbackSettings {
+    FallbackSettings { enabled: true, ..FallbackSettings::default() }
+}
+
 fn harness(fallback: FallbackSettings, claude: Option<Answer>) -> H {
     let fake = Arc::new(Fake {
         live: Mutex::new(LiveFacts { turn_id: Some("t1".into()), provider_id: Some("antigravity".into()), ..Default::default() }),
@@ -256,7 +265,7 @@ impl H {
 
 #[tokio::test]
 async fn the_tools_box_is_shown_when_the_turn_ends_whoever_started_it() {
-    let h = harness(FallbackSettings::default(), None);
+    let h = harness(fallback_on(), None);
     h.svc.on_event(&user("fix it")).await;
     h.svc.record(SID, boxed());
     assert!(h.published().is_empty(), "nothing is shown while the turn runs");
@@ -273,7 +282,7 @@ async fn the_tools_box_is_shown_when_the_turn_ends_whoever_started_it() {
 
 #[tokio::test]
 async fn a_new_message_or_turn_withdraws_the_box() {
-    let h = harness(FallbackSettings::default(), None);
+    let h = harness(fallback_on(), None);
     h.svc.record(SID, boxed());
     h.svc.on_event(&ended(Outcome::Done, "ws")).await;
     h.svc.on_event(&user("Commit")).await;
@@ -295,7 +304,7 @@ async fn a_new_message_or_turn_withdraws_the_box() {
 #[tokio::test]
 async fn a_stopped_or_failed_turn_shows_nothing() {
     for outcome in [Outcome::Stopped, Outcome::Failed] {
-        let h = harness(FallbackSettings::default(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
+        let h = harness(fallback_on(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
         h.svc.record(SID, boxed());
         h.svc.on_event(&text("Shall I go on?")).await;
         h.svc.on_event(&ended(outcome, "ws")).await;
@@ -306,7 +315,7 @@ async fn a_stopped_or_failed_turn_shows_nothing() {
 
 #[tokio::test]
 async fn a_recap_alone_means_nothing_waits_so_no_fallback_either() {
-    let h = harness(FallbackSettings::default(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
+    let h = harness(fallback_on(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
     h.svc.on_event(&user("rename it")).await;
     h.svc.on_event(&text("Renamed. Anything else?")).await;
     h.svc.record(SID, Step { recap: "Renamed.".into(), ..Default::default() });
@@ -318,7 +327,7 @@ async fn a_recap_alone_means_nothing_waits_so_no_fallback_either() {
 
 #[tokio::test]
 async fn without_the_tool_an_answer_ending_on_a_question_gets_the_fallbacks_box() {
-    let h = harness(FallbackSettings::default(), Some(answering("{\"ask\": \"Commit the fix?\", \"replies\": [\"Commit\", \"Not yet\"]}")));
+    let h = harness(fallback_on(), Some(answering("{\"ask\": \"Commit the fix?\", \"replies\": [\"Commit\", \"Not yet\"]}")));
     h.svc.on_event(&user("fix the parser")).await;
     h.svc.on_event(&text("Fixed the parser; tests pass.\n\nShould I commit?")).await;
     h.svc.on_event(&ended(Outcome::Done, "ws")).await;
@@ -338,7 +347,7 @@ async fn without_the_tool_an_answer_ending_on_a_question_gets_the_fallbacks_box(
 #[tokio::test]
 async fn the_fallback_runs_only_when_it_may() {
     // No question at the end.
-    let h = harness(FallbackSettings::default(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
+    let h = harness(fallback_on(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
     h.svc.on_event(&user("fix it")).await;
     h.svc.on_event(&text("Fixed it.")).await;
     h.svc.on_event(&ended(Outcome::Done, "ws")).await;
@@ -359,13 +368,13 @@ async fn the_fallback_runs_only_when_it_may() {
     assert_eq!(h.svc.last_skip(SID), Some(Skip::Budget));
 
     // A turn nobody typed (a schedule).
-    let h = harness(FallbackSettings::default(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
+    let h = harness(fallback_on(), Some(answering("{\"ask\":\"Go?\",\"replies\":[\"Go\"]}")));
     h.svc.on_event(&text("Go on?")).await;
     h.svc.on_event(&ended(Outcome::Done, "schedule")).await;
     assert_eq!(h.svc.last_skip(SID), Some(Skip::Gate(crate::suggestions::Skip::NotAPerson)));
 
     // No provider can answer.
-    let h = harness(FallbackSettings::default(), None);
+    let h = harness(fallback_on(), None);
     h.svc.on_event(&user("fix it")).await;
     h.svc.on_event(&text("Go on?")).await;
     h.svc.on_event(&ended(Outcome::Done, "ws")).await;
@@ -377,7 +386,7 @@ async fn the_fallback_runs_only_when_it_may() {
 #[tokio::test]
 async fn a_fallback_answer_with_no_question_or_a_held_secret_shows_nothing() {
     for answer in ["{}", "{\"ask\": \"Use hunter2?\", \"replies\": [\"Yes\"]}"] {
-        let h = harness(FallbackSettings::default(), Some(answering(answer)));
+        let h = harness(fallback_on(), Some(answering(answer)));
         h.svc.on_event(&user("fix it")).await;
         h.svc.on_event(&text("Go on?")).await;
         h.svc.on_event(&ended(Outcome::Done, "ws")).await;
@@ -389,7 +398,7 @@ async fn a_fallback_answer_with_no_question_or_a_held_secret_shows_nothing() {
 
 #[tokio::test]
 async fn a_renamed_chat_keeps_its_box() {
-    let h = harness(FallbackSettings::default(), None);
+    let h = harness(fallback_on(), None);
     h.svc.record(SID, boxed());
     h.svc.on_event(&Lifecycle::Migrated { old_session_id: SID.into(), new_session_id: "s-2".into() }).await;
     h.svc.on_event(&Lifecycle::TurnEnded {

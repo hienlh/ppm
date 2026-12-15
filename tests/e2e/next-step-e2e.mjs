@@ -83,7 +83,10 @@ for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending
   const [st, body] = await call("GET", "/api/settings/next-step");
   assert.equal(st, 200);
   const s = body.data ?? body;
-  assert.deepEqual([s.tool, s.fallback, s.daily_budget_usd], [true, true, 0.25], JSON.stringify(s));
+  // A new install takes the introductions' recommended answers: the tool on, the fallback (it spends) off.
+  assert.deepEqual([s.tool, s.fallback, s.daily_budget_usd], [true, false, 0.25], JSON.stringify(s));
+  const answers = (await call("GET", "/api/feature-intros"))[1]?.data?.newInSettingsAnswers ?? {};
+  assert.deepEqual([answers["next-step-box-2026-12"], answers["next-step-fallback-2026-12"]], ["on", "off"], JSON.stringify(answers));
   const [st2, b2] = await call("PUT", "/api/settings/next-step", { fallback: false, daily_budget_usd: 1 });
   assert.equal(st2, 200);
   assert.deepEqual([(b2.data ?? b2).fallback, (b2.data ?? b2).daily_budget_usd], [false, 1]);
@@ -139,6 +142,8 @@ const waitFor = async (what, fn, ms = 45000) => {
   assert.fail("timed out: " + what);
 };
 const boxOf = (pg) => pg.locator('[data-testid="next-step-box"]');
+// The scratch home has no extension host, so its "failed to activate" toast would sit over every picture.
+const shot = (page, name) => page.screenshot({ path: join(out, name), style: "[data-sonner-toaster]{display:none !important}" });
 const replies = async (pg) => (await boxOf(pg).locator("[data-next-step-reply] span").allTextContents()).map((s) => s.trim());
 const lastPrompt = async () => (await side()).prompts.filter((p) => !p.includes("Fill the next-step box") && !p.includes("Decide for this one call.")).at(-1) ?? "";
 const script = (step, answer) => `TABTOOL: ${JSON.stringify([["next_step", step]])}\n${answer.split("\n").map((l) => "ECHO: " + l).join("\n")}`;
@@ -153,7 +158,7 @@ assert.equal(await boxOf(pg).getAttribute("data-next-step-source"), "tool");
 assert.ok((await boxOf(pg).innerText()).includes("Commit the fix?"));
 assert.ok(await boxOf(pg).locator("[data-next-step-hint]").isVisible(), "the shortcut hint on a desktop");
 await waitFor("the tool card reads its line", async () => (await pg.locator("[data-ppm-tool-summary]", { hasText: "Next step" }).first().innerText().catch(() => "")).includes("Commit the fix?"));
-await pg.screenshot({ path: join(out, "desktop-box.png") });
+await shot(pg, "desktop-box.png");
 await composer(pg).click();
 await composer(pg).press("Control+Enter");
 await waitFor("Ctrl+Enter sent the first reply", async () => (await lastPrompt()).trim() === "Commit");
@@ -167,7 +172,7 @@ await waitFor("the second box shows", async () => (await replies(pg)).join("|") 
 await pg.reload();
 await pg.locator('textarea[aria-label="Message"]:visible').waitFor({ timeout: 30000 });
 await waitFor("the box is back after a reload", async () => (await replies(pg)).join("|") === "Push|Not now|Open a PR");
-await pg.screenshot({ path: join(out, "desktop-box-after-reload.png") });
+await shot(pg, "desktop-box-after-reload.png");
 // Typing does not hide it.
 await composer(pg).fill("my own words");
 await pg.waitForTimeout(500);
@@ -185,7 +190,7 @@ await typeAndSend(pg, "ECHO: Step one is done.\nECHO: Shall I go on to step two?
 await waitFor("the fallback's box shows", async () => (await replies(pg)).join("|") === "Go on|Stop here");
 assert.equal(await boxOf(pg).getAttribute("data-next-step-source"), "fallback");
 assert.ok((await side()).systems.some((s) => s.includes("You fill PPM's next-step box")), "the one-shot ran on the fake API");
-await pg.screenshot({ path: join(out, "desktop-fallback-box.png") });
+await shot(pg, "desktop-fallback-box.png");
 console.log("PASS fallback box");
 
 // 4. The phone: the same box, no shortcut hint.
@@ -194,7 +199,7 @@ await waitFor("the phone shows the box", async () => (await replies(phone)).join
 assert.equal(await boxOf(phone).locator("[data-next-step-hint]").isVisible(), false, "no shortcut hint on a phone");
 const wide = await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
 assert.ok(wide, "nothing overflows the phone's width");
-await phone.screenshot({ path: join(out, "phone-box.png") });
+await shot(phone, "phone-box.png");
 await boxOf(phone).locator("[data-next-step-reply]", { hasText: "Go on" }).tap();
 await waitFor("the tap sent its label", async () => (await lastPrompt()).trim() === "Go on");
 await waitFor("the box went on the desktop page too", async () => !(await boxOf(pg).isVisible().catch(() => false)));
@@ -210,6 +215,27 @@ await composer(pg).press("Control+Enter");
 await waitFor("Ctrl+Enter sent the draft", async () => (await lastPrompt()).trim() === "my own words");
 assert.ok(!(await side()).prompts.some((p) => p.trim() === "Run them"), "the recommendation was not sent");
 console.log("PASS Ctrl+Enter with a draft");
+
+// 6. A rough turn (three failed tool calls, ppm/154's scorecard) that also leaves a box: the run-outcome line and the
+// box both show under the last answer, one above the other, on a desktop and on a phone.
+await waitFor("the turn ended", async () => !(await pg.locator('[aria-label="Stop response"]').isVisible().catch(() => false)));
+const bad = { recap: "" };
+await typeAndSend(pg, `TABTOOL: ${JSON.stringify([["next_step", bad], ["next_step", bad], ["next_step", bad], ["next_step", { recap: "Tried three times.", ask: "Retry with logs?", replies: ["Retry", "Leave it"] }]])}\nECHO: That took a few tries.\nECHO: Retry with logs?`);
+const outcome = (page) => page.locator('[data-testid="run-outcome-line"]:visible');
+await waitFor("the box shows", async () => (await replies(pg)).join("|") === "Retry|Leave it");
+await waitFor("the run-outcome line shows", async () => (await outcome(pg).count()) === 1);
+const apart = async (page) => {
+  const [a, b] = [await outcome(page).boundingBox(), await boxOf(page).boundingBox()];
+  return a && b && (a.y + a.height <= b.y + 0.5 || b.y + b.height <= a.y + 0.5);
+};
+assert.ok(await apart(pg), "the line and the box do not overlap on a desktop");
+await shot(pg, "desktop-box-with-run-outcome.png");
+const phone2 = await open({ width: 390, height: 844 }, { isMobile: true, hasTouch: true, deviceScaleFactor: 3 });
+await waitFor("the phone shows both", async () => (await replies(phone2)).join("|") === "Retry|Leave it" && (await outcome(phone2).count()) === 1);
+assert.ok(await apart(phone2), "the line and the box do not overlap on a phone");
+assert.ok(await phone2.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "nothing overflows the phone");
+await shot(phone2, "phone-box-with-run-outcome.png");
+console.log("PASS run-outcome line beside the box");
 
 await browser.close();
 stop();

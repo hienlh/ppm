@@ -7,7 +7,8 @@
 //     what changed, what each feature's setting holds afterwards, a late repeat changing nothing;
 //   - `tunnelRunning` in the named-tunnel status;
 //   - GET /api/speech/tts/status answers as TS's on a fresh home (ppm/89 H1).
-// TS also asks "voice-replies-2026-12" (Batch 3 ports it); it is left out of every comparison.
+// TS also asks "voice-replies-2026-12" (Batch 3 ports it); it is left out of every comparison, as are the next-step box's
+// two questions, which only ppm-rs asks (ppm/155, docs/deviations.md), and its `next_step` tool switch.
 // Each scenario uses homes of its own; between runs the scratch databases are edited directly.
 
 import { Database } from "bun:sqlite";
@@ -18,7 +19,8 @@ const TS_PORT = Number(process.env.PPM_TS_PORT || 8531);
 const RS_PORT = Number(process.env.PPM_RS_PORT || 8533);
 const TS_HOME = process.env.PPM_HOME || "/scratch/reference";
 const RS_HOME = process.env.PPM_RS_HOME || "/scratch/rust";
-const NOT_PORTED = new Set(["voice-replies-2026-12"]);
+const NOT_PORTED = new Set(["voice-replies-2026-12", "next-step-box-2026-12", "next-step-fallback-2026-12"]);
+const RUST_ONLY_TOOLS = ["next_step"];
 
 let passed = 0;
 let failed = 0;
@@ -188,7 +190,8 @@ function compareStored(label) {
     check(label + ": " + key + "." + field + " TS == RS", a === b, "ts=" + JSON.stringify(a) + " rs=" + JSON.stringify(b));
   }
   const ta = stored("ts", "ai")?.ppm_tools ?? null;
-  const tb = stored("rs", "ai")?.ppm_tools ?? null;
+  const rsTools = stored("rs", "ai")?.ppm_tools ?? null;
+  const tb = rsTools && Object.fromEntries(Object.entries(rsTools).filter(([t]) => !RUST_ONLY_TOOLS.includes(t)));
   check(label + ": ai.ppm_tools TS == RS", deepEq(ta, tb), "ts=" + JSON.stringify(ta) + " rs=" + JSON.stringify(tb));
 }
 
