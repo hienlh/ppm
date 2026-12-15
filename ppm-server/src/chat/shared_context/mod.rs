@@ -364,6 +364,7 @@ pub(crate) struct TurnInput<'a> {
     pub project: &'a str,
     pub project_path: &'a Path,
     pub message: &'a str,
+    pub message_id: Option<&'a str>,
     /// Which door the message came through, as the trace names it (`ws`, `telegram`, `session`, `scheduler`…).
     pub origin: Option<&'a str>,
     pub is_design: bool,
@@ -780,9 +781,14 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         }
     }
 
-    // 5. Card answer notes (news-once).
+    if !is_assistant && !slash {
+        // Rules proposal validation is a large future; keep it out of every chat turn's stack frame.
+        Box::pin(crate::assistant::standing_instruction::suggest(server, &input)).await;
+    }
+    // 5. Card answer notes: only a real user turn consumes them.
     // A turn that answers on the phone (from Telegram, or one PPM started) leaves private projects' details out.
-    let card_notes = if is_assistant && !slash {
+    let card_notes = if is_assistant && !slash && input.wake_context.is_none()
+        && matches!(input.origin, Some("ws" | "telegram")) {
         let from_phone = input.from_telegram || input.wake_context.is_some();
         match crate::assistant::card_notes::entry::take_card_answers_entry(server, input.session_id, from_phone).await {
             Some(text) => Some(text),
@@ -889,6 +895,7 @@ mod tests {
             project: crate::assistant::sessions::PROJECT,
             project_path: path,
             message,
+            message_id: None,
             origin: Some(if from_telegram { "telegram" } else { "ws" }),
             is_design: false,
             is_extension_bound: false,
@@ -949,6 +956,7 @@ mod tests {
             project: crate::assistant::sessions::PROJECT,
             project_path: path,
             message: "[PPM] News",
+            message_id: None,
             origin: Some(origin),
             is_design: false,
             is_extension_bound: false,
@@ -959,16 +967,17 @@ mod tests {
         };
         ok("assistant-self-turn-wake", "e9bcb482-0000-4000-8000-000000000001");
         let ctx = prepare_for_turn(&r.server, turn("assistant-self-turn-wake", "ppm", Some(restart))).await.shared_context.unwrap_or_default();
-        let news = ctx.find(restart).unwrap_or_else(|| panic!("the restart news: {ctx}"));
-        let cards = ctx.find(CARD_ANSWERS_HEADING).unwrap_or_else(|| panic!("the answered cards: {ctx}"));
-        assert!(news < cards, "{ctx}");
+        assert!(ctx.contains(restart), "{ctx}");
+        assert!(!ctx.contains(CARD_ANSWERS_HEADING), "wake must not consume answers: {ctx}");
+        let user = prepare_for_turn(&r.server, turn("assistant-self-turn-wake", "ws", None)).await.shared_context.unwrap_or_default();
+        assert!(user.contains(CARD_ANSWERS_HEADING), "next real user gets answers: {user}");
         // Told once: the next turn has nothing new to say.
         let next = prepare_for_turn(&r.server, turn("assistant-self-turn-wake", "ppm", Some(restart))).await.shared_context.unwrap_or_default();
         assert!(!next.contains(CARD_ANSWERS_HEADING), "{next}");
         // A schedule's message into the Assistant carries it too.
         ok("assistant-self-turn-schedule", "069414ca-0000-4000-8000-000000000002");
         let ctx = prepare_for_turn(&r.server, turn("assistant-self-turn-schedule", "scheduler", None)).await.shared_context.unwrap_or_default();
-        assert!(ctx.contains(CARD_ANSWERS_HEADING), "{ctx}");
+        assert!(!ctx.contains(CARD_ANSWERS_HEADING), "schedule must not consume answers: {ctx}");
     }
 
     #[test]

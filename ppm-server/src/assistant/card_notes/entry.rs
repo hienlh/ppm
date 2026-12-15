@@ -2,7 +2,7 @@
 //! turn, writes the entry from the cards as stored now, and marks the turn as having read a manager's words when it quotes
 //! any (its messages to manager chats then say so) (`card-answer-notes-entry.ts`).
 use super::text::{card_answers_entry, NotesDeps};
-use super::take_card_answer_notes;
+use super::{peek_card_answer_notes, acknowledge_card_answer_notes};
 use crate::assistant::provenance::UntrustedReason;
 use crate::assistant::telegram::{binding, card_relay};
 use crate::{api, Server};
@@ -32,12 +32,13 @@ pub(crate) fn answers_reach_phone(db: &Connection, session_id: &str, turn_from_p
 /// The entry for this session's turn, once; `None` when the user answered nothing since its last turn.
 /// `turn_from_phone`: the turn came from Telegram, or PPM started it.
 pub(crate) async fn take_card_answers_entry(s: &Server, session_id: &str, turn_from_phone: bool) -> Option<String> {
-    let noted = take_card_answer_notes(session_id);
+    let noted = peek_card_answer_notes(session_id);
     if noted.is_empty() {
         return None;
     }
     let scrubber = s.vault.scrubber.clone();
     let sid = session_id.to_owned();
+    let delivered = noted.clone();
     let built = api::db(s.clone(), move |db| {
         let on_phone = answers_reach_phone(db, &sid, turn_from_phone);
         let zone = assistant_zone(db);
@@ -49,6 +50,7 @@ pub(crate) async fn take_card_answers_entry(s: &Server, session_id: &str, turn_f
     .await;
     match built {
         Ok(Some((text, quotes_managers))) => {
+            acknowledge_card_answer_notes(session_id, &delivered);
             if quotes_managers {
                 s.assistant_provenance.mark_untrusted(session_id, UntrustedReason::Cards);
             }

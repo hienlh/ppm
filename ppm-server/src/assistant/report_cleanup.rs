@@ -55,7 +55,7 @@ pub fn cutoff(db: &Connection, now: i64) -> Option<i64> {
 /// nothing expires. The number is ours, never a caller's, so it is written into the text.
 pub fn not_expired_sql(cutoff: Option<i64>) -> String {
     match cutoff {
-        Some(at) => format!(" AND NOT (c.kind IN ('done','failed') AND c.created_at<{at})"),
+        Some(at) => format!(" AND NOT (c.kind IN ('done','failed') AND c.created_at<{at} AND coalesce(json_extract(c.payload_json,'$.wakeStatus'),'')!='exhausted')"),
         None => String::new(),
     }
 }
@@ -64,6 +64,7 @@ pub fn not_expired_sql(cutoff: Option<i64>) -> String {
 pub fn is_expired(card: &Value, cutoff: Option<i64>) -> bool {
     let Some(at) = cutoff else { return false };
     card["status"] == "open"
+        && card["payload"]["wakeStatus"] != "exhausted"
         && card["kind"].as_str().is_some_and(|k| REPORT_CARD_KINDS.contains(&k))
         && card["createdAt"].as_i64().is_some_and(|c| c < at)
 }

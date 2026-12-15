@@ -112,6 +112,9 @@ pub(crate) fn answer_facts(card: &Value, hidden: bool, zone: Option<&str>) -> Op
         return with(vec![("what", json!(if a["by"] == "user" { "dismissed" } else { "closed" }))]);
     }
     if card["status"] == "answered" && a["by"] == "user" {
+        if card["kind"] == "rules_change" {
+            return with(vec![("what", json!(super::card_notes::listener::outcome(card)))]);
+        }
         let mut extra = vec![("what", json!("reply"))];
         if truthy(&a["delivery"]) {
             extra.push(("delivery", a["delivery"].clone()));
@@ -143,6 +146,7 @@ fn whole(card: &Value, deps: &Deps, hidden: bool) -> Result<Value, String> {
     shown.insert("kind".into(), json!(kind(card)));
     shown.insert("project".into(), card["projectName"].clone());
     shown.insert("status".into(), card["status"].clone());
+    shown.insert("wakeStatus".into(), card["wakeStatus"].clone());
     shown.insert("created".into(), at(&card["createdAt"]));
     shown.insert("title".into(), card["title"].clone());
     if truthy(&card["provenance"]) {

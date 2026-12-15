@@ -25,7 +25,6 @@ use crate::{chat::socket, notifications, Server};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex},
 };
 
@@ -345,7 +344,6 @@ fn report_withdraw_on(s: &Server) -> bool {
 }
 
 const DIGEST_NEWS_ITEMS: usize = 12;
-const CARD_WAKE_MAX_ATTEMPTS: usize = 3;
 
 struct PendingCardRow {
     id: String,
@@ -431,12 +429,11 @@ fn card_wake_news(row: &PendingCardRow) -> Value {
 /// Wake source for `assistant_cards` rows with `wake = 'pending'` (`manager-wake-sources.ts::createCardWakeSource`).
 struct CardWakeSource {
     s: Server,
-    attempts: Mutex<HashMap<String, usize>>,
 }
 
 impl CardWakeSource {
     fn new(s: Server) -> Arc<Self> {
-        Arc::new(Self { s, attempts: Mutex::default() })
+        Arc::new(Self { s })
     }
     fn pending_rows(&self) -> Vec<PendingCardRow> {
         let Ok(db) = open(&self.s) else { return vec![] };
@@ -470,9 +467,7 @@ impl CardWakeSource {
         }
     }
     fn finish(&self, items: &[WakeItem]) {
-        let mut attempts = self.attempts.lock().unwrap();
         for item in items {
-            attempts.remove(&item.key);
             self.mark_delivered(&item.key);
         }
     }
@@ -512,16 +507,12 @@ impl WakeSource for CardWakeSource {
         self.finish(items);
     }
     fn failed(&self, _session_id: &str, items: &[WakeItem], _why: &str) -> bool {
-        let mut attempts = self.attempts.lock().unwrap();
         let mut retry = false;
         for item in items {
-            let n = attempts.get(&item.key).copied().unwrap_or(0) + 1;
-            if n >= CARD_WAKE_MAX_ATTEMPTS {
-                attempts.remove(&item.key);
-                self.mark_delivered(&item.key);
-                log_warn!("assistant-wake", "card {}: the Assistant could not be told after {n} tries; the card stands", item.key);
+            let again = open(&self.s).and_then(|db| super::report_wake::failed(&db, &item.key).map_err(|e| e.to_string())).unwrap_or(true);
+            if !again {
+                log_warn!("assistant-wake", "card {}: wake exhausted after three tries; the card stands", item.key);
             } else {
-                attempts.insert(item.key.clone(), n);
                 retry = true;
             }
         }
@@ -909,14 +900,8 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                             queue.schedule(&main);
                         }
                     }
-                    // The user's own press on a tool card, or a card they dismissed: silent news for the next turn.
-                    Ok(c) => {
-                        if let Some(note) = super::card_notes::listener::note_from_card_change(&c.card, c.change) {
-                            if let Some(main) = main_session(&s) {
-                                super::card_notes::note_card_answered(&main, note);
-                            }
-                        }
-                    }
+                    // card_store::announce persists answer notes before this lossy broadcast.
+                    Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => break,
                 }

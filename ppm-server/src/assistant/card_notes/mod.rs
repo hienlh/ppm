@@ -1,7 +1,7 @@
 //! Silent news for the main PPM Assistant session: the cards the user answered themselves since its last turn (an OK, a
 //! choice, their own words forwarded to a manager chat, Allow or Deny on a card asking to run a tool, a card they
 //! dismissed) and the tasks they wrote about (`card-answer-notes.ts`). Nothing starts a turn for it; the entry rides on
-//! the session's next turn, whoever starts it, so the Assistant knows which card the user means ("I pressed the wrong
+//! the session's next real user turn, so intervening news or schedules cannot swallow it and the Assistant knows which card the user means ("I pressed the wrong
 //! one") and does not ask a manager about something the user already settled.
 //!
 //! Each answer is kept as what PPM saw happen (the card, the time, the channel, what was pressed or typed); the entry is
@@ -35,6 +35,8 @@ pub(crate) enum NotedCardAnswer {
     Reply { text: String, voice: bool, images: usize },
     /// Allow (`approved`) or Deny pressed on a card asking to run a tool (`listener.rs`).
     Decision { approved: bool },
+    /// A server-normalized outcome for rules, structured questions and other card kinds.
+    Outcome { outcome: String },
     /// The user dismissed the card.
     Dismissed,
 }
@@ -154,6 +156,19 @@ impl Notes {
         }
         taken
     }
+
+    pub(crate) fn peek(&self, session_id: &str) -> Vec<CardAnswerNote> {
+        self.by_session.lock().unwrap().get(session_id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn acknowledge(&self, session_id: &str, delivered: &[CardAnswerNote]) {
+        let mut all = self.by_session.lock().unwrap();
+        if let Some(pending) = all.get_mut(session_id) {
+            pending.retain(|note| !delivered.contains(note));
+            if pending.is_empty() { all.remove(session_id); }
+        }
+        self.persist(&all);
+    }
 }
 
 fn save(store: &Arc<dyn RowStore>, all: &NotesBySession) {
@@ -207,9 +222,28 @@ pub(crate) fn take_card_answer_notes(session_id: &str) -> Vec<CardAnswerNote> {
     notes().take(session_id)
 }
 
+pub(crate) fn peek_card_answer_notes(session_id: &str) -> Vec<CardAnswerNote> {
+    notes().peek(session_id)
+}
+
+pub(crate) fn acknowledge_card_answer_notes(session_id: &str, delivered: &[CardAnswerNote]) {
+    notes().acknowledge(session_id, delivered);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_render_and_intervening_notes_do_not_lose_answers() {
+        let notes = Notes::default();
+        notes.note("main", choice("a", 1));
+        let rendered = notes.peek("main");
+        assert_eq!(notes.peek("main"), rendered, "reading for a failed render is not acknowledgement");
+        notes.note("main", choice("b", 2));
+        notes.acknowledge("main", &rendered);
+        assert_eq!(notes.peek("main"), vec![choice("b", 2)]);
+    }
 
     fn choice(id: &str, at: i64) -> CardAnswerNote {
         CardAnswerNote::Card {

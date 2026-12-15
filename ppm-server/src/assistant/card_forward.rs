@@ -333,6 +333,7 @@ mod tests {
                     }
                     NotedCardAnswer::Decision { approved } => json!({"type":"decision","approved":approved}),
                     NotedCardAnswer::Dismissed => json!({"type":"dismissed"}),
+                    NotedCardAnswer::Outcome { outcome } => json!({"type":"outcome","outcome":outcome}),
                 };
                 json!({"kind":"card","cardId":card_id,"at":at,"channel":channel(c),"answer":answer,"projectName":project_name,"to":if *to_chat {"chat"} else {"manager"}})
             }

@@ -356,6 +356,8 @@ export interface AssistantCardPayload {
    * which is decided through the project.
    */
   rulesScope?: { kind: string; id: string };
+  baseHash?: string;
+  sourceMessage?: { sessionId: string; messageId: string; turnId?: string; project?: string; providerId?: string };
   /** Budget cards: the Assistant session that paused. */
   assistantSessionId?: string;
   /** Failed cards PPM raised: how the turn ended. */
@@ -415,6 +417,7 @@ export interface AssistantCard {
   body: string;
   payload: AssistantCardPayload;
   status: AssistantCardStatus;
+  wakeStatus?: "none" | "pending" | "delivered" | "exhausted";
   answer: AssistantCardAnswer | null;
   /**
    * The manager's answer to the user's reply on this card: the text of the turn the reply opened,
