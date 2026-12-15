@@ -8,7 +8,7 @@ pub(crate) fn is_rules(row: &Value) -> bool {
 }
 
 pub(crate) fn record_approval(db: &Connection, kind: &str, id: &str, hash: &str, base: &str, text: &str, now: i64) -> Result<(), Failure> {
-    let assistant: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_cards WHERE kind='rules_change'
+    let assistant: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_cards WHERE kind='rules_change' AND status='open'
         AND json_extract(payload_json,'$.rulesHash')=?1 AND json_extract(payload_json,'$.rulesProposer')='assistant')",
         [hash], |r| r.get(0))?;
     if !assistant { return Ok(()); }
