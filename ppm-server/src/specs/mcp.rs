@@ -335,7 +335,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
 pub(crate) struct SessionToolGate {
     pub(crate) ai: Value,
     pub(crate) is_manager: bool,
-    pub(crate) task_tools_off: HashMap<String, String>,
+    pub(crate) task_tools_off: HashMap<&'static str, String>,
     bound: bool,
     is_assistant: bool,
     antigravity: bool,
