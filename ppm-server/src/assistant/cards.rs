@@ -168,11 +168,14 @@ async fn press(s:Server,id:String,req:axum::extract::Request,which:Press)->Actio
     let actor=actor_of(&headers,&body);
     let live=card_live::Live::open(s.clone()).await;
     let forward=live.forward();
-    Ok(shown(&s,sent(match which{
+    let result=match which{
         Press::Ok=>card_actions::ok_card(&id,&body,actor,&live,&live,&forward).await,
         Press::Choose=>card_actions::choose_card_option(&id,&body,actor,&live,&live,&forward).await,
         Press::Reply=>card_actions::reply_to_card(&id,&body,actor,&live,&live,&forward).await,
-    })).await)
+    };
+    // An Overnight raise a person just allowed reaches the project's settings now, not at the next tick.
+    if result.as_ref().is_ok_and(|x|x.card["payload"]["raise"].is_object()){crate::overnight::raise::apply_now(&s).await;}
+    Ok(shown(&s,sent(result)).await)
 }
 async fn ok_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Ok).await}
 async fn choose_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Choose).await}

@@ -7,6 +7,7 @@
 //! - `store`: the tables.
 //! - `hook`: the check every tool call of a night's chat goes through.
 //! - `night`: the controller that plans, starts, watches and ends a night, and its cards and report.
+//! - `raise`: No limits and a dangerous category switched off, which only a person's press on a card applies.
 //!
 //! These routes are not merged into the PPM Assistant's in-process route table (`assistant/settings_route.rs`), so
 //! no AI tool can reach them; a request from an AI chat's shell (`x-ppm-ai-chat: 1`) is treated as an AI too.
@@ -18,6 +19,7 @@ mod e2e_tests;
 pub(crate) mod hook;
 pub(crate) mod night;
 pub(crate) mod policy;
+pub(crate) mod raise;
 mod scope;
 pub(crate) mod settings;
 pub(crate) mod store;
@@ -52,9 +54,10 @@ pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Who is asking: an AI chat's shell says so (`x-ppm-ai-chat: 1`); anything else with the token is taken as a person.
-/// That is a hint, not proof (a chat's own `curl` can leave the header out), so the riskiest changes also need the
-/// typed project name (`settings::needs_confirm`), and `/api/overnight/` is a hard limit for every chat's shell.
+/// Who is asking: an AI chat's shell says so (`x-ppm-ai-chat: 1`); anything else with the token may be a person.
+/// That is a hint, not proof (a chat's own `curl` can leave the header out), so the riskiest changes
+/// (`settings::needs_confirm`) are never made by a request at all: they raise a card a person must press (`raise`),
+/// and `/api/overnight/` is a hard limit for every chat's shell.
 fn actor(headers: &HeaderMap) -> Actor {
     if headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1") {
         Actor::Ai
@@ -82,8 +85,9 @@ async fn status(State(s): State<Server>) -> api::Reply {
     })))
 }
 
-fn settings_json(project: &str, s: &Settings) -> Value {
+fn settings_json(project: &str, s: &Settings, pending: Option<String>) -> Value {
     json!({
+        "pendingCard": pending,
         "project": project,
         "settings": s,
         "badge": s.autonomy.badge(),
@@ -94,34 +98,60 @@ fn settings_json(project: &str, s: &Settings) -> Value {
 }
 
 async fn read_settings(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {
+    raise::apply_now(&s).await;
     api::db(s, move |db| {
         api::project_path(db, &name)?;
         let st = store::load_settings(db, &name)?;
-        Ok(api::ok(settings_json(&name, &st)))
+        Ok(api::ok(settings_json(&name, &st, raise::pending(db, &name)?)))
     })
     .await
 }
 
 async fn write_settings(State(s): State<Server>, Path(name): Path<String>, headers: HeaderMap, raw: Bytes) -> api::Reply {
     let mut body: Value = serde_json::from_slice(&raw).map_err(|e| api::bad(format!("Invalid settings: {e}")))?;
-    // The project's name typed in Settings' confirm dialog; No limits and switching a category off need it.
+    // The project's name typed in Settings' confirm dialog; No limits and switching a category off need it before
+    // their card is even raised.
     let confirm = body.as_object_mut().and_then(|o| o.remove("confirm")).and_then(|v| v.as_str().map(str::to_owned));
     let new: Settings = serde_json::from_value(body).map_err(|e| api::bad(format!("Invalid settings: {e}")))?;
     let who = actor(&headers);
     let confirmed = confirm.as_deref() == Some(name.as_str());
     let project = name.clone();
+    let forbidden = |e: String| api::Failure(axum::http::StatusCode::FORBIDDEN, e);
+    let (old, raises) = api::db(s.clone(), {
+        let (project, new) = (project.clone(), new.clone());
+        move |db| {
+            api::project_path(db, &project)?;
+            let old = store::load_settings(db, &project)?;
+            let raises = settings::needs_confirm(&old, &new);
+            Ok((old, raises))
+        }
+    })
+    .await?;
+    if raises && who == Actor::Person {
+        // The typed name is still needed to raise the card; anything else wrong with the settings is said now.
+        settings::apply(&old, new.clone(), Actor::Person, confirmed).map_err(forbidden)?;
+        let card = raise::ask(&s, &name, &old, &new).await.map_err(forbidden)?;
+        let mut out = settings_json(&name, &old, Some(card.clone()));
+        out["pending"] = json!({"cardId": card});
+        return Ok(api::ok(out));
+    }
     let saved = api::db(s.clone(), move |db| {
-        api::project_path(db, &project)?;
-        let by = if who == Actor::Person { "user" } else { "ai" };
-        Ok(store::save_settings(db, &project, new, who, confirmed, by, now_ms())?)
+        // A request is never "the user": Settings and a chat's own `curl` send the same thing.
+        let by = if who == Actor::Person { "request" } else { "ai" };
+        Ok(store::save_settings(db, &project, new, who, confirmed, by, None, now_ms())?)
     })
     .await?;
     match saved {
         Ok(st) => {
             announce(&s, &name);
-            Ok(api::ok(settings_json(&name, &st)))
+            let pending = api::db(s.clone(), {
+                let name = name.clone();
+                move |db| Ok(raise::pending(db, &name)?)
+            })
+            .await?;
+            Ok(api::ok(settings_json(&name, &st, pending)))
         }
-        Err(e) => Err(api::Failure(axum::http::StatusCode::FORBIDDEN, e)),
+        Err(e) => Err(forbidden(e)),
     }
 }
 
@@ -219,18 +249,43 @@ mod route_tests {
         (status, json)
     }
 
-    /// Review H1: a chat's own `curl` leaves out `x-ppm-ai-chat` and so looked like a person. Without the typed project
-    /// name it can no longer reach No limits or switch a dangerous category off.
-    #[tokio::test]
-    async fn no_limits_and_switching_a_category_off_need_the_typed_project_name() {
+    async fn press(s: &Server, card: &str, option: &str) -> (StatusCode, Value) {
+        let app = crate::assistant::routes().with_state(s.clone());
+        let req = Request::post(format!("/api/assistant/cards/{card}/choose")).header("content-type", "application/json");
+        let resp = app.oneshot(req.body(Body::from(json!({"optionId": option}).to_string())).unwrap()).await.unwrap();
+        let status = resp.status();
+        (status, serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap_or(Value::Null))
+    }
+
+    async fn get(app: &Router) -> Value {
+        let resp = app.clone().oneshot(Request::get("/api/overnight/projects/demo/settings").body(Body::empty()).unwrap()).await.unwrap();
+        serde_json::from_slice::<Value>(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap()["data"].clone()
+    }
+
+    fn demo() -> (tempfile::TempDir, Server, Router) {
         let tmp = tempfile::tempdir().unwrap();
         let s = crate::test_server(tmp.path().join("home"));
         let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
         db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [tmp.path().to_string_lossy()]).unwrap();
         drop(db);
         let app = routes().with_state(s.clone());
+        (tmp, s, app)
+    }
+
+    /// Review H1 round 2: no request reaches No limits or switches a dangerous category off, whatever it carries (a
+    /// chat's own `curl` leaves the AI header out and can type the project's name too). It raises a card; only a
+    /// person's press on that card applies the change, and the level then reads as set by the user, on a card.
+    #[tokio::test]
+    async fn no_limits_and_switching_a_category_off_wait_for_a_persons_press_on_a_card() {
+        let (_tmp, s, app) = demo();
         let mut on = serde_json::to_value(Settings { enabled: true, ..Settings::default() }).unwrap();
-        assert_eq!(put(&app, on.clone(), false).await.0, StatusCode::OK);
+        let (st, body) = put(&app, on.clone(), false).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["settings"]["levelSet"], Value::Null, "the level did not change");
+        let mut md = on.clone();
+        md["autonomy"] = json!("manager_decides");
+        let (_, body) = put(&app, md, false).await;
+        assert_eq!(body["data"]["settings"]["levelSet"]["by"], "request", "a request with no AI header is never the user");
 
         on["autonomy"] = json!("no_limits");
         let (st, body) = put(&app, on.clone(), false).await;
@@ -241,17 +296,63 @@ mod route_tests {
         wrong["confirm"] = json!("other");
         assert_eq!(put(&app, wrong, false).await.0, StatusCode::FORBIDDEN);
 
-        let mut off_push = serde_json::to_value(Settings { enabled: true, ..Settings::default() }).unwrap();
-        off_push["dangerous"]["off"] = json!(["push"]);
-        assert_eq!(put(&app, off_push.clone(), false).await.0, StatusCode::FORBIDDEN);
-        off_push["confirm"] = json!("demo");
-        assert_eq!(put(&app, off_push, false).await.0, StatusCode::OK);
-
+        // With the typed name: a card, and nothing changed yet.
         on["confirm"] = json!("demo");
-        on["levelSet"] = json!({"by": "ai", "at": 1});
-        let (st, body) = put(&app, on, false).await;
+        on["levelSet"] = json!({"by": "user", "at": 1});
+        let (st, body) = put(&app, on.clone(), false).await;
         assert_eq!(st, StatusCode::OK, "{body}");
-        assert_eq!(body["data"]["settings"]["autonomy"], "no_limits");
-        assert_eq!(body["data"]["settings"]["levelSet"]["by"], "user", "the server records who, not the request");
+        let card = body["data"]["pending"]["cardId"].as_str().expect("a raise card").to_owned();
+        assert_eq!(body["data"]["settings"]["autonomy"], "manager_decides");
+        assert_eq!(get(&app).await["pendingCard"], card.as_str());
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        let stored = crate::assistant::card_store::read(&db, &card).unwrap().unwrap();
+        assert_eq!(stored["kind"], "needs_decision");
+        assert_eq!(stored["okOffered"], true, "the card is pressable: {stored}");
+        assert!(stored["body"].as_str().unwrap().contains("If you did not ask for this, press Keep"));
+
+        // A person presses Allow in PPM: the settings change, set by the user on a card.
+        let (st, body) = press(&s, &card, raise::ALLOW).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let now = get(&app).await;
+        assert_eq!(now["settings"]["autonomy"], "no_limits");
+        assert_eq!(now["settings"]["levelSet"]["by"], "user");
+        assert_eq!(now["settings"]["levelSet"]["via"], "ppm");
+        assert_eq!(now["pendingCard"], Value::Null);
+        assert_eq!(crate::assistant::card_store::read(&db, &card).unwrap().unwrap()["answer"]["applied"], "yes");
+
+        // Switching a category off: Keep leaves it on.
+        let mut off_push = now["settings"].clone();
+        off_push["dangerous"]["off"] = json!(["push"]);
+        assert_eq!(put(&app, off_push.clone(), false).await.0, StatusCode::FORBIDDEN, "the typed name is still asked first");
+        off_push["confirm"] = json!("demo");
+        let keep = put(&app, off_push.clone(), false).await.1["data"]["pending"]["cardId"].as_str().unwrap().to_owned();
+        assert_eq!(press(&s, &keep, raise::KEEP).await.0, StatusCode::OK);
+        assert_eq!(get(&app).await["settings"]["dangerous"]["off"], json!([]));
+        assert_eq!(crate::assistant::card_store::read(&db, &keep).unwrap().unwrap()["answer"]["applied"], "kept");
+
+        // Two cards for the same change: the second press finds the settings moved on and changes nothing.
+        let a = put(&app, off_push.clone(), false).await.1["data"]["pending"]["cardId"].as_str().unwrap().to_owned();
+        let b = put(&app, off_push.clone(), false).await.1["data"]["pending"]["cardId"].as_str().unwrap().to_owned();
+        assert_ne!(a, b);
+        assert_eq!(press(&s, &a, raise::ALLOW).await.0, StatusCode::OK);
+        assert_eq!(get(&app).await["settings"]["dangerous"]["off"], json!(["push"]));
+        assert_eq!(press(&s, &b, raise::ALLOW).await.0, StatusCode::OK);
+        assert_eq!(crate::assistant::card_store::read(&db, &b).unwrap().unwrap()["answer"]["applied"], "stale");
+    }
+
+    /// An answer PPM did not take from a press (written into the table some other way) is not applied.
+    #[tokio::test]
+    async fn an_answer_that_is_not_a_press_is_refused() {
+        let (_tmp, s, app) = demo();
+        put(&app, serde_json::to_value(Settings { enabled: true, ..Settings::default() }).unwrap(), false).await;
+        let card = put(&app, json!({"confirm": "demo", "autonomy": "no_limits", "enabled": true}), false).await.1["data"]["pending"]["cardId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        let forged = json!({"choice": {"id": "allow", "label": "Allow"}, "by": "user", "channel": "assistant"});
+        assert!(crate::assistant::card_store::cas(&mut db, &card, "open", "answered", Some(&forged), 5).unwrap().ok);
+        assert_eq!(get(&app).await["settings"]["autonomy"], "off");
+        assert_eq!(crate::assistant::card_store::read(&db, &card).unwrap().unwrap()["answer"]["applied"], "refused");
     }
 }

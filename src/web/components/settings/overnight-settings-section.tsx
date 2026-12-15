@@ -14,8 +14,9 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useProjectStore } from "@/stores/project-store";
+import { openAssistant } from "@/components/assistant/open-assistant";
 import {
-  AUTONOMY_LABEL, AUTONOMY_TONE, CATEGORY_HINT, overnightClient,
+  AUTONOMY_LABEL, AUTONOMY_TONE, CATEGORY_HINT, levelSetBy, overnightClient,
   type OvernightAutonomy, type OvernightNight, type OvernightSettings, type OvernightSettingsResponse,
 } from "@/lib/overnight/overnight-client";
 
@@ -89,6 +90,15 @@ export function OvernightSettingsSection() {
   }, [project]);
 
   useEffect(() => { void load(); }, [load]);
+  // A card pressed elsewhere (the Assistant, Telegram) changes the settings: read them again when one waits and the
+  // window comes back.
+  useEffect(() => {
+    if (!data?.pendingCard) return;
+    const again = () => { if (document.visibilityState === "visible") void load(); };
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", again);
+    return () => { window.removeEventListener("focus", again); document.removeEventListener("visibilitychange", again); };
+  }, [data?.pendingCard, load]);
 
   const dirty = useMemo(() => {
     if (!data || !draft) return false;
@@ -109,7 +119,8 @@ export function OvernightSettingsSection() {
       setData(s);
       setDraft(s.settings);
       setConfirmedName(null);
-      toast.success("Overnight settings saved");
+      if (s.pending) toast.info("Not changed yet: press Allow on the card PPM just sent (PPM Assistant or Telegram).");
+      else toast.success("Overnight settings saved");
     } catch (e) {
       toast.error(`Could not save: ${errorText(e)}`);
     } finally {
@@ -150,10 +161,17 @@ export function OvernightSettingsSection() {
         {draft && <AutonomyBadge level={draft.autonomy} />}
         {data?.settings.levelSet && (
           <span className="text-xs text-muted-foreground" data-overnight-level-set="">
-            set by {data.settings.levelSet.by === "user" ? "you" : "an AI chat"} on {new Date(data.settings.levelSet.at).toLocaleString()}
+            set by {levelSetBy(data.settings.levelSet)} on {new Date(data.settings.levelSet.at).toLocaleString()}
           </span>
         )}
       </div>
+
+      {data?.pendingCard && (
+        <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-xs" data-overnight-pending="">
+          <span>A change that lets night chats do more waits for you: press Allow or Keep on its card.</span>
+          <Button size="sm" variant="outline" onClick={() => openAssistant()}>Open card</Button>
+        </div>
+      )}
 
       {loadError && <p className="text-sm text-error">Could not load Overnight settings: {loadError}</p>}
       {!draft && !loadError && <div className="flex justify-center py-8"><Loader2 className="size-5 animate-spin text-muted-foreground" /></div>}

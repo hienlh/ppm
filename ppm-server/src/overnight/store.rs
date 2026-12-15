@@ -83,6 +83,7 @@ pub(crate) fn save_settings(
     actor: Actor,
     confirmed: bool,
     by: &str,
+    via: Option<&str>,
     now: i64,
 ) -> rusqlite::Result<Result<Settings, String>> {
     let old = load_settings(db, project)?;
@@ -90,7 +91,7 @@ pub(crate) fn save_settings(
         Ok(n) => n,
         Err(e) => return Ok(Err(e)),
     };
-    next.level_set = if next.autonomy != old.autonomy { Some(LevelSet { by: by.to_owned(), at: now }) } else { old.level_set.clone() };
+    next.level_set = if next.autonomy != old.autonomy { Some(LevelSet { by: by.to_owned(), at: now, via: via.map(str::to_owned) }) } else { old.level_set.clone() };
     db.execute(
         "INSERT INTO overnight_settings(project,settings,updated_at,updated_by) VALUES(?1,?2,?3,?4)
          ON CONFLICT(project) DO UPDATE SET settings=excluded.settings,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
@@ -404,19 +405,19 @@ mod tests {
         let db = memory_db();
         assert_eq!(load_settings(&db, "nesku").unwrap(), Settings::default());
         let on = Settings { enabled: true, ..Settings::default() };
-        assert!(save_settings(&db, "nesku", on.clone(), Actor::Ai, false, "ai", 1).unwrap().is_err());
-        assert!(save_settings(&db, "nesku", on.clone(), Actor::Person, true, "user", 1).unwrap().is_ok());
+        assert!(save_settings(&db, "nesku", on.clone(), Actor::Ai, false, "ai", None, 1).unwrap().is_err());
+        assert!(save_settings(&db, "nesku", on.clone(), Actor::Person, true, "user", None, 1).unwrap().is_ok());
         let yolo = Settings { autonomy: Autonomy::NoLimits, ..on.clone() };
-        assert!(save_settings(&db, "nesku", yolo.clone(), Actor::Ai, false, "ai", 2).unwrap().is_err());
+        assert!(save_settings(&db, "nesku", yolo.clone(), Actor::Ai, false, "ai", None, 2).unwrap().is_err());
         assert_eq!(load_settings(&db, "nesku").unwrap().autonomy, Autonomy::Off);
         // Without the typed name, not even a request that looks like a person's raises it.
-        assert!(save_settings(&db, "nesku", yolo.clone(), Actor::Person, false, "user", 3).unwrap().unwrap_err().contains("confirm"));
-        assert!(save_settings(&db, "nesku", yolo.clone(), Actor::Person, true, "user", 3).unwrap().is_ok());
+        assert!(save_settings(&db, "nesku", yolo.clone(), Actor::Person, false, "user", None, 3).unwrap().unwrap_err().contains("confirm"));
+        assert!(save_settings(&db, "nesku", yolo.clone(), Actor::Person, true, "user", None, 3).unwrap().is_ok());
         // Who set the level and when is the server's record, whatever the request said.
         let saved = load_settings(&db, "nesku").unwrap();
-        assert_eq!(saved.level_set, Some(LevelSet { by: "user".into(), at: 3 }));
-        let forged = Settings { level_set: Some(LevelSet { by: "ai".into(), at: 99 }), weekly_cap: 10.0, ..saved.clone() };
-        assert_eq!(save_settings(&db, "nesku", forged, Actor::Person, false, "user", 4).unwrap().unwrap().level_set, saved.level_set);
+        assert_eq!(saved.level_set, Some(LevelSet { by: "user".into(), at: 3, via: None }));
+        let forged = Settings { level_set: Some(LevelSet { by: "ai".into(), at: 99, via: None }), weekly_cap: 10.0, ..saved.clone() };
+        assert_eq!(save_settings(&db, "nesku", forged, Actor::Person, false, "user", None, 4).unwrap().unwrap().level_set, saved.level_set);
         assert_eq!(enabled_projects(&db).unwrap().len(), 1);
         // A corrupt row reads as Off.
         db.execute("UPDATE overnight_settings SET settings='not json'", []).unwrap();
@@ -439,7 +440,7 @@ mod tests {
         assert!(move_night(&db, &n.id, &["planning"], "running").unwrap());
         assert!(!move_night(&db, &n.id, &["planning"], "armed").unwrap());
         // The user lowered the level after the night started: the binding follows the lower one.
-        save_settings(&db, "nesku", Settings { enabled: true, autonomy: Autonomy::ManagerDecides, ..Settings::default() }, Actor::Person, true, "u", 2).unwrap().unwrap();
+        save_settings(&db, "nesku", Settings { enabled: true, autonomy: Autonomy::ManagerDecides, ..Settings::default() }, Actor::Person, true, "u", None, 2).unwrap().unwrap();
         let b = binding(&db, "s1").unwrap().unwrap();
         assert_eq!(b.settings.autonomy, Autonomy::ManagerDecides);
         // Raised after it started: the night keeps its own lower level.
