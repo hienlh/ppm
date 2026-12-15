@@ -67,6 +67,15 @@ async fn healthy_pin_without_allowlist_is_unchanged_but_depleted_pin_never_rotat
     }
     assert!(crate::accounts::session_login(s.clone(),"fixture-session".into(),"codex").await.unwrap_err().1.contains("No allowed fallback"));
     {
+        let db=s._db_anchor.lock().unwrap();let mut a=store::account(&db,"codex","work").unwrap().unwrap();a["status"]=json!("active");a["dailyGuardEnabled"]=json!(true);store::update(&db,"codex",&a).unwrap();
+        clear(&db,"work",chrono::Utc::now().timestamp()+1).unwrap();
+    }
+    assert!(crate::accounts::codex_turn_guard(s.clone(),"fixture-session".into()).await.unwrap().is_none(),"old quota cannot block an explicit retry");
+    assert_eq!(crate::accounts::session_login(s.clone(),"fixture-session".into(),"codex").await.unwrap().unwrap().0,"work");
+    {
+        let db=s._db_anchor.lock().unwrap();record(&db,"work","fixture-session","Workspace credits depleted",&json!({}),chrono::Utc::now().timestamp()+2).unwrap();
+    }
+    {
         let db=s._db_anchor.lock().unwrap();
         db.execute("INSERT INTO project_settings(name,extra) VALUES('Nxsys','{\"codexFallbackAccounts\":[\"personal\",\"other\"]}')",[]).unwrap();
         assert!(!codex_fallback::allowed(&db,"Nxsys",&store::account(&db,"codex","personal").unwrap().unwrap()));

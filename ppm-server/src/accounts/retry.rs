@@ -368,13 +368,15 @@ pub(crate) async fn codex_switch(
         return Ok(None);
     };
     api::db(s, move |db| {
-        let a = super::codex_fallback::authorize(db,&thread,&id)?;
-        super::bind(db, &thread, "codex", &id)?;
+        let tx=db.unchecked_transaction()?;
+        let a = super::codex_fallback::authorize(&tx,&thread,&id)?;
+        super::bind(&tx, &thread, "codex", &id)?;
         let home = a["home"]
             .as_str()
             .ok_or_else(|| api::bad("Account login is unavailable."))?
             .to_owned();
         let event = json!({"type":"account_retry","reason":reason,"accountId":id,"accountLabel":a["label"]});
+        tx.commit()?;
         Ok(Some((id, home, event)))
     })
     .await

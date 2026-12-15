@@ -9235,7 +9235,7 @@ impl Turn {
                             }
                             // `done` stays `success`, as the reference's mapper sends it: the error before it is what fails the turn.
                             if let Some(err)=turn_error.take(){self.record_provider_stop(&err,Some("success")).await?;}
-                            else if !stopped { self.clear_provider_stop().await?; self.last_error=None; }
+                            else if !stopped && p["turn"]["status"]=="completed" { self.clear_provider_stop().await?; self.last_error=None; }
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){
                                 let (thread,mut row,account_id)=(canonical.clone(),value.clone(),account.as_ref().map(|(id,_)|id.clone()));

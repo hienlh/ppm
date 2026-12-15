@@ -329,13 +329,14 @@ pub(crate) fn stored(db: &Connection, id: &str) -> rusqlite::Result<Value> {
     Ok(latest(db, id)?.map(|row| to_usage(&row)).unwrap_or_else(|| json!({})))
 }
 
-/// A rolling notification is sparse and bucket scoped. Keep other buckets, never infer recovery from nulls.
+/// A rolling notification is sparse and bucket scoped. A null reason replaces the last reason;
+/// it never clears the separate durable hold. Null credit/window data does not erase known readings.
 fn merge_sparse(old: &mut Value, new: &Value) {
     if let Some(fields)=new.as_object() {
         if !old.is_object() { *old=json!({}); }
         for (key,value) in fields {
             if value.is_object() { merge_sparse(&mut old[key],value); }
-            else if !value.is_null() || old.get(key).is_none() { old[key]=value.clone(); }
+            else if key=="rateLimitReachedType" || !value.is_null() || old.get(key).is_none() { old[key]=value.clone(); }
         }
     }
 }
@@ -370,7 +371,7 @@ mod tests {
         assert_eq!(bucket["credits"]["balance"],"25.5");
         assert_eq!(bucket["primary"]["resetsAt"],1797930786i64);
         assert_eq!(bucket["primary"]["usedPercent"],4);
-        assert_eq!(bucket["rateLimitReachedType"],"workspace_member_credits_depleted");
+        assert!(bucket["rateLimitReachedType"].is_null());
     }
     #[test]
     fn credit_only_and_multi_bucket_readings_survive_storage_without_becoming_five_hour_limits() {

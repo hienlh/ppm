@@ -400,7 +400,12 @@ pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Optio
     .await?;
     Ok(match account {
         Some(account) if codex_credit_hold::active(&account,chrono::Utc::now().timestamp()) => None,
-        Some(account) => codex_accounts::guard_refusal(&s, &account).await,
+        Some(account) => {
+            let quota=codex_accounts::usage_of(&s,&account).await;
+            // Let session_login create the incident and choose only an authorized fallback.
+            if !codex_credit_hold::reading_current(&account,&quota,chrono::Utc::now().timestamp()) || codex_credit_hold::depletion(&quota).is_some() { None }
+            else { codex_accounts::guard_refusal(&s,&account).await }
+        },
         None => None,
     })
 }
@@ -482,7 +487,7 @@ pub(crate) async fn session_login_for(
         // The bound account's own quota check and every guarded or capped account's read run together: one read per
         // account at a time (`usage_of`), so the bound account, when guarded, is read once and both callers share it.
         let record = bound.as_ref().and_then(|id| rows.iter().find(|a| a["id"] == id.as_str()));
-        let (mut bound_usage, blocked) = tokio::join!(
+        let (mut bound_usage, mut blocked) = tokio::join!(
             async {
                 match record {
                     Some(record) => Some(codex_accounts::usage_of(&s, record).await),
@@ -492,7 +497,10 @@ pub(crate) async fn session_login_for(
             codex_accounts::guard_blocked(&s, &usable)
         );
         if let (Some(account),Some(quota))=(record,&bound_usage) {
-            if !codex_credit_hold::reading_current(account,quota,chrono::Utc::now().timestamp()) { bound_usage=None; }
+            if !codex_credit_hold::reading_current(account,quota,chrono::Utc::now().timestamp()) {
+                bound_usage=None;
+                blocked.retain(|b| b.cap.is_some() || account["id"]!=b.id.as_str());
+            }
         }
         // A fresh account/read refusal must follow the same scoped route as a turn notification.
         if let (Some(id),Some(quota))=(&bound,&bound_usage) {

@@ -45,9 +45,11 @@ pub(crate) async fn held_login(s: Server, session: String, current: &str, held: 
     let picked=select(&s,&session,current).await?;
     let Some(id)=picked["id"].as_str().map(str::to_owned) else {return Err(api::bad(super::codex_credit_hold::message(held)))};
     api::db(s,move|db| {
-        let account=authorize(db,&session,&id)?;
+        let tx=db.unchecked_transaction()?;
+        let account=authorize(&tx,&session,&id)?;
         let home=account["home"].as_str().ok_or_else(||api::bad("Account login is unavailable"))?.to_owned();
-        super::bind(db,&session,"codex",&id)?;
+        super::bind(&tx,&session,"codex",&id)?;
+        tx.commit()?;
         Ok(Some((id,home)))
     }).await
 }

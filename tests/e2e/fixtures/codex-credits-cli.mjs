@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 if (process.argv.includes('--version')) { console.log('codex-cli 0.177.4-fixture'); process.exit(0); }
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
-const limit = () => ({ limitId: 'codex', planType: 'business', primary: { usedPercent: 2, windowDurationMins: 10080, resetsAt: Math.floor(Date.now()/1000)+604800 }, secondary: null, credits: { hasCredits: false, unlimited: false, balance: null } });
+const limit = () => ({ limitId: 'codex', planType: 'business', rateLimitReachedType: null, primary: { usedPercent: 2, windowDurationMins: 10080, resetsAt: Math.floor(Date.now()/1000)+604800 }, secondary: null, credits: { hasCredits: false, unlimited: false, balance: null } });
 let thread;
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params = {} } = JSON.parse(line);
