@@ -8814,6 +8814,7 @@ impl Turn {
                             self.record_provider_stop(&message,Some(subtype)).await?;
                         }
                         if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
+                        // `costUsd` is Claude's `total_cost_usd`: the chat's running total, not this turn's. The turn's own figures are `usage`.
                         let mut done=json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]});
                         if f["subtype"]=="success" && (ended_in_error || f["is_error"]==true) {
                             done["resultSubtype"]=json!("error_during_execution");
