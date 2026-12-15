@@ -74,7 +74,7 @@ export function BrowserVoiceRows({ speed }: { speed: number }) {
                     value={current}
                     aria-label={label}
                     onChange={(e) => choose(lang, e.target.value)}
-                    className={`${TEXT_CONTROL_HEIGHT} max-w-[14rem] appearance-none truncate rounded-full border border-border bg-panel py-0 pl-2.5 pr-7 text-[11.5px] font-medium text-text`}
+                    className={`${TEXT_CONTROL_HEIGHT} max-w-[10rem] sm:max-w-[14rem] appearance-none truncate rounded-full border border-border bg-panel py-0 pl-2.5 pr-7 text-[11.5px] font-medium text-text`}
                   >
                     <option value="">{`Best available${best ? ` (${best.name})` : ""}`}</option>
                     {options.map((v) => <option key={v.voiceURI} value={v.voiceURI}>{v.name}</option>)}

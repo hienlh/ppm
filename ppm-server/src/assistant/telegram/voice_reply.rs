@@ -74,9 +74,9 @@ pub(crate) fn deliver(e: &Ready, queue: &SendQueue, backend: &dyn Backend, read_
 
 pub(crate) fn no_voice_note(lang: &str) -> &'static str {
     if lang == "vi" {
-        "🔇 Trả lời bằng giọng nói đang bật, nhưng máy chạy PPM chưa cài giọng đọc nên không có tin nhắn thoại. Cài trong PPM: Settings → Voice → PPM voice on this computer."
+        "🔇 Trả lời bằng giọng nói đang bật, nhưng máy chạy PPM chưa cài giọng đọc nên không có tin nhắn thoại. Cài trong PPM: Settings → Voice Input → PPM voice on this computer."
     } else {
-        "🔇 Voice replies are on, but the PPM voice is not installed on the computer running PPM, so there is no voice note. Install it in PPM: Settings → Voice → PPM voice on this computer."
+        "🔇 Voice replies are on, but the PPM voice is not installed on the computer running PPM, so there is no voice note. Install it in PPM: Settings → Voice Input → PPM voice on this computer."
     }
 }
 
