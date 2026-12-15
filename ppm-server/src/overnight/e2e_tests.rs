@@ -100,6 +100,18 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// A press on one of a card's choices, as PPM's card does it.
+async fn press_card(s: &Server, card: &str, option: &str) -> (u16, Value) {
+    use tower::ServiceExt;
+    let req = axum::http::Request::post(format!("/api/assistant/cards/{card}/choose"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(json!({"optionId": option}).to_string()))
+        .unwrap();
+    let resp = crate::assistant::routes().with_state(s.clone()).oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    (status, serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap_or(Value::Null))
+}
+
 struct Fixture {
     _tmp: tempfile::TempDir,
     s: Server,
@@ -248,10 +260,11 @@ async fn off_waits_for_the_evening_card_then_runs_one_item_to_done() {
     // Nothing starts at the start time while the card waits.
     f.tick("23:30").await;
     assert_eq!(f.night().state, "awaiting");
-    // The user presses Start tonight.
-    let mut db = f.db();
-    let answer = json!({"choice": {"id": "start", "label": "Start tonight"}, "by": "user"});
-    assert!(crate::assistant::card_store::cas(&mut db, card["id"].as_str().unwrap(), "open", "answered", Some(&answer), ms("23:31")).unwrap().ok);
+    // The user presses Start tonight, through the card's own route (the card has no manager chat behind it).
+    assert_eq!(card["okOffered"], true, "the evening card can be pressed: {card}");
+    let (status, body) = press_card(&f.s, card["id"].as_str().unwrap(), night::CARD_START).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["to"], "ppm");
     f.tick("23:31").await;
     assert_eq!(f.night().state, "armed");
     assert_eq!(f.night().approved_by.as_deref(), Some("user"));

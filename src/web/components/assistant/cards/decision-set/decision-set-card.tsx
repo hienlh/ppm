@@ -152,7 +152,7 @@ export function DecisionSetCard({
               )}
             </QuestionOptionTile>
           ))}
-          <DecisionReplyField
+          {card.sessionId && <DecisionReplyField
             // A recording made on one card never carries over to the next tab.
             key={card.id}
             voiceTarget={voiceTarget}
@@ -166,7 +166,7 @@ export function DecisionSetCard({
             onKeyDown={onReplyKeyDown}
             placeholder={tiles.length ? "Other — your own words go to the manager chat as written…" : "Your answer, to the manager chat word for word…"}
             onChange={(next) => onAnswer(asAnswer(next))}
-          />
+          />}
         </div>
         {tiles.length === 0 && (
           <p className="text-xs text-text-subtle">

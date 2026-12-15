@@ -64,7 +64,14 @@ export function cardVersion(card: AssistantCard): string {
  * Whether an answer written on the card has a chat to go to. A card with no manager chat (the handed-off work
  * checker's, in a project that has none) has nowhere to send words, so the set offers Dismiss there and no answer box.
  */
-export const cardHasManager = (card: Pick<AssistantCard, "sessionId">): boolean => !!card.sessionId;
+export const cardHasManager = (card: Pick<AssistantCard, "sessionId" | "payload">): boolean => !!card.sessionId || isOvernightCard(card);
+
+/**
+ * An Overnight card PPM asks itself (ppm/162: the evening card, a level change): no manager chat behind it, but
+ * its choices can be pressed. It takes no words: there is no chat to send them to.
+ */
+export const isOvernightCard = (card: Pick<AssistantCard, "sessionId" | "payload">): boolean =>
+  !card.sessionId && !!card.payload?.overnight && !!card.payload.options?.length;
 
 /**
  * The tiles a card offers. None when the server says the card is not shown whole here

@@ -102,3 +102,31 @@ describe("a decision card with no manager chat", () => {
     expect(q("[data-decision-card] button[title='Open manager chat']")).not.toBeNull();
   });
 });
+
+describe("an Overnight card (ppm/162): no manager chat, but its choices can be pressed", () => {
+  const overnight = (over: Partial<Card> = {}): Card => handedOff({
+    id: "00000162-2222-2222-2222-222222222222", projectName: "demo", title: "Overnight: allow No limits for demo?",
+    body: "Nothing changes until you press Allow here.",
+    payload: { detected: true, overnight: { project: "demo" }, options: [{ id: "allow", label: "Allow" }, { id: "keep", label: "Keep the current settings" }] },
+    okOffered: true, ...over,
+  });
+
+  it("is pressable though it names no chat", () => {
+    expect(cardHasManager(overnight())).toBe(true);
+    expect(cardHasManager(overnight({ payload: { detected: true, overnight: { project: "demo" } } }))).toBe(false);
+  });
+
+  it("offers its choices and no answer box, and a press goes to the card's choose route", async () => {
+    openList = [overnight()];
+    view = await mount(createElement(DecisionSet));
+    await settle();
+    expect(q("[data-decision-card] textarea")).toBeNull();
+    expect(q("[data-decision-no-manager]")).toBeNull();
+    expect(q("[data-decision-card] button[title='Open manager chat']")).toBeNull();
+    const tiles = [...view!.container.querySelectorAll("[data-decision-card] [role='group'] [role='button']")];
+    expect(tiles.map((b) => b.textContent)).toEqual([expect.stringContaining("Allow"), expect.stringContaining("Keep the current settings")]);
+    await click(tiles[0] as HTMLElement);
+    await click(q("[data-decision-send-one]") as HTMLButtonElement);
+    expect(posts).toEqual(["/api/assistant/cards/00000162-2222-2222-2222-222222222222/choose"]);
+  });
+});
