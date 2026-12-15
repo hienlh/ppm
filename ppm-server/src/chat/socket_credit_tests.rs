@@ -5,6 +5,7 @@ async fn successful_codex_turn_clears_persisted_stop_and_replay_state() {
     let temp=tempfile::tempdir().unwrap();
     let server=crate::test_server(temp.path().to_path_buf());
     let sid="00000000-0000-4000-8000-000000000322";
+    server._db_anchor.lock().unwrap().execute("INSERT INTO chat_sessions(id,title,created) VALUES(?1,'fixture','now')",[sid]).unwrap();
     let state=Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"idle","turnStop":null})));
     let (events,mut received)=broadcast::channel(32);
     let turn=Turn {

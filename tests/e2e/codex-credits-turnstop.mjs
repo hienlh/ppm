@@ -55,7 +55,7 @@ try {
   events.length = 0;
   ws.send(JSON.stringify({ type: 'message', content: 'Fixture recovery.', model: 'fixture' }));
   await until('success clears persisted stop', () => !rig.db.prepare('SELECT stop FROM chat_turn_stops WHERE id=?').get(session), 30000);
-  assert.ok(events.some(e => e.type === 'turn_stop' && e.turnStop === null || e.type === 'turn_stop' && e.stop === null), 'live clear event');
+  await until('live clear event', () => events.some(e => e.type === 'turn_stop' && e.stop === null));
   await page.reload();
   await page.waitForTimeout(1000);
   assert.equal(await page.getByText(/Stopped:/).count(), 0, 'reconnect has no stale stop');
