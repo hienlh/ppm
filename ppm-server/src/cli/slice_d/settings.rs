@@ -451,6 +451,7 @@ const AI_TOP_FIELDS: &[(&str, ConfigValueType)] = &[
     ("idle_cli_release_minutes", ConfigValueType::Number),
     ("chat_memory_max_gb", ConfigValueType::Number),
     ("heavy_jobs_max", ConfigValueType::Number),
+    ("heavy_gate_enabled", ConfigValueType::Boolean),
 ];
 
 const AI_PROVIDER_FIELDS: &[(&str, ConfigValueType)] = &[

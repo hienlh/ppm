@@ -691,11 +691,14 @@ pub struct ProcLine {
 /// What the gate weighs a heavy command against (ppm-rs only: `ai.heavy_jobs_max`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GateLimits {
+    /// `ai.heavy_gate_enabled`: off = a heavy command never waits for other heavy jobs (only the low-memory hold applies).
+    pub enabled: bool,
     /// Under this much free memory (GB) a heavy command is refused (`ai.memory_block_free_gb`).
     pub block_gb: f64,
     /// Under this much free memory (GB) heavy jobs run one at a time (`ai.memory_warn_free_gb`).
     pub warn_gb: f64,
-    /// Most heavy jobs at once while memory is at or above `warn_gb` (`ai.heavy_jobs_max`); 1 = one at a time.
+    /// Most heavy jobs at once while memory is at or above `warn_gb` (`ai.heavy_jobs_max`); 1 = one at a time,
+    /// 0 = no limit.
     pub max_jobs: usize,
 }
 
@@ -721,9 +724,10 @@ fn fmt_gb1(mb: i64) -> String {
 
 /// Pure gate decision (`decideHeavyGate`, with ppm-rs's `ai.heavy_jobs_max`).
 ///
+/// With the queue off (`limits.enabled` false) only the low-memory hold applies. With it on:
 /// `running` holds one entry per running heavy *job* (see [`filter_running_heavy_processes`]) and `leases` the
 /// commands allowed in the last `LEASE_MS` whose processes may not show yet; each counts as one job. A job may start
-/// while `running + leases` is under `max_jobs`, but only with free memory at or above the warn threshold: under it
+/// while `running + leases` is under `max_jobs` (0 = no limit), but only with free memory at or above the warn threshold: under it
 /// (or with the free figure unknown) the old rule holds and a job starts only when nothing else runs.
 pub fn decide_heavy_gate(
     command: &str,
@@ -749,9 +753,16 @@ pub fn decide_heavy_gate(
             ));
         }
     }
-    let max_jobs = limits.max_jobs.max(1);
+    if !limits.enabled {
+        return GateVerdict::Allow;
+    }
+    let max_jobs = limits.max_jobs;
     let roomy = free_mb.is_some_and(|mb| !below_free_gb(mb, limits.warn_gb));
-    let allowed = if roomy { max_jobs } else { 1 };
+    let allowed = match (roomy, max_jobs) {
+        (false, _) => 1,
+        (true, 0) => usize::MAX,
+        (true, n) => n,
+    };
     let jobs = running.len() + leases;
     if jobs < allowed {
         return GateVerdict::Allow;
@@ -965,19 +976,31 @@ impl HeavyCommandGate {
                 let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))
                     .unwrap_or(Value::Null);
                 let g = memory_guard_settings(&ai);
-                Ok(GateLimits { block_gb: g.block_free_gb, warn_gb: g.warn_free_gb, max_jobs: g.heavy_jobs_max })
+                Ok(GateLimits {
+                    enabled: g.heavy_gate_enabled,
+                    block_gb: g.block_free_gb,
+                    warn_gb: g.warn_free_gb,
+                    max_jobs: g.heavy_jobs_max,
+                })
             })
             .await
             .unwrap_or(GateLimits {
+                enabled: super::config::DEFAULT_HEAVY_GATE_ENABLED,
                 block_gb: super::config::DEFAULT_MEMORY_BLOCK_FREE_GB,
                 warn_gb: super::config::DEFAULT_MEMORY_WARN_FREE_GB,
                 max_jobs: super::config::DEFAULT_HEAVY_JOBS_MAX,
             });
 
             let own_pid = std::process::id();
+            let enabled = limits.enabled;
             let (free_mb, running) = tokio::task::spawn_blocking(move || {
                 let free_mb = read_system_commit().map(|c| c.free_mb);
-                let running = filter_running_heavy_processes(list_command_lines(), own_pid);
+                // With the queue off nobody is counted, so the process list is not read at all.
+                let running = if enabled {
+                    filter_running_heavy_processes(list_command_lines(), own_pid)
+                } else {
+                    Vec::new()
+                };
                 (free_mb, running)
             })
             .await
@@ -985,6 +1008,14 @@ impl HeavyCommandGate {
 
             if *cancel.borrow() {
                 return None;
+            }
+
+            if !enabled {
+                let v = decide_heavy_gate(command, free_mb, limits, &[], 0, 0);
+                return match v {
+                    GateVerdict::Deny(reason) => Some(reason),
+                    _ => None,
+                };
             }
 
             let verdict = {
@@ -1193,7 +1224,7 @@ mod tests {
     const GB: i64 = 1024;
 
     fn limits(max_jobs: usize) -> GateLimits {
-        GateLimits { block_gb: 10.0, warn_gb: 15.0, max_jobs }
+        GateLimits { enabled: true, block_gb: 10.0, warn_gb: 15.0, max_jobs }
     }
 
     fn job(pid: u32, cmdline: &str) -> ProcLine {
@@ -1223,7 +1254,7 @@ mod tests {
             other => panic!("expected deny, got {other:?}"),
         }
         // block_gb = 0 disables low-memory refusal
-        let no_block = GateLimits { block_gb: 0.0, warn_gb: 15.0, max_jobs: 3 };
+        let no_block = GateLimits { enabled: true, block_gb: 0.0, warn_gb: 15.0, max_jobs: 3 };
         assert_eq!(decide_heavy_gate("npx jest", Some(500), no_block, &[], 0, 0), GateVerdict::Allow);
         // An active heavy job with one slot (the old rule) -> wait, then deny after HEAVY_QUEUE_WAIT_MS
         let running = vec![ProcLine { pid: 123, ppid: 1, cmdline: "bun test".into() }];
@@ -1280,7 +1311,7 @@ mod tests {
             GateVerdict::Wait(_)
         ));
         // warn threshold 0 (off) never narrows the limit
-        let warn_off = GateLimits { block_gb: 0.0, warn_gb: 0.0, max_jobs: 3 };
+        let warn_off = GateLimits { enabled: true, block_gb: 0.0, warn_gb: 0.0, max_jobs: 3 };
         assert_eq!(decide_heavy_gate("npx jest", Some(2 * GB), warn_off, &jobs(2), 0, 0), GateVerdict::Allow);
     }
 
@@ -1317,9 +1348,32 @@ mod tests {
             assert!(matches!(verdict(free, 1, &jobs(1), 0, 0), GateVerdict::Wait(_)));
             assert!(matches!(verdict(free, 1, &[], 1, 0), GateVerdict::Wait(_)));
         }
-        // a limit of 0 (never stored, but never "no jobs allowed") behaves as 1
-        assert_eq!(verdict(20, 0, &[], 0, 0), GateVerdict::Allow);
-        assert!(matches!(verdict(20, 0, &jobs(1), 0, 0), GateVerdict::Wait(_)));
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_no_limit_while_memory_is_plentiful() {
+        assert_eq!(verdict(20, 0, &jobs(8), 4, 0), GateVerdict::Allow);
+        assert_eq!(verdict(15, 0, &jobs(20), 0, 0), GateVerdict::Allow);
+        // under the warn threshold the one-at-a-time rule still holds, and under the block threshold the hold
+        assert!(matches!(verdict(14, 0, &jobs(1), 0, 0), GateVerdict::Wait(_)));
+        assert!(matches!(verdict(9, 0, &[], 0, 0), GateVerdict::Deny(r) if r.contains("memory_wait")));
+    }
+
+    #[test]
+    fn with_the_queue_off_a_heavy_job_never_waits_but_the_memory_hold_stays() {
+        let off = GateLimits { enabled: false, block_gb: 10.0, warn_gb: 15.0, max_jobs: 1 };
+        let heavy = |free_gb: i64, running: &[ProcLine], leases: usize| {
+            decide_heavy_gate("npx jest", Some(free_gb * GB), off, running, leases, 0)
+        };
+        assert_eq!(heavy(20, &jobs(5), 3), GateVerdict::Allow);
+        assert_eq!(heavy(12, &jobs(1), 1), GateVerdict::Allow); // under warn, still no queue
+        assert!(matches!(heavy(9, &[], 0), GateVerdict::Deny(r) if r.contains("memory_wait")));
+        // block threshold 0 turns the hold off too: nothing is ever refused
+        let all_off = GateLimits { block_gb: 0.0, ..off };
+        assert_eq!(decide_heavy_gate("npx jest", Some(GB), all_off, &jobs(5), 3, 0), GateVerdict::Allow);
+        assert_eq!(decide_heavy_gate("npx jest", None, all_off, &jobs(5), 3, 0), GateVerdict::Allow);
+        // a light command is never held, queue on or off
+        assert_eq!(decide_heavy_gate("git status", Some(GB), off, &[], 0, 0), GateVerdict::Allow);
     }
 
     fn proc(pid: u32, ppid: u32, cmdline: &str) -> ProcLine {

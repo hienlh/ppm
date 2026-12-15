@@ -5,10 +5,12 @@ use serde_json::Value;
 pub const DEFAULT_MEMORY_WARN_FREE_GB: f64 = 15.0;
 pub const DEFAULT_MEMORY_BLOCK_FREE_GB: f64 = 10.0;
 pub const DEFAULT_IDLE_CLI_RELEASE_MINUTES: u64 = 10;
-/// Heavy jobs (test runs, type checks, builds, e2e) that may run at once while memory is plentiful; 1 = one at a
-/// time (ppm-rs only, `ai.heavy_jobs_max`).
+/// Whether heavy commands queue behind each other at all (ppm-rs only, `ai.heavy_gate_enabled`). Off by default:
+/// with it off a heavy command never waits for another one; only the low-memory hold still applies.
+pub const DEFAULT_HEAVY_GATE_ENABLED: bool = false;
+/// With the queue on: heavy jobs (test runs, type checks, builds, e2e) that may run at once while memory is
+/// plentiful; 1 = one at a time, 0 = no limit (ppm-rs only, `ai.heavy_jobs_max`).
 pub const DEFAULT_HEAVY_JOBS_MAX: usize = 3;
-pub const MIN_HEAVY_JOBS_MAX: usize = 1;
 pub const MAX_HEAVY_JOBS_MAX: usize = 8;
 pub const MAX_MEMORY_FREE_GB: f64 = 512.0;
 pub const MAX_IDLE_CLI_RELEASE_MINUTES: u64 = 7 * 24 * 60;
@@ -25,6 +27,7 @@ pub struct MemoryGuardSettings {
     pub warn_free_gb: f64,
     pub block_free_gb: f64,
     pub idle_cli_release_minutes: u64,
+    pub heavy_gate_enabled: bool,
     pub heavy_jobs_max: usize,
 }
 
@@ -34,6 +37,7 @@ impl Default for MemoryGuardSettings {
             warn_free_gb: DEFAULT_MEMORY_WARN_FREE_GB,
             block_free_gb: DEFAULT_MEMORY_BLOCK_FREE_GB,
             idle_cli_release_minutes: DEFAULT_IDLE_CLI_RELEASE_MINUTES,
+            heavy_gate_enabled: DEFAULT_HEAVY_GATE_ENABLED,
             heavy_jobs_max: DEFAULT_HEAVY_JOBS_MAX,
         }
     }
@@ -57,12 +61,12 @@ pub fn is_valid_idle_cli_release_minutes(v: &Value) -> bool {
     })
 }
 
-/// Whole number of heavy jobs from `MIN_HEAVY_JOBS_MAX` to `MAX_HEAVY_JOBS_MAX`.
+/// Whole number of heavy jobs from 0 (no limit) to `MAX_HEAVY_JOBS_MAX`.
 pub fn valid_heavy_jobs_max(v: &Value) -> Option<usize> {
     let n = v.as_f64()?;
     (n.is_finite()
         && n.fract() == 0.0
-        && (MIN_HEAVY_JOBS_MAX as f64..=MAX_HEAVY_JOBS_MAX as f64).contains(&n))
+        && (0.0..=MAX_HEAVY_JOBS_MAX as f64).contains(&n))
     .then_some(n as usize)
 }
 
@@ -88,10 +92,15 @@ pub fn memory_guard_settings(ai: &Value) -> MemoryGuardSettings {
         .get("heavy_jobs_max")
         .and_then(valid_heavy_jobs_max)
         .unwrap_or(DEFAULT_HEAVY_JOBS_MAX);
+    let heavy_gate_enabled = ai
+        .get("heavy_gate_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(DEFAULT_HEAVY_GATE_ENABLED);
     MemoryGuardSettings {
         warn_free_gb,
         block_free_gb,
         idle_cli_release_minutes,
+        heavy_gate_enabled,
         heavy_jobs_max,
     }
 }
@@ -163,9 +172,14 @@ mod tests {
         assert_eq!(memory_guard_settings(&json!({})).heavy_jobs_max, 3);
         assert_eq!(memory_guard_settings(&json!({"heavy_jobs_max": 1})).heavy_jobs_max, 1);
         assert_eq!(memory_guard_settings(&json!({"heavy_jobs_max": 8})).heavy_jobs_max, 8);
-        for bad in [json!(0), json!(9), json!(2.5), json!(-1), json!("3"), json!(null)] {
+        assert_eq!(memory_guard_settings(&json!({"heavy_jobs_max": 0})).heavy_jobs_max, 0);
+        for bad in [json!(9), json!(2.5), json!(-1), json!("3"), json!(null)] {
             assert_eq!(memory_guard_settings(&json!({ "heavy_jobs_max": bad })).heavy_jobs_max, 3);
         }
+        // the queue is off unless switched on
+        assert!(!memory_guard_settings(&json!({})).heavy_gate_enabled);
+        assert!(!memory_guard_settings(&json!({"heavy_gate_enabled": "yes"})).heavy_gate_enabled);
+        assert!(memory_guard_settings(&json!({"heavy_gate_enabled": true})).heavy_gate_enabled);
 
         let from_str = memory_guard_from_raw(Some(&json!(r#"{"memory_warn_free_gb":20}"#)));
         assert_eq!(from_str.warn_free_gb, 20.0);

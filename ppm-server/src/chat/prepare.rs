@@ -421,7 +421,7 @@ fn apply_changes(
                     ));
                 }
             }
-            "share_provider_context" | "tab_tools" | "hide_builtin_cron" | "resume_recovery" => {
+            "share_provider_context" | "tab_tools" | "hide_builtin_cron" | "resume_recovery" | "heavy_gate_enabled" => {
                 if !item.is_boolean() {
                     return Err(api::bad(format!("{key} must be a boolean")));
                 }
@@ -447,7 +447,7 @@ fn apply_changes(
             }
             "heavy_jobs_max" => {
                 if crate::memory_guard::config::valid_heavy_jobs_max(&item).is_none() {
-                    return Err(api::bad("heavy_jobs_max must be a whole number from 1 to 8, 1 for one at a time"));
+                    return Err(api::bad("heavy_jobs_max must be a whole number from 0 to 8, 0 for no limit, 1 for one at a time"));
                 }
             }
             "memory_warn_free_gb" | "memory_block_free_gb" => {
