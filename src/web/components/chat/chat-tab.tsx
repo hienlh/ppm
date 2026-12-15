@@ -59,6 +59,7 @@ import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";
 import { useEscapeStopsTurn } from "@/lib/chat-escape-stop";
+import { UsageLimitBanner } from "./usage-limit-banner";
 import { QueuedMessagesStack } from "./queued-messages-stack";
 import { QueuedEditBanner } from "./queued-edit-banner";
 import { QUEUED_EDIT_BLOCKED, queuedEditBlocked } from "@/lib/queued-edit-draft";
@@ -689,6 +690,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     saveDraft(current.observed ? current.text : draft?.content ?? current.text, current.attachments ?? draft?.attachments, draftBlocks());
   }, [queuedEdit.link, draft, saveDraft, draftBlocks]);
   const chatRootRef = useRef<HTMLDivElement>(null);
+  const [openUsageSignal, setOpenUsageSignal] = useState(0);
   useEscapeStopsTurn(chatRootRef, isStreaming, cancelStreaming);
   sendPermissionModeRef.current = sendPermissionMode;
   // Servers a call of this chat was refused for: its sign-in bar names them even when hidden there.
@@ -1860,6 +1862,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             pickedAccountLabel={servingAccount?.label ?? (claimMatchesProvider ? pickedAccountLabel : null)}
             pickedAccountId={servingAccount?.id ?? (claimMatchesProvider ? pickedAccountId ?? null : null)}
             onSelectAccount={!preparation.pending && !firstSendPending ? handleSelectAccount : undefined}
+            openUsageSignal={openUsageSignal}
             onSelectSession={handleSelectSession}
             historyFilter={historyFilter}
             isConnected={isConnected}
@@ -1944,6 +1947,16 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             keeps the box out of the layout unless a host's override hides it. */}
         <div className={composerOverride ? "hidden" : "contents"}>
           <MessageInput
+            topBanner={(
+              <UsageLimitBanner
+                usageInfo={usageInfo}
+                providerId={providerId}
+                model={shownModel}
+                pickedAccountId={servingAccount?.id ?? (claimMatchesProvider ? pickedAccountId ?? null : null)}
+                onViewUsage={() => setOpenUsageSignal((n) => n + 1)}
+                onSwitchAccount={!preparation.pending && !firstSendPending ? handleSelectAccount : undefined}
+              />
+            )}
             draftReady={!draftLoading}
             configurationPending={preparation.pending}
             tabId={tabId}
