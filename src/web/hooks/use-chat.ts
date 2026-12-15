@@ -1,6 +1,8 @@
 import { useState, useCallback, useRef, useEffect, useMemo, startTransition } from "react";
-import { autoListenReady, noteMessageSent } from "@/lib/voice-reply-client";
-import { primeVoiceReplyAudio } from "@/lib/voice-reply-store";
+import { autoListenReady, browserAutoListenDue, noteMessageSent, voiceReplySettingsNow } from "@/lib/voice-reply-client";
+import { answerId, playBrowserSpeech, primeVoiceReplyAudio } from "@/lib/voice-reply-store";
+import { splitVoiceMessage } from "../../shared/voice-message";
+import { voiceReplyKeyForText } from "../../shared/voice-reply-events";
 import type { LiveBackgroundTask } from "../../shared/background-tasks";
 import { newWorktreeName, type SessionWorktree } from "../../shared/session-worktree";
 import { ChatAttemptLifecycle, type ChatAttemptEvent } from "@/lib/chat-attempt-lifecycle";
@@ -276,6 +278,25 @@ function isSessionTabActive(sid: string): boolean {
   return false;
 }
 
+/**
+ * The text of the turn that just ended, as the chat's Listen and Copy take it: the visible text of
+ * every assistant message since the last user message, the one still streaming taken from what
+ * the stream collected.
+ */
+function turnAnswerText(messages: readonly ChatMessage[], finalContent: string, finalEvents: readonly ChatEvent[]): string {
+  const textOf = (m: ChatMessage) => (m.events?.length ? m.events.filter((e) => e.type === "text").map((e) => (e as { content: string }).content).join("") : m.content);
+  const parts: string[] = [];
+  let i = messages.length - 1;
+  const streamed = finalEvents.filter((e) => e.type === "text").map((e) => (e as { content: string }).content).join("") || finalContent;
+  if (i >= 0 && messages[i]!.role === "assistant") { parts.unshift(streamed || textOf(messages[i]!)); i--; }
+  else if (streamed) parts.unshift(streamed);
+  for (; i >= 0 && messages[i]!.role === "assistant"; i--) {
+    const t = textOf(messages[i]!);
+    if (t) parts.unshift(t);
+  }
+  return parts.filter(Boolean).join("\n\n");
+}
+
 export function useChat(
   sessionId: string | null,
   providerId = "claude",
@@ -460,6 +481,8 @@ export function useChat(
   // session's messages when sessionId changes, without adding `messages` to
   // effect deps).
   const messagesRef = useRef<ChatMessage[]>([]);
+  /** Stop was pressed in this tab during the turn: Auto-listen does not read a stopped answer. */
+  const userStoppedRef = useRef(false);
   messagesRef.current = messages;
   const projectNameRef = useRef(projectName);
   projectNameRef.current = projectName;
@@ -1090,6 +1113,17 @@ export function useChat(
         turnFinalizedRef.current = !!finalContent || finalEvents.length > 0;
         const doneUuid = ev.lastMessageUuid as string | undefined;
         const doneUsage = ev.usage;
+        // Auto-listen with the browser's voice: this tab's own turn, ended as it should. The answer is
+        // the whole turn's text, as Listen and Copy take it, so its button shows Stop and Pause.
+        const doneSession = sessionIdRef.current;
+        const resultOk = !ev.resultSubtype || ev.resultSubtype === "success";
+        if (doneSession && !isReplayingRef.current && resultOk && !userStoppedRef.current && browserAutoListenDue(doneSession)) {
+          const answer = turnAnswerText(messagesRef.current, finalContent, finalEvents);
+          if (answer.trim()) {
+            void playBrowserSpeech(answerId(doneSession, voiceReplyKeyForText(answer)), answer, voiceReplySettingsNow()?.speed ?? 1)
+              .catch(() => { /* nothing readable, or no voice: the answer is on screen */ });
+          }
+        }
         setMessages((prev) => {
           const last = prev[prev.length - 1];
           if (last?.role === "assistant") {
@@ -1960,7 +1994,8 @@ export function useChat(
 
       // With Auto-listen, the reply to a message sent from this tab plays here by itself. The send is
       // a tap; the reply comes 5-20 s later, so the audio is unlocked now, while the tap still counts.
-      if (sessionIdRef.current) noteMessageSent(sessionIdRef.current);
+      userStoppedRef.current = false;
+      if (sessionIdRef.current) noteMessageSent(sessionIdRef.current, { voice: !!splitVoiceMessage(content).voice });
       if (autoListenReady()) primeVoiceReplyAudio();
       send(JSON.stringify({
         type: "message",
@@ -2068,6 +2103,7 @@ export function useChat(
   }, [send]);
 
   const cancelStreaming = useCallback(() => {
+    userStoppedRef.current = true;
     attemptRef.current?.fail();
     if (phaseRef.current === "idle") return;
     send(JSON.stringify({ type: "cancel" }));

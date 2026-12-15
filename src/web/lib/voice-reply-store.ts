@@ -9,7 +9,10 @@
  *   (again after a failed read), and kept current from `voice-reply:ready` on `/ws/global`.
  * - A reply being read plays as it is made (`voice-reply-stream-player.ts`): the first sentence
  *   starts while the rest is still being read on the host. A stored one plays from its file.
- * - One thing plays at a time; Listen on another answer stops the first.
+ * - Or read by the browser's own voice (`browser-voice.ts`), the default (`voice_reply.engine`): no
+ *   file, no stream, sentence by sentence on the device.
+ * - One thing plays at a time; Listen on another answer stops the first. Anything playing can be
+ *   paused and resumed (a reply still being made keeps being made while its playback waits).
  * - An Auto-listen reply for a message this tab just sent starts by itself when it starts being read
  *   (`voice-reply:started`); if the browser will not make sound without a tap, its button says
  *   "Tap to listen" instead of staying silent.
@@ -20,7 +23,13 @@ import {
 } from "../../shared/voice-reply-events";
 import { getAuthToken } from "./api-client";
 import { fetchVoiceReplies, noteAutoListenOn, takeAutoplay } from "./voice-reply-client";
-import { StreamPlayback, primeStreamAudio, streamAudioAllowed } from "./voice-reply-stream-player";
+import {
+  StreamPlayback, primeStreamAudio, resumeStreamAudio, streamAudioAllowed, suspendStreamAudio,
+} from "./voice-reply-stream-player";
+import {
+  answerLanguage, browserSpeechSupported, loadVoices, pickVoice, pickedVoiceURI, primeBrowserSpeech, speakSentences,
+  spokenSentences, type SpeechHandle,
+} from "./browser-voice";
 
 type Listener = () => void;
 
@@ -43,14 +52,20 @@ export interface Playback {
   making: ReadonlySet<string>;
   /** An answer whose reply the browser would not start by itself: its button asks for a tap. */
   blocked: string | null;
+  /** The answer `playing` names is paused (a browser reading or a stored file). */
+  paused: boolean;
+  /** Whether what plays now can be paused: not before its first sound. */
+  pausable: boolean;
 }
-let playback: Playback = { playing: null, making: new Set(), blocked: null };
+let playback: Playback = { playing: null, making: new Set(), blocked: null, paused: false, pausable: false };
 /** Which call set each answer's "Preparing…": an older call ending must not clear a newer one's. */
 const makingOwner = new Map<string, object>();
 
 /** What plays now: a stored file, or a reply as it is read. */
 let fileAudio: HTMLAudioElement | null = null;
 let live: { playback: StreamPlayback; abort: AbortController } | null = null;
+/** A reading by the browser's own voice. */
+let spoken: SpeechHandle | null = null;
 /** Bumped by every press: a reply that becomes ready plays only if no later press came. */
 let pressSeq = 0;
 
@@ -174,6 +189,7 @@ export const isLatestPress = (seq: number): boolean => seq === pressSeq;
  * 5-20 s later, long after any tap. Never while a reply plays.
  */
 export function primeVoiceReplyAudio(): void {
+  if (!playback.playing) primeBrowserSpeech();
   primeStreamAudio();
   if (typeof Audio === "undefined" || playback.playing) return;
   fileAudio ??= new Audio();
@@ -185,7 +201,55 @@ export function primeVoiceReplyAudio(): void {
 export function stopVoiceReply(): void {
   fileAudio?.pause();
   if (live) { live.abort.abort(); live.playback.stop(); live = null; }
-  if (playback.playing) setPlayback({ playing: null });
+  if (spoken) { const s = spoken; spoken = null; s.stop(); }
+  // A paused stream left the page's clock stopped; the next reply needs it running.
+  if (playback.paused) resumeStreamAudio();
+  if (playback.playing) setPlayback({ playing: null, paused: false, pausable: false });
+}
+
+/** Pauses what plays, where it can be paused. */
+export function pauseVoiceReply(): void {
+  if (!playback.playing || playback.paused || !playback.pausable) return;
+  if (spoken) spoken.pause();
+  else if (live) suspendStreamAudio();
+  else fileAudio?.pause();
+  setPlayback({ paused: true });
+}
+
+/** Goes on from where it was paused: a browser reading from the sentence it was on. */
+export function resumeVoiceReply(): void {
+  if (!playback.playing || !playback.paused) return;
+  setPlayback({ paused: false });
+  if (spoken) spoken.resume();
+  else if (live) resumeStreamAudio();
+  else void fileAudio?.play().catch(() => setPlayback({ playing: null, paused: false, pausable: false }));
+}
+
+/**
+ * Reads `text` (an answer as the chat shows it) with the browser's own voice: the best voice the
+ * device has for the answer's language, or the one Settings picked for it. `rate` is the voice
+ * reply speed. Throws when there is nothing to read or no browser voice at all.
+ */
+export async function playBrowserSpeech(id: string, text: string, rate: number, onError?: (message: string) => void): Promise<void> {
+  if (!browserSpeechSupported()) throw new Error("This browser cannot read aloud");
+  const sentences = spokenSentences(text);
+  if (!sentences.length) throw new Error("There is nothing in this answer the voice can read");
+  stopVoiceReply();
+  const lang = answerLanguage(sentences.join(" "));
+  const voice = pickVoice(await loadVoices(), lang, navigator.language, pickedVoiceURI(lang));
+  // A later press (or Stop) while the voices loaded wins.
+  if (playback.playing && playback.playing !== id) return;
+  const handle = speakSentences(sentences, {
+    voice, lang, rate,
+    onDone: () => {
+      if (spoken !== handle) return;
+      spoken = null;
+      if (playback.playing === id) setPlayback({ playing: null, paused: false, pausable: false });
+    },
+    onError: (e) => { if (e === "not-allowed") setPlayback({ blocked: id }); else onError?.(e); },
+  });
+  spoken = handle;
+  setPlayback({ playing: id, paused: false, pausable: true, blocked: playback.blocked === id ? null : playback.blocked });
 }
 
 /** Plays a stored reply (`url`: a blob URL of its file). A play another one interrupted is not an error. */
@@ -193,11 +257,11 @@ export async function playVoiceReplyFile(id: string, url: string): Promise<void>
   stopVoiceReply();
   fileAudio ??= new Audio();
   const a = fileAudio;
-  const done = () => { if (playback.playing === id) setPlayback({ playing: null }); };
+  const done = () => { if (playback.playing === id) setPlayback({ playing: null, paused: false, pausable: false }); };
   a.onended = done;
   a.onerror = done;
   a.src = url;
-  setPlayback({ playing: id, blocked: playback.blocked === id ? null : playback.blocked });
+  setPlayback({ playing: id, paused: false, pausable: true, blocked: playback.blocked === id ? null : playback.blocked });
   try {
     await a.play();
   } catch (e) {
@@ -228,7 +292,7 @@ export function playStream(id: string, sessionId: string, streamId: string, onEr
   const abort = new AbortController();
   const player = new StreamPlayback(() => {
     if (live?.playback === player) live = null;
-    if (playback.playing === id) setPlayback({ playing: null });
+    if (playback.playing === id) setPlayback({ playing: null, paused: false, pausable: false });
   });
   live = { playback: player, abort };
   let started = false;
@@ -254,7 +318,7 @@ export function playStream(id: string, sessionId: string, streamId: string, onEr
           if (player.push(fromBase64(line.pcm), line.sr) && !started) {
             started = true;
             setMaking(id, owner, false);
-            setPlayback({ playing: id, blocked: playback.blocked === id ? null : playback.blocked });
+            setPlayback({ playing: id, paused: false, pausable: true, blocked: playback.blocked === id ? null : playback.blocked });
           }
         } else if ("done" in line) {
           addVoiceReplies(sessionId, line.keys, line.done);
@@ -290,9 +354,10 @@ export function _resetVoiceReplyStore(): void {
   fetched.clear();
   streams.clear();
   makingOwner.clear();
-  playback = { playing: null, making: new Set(), blocked: null };
+  playback = { playing: null, making: new Set(), blocked: null, paused: false, pausable: false };
   fileAudio = null;
   live = null;
+  spoken = null;
   pressSeq = 0;
   changed();
 }

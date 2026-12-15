@@ -1,25 +1,27 @@
 /**
  * Listen, after Reply under an answer, with its label like the bar's other buttons: reads that
- * answer aloud on the host and plays it. The first press asks for the reply ("Preparing…") and plays
- * its first sentence as soon as that is read, while the rest is still being made ("Stop"); pressing
- * again stops it. One reply plays at a time on the page. A reply Auto-listen reads for a message this
- * tab sent starts by itself (`voice-reply-store.ts`); if the browser will not make sound without a
- * tap, the button says "Tap to listen".
+ * answer aloud. With the browser's own voice (the default, `listenMode`) the whole answer is read
+ * on this device, sentence by sentence, at once. With the PPM voice on the host, the first press
+ * asks for the reply ("Preparing…") and plays its first sentence as soon as that is read, while the
+ * rest is still being made. While it plays: Pause / Resume beside the button, and the button itself
+ * stops it. One reply plays at a time on the page. A reply Auto-listen reads for a message this tab
+ * sent starts by itself (`voice-reply-store.ts`); if the browser will not make sound without a tap,
+ * the button says "Tap to listen".
  *
- * Drawn only where the speech engine is installed. The written answer stays the whole answer; the
- * spoken one is a summary to listen to.
+ * Drawn wherever something can read aloud. The written answer stays as it is.
  */
 import { useMemo } from "react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import { Loader2, Square, Volume2 } from "@/lib/icons";
+import { Loader2, Pause, Play, Square, Volume2 } from "@/lib/icons";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { loadUploadedAudioUrl } from "@/lib/voice-upload-audio";
-import { speakAnswer } from "@/lib/voice-reply-client";
+import { speakAnswer, voiceReplySettingsNow } from "@/lib/voice-reply-client";
 import {
-  addVoiceReplies, answerId, beginPress, isLatestPress, playStream, playVoiceReplyFile, stopVoiceReply, streamFor,
+  addVoiceReplies, answerId, beginPress, isLatestPress, pauseVoiceReply, playBrowserSpeech, playStream, playVoiceReplyFile,
+  resumeVoiceReply, stopVoiceReply, streamFor,
 } from "@/lib/voice-reply-store";
-import { usePlayback, useVoiceEngineInstalled, useVoiceReplyEntry } from "@/hooks/use-voice-replies";
+import { useListenMode, usePlayback, useVoiceReplyEntry } from "@/hooks/use-voice-replies";
 import { decodeMessageBlocks } from "../../../shared/chat-message-blocks";
 import { isStoredVoicePath, splitVoiceMessage } from "../../../shared/voice-message";
 import { voiceReplyKeysOf } from "../../../shared/voice-reply-events";
@@ -46,12 +48,13 @@ export interface ListenTarget {
 }
 
 export function ListenButton({ target }: { target: ListenTarget }) {
-  const installed = useVoiceEngineInstalled();
+  const mode = useListenMode();
   // The hash walks the whole answer: once per answer text, not on every store change.
   const keys = useMemo(() => voiceReplyKeysOf(target), [target.text, target.turnId, target.voicePath]);
   const textKey = keys.find((k) => k.startsWith("text:")) ?? "";
   const id = answerId(target.sessionId, textKey);
-  const entry = useVoiceReplyEntry(target.sessionId, keys);
+  // The browser voice keeps no files: the host's stored replies matter only to the PPM voice.
+  const entry = useVoiceReplyEntry(mode === "host" ? target.sessionId : undefined, keys);
   const playback = usePlayback();
   const playing = playback.playing === id;
   const making = playback.making.has(id);
@@ -59,7 +62,7 @@ export function ListenButton({ target }: { target: ListenTarget }) {
   // never silence (the trial's complaint was a reply that simply never spoke).
   const blocked = playback.blocked === id && !playing;
 
-  if (!installed || !target.text.trim()) return null;
+  if (!mode || !target.text.trim()) return null;
 
   const failed = (e: unknown) =>
     toast.error("Could not read this answer aloud", { description: e instanceof Error ? e.message : String(e) });
@@ -69,6 +72,14 @@ export function ListenButton({ target }: { target: ListenTarget }) {
     if (making) return;
     // Before anything is awaited: the tap unlocks audio on a phone only while it still counts as a tap.
     const seq = beginPress();
+    if (mode === "browser") {
+      try {
+        await playBrowserSpeech(id, target.text, voiceReplySettingsNow()?.speed ?? 1, (err) => failed(new Error(err)));
+      } catch (e) {
+        failed(e);
+      }
+      return;
+    }
     const playFile = async (path: string) => {
       const url = await loadUploadedAudioUrl(uploadPreviewUrl(path, target.projectName));
       if (isLatestPress(seq)) await playVoiceReplyFile(id, url);
@@ -98,7 +109,9 @@ export function ListenButton({ target }: { target: ListenTarget }) {
   const text = playing ? "Stop" : making ? "Preparing…" : blocked ? "Tap to listen" : "Listen";
   const title = playing ? "Stop listening" : making ? "Reading the answer aloud on this host…"
     : blocked ? "The browser did not let the reply play by itself: tap to listen" : "Listen to this answer";
+  const paused = playing && playback.paused;
   return (
+    <>
     <button
       type="button"
       onClick={() => void press()}
@@ -117,5 +130,23 @@ export function ListenButton({ target }: { target: ListenTarget }) {
       {making ? <Loader2 className="size-3.5 animate-spin" /> : playing ? <Square className="size-3.5" /> : <Volume2 className="size-3.5" />}
       <span>{text}</span>
     </button>
+    {playing && playback.pausable && (
+      <button
+        type="button"
+        onClick={() => (paused ? resumeVoiceReply() : pauseVoiceReply())}
+        title={paused ? "Resume reading" : "Pause reading"}
+        aria-label={paused ? "Resume reading" : "Pause reading"}
+        data-listen-pause={paused ? "paused" : "playing"}
+        className={cn(
+          TEXT_CONTROL_HEIGHT,
+          "inline-flex items-center justify-center gap-1 rounded-md px-1.5 text-text-subtle transition-colors hover:bg-surface hover:text-text-primary",
+          paused && "text-primary",
+        )}
+      >
+        {paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+        <span>{paused ? "Resume" : "Pause"}</span>
+      </button>
+    )}
+    </>
   );
 }

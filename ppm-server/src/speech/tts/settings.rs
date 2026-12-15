@@ -1,6 +1,10 @@
 //! The `voice_reply` config row (TS `voice-reply-settings.ts`, `src/shared/voice-reply-settings.ts`): whether answers
 //! are read aloud, after which messages, in which voice, how fast and at which quality. Everything read from the row goes
 //! through [`normalize`], because the row is user data a CLI, an older build or a hand edit may have left in any shape.
+//!
+//! `engine` is ppm-rs's own (`docs/ts-sync.md` → Deliberate differences): `browser`, the default, has the page read an
+//! answer with the browser's own voice, so the host makes a reply only for a turn opened from Telegram (a voice note
+//! needs a file); `host` is TS's behaviour, the PPM voice for every reply.
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
@@ -9,6 +13,11 @@ pub(crate) const SPEED_MIN: f64 = 0.8;
 pub(crate) const SPEED_MAX: f64 = 1.3;
 /// Voices the model has (Supertonic 3's ten presets).
 const VOICES: i64 = 10;
+
+/// Whether the PPM voice on this host reads replies for chats in PPM too, not only for Telegram.
+pub(crate) fn host_reads_every_reply(config: &Value) -> bool {
+    config["engine"] == "host"
+}
 
 /// `high` = 8 flow-matching steps (~7 s per 30 s of speech), `fast` = 5 (~3.6 s).
 pub(crate) fn steps(config: &Value) -> i32 {
@@ -38,6 +47,7 @@ pub(crate) fn normalize(raw: &Value) -> Value {
         .unwrap_or(1.0);
     let mut out = json!({
         "when": if v.get("when").and_then(Value::as_str) == Some("always") { "always" } else { "voice" },
+        "engine": if v.get("engine").and_then(Value::as_str) == Some("host") { "host" } else { "browser" },
         "sid": sid,
         "speed": speed,
         "quality": if v.get("quality").and_then(Value::as_str) == Some("fast") { "fast" } else { "high" },
@@ -58,7 +68,7 @@ pub(crate) fn patch_of(body: &Value) -> Map<String, Value> {
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         patch.insert("enabled".into(), json!(enabled));
     }
-    for key in ["when", "sid", "speed", "quality"] {
+    for key in ["when", "engine", "sid", "speed", "quality"] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             patch.insert(key.into(), v.clone());
         }
@@ -83,12 +93,14 @@ mod tests {
 
     #[test]
     fn a_row_in_any_shape_reads_back_valid() {
-        assert_eq!(normalize(&Value::Null), json!({"when": "voice", "sid": 0, "speed": 1.0, "quality": "high"}));
+        assert_eq!(normalize(&Value::Null), json!({"when": "voice", "engine": "browser", "sid": 0, "speed": 1.0, "quality": "high"}));
         assert_eq!(
-            normalize(&json!({"enabled": true, "when": "always", "sid": 7, "speed": 1.234, "quality": "fast"})),
-            json!({"enabled": true, "when": "always", "sid": 7, "speed": 1.23, "quality": "fast"})
+            normalize(&json!({"enabled": true, "when": "always", "engine": "host", "sid": 7, "speed": 1.234, "quality": "fast"})),
+            json!({"enabled": true, "when": "always", "engine": "host", "sid": 7, "speed": 1.23, "quality": "fast"})
         );
-        assert_eq!(normalize(&json!({"sid": 10, "speed": 9})), json!({"when": "voice", "sid": 0, "speed": 1.3, "quality": "high"}));
+        assert_eq!(normalize(&json!({"sid": 10, "speed": 9, "engine": "cloud"})), json!({"when": "voice", "engine": "browser", "sid": 0, "speed": 1.3, "quality": "high"}));
+        assert!(host_reads_every_reply(&normalize(&json!({"engine": "host"}))));
+        assert!(!host_reads_every_reply(&normalize(&json!({}))));
         assert_eq!(normalize(&json!({"sid": 2.5, "speed": 0.1, "enabled": "yes"}))["sid"], 0);
         assert_eq!(normalize(&json!({"speed": 0.1}))["speed"], 0.8);
         assert_eq!(normalize(&json!({"speed": 1.005}))["speed"], 1.0);
@@ -101,9 +113,9 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
         let first = update(&db, &patch_of(&json!({"enabled": true, "sid": 3, "bogus": 1}))).unwrap();
-        assert_eq!(first, json!({"enabled": true, "when": "voice", "sid": 3, "speed": 1.0, "quality": "high"}));
-        let second = update(&db, &patch_of(&json!({"speed": 1.2, "enabled": null}))).unwrap();
-        assert_eq!(second, json!({"enabled": true, "when": "voice", "sid": 3, "speed": 1.2, "quality": "high"}));
+        assert_eq!(first, json!({"enabled": true, "when": "voice", "engine": "browser", "sid": 3, "speed": 1.0, "quality": "high"}));
+        let second = update(&db, &patch_of(&json!({"speed": 1.2, "enabled": null, "engine": "host"}))).unwrap();
+        assert_eq!(second, json!({"enabled": true, "when": "voice", "engine": "host", "sid": 3, "speed": 1.2, "quality": "high"}));
         assert_eq!(read(&db), second);
     }
 }
