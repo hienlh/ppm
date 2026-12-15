@@ -39,20 +39,49 @@ import { useSchedulesRailSummary } from "@/stores/schedules-overview-store";
  * `hover-label-delayed` (globals.css) is what keeps it from firing as the pointer merely
  * sweeps down the rail, the same wait the shared tooltip takes.
  */
-const HOVER_LABEL_CLASS =
+export const HOVER_LABEL_CLASS =
   "pointer-events-none absolute left-[calc(100%+8px)] z-50 hidden can-hover:group-hover:block hover-label-delayed whitespace-nowrap rounded-md border border-border bg-surface-elevated px-2 py-1 text-xs font-medium text-foreground shadow-[0_4px_12px_rgba(0,0,0,.4)]";
 
-function Badge({ count }: { count: number }) {
+/**
+ * How loud a rail count is. Red is kept for what waits on the user (the Assistant's cards, the
+ * agent team); a count that is only information (files changed) is grey; the rest take the accent.
+ */
+export type RailCountTone = "accent" | "muted";
+
+export function Badge({ count, tone = "accent" }: { count: number; tone?: RailCountTone }) {
   return (
-    <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 flex items-center justify-center rounded-full bg-primary text-primary-foreground text-[10px] font-medium leading-none">
+    <span
+      data-rail-count={tone}
+      className={cn(
+        "absolute top-1 right-1 min-w-[16px] h-4 px-1 flex items-center justify-center rounded-full text-[10px] font-medium leading-none",
+        tone === "muted" ? "bg-surface-elevated text-text-secondary shadow-[0_0_0_1px_var(--border)]" : "bg-primary text-primary-foreground",
+      )}
+    >
       {count > 99 ? "99+" : count}
     </span>
   );
 }
 
+/** A count's place taken by a dot: there is something new, how much is said elsewhere. */
+export function RailDot({ tone = "accent", className }: { tone?: "accent" | "error"; className?: string }) {
+  return (
+    <span
+      aria-hidden
+      data-rail-dot={tone}
+      className={cn(
+        "absolute size-2 rounded-full shadow-[0_0_0_1.5px_var(--rail)]",
+        tone === "error" ? "bg-error" : "bg-primary",
+        className ?? "top-1.5 right-1.5",
+      )}
+    />
+  );
+}
+
 // Section nav item: 38×38, active = tinted bg + inset accent bar + bolder icon.
-function NavItem({ icon: Icon, label, active, badge, featureBadge, onClick, dragging, dropBefore, onDragStart, onDragOver, onDrop, onDragEnd }: {
-  icon: React.ElementType; label: string; active: boolean; badge?: number; featureBadge?: FeatureBadgeId; onClick: () => void;
+export function NavItem({ icon: Icon, label, active, badge, badgeTone, dot, dotTone, featureBadge, onClick, onContextMenu, dragging, dropBefore, onDragStart, onDragOver, onDrop, onDragEnd, testId }: {
+  icon: React.ElementType; label: string; active: boolean; badge?: number; badgeTone?: RailCountTone; dot?: boolean; dotTone?: "accent" | "error"; featureBadge?: FeatureBadgeId; onClick: () => void;
+  testId?: string;
+  onContextMenu?: (e: React.MouseEvent) => void;
   dragging?: boolean; dropBefore?: boolean;
   onDragStart?: (e: React.DragEvent) => void;
   onDragOver?: (e: React.DragEvent) => void;
@@ -67,6 +96,9 @@ function NavItem({ icon: Icon, label, active, badge, featureBadge, onClick, drag
       onDrop={onDrop}
       onDragEnd={onDragEnd}
       onClick={onClick}
+      onContextMenu={onContextMenu}
+      aria-label={label}
+      data-rail-item={testId ?? ""}
       className={cn(
         "group relative flex items-center justify-center size-[38px] rounded-[9px] transition-colors shrink-0",
         active
@@ -77,8 +109,9 @@ function NavItem({ icon: Icon, label, active, badge, featureBadge, onClick, drag
       )}
     >
       <Icon className="size-[18px]" strokeWidth={active ? 2.4 : 2} />
-      {badge != null && badge > 0 && <Badge count={badge} />}
-      <FeatureBadge id={featureBadge} variant="corner" />
+      {badge != null && badge > 0 && <Badge count={badge} tone={badgeTone} />}
+      {dot && <RailDot tone={dotTone} />}
+      <FeatureBadge id={featureBadge} variant="corner" untilSeen />
       {/* hover tooltip (pointer devices only) */}
       <span className={HOVER_LABEL_CLASS}>
         {label}
@@ -88,13 +121,14 @@ function NavItem({ icon: Icon, label, active, badge, featureBadge, onClick, drag
 }
 
 // Footer utility item: 32×32, 16px icon.
-function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, count, dot, testId }: {
+export function FooterUtil({ icon: Icon, label, onClick, onContextMenu, active, featureBadge, alert, count, dot, testId }: {
   icon: React.ElementType; label: string; onClick?: () => void; active?: boolean; featureBadge?: FeatureBadgeId;
-  /** A count that wants attention, drawn red in the corner. */
+  onContextMenu?: (e: React.MouseEvent) => void;
+  /** A count that waits on the user (the Assistant's cards, the agent team), drawn red in the corner. */
   alert?: number;
-  /** A plain count, drawn in the accent colour in the corner (Schedules: runs in the next 24 h). */
+  /** A plain count, drawn in the accent colour in the corner. */
   count?: number;
-  /** A red dot in the opposite corner: something needs a look (Schedules: a failed or stuck run). */
+  /** A red dot: something went wrong and needs a look (a failed schedule, likely bugs in the logs). */
   dot?: boolean;
   testId?: string;
 }) {
@@ -104,6 +138,7 @@ function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, c
       aria-label={label}
       title={label}
       onClick={onClick}
+      onContextMenu={onContextMenu}
       data-rail-util={testId}
       className={cn(
         "group relative flex items-center justify-center size-8 rounded-[7px] transition-colors shrink-0",
@@ -111,7 +146,7 @@ function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, c
       )}
     >
       <Icon className="size-4" />
-      <FeatureBadge id={featureBadge} variant="corner" />
+      <FeatureBadge id={featureBadge} variant="corner" untilSeen />
       {!!alert && (
         <span aria-hidden className="absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-error px-[3px] text-[9px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--rail)]">
           {alert > 9 ? "9+" : alert}
@@ -122,12 +157,27 @@ function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, c
           {count > 99 ? "99+" : count}
         </span>
       )}
-      {dot && <span aria-hidden data-rail-dot="" className="absolute bottom-0.5 right-0.5 size-2 rounded-full bg-error shadow-[0_0_0_1.5px_var(--rail)]" />}
+      {dot && <RailDot tone="error" className="top-1 right-1" />}
       <span className={HOVER_LABEL_CLASS}>
         {label}
       </span>
     </button>
   );
+}
+
+/**
+ * What a section shows on the rail. Chat History gets a dot, never a number: the bell already
+ * counts unread chats, and two counts of the same thing read as twice as much. Git's count is
+ * information, so it is grey. Tasks (its own `count`) and Jira keep the accent.
+ */
+export function railTabSignal(
+  tab: { id: string; count?: number },
+  live: { git: number; jira: number; history: number },
+): { badge?: number; badgeTone?: RailCountTone; dot?: boolean } {
+  if (tab.id === "history") return { dot: live.history > 0 };
+  if (tab.id === "git") return { badge: live.git, badgeTone: "muted" };
+  if (tab.id === "jira") return { badge: live.jira };
+  return tab.count != null ? { badge: tab.count } : {};
 }
 
 export const NavSectionRail = memo(function NavSectionRail({ className }: { className?: string }) {
@@ -139,6 +189,7 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
   const setSidebarTabOrder = useSettingsStore((s) => s.setSidebarTabOrder);
   const sidebarCollapsed = useSettingsStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useSettingsStore((s) => s.toggleSidebar);
+  const markFeatureSeen = useSettingsStore((s) => s.markFeatureSeen);
   const jiraEnabled = useSettingsStore((s) => s.jiraEnabled);
   const contributions = useExtensionStore((s) => s.contributions);
   const gitChangesCount = useGitStatusStore((s) =>
@@ -228,9 +279,9 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
             icon={tab.icon}
             label={tab.label}
             active={sidebarActiveTab === tab.id}
-            badge={tab.count ?? (tab.id === "git" ? gitChangesCount : tab.id === "jira" ? jiraUnreadCount : tab.id === "history" ? historyUnreadCount : undefined)}
+            {...railTabSignal(tab, { git: gitChangesCount, jira: jiraUnreadCount, history: historyUnreadCount })}
             featureBadge={tab.badge}
-            onClick={() => handleTabClick(tab.id)}
+            onClick={() => { markFeatureSeen(tab.badge); handleTabClick(tab.id); }}
             dragging={dragId === tab.id}
             dropBefore={dropId === tab.id && dragId !== tab.id}
             onDragStart={(e) => { setDragId(tab.id); e.dataTransfer.effectAllowed = "move"; }}
@@ -270,13 +321,13 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
         {/* Not sidebar tabs — these open their own floating windows. */}
         <FooterUtil icon={FolderTree} label="File Explorer" onClick={() => void openExplorer()} />
         {remoteDesktopAvailable && (
-          <FooterUtil icon={MonitorSmartphone} label="Remote Desktop" featureBadge="remote-desktop" onClick={openRemoteDesktop} />
+          <FooterUtil icon={MonitorSmartphone} label="Remote Desktop" featureBadge="remote-desktop" onClick={() => { markFeatureSeen("remote-desktop"); openRemoteDesktop(); }} />
         )}
         {webBrowserAvailable && (
-          <FooterUtil icon={Globe} label="Browser" featureBadge="web-browser" onClick={openWebBrowser} />
+          <FooterUtil icon={Globe} label="Browser" featureBadge="web-browser" onClick={() => { markFeatureSeen("web-browser"); openWebBrowser(); }} />
         )}
         {androidAvailable && (
-          <FooterUtil icon={Smartphone} label="Android" featureBadge="android" onClick={openAndroid} />
+          <FooterUtil icon={Smartphone} label="Android" featureBadge="android" onClick={() => { markFeatureSeen("android"); openAndroid(); }} />
         )}
         {/* The agent team chart, only while the feature is on; the red count is chats waiting on the user. */}
         {orgEnabled && (
@@ -289,12 +340,12 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
             onClick={() => openOrgChart()}
           />
         )}
-        {/* Every schedule of every project; the count is what runs in the next 24 h, the dot a failed or stuck run. */}
+        {/* Every schedule of every project. Only a failed or stuck run marks it (a red dot); how many
+            runs are coming is in the label, not on the icon, since it never asks anything of the user. */}
         <FooterUtil
           icon={CalendarClock}
           testId="schedules"
           label={`Schedules · ${schedules.upcoming} in the next 24 h${schedules.attention ? ` · ${schedules.attention} need${schedules.attention === 1 ? "s" : ""} attention` : ""}`}
-          count={schedules.upcoming}
           dot={schedules.attention > 0}
           active={schedulesOpen}
           onClick={() => openSchedules()}
@@ -303,7 +354,7 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
         <FooterUtil
           icon={ScrollText}
           label={likelyBugs ? `Logs · ${likelyBugs} likely ${likelyBugs === 1 ? "bug" : "bugs"}` : "Logs"}
-          alert={likelyBugs}
+          dot={likelyBugs > 0}
           active={logsOpen}
           onClick={() => openLogs()}
         />
