@@ -707,9 +707,16 @@ impl Relay {
                         ..CardPress::default()
                     }
                 }
-                Op::LessonSave | Op::LessonReject => CardPress {
+                Op::LessonSave | Op::LessonReject | Op::LessonRemove | Op::LessonKeep | Op::LessonLock => CardPress {
                     card_id: id.into(),
-                    op: if b.op == Op::LessonSave { "lesson_save".into() } else { "lesson_reject".into() },
+                    op: match b.op {
+                        Op::LessonSave => "lesson_save",
+                        Op::LessonReject => "lesson_reject",
+                        Op::LessonRemove => "lesson_remove",
+                        Op::LessonKeep => "lesson_keep",
+                        _ => "lesson_lock",
+                    }
+                    .into(),
                     lesson: card["payload"]["learnItem"].as_str().map(|item| {
                         (item.to_owned(), card["payload"]["learn"]["target"].as_str().unwrap_or("memory").to_owned())
                     }),
@@ -1754,6 +1761,9 @@ impl Actions for LiveActions {
     fn lesson(&self, item: &str, action: &str, target: &str) -> BoxFut<Result<String, String>> {
         let (s, item, action, target) = (self.0.clone(), item.to_owned(), action.to_owned(), target.to_owned());
         Box::pin(async move {
+            if matches!(action.as_str(), "remove" | "keep" | "lock") {
+                return crate::learn::effects::answer_retire(&s, &item, &action, "telegram").await.map(|(said, _)| said).map_err(|e| e.1);
+            }
             let done = if action == "save" {
                 crate::learn::adopt::save(&s, &item, &target, None, "telegram").await
             } else {

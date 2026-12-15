@@ -140,15 +140,15 @@ pub(crate) fn in_force(db: &Connection, project: &str) -> rusqlite::Result<Vec<S
 }
 
 /// How many adopted items a target holds in a scope (the caps: 12 rule lines per layer, 30 memories per project).
-pub(crate) fn adopted_count(db: &Connection, project: &str, target: Target, scope_id: &str) -> rusqlite::Result<i64> {
-    match target {
-        Target::Memory => db.query_row("SELECT count(*) FROM learn_items WHERE project=?1 AND status='adopted' AND target='memory'", [project], |r| r.get(0)),
-        _ => db.query_row(
-            "SELECT count(*) FROM learn_items WHERE project=?1 AND status='adopted' AND target=?2 AND scope_id=?3",
-            params![project, target.as_str(), scope_id],
-            |r| r.get(0),
-        ),
-    }
+/// `session`: an agent's own rules are the layer of the chat the lesson was learned in, whatever target the reviewer
+/// first picked (`scope_id` follows that first pick, so it is not read here).
+pub(crate) fn adopted_count(db: &Connection, project: &str, target: Target, session: &str) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT count(*) FROM learn_items WHERE project=?1 AND status='adopted' AND target=?2
+           AND (?2<>'agent_rules' OR source_session=?3)",
+        params![project, target.as_str(), session],
+        |r| r.get(0),
+    )
 }
 
 pub(crate) const CAP_RULE_LINES: i64 = 12;

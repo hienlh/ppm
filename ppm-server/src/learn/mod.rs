@@ -4,6 +4,7 @@
 //! `plans/261215-ppm154-self-improving-agents-design.md`, user docs in `docs/learning.md`.
 pub(crate) mod adopt;
 pub(crate) mod cards;
+pub(crate) mod effects;
 pub(crate) mod items;
 pub(crate) mod lint;
 pub(crate) mod one_shot;
@@ -59,8 +60,29 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
            spec_verdict TEXT)",
         "CREATE INDEX IF NOT EXISTS idx_run_outcomes_project ON run_outcomes(project, ended_at)",
         "CREATE INDEX IF NOT EXISTS idx_run_outcomes_session ON run_outcomes(session_id, id)",
+        // Schema 8 (phase C): each lesson's measured effect, the newest 30 per lesson.
+        "CREATE TABLE IF NOT EXISTS learn_effects(
+           id INTEGER PRIMARY KEY,
+           item_id TEXT NOT NULL,
+           computed_at INTEGER NOT NULL,
+           runs_before INTEGER NOT NULL,
+           runs_after INTEGER NOT NULL,
+           rate_before REAL,
+           rate_after REAL,
+           corr_before INTEGER NOT NULL,
+           corr_after INTEGER NOT NULL,
+           in_play INTEGER NOT NULL,
+           verdict TEXT NOT NULL,
+           runs_since INTEGER NOT NULL DEFAULT 0,
+           confounded_with INTEGER NOT NULL DEFAULT 0,
+           line TEXT NOT NULL DEFAULT '')",
+        "CREATE INDEX IF NOT EXISTS idx_learn_effects_item ON learn_effects(item_id, id)",
     ] {
         db.execute(sql, [])?;
+    }
+    // Schema 8: which lessons were in force for a run, and which it used (`effects::in_force_json`).
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_outcomes') WHERE name='in_force_json')", [], |r| r.get::<_, bool>(0))? {
+        db.execute("ALTER TABLE run_outcomes ADD COLUMN in_force_json TEXT", [])?;
     }
     Ok(())
 }
@@ -233,6 +255,26 @@ pub fn routes() -> Router<Server> {
         .route("/api/learn/items", get(list_items))
         .route("/api/learn/items/{id}/{action}", axum::routing::post(item_action))
         .route("/api/learn/turn", axum::routing::post(learn_turn))
+        .route("/api/learn/effects/run", axum::routing::post(run_effects))
+        .route("/api/learn/room", get(room))
+}
+
+/// `?item=<id>&target=memory|agent_rules|project_rules`: how full that place is, and what is in force there with each
+/// one's effect line, so Save can ask which lesson to retire when it is full.
+async fn room(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let id = q.get("item").cloned().unwrap_or_default();
+    let target = q.get("target").and_then(|t| reflect::Target::parse(t)).ok_or_else(|| bad("target must be memory, agent_rules or project_rules"))?;
+    api::db(s, move |db| {
+        let it = items::get(db, &id)?.ok_or_else(|| api::Failure(axum::http::StatusCode::NOT_FOUND, "No such lesson".into()))?;
+        Ok(ok(effects::room(db, &it, target)?))
+    })
+    .await
+}
+
+/// Measure every lesson now rather than at the next daily run (Learning → Learned → Measure now). SQL only.
+async fn run_effects(State(s): State<Server>) -> Reply {
+    let (measured, cards) = effects::run_now(&s).await?;
+    Ok(ok(json!({"measured": measured, "retireCards": cards})))
 }
 
 /// `?project=<name>` (absent = every project), `?status=proposed,adopted,…` (absent = every status). Held rules lines
@@ -244,7 +286,8 @@ async fn list_items(State(s): State<Server>, Query(q): Query<HashMap<String, Str
     let (data, changed) = api::db(s, move |db| {
         let changed = adopt::reconcile(db)?;
         let st: Vec<&str> = statuses.iter().map(String::as_str).collect();
-        let list = items::list(db, project.as_deref(), &st, 500)?;
+        let mut list = items::list(db, project.as_deref(), &st, 500)?;
+        effects::attach(db, &mut list)?;
         let (usd, calls) = items::spent(db, &items::today())?;
         let cfg = settings::read(db);
         Ok((json!({"items": list, "spend": {"usd": usd, "calls": calls, "capUsd": cfg.daily_usd, "maxCalls": items::MAX_REVIEWS_PER_DAY}, "settings": cfg.to_json()}), changed))
@@ -256,7 +299,8 @@ async fn list_items(State(s): State<Server>, Query(q): Query<HashMap<String, Str
     Ok(ok(data))
 }
 
-/// `save` (`{target, lesson?}`), `reject`, `retire`, `restore`, `lock` (`{locked}`): a person's press, never an AI's.
+/// `save` (`{target, lesson?, retire?}`), `reject`, `retire`, `keep`, `restore`, `lock` (`{locked}`): a person's press,
+/// never an AI's.
 /// A body is optional: Not useful, Remove and Restore carry none, and a client may still label the empty body JSON.
 async fn item_action(State(s): State<Server>, Path((id, action)): Path<(String, String)>, body: axum::body::Bytes) -> Reply {
     let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
@@ -265,11 +309,17 @@ async fn item_action(State(s): State<Server>, Path((id, action)): Path<(String, 
         serde_json::from_slice(&body).map_err(|e| bad(format!("expected a JSON body: {e}")))?
     };
     let out = match action.as_str() {
-        "save" => adopt::save(&s, &id, body["target"].as_str().unwrap_or("memory"), body["lesson"].as_str().map(str::to_owned), "ppm").await?,
+        "save" => {
+            let (target, lesson, retire) = (body["target"].as_str().unwrap_or("memory"), body["lesson"].as_str().map(str::to_owned), body["retire"].as_str().map(str::to_owned));
+            adopt::save_replacing(&s, &id, target, lesson, retire, "ppm").await?
+        }
         "reject" => adopt::reject(&s, &id, "ppm").await?,
-        "retire" => adopt::retire(&s, &id, "user").await?,
+        // Remove, Keep and Lock answer the lesson's retire card too, if one is open (phase C).
+        "retire" => effects::answer_retire(&s, &id, "remove", "ppm").await?.1,
+        "keep" => effects::answer_retire(&s, &id, "keep", "ppm").await?.1,
         "restore" => adopt::restore(&s, &id).await?,
-        "lock" => adopt::lock(&s, &id, body["locked"].as_bool().unwrap_or(true)).await?,
+        "lock" if body["locked"] != false => effects::answer_retire(&s, &id, "lock", "ppm").await?.1,
+        "lock" => adopt::lock(&s, &id, false).await?,
         _ => return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "Unknown action".into())),
     };
     Ok(ok(out))

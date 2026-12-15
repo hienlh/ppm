@@ -7,7 +7,7 @@ PPM measuring how chats go and, in later phases, learning from it. The plan and 
 |---|---|---|
 | A | Run scorecard: a grade per finished turn, a line under a rough or failed turn, the Learning window | built (`feat/p154a-scorecard`) |
 | B | Lesson cards after rough runs, approved before they reach any rules | built (`feat/p154b-lessons`) |
-| C | Lesson effects and retiring | planned |
+| C | Lesson effects, retire cards, caps and consolidation | built (`feat/p154c-effects`) |
 | D | Project skills written by the AI, behind a card | planned |
 | E | Probes | planned |
 
@@ -137,7 +137,7 @@ few other known places, all of which block a harmless lesson rather than pass a 
 `#[allow(…)]` reads as disabling a lint, "raise the coverage threshold" matches the threshold phrase whichever way it
 moves, and dotted names that end in a real top-level domain (`socket.io`, a four-part version such as `v1.2.3.4` read
 as an IPv4 address) count as hosts unless they are one of the project's remotes. A rules lesson is at most 200 characters, a memory one 600. Adopted lessons are capped at 12 rule
-lines per layer and 30 memories per project (Save answers 409 when full).
+lines per layer and 30 memories per project (when full, Save answers 409 unless it names a lesson in force there to retire: see Phase C).
 
 Save claims the lesson before it writes anything (`base_revision` = `saving:<ms>`), so a Save pressed in PPM and on
 Telegram at once writes one memory; a failed write gives the claim back, and a claim older than 10 minutes (a process
@@ -166,7 +166,6 @@ lessons is forgotten after 90 days; retired rows are deleted after a year. Delet
 
 - A review after a spec task's check went from fail to pass, and after a task was reopened: only rough or failed turns
   trigger one.
-- Lesson effects and retiring by effect are phase C.
 
 ### Code
 
@@ -178,3 +177,76 @@ lessons is forgotten after 90 days; retired rows are deleted after a year. Delet
   `components/learning/learning-lessons.tsx`, `chat-more-menu.tsx` (Learn from this turn).
 - Tests: `cargo test learn:: org::rules::learned assistant::telegram` (12G lock), `bun test tests/web/learn-items.test.ts`,
   e2e `tests/e2e/learn-lessons-e2e.mjs`.
+
+## Phase C: effects and retiring
+
+Whether a saved lesson helps is measured, not assumed. Once a day PPM compares each lesson in force with the runs
+before it, with SQL over the scorecard and no model call, and says what it saw in one line. When a lesson seems to hurt,
+or is never used, a card asks the person whether to remove it. Nothing is removed without that press.
+
+### What the user sees
+
+- **Effect line** on each lesson in Learning → Learned, on its retire card, and in the pick below:
+  `Since Dec 15 · 23 runs · rough 31% → 12% · corrections 6 → 1 · probably helped`, `40 runs · never used`,
+  `Since Dec 15 · 12 runs · confounded (2 lessons added within 3 days)`, `… · too early to tell`,
+  `… · no observed effect`. A memory's line also says `used in N`. "Helped" is never said without "probably".
+  Learned has **Measure now** (the same job, at once).
+- **Retire card** (PPM, the Assistant, Telegram): "This lesson may not be helping · "…" · 30 runs since, rough 18% →
+  22%." or "This lesson is never used · "…" · 41 runs since, never read." with **Remove** (the same path as Learned →
+  Remove: the memory archived, the rules line taken out), **Keep** and **Lock** (kept, never asked about again).
+  Pressing Remove or Lock in Learned answers the open card too.
+- **A full place.** When the place a lesson would go already holds its cap (12 learned rule lines per layer, 30 learned
+  memories per project), Save lists the lessons in force there with their effect lines and stays off until one is ticked;
+  that one is retired (reason `consolidated`) once the new one is saved. Locked lessons are not offered.
+- Settings → Learning: **Effect lines and retire cards** (`effects`, on while Learn from rough runs is on until set).
+
+### What is compared (`learn/effects.rs`)
+
+- **Runs.** An agent's own rules: every run of the chat it was learned in. Project rules and memory: the project's runs a
+  person started (`ws`, `telegram`, `watch`) and spec runs. Stopped runs are left out.
+- **Windows.** Before: the last 20 runs, none older than 30 days before adoption. After: the newest 20 runs since. A
+  memory only acts when a run reads it, so its after window is the runs that read it: each scorecard row records the
+  lessons in force and the memories that run read through `memory_read` / `memory_search` (`in_force_json`).
+- **Verdict**, in this order: `unused` (a memory never read in 20+ runs), `too_early` (fewer than 10 runs after),
+  `confounded` (another lesson adopted within 3 days in the same scope: the same agent's own rules, or the project's
+  rules and memory together), `helped` / `hurt` (the rough+failed rate moved by 0.15 or more **and** the correction rate
+  moved the same way), otherwise `no_effect`. No runs before: `no_effect`, "no runs before to compare".
+- **Retire cards** for `hurt`, and for `unused` from 40 runs on; at most 3 a week across projects; never for a locked
+  lesson; never twice for one lesson within 30 days, whatever the answer. Hurting lessons go first, then the oldest.
+- The job runs 5 minutes after start when the last run is a day old, then every 24 hours. It measures whatever the
+  switch says; with `effects` off it sends no cards.
+
+### Data
+
+Schema 8: `learn_effects` (one row per lesson per run: the two windows, rates, corrections, runs since, in play,
+confounded count, verdict and the line; the newest 30 per lesson, rows of deleted lessons dropped) and
+`run_outcomes.in_force_json` (`{items, inPlay}`, absent when nothing was in force). A retire card is a `lesson` card with
+`payload.retire` (`verdict`, `line`, `lesson`, `target`), so no card kind was added.
+
+### API
+
+- `GET /api/learn/items` puts each lesson's newest effect on it (`effect`: `verdict`, `line`, `runsBefore`,
+  `runsAfter`, `rateBefore`, `rateAfter`, `correctionsBefore`, `correctionsAfter`, `inPlay`, `runsSince`,
+  `computedAt`).
+- `POST /api/learn/effects/run`: measure now, `{measured, retireCards}`.
+- `GET /api/learn/room?item=&target=`: `{cap, what, used, full, inForce}` for the pick.
+- `POST /api/learn/items/{id}/save` takes `retire` (a lesson in force in the same place, not locked) when it is full.
+- `POST /api/learn/items/{id}/keep`; `/retire` and `/lock` also answer the lesson's open retire card.
+- Telegram buttons `lesson_remove`, `lesson_keep`, `lesson_lock`.
+
+### Not built (deviations from the design)
+
+- The effect line shows in Learning, on the retire card and in the pick, not beside the line on the Rules screen nor in
+  memory settings.
+- The job has its own daily timer rather than the journal's, which runs only while the daily summary is on.
+- The 10-skills cap waits for skills (phase D).
+
+### Code
+
+- Server: `ppm-server/src/learn/effects.rs` (compare, verdict, line, the job, retire cards, room), `scorecard.rs`
+  (memory reads in the tally, `in_force_json`), `adopt.rs` (`save` with `retire`), `mod.rs` (routes, schema 8),
+  `assistant/telegram/card_{format,relay,replies}.rs` (Remove / Keep / Lock).
+- Web: `components/assistant/cards/retire-card.tsx`, `components/learning/lesson-room.tsx`, `lesson-card.tsx` and
+  `learning-lessons.tsx` (effect lines, Measure now, the pick, the switch), `src/shared/learn-items.ts`.
+- Tests: `cargo test learn:: assistant::telegram` (12G lock: the verdict table, `confounded` and `unused`, the weekly cap,
+  `in_force_json`, memory reads), `bun test tests/web/learn-effects.test.tsx`, e2e `tests/e2e/learn-effects-e2e.mjs`.

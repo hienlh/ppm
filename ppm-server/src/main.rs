@@ -608,6 +608,8 @@ async fn run() -> storage::Result<()> {
     assistant::card_followup::start((*root).clone());
     // ppm/154: rough runs reviewed once their chat has been quiet (only with Learn from rough runs on).
     learn::triggers::start((*root).clone());
+    // ppm/154 phase C: each lesson's effect measured once a day (SQL only), retire cards when effects are on.
+    learn::effects::start((*root).clone());
     assistant::startup::start((*root).clone());
     // Chats a manager handed work to that stopped where nothing will start them again: told to that manager.
     tasks::child_alerts::start((*root).clone());

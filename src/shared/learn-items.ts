@@ -37,6 +37,43 @@ export interface LearnItem {
   retiredAt: number | null;
   retireReason: string | null;
   costUsd: number | null;
+  /** The newest measured effect (phase C), absent before the first daily run. */
+  effect?: LearnEffect;
+}
+
+export type EffectVerdict = "too_early" | "unused" | "confounded" | "helped" | "hurt" | "no_effect";
+
+/** What PPM measured for a lesson in force: its runs before and since, SQL only (phase C). */
+export interface LearnEffect {
+  verdict: EffectVerdict;
+  /** "Since Dec 15 · 23 runs · rough 31% → 12% · corrections 6 → 1 · probably helped". */
+  line: string;
+  computedAt: number;
+  runsBefore: number;
+  runsAfter: number;
+  rateBefore: number | null;
+  rateAfter: number | null;
+  correctionsBefore: number;
+  correctionsAfter: number;
+  inPlay: number;
+  runsSince: number;
+}
+
+/** The `retire` block of a retire card's payload: a lesson PPM thinks is not helping. */
+export interface RetireCardData {
+  verdict: EffectVerdict;
+  line: string;
+  lesson: string | null;
+  target: LessonTarget;
+}
+
+/** How full the place a lesson would be kept is (`GET /api/learn/room`). */
+export interface LessonRoom {
+  cap: number;
+  what: string;
+  used: number;
+  full: boolean;
+  inForce: LearnItem[];
 }
 
 /** The `learn` block of a `lesson` card's payload. */

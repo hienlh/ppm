@@ -35,7 +35,8 @@ const TOAST_MAX_UNITS: usize = 180;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardPress {
     pub card_id: String,
-    /// `ok`, `choose`, `dismiss`, `send_anyway`, `approve`, `revert`, `lesson_save` or `lesson_reject`.
+    /// `ok`, `choose`, `dismiss`, `send_anyway`, `approve`, `revert`, `lesson_save`, `lesson_reject`, or a retire card's
+    /// `lesson_remove`, `lesson_keep`, `lesson_lock`.
     pub op: String,
     pub draft_sha256: Option<String>,
     pub option_id: Option<String>,
@@ -94,7 +95,8 @@ pub trait Actions: Send + Sync {
     fn decide_layer(&self, _kind: &str, _id: &str, _action: &str, _hash: &str) -> BoxFut<Result<(), String>> {
         Box::pin(async { Err("rules decisions are not available".into()) })
     }
-    /// A lesson card's Save (`save`, to `target`) or Not useful (`reject`): the toast.
+    /// A lesson card's Save (`save`, to `target`) or Not useful (`reject`), or a retire card's `remove`, `keep` or
+    /// `lock`: the toast.
     fn lesson(&self, _item: &str, _action: &str, _target: &str) -> BoxFut<Result<String, String>> {
         Box::pin(async { Err("lessons are not available".into()) })
     }
@@ -548,10 +550,10 @@ impl CardReplies {
                     }
                 }
             }
-            "lesson_save" | "lesson_reject" => {
+            "lesson_save" | "lesson_reject" | "lesson_remove" | "lesson_keep" | "lesson_lock" => {
                 drop_group();
                 let Some((item, target)) = &press.lesson else { return "This button is no longer valid.".into() };
-                let action = if press.op == "lesson_save" { "save" } else { "reject" };
+                let action = press.op.trim_start_matches("lesson_");
                 match self.actions.lesson(item, action, target).await {
                     Ok(said) => said,
                     Err(msg) => units_prefix(if msg.trim().is_empty() { "Could not decide the lesson." } else { &msg }, TOAST_MAX_UNITS),
