@@ -16,6 +16,7 @@ pub mod audio_feed;
 pub mod audio_frames;
 pub mod config;
 pub mod control_api;
+pub mod auth_failure;
 pub mod credential_store;
 pub mod cursor_overlay;
 pub mod dev_screen;

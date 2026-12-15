@@ -496,16 +496,17 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             // A session with full rights may let one more device in through PPM; the gatekeeper caps
             // how many codes one session gets. On the relay, a script on PPM's page could ask, so the
             // person scans again first: the request only brings the challenge.
-            ViewerMsg::EnrollCodeRequest {} if path == Path::Relay => match gate.code_challenge_begin(out.g, now) {
+            ViewerMsg::EnrollCodeRequest { path: Some(target) } if *target != path && path != Path::Direct => blocked(&mut out, BlockedReason::NeedsDirect),
+            ViewerMsg::EnrollCodeRequest { .. } if path == Path::Relay => match gate.code_challenge_begin(out.g, now) {
                 Ok((n, nonce)) => {
                     out.msg(&ServiceMsg::EnrollCodeChallenge { n, nonce: b64(&nonce), window_ms: crate::handshake_server::NONCE_LIFETIME_MS as u32 });
                 }
                 Err(reason) => blocked(&mut out, reason),
             },
-            ViewerMsg::EnrollCodeRequest {} => match gate.issue_session_code(out.g, now) {
+            ViewerMsg::EnrollCodeRequest { path: target } => match gate.issue_session_code_for(out.g, target.unwrap_or(Path::Relay), now) {
                 Ok(code) => {
-                    log(&format!("issued a relay enrollment code to a {path:?} session ({})", code.issued_by));
-                    out.msg(&ServiceMsg::EnrollCode { code: crate::handshake::format_code(&code.code), path: Path::Relay, expires_at: code.expires_at_ms });
+                    log(&format!("issued a {:?} enrollment code to a {path:?} session ({})", code.path, code.issued_by));
+                    out.msg(&ServiceMsg::EnrollCode { code: crate::handshake::format_code(&code.code), path: code.path, expires_at: code.expires_at_ms });
                 }
                 Err(reason) => blocked(&mut out, reason),
             },

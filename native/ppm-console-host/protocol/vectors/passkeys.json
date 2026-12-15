@@ -160,6 +160,7 @@
       "expect": {
         "ok": {
           "alg": -7,
+          "backupEligible": false,
           "enrolledAt": 1764547200,
           "id": "bmV3LWVzMjU2",
           "origin": "https://ppm.example.com",
@@ -180,6 +181,7 @@
       "expect": {
         "ok": {
           "alg": -8,
+          "backupEligible": false,
           "enrolledAt": 1764547200,
           "id": "bmV3LWVkMjU1MTk",
           "origin": "https://ppm.example.com",

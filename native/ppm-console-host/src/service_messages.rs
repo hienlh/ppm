@@ -51,6 +51,17 @@ pub enum ByeReason {
     ServiceStopping,
     Protocol,
     AuthFailed,
+    AuthUnknownCredential,
+    AuthWrongPath,
+    AuthOrigin,
+    AuthRpId,
+    AuthCounter,
+    AuthSignature,
+    AuthUserVerification,
+    AuthChallenge,
+    AuthBackupFlags,
+    AuthInvalidResponse,
+    AuthInvalidCode,
     /// Too many failures on this path; it is closed for a while.
     LockedOut,
     /// Every handshake slot is taken.

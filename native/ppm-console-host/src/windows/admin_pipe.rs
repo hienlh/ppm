@@ -363,7 +363,7 @@ mod tests {
             origin: "https://pc.example.com".into(),
             alg: -7,
             public_key: "PUBLICKEYBYTES".into(),
-            sign_count: 3,
+            sign_count: 3, backup_eligible: None,
             enrolled_at: at,
             name: Some("Test phone".into()),
             last_used_at: Some(at + 5),

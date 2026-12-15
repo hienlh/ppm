@@ -147,14 +147,15 @@ impl Handshake {
                 match msg {
                     ViewerMsg::Auth { cred_id, authenticator_data, client_data_json, signature } => {
                         let checked = (|| {
-                            let cred = st.credentials.find(&cred_id, self.path).ok_or("no such passkey on this path")?.clone();
+                            let cred = st.credentials.find_any(&cred_id).ok_or("no such passkey on this path")?.clone();
                             let count = verify_assertion(&cred, self.path, Framing::for_path(self.path, tunnel_framers(id)), &auth_challenge(&th), &unb64(&authenticator_data)?, &unb64(&client_data_json)?, &unb64(&signature)?)?;
                             st.credentials.mark_used(&cred_id, count, now_ms / 1000);
+                            st.credentials.remember_backup_eligibility(&cred_id, &unb64(&authenticator_data)?);
                             Ok::<_, String>(())
                         })();
                         match checked {
                             Ok(()) => (vec![], Outcome::Opened(Opened { credential_id: cred_id, enrolled: false, code_issued_by: None, resumed: None, sealer, opener, th })),
-                            Err(e) => (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, e)),
+                            Err(e) => { let reason = crate::auth_failure::reason(&e); (seal_bye(&mut sealer, reason), reject(reason, true, e)) },
                         }
                     }
                     ViewerMsg::EnrollBegin { code_proof, rp_id, origin } => {
@@ -181,7 +182,7 @@ impl Handshake {
                             Err(e) => return (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, false, e)),
                         };
                         let Some((key, issued_by)) = unb64(&code_proof).ok().and_then(|p| st.codes.redeem(self.path, &p, &th, now_ms)) else {
-                            return (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, "no live code matches"));
+                            return (seal_bye(&mut sealer, ByeReason::AuthInvalidCode), reject(ByeReason::AuthInvalidCode, true, "no live code matches"));
                         };
                         let options = ServiceMsg::EnrollOptions {
                             service_proof: b64(&code_service_proof(&key, &th)),
@@ -239,7 +240,7 @@ impl Handshake {
                         let out = vec![seal_json(&mut sealer, &ServiceMsg::Enrolled { cred_id: cred_id.clone() })];
                         (out, Outcome::Opened(Opened { credential_id: cred_id, enrolled: true, code_issued_by: Some(issued_by), resumed: None, sealer, opener, th }))
                     }
-                    Err(e) => (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, e)),
+                    Err(e) => { let reason = crate::auth_failure::reason(&e); (seal_bye(&mut sealer, reason), reject(reason, true, e)) },
                 }
             }
             State::Done => (vec![], reject(ByeReason::Protocol, false, "handshake already over")),

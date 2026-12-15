@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 
 pub const FLAG_UP: u8 = 0x01;
 pub const FLAG_UV: u8 = 0x04;
+pub const FLAG_BE: u8 = 0x08;
+pub const FLAG_BS: u8 = 0x10;
 pub const FLAG_AT: u8 = 0x40;
 /// COSE algorithm ids the service accepts.
 pub const ALG_ES256: i64 = -7;
@@ -35,6 +37,9 @@ pub struct Credential {
     /// 65-byte P-256 point for ES256, 32 bytes for EdDSA; base64url.
     pub public_key: String,
     pub sign_count: u32,
+    /// Older stores did not record backup eligibility. Learn it only from a verified assertion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_eligible: Option<bool>,
     pub enrolled_at: u64,
     /// The device name the viewer gave at enrollment, if any (shown in the log and passkey list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +126,9 @@ fn check_auth_data_head(auth_data: &[u8], rp_id: &str, need: u8) -> Result<u32, 
         return Err("rpIdHash does not match".into());
     }
     let flags = auth_data[32];
+    if flags & FLAG_BS != 0 && flags & FLAG_BE == 0 {
+        return Err("backup state requires backup eligibility".into());
+    }
     if flags & FLAG_UP == 0 {
         return Err("user presence flag missing".into());
     }
@@ -155,15 +163,19 @@ fn verify_signature(cred: &Credential, signed: &[u8], signature: &[u8]) -> Resul
 }
 
 /// Checks an assertion against the stored credential. Returns the new signature counter, which the
-/// caller stores. A counter that does not go up (when either side is non-zero) is refused: two
-/// copies of the authenticator are in use.
+/// caller stores. Synced credentials cannot provide a global monotonic counter across copies.
+/// Keep the clone check for device-bound credentials; always verify the challenge and signature.
 pub fn verify_assertion(cred: &Credential, path: Path, framing: Framing, challenge: &Hash, auth_data: &[u8], client_data_json: &[u8], signature: &[u8]) -> Result<u32, String> {
     if cred.path != path {
         return Err("this passkey was enrolled for the other path".into());
     }
     check_client_data(client_data_json, "webauthn.get", challenge, &cred.origin, framing)?;
     let count = check_auth_data_head(auth_data, &cred.rp_id, 0)?;
-    if (count != 0 || cred.sign_count != 0) && count <= cred.sign_count {
+    let backed_up = auth_data[32] & FLAG_BE != 0;
+    if cred.backup_eligible.is_some_and(|stored| stored != backed_up) {
+        return Err("backup eligibility changed".into());
+    }
+    if !backed_up && (count != 0 || cred.sign_count != 0) && count <= cred.sign_count {
         return Err("signature counter went backwards".into());
     }
     let cd_hash = Sha256::digest(client_data_json);
@@ -218,6 +230,7 @@ pub fn verify_registration(reg: &Registration, path: Path, framing: Framing, rp_
         alg: reg.alg,
         public_key: URL_SAFE_NO_PAD.encode(raw),
         sign_count: count,
+        backup_eligible: Some(reg.auth_data[32] & FLAG_BE != 0),
         enrolled_at: now,
         name: None,
         last_used_at: None,
