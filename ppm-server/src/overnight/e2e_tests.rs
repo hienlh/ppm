@@ -101,11 +101,21 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A press on one of a card's choices, as PPM's card does it.
-async fn press_card(s: &Server, card: &str, option: &str) -> (u16, Value) {
+/// A press on a card's choose route, from the browser tab `tab` names: `Some` registers that tab as connected to
+/// `/ws/global` first, as an open PPM window is; `None` is a request with no tab (a `curl` with the token).
+async fn press_card(s: &Server, card: &str, option: &str, tab: Option<&str>) -> (u16, Value) {
     use tower::ServiceExt;
+    let mut body = json!({"optionId": option});
+    if let Some(tab) = tab {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // The tab stays connected for the rest of the test.
+        std::mem::forget(rx);
+        s.open_for_user.globals.register(tab.to_owned(), None, tx);
+        body["clientId"] = json!(tab);
+    }
     let req = axum::http::Request::post(format!("/api/assistant/cards/{card}/choose"))
         .header("content-type", "application/json")
-        .body(axum::body::Body::from(json!({"optionId": option}).to_string()))
+        .body(axum::body::Body::from(body.to_string()))
         .unwrap();
     let resp = crate::assistant::routes().with_state(s.clone()).oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
@@ -262,7 +272,10 @@ async fn off_waits_for_the_evening_card_then_runs_one_item_to_done() {
     assert_eq!(f.night().state, "awaiting");
     // The user presses Start tonight, through the card's own route (the card has no manager chat behind it).
     assert_eq!(card["okOffered"], true, "the evening card can be pressed: {card}");
-    let (status, body) = press_card(&f.s, card["id"].as_str().unwrap(), night::CARD_START).await;
+    // A request with PPM's token but no open PPM window (a chat's own `curl`) cannot press it (review H1 round 3).
+    let (status, body) = press_card(&f.s, card["id"].as_str().unwrap(), night::CARD_START, None).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = press_card(&f.s, card["id"].as_str().unwrap(), night::CARD_START, Some("e2e-tab-0001")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["data"]["to"], "ppm");
     f.tick("23:31").await;
@@ -348,7 +361,8 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     assert!(delegated["permissionDecisionReason"].as_str().unwrap().contains("send_to_session"), "{delegated}");
     assert_eq!(answers[3]["response"]["response"], json!({}), "memory_search runs");
     // Writing the repository's hooks, or leaving the worktree, is refused too (review H3).
-    for (i, what) in [(4, "repository"), (5, "leaves the worktree")] {
+    // (The scratch PPM folder is under /tmp here, so `..` reads as PPM's own folder rather than "leaves the worktree".)
+    for (i, what) in [(4, "repository"), (5, "refused. ..")] {
         let r = &answers[i]["response"]["response"]["hookSpecificOutput"];
         assert_eq!(r["permissionDecision"], "deny", "{answers:?}");
         assert!(r["permissionDecisionReason"].as_str().unwrap().contains(what), "{r}");

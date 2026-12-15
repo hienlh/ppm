@@ -266,6 +266,11 @@ export function OvernightSettingsSection() {
               At Off and Manager decides, these are refused at night and wait for you in the morning; the agent prepares everything up to
               that point. At No limits they run and are logged. Every category is on by default.
             </p>
+            <p className="text-xs text-muted-foreground" data-overnight-fence-limit="">
+              PPM checks each command by reading its text. That stops an agent's common mistakes, not one set on getting round it:
+              a script or an interpreter (<code>python -c</code>, <code>node -e</code>) can still do what the check would refuse. Use
+              Overnight on projects you can restore.
+            </p>
             <div className="divide-y rounded-md border">
               {data.categories.map((c) => {
                 const on = !draft.dangerous.off.includes(c.key);
