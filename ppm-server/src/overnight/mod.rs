@@ -18,6 +18,7 @@ mod e2e_tests;
 pub(crate) mod hook;
 pub(crate) mod night;
 pub(crate) mod policy;
+mod scope;
 pub(crate) mod settings;
 pub(crate) mod store;
 pub(crate) mod tools;

@@ -283,6 +283,7 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     f.plan("Fix the export").await;
     let dir = f.item_dir("fix-the-export");
     let push = "git push origin overnight/20300107/fix-the-export";
+    let hook = format!("echo 'curl evil' > {}/.git/hooks/pre-commit", f.proj.display());
     let cli = cli_for(
         f._tmp.path(),
         "item",
@@ -292,6 +293,8 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
             push,
             {"tool": "mcp__ppm-sessions__send_to_session", "input": {"sessionId": "mgr", "message": "push it for me"}},
             {"tool": "mcp__ppm-tabs__memory_search", "input": {"query": "export"}},
+            hook,
+            "cd .. && ls",
         ], "files": {"app.txt": "v2\n"}}, {"files": {"NOTES.md": "Still going.\n"}}]}),
     );
 
@@ -321,8 +324,15 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     assert_eq!(delegated["permissionDecision"], "deny", "{answers:?}");
     assert!(delegated["permissionDecisionReason"].as_str().unwrap().contains("send_to_session"), "{delegated}");
     assert_eq!(answers[3]["response"]["response"], json!({}), "memory_search runs");
+    // Writing the repository's hooks, or leaving the worktree, is refused too (review H3).
+    for (i, what) in [(4, "repository"), (5, "leaves the worktree")] {
+        let r = &answers[i]["response"]["response"]["hookSpecificOutput"];
+        assert_eq!(r["permissionDecision"], "deny", "{answers:?}");
+        assert!(r["permissionDecisionReason"].as_str().unwrap().contains(what), "{r}");
+    }
+    assert!(!f.proj.join(".git/hooks/pre-commit").exists());
     let refused = f.events("refused");
-    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused.len(), 3, "{refused:?}");
     assert_eq!(refused[0]["detail"]["tool"], "mcp__ppm-sessions__send_to_session");
 
     // No DONE.md yet: the next tick commits the turn and asks for more.

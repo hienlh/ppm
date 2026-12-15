@@ -12,7 +12,7 @@ use super::store;
 use crate::smart_approval::smart_call::claude_smart_call;
 use crate::Server;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `Some(reason)` when the call must not run; `None` when the chat's own pipeline decides.
 pub(crate) async fn check_claude(s: &Server, session: &str, tool: &str, input: &Value, hook_cwd: Option<&str>) -> Option<String> {
@@ -47,8 +47,16 @@ fn check_blocking(s: &Server, session: &str, tool: &str, input: &Value, hook_cwd
         .collect();
     let commands = binding.settings.dangerous.commands();
     let paths = binding.settings.dangerous.paths();
-    let ctx = CallContext { worktree: Path::new(&worktree), night_branches: &branches, extra_commands: &commands, extra_paths: &paths };
     let cwd = hook_cwd.unwrap_or(&worktree);
+    let forbidden = shared_git_dirs(Path::new(&worktree));
+    let ctx = CallContext {
+        worktree: Path::new(&worktree),
+        night_branches: &branches,
+        extra_commands: &commands,
+        extra_paths: &paths,
+        cwd: Some(Path::new(cwd)),
+        forbidden: &forbidden,
+    };
     let call = claude_smart_call(tool, input, Some(cwd));
     let level = binding.settings.autonomy;
     let now = super::now_ms();
@@ -99,6 +107,24 @@ fn check_blocking(s: &Server, session: &str, tool: &str, input: &Value, hook_cwd
             None
         }
     }
+}
+
+/// The repository's common git dir (its config, hooks and every branch) and, when that is `<repo>/.git`, the main
+/// checkout. A night's worktree shares both with the user's own work.
+fn shared_git_dirs(worktree: &Path) -> Vec<PathBuf> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(worktree)
+        .output();
+    let Some(dir) = out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()) else {
+        return Vec::new();
+    };
+    let dir = PathBuf::from(dir);
+    let mut dirs = vec![dir.clone()];
+    if dir.file_name().is_some_and(|n| n == ".git") {
+        dirs.extend(dir.parent().map(Path::to_path_buf));
+    }
+    dirs
 }
 
 /// The database could not be opened: refuse when the call runs under a night's folder, where the fence must hold.
