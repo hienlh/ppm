@@ -54,8 +54,22 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// A deleted chat's graded turns go with it.
+pub(crate) fn forget_session(db: &Connection, session: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM run_outcomes WHERE session_id=?1", [session])?;
+    Ok(())
+}
+
+/// A removed project's graded turns go with it.
+pub(crate) fn forget_project(db: &Connection, project: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM run_outcomes WHERE project=?1", [project])?;
+    Ok(())
+}
+
 /// The sink a chat gives its trace recorder: grades and stores each finished turn off the chat's thread, then tells the
-/// chat's tabs (`run_outcome`) and keeps the row in the chat's state for the next greeting while the chat is idle.
+/// chat's tabs (`run_outcome`), every device (`learn:changed` on `/ws/global`, for the Learning window) and keeps the
+/// row in the chat's state for the next greeting while the chat is idle. One writer per chat takes the events in the
+/// order the trace saw them, so a correction never lands before the row it marks.
 /// A row is keyed by the chat's id as its tabs and its greeting know it (`state.sessionId`, which follows a Claude
 /// rename), never by the provider's own id: a Codex chat keeps its id while its thread has another.
 pub(crate) fn chat_sink(
@@ -66,43 +80,96 @@ pub(crate) fn chat_sink(
     events: tokio::sync::broadcast::Sender<Value>,
     state: std::sync::Arc<std::sync::Mutex<Value>>,
 ) -> scorecard::ScoreSink {
+    let queue: std::sync::Arc<std::sync::Mutex<(std::collections::VecDeque<scorecard::ScoreEvent>, bool)>> = Default::default();
     std::sync::Arc::new(move |event: scorecard::ScoreEvent| {
-        let (server, project, fallback_id, events, state) = (server.clone(), project.clone(), fallback_id.clone(), events.clone(), state.clone());
-        let work = move || {
-            let db = match crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)) {
-                Ok(db) => db,
-                Err(e) => return log_warn!("learn", "scorecard: could not open the database: {e}"),
-            };
-            if !scorecard::enabled(&db) {
-                return;
+        {
+            let mut q = queue.lock().unwrap();
+            q.0.push_back(event);
+            if q.1 {
+                return; // the writer already running takes it next
             }
-            let id = state.lock().unwrap()["sessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or(fallback_id);
-            match event {
-                scorecard::ScoreEvent::Finished(outcome) => match scorecard::insert(&db, &id, &project, provider, &outcome) {
-                    Ok(row) => {
-                        let shown = if row["grade"] == "clean" { Value::Null } else { row.clone() };
-                        {
-                            let mut s = state.lock().unwrap();
-                            if s["phase"] == "idle" || s["phase"].is_null() {
-                                s["runOutcome"] = shown;
-                            }
-                        }
-                        let _ = events.send(json!({"type": "run_outcome", "sessionId": id, "outcome": row}));
-                    }
-                    Err(e) => log_warn!("learn", "session={id} scorecard row not stored: {e}"),
-                },
-                scorecard::ScoreEvent::Corrected { turn_id } => {
-                    if let Err(e) = scorecard::mark_corrected(&db, &id, &turn_id) {
-                        log_warn!("learn", "session={id} correction not stored: {e}");
-                    }
+            q.1 = true;
+        }
+        let (server, project, fallback_id, events, state, queue) =
+            (server.clone(), project.clone(), fallback_id.clone(), events.clone(), state.clone(), queue.clone());
+        let work = move || loop {
+            let Some(event) = ({
+                let mut q = queue.lock().unwrap();
+                let next = q.0.pop_front();
+                if next.is_none() {
+                    q.1 = false;
                 }
-            }
+                next
+            }) else {
+                return;
+            };
+            write_one(&server, &project, provider, &fallback_id, &events, &state, event);
         };
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => drop(rt.spawn_blocking(work)),
             Err(_) => drop(std::thread::spawn(work)),
         }
     })
+}
+
+fn write_one(
+    server: &Server,
+    project: &str,
+    provider: &str,
+    fallback_id: &str,
+    events: &tokio::sync::broadcast::Sender<Value>,
+    state: &std::sync::Mutex<Value>,
+    event: scorecard::ScoreEvent,
+) {
+    let db = match crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)) {
+        Ok(db) => db,
+        Err(e) => return log_warn!("learn", "scorecard: could not open the database: {e}"),
+    };
+    if !scorecard::enabled(&db) {
+        return;
+    }
+    let id = state.lock().unwrap()["sessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| fallback_id.to_owned());
+    match event {
+        scorecard::ScoreEvent::Finished(outcome) => match scorecard::insert(&db, &id, project, provider, &outcome) {
+            Ok(row) => {
+                let shown = if row["grade"] == "clean" { Value::Null } else { row.clone() };
+                {
+                    let mut s = state.lock().unwrap();
+                    if s["phase"] == "idle" || s["phase"].is_null() {
+                        s["runOutcome"] = shown;
+                    }
+                }
+                let _ = events.send(json!({"type": "run_outcome", "sessionId": id, "outcome": row}));
+                announce(server, project);
+            }
+            Err(e) => log_warn!("learn", "session={id} scorecard row not stored: {e}"),
+        },
+        scorecard::ScoreEvent::Corrected { turn_id } => match scorecard::mark_corrected(&db, &id, &turn_id) {
+            Ok(Some(row)) => {
+                // The line under the chat follows when it is about this very turn (a reload, or a turn that ended
+                // before the correction reached the writer).
+                let shown = {
+                    let mut s = state.lock().unwrap();
+                    let same = s["runOutcome"]["id"] == row["id"] || s["runOutcome"].is_null() && s["phase"] == "idle";
+                    if same && (s["phase"] == "idle" || s["phase"].is_null()) {
+                        s["runOutcome"] = row.clone();
+                    }
+                    same
+                };
+                if shown {
+                    let _ = events.send(json!({"type": "run_outcome", "sessionId": id, "outcome": row}));
+                }
+                announce(server, project);
+            }
+            Ok(None) => {}
+            Err(e) => log_warn!("learn", "session={id} correction not stored: {e}"),
+        },
+    }
+}
+
+/// `learn:changed` on `/ws/global`: the Learning window reads again.
+pub(crate) fn announce(server: &Server, project: &str) {
+    let _ = server.events.send(json!({"type": "learn:changed", "projects": [project]}).to_string());
 }
 
 /// The line under a chat's last turn after a reload: its newest row when that was not clean (`runOutcome` in the
@@ -220,6 +287,46 @@ mod tests {
         assert_eq!(state.lock().unwrap()["runOutcome"]["sessionId"], "chat-1");
         assert_eq!(greeting_outcome(&s, "chat-1".into(), true).await["grade"], "rough");
         assert!(greeting_outcome(&s, "chat-1".into(), false).await.is_null(), "nothing while a turn runs");
+    }
+
+    /// A correction sent right behind the turn it marks lands after that turn's row, every time (one writer per chat).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_correction_right_behind_its_turn_is_never_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        drop(crate::storage::open(tmp.path()).unwrap());
+        let mut global = s.events.subscribe();
+        let (events, _rx) = tokio::sync::broadcast::channel(64);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(json!({"sessionId": "chat-1", "phase": "streaming"})));
+        let sink = chat_sink(s.clone(), "alpha".into(), "claude", "chat-1".into(), events, state);
+        for n in 0..20 {
+            let t = scorecard::Tally::new(1, "ws");
+            sink(scorecard::ScoreEvent::Finished(t.finish(Some(format!("turn-{n}")), "done", 2)));
+            sink(scorecard::ScoreEvent::Corrected { turn_id: format!("turn-{n}") });
+        }
+        let db = crate::storage::open(tmp.path()).unwrap();
+        for _ in 0..100 {
+            let done: i64 = db.query_row("SELECT count(*) FROM run_outcomes WHERE corrected=1", [], |r| r.get(0)).unwrap();
+            if done == 20 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let rough: i64 = db.query_row("SELECT count(*) FROM run_outcomes WHERE corrected=1 AND grade='rough'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rough, 20, "every turn was stored before its correction");
+        assert!(global.try_recv().unwrap().contains("\"learn:changed\""));
+    }
+
+    #[test]
+    fn forgetting_a_project_keeps_other_projects_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        for p in ["alpha", "beta"] {
+            scorecard::insert(&db, "s", p, "claude", &scorecard::Tally::new(1, "ws").finish(None, "done", 2)).unwrap();
+        }
+        forget_project(&db, "alpha").unwrap();
+        let left: String = db.query_row("SELECT group_concat(project) FROM run_outcomes", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, "beta");
     }
 
     #[tokio::test]

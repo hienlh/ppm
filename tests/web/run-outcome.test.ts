@@ -1,6 +1,6 @@
 /** The scorecard's words (ppm/154 phase A): what a chat's line and the Learning window say. */
 import { expect, it } from "bun:test";
-import { describeRunOutcome, describeTotals, runOutcomeReasons, showsRunLine, type RunOutcome } from "../../src/shared/run-outcome";
+import { describeRunOutcome, describeTotals, runOutcomeReasons, showsRunLine, stopCoversRun, type RunOutcome } from "../../src/shared/run-outcome";
 
 const row = (over: Partial<RunOutcome> = {}): RunOutcome => ({
   id: 1, sessionId: "s", project: "p", providerId: "claude", turnId: "t", origin: "ws", startedAt: 0, endedAt: 1,
@@ -39,4 +39,12 @@ it("sums a period without counting stopped runs in the shares", () => {
   ]);
   const none = { ...totals, runs: 0, clean: 0, rough: 0, failed: 0, cancelled: 0, corrections: 0 };
   expect(describeTotals({ totals: none, costPerClosedTask: null })).toEqual(["Clean –", "Rough –", "Failed –", "Corrections 0"]);
+});
+
+it("lets the stop bar speak for the run it belongs to, and not for a later one", () => {
+  const run = row({ grade: "failed", startedAt: 1000, endedAt: 2000 });
+  expect(stopCoversRun({ at: 1990 }, run)).toBe(true);
+  expect(stopCoversRun({ at: 900 }, run)).toBe(false);
+  expect(stopCoversRun(null, run)).toBe(false);
+  expect(stopCoversRun({ at: 1990 }, null)).toBe(false);
 });

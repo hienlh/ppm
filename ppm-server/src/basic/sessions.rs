@@ -560,6 +560,8 @@ pub(crate) fn delete_session_in_tx(
         c.execute("DELETE FROM session_unread WHERE session_id=?1", [id])?;
         c.execute("DELETE FROM chat_branches WHERE child=?1 OR parent=?1", [id])?;
         c.execute("DELETE FROM chat_drafts WHERE project_path=?1 AND session_id=?2", params![path, id])?;
+        // How its turns went (ppm/154) goes with the chat.
+        crate::learn::forget_session(c, id)?;
     }
     Ok(DeletedSession { ids: rows, removed_schedules, transcripts })
 }
@@ -1198,6 +1200,26 @@ mod tests {
         assert_eq!(deleted.removed_schedules, 1);
         let left: i64 = db.query_row("SELECT COUNT(*) FROM schedules WHERE kind='session'", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    /// ppm/154: a deleted chat's graded turns go with it, under its own id and its thread's; another chat's stay.
+    #[test]
+    fn delete_session_removes_its_run_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::storage::open(dir.path()).unwrap();
+        let proj_path = dir.path().to_string_lossy().into_owned();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj_path]).unwrap();
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('orig-cx','demo','Codex','2026-12-02T00:00:00.000Z')", []).unwrap();
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('orig-cx','thread-cx')", []).unwrap();
+        for session in ["orig-cx", "thread-cx", "other"] {
+            let o = crate::learn::scorecard::Tally::new(1, "ws").finish(Some("t".into()), "done", 2);
+            crate::learn::scorecard::insert(&db, session, "demo", "codex", &o).unwrap();
+        }
+        let tabs = crate::tab_tools::Tokens::default();
+        delete_session_transactional(&mut db, &tabs, &proj_path, &["orig-cx"]).unwrap();
+        let left: Vec<String> = db.prepare("SELECT session_id FROM run_outcomes").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(left, vec!["other".to_owned()]);
     }
 
     #[test]
