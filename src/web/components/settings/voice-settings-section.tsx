@@ -144,8 +144,8 @@ export function VoiceSettingsSection() {
   return (
     <div className="space-y-6">
       <VoiceMessageSettings onEnabledChange={setVoiceMessagesOn} />
-      {/* Replies answer voice messages: without them there is nothing to answer. */}
-      {voiceMessagesOn && <VoiceReplySettings />}
+      {/* Listen works on every answer, voice messages or not (the browser's voice needs nothing). */}
+      <VoiceReplySettings />
 
       {!voiceMessagesOn && (
       <section className="space-y-3">

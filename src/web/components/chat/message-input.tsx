@@ -16,7 +16,7 @@ import { downscaleImage } from "@/lib/image-resize";
 import { convertToWebImage, conversionKind } from "@/lib/image-convert";
 import { INLINE_IMAGE_LIMITS } from "@/lib/image-resize-limits";
 import { cn, randomId } from "@/lib/utils";
-import { autoListenReady, voiceEngineInstalled } from "@/lib/voice-reply-client";
+import { autoListenReady, noteDictated, voiceEngineInstalled } from "@/lib/voice-reply-client";
 import { ensureVoiceReplyListening, primeVoiceReplyAudio } from "@/lib/voice-reply-store";
 import { ownsGlobalShortcut } from "@/lib/owns-global-shortcut";
 import { SEND_TO_CHAT_EVENT, SEND_TO_CHAT_ACK_EVENT, type SendToChatAck, type SendToChatDetail } from "@/lib/send-to-chat";
@@ -432,6 +432,8 @@ export const MessageInput = memo(function MessageInput({
     const prefix = preVoiceTextRef.current;
     const newValue = prefix ? prefix + " " + text : text;
     writeTextareas(newValue);
+    // A message dictated with the mic counts as spoken for Auto-listen ("after a voice message").
+    noteDictated();
     // Auto-resize textarea (only when CSS field-sizing is unsupported)
     if (needsJsResize.current) {
       requestAnimationFrame(() => {
@@ -1396,7 +1398,12 @@ export const MessageInput = memo(function MessageInput({
           ) : voice.supported && (
             <button
               type="button"
-              onClick={(e) => { e.stopPropagation(); handleVoiceToggle(); }}
+              onClick={(e) => {
+                e.stopPropagation();
+                // The tap a dictated message's Auto-listen answer will need (iOS speaks only after one).
+                if (autoListenReady()) primeVoiceReplyAudio();
+                handleVoiceToggle();
+              }}
               disabled={disabled || isTranscribing}
               className={voice.isListening ? `${SQUARE_BUTTON} !bg-error !text-white animate-pulse` : SQUARE_BUTTON}
               aria-label={micLabel}

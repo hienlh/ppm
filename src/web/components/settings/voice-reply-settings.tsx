@@ -1,8 +1,10 @@
 /**
- * Settings → Voice, voice replies: installing the engine (the model's license is shown and has to
- * be agreed to before anything downloads), which brings Listen to every answer; Auto-listen, which
- * reads the answer to a voice message aloud by itself; the voice, speed and quality; "Listen" to
- * hear a voice; and Remove.
+ * Settings → Voice, reading answers aloud: Auto-listen (the answer to a voice message read aloud by
+ * itself) and after which messages; who reads — the browser's own voice (the default: nothing to
+ * install, a voice per language this device picks) or the PPM voice on this computer; the speed,
+ * shared by both. Then the PPM voice itself: installing it (the model's license is shown and has
+ * to be agreed to before anything downloads), its voice and quality, "Listen" to hear it, and
+ * Remove. Telegram voice notes always come from the PPM voice, so the pane says when they cannot.
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
@@ -12,9 +14,12 @@ import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { SwitchRow } from "./settings-rows";
 import { ConfirmDialog } from "./assistant/assistant-settings-dialog";
 import {
-  fetchTtsStatus, installTts, previewVoice, putVoiceReplySettings, uninstallTts, voiceEngineChanged, type TtsStatusView,
+  fetchTtsStatus, installTts, noteVoiceReplySettings, previewVoice, putVoiceReplySettings, uninstallTts, voiceEngineChanged,
+  type TtsStatusView,
 } from "@/lib/voice-reply-client";
-import type { VoiceReplyPatch } from "../../../shared/voice-reply-settings";
+import type { VoiceReplyEngine, VoiceReplyPatch } from "../../../shared/voice-reply-settings";
+import { BrowserVoiceRows } from "./browser-voice-settings";
+import { browserSpeechSupported } from "@/lib/browser-voice";
 
 const SPEEDS = [0.8, 0.9, 1, 1.1, 1.2, 1.3];
 const mb = (bytes: number) => `${Math.round(bytes / 1_000_000)} MB`;
@@ -64,8 +69,9 @@ export function VoiceReplySettings() {
     try {
       const settings = await putVoiceReplySettings(patch);
       setStatus((s) => (s ? { ...s, settings } : s));
-      // Auto-listen switched: the composer reads again whether a Send should unlock audio.
-      if (patch.enabled !== undefined) voiceEngineChanged();
+      noteVoiceReplySettings(settings);
+      // Auto-listen or the engine changed: Listen and the composer read again how to read aloud.
+      if (patch.enabled !== undefined || patch.engine !== undefined) voiceEngineChanged();
     } catch (e) {
       toast.error("Could not save the voice reply settings", { description: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -116,17 +122,86 @@ export function VoiceReplySettings() {
 
   const s = status.settings;
   const job = status.job;
+  const browser = browserSpeechSupported();
+  const engine: VoiceReplyEngine = s.engine === "host" ? "host" : "browser";
+  // What actually reads in a chat (`listenMode`): the PPM voice only once it is installed.
+  const hostReads = engine === "host" && status.installed;
   return (
     <section>
-      <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-text-3">Voice replies</div>
+      <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-text-3">Read aloud</div>
       <div className="divide-y divide-border-soft overflow-hidden rounded-xl border border-border bg-panel">
         <SwitchRow
           label="Auto-listen"
-          note="Once the voice engine is installed, every answer has a Listen button beside Reply that reads it aloud on this host. With Auto-listen on, the answer to a voice message is read aloud and starts playing by itself. The written answer stays as it is."
+          note="Every answer has a Listen button beside Reply that reads the whole answer aloud, with Pause and Stop. With Auto-listen on, the answer to a voice message is also read aloud by itself, in the tab you sent it from. The written answer stays as it is."
           checked={s.enabled === true}
           disabled={busy}
           onChange={(enabled) => void save({ enabled })}
         />
+        {s.enabled === true && (
+          <Row label="Auto-listen after" note="A message dictated with the mic counts as a voice message.">
+            <Select
+              value={s.when}
+              label="Which answers Auto-listen reads aloud"
+              disabled={busy}
+              options={[["voice", "After a voice message"], ["always", "After every message"]]}
+              onChange={(when) => void save({ when: when as "voice" | "always" })}
+            />
+          </Row>
+        )}
+        <div className="space-y-2 px-4 py-3" role="radiogroup" aria-label="Who reads answers aloud">
+          <p className="text-sm">Voice</p>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <EngineChoice
+              label="Browser"
+              note={browser
+                ? "Your browser's or phone's own voice. Nothing to install; starts at once."
+                : "This browser has no voice of its own to read with."}
+              active={engine === "browser"}
+              disabled={busy}
+              onSelect={() => void save({ engine: "browser" })}
+            />
+            <EngineChoice
+              label="PPM voice on this computer"
+              note={status.installed
+                ? "Supertonic 3, read on the PPM host. The same voice on every device."
+                : status.supported ? "Supertonic 3, read on the PPM host. Install it below first." : "Not available for this host's platform."}
+              active={engine === "host"}
+              disabled={busy || !status.supported}
+              onSelect={() => void save({ engine: "host" })}
+            />
+          </div>
+          {engine === "host" && !status.installed && (
+            <p className="text-xs text-warning">
+              Until the PPM voice is installed, answers are read with {browser ? "the browser's voice" : "nothing: this browser has no voice"}.
+            </p>
+          )}
+          {engine === "browser" && !browser && (
+            <p className="text-xs text-warning">
+              This browser cannot read aloud{status.installed ? ", so answers are read with the PPM voice" : ". Install the PPM voice below, or use Chrome, Edge, Safari or Firefox"}.
+            </p>
+          )}
+        </div>
+        {!hostReads && browser && <BrowserVoiceRows speed={s.speed} />}
+        <Row label="Speed">
+          <Select
+            value={String(s.speed)}
+            label="Speed"
+            disabled={busy}
+            options={SPEEDS.map((v) => [String(v), `${v}×`])}
+            onChange={(speed) => void save({ speed: Number(speed) })}
+          />
+        </Row>
+        <Row label="Telegram">
+          {!status.installed
+            ? "Voice notes on Telegram need the PPM voice on this computer (a browser voice makes no audio file). Without it, the answer arrives as text only."
+            : !status.ffmpeg
+              ? "Install ffmpeg on this host to also get voice replies on Telegram."
+              : "Answers to voice messages sent on Telegram come back as voice notes in the PPM voice."}
+        </Row>
+      </div>
+
+      <div className="mb-2 mt-5 text-[11px] font-semibold uppercase tracking-wider text-text-3">PPM voice on this computer</div>
+      <div className="divide-y divide-border-soft overflow-hidden rounded-xl border border-border bg-panel">
         {!status.supported && <Row label="Not available">This host's platform has no build of the speech engine.</Row>}
 
         {status.supported && !status.installed && (
@@ -172,17 +247,6 @@ export function VoiceReplySettings() {
 
         {status.installed && (
           <>
-            {s.enabled === true && (
-              <Row label="Auto-listen after">
-                <Select
-                  value={s.when}
-                  label="Which answers Auto-listen reads aloud"
-                  disabled={busy}
-                  options={[["voice", "After a voice message"], ["always", "After every message"]]}
-                  onChange={(when) => void save({ when: when as "voice" | "always" })}
-                />
-              </Row>
-            )}
             <Row label="Voice">
               <div className="flex items-center gap-2">
                 <Select
@@ -198,15 +262,6 @@ export function VoiceReplySettings() {
                 </Button>
               </div>
             </Row>
-            <Row label="Speed">
-              <Select
-                value={String(s.speed)}
-                label="Speed"
-                disabled={busy}
-                options={SPEEDS.map((v) => [String(v), `${v}×`])}
-                onChange={(speed) => void save({ speed: Number(speed) })}
-              />
-            </Row>
             <Row label="Quality" note="Fast is ready in about half the time, but its speech is noticeably rougher and some words come out wrong.">
               <Select
                 value={s.quality}
@@ -216,7 +271,6 @@ export function VoiceReplySettings() {
                 onChange={(quality) => void save({ quality: quality as "high" | "fast" })}
               />
             </Row>
-            {!status.ffmpeg && <Row label="Telegram">Install ffmpeg on this host to also get voice replies on Telegram.</Row>}
             <Row label="Engine" note={`Supertonic 3 · ${status.license.name}`}>
               <Button variant="ghost" className={TEXT_BUTTON} disabled={busy} onClick={() => setConfirmingRemove(true)}>Remove</Button>
             </Row>
@@ -267,5 +321,23 @@ function Select({ value, label, options, disabled, onChange }: {
       </select>
       <ChevronDown className="pointer-events-none absolute right-2 size-3 text-text-3" />
     </label>
+  );
+}
+
+function EngineChoice({ label, note, active, disabled, onSelect }: {
+  label: string; note: string; active: boolean; disabled?: boolean; onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={active}
+      disabled={disabled}
+      onClick={onSelect}
+      className={`flex-1 rounded-lg border px-3 py-2 text-left transition-colors disabled:opacity-50 ${active ? "border-primary ring-2 ring-primary" : "border-border hover:bg-surface"}`}
+    >
+      <span className="block text-sm font-medium">{label}</span>
+      <span className="block text-xs text-muted-foreground">{note}</span>
+    </button>
   );
 }

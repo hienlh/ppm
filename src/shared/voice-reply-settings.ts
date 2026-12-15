@@ -6,6 +6,12 @@
 
 /** Read the answer aloud after a voice message only, or after every message the user sends. */
 export type VoiceReplyWhen = "voice" | "always";
+/**
+ * Who reads an answer aloud: the browser's (or phone's) own voice, the default, or the PPM voice
+ * installed on this computer (sherpa-onnx). Telegram voice notes always need the PPM voice.
+ * ppm-rs only: TS has the PPM voice alone (`docs/ts-sync.md` → Deliberate differences).
+ */
+export type VoiceReplyEngine = "browser" | "host";
 /** `high` = 8 flow-matching steps (the default, ~7 s per 30 s of speech), `fast` = 5 (~3.6 s). */
 export type VoiceReplyQuality = "high" | "fast";
 
@@ -13,6 +19,7 @@ export interface VoiceReplyConfig {
   /** The feature intro's answer (or the Settings switch); undefined = not chosen = off. */
   enabled?: boolean;
   when: VoiceReplyWhen;
+  engine: VoiceReplyEngine;
   /** A preset voice of the model; 0 is Supertonic's F1, the default chosen for the Assistant. */
   sid: number;
   /** 0.8–1.3; larger is faster. */
@@ -24,7 +31,7 @@ export const VOICE_REPLY_SPEED_MIN = 0.8;
 export const VOICE_REPLY_SPEED_MAX = 1.3;
 export const VOICE_REPLY_STEPS: Readonly<Record<VoiceReplyQuality, number>> = { high: 8, fast: 5 };
 
-export const DEFAULT_VOICE_REPLY_CONFIG: Readonly<VoiceReplyConfig> = { when: "voice", sid: 0, speed: 1, quality: "high" };
+export const DEFAULT_VOICE_REPLY_CONFIG: Readonly<VoiceReplyConfig> = { when: "voice", engine: "browser", sid: 0, speed: 1, quality: "high" };
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -37,6 +44,7 @@ export function normalizeVoiceReplyConfig(raw: unknown, voices = 10): VoiceReply
     : DEFAULT_VOICE_REPLY_CONFIG.speed;
   const config: VoiceReplyConfig = {
     when: v.when === "always" ? "always" : "voice",
+    engine: v.engine === "host" ? "host" : "browser",
     sid,
     speed,
     quality: v.quality === "fast" ? "fast" : "high",
