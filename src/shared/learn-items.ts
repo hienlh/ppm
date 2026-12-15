@@ -130,7 +130,8 @@ export interface SessionLessons {
 /** "PPM suggested 2 lessons" / "PPM learned: …" — the words of the line under a chat; null when it has nothing. */
 export function sessionLessonsText(v: SessionLessons | null): string | null {
   if (!v) return null;
-  if (v.learned.length) return "PPM learned: " + v.learned[0].lesson + (v.learned.length > 1 ? " (+" + (v.learned.length - 1) + " more)" : "");
+  const first = v.learned[0];
+  if (first) return "PPM learned: " + first.lesson + (v.learned.length > 1 ? " (+" + (v.learned.length - 1) + " more)" : "");
   if (v.suggested) return "PPM suggested " + v.suggested + (v.suggested === 1 ? " lesson" : " lessons");
   return null;
 }
