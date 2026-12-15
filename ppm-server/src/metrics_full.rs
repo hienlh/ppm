@@ -8,6 +8,9 @@
 //! `process-grouping.ts`, `process-cpu-delta.ts`, `process-io-delta.ts`, `rate-delta.ts`).
 #[path = "metrics_full_win.rs"]
 pub(crate) mod win_collect;
+#[path = "metrics_full_darwin.rs"]
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod darwin_collect;
 #[path = "metrics_full_linux.rs"]
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) mod linux_collect;
@@ -93,16 +96,19 @@ pub(crate) struct Raw {
     disk_write: Option<f64>,
     gpu_pct: Option<f64>,
     gpu_mem_mb: Option<f64>,
+    /// Cumulative per-process network bytes: only macOS has an unprivileged source (`nettop`).
+    net_in: Option<f64>,
+    net_out: Option<f64>,
 }
 
 #[cfg(any(not(windows), test))]
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn read(path: &str) -> Option<String> {
     fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// JS `parseInt(x, 10)`: the digits at the front, or `None` for NaN.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn parse_int(text: &str) -> Option<i64> {
     let t = js_trim(text);
     let (negative, rest) = match t.strip_prefix('-') {
@@ -114,7 +120,7 @@ fn parse_int(text: &str) -> Option<i64> {
     Some(if negative { -n } else { n })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 struct Stat {
     comm: String,
     ppid: i64,
@@ -125,7 +131,7 @@ struct Stat {
 }
 
 /// `/proc/<pid>/stat`, split on the LAST `)`: a name may hold spaces and parentheses.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn stat_of(pid: i64) -> Option<Stat> {
     let text = read(&format!("/proc/{pid}/stat"))?;
     let (open, close) = (text.find('(')?, text.rfind(')')?);
@@ -138,7 +144,7 @@ fn stat_of(pid: i64) -> Option<Stat> {
 }
 
 /// `read_bytes` / `write_bytes` from `/proc/<pid>/io`: `None` when neither is there (another user's process refuses).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn io_of(pid: i64) -> Option<(f64, f64)> {
     let text = read(&format!("/proc/{pid}/io"))?;
     let (mut r, mut w): (Option<f64>, Option<f64>) = (None, None);
@@ -164,7 +170,7 @@ fn io_of(pid: i64) -> Option<(f64, f64)> {
 }
 
 /// `VmSwap` in MB: a kernel thread has no such line, which is 0 swapped, not unknown; an unreadable process is `None`.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn swap_of(pid: i64) -> Option<f64> {
     let status = read(&format!("/proc/{pid}/status"))?;
     let kb = status
@@ -216,7 +222,7 @@ fn service_key(cgroup: &str, self_uid: u64) -> Option<String> {
 }
 
 /// The whole table, or `None` when `/proc` cannot be read.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn read_table() -> Option<Vec<Raw>> {
     let names: Vec<String> = fs::read_dir("/proc").ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let uptime: f64 = read("/proc/uptime")?.split_whitespace().next()?.parse().ok()?;
@@ -253,6 +259,8 @@ fn read_table() -> Option<Vec<Raw>> {
             disk_write: io.map(|i| i.1),
             gpu_pct: None,
             gpu_mem_mb: None,
+            net_in: None,
+            net_out: None,
         });
     }
     (!out.is_empty()).then_some(out)
@@ -261,10 +269,10 @@ fn read_table() -> Option<Vec<Raw>> {
 // ---- per-process GPU, from DRM fdinfo (`gpu-fdinfo-linux.ts`)
 
 /// How far apart the full `/proc` rescans are; in between only the pids already known to hold a DRM fd are re-read.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const DRM_RESCAN_MS: i64 = 10_000;
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 struct DrmClient {
     pdev: String,
     client_id: String,
@@ -275,7 +283,7 @@ struct DrmClient {
 }
 
 /// "74920 KiB" (i915) or a bare byte count (amdgpu).
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn memory_value(value: &str) -> f64 {
     let mut parts = value.split_whitespace();
     let Some(n) = parts.next().and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()) else { return 0.0 };
@@ -288,7 +296,7 @@ fn memory_value(value: &str) -> f64 {
 }
 
 /// One fdinfo file: `None` when it is not a DRM fd, which is nearly all of them.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn parse_drm_fdinfo(text: &str, pid: i64) -> Option<DrmClient> {
     let (mut pdev, mut client_id) = (String::new(), String::new());
     let (mut vram, mut shared) = (0.0, 0.0);
@@ -323,7 +331,7 @@ fn parse_drm_fdinfo(text: &str, pid: i64) -> Option<DrmClient> {
 }
 
 /// Every distinct DRM client, by (pdev, client id); the lowest pid holding one is its owner.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn collect_drm_clients(only: Option<&[i64]>) -> Vec<DrmClient> {
     let candidates: Vec<i64> = match only {
         Some(pids) => pids.to_vec(),
@@ -358,7 +366,7 @@ fn collect_drm_clients(only: Option<&[i64]>) -> Vec<DrmClient> {
 }
 
 /// Per-process GPU use: engine busy over the wall interval and the memory each process holds.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[derive(Default)]
 pub(crate) struct Drm {
     /// "<pdev>/<client id>" → engine → cumulative ns, and the clock they were read at.
@@ -367,7 +375,7 @@ pub(crate) struct Drm {
     last_full: i64,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Drm {
     /// Whole-device and per-process DRM usage in one `/proc` walk (`gpu-fdinfo-linux.ts:computeDrmUsage`).
     /// A client absent from the previous read adds no busy time, or a window opened a moment ago would read
@@ -461,6 +469,8 @@ struct Proc {
     disk_write_bps: Option<f64>,
     gpu_pct: Option<f64>,
     gpu_mem_mb: Option<f64>,
+    net_in_bps: Option<f64>,
+    net_out_bps: Option<f64>,
 }
 
 /// Redact first, truncate second: secrets live at the front of argv. The limit counts UTF-16 units, as `String.length`
@@ -492,15 +502,17 @@ pub(crate) struct Counter {
 #[derive(Default)]
 pub(crate) struct State {
     cpu: Option<(i64, HashMap<String, f64>)>,
-    io: Option<(i64, HashMap<String, (Option<f64>, Option<f64>)>)>,
+    io: Option<(i64, HashMap<String, [Option<f64>; 4]>)>,
     #[cfg(not(windows))]
     disk: Option<Counter>,
     #[cfg(not(windows))]
     net: Option<Counter>,
     /// disk, gpu, net, swap: advertised once measured and never withdrawn.
     columns: [bool; 4],
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     drm: Drm,
+    #[cfg(target_os = "macos")]
+    darwin: darwin_collect::DarwinState,
     #[cfg(target_os = "linux")]
     linux_devices: linux_collect::LinuxDeviceState,
     #[cfg(target_os = "linux")]
@@ -584,7 +596,7 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
         }
         next_cpu.insert(k.clone(), r.cpu_ms);
         let before = if usable_io { state.io.as_ref().and_then(|(_, m)| m.get(&k)).copied() } else { None };
-        next_io.insert(k, (r.disk_read, r.disk_write));
+        next_io.insert(k, [r.disk_read, r.disk_write, r.net_in, r.net_out]);
         processes.push(Proc {
             pid: r.pid,
             ppid: r.ppid,
@@ -597,8 +609,10 @@ fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Buil
             started_at: r.started_at,
             ppm: ppm.contains(&r.pid),
             protected: allowed_for_platform(r.pid, &r.name, false, &maps, current_platform(), &guard.pids).is_err(),
-            disk_read_bps: bps(before.and_then(|b| b.0), r.disk_read, wall_sec),
-            disk_write_bps: bps(before.and_then(|b| b.1), r.disk_write, wall_sec),
+            disk_read_bps: bps(before.and_then(|b| b[0]), r.disk_read, wall_sec),
+            disk_write_bps: bps(before.and_then(|b| b[1]), r.disk_write, wall_sec),
+            net_in_bps: bps(before.and_then(|b| b[2]), r.net_in, wall_sec),
+            net_out_bps: bps(before.and_then(|b| b[3]), r.net_out, wall_sec),
             gpu_pct: r.gpu_pct,
             gpu_mem_mb: r.gpu_mem_mb,
         });
@@ -737,6 +751,8 @@ fn group_for_platform(procs: &[Proc], platform: &str, roots: &HashSet<i64>, self
             // A group's engine busy is still a share of one GPU, so it cannot pass 100.
             ("gpuPct", sum_optional(&g.procs, |p| p.gpu_pct).map(|v| v.min(100.0))),
             ("gpuMemMB", sum_optional(&g.procs, |p| p.gpu_mem_mb)),
+            ("netInBps", sum_optional(&g.procs, |p| p.net_in_bps)),
+            ("netOutBps", sum_optional(&g.procs, |p| p.net_out_bps)),
         ] {
             if let Some(v) = value {
                 o.insert(name.into(), num(v));
@@ -771,6 +787,12 @@ fn process_json(p: &Proc) -> Value {
     if let Some(v) = p.disk_write_bps {
         o.insert("diskWriteBps".into(), num(v));
     }
+    if let Some(v) = p.net_in_bps {
+        o.insert("netInBps".into(), num(v));
+    }
+    if let Some(v) = p.net_out_bps {
+        o.insert("netOutBps".into(), num(v));
+    }
     if let Some(v) = p.gpu_pct {
         o.insert("gpuPct".into(), num(v));
     }
@@ -782,7 +804,7 @@ fn process_json(p: &Proc) -> Value {
 
 // ---- whole-machine disk and network counters (`disk-net-collector-linux.ts`, `rate-delta.ts`)
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn is_whole_device(name: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let letters = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase());
@@ -793,7 +815,7 @@ fn is_whole_device(name: &str) -> bool {
         || name.strip_prefix("nvme").and_then(|r| r.split_once('n')).is_some_and(|(c, n)| digits(c) && digits(n))
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn parse_diskstats(text: &str) -> Option<(f64, f64)> {
     let (mut read, mut written, mut matched) = (0.0, 0.0, false);
     for line in text.split('\n') {
@@ -809,7 +831,7 @@ fn parse_diskstats(text: &str) -> Option<(f64, f64)> {
     matched.then_some((read * 512.0, written * 512.0))
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn parse_net_dev(text: &str) -> Option<(f64, f64)> {
     let (mut rx, mut tx, mut matched) = (0.0, 0.0, false);
     for line in text.split('\n') {
@@ -902,7 +924,7 @@ pub(crate) fn tick(snapshot: Value, cores: usize, state: &mut State) -> Value {
     tick_inner(snapshot, cores, state, Vec::new(), None)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn sum_defined(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     if a.is_none() && b.is_none() {
         None
@@ -981,6 +1003,8 @@ fn tick_inner(
                         disk_write: Some(w.disk_write),
                         gpu_pct: pdh.gpu_present.then(|| pdh.gpu_pct.get(&w.pid).copied().unwrap_or(0.0)),
                         gpu_mem_mb: pdh.gpu_present.then(|| pdh.gpu_mem_mb.get(&w.pid).copied().unwrap_or(0.0)),
+                        net_in: None,
+                        net_out: None,
                     })
                     .collect();
                 let any_io = rows.iter().any(|r| r.disk_read.is_some());
@@ -994,12 +1018,68 @@ fn tick_inner(
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let darwin_gpus: Vec<Value>;
+    #[cfg(target_os = "macos")]
+    let darwin_devices: (Vec<Value>, Vec<Value>, Vec<Value>, Option<Vec<Value>>);
+    #[cfg(target_os = "macos")]
+    let darwin_cpu_extras: Map<String, Value>;
+    #[cfg(target_os = "macos")]
+    {
+        let tick = darwin_collect::collect(&mut state.darwin, now);
+        warnings.extend(tick.warnings);
+        if let Some(rows) = tick.rows {
+            let rows: Vec<Raw> = rows
+                .into_iter()
+                .map(|r| Raw {
+                    pid: r.ps.pid,
+                    ppid: r.ps.ppid,
+                    name: r.ps.name,
+                    command: r.command,
+                    cpu_ms: r.ps.cpu_ms,
+                    ram_mb: r.ps.ram_mb,
+                    swap_mb: None,
+                    unit_key: None,
+                    create_time_100ns: 0,
+                    started_at: r.ps.started_at,
+                    disk_read: r.disk.map(|d| d.0),
+                    disk_write: r.disk.map(|d| d.1),
+                    gpu_pct: r.gpu_pct,
+                    // The GPU shares RAM, and nothing reports a process's share of it.
+                    gpu_mem_mb: None,
+                    net_in: r.net.map(|n| n.0),
+                    net_out: r.net.map(|n| n.1),
+                })
+                .collect();
+            let built = build_rows(rows, now, cores, state);
+            warnings.extend(built.warnings);
+            state.columns[0] |= tick.any_disk;
+            state.columns[1] |= tick.gpu_measured;
+            state.columns[2] |= tick.net_measured;
+            groups = group_for_platform(&built.processes, "darwin", &built.roots, self_pid);
+            processes = built.processes;
+        }
+        if let Some((i, o, at_sec)) = tick.disk {
+            let counter = Counter { in_bytes: i, out_bytes: o, at_sec };
+            disk = rate(&state.disk, &counter);
+            state.disk = Some(counter);
+        }
+        if let Some((i, o, at_sec)) = tick.net {
+            let counter = Counter { in_bytes: i, out_bytes: o, at_sec };
+            net = rate(&state.net, &counter);
+            state.net = Some(counter);
+        }
+        darwin_gpus = tick.gpus;
+        darwin_cpu_extras = tick.cpu_extras;
+        darwin_devices = (tick.disks, tick.nics, tick.fans, tick.apps);
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let mut apps_out: Option<Vec<Value>> = None;
     #[cfg(target_os = "linux")]
     let linux_dev_out: linux_collect::LinuxDeviceTick;
 
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let drm_usage = state.drm.usage(now);
         match read_table() {
@@ -1094,7 +1174,22 @@ fn tick_inner(
             snapshot["apps"] = Value::Array(apps);
         }
     }
-    #[cfg(all(not(windows), not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        snapshot["system"]["disks"] = Value::Array(darwin_devices.0);
+        snapshot["system"]["nics"] = Value::Array(darwin_devices.1);
+        if !darwin_devices.2.is_empty() {
+            snapshot["system"]["fans"] = Value::Array(darwin_devices.2);
+        }
+        if let Some(apps) = darwin_devices.3 {
+            snapshot["apps"] = Value::Array(apps);
+        }
+        snapshot["system"]["gpus"] = Value::Array(darwin_gpus);
+        if let Some(cpu_obj) = snapshot["system"]["cpu"].as_object_mut() {
+            cpu_obj.extend(darwin_cpu_extras);
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
     let _ = &apps_out;
     snapshot["system"]["processCount"] = json!(count);
     snapshot["groups"] = Value::Array(groups);
@@ -1177,7 +1272,7 @@ mod tests {
     }
 
     fn proc(pid: i64, ppid: i64, name: &str, cpu: f64, ram: f64, started: i64) -> Proc {
-        Proc { pid, ppid, name: name.into(), command: name.into(), cpu, ram_mb: ram, swap_mb: Some(0.0), unit_key: None, started_at: started, ppm: false, protected: false, disk_read_bps: None, disk_write_bps: Some(1.0), gpu_pct: Some(0.0), gpu_mem_mb: Some(0.0) }
+        Proc { pid, ppid, name: name.into(), command: name.into(), cpu, ram_mb: ram, swap_mb: Some(0.0), unit_key: None, started_at: started, ppm: false, protected: false, disk_read_bps: None, disk_write_bps: Some(1.0), gpu_pct: Some(0.0), gpu_mem_mb: Some(0.0), net_in_bps: None, net_out_bps: None }
     }
 
     #[test]
