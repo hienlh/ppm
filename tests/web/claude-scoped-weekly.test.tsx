@@ -81,6 +81,35 @@ describe("the usage history", () => {
     expect(view.container.textContent).toContain("Avg Fable weekly limit usage over 1d (2 samples)");
   });
 
+  it("wraps the buttons on a narrow row, and falls back to the weekly window when the picked model leaves the history", async () => {
+    const withFable = [row(1, [{ label: "Fable", utilization: 0.5 }]), row(2, null)];
+    const without = [row(3, null), row(4, null)];
+    let answer = withFable;
+    installGlobal("fetch", () =>
+      Promise.resolve(new Response(JSON.stringify({ ok: true, data: answer }), { headers: { "Content-Type": "application/json" } })));
+    view = await mount(<UsagePatternChart accountId="a" />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    const buttons = () => [...view!.container.querySelectorAll("button")];
+    expect(buttons()[0]!.parentElement!.classList.contains("flex-wrap")).toBe(true);
+    await click(buttons().find((b) => b.textContent === "Fable")!);
+    expect(view.container.textContent).toContain("Avg Fable weekly limit usage");
+    // Another account's history has no Fable: nothing to plot for it, so the weekly window is read, with its button lit.
+    answer = without;
+    await view.rerender(<UsagePatternChart accountId="b" />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(buttons().map((b) => b.textContent)).toEqual(["5h", "Wk"]);
+    expect(view.container.textContent).toContain("Avg weekly limit usage over 1d (2 samples)");
+    expect(buttons().map((b) => b.className.includes("bg-primary/15"))).toEqual([false, true]);
+  });
+
+  it("reads each row's extra_json once, however often the mode changes", () => {
+    let reads = 0;
+    const r = row(1, [{ label: "Fable", utilization: 0.5 }]);
+    const counted = { ...r, get extra_json() { reads++; return r.extra_json; } };
+    for (let i = 0; i < 5; i++) { snapshotValue(counted, scopedMode("Fable")); scopedLabels([counted]); }
+    expect(reads).toBe(1);
+  });
+
   it("offers no model button when the history has none", async () => {
     installGlobal("fetch", () =>
       Promise.resolve(new Response(JSON.stringify({ ok: true, data: [row(1, null)] }), { headers: { "Content-Type": "application/json" } })));

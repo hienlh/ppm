@@ -79,7 +79,7 @@ function barColor(val: number): string {
 export function UsagePatternChart({ accountId }: { accountId: string }) {
   const [snapshots, setSnapshots] = useState<UsageSnapshot[] | null>(null);
   const [loading, setLoading] = useState(true);
-  const [mode, setMode] = useState<ViewMode>("5h");
+  const [picked, setMode] = useState<ViewMode>("5h");
 
   useEffect(() => {
     setLoading(true);
@@ -89,10 +89,14 @@ export function UsagePatternChart({ accountId }: { accountId: string }) {
       .finally(() => setLoading(false));
   }, [accountId]);
 
+  const models = useMemo(() => snapshots ? scopedLabels(snapshots) : [], [snapshots]);
+  // A model that fell out of the history (it is only listed while a row in the last 7 days names it) leaves
+  // nothing to plot: read the weekly window instead of an empty chart with no button lit.
+  const pickedModel = scopedModeLabel(picked);
+  const mode: ViewMode = pickedModel != null && !models.includes(pickedModel) ? "weekly" : picked;
   const grid = useMemo(() => snapshots ? buildHeatmap(snapshots, mode) : null, [snapshots, mode]);
   const dayAvg = useMemo(() => grid ? buildDayAvg(grid) : [], [grid]);
   const hourAvg = useMemo(() => grid ? buildHourAvg(grid) : [], [grid]);
-  const models = useMemo(() => snapshots ? scopedLabels(snapshots) : [], [snapshots]);
   const maxDay = Math.max(...dayAvg, 0.01);
   const maxHour = Math.max(...hourAvg, 0.01);
 
@@ -121,8 +125,8 @@ export function UsagePatternChart({ accountId }: { accountId: string }) {
   return (
     <div className="mt-2 space-y-2">
       <div className="flex items-center justify-between">
-        <span className="text-[10px] font-medium text-text-subtle">Usage Pattern (7d)</span>
-        <div className="flex gap-0.5 text-[9px]">
+        <span className="text-[10px] font-medium text-text-subtle shrink-0">Usage Pattern (7d)</span>
+        <div className="flex flex-wrap justify-end gap-0.5 text-[9px]">
           <button
             onClick={() => setMode("5h")}
             className={`px-1.5 py-0.5 rounded cursor-pointer transition-colors ${mode === "5h" ? "bg-primary/15 text-primary" : "text-text-subtle hover:text-text-secondary"}`}

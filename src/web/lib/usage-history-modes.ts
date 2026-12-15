@@ -17,10 +17,16 @@ export const scopedMode = (label: string): UsageViewMode => `${SCOPED}${label}`;
 export const scopedModeLabel = (mode: UsageViewMode): string | null =>
   mode.startsWith(SCOPED) ? mode.slice(SCOPED.length) : null;
 
-/** A row's per-model weekly utilizations (0–1), by model name. */
+const parsed = new WeakMap<UsageSnapshot, Map<string, number>>();
+
+/** A row's per-model weekly utilizations (0–1), by model name. Read once per row: a mode switch re-asks every row. */
 function scopedOf(snap: UsageSnapshot): Map<string, number> {
-  const out = new Map<string, number>();
-  for (const b of deserializeUsageExtra(snap.extra_json).weeklyScoped ?? []) out.set(b.label, b.utilization);
+  let out = parsed.get(snap);
+  if (!out) {
+    out = new Map();
+    for (const b of deserializeUsageExtra(snap.extra_json).weeklyScoped ?? []) out.set(b.label, b.utilization);
+    parsed.set(snap, out);
+  }
   return out;
 }
 
