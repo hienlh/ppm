@@ -73,6 +73,15 @@ pub(crate) fn ensure_d(db: &Connection) -> rusqlite::Result<()> {
     ] {
         db.execute(sql, [])?;
     }
+    // One "Lessons today" card a day, whatever races (`daily::refresh` reads and writes in one transaction already).
+    // A database that somehow holds two already keeps working without it.
+    if let Err(e) = db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_assistant_cards_daily_day ON assistant_cards(json_extract(payload_json,'$.daily.day'))
+         WHERE kind='lesson' AND json_extract(payload_json,'$.daily.day') IS NOT NULL",
+        [],
+    ) {
+        log_warn!("learn", "one daily card a day is not enforced by an index: {e}");
+    }
     Ok(())
 }
 
