@@ -11,8 +11,9 @@ const servers=[
   ["rust",Number(process.env.PPM_RS_PORT),process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
   ["ts",Number(process.env.PPM_RS_PORT)+2,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
 ];
-// The next-step box's two questions (ppm/155) only ppm-rs asks: left out of the feature-intros answers.
-const RUST_ONLY_INTROS=["next-step-box-2026-12","next-step-fallback-2026-12"];
+// The next-step box's two questions (ppm/155) and the run reviewer's (ppm/154, setting `learn_reflector`) only ppm-rs
+// asks: left out of the feature-intros answers.
+const RUST_ONLY_INTROS=["next-step-box-2026-12","next-step-fallback-2026-12","learning-2026-12"];
 const norm=value=>JSON.parse(JSON.stringify(value,(key,v)=>key==="providers"&&Array.isArray(v)?"<providers>"
     :RUST_ONLY_INTROS.includes(key)?undefined
     :Array.isArray(v)?v.filter(x=>!RUST_ONLY_INTROS.includes(x)&&!RUST_ONLY_INTROS.includes(x?.id)):v)
