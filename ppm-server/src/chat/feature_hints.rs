@@ -97,6 +97,18 @@ pub(crate) fn question_tool(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// Which of PPM's tool servers a running provider process or session was started with. A provider reads its MCP
+/// servers once, when it starts (the Claude CLI, a turn's Codex app-server, an Antigravity ACP session), so a message
+/// that goes into one already running gets the servers it has, whatever the settings say now: an Antigravity session
+/// opened with the tab tools off keeps having none after they are switched on. Recorded where each provider starts it
+/// (`chat/socket.rs`, `Preview::ppm_servers`) and handed to [`entry_for_turn`] for such a message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Attached {
+    pub(crate) tabs: bool,
+    pub(crate) sessions: bool,
+    pub(crate) db: bool,
+}
+
 /// What a chat has: the PPM tools its servers list for it, and the provider's question tool.
 #[derive(Default, Debug)]
 pub(crate) struct Available {
@@ -153,8 +165,18 @@ fn sessions_attached(db: &Connection, ai: &Value, provider: &str, project: &str,
 }
 
 /// The PPM tools a project chat (not the Assistant, not a Design chat, not extension-bound) on `provider` has.
-/// `canonical`: the session's canonical id, as `/api/sessions-mcp` resolves its caller.
-pub(crate) fn available_in(db: &Connection, provider: &str, project: &str, session: &str, canonical: &str) -> Result<Available, Failure> {
+/// `canonical`: the session's canonical id, as `/api/sessions-mcp` resolves its caller. `attached`: the servers of the
+/// running process or session the message goes into; `None` when the turn starts one, which then attaches what the
+/// settings give. Either way a tool is named only if its server is there and the server lists it now (a tool switched
+/// off since is refused at its endpoint).
+pub(crate) fn available_in(
+    db: &Connection,
+    provider: &str,
+    project: &str,
+    session: &str,
+    canonical: &str,
+    attached: Option<Attached>,
+) -> Result<Available, Failure> {
     let read = |key: &str| -> Result<Value, Failure> {
         let raw: Option<String> = db.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional()?;
         Ok(serde_json::from_str::<Value>(raw.as_deref().unwrap_or("{}"))?)
@@ -165,25 +187,34 @@ pub(crate) fn available_in(db: &Connection, provider: &str, project: &str, sessi
     if !matches!(provider, "claude" | "codex" | "antigravity") {
         return Ok(available);
     }
-    if crate::tab_tools::any_on(&ai) {
+    let tabs = attached.map_or_else(|| crate::tab_tools::any_on(&ai), |a| a.tabs);
+    if tabs {
         available.tools.extend(crate::tab_tools::listed_names(&ai, &wb));
     }
-    if sessions_attached(db, &ai, provider, project, session) {
+    let sessions = attached.map_or_else(|| sessions_attached(db, &ai, provider, project, session), |a| a.sessions);
+    if sessions {
         let antigravity = provider == "antigravity";
         let gate = crate::specs::mcp::SessionToolGate::load(db, project, session, canonical, antigravity, true)?;
         available.tools.extend(gate.listed_session_tools());
     }
-    if crate::database::mcp::offered_in(db, &ai)? {
+    // A saved connection the user took away from the AI since leaves the server with nothing to answer.
+    if attached.is_none_or(|a| a.db) && crate::database::mcp::offered_in(db, &ai)? {
         available.tools.extend(crate::database::mcp::tool_names().into_iter().filter(|n| crate::database::mcp::tool_listed(&ai, n)));
     }
     Ok(available)
 }
 
 /// The entry for this turn of a project chat that is given PPM's tool servers.
-pub(crate) async fn entry_for_turn(server: &crate::Server, provider: &str, project: &str, session: &str) -> Option<String> {
+pub(crate) async fn entry_for_turn(
+    server: &crate::Server,
+    provider: &str,
+    project: &str,
+    session: &str,
+    attached: Option<Attached>,
+) -> Option<String> {
     let canonical = server.chats.canonical_of(session);
     let (provider, project, session) = (provider.to_owned(), project.to_owned(), session.to_owned());
-    match crate::api::db(server.clone(), move |db| available_in(db, &provider, &project, &session, &canonical)).await {
+    match crate::api::db(server.clone(), move |db| available_in(db, &provider, &project, &session, &canonical, attached)).await {
         Ok(available) => render(&available),
         Err(e) => {
             log_warn!("chat", "could not build the PPM features entry: {}", e.1);
@@ -199,3 +230,7 @@ mod tests;
 #[cfg(all(test, unix))]
 #[path = "feature_hints_e2e_tests.rs"]
 mod e2e_tests;
+
+#[cfg(all(test, unix))]
+#[path = "feature_hints_lifecycle_tests.rs"]
+mod lifecycle_tests;

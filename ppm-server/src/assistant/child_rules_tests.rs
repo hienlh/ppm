@@ -19,6 +19,7 @@ fn turn<'a>(r: &'a Rig, session: &'a str, message: &'a str) -> shared_context::T
         telegram_recent: None,
         wake_context: None,
         ui_summary: None,
+        attached: None,
     }
 }
 

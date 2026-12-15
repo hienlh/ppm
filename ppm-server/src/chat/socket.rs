@@ -2019,6 +2019,9 @@ fn live_mode_of(project: &str, mode: &str) -> String {
 
 #[derive(Default)]
 struct Preview {
+    /// The PPM tool servers the chat's running provider process or session was started with (`feature_hints::Attached`),
+    /// for the "PPM features" entry of a message that goes into it.
+    ppm_servers: Option<super::feature_hints::Attached>,
     /// TS `entry.effortStatus`: what the chat's Claude CLI last said about the effort it sends, asked at each turn's
     /// `init`; dropped by `set_model`, when the settings files stand in again.
     effort_status: Option<Value>,
@@ -5111,6 +5114,7 @@ impl Turn {
         msg: &Value,
         is_design: bool,
         is_extension_bound: bool,
+        attached: Option<super::feature_hints::Attached>,
     ) -> Option<String> {
         let active_sid = self
             .preview
@@ -5139,6 +5143,7 @@ impl Turn {
                     .then(|| msg["_wakeContext"].as_str())
                     .flatten(),
                 ui_summary: msg.get("uiSummary"),
+                attached,
             },
         ))
         .await;
@@ -6259,7 +6264,7 @@ impl Turn {
         if transcript_missing {
             self.server.shared_context.invalidate("claude", &self.id);
         }
-        let shared_ctx = if ppm_tools { self.prepare_shared_context(&msg, design, ext_bound).await } else { None };
+        let shared_ctx = if ppm_tools { self.prepare_shared_context(&msg, design, ext_bound, None).await } else { None };
         let mut user_content = json!(super::shared_context::with_shared_context(
             msg["content"].as_str().unwrap_or(""),
             shared_ctx.as_deref(),
@@ -6296,6 +6301,11 @@ impl Turn {
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
             restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools,worktree:worktree_request.as_deref()}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
+        self.preview.lock().unwrap().ppm_servers=Some(super::feature_hints::Attached{
+            tabs:spawn_plan.tab_access.is_some(),
+            sessions:spawn_plan.spec_access.as_ref().is_some_and(|a|a.has_sessions()),
+            db:spawn_plan.db_access.is_some(),
+        });
         let mut account=match crate::accounts::session_login_for(self.server.clone(),self.id.clone(),"claude",Some(effective_model.as_str())).await{
             Ok(account)=>account,
             Err(e) if crate::accounts::usage_caps::is_refusal(&e)=>{let session=self.id.clone();return self.refuse_capped(e.1,session).await;}
@@ -6999,7 +7009,7 @@ impl Turn {
                             let next=candidate.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             self.trace_message(&next);
-                            let steer_ctx = self.prepare_shared_context(&next, design, ext_bound).await;
+                            let steer_ctx = self.prepare_shared_context(&next, design, ext_bound, self.preview.lock().unwrap().ppm_servers).await;
                             let mut content = json!(super::shared_context::with_shared_context(
                                 next["content"].as_str().unwrap_or(""),
                                 steer_ctx.as_deref(),
@@ -8568,7 +8578,7 @@ impl Turn {
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg, false).await? {return Ok(());}
         self.trace_message(&msg);
-        let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
+        let initial_ctx = self.prepare_shared_context(&msg, design, extension, None).await;
         let mut initial_input = codex_turn_input(&msg, initial_ctx.as_deref());
         self.preview.lock().unwrap().teardown_reason = None;
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
@@ -8604,6 +8614,11 @@ impl Turn {
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
         let tab_access=if tabs_on && !design && !extension && self.project!="__assistant__"{Some(crate::tab_tools::Access::remote(&self.server,&self.id))}else{None};
         if let Some(access)=&tab_access{params["config"]["mcp_servers.ppm_tabs"]=access.thread_config();}
+        self.preview.lock().unwrap().ppm_servers=Some(super::feature_hints::Attached{
+            tabs:tab_access.is_some(),
+            sessions:spec_access.as_ref().is_some_and(|a|a.has_sessions()),
+            db:db_access.is_some(),
+        });
         let mut account=match crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await{
             Ok(account)=>account,
             Err(e) if crate::accounts::usage_caps::is_refusal(&e)=>{let session=thread.clone().unwrap_or_else(||self.id.clone());return self.refuse_capped(e.1,session).await;}
@@ -8922,7 +8937,7 @@ impl Turn {
                             let next=self.take_queued().expect("queue front exists");
                             self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&next));
                             self.trace_message(&next);
-                            let steer_ctx = self.prepare_shared_context(&next, design, extension).await;
+                            let steer_ctx = self.prepare_shared_context(&next, design, extension, self.preview.lock().unwrap().ppm_servers).await;
                             let steer_input = codex_turn_input(&next, steer_ctx.as_deref());
                             let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":steer_input.clone()})).await?;
                             steer_calls.insert(call,(next,steer_input,false));
@@ -9501,7 +9516,9 @@ impl Turn {
         .await
         .map_err(|e| io::Error::other(e.1))?;
 
-        let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
+        // A warm ACP session has the servers it was opened with; a new one gets what the settings give.
+        let live_servers = if self.acp.is_some() { self.preview.lock().unwrap().ppm_servers } else { None };
+        let initial_ctx = self.prepare_shared_context(&msg, design, extension, live_servers).await;
 
         self.state.lock().unwrap()["turnStop"] = Value::Null;
         self.store_mode(&msg).await?;
@@ -9653,6 +9670,12 @@ impl Turn {
             } else {
                 None
             };
+            // The ACP session keeps these servers for as long as it stays warm, whatever the settings say later.
+            self.preview.lock().unwrap().ppm_servers = Some(super::feature_hints::Attached {
+                tabs: tab_access.is_some(),
+                sessions: spec_access.as_ref().is_some_and(|a| a.has_sessions()),
+                db: db_access.is_some(),
+            });
             let mut mcp_list: Vec<Value> = Vec::new();
             if let Some(ref tab_acc) = tab_access {
                 mcp_list.push(tab_acc.acp_descriptor());
@@ -10444,7 +10467,7 @@ impl Turn {
                                 let next = if send_now { self.take_queued_batch() } else { self.take_queued() };
                                 if let Some(next) = next {
                                     self.trace_message(&next);
-                                    let next_ctx = self.prepare_shared_context(&next, design, extension).await;
+                                    let next_ctx = self.prepare_shared_context(&next, design, extension, self.preview.lock().unwrap().ppm_servers).await;
                                     let next_text = next["content"].as_str().unwrap_or("").to_owned();
                                     let next_cmp = is_compact_command(&next_text);
                                     if next_cmp {
@@ -10600,7 +10623,7 @@ impl Turn {
             .or(Some("bypassPermissions"));
         self.preview.lock().unwrap().live_mode = perm.map(|m| live_mode_of(&self.project, m));
         let model = cfg["model"].as_str().filter(|s| !s.is_empty());
-        let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
+        let initial_ctx = self.prepare_shared_context(&msg, design, extension, None).await;
         let content = msg["content"].as_str().unwrap_or("");
         let wrapped_content = super::shared_context::with_shared_context(content, initial_ctx.as_deref());
         let args = build_args(

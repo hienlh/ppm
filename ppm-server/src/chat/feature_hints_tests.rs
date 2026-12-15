@@ -133,6 +133,7 @@ fn turn<'a>(path: &'a Path, provider: &'a str, session: &'a str, message: &'a st
         telegram_recent: None,
         wake_context: None,
         ui_summary: None,
+        attached: None,
     }
 }
 
@@ -188,6 +189,32 @@ async fn codex_and_antigravity_chats_get_the_entry_with_their_own_question_tool(
     assert!(agy.contains(HEADING) && !agy.contains("A question or choice"), "{agy}");
     // Antigravity is never given the vault.
     assert!(!names(&agy, "vault_read"), "{agy}");
+}
+
+/// A message into a running process names only the servers that process was started with, on every provider, and of
+/// those only the tools the settings still list.
+#[tokio::test]
+async fn a_message_into_a_running_process_names_only_the_servers_it_has() {
+    let r = rig();
+    let path = Path::new(&r.path);
+    set_ai(&r, serde_json::json!({"share_provider_context": false, "ppm_tools": {"create_session": true}}));
+    for provider in ["claude", "codex", "antigravity"] {
+        // Started with no tab server: the tab tools, on in the settings now, are not named.
+        let mut input = turn(path, provider, "user-chat-1", "hello");
+        input.attached = Some(Attached { tabs: false, sessions: true, db: false });
+        let ctx = shared_context::prepare_for_turn(&r.server, input).await.shared_context.unwrap_or_default();
+        assert!(names(&ctx, "create_session") && !names(&ctx, "open_url") && !names(&ctx, "run_in_terminal"), "{provider}: {ctx}");
+        // Started with every server, but a tool switched off since is not named either.
+        let mut input = turn(path, provider, "user-chat-1", "hello");
+        input.attached = Some(Attached { tabs: true, sessions: false, db: false });
+        let ctx = shared_context::prepare_for_turn(&r.server, input).await.shared_context.unwrap_or_default();
+        assert!(names(&ctx, "open_url") && !names(&ctx, "create_session"), "{provider}: {ctx}");
+    }
+    set_ai(&r, serde_json::json!({"share_provider_context": false, "ppm_tools": {"open_url": false}}));
+    let mut input = turn(path, "claude", "user-chat-1", "hello");
+    input.attached = Some(Attached { tabs: true, sessions: true, db: true });
+    let ctx = shared_context::prepare_for_turn(&r.server, input).await.shared_context.unwrap_or_default();
+    assert!(!names(&ctx, "open_url") && names(&ctx, "run_in_terminal"), "{ctx}");
 }
 
 #[tokio::test]

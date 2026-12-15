@@ -101,6 +101,7 @@ mod tests {
             telegram_recent: None,
             wake_context: None,
             ui_summary: None,
+            attached: None,
         }
     }
 
