@@ -229,10 +229,12 @@ for line in sys.stdin:
             if not shell_hooks:
                 emit_reply(session, json.dumps({"error": "no PreToolUse shell hook registered", "hooks": pre_tool_hooks}))
             else:
-                # The timeout reported is the first hook's (bypass's gate); the answer is the first verdict.
+                # Ask every matching hook, as the CLI does, and merge their verdicts deny > ask > allow. `timeout` stays the
+                # first hook's (bypass's gate); `hooks` records each hook's own.
                 timeout = shell_hooks[0][1]
-                resp = None
-                for cb_id, _ in shell_hooks:
+                rank = {"deny": 3, "ask": 2, "allow": 1}
+                resp, best, seen = None, 0, []
+                for cb_id, hook_timeout in shell_hooks:
                     req_id = str(uuid.uuid4())
                     send({
                         "type": "control_request",
@@ -249,10 +251,12 @@ for line in sys.stdin:
                             },
                         },
                     })
-                    resp = read_control_response(req_id)
-                    inner = (resp or {}).get("response") or {}
-                    if (inner.get("hookSpecificOutput") or {}).get("permissionDecision"):
-                        break
-                emit_reply(session, json.dumps({"timeout": timeout, "response": resp}))
+                    answer = read_control_response(req_id)
+                    inner = (answer or {}).get("response") or {}
+                    decision = (inner.get("hookSpecificOutput") or {}).get("permissionDecision")
+                    seen.append({"id": cb_id, "timeout": hook_timeout, "decision": decision})
+                    if resp is None or rank.get(decision, 0) > best:
+                        resp, best = answer, rank.get(decision, 0)
+                emit_reply(session, json.dumps({"timeout": timeout, "hooks": seen, "response": resp}))
         else:
             emit_reply(session, f"echo:{text}")
