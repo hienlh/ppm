@@ -42,7 +42,7 @@ const LEVELS: Array<{ id: OvernightAutonomy; title: string; text: string }> = [
 
 export function AutonomyBadge({ level }: { level: OvernightAutonomy }) {
   return (
-    <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${AUTONOMY_TONE[level]}`} data-overnight-badge={level}>
+    <span className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium ${AUTONOMY_TONE[level]}`} data-overnight-badge={level}>
       {AUTONOMY_LABEL[level]}
     </span>
   );
