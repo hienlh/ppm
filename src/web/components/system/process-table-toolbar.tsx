@@ -3,7 +3,7 @@ import { Search } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { formatRam } from "@/lib/format-bytes";
 import { cpuColor, formatDiskCell, formatGpuCell, formatNetCell, formatSwapCell } from "./process-row-format";
-import { optionalCellClassName, PROCESS_ROW_GRID_CLASS, type ProcessGridResult } from "./process-columns-grid";
+import { optionalCellClassName, PROCESS_ROW_GRID_CLASS, PROCESS_TABLE_FIXED_ROW_CLASS, type ProcessGridResult } from "./process-columns-grid";
 import type { Totals } from "./process-table-totals";
 import { SortableHeader, type ColumnResizeHandlers } from "./sortable-header";
 import type { SortDir, SortKey } from "../../../types/system-metrics";
@@ -97,6 +97,7 @@ export function ProcessTableHeader({ sortKey, sortDir, grid, onSort, resize }: P
       role="row"
       className={cn(
         "grid gap-1 px-3 py-1.5 text-[11px] text-text-subtle border-b border-border sticky top-0 bg-background z-10",
+        PROCESS_TABLE_FIXED_ROW_CLASS,
         PROCESS_ROW_GRID_CLASS,
       )}
     >
@@ -133,6 +134,7 @@ export function ProcessTableFooter({ totals, grid, gpuUtilPercent }: ProcessTabl
     <div
       className={cn(
         "grid gap-1 px-3 py-1.5 text-xs font-medium border-t border-border shrink-0",
+        PROCESS_TABLE_FIXED_ROW_CLASS,
         PROCESS_ROW_GRID_CLASS,
       )}
       data-testid="sysmon-total"
