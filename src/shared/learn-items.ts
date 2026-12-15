@@ -144,6 +144,8 @@ export interface LearnItemsView {
     archive_offers?: boolean; auto_archive?: boolean;
     /** Phase D3: one "Lessons today" card a day instead of a card per lesson (on). */
     daily_card?: boolean;
+    /** Phase D4: save a sure, add-only lesson to a place no other chat reads without a card (off). */
+    auto_save?: boolean;
   };
 }
 

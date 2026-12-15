@@ -95,6 +95,39 @@ pub(crate) async fn hold_line_replacing(s: &Server, kind: &'static str, id: &str
     Ok(hash)
 }
 
+/// PPM's auto-save (ppm/154 phase D4): appends `line` to an agent's own `self` layer at once, with no card. Only that
+/// layer, which no other chat reads, and only when no change waits on it, the line is new and the layer stays within
+/// its limits. Recorded in the layer's history as `ai_added` by `ppm`; Undo in Learning takes it out again
+/// ([`remove_line`]).
+pub(crate) async fn add_own_line(s: &Server, id: &str, line: &str) -> Result<(), String> {
+    let (id, line) = (id.to_owned(), line.trim().to_owned());
+    api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cur = propose::read_stored(&tx, "self", &id)?.unwrap_or_default();
+        if cur.pending_hash.is_some() {
+            return Ok(Err("A change to these rules waits for approval.".to_owned()));
+        }
+        let base = cur.accepted.clone().or_else(|| cur.approved.clone()).unwrap_or_default();
+        if base.lines().any(|l| l.trim() == format!("- {line}")) {
+            return Ok(Err("These rules already say this.".to_owned()));
+        }
+        let next = if base.trim().is_empty() { format!("- {line}\n") } else { format!("{}\n- {line}\n", base.trim_end()) };
+        if let Err(Failure(status, message)) = write::check_limits(&tx, "self", &id, &next, &base) {
+            if status.is_client_error() {
+                return Ok(Err(message));
+            }
+            return Err(Failure(status, message));
+        }
+        let now = jiff::Timestamp::now().as_millisecond();
+        let written = guard::StoredRules { approved: Some(next.clone()), accepted: Some(next.clone()), approved_at: Some(now), ..cur };
+        propose::write_layer_tx(&tx, "self", &id, &written, "ai_added", "ppm", &next, now)?;
+        tx.commit()?;
+        Ok(Ok(()))
+    })
+    .await
+    .map_err(|e| e.1)?
+}
+
 /// Where the line held under `hash` stands now.
 pub(crate) fn held_state(db: &Connection, kind: &str, id: &str, hash: &str, line: &str) -> Result<Held, Failure> {
     let cur = propose::read_stored(db, kind, id)?.unwrap_or_default();
@@ -190,5 +223,23 @@ mod tests {
         assert!(remove_line(&s, "self", "a2", "Use bun").await.unwrap());
         let accepted: String = db.query_row("SELECT accepted FROM org_rules WHERE scope_id='a2'", [], |r| r.get(0)).unwrap();
         assert_eq!(accepted, "- Use bun\n- Be brief\n");
+    }
+    /// Phase D4: auto-save writes an agent's own layer at once, recorded as PPM's, and refuses while a change waits
+    /// there or when the line is already in it.
+    #[tokio::test]
+    async fn an_own_line_is_added_at_once_and_only_when_nothing_waits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let db = crate::storage::open(tmp.path()).unwrap();
+        db.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,updated_at) VALUES('self','a1','- Be brief\n','- Be brief\n',1)", []).unwrap();
+        add_own_line(&s, "a1", "Take the lock before cargo.").await.unwrap();
+        let accepted: String = db.query_row("SELECT accepted FROM org_rules WHERE scope_id='a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(accepted, "- Be brief\n- Take the lock before cargo.\n");
+        let (change, actor): (String, String) =
+            db.query_row("SELECT change, actor FROM org_rules_history WHERE scope_id='a1' ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((change.as_str(), actor.as_str()), ("ai_added", "ppm"));
+        assert!(add_own_line(&s, "a1", "Take the lock before cargo.").await.is_err(), "already there");
+        hold_line(&s, "self", "a1", "Push to the fork.").await.unwrap();
+        assert!(add_own_line(&s, "a1", "Something else.").await.is_err(), "a change waits");
     }
 }

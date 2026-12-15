@@ -133,7 +133,9 @@ pub(crate) async fn refresh(s: &Server) {
             }
         }
         let (payload, body, any) = content(db, &today)?;
-        match (current, any && on) {
+        // What auto-save kept is shown with its Undo whatever the switch says (phase D4).
+        let auto = payload["daily"]["autoSaved"].as_array().is_some_and(|a| !a.is_empty());
+        match (current, any && (on || auto)) {
             (Some((id, _)), true) => {
                 db.execute(
                     "UPDATE assistant_cards SET title=?2, body=?3, payload_json=?4, updated_at=?5 WHERE id=?1 AND status='open'",

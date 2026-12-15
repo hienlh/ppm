@@ -85,12 +85,18 @@ pub(crate) fn start(s: Server) {
                     QUEUE.put_back(session, p, now + idle_ms());
                     continue;
                 }
+                let run = p.run.clone();
                 let ask = Ask { session: session.clone(), project: p.project.clone(), run: p.run, manual: false };
                 let verdict = runner::review(&s, crate::suggestions::live::claude_one_shot(s.clone()), ask).await;
                 log_info!("learn", "session={session} review: {}", verdict.name());
                 if let Verdict::Lesson(item) = verdict {
-                    // Phase D3: on the day's "Lessons today" card, unless that is switched off.
-                    super::daily::queue(&s, &item).await;
+                    // Phase D4: saved on its own when auto-save is on and it qualifies (shown on the day's card with
+                    // Undo); otherwise (phase D3) on the day's "Lessons today" card, unless that is switched off.
+                    if super::auto_save::try_save(&s, &item, &run).await {
+                        super::daily::refresh(&s).await;
+                    } else {
+                        super::daily::queue(&s, &item).await;
+                    }
                 }
             }
         }

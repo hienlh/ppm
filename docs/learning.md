@@ -353,3 +353,15 @@ chosen by the user on card ba16663b. Schema 10 (`learn/schema.rs` `ensure_d`).
   Undo" for one auto-saved from it in the last day (`GET /api/learn/sessions/{id}/lessons`). Read from the tables: no
   tokens.
 - Routes: `POST /api/learn/daily/save-all`, `POST /api/learn/daily/review-each`.
+
+### Auto-save, with Undo
+
+- Off until the person turns on **Save sure lessons without asking** (`auto_save`, `learn/auto_save.rs`). Then a lesson
+  the reviewer proposed on its own is saved without a card only when it adds (no fix, no skill patch), its lint is
+  clean, its confidence is `high`, the run gave a clear signal (the person corrected it, or a spec check judged it),
+  and it goes where no other chat reads: a project memory, the agent's own `self` layer (written at once,
+  `learned::add_own_line`, history `ai_added` by `ppm`), or a skill's `references/ppm-lessons.md` when SKILL.md already
+  points there. Never the project's rules. A full place, a change waiting on the layer or a changed file leaves it for
+  the daily card.
+- Each one is in the ledger as `by: auto` with Undo, on the day's card (shown even with `daily_card` off) and on the
+  line under its chat ("PPM learned: … · Undo"). Deleting, editing or merging lessons always goes through a card.
