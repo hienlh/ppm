@@ -4,6 +4,9 @@
  */
 import { useState, useEffect, useRef, useMemo, lazy, Suspense } from "react";
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
+import { useSettingsStore } from "@/stores/settings-store";
+import { ToolRow, type ToolRowStatus } from "./tool-row";
+import { usesToolRow } from "@/lib/tool-row";
 import type { BashPartialEntry } from "../../hooks/use-chat";
 import { MiniMarkdown } from "./mini-markdown";
 import {
@@ -197,6 +200,7 @@ export function ToolCard({
   variant?: "chat" | "window";
 }) {
   const verbose = useChatViewMode((s) => s.mode === "verbose");
+  const compactRows = useSettingsStore((s) => s.compactToolRows);
   const openByDefault = () => {
     // Edit/MultiEdit cards open by default so the inline diff is visible without
     // a click — unless the edit failed (diff was never applied, so it's noise).
@@ -384,6 +388,29 @@ export function ToolCard({
     !!addressableAgentName(toolName, input),
   );
   const isInteractive = toolName === "AskUserQuestion" || toolName === "ExitPlanMode" || isSubagent;
+
+  // MCP, shell, web and Grep calls: one row and their output's first lines (Claude Code's new look).
+  if (compactRows && tool.type === "tool_use" && !ppmSummary && !dbToolOf(toolName) && !deviceToolOf(toolName) && usesToolRow(toolName)) {
+    const status: ToolRowStatus = isError ? "error" : hasResult || hasAnswers || wasApproved ? "done" : completed ? "stopped" : "running";
+    return (
+      <ToolRow
+        toolName={toolName}
+        summary={<ToolSummary name={toolName} input={input} />}
+        request={<ToolDetails name={toolName} input={input} projectName={projectName} toolUseId={toolUseId} />}
+        output={rawOutput}
+        streaming={partial ? { content: partial.content, lineCount: partial.lineCount } : undefined}
+        status={status}
+        exitCode={exitCode}
+        note={ranReadOnlyUnasked ? (
+          <p className="-mt-0.5 mb-1 ml-3.5 flex items-center gap-1 text-[10px] text-text-3" data-testid="tool-ran-readonly">
+            <ShieldCheck className="size-3 shrink-0" />{READONLY_UNASKED_NOTE}
+          </p>
+        ) : undefined}
+        toolUseId={toolUseId}
+        projectName={projectName}
+      />
+    );
+  }
 
   const headerButton = (
       <button
