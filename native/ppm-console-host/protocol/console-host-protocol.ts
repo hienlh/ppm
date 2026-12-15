@@ -64,8 +64,9 @@ export type InputEvent =
   | { k: "text"; text: string }
   | { k: "release-all" };
 
-/** Sent in a plain frame; the only viewer message ever in the clear. */
-export interface HelloMsg { t: "hello"; v: 1; path: Path; clientEph: B64u }
+/** Sent in a plain frame; the only viewer message ever in the clear. `reclaim` (relay only, after a
+ *  `bye{no-console-user}` offered it): the first sealed message after the sign-in will be `reclaim`. */
+export interface HelloMsg { t: "hello"; v: 1; path: Path; clientEph: B64u; reclaim?: true }
 
 export type ViewerPreSessionMsg =
   | { t: "auth"; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u }
@@ -96,7 +97,10 @@ export type ViewerSessionMsg =
   | { t: "enroll-code-request" }
   | { t: "enroll-code-confirm"; n: number; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u }
   | { t: "confirm-begin" }
-  | { t: "confirm"; n: number; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u };
+  | { t: "confirm"; n: number; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u }
+  /** Relay only, the first sealed message after a `hello{reclaim:true}` sign-in (scan or enrolment,
+   *  never a resume): bring this user's session back to the console. */
+  | { t: "reclaim" };
 
 export type ViewerMsg = HelloMsg | ViewerPreSessionMsg | ViewerSessionMsg;
 
@@ -106,7 +110,15 @@ export type ByeReason =
   | "closed" | "replaced" | "expired" | "off" | "service-stopping" | "protocol" | "auth-failed"
   | "locked-out" | "busy" | "version" | "timeout" | "relay-disabled" | "wrong-user"
   /** The relay: nobody is signed in at the console (sign-in screen, disconnected console, or Remote Desktop holding the user's session). */
-  | "no-console-user";
+  | "no-console-user"
+  /** The relay could not bring the user's session back to the console (Windows refused, it did not
+   *  show within 10 s, or it was asked more than once a minute / five times an hour). */
+  | "reclaim-failed";
+
+/** With `bye{no-console-user}` on the relay: what the client's own Windows user could bring back to
+ *  the console. `disconnected`: its one session has no screen (an RDP connection took it and closed);
+ *  `remote`: an RDP connection shows it now; `none`: signed out, or not exactly one session. */
+export type ReclaimOffer = "disconnected" | "remote" | "none";
 
 export type SurfaceKind = "desktop" | "login" | "lock" | "uac" | "cad" | "elevated" | "secure" | "unknown";
 /** `needs-direct`: a capped session (the tunnel door with the signed-in user's rights) on a sensitive surface or an admin window (act on it over the direct path or the relay). `needs-confirm`: only when `caps.confirm` is true. */
@@ -155,7 +167,7 @@ export interface ChallengeMsg {
   coreVersion: string;
 }
 
-export interface ByeMsg { t: "bye"; reason: ByeReason }
+export interface ByeMsg { t: "bye"; reason: ByeReason; reclaim?: ReclaimOffer }
 
 export interface SessionMsg {
   t: "session";

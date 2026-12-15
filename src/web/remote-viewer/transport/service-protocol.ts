@@ -22,9 +22,11 @@ const decoder = new TextDecoder("utf-8", { fatal: true });
 // ---- plain frames ------------------------------------------------------------------------------
 
 /** `0x01 || JSON`. Keys in a fixed order so the same hello is the same bytes everywhere. */
-export function encodeHelloFrame(path: Path, clientEph: Bytes): Bytes {
+export function encodeHelloFrame(path: Path, clientEph: Bytes, reclaim = false): Bytes {
   const hello: HelloMsg = { t: "hello", v: CONSOLE_HOST_PROTOCOL_VERSION, path, clientEph: toBase64Url(clientEph) };
-  const json = `{"clientEph":${JSON.stringify(hello.clientEph)},"path":${JSON.stringify(hello.path)},"t":"hello","v":${hello.v}}`;
+  // `reclaim` only on the relay and only when asked: every other hello stays byte for byte the same.
+  const extra = reclaim && path === "relay" ? `"reclaim":true,` : "";
+  const json = `{"clientEph":${JSON.stringify(hello.clientEph)},"path":${JSON.stringify(hello.path)},${extra}"t":"hello","v":${hello.v}}`;
   return concatBytes(new Uint8Array([FrameKind.plain]), encoder.encode(json));
 }
 
@@ -258,7 +260,8 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
   const o = msg;
   switch (o.t) {
     case "hello":
-      return onlyKeys(o, ["v", "path", "clientEph"]) && o.v === 1 && (o.path === "direct" || o.path === "relay" || o.path === "tunnel") && b64u(o.clientEph);
+      return onlyKeys(o, ["v", "path", "clientEph"], ["reclaim"]) && o.v === 1 && (o.path === "direct" || o.path === "relay" || o.path === "tunnel") && b64u(o.clientEph)
+        && (!("reclaim" in o) || (o.reclaim === true && o.path === "relay"));
     case "auth":
       return onlyKeys(o, ["credId", "authenticatorData", "clientDataJSON", "signature"])
         && b64u(o.credId) && b64u(o.authenticatorData) && b64u(o.clientDataJSON) && b64u(o.signature);
@@ -276,7 +279,7 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
     case "confirm": case "enroll-code-confirm":
       return onlyKeys(o, ["n", "credId", "authenticatorData", "clientDataJSON", "signature"]) && int(o.n) && (o.n as number) >= 1
         && b64u(o.credId) && b64u(o.authenticatorData) && b64u(o.clientDataJSON) && b64u(o.signature);
-    case "sas": case "lock": case "clipboard-pull": case "keyframe": case "enroll-code-request": case "confirm-begin":
+    case "sas": case "lock": case "clipboard-pull": case "keyframe": case "enroll-code-request": case "confirm-begin": case "reclaim":
       return onlyKeys(o, []);
     case "control":
       return onlyKeys(o, ["enabled"]) && bool(o.enabled);

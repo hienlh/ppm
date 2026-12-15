@@ -8,11 +8,13 @@
  * page over Tailscale (when the page around the viewer knows its address) and getting Tailscale.
  * Another way to reach the machine with full rights would be added there as another route.
  */
-import { ArrowUpRight, Download, ShieldAlert, X } from "@/lib/icons";
+import { useState } from "react";
+import { ArrowUpRight, Check, Copy, Download, ShieldAlert, X } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import type { Path, SurfaceKind } from "../transport/sealed-channel-format";
+import { TAILSCALE_DOWNLOAD_URL, copyText, directPageUrl } from "./console-host-add-device";
 
 /** Where a person can go to do what this session may not. Filled from what the page around the
  *  viewer knows (PPM's status of the console host); absent fields offer nothing. */
@@ -30,7 +32,7 @@ export interface EscapeReason {
   at: number;
 }
 
-export const TAILSCALE_DOWNLOAD_URL = "https://tailscale.com/download";
+export { TAILSCALE_DOWNLOAD_URL, directPageUrl };
 
 /** The reason for a refusal on `surface`, given the action that was refused, if known. */
 export function escapeReasonFor(surface: SurfaceKind, action?: "sas" | "privacy" | null): EscapeReasonKind {
@@ -43,18 +45,6 @@ export function escapeReasonFor(surface: SurfaceKind, action?: "sas" | "privacy"
     case "secure": return "secure";
     case "cad": return "sas";
     default: return "full-rights";
-  }
-}
-
-/** The page's own address with a trailing slash, or null for anything that is not a web origin. */
-export function directPageUrl(origin: string | null | undefined): string | null {
-  if (!origin) return null;
-  try {
-    const u = new URL(origin);
-    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
-    return `${u.origin}/`;
-  } catch {
-    return null;
   }
 }
 
@@ -109,6 +99,8 @@ export interface ConsoleHostEscapeProps {
 export function ConsoleHostEscape({ reason, path, routes, onClose, compact }: ConsoleHostEscapeProps) {
   const text = escapeText(reason.kind, path);
   const actions = escapeActions(routes);
+  const direct = directPageUrl(routes?.directOrigin);
+  const [copied, setCopied] = useState<"yes" | "no" | null>(null);
   return (
     <div
       className={cn(
@@ -132,7 +124,24 @@ export function ConsoleHostEscape({ reason, path, routes, onClose, compact }: Co
           <X className="size-3.5" />
         </button>
       </div>
+      {direct && (
+        // The address itself, so it can be typed or pasted on another device that has Tailscale.
+        <p className="mt-2 select-all break-all font-mono text-xs text-text-2" data-testid="console-host-escape-url">{direct}</p>
+      )}
+      {copied === "no" && <p className="mt-1 text-xs text-text-2">This browser would not copy it. Press and hold the address to copy it.</p>}
       <div className="mt-3 flex flex-wrap justify-end gap-1.5">
+        {direct && (
+          <Button
+            variant="secondary"
+            className={TEXT_BUTTON}
+            onClick={() => void copyText(direct).then((ok) => setCopied(ok ? "yes" : "no"))}
+            data-testid="console-host-escape-copy"
+            data-copied={copied ?? undefined}
+          >
+            {copied === "yes" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+            {copied === "yes" ? "Copied" : "Copy link"}
+          </Button>
+        )}
         {actions.map((a) => (
           <Button key={a.id} asChild variant={a.primary ? "default" : "secondary"} className={TEXT_BUTTON}>
             <a href={a.href} target="_blank" rel="noopener noreferrer" data-testid={`console-host-escape-${a.id}`}>
