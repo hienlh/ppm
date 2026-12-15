@@ -685,6 +685,9 @@ pub struct ProcLine {
     pub pid: u32,
     /// Parent process id; 0 when the platform did not say.
     pub ppid: u32,
+    /// When the process started, in the platform's own unit (Linux: clock ticks since boot, Windows: 100 ns since
+    /// 1601); only compared between processes of one list. 0 when unknown.
+    pub start: u64,
     pub cmdline: String,
 }
 
@@ -831,11 +834,11 @@ pub fn list_command_lines() -> Vec<ProcLine> {
                 .collect::<Vec<_>>()
                 .join(" ");
             if !cmdline.is_empty() {
-                let ppid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                let (ppid, start) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
                     .ok()
-                    .and_then(|stat| ppid_from_proc_stat(&stat))
-                    .unwrap_or(0);
-                out.push(ProcLine { pid, ppid, cmdline });
+                    .and_then(|stat| ppid_and_start_from_proc_stat(&stat))
+                    .unwrap_or((0, 0));
+                out.push(ProcLine { pid, ppid, start, cmdline });
             }
         }
         out
@@ -855,7 +858,12 @@ pub fn list_command_lines() -> Vec<ProcLine> {
                 p.create_time_100ns,
             ) {
                 if !cmdline.is_empty() {
-                    out.push(ProcLine { pid, ppid: u32::try_from(p.ppid).unwrap_or(0), cmdline });
+                    out.push(ProcLine {
+                        pid,
+                        ppid: u32::try_from(p.ppid).unwrap_or(0),
+                        start: p.create_time_100ns,
+                        cmdline,
+                    });
                 }
             }
         }
@@ -879,7 +887,7 @@ pub fn list_command_lines() -> Vec<ProcLine> {
                 let mut parts = rest.splitn(2, char::is_whitespace);
                 let ppid = parts.next()?.parse::<u32>().ok()?;
                 let cmdline = parts.next()?.trim().to_owned();
-                (!cmdline.is_empty()).then_some(ProcLine { pid, ppid, cmdline })
+                (!cmdline.is_empty()).then_some(ProcLine { pid, ppid, start: 0, cmdline })
             })
             .collect()
     }
@@ -889,12 +897,16 @@ pub fn list_command_lines() -> Vec<ProcLine> {
     }
 }
 
-/// The parent id in `/proc/<pid>/stat`: the field after the state, which follows the `(comm)` that may itself hold
-/// spaces and parentheses, so it is found from the last `)`.
+/// The parent id and the start time (clock ticks since boot, field 22) in `/proc/<pid>/stat`: the fields after the
+/// state, which follows the `(comm)` that may itself hold spaces and parentheses, so they are found from the last `)`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn ppid_from_proc_stat(stat: &str) -> Option<u32> {
+fn ppid_and_start_from_proc_stat(stat: &str) -> Option<(u32, u64)> {
     let after = &stat[stat.rfind(')')? + 1..];
-    after.split_whitespace().nth(1)?.parse().ok()
+    let mut fields = after.split_whitespace();
+    let ppid = fields.nth(1)?.parse().ok()?;
+    // state is field 3, ppid field 4; starttime is field 22, the 18th after ppid.
+    let start = fields.nth(17)?.parse().ok()?;
+    Some((ppid, start))
 }
 
 /// Longest parent chain followed when looking for a heavy ancestor; a loop in stale parent ids ends here.
@@ -908,23 +920,32 @@ const MAX_ANCESTOR_STEPS: usize = 64;
 /// process is dropped when any ancestor, found through the parent ids of the whole `procs` list (a plain `bash
 /// run.sh` between the two does not break the chain), is a heavy process itself; the outermost one is the job's
 /// entry. A parent id of 0, or one with no entry in the list, ends the walk.
+///
+/// A parent id is a claim about a process that may be gone (Windows does not reparent, and ids are reused), so a link
+/// counts only when the parent started no later than its child, as `descendantsByLineage` does in TS; with a start
+/// time unknown on either side the link is accepted.
 pub fn filter_running_heavy_processes(procs: Vec<ProcLine>, own_pid: u32) -> Vec<ProcLine> {
     let heavy: std::collections::HashSet<u32> = procs
         .iter()
         .filter(|p| p.pid != own_pid && is_heavy_process(&p.cmdline))
         .map(|p| p.pid)
         .collect();
-    let parent: std::collections::HashMap<u32, u32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+    let info: std::collections::HashMap<u32, (u32, u64)> = procs.iter().map(|p| (p.pid, (p.ppid, p.start))).collect();
     let has_heavy_ancestor = |pid: u32| {
-        let mut at = parent.get(&pid).copied().unwrap_or(0);
+        let mut child = pid;
         for _ in 0..MAX_ANCESTOR_STEPS {
-            if at == 0 || at == pid {
-                return false;
+            let Some(&(parent, child_start)) = info.get(&child) else { return false };
+            if parent == 0 || parent == child || parent == pid {
+                return false; // no parent, itself, or a loop back to where the walk began
             }
-            if heavy.contains(&at) {
+            let Some(&(_, parent_start)) = info.get(&parent) else { return false };
+            if child_start != 0 && parent_start != 0 && parent_start > child_start {
+                return false; // the id now names a newer process than the child: not its parent
+            }
+            if heavy.contains(&parent) {
                 return true;
             }
-            at = parent.get(&at).copied().unwrap_or(0);
+            child = parent;
         }
         false
     };
@@ -934,23 +955,45 @@ pub fn filter_running_heavy_processes(procs: Vec<ProcLine>, own_pid: u32) -> Vec
         .collect()
 }
 
-/// A command allowed in the last `LEASE_MS`, whose processes may not show in a scan yet.
-struct GateState {
-    /// Expiry (ms) of each lease; each one counts as one running job.
+/// The commands allowed in the last `LEASE_MS`, whose processes may not show in a scan yet; each counts as one job.
+#[derive(Default)]
+struct LeaseBook {
+    /// Expiry (ms) of each lease.
     leases: Vec<i64>,
-    /// Jobs the previous scan saw, to tell when a lease's job has started.
+    /// Jobs the newest scan seen so far saw, to tell when a lease's job has started.
     last_running: usize,
+    /// When that scan began (ms).
+    last_scan_at: i64,
+}
+
+impl LeaseBook {
+    /// Takes in a scan of `running` jobs begun at `scanned_at`: expired leases go, and for each job that has started
+    /// since the previous scan the oldest lease ends. Scans run outside the gate's lock, so one that began before the
+    /// newest one seen says nothing new and is ignored: it must not move `last_running` backwards, or the next scan
+    /// would count already-running jobs as new and end leases whose jobs have not started.
+    fn observe(&mut self, now: i64, scanned_at: i64, running: usize) {
+        self.leases.retain(|&until| now < until);
+        if scanned_at < self.last_scan_at {
+            return;
+        }
+        let started = running.saturating_sub(self.last_running).min(self.leases.len());
+        self.leases.drain(..started);
+        self.last_running = running;
+        self.last_scan_at = scanned_at;
+    }
+
+    fn count(&self) -> usize {
+        self.leases.len()
+    }
+
+    fn grant(&mut self, now: i64) {
+        self.leases.push(now + LEASE_MS);
+    }
 }
 
 /// Live server heavy-command gate, serializing checks across concurrent chats.
-#[derive(Clone)]
-pub struct HeavyCommandGate(Arc<Mutex<GateState>>);
-
-impl Default for HeavyCommandGate {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(GateState { leases: Vec::new(), last_running: 0 })))
-    }
-}
+#[derive(Clone, Default)]
+pub struct HeavyCommandGate(Arc<Mutex<LeaseBook>>);
 
 impl HeavyCommandGate {
     /// Returns `None` to allow the command, or `Some(reason)` to deny it.
@@ -993,6 +1036,7 @@ impl HeavyCommandGate {
 
             let own_pid = std::process::id();
             let enabled = limits.enabled;
+            let scanned_at = jiff::Timestamp::now().as_millisecond();
             let (free_mb, running) = tokio::task::spawn_blocking(move || {
                 let free_mb = read_system_commit().map(|c| c.free_mb);
                 // With the queue off nobody is counted, so the process list is not read at all.
@@ -1019,17 +1063,13 @@ impl HeavyCommandGate {
             }
 
             let verdict = {
-                let mut state = self.0.lock().await;
+                let mut book = self.0.lock().await;
                 let now = jiff::Timestamp::now().as_millisecond();
-                state.leases.retain(|&until| now < until);
-                // A job that has started since the last scan is now in `running`: its lease (the oldest) ends.
-                let started = running.len().saturating_sub(state.last_running).min(state.leases.len());
-                state.leases.drain(..started);
-                state.last_running = running.len();
+                book.observe(now, scanned_at, running.len());
                 let waited = now.saturating_sub(started_ms);
-                let v = decide_heavy_gate(command, free_mb, limits, &running, state.leases.len(), waited);
+                let v = decide_heavy_gate(command, free_mb, limits, &running, book.count(), waited);
                 if matches!(v, GateVerdict::Allow) {
-                    state.leases.push(now + LEASE_MS);
+                    book.grant(now);
                 }
                 v
             };
@@ -1228,7 +1268,7 @@ mod tests {
     }
 
     fn job(pid: u32, cmdline: &str) -> ProcLine {
-        ProcLine { pid, ppid: 1, cmdline: cmdline.into() }
+        ProcLine { pid, ppid: 1, start: 0, cmdline: cmdline.into() }
     }
 
     fn jobs(n: u32) -> Vec<ProcLine> {
@@ -1257,7 +1297,7 @@ mod tests {
         let no_block = GateLimits { enabled: true, block_gb: 0.0, warn_gb: 15.0, max_jobs: 3 };
         assert_eq!(decide_heavy_gate("npx jest", Some(500), no_block, &[], 0, 0), GateVerdict::Allow);
         // An active heavy job with one slot (the old rule) -> wait, then deny after HEAVY_QUEUE_WAIT_MS
-        let running = vec![ProcLine { pid: 123, ppid: 1, cmdline: "bun test".into() }];
+        let running = vec![ProcLine { pid: 123, ppid: 1, start: 0, cmdline: "bun test".into() }];
         assert!(matches!(verdict(20, 1, &running, 0, 30_000), GateVerdict::Wait(_)));
         match verdict(20, 1, &running, 0, HEAVY_QUEUE_WAIT_MS) {
             GateVerdict::Deny(r) => {
@@ -1377,7 +1417,11 @@ mod tests {
     }
 
     fn proc(pid: u32, ppid: u32, cmdline: &str) -> ProcLine {
-        ProcLine { pid, ppid, cmdline: cmdline.into() }
+        ProcLine { pid, ppid, start: 0, cmdline: cmdline.into() }
+    }
+
+    fn proc_at(pid: u32, ppid: u32, start: u64, cmdline: &str) -> ProcLine {
+        ProcLine { pid, ppid, start, cmdline: cmdline.into() }
     }
 
     #[test]
@@ -1441,10 +1485,87 @@ mod tests {
     }
 
     #[test]
-    fn parent_id_is_read_from_proc_stat_even_with_parentheses_in_the_name() {
-        assert_eq!(ppid_from_proc_stat("1234 (bun) S 77 1234 1234 0 -1"), Some(77));
-        assert_eq!(ppid_from_proc_stat("1234 (a) b (c) R 88 1 1 0"), Some(88));
-        assert_eq!(ppid_from_proc_stat("garbage"), None);
+    fn parent_id_and_start_are_read_from_proc_stat_even_with_parentheses_in_the_name() {
+        let tail = "S 77 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 200";
+        assert_eq!(ppid_and_start_from_proc_stat(&format!("1234 (bun) {tail}")), Some((77, 987654)));
+        assert_eq!(ppid_and_start_from_proc_stat(&format!("1234 (a) b (c) {tail}")), Some((77, 987654)));
+        assert_eq!(ppid_and_start_from_proc_stat("garbage"), None);
+        assert_eq!(ppid_and_start_from_proc_stat("1234 (bun) S 77 1234"), None);
+    }
+
+    #[test]
+    fn a_reused_parent_id_naming_a_newer_heavy_process_does_not_merge_jobs() {
+        // 10 was a `bash` that exited; its id now belongs to a newer heavy process (start 500). The child 11 started
+        // at 200 and still reports 10 as its parent: not its parent, so 11 is a job of its own.
+        let procs = vec![proc_at(10, 1, 500, "bun test tests/new.test.ts"), proc_at(11, 10, 200, "bun test tests/old.test.ts")];
+        let mut pids: Vec<u32> = filter_running_heavy_processes(procs, 0).iter().map(|p| p.pid).collect();
+        pids.sort();
+        assert_eq!(pids, vec![10, 11]);
+        // the same shape with a real parent (started first) merges
+        let real = vec![proc_at(10, 1, 100, "bun test tests/a.test.ts"), proc_at(11, 10, 200, "bun test tests/a.test.ts")];
+        assert_eq!(filter_running_heavy_processes(real, 0).iter().map(|p| p.pid).collect::<Vec<_>>(), vec![10]);
+        // equal start counts as a parent; an unknown start on either side accepts the link
+        let same = vec![proc_at(10, 1, 200, "bun test a"), proc_at(11, 10, 200, "bun test a")];
+        assert_eq!(filter_running_heavy_processes(same, 0).len(), 1);
+        let unknown = vec![proc_at(10, 1, 0, "bun test a"), proc_at(11, 10, 200, "bun test a")];
+        assert_eq!(filter_running_heavy_processes(unknown, 0).len(), 1);
+    }
+
+    #[test]
+    fn a_stale_link_in_the_middle_of_a_chain_ends_the_walk() {
+        // 30 (heavy) → 20 (plain, but its id was reused by a process newer than 21) → 21 → 22 (heavy, no real heavy
+        // ancestor): 22 must not merge into 30 through a link that is not real.
+        let procs = vec![
+            proc_at(30, 1, 100, "bun test a"),
+            proc_at(20, 30, 900, "bash x"),
+            proc_at(21, 20, 300, "bash y"),
+            proc_at(22, 21, 400, "bun test b"),
+        ];
+        let mut pids: Vec<u32> = filter_running_heavy_processes(procs, 0).iter().map(|p| p.pid).collect();
+        pids.sort();
+        assert_eq!(pids, vec![22, 30]);
+    }
+
+    #[test]
+    fn an_older_scan_does_not_move_the_lease_book_backwards() {
+        let mut book = LeaseBook::default();
+        book.grant(1_000); // a job allowed at t=1000, not visible yet
+        // a scan begun at 1_100 sees it running: its lease ends
+        book.observe(1_200, 1_100, 1);
+        assert_eq!(book.count(), 0);
+        assert_eq!(book.last_running, 1);
+        // a second job allowed at 1_300
+        book.grant(1_300);
+        // an OLDER scan (begun 1_050, before the first job started: it saw 0 jobs) is handled after the newer one
+        book.observe(1_400, 1_050, 0);
+        assert_eq!(book.last_running, 1, "an older scan must not lower last_running");
+        assert_eq!(book.last_scan_at, 1_100);
+        assert_eq!(book.count(), 1, "and must not end or keep leases on its own");
+        // the next scan sees the first job and the second one: exactly one new job, so exactly one lease ends
+        book.observe(1_500, 1_450, 2);
+        assert_eq!(book.count(), 0);
+        assert_eq!(book.last_running, 2);
+    }
+
+    #[test]
+    fn without_the_guard_an_older_scan_would_end_a_lease_twice() {
+        // the failure the guard prevents, spelled out: one job running, two leases granted for jobs not started
+        let mut book = LeaseBook::default();
+        book.observe(1_000, 1_000, 1);
+        book.grant(1_001);
+        book.grant(1_002);
+        book.observe(1_010, 900, 0); // stale scan: ignored
+        book.observe(1_020, 1_015, 1); // the newest scan still sees 1 job: nothing new started
+        assert_eq!(book.count(), 2);
+    }
+
+    #[test]
+    fn leases_expire_even_when_the_scan_is_old() {
+        let mut book = LeaseBook::default();
+        book.observe(0, 100, 0);
+        book.grant(0);
+        book.observe(LEASE_MS + 1, 50, 0); // old scan, but the clock has passed the lease
+        assert_eq!(book.count(), 0);
     }
 
     #[test]

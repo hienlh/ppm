@@ -9,6 +9,10 @@ publishing 0.28.
 
 - [ ] Publish 0.28 under `next` first, not `latest`. Only machines that chose the beta channel are offered it, and 0.26
       machines are not offered it at all, since they only ever ask for `latest`.
+- [ ] Add one line to the release notes (ppm/157): **the queue for heavy commands (tests, type checks, builds, e2e) is
+      now off by default.** A heavy command no longer waits for another one, only the low-memory hold applies; turn the
+      queue on in Settings → AI Provider ("Queue heavy jobs"), where "Heavy jobs at once" (default 3, 0 = no limit)
+      sets how many may run side by side. (ppm-rs has no `CHANGELOG.md` of its own: the app reads the TS repo's.)
 - [ ] Release notes text, in substance:
       1. **Move to the latest PPM 0.27 first.**
          - Installed with bun: `ppm upgrade`, or `bun i -g @hienlh/ppm@0.27`.
