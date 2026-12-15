@@ -98,7 +98,7 @@ pub(crate) fn transition(db: &Connection, id: &str, from: &[&str], to: &str, now
     let decided = matches!(to, "adopted" | "rejected");
     db.execute(
         "UPDATE learn_items SET status=?2, decided_at=CASE WHEN ?3 THEN ?4 ELSE decided_at END,
-           retired_at=CASE WHEN ?2 IN ('retired','superseded') THEN ?4 ELSE retired_at END WHERE id=?1",
+           retired_at=CASE WHEN ?2 IN ('retired','superseded') THEN ?4 WHEN ?2 IN ('proposed','blocked') THEN NULL ELSE retired_at END WHERE id=?1",
         params![id, to, decided, now],
     )?;
     for (column, value) in extra {
@@ -169,6 +169,27 @@ pub(crate) fn spent(db: &Connection, day: &str) -> rusqlite::Result<(f64, i64)> 
 pub(crate) fn can_spend(db: &Connection, day: &str, cap_usd: f64) -> rusqlite::Result<bool> {
     let (usd, calls) = spent(db, day)?;
     Ok(usd < cap_usd && calls < MAX_REVIEWS_PER_DAY)
+}
+
+/// Takes one review's place in today's budget before the call, in one statement, so two presses at once cannot both
+/// pass the cap: false when today is already at the dollar cap or at `MAX_REVIEWS_PER_DAY`. `estimate` is charged now
+/// and corrected by `settle` once the call's real cost is known.
+pub(crate) fn reserve(db: &Connection, day: &str, cap_usd: f64, estimate: f64) -> rusqlite::Result<bool> {
+    if cap_usd <= 0.0 {
+        return Ok(false);
+    }
+    let changed = db.execute(
+        "INSERT INTO learn_spend(day,usd,calls) VALUES(?1,?2,1)
+         ON CONFLICT(day) DO UPDATE SET usd=usd+?2, calls=calls+1 WHERE usd < ?3 AND calls < ?4",
+        params![day, estimate.max(0.0), cap_usd, MAX_REVIEWS_PER_DAY],
+    )?;
+    Ok(changed == 1)
+}
+
+/// Replaces a reservation's estimate with what the call cost (`delta` = cost − estimate).
+pub(crate) fn settle(db: &Connection, day: &str, delta: f64) -> rusqlite::Result<()> {
+    db.execute("UPDATE learn_spend SET usd=MAX(0, usd+?2) WHERE day=?1", params![day, delta])?;
+    Ok(())
 }
 
 pub(crate) fn charge(db: &Connection, day: &str, usd: f64) -> rusqlite::Result<()> {
@@ -309,6 +330,28 @@ mod tests {
             charge(&db, "2026-12-17", 0.0).unwrap();
         }
         assert!(!can_spend(&db, "2026-12-17", 100.0).unwrap(), "30 calls a day at most");
+    }
+
+    #[test]
+    fn a_reservation_holds_its_place_so_presses_at_once_stop_at_the_cap() {
+        let (_t, db) = db();
+        // Cap 0.05, estimate 0.02: three reservations made before any call settles fit, the fourth does not.
+        assert!(reserve(&db, "d", 0.05, 0.02).unwrap());
+        assert!(reserve(&db, "d", 0.05, 0.02).unwrap());
+        assert!(reserve(&db, "d", 0.05, 0.02).unwrap());
+        assert!(!reserve(&db, "d", 0.05, 0.02).unwrap(), "0.06 reserved is over the cap");
+        assert_eq!(spent(&db, "d").unwrap().1, 3);
+        // Calls cost less than estimated: settling frees room again.
+        for _ in 0..3 {
+            settle(&db, "d", 0.005 - 0.02).unwrap();
+        }
+        assert!((spent(&db, "d").unwrap().0 - 0.015).abs() < 1e-9);
+        assert!(reserve(&db, "d", 0.05, 0.02).unwrap());
+        assert!(!reserve(&db, "e", 0.0, 0.02).unwrap(), "no budget, no review");
+        for _ in 0..MAX_REVIEWS_PER_DAY {
+            assert!(reserve(&db, "f", 100.0, 0.0).unwrap());
+        }
+        assert!(!reserve(&db, "f", 100.0, 0.0).unwrap(), "30 calls a day at most");
     }
 
     #[test]

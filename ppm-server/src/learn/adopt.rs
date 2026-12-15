@@ -391,9 +391,13 @@ mod tests {
         assert!(lock(&s, &id, true).await.unwrap()["locked"] == true);
         assert!(retire(&s, &id, "user").await.is_err(), "a locked lesson stays");
         lock(&s, &id, false).await.unwrap();
-        assert_eq!(retire(&s, &id, "user").await.unwrap()["status"], "retired");
+        let gone = retire(&s, &id, "user").await.unwrap();
+        assert_eq!(gone["status"], "retired");
+        assert!(gone["retiredAt"].is_i64());
         assert!(std::fs::read_to_string(memory).unwrap().contains("archived: true"));
-        assert_eq!(restore(&s, &id).await.unwrap()["status"], "proposed");
+        let back = restore(&s, &id).await.unwrap();
+        assert_eq!(back["status"], "proposed");
+        assert!(back["retiredAt"].is_null(), "a restored lesson is no longer retired");
     }
 
     #[tokio::test]

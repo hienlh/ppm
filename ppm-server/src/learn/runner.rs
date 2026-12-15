@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 /// How long one review may take.
 const TIMEOUT_MS: u64 = 120_000;
+/// What one review is assumed to cost until its call answers (a low-effort Haiku call on a scrubbed turn).
+const RESERVE_USD: f64 = 0.02;
 /// Rule lines shown to the reviewer, at most, each cut to `MAX_RULE_CHARS`.
 const MAX_RULE_LINES: usize = 40;
 const MAX_RULE_CHARS: usize = 160;
@@ -116,6 +118,15 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
     let rule_lines: Vec<String> = rule_lines(rules.as_deref()).iter().map(|l| clean(l)).collect();
     let prompt = reflect::prompt(&ask.run, &clean(&turn.turn), next.as_deref(), &in_force, &rule_lines);
 
+    // The gate's budget check only refuses early; the place is taken here, in one statement, so parallel presses of
+    // "Learn from this turn" cannot all pass a cap that only one more call fits under.
+    let (day, cap) = (items::today(), st.daily_usd);
+    let held = api::db(s.clone(), { let day = day.clone(); move |db| Ok(items::reserve(db, &day, cap, RESERVE_USD)?) })
+        .await
+        .map_err(|e| e.1)?;
+    if !held {
+        return Ok(Verdict::Skipped("budget"));
+    }
     let (session, model) = (ask.session.clone(), st.model.clone());
     api::db(s.clone(), move |db| Ok(items::note_review(db, &session, now)?)).await.map_err(|e| e.1)?;
     let input = OneShotInput { prompt, system_prompt: reflect::SYSTEM.to_owned(), model: model.clone(), effort: "low", no_thinking: true, timeout_ms: TIMEOUT_MS };
@@ -124,7 +135,7 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
         Ok(r) => r.cost_usd.unwrap_or_else(|| crate::suggestions::pricing::estimate_usd(&model, r.input_tokens as f64, r.output_tokens as f64)),
         Err(e) => e.usage.map(|(i, o)| crate::suggestions::pricing::estimate_usd(&model, i as f64, o as f64)).unwrap_or(0.0),
     };
-    api::db(s.clone(), move |db| Ok(items::charge(db, &items::today(), cost)?)).await.map_err(|e| e.1)?;
+    api::db(s.clone(), move |db| Ok(items::settle(db, &day, cost - RESERVE_USD)?)).await.map_err(|e| e.1)?;
     let text = match answer {
         Ok(r) => r.text,
         Err(e) => return Ok(Verdict::Failed(format!("{}: {}", e.code, e.message))),

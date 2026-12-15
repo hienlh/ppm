@@ -114,7 +114,13 @@ pub(crate) fn chat_sink(
             }) else {
                 return;
             };
-            write_one(&server, &project, provider, &fallback_id, &events, &state, event);
+            // A panic in one row must not leave the writer marked running, or this chat's scorecard stops until restart.
+            let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_one(&server, &project, provider, &fallback_id, &events, &state, event)
+            }));
+            if wrote.is_err() {
+                log_warn!("learn", "session={fallback_id} scorecard row dropped: the writer panicked");
+            }
         };
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => drop(rt.spawn_blocking(work)),
