@@ -1,8 +1,9 @@
 /**
  * The compact tool row (ppm/152, Claude Code 2.1.346's new look): one line per call and the first
  * lines of what it answered under it, the call's input one click away behind "Request".
- * Only for the tools whose output is the point: MCP tools, shell commands, web fetch and search,
- * and Grep. Read and Edit keep their own cards (a file name, a diff).
+ * Only for the tools whose output is the point: MCP tools, web fetch and search, and Grep. Shell
+ * commands are listed too but draw as the terminal block (`bash-block.tsx`) before this is asked.
+ * Read and Edit keep their own cards (a file name, a diff).
  */
 
 const ROW_TOOLS = new Set(["Bash", "PowerShell", "WebFetch", "WebSearch", "Grep"]);
@@ -31,6 +32,9 @@ export function mcpLabel(name: McpName): { server: string; tool: string } {
 
 /** Lines shown before "N more lines": four on a desktop, three on a phone. */
 export const PREVIEW_LINES = { desktop: 4, phone: 3 } as const;
+
+/** The Bash terminal block shows more before folding: a command's output is read top to bottom. */
+export const TERMINAL_PREVIEW_LINES = { desktop: 8, phone: 6 } as const;
 
 /**
  * The first `limit` lines of `output` and how many are left. A trailing newline is not a line,

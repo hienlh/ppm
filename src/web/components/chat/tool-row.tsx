@@ -16,6 +16,22 @@ import {
 
 export type ToolRowStatus = "running" | "done" | "error" | "stopped";
 
+/** A tool's whole output in a read-only editor tab (JSON highlighted as JSON), cut at a megabyte. */
+export function openOutputInTab(title: string, text: string, projectName?: string): void {
+  const trimmed = text.trimStart();
+  useTabStore.getState().openTab({
+    type: "editor",
+    title,
+    projectId: null,
+    closable: true,
+    metadata: {
+      inlineContent: openInTabContent(text),
+      inlineLanguage: trimmed.startsWith("{") || trimmed.startsWith("[") ? "json" : "plaintext",
+      ...(projectName ? { projectName } : {}),
+    },
+  });
+}
+
 const DOT: Record<ToolRowStatus, string> = {
   running: "bg-primary motion-safe:animate-pulse",
   done: "bg-success",
@@ -58,21 +74,7 @@ export function ToolRow({ toolName, summary, request, output, streaming, status,
   const text = output ?? "";
   const preview = text.trim() ? previewLines(text, limit) : null;
 
-  const openInTab = () => {
-    const title = label ? `${label.tool} output` : `${toolName} output`;
-    const trimmed = text.trimStart();
-    useTabStore.getState().openTab({
-      type: "editor",
-      title,
-      projectId: null,
-      closable: true,
-      metadata: {
-        inlineContent: openInTabContent(text),
-        inlineLanguage: trimmed.startsWith("{") || trimmed.startsWith("[") ? "json" : "plaintext",
-        ...(projectName ? { projectName } : {}),
-      },
-    });
-  };
+  const openInTab = () => openOutputInTab(label ? `${label.tool} output` : `${toolName} output`, text, projectName);
 
   return (
     <div data-tool-row={toolName} data-tool-ref={toolUseId} data-tool-status={status} className="text-xs">
