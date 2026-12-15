@@ -19,6 +19,11 @@ for await(const line of createInterface({input:process.stdin})){
     const sid=f.session_id||args[args.indexOf('--session-id')+1];
     emit({type:'system',subtype:'init',session_id:sid,tools:[],mcp_servers:[]});
     try{
+      const listed=await fetch(access.url,{method:'POST',headers:{...access.headers,'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:0,method:'tools/call',params:{name:'remote_desktop_passkeys_list',arguments:{}}})});
+      const listReply=await listed.json();
+      const metadata=JSON.parse(listReply.result.content[0].text);
+      if(!metadata.passkeys?.some(p=>p.id===m[1])||listReply.result.isError)throw Error('Assistant list did not return selected passkey');
+      if(metadata.passkeys.some(p=>Object.keys(p).some(k=>!['id','name','door','createdAt','lastUsedAt','synced'].includes(k))))throw Error('Unexpected passkey metadata');
       const r=await fetch(access.url,{method:'POST',headers:{...access.headers,'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'remote_desktop_passkey_remove',arguments:{id:m[1]}}})});
       const result=JSON.stringify(await r.json());
       emit({type:'assistant',session_id:sid,message:{id:'owner-result',role:'assistant',content:[{type:'text',text:result}]}});

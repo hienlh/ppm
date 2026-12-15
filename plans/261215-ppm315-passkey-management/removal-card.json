@@ -1,0 +1,32 @@
+{
+  "type": "approval_request",
+  "requestId": "585e5de5-559b-4a56-9358-10c4b6b7f622",
+  "tool": "remote_desktop_passkey_remove",
+  "input": {
+    "id": "azP-kk0OjYIJYcgOJFN2HAbOwfPbFJjPn3N6uB1LM3E"
+  },
+  "summary": {
+    "headline": "Remove Remote Desktop passkey",
+    "facts": [
+      {
+        "label": "Passkey",
+        "value": "Scratch synced phone"
+      },
+      {
+        "label": "Door",
+        "value": "direct"
+      },
+      {
+        "label": "ID",
+        "value": "azP-kk0OjYIJYcgOJFN2HAbOwfPbFJjPn3N6uB1LM3E"
+      },
+      {
+        "label": "Synced",
+        "value": "Yes"
+      }
+    ],
+    "warning": "This passkey is synced. Removing it revokes it on every device, including every synced copy. Any session opened with it will end. You will need to enrol again to restore access."
+  },
+  "origin": "endpoint",
+  "streamSeq": 1
+}

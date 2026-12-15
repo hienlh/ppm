@@ -16,6 +16,9 @@ const need=(k:string)=>process.env[k]||assert.fail(k+" required");
 const rootBase=need("PPM_TEST_ROOT");assert.match(rootBase,/^D:[/\\]/i);mkdirSync(rootBase,{recursive:true});
 const root=mkdtempSync(join(rootBase,"assistant-"));
 for(const d of ["home","ppm","state","tmp","browser"])mkdirSync(join(root,d));
+mkdirSync(join(root,"ppm","assistant","ppm"),{recursive:true});
+const cli=join(root,"scratch-model.cmd");
+writeFileSync(cli,`@echo off\r\n"${process.execPath}" "${resolve(import.meta.dirname,"fixtures/passkey-owner-cli.mjs")}" %*\r\n`);
 const memory=()=>Number(execFileSync("powershell.exe",["-NoProfile","-Command","(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory"],{encoding:"utf8",windowsHide:true}).trim())/1024**2;
 assert.ok(memory()>10,"more than 10 GB free commit required");
 const freePort=()=>new Promise<number>(r=>{const s=createServer();s.listen(0,"127.0.0.1",()=>{const p=(s.address() as any).port;s.close(()=>r(p));});});
@@ -24,7 +27,7 @@ const prefix=`\\\\.\\pipe\\ppm315-assistant-${process.pid}`;
 const env:NodeJS.ProcessEnv={SystemRoot:process.env.SystemRoot,WINDIR:process.env.WINDIR,PATH:process.env.PATH,
   HOME:join(root,"home"),USERPROFILE:join(root,"home"),APPDATA:join(root,"home","AppData"),LOCALAPPDATA:join(root,"home","Local"),
   PPM_HOME:join(root,"ppm"),PPM_RS_HOME:join(root,"ppm"),TEMP:join(root,"tmp"),TMP:join(root,"tmp"),
-  PPM_CONSOLE_HOST_TEST_PIPES:prefix,PPM_RS_CLAUDE_SDK_HOST:"0",PPM_RS_CLAUDE_CLI:resolve(import.meta.dirname,"fixtures/passkey-owner-cli.mjs"),
+  PPM_CONSOLE_HOST_TEST_PIPES:prefix,PPM_RS_CLAUDE_SDK_HOST:"0",PPM_RS_CLAUDE_CLI:cli,
   HTTP_PROXY:"http://127.0.0.1:9",HTTPS_PROXY:"http://127.0.0.1:9",NO_PROXY:"localhost,127.0.0.1"};
 const children:ReturnType<typeof spawn>[]=[],viewers:ServiceTransport[]=[];
 let context:any,ui:ReturnType<typeof Bun.serve>|undefined,ws:WebSocket|undefined,db:Database|undefined,lowMemory=false;
@@ -65,9 +68,9 @@ try{
   db.query("INSERT OR REPLACE INTO settings(key,value) VALUES('assistant',?)").run(JSON.stringify({permission_mode:"full",settings_tools:true}));
   const id=crypto.randomUUID();db.query("INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?,?,?,?)").run(id,"claude","Passkey removal scratch",new Date().toISOString());
   const frames:any[]=[];ws=new WebSocket(base.replace("http:","ws:")+`/ws/project/__assistant__/chat/${id}?providerId=claude&token=${encodeURIComponent(token)}`);
-  ws.onmessage=e=>frames.push(JSON.parse(String(e.data)));await until("Assistant socket",()=>ws!.readyState===WebSocket.OPEN);
+  ws.onmessage=e=>{const f=JSON.parse(String(e.data));frames.push(f);console.log("Assistant event: "+f.type);if(f.type==="error")console.log(String(f.message??f.error).replace(/[a-f0-9]{64}/gi,"[redacted]"));};await until("Assistant socket",()=>ws!.readyState===WebSocket.OPEN);
   ws.send(JSON.stringify({type:"message",content:`PPM315_REMOVE ${rows[0].id}`}));
-  const card:any=await until("removal card",()=>frames.find(f=>f.type==="approval_request"&&f.tool==="remote_desktop_passkey_remove"),60000);
+  const card:any=await until("removal card",()=>{assert.ok(!frames.some(f=>f.type==="error"),"Assistant startup failed");return frames.find(f=>f.type==="approval_request"&&f.tool==="remote_desktop_passkey_remove");},60000);
   check(card.summary.warning.includes("every device")&&card.summary.warning.includes("synced"),"real removal card warns about every synced copy");
   check(!card.remember,"card offers no remembered approval");
   check((await get("/api/console-host/passkeys")).passkeys.length===1,"Full mode has not removed before approval");
