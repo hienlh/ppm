@@ -1,0 +1,68 @@
+{
+  "about": "PPM's 'features in this chat' lines for the tools of /api/tab-tools-mcp (tools.json and browser.rs beside this file). Format: see collab/feature-hints.json and chat/feature_hints.rs.",
+  "hints": [
+    {
+      "id": "show",
+      "requires": ["open_file", "open_preview"],
+      "text": "Showing the user a file or a page you made → open_file / open_preview (a PPM tab). Not the whole file in your reply."
+    },
+    {
+      "id": "show",
+      "requires": ["open_file"],
+      "text": "Showing the user a file → open_file (a PPM tab). Not the whole file in your reply."
+    },
+    {
+      "id": "show",
+      "requires": ["open_preview"],
+      "text": "Showing the user a page you made → open_preview (a PPM tab)."
+    },
+    {
+      "id": "expose",
+      "requires": ["open_url"],
+      "text": "A local server the user should open → open_url (it forwards the port). Not ngrok or a tunnel of your own."
+    },
+    {
+      "id": "terminal",
+      "requires": ["run_in_terminal", "read_terminal"],
+      "text": "A long command the user should watch (dev server) → run_in_terminal, read back with read_terminal. Not a hidden background job."
+    },
+    {
+      "id": "terminal",
+      "requires": ["run_in_terminal"],
+      "text": "A long command the user should watch (dev server) → run_in_terminal. Not a hidden background job."
+    },
+    {
+      "id": "browser",
+      "requires": ["browser_open", "browser_screenshot"],
+      "text": "Checking a web page → browser_open / browser_screenshot. Not a headless browser of your own."
+    },
+    {
+      "id": "history",
+      "requires": ["search_sessions", "read_session_turns"],
+      "text": "What an earlier chat did or decided → search_sessions / read_session_turns."
+    }
+  ],
+  "unhinted": {
+    "open_branch_review": "A review tab for a branch; its description says when.",
+    "list_tabs": "Follows the show line.",
+    "close_tabs": "Follows the show line.",
+    "read_terminal": "Named by the terminal line.",
+    "list_session_turns": "Follows the history line.",
+    "journal_append": "The journal guide in the shared context covers it.",
+    "journal_read": "The journal guide in the shared context covers it.",
+    "journal_write_section": "The journal guide in the shared context covers it.",
+    "work_stats": "Rare; its description is enough.",
+    "memory_search": "The memory guide in the shared context covers it.",
+    "memory_read": "The memory guide in the shared context covers it.",
+    "memory_write": "The memory guide in the shared context covers it.",
+    "memory_forget": "The memory guide in the shared context covers it.",
+    "ppm_logs_search": "Diagnostics; its description is enough.",
+    "browser_snapshot": "Follows the browser line.",
+    "browser_click": "Follows the browser line.",
+    "browser_type": "Follows the browser line.",
+    "browser_press": "Follows the browser line.",
+    "browser_scroll": "Follows the browser line.",
+    "browser_back": "Follows the browser line.",
+    "browser_wait": "Follows the browser line."
+  }
+}

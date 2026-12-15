@@ -395,10 +395,10 @@ export function ToolsSettingsSection() {
     }
   }, [load]);
 
-  const changeHideCron = useCallback(async (on: boolean) => {
-    setSettings((current) => (current ? { ...current, hide_builtin_cron: on } : current));
+  const changeFlag = useCallback(async (patch: Pick<AISettings, "hide_builtin_cron" | "feature_hints">) => {
+    setSettings((current) => (current ? { ...current, ...patch } : current));
     try {
-      setSettings(await updateAISettings({ hide_builtin_cron: on }));
+      setSettings(await updateAISettings(patch));
     } catch (e) {
       toast.error("Could not save", { description: errorText(e) });
       await load();
@@ -416,6 +416,14 @@ export function ToolsSettingsSection() {
         on; turning one off also stops it in chats already open.
       </p>
       <NewFeaturesSettingsBlock features={newFeatures.settings} />
+      <div className="rounded-lg border border-border">
+        <SwitchRow
+          label="Tell chats which PPM features they have"
+          note="Each project chat gets a short list of the PPM features it can use (designs, tasks, cards, schedules…) and when to use them, built from the tools that are on. Not the PPM Assistant or Design chats."
+          checked={settings.feature_hints !== false}
+          onChange={(on) => void changeFlag({ feature_hints: on })}
+        />
+      </div>
       {GROUPS.map((group) => (
         <section key={group.title} className="space-y-3">
           <SectionHeader title={group.title}>{group.intro}</SectionHeader>
@@ -451,7 +459,7 @@ export function ToolsSettingsSection() {
                   ? "Claude chats start without CronCreate, CronList and CronDelete, whose jobs end with the chat's process, so Claude schedules through PPM. /loop keeps working."
                   : "Takes effect while “Schedule prompts” is on. Claude only: Codex has no cron tools of its own."}
                 checked={settings.hide_builtin_cron !== false}
-                onChange={(on) => void changeHideCron(on)}
+                onChange={(on) => void changeFlag({ hide_builtin_cron: on })}
               />
             </div>
           )}

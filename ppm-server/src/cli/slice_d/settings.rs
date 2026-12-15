@@ -445,6 +445,7 @@ const AI_TOP_FIELDS: &[(&str, ConfigValueType)] = &[
     ("tab_tools", ConfigValueType::Boolean),
     ("hide_builtin_cron", ConfigValueType::Boolean),
     ("resume_recovery", ConfigValueType::Boolean),
+    ("feature_hints", ConfigValueType::Boolean),
     ("leftover_processes_idle_minutes", ConfigValueType::Number),
     ("memory_warn_free_gb", ConfigValueType::Number),
     ("memory_block_free_gb", ConfigValueType::Number),

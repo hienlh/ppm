@@ -730,6 +730,11 @@ fn ai_rows(db: &Connection) -> Vec<Entry> {
             |db| json!(ai(db)["share_provider_context"] == true),
             |_, v| put("/api/settings/ai", json!({"share_provider_context":v})),
         ),
+        // Guidance only (which PPM features a chat is told it has), never a permission: changed without a card.
+        Base::direct("ai.feature_hints", "tools", "Tools → Tell every chat which PPM features it has", BOOL()).with(
+            |db| json!(crate::chat::feature_hints::switched_on(&ai(db))),
+            |_, v| put("/api/settings/ai", json!({"feature_hints":v})),
+        ),
     ];
     for tool in ppm_tool_names() {
         let t_read = tool.clone();

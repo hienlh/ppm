@@ -6,6 +6,7 @@ pub(crate) mod approval_rules;
 pub(crate) mod remembered_approvals;
 pub(crate) mod codex_redact;
 pub(crate) mod smart;
+pub(crate) mod feature_hints;
 pub(crate) mod shared_context;
 pub(crate) mod mode_change;
 pub(crate) mod model_change;

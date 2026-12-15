@@ -32,19 +32,7 @@ impl Access {
         project: &str,
         session: &str,
     ) -> io::Result<Option<Self>> {
-        let enabled = api::db(s.clone(), |db| {
-            servers::schema(db)?;
-            let ai = settings(db)?;
-            let any = ["db_query", "db_execute", "open_query"]
-                .iter()
-                .any(|name| ai["ppm_tools"][*name] != false);
-            Ok(any
-                && db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM saved_sqlite WHERE ai_access != 0) OR EXISTS(SELECT 1 FROM saved_servers WHERE ai_access != 0)",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )?)
-        })
+        let enabled = api::db(s.clone(), |db| offered_in(db, &settings(db)?))
         .await
         .map_err(|e| io::Error::other(e.1))?;
         if enabled {
@@ -158,7 +146,7 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
                 def["description"] = Value::String(desc);
             }
             if method == "tools/list" {
-                json!({"tools":defs.iter().filter(|d|ai["ppm_tools"][d["name"].as_str().unwrap()]!=false).collect::<Vec<_>>()})
+                json!({"tools":defs.iter().filter(|d|tool_listed(&ai, d["name"].as_str().unwrap())).collect::<Vec<_>>()})
             } else {
                 let tool = params["name"].as_str().unwrap_or("undefined");
                 if !defs.iter().any(|d| d["name"] == tool) {
@@ -195,6 +183,30 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
         _ => return Json(err(id, -32601, "Method not found")).into_response(),
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+/// Whether a chat is given this server: one of its tools is on and the user let the AI use at least one saved
+/// connection. Shared by `Access::offered` and the "PPM features" entry (`chat::feature_hints`).
+pub(crate) fn offered_in(db: &Connection, ai: &Value) -> Result<bool, Failure> {
+    servers::schema(db)?;
+    let any = tool_names().iter().any(|name| tool_listed(ai, name));
+    Ok(any
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM saved_sqlite WHERE ai_access != 0) OR EXISTS(SELECT 1 FROM saved_servers WHERE ai_access != 0)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
+/// Whether `tools/list` lists `name`: every tool of this server is on unless switched off.
+pub(crate) fn tool_listed(ai: &Value, name: &str) -> bool {
+    ai["ppm_tools"][name] != false
+}
+
+/// Every tool this server defines, in its order.
+pub(crate) fn tool_names() -> Vec<String> {
+    let defs: Vec<Value> = serde_json::from_str(include_str!("tools.json")).unwrap();
+    defs.iter().filter_map(|d| d["name"].as_str().map(str::to_owned)).collect()
 }
 
 fn settings(db: &Connection) -> Result<Value, Failure> {

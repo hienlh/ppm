@@ -222,110 +222,22 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
         "ping" => json!({}),
         method @ ("tools/list" | "tools/call") => {
             let defs: Vec<Value> = serde_json::from_str(if sessions {include_str!("../collab/tools.json")} else {include_str!("mcp-tools.json")}).unwrap();
-            let sess_lookup = session.clone();
-            let proj_lookup = project.clone();
             let is_assistant = project == "__assistant__";
             let canonical_lookup = if is_assistant {
                 s.chats.assistant_canonical(&session)
             } else {
                 s.chats.canonical_of(&session)
             };
-            let settings = api::db(s.clone(), move |db| {
-                let raw: Option<String> = db
-                    .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
-                let bound: bool = crate::tasks::mcp_create::is_extension_bound_for(
-                    db,
-                    &sess_lookup,
-                    &canonical_lookup,
-                )?;
-                let is_manager: bool =
-                    crate::assistant::report_tools::is_reporting_manager(db, &sess_lookup)?;
-                let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
-                if !ai.is_object() {
-                    return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "Invalid ai settings".into()));
-                }
-                let task_tools_off = if sessions {
-                    crate::tasks::mcp_tools::off_reasons(
-                        db,
-                        &ai,
-                        &proj_lookup,
-                        &sess_lookup,
-                        &canonical_lookup,
-                        is_assistant,
-                    )?
-                } else {
-                    HashMap::new()
-                };
-                let (org_member_update_on, org_rules_propose_on, org_member_add_on) = if sessions {
-                    let org_sid = crate::org::members::canonical(db, &canonical_lookup)?;
-                    (
-                        crate::collab::org_tools::tool_on_for(
-                            db,
-                            crate::collab::org_tools::ORG_MEMBER_UPDATE_TOOL,
-                            &org_sid,
-                            is_assistant,
-                        )?,
-                        crate::collab::org_tools::tool_on_for(
-                            db,
-                            crate::collab::org_tools::ORG_RULES_PROPOSE_TOOL,
-                            &org_sid,
-                            is_assistant,
-                        )?,
-                        crate::collab::org_tools::tool_on_for(
-                            db,
-                            crate::collab::org_tools::ORG_MEMBER_ADD_TOOL,
-                            &org_sid,
-                            is_assistant,
-                        )?,
-                    )
-                } else {
-                    (false, false, false)
-                };
-                Ok((ai, bound, is_manager, task_tools_off, org_member_update_on, org_rules_propose_on, org_member_add_on))
+            let (proj_lookup, sess_lookup) = (project.clone(), session.clone());
+            let gate = api::db(s.clone(), move |db| {
+                SessionToolGate::load(db, &proj_lookup, &sess_lookup, &canonical_lookup, antigravity, sessions)
             })
             .await;
-            let Ok((ai, bound, is_manager, task_tools_off, org_member_update_on, org_rules_propose_on, org_member_add_on)) = settings else {
+            let Ok(gate) = gate else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
-            let enabled=|name:&str| if sessions {
-                if name == crate::collab::org_tools::ORG_MEMBER_UPDATE_TOOL {
-                    org_member_update_on
-                } else if name == crate::collab::org_tools::ORG_RULES_PROPOSE_TOOL {
-                    org_rules_propose_on
-                } else if name == crate::collab::org_tools::ORG_MEMBER_ADD_TOOL {
-                    org_member_add_on
-                } else if name == "report_to_assistant" {
-                    is_manager && !is_assistant
-                } else if name == "report_withdraw" {
-                    is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(&ai)
-                } else if name == crate::assistant::report_update::REPORT_UPDATE_TOOL {
-                    is_manager && !is_assistant && crate::assistant::settings_entries::ppm_tool_on(&ai, name)
-                } else if name == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL {
-                    // A project's manager chat only, while the user has it on: the Assistant has `ui_open_tab`.
-                    is_manager && !is_assistant && crate::collab::enabled(&ai, name)
-                } else if super::manager_actions::is_tool(name) {
-                    is_manager && !is_assistant
-                } else if crate::tasks::mcp_tools::is_task_tool(name) {
-                    !task_tools_off.contains_key(name)
-                } else if crate::collab::schedules::is_tool(name) {
-                    !is_assistant && crate::collab::enabled(&ai, name)
-                } else if crate::vault::tools::is_vault_tool(name) {
-                    !antigravity && crate::vault::tools::tool_enabled(&ai, name, is_assistant, bound)
-                } else if name == crate::memory_guard::config::MEMORY_WAIT_TOOL {
-                    crate::memory_guard::config::memory_wait_tool_on(&ai)
-                } else if name == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
-                    crate::collab::set_mode::tool_on(&ai, is_assistant, is_manager)
-                } else if name == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
-                    crate::collab::set_model::tool_on(&ai, is_assistant, is_manager)
-                } else {
-                    crate::collab::enabled(&ai,name)
-                }
-            } else {
-                ai["ppm_tools"][name]!=false
-            };
+            let (ai, is_manager, task_tools_off) = (&gate.ai, gate.is_manager, &gate.task_tools_off);
+            let enabled = |name: &str| gate.enabled(name);
             if method == "tools/list" {
                 json!({"tools":defs.iter().filter(|d|enabled(d["name"].as_str().unwrap())).collect::<Vec<_>>()})
             } else {
@@ -417,6 +329,111 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
+/// Which tools `/api/sessions-mcp` (or, with `sessions` false, `/api/specs-mcp`) lists and lets a caller run: one
+/// decision shared by the endpoint and the "PPM features" entry (`chat::feature_hints`), so the entry can never name a
+/// tool the endpoint would hide.
+pub(crate) struct SessionToolGate {
+    pub(crate) ai: Value,
+    pub(crate) is_manager: bool,
+    pub(crate) task_tools_off: HashMap<String, String>,
+    bound: bool,
+    is_assistant: bool,
+    antigravity: bool,
+    sessions: bool,
+    org: (bool, bool, bool),
+}
+
+impl SessionToolGate {
+    /// `canonical`: the session's canonical id (`chats.canonical_of`, or `assistant_canonical` for the Assistant).
+    pub(crate) fn load(
+        db: &rusqlite::Connection,
+        project: &str,
+        session: &str,
+        canonical: &str,
+        antigravity: bool,
+        sessions: bool,
+    ) -> Result<Self, Failure> {
+        let is_assistant = project == "__assistant__";
+        let raw: Option<String> = db
+            .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
+            .optional()?;
+        let bound = crate::tasks::mcp_create::is_extension_bound_for(db, session, canonical)?;
+        let is_manager = crate::assistant::report_tools::is_reporting_manager(db, session)?;
+        let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+        if !ai.is_object() {
+            return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "Invalid ai settings".into()));
+        }
+        let task_tools_off = if sessions {
+            crate::tasks::mcp_tools::off_reasons(db, &ai, project, session, canonical, is_assistant)?
+        } else {
+            HashMap::new()
+        };
+        let org = if sessions {
+            use crate::collab::org_tools::{tool_on_for, ORG_MEMBER_ADD_TOOL, ORG_MEMBER_UPDATE_TOOL, ORG_RULES_PROPOSE_TOOL};
+            let org_sid = crate::org::members::canonical(db, canonical)?;
+            (
+                tool_on_for(db, ORG_MEMBER_UPDATE_TOOL, &org_sid, is_assistant)?,
+                tool_on_for(db, ORG_RULES_PROPOSE_TOOL, &org_sid, is_assistant)?,
+                tool_on_for(db, ORG_MEMBER_ADD_TOOL, &org_sid, is_assistant)?,
+            )
+        } else {
+            (false, false, false)
+        };
+        Ok(Self { ai, is_manager, task_tools_off, bound, is_assistant, antigravity, sessions, org })
+    }
+
+    /// Whether `name` is listed and may run.
+    pub(crate) fn enabled(&self, name: &str) -> bool {
+        let (ai, is_manager, is_assistant) = (&self.ai, self.is_manager, self.is_assistant);
+        if !self.sessions {
+            return ai["ppm_tools"][name] != false;
+        }
+        if name == crate::collab::org_tools::ORG_MEMBER_UPDATE_TOOL {
+            self.org.0
+        } else if name == crate::collab::org_tools::ORG_RULES_PROPOSE_TOOL {
+            self.org.1
+        } else if name == crate::collab::org_tools::ORG_MEMBER_ADD_TOOL {
+            self.org.2
+        } else if name == "report_to_assistant" {
+            is_manager && !is_assistant
+        } else if name == "report_withdraw" {
+            is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(ai)
+        } else if name == crate::assistant::report_update::REPORT_UPDATE_TOOL {
+            is_manager && !is_assistant && crate::assistant::settings_entries::ppm_tool_on(ai, name)
+        } else if name == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL {
+            // A project's manager chat only, while the user has it on: the Assistant has `ui_open_tab`.
+            is_manager && !is_assistant && crate::collab::enabled(ai, name)
+        } else if super::manager_actions::is_tool(name) {
+            is_manager && !is_assistant
+        } else if crate::tasks::mcp_tools::is_task_tool(name) {
+            !self.task_tools_off.contains_key(name)
+        } else if crate::collab::schedules::is_tool(name) {
+            !is_assistant && crate::collab::enabled(ai, name)
+        } else if crate::vault::tools::is_vault_tool(name) {
+            !self.antigravity && crate::vault::tools::tool_enabled(ai, name, is_assistant, self.bound)
+        } else if name == crate::memory_guard::config::MEMORY_WAIT_TOOL {
+            crate::memory_guard::config::memory_wait_tool_on(ai)
+        } else if name == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
+            crate::collab::set_mode::tool_on(ai, is_assistant, is_manager)
+        } else if name == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
+            crate::collab::set_model::tool_on(ai, is_assistant, is_manager)
+        } else {
+            crate::collab::enabled(ai, name)
+        }
+    }
+
+    /// The names `tools/list` returns on `/api/sessions-mcp`.
+    pub(crate) fn listed_session_tools(&self) -> Vec<String> {
+        session_tool_names().into_iter().filter(|n| self.enabled(n)).collect()
+    }
+}
+
+/// Every tool `/api/sessions-mcp` defines, in its order.
+pub(crate) fn session_tool_names() -> Vec<String> {
+    let defs: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json")).unwrap();
+    defs.iter().filter_map(|d| d["name"].as_str().map(str::to_owned)).collect()
+}
+
 async fn call(
     s: Server,
     project: String,

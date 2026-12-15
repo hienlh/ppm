@@ -1,0 +1,19 @@
+{
+  "about": "PPM's 'features in this chat' lines for the tools of /api/db-tools-mcp (tools.json beside this file). Format: see collab/feature-hints.json and chat/feature_hints.rs.",
+  "hints": [
+    {
+      "id": "database",
+      "requires": ["db_query", "open_query", "db_execute"],
+      "text": "Databases the user saved in PPM → db_query (open_query: a script for the user; db_execute: an approved change). Not psql or sqlite3 with credentials of your own."
+    },
+    {
+      "id": "database",
+      "requires": ["db_query"],
+      "text": "Databases the user saved in PPM → db_query. Not psql or sqlite3 with credentials of your own."
+    }
+  ],
+  "unhinted": {
+    "open_query": "Named by the database line.",
+    "db_execute": "Named by the database line."
+  }
+}

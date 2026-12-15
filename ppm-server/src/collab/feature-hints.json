@@ -1,0 +1,80 @@
+{
+  "about": "PPM's 'features in this chat' lines for the tools of /api/sessions-mcp (tools.json beside this file). A hint is shown when every tool in `requires` is listed for the chat; of hints sharing an id, the first that matches wins. Every tool in tools.json is either named in some hint's `requires` or explained in `unhinted`. See chat/feature_hints.rs.",
+  "hints": [
+    {
+      "id": "design",
+      "requires": ["create_session", "design_screenshot"],
+      "text": "UI mockups or samples (\"làm mẫu giao diện\") → run `ppm design create \"<title>\"`, then create_session {design: <slug>, task}; design_screenshot shows it. Not for the app's real UI code."
+    },
+    {
+      "id": "design",
+      "requires": ["create_session"],
+      "text": "UI mockups or samples (\"làm mẫu giao diện\") → run `ppm design create \"<title>\"`, then create_session {design: <slug>, task}. Not for the app's real UI code."
+    },
+    {
+      "id": "ask-user",
+      "requires": ["report_to_assistant"],
+      "text": "A question or decision for the user → report_to_assistant (a card on their phone). Not a question left in your reply."
+    },
+    {
+      "id": "tasks",
+      "requires": ["ppm_task_create"],
+      "text": "Work to track or do later (\"nhắc\", \"để sau\") → ppm_task_create (the task list the user sees). Not your own todo list."
+    },
+    {
+      "id": "schedules",
+      "requires": ["session_schedule_create", "session_schedule_propose_script"],
+      "text": "Recurring or later runs (\"mỗi sáng\", \"định kỳ\") → session_schedule_create, or session_schedule_propose_script for a script. Not cron or sleep loops."
+    },
+    {
+      "id": "schedules",
+      "requires": ["session_schedule_create"],
+      "text": "Recurring or later runs (\"mỗi sáng\", \"định kỳ\") → session_schedule_create. Not cron or sleep loops."
+    },
+    {
+      "id": "delegate",
+      "requires": ["create_session", "send_to_session"],
+      "text": "Parallel or long work, or waiting on another chat (\"báo khi xong\") → create_session / send_to_session. Not for a few steps of your own."
+    },
+    {
+      "id": "vault",
+      "requires": ["vault_list", "vault_read", "vault_propose"],
+      "text": "Secrets → vault_list / vault_read, vault_propose to save one. Never paste a secret into the chat or a file."
+    },
+    {
+      "id": "vault",
+      "requires": ["vault_list", "vault_read"],
+      "text": "Secrets → vault_list / vault_read. Never paste a secret into the chat or a file."
+    }
+  ],
+  "unhinted": {
+    "session_status": "Part of working with other chats; the delegate line and send_to_session's description cover it.",
+    "report_withdraw": "Follows report_to_assistant.",
+    "report_update": "Follows report_to_assistant.",
+    "open_for_user": "A manager's way to open a tab for the user; its description says when.",
+    "session_schedule_list": "Manages what session_schedule_create made.",
+    "session_schedule_delete": "Manages what session_schedule_create made.",
+    "session_schedule_set_enabled": "Manages what session_schedule_create made.",
+    "session_schedule_claim": "Manages what session_schedule_create made.",
+    "ppm_task_list": "Follows from the tasks line.",
+    "ppm_task_get": "Follows from the tasks line.",
+    "ppm_task_project": "Follows from the tasks line.",
+    "ppm_task_update": "Follows from the tasks line.",
+    "ppm_task_close": "Follows from the tasks line.",
+    "ppm_task_reorder": "Follows from the tasks line.",
+    "ppm_task_undo": "Follows from the tasks line.",
+    "ppm_task_project_update": "Follows from the tasks line.",
+    "ppm_task_notify_manager": "The Assistant's; never listed in a project chat.",
+    "manager_spec_status": "The manager's spec workflow; the spec entry explains it.",
+    "manager_spec_review": "The manager's spec workflow; the spec entry explains it.",
+    "manager_spec_task": "The manager's spec workflow; the spec entry explains it.",
+    "manager_spec_run": "The manager's spec workflow; the spec entry explains it.",
+    "manager_spec_setup": "The manager's spec workflow; the spec entry explains it.",
+    "org_rules_propose": "The agent org chart; the org entry explains it.",
+    "org_member_update": "The agent org chart; the org entry explains it.",
+    "org_member_add": "The agent org chart; the org entry explains it.",
+    "session_set_mode": "Rare; its description is enough.",
+    "session_set_model": "Rare; its description is enough.",
+    "memory_wait": "The delegated-chat entry and the memory guard's refusal say when to use it."
+  }
+}
