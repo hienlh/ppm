@@ -234,14 +234,8 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     // Claude reports the chat's running totals (`total_cost_usd`, and the usage summed over its life, kept across a
     // restart), not the turn's own: the row keeps the turn's part and the totals it was taken from.
     let (cost, tokens_in, tokens_out, totals) = if provider == "claude" {
-        let part = |total: Option<f64>, (ours, theirs): (&str, &str)| -> rusqlite::Result<Option<f64>> {
-            let Some(total) = total else { return Ok(None) };
-            Ok(Some(total - previous_total(db, session, ours, theirs, total, None)?.unwrap_or(0.0)))
-        };
-        let cost = part(t.cost_usd, COST_TOTALS)?;
-        let tin = part(t.tokens_in.map(|n| n as f64), TOKENS_IN_TOTALS)?.map(|n| n.round() as i64);
-        let tout = part(t.tokens_out.map(|n| n as f64), TOKENS_OUT_TOTALS)?.map(|n| n.round() as i64);
-        (cost, tin, tout, (t.cost_usd, t.tokens_in, t.tokens_out))
+        let (c, i, out) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, t.tokens_in, t.tokens_out))?;
+        (c, i, out, (t.cost_usd, t.tokens_in, t.tokens_out))
     } else {
         (t.cost_usd, t.tokens_in, t.tokens_out, (None, None, None))
     };
@@ -261,50 +255,40 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     row_by_id(db, id).map(|r| r.unwrap_or(Value::Null))
 }
 
-/// Where a Claude chat's running totals are kept: this table's column, and `turn_usage`'s, which has every turn of the
-/// chat from before the scorecard existed.
-const COST_TOTALS: (&str, &str) = ("cost_total_usd", "cost_usd");
-const TOKENS_IN_TOTALS: (&str, &str) = ("tokens_in_total", "input_tokens");
-const TOKENS_OUT_TOTALS: (&str, &str) = ("tokens_out_total", "output_tokens");
-
-/// The chat's running total before this turn: the largest earlier total below `total`. Not simply the last one: a
-/// restarted CLI can restore a lower total than it reached (the manager chat went $793.90 → $787.25), and the turn's
-/// part is then what it added to the restored total. None for a chat's first turn anywhere; `before` limits the rows of
-/// this table to those stored before it (the backfill).
-fn previous_total(db: &Connection, session: &str, ours: &str, theirs: &str, total: f64, before: Option<i64>) -> rusqlite::Result<Option<f64>> {
-    db.query_row(
-        &format!(
-            "SELECT max(v) FROM (
-               SELECT {ours} v FROM run_outcomes WHERE session_id=?1 AND provider_id='claude' AND {ours}<=?2 AND (?3 IS NULL OR id<?3)
-               UNION ALL SELECT {theirs} FROM turn_usage WHERE session_id=?1 AND {theirs}<?2)"
-        ),
-        params![session, total, before],
-        |r| r.get(0),
-    )
+/// A Claude turn's own cost and tokens from the running totals it reported (each when known), against the totals
+/// `turn_usage` holds from the turns before it (`basic::turn_usage::turn_part`).
+fn claude_part(
+    db: &Connection,
+    session: &str,
+    started_at: i64,
+    ended_at: i64,
+    (cost, tin, tout): (Option<f64>, Option<i64>, Option<i64>),
+) -> rusqlite::Result<(Option<f64>, Option<i64>, Option<i64>)> {
+    use crate::basic::turn_usage::{totals_before, turn_part, Totals};
+    let (tin, tout) = (tin.map(|n| n as f64), tout.map(|n| n as f64));
+    let earlier = totals_before(db, session, started_at, ended_at, (cost, tin))?;
+    let part = turn_part(&earlier, Totals { cost: cost.unwrap_or(0.0), input: tin.unwrap_or(0.0), output: tout.unwrap_or(0.0), ..Totals::default() });
+    Ok((cost.map(|_| part.cost), tin.map(|_| part.input.round() as i64), tout.map(|_| part.output.round() as i64)))
 }
 
 /// Rows stored before the totals had columns hold Claude's running totals as their cost and tokens: keep those as the
-/// totals and put each row's own part in their place.
+/// totals and put each row's own part in their place, read against the `turn_usage` rows recorded before it.
 pub(crate) fn backfill_turn_parts(db: &Connection) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE run_outcomes SET cost_total_usd=cost_usd, tokens_in_total=tokens_in, tokens_out_total=tokens_out
          WHERE provider_id='claude' AND cost_total_usd IS NULL AND tokens_in_total IS NULL AND tokens_out_total IS NULL",
         [],
     )?;
-    let rows: Vec<(i64, String, Option<f64>, Option<f64>, Option<f64>)> = db
-        .prepare("SELECT id, session_id, cost_total_usd, tokens_in_total, tokens_out_total FROM run_outcomes WHERE provider_id='claude'")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+    let rows: Vec<(i64, String, i64, i64, Option<f64>, Option<i64>, Option<i64>)> = db
+        .prepare(
+            "SELECT id, session_id, started_at, ended_at, cost_total_usd, tokens_in_total, tokens_out_total
+             FROM run_outcomes WHERE provider_id='claude'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, session, cost, tin, tout) in rows {
-        let part = |total: Option<f64>, (ours, theirs): (&str, &str)| -> rusqlite::Result<Option<f64>> {
-            let Some(total) = total else { return Ok(None) };
-            Ok(Some(total - previous_total(db, &session, ours, theirs, total, Some(id))?.unwrap_or(0.0)))
-        };
-        let (c, i, o) = (part(cost, COST_TOTALS)?, part(tin, TOKENS_IN_TOTALS)?, part(tout, TOKENS_OUT_TOTALS)?);
-        db.execute(
-            "UPDATE run_outcomes SET cost_usd=?2, tokens_in=?3, tokens_out=?4 WHERE id=?1",
-            params![id, c, i.map(|n| n.round() as i64), o.map(|n| n.round() as i64)],
-        )?;
+    for (id, session, started, ended, cost, tin, tout) in rows {
+        let (c, i, o) = claude_part(db, &session, started, ended, (cost, tin, tout))?;
+        db.execute("UPDATE run_outcomes SET cost_usd=?2, tokens_in=?3, tokens_out=?4 WHERE id=?1", params![id, c, i, o])?;
     }
     Ok(())
 }
@@ -556,55 +540,91 @@ mod tests {
         assert_eq!(prune(&db, 2 + RETENTION_MS + 1).unwrap(), 2);
     }
 
-    /// A Claude turn reports the chat's running totals; a row keeps the turn's own part.
+    /// One Claude turn as the chat handler stores it: its `turn_usage` row (summed over `models`, written before `done`,
+    /// stamped one second after the turn started), then the scorecard row from `done`'s running totals.
+    fn claude_turn(db: &Connection, session: &str, at_s: i64, total: f64, models: &[(&str, f64, i64)], cold: Option<&str>) -> Value {
+        let usage: serde_json::Map<String, Value> =
+            models.iter().map(|(m, c, i)| (m.to_string(), json!({"costUSD": c, "inputTokens": i, "outputTokens": 1}))).collect();
+        let row = crate::basic::turn_usage::record(db, session, &json!({ "modelUsage": usage }), cold, Default::default()).unwrap().unwrap();
+        db.execute("UPDATE turn_usage SET recorded_at=datetime(?1,'unixepoch') WHERE id=last_insert_rowid()", [at_s + 1]).unwrap();
+        let mut t = Tally::new(at_s * 1000, "ws");
+        t.see(&json!({"type": "done", "resultSubtype": "success", "costUsd": total, "usage": row}));
+        insert(db, session, "alpha", "claude", &t.finish(Some(format!("t{at_s}")), "done", at_s * 1000 + 1500)).unwrap()
+    }
+
+    /// A Claude turn reports the chat's running totals; a row keeps the turn's own part, never its own row's reading of
+    /// the same total, and never a mix of two CLIs' totals.
     #[test]
     fn a_claude_row_keeps_its_own_turns_cost_not_the_chats_running_total() {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::storage::open(tmp.path()).unwrap();
-        let turn = |cost: f64, tin: i64, tout: i64| {
-            outcome("done", move |t| {
-                t.see(&json!({"type": "done", "resultSubtype": "success", "costUsd": cost, "usage": {"inputTokens": tin, "outputTokens": tout}}))
-            })
+        let tiny = 1e-14;
+        let mut got = Vec::new();
+        let mut turn = |at: i64, total: f64, models: &[(&str, f64, i64)], cold: Option<&str>| {
+            let r = claude_turn(&db, "s1", at, total, models, cold);
+            got.push((r["costUsd"].as_f64().unwrap(), r["tokensIn"].as_i64().unwrap()));
         };
-        let parts = |rows: Vec<Value>| rows.iter().map(|r| (r["costUsd"].as_f64().unwrap(), r["tokensIn"].as_i64().unwrap())).collect::<Vec<_>>();
-        let mut rows = Vec::new();
-        for (cost, tin) in [(1.0, 100), (1.5, 160), (1.75, 200)] {
-            rows.push(insert(&db, "s1", "alpha", "claude", &turn(cost, tin, 10)).unwrap());
-        }
-        // A restarted CLI restored a lower total than it had reached: the turn is what it added to that.
-        rows.push(insert(&db, "s1", "alpha", "claude", &turn(1.625, 170, 12)).unwrap());
-        let got = parts(rows);
-        let want = [(1.0, 100), (0.5, 60), (0.25, 40), (0.125, 10)];
+        // Two models summed land 1e-14 under `total_cost_usd`: the turn's own row is not "the total before it".
+        turn(1000, 1.0, &[("opus", 0.6, 70), ("haiku", 0.4 - tiny, 30)], None);
+        turn(1100, 1.5, &[("opus", 0.9, 110), ("haiku", 0.6 - tiny, 50)], None);
+        turn(1200, 3.0, &[("opus", 2.0, 300), ("haiku", 1.0 - tiny, 60)], None);
+        // A turn stopped before it spent anything reports the same totals: nothing more, and the next is charged once.
+        turn(1300, 3.0, &[("opus", 2.0, 300), ("haiku", 1.0 - tiny, 60)], None);
+        // An account switch: a new CLI counting from 0, then climbing through the old CLI's 1.5.
+        turn(1400, 0.8, &[("opus", 0.8, 40)], Some("account_switch"));
+        turn(1500, 1.2, &[("opus", 1.2, 60)], None);
+        turn(1600, 1.9, &[("opus", 1.9, 95)], None);
+        // A drop with no cold mark (a first turn after a server start): a new CLI all the same, read from the newest
+        // earlier total not above it.
+        turn(1700, 1.85, &[("opus", 1.85, 92)], None);
+        let want = [(1.0, 100), (0.5, 60), (1.5, 200), (0.0, 0), (0.8, 40), (0.4, 20), (0.7, 35), (0.65, 32)];
+        assert_eq!(got.len(), want.len());
         for (g, w) in got.iter().zip(want) {
             assert!((g.0 - w.0).abs() < 1e-9 && g.1 == w.1, "{got:?}");
         }
         // A chat older than the scorecard: its first row takes off what `turn_usage` had before this turn.
-        for c in [300.0, 300.5] {
-            db.execute("INSERT INTO turn_usage(session_id, input_tokens, output_tokens, cost_usd) VALUES('s2', 9000, 900, ?1)", [c]).unwrap();
+        for c in [300.0, 300.25] {
+            claude_turn(&db, "s2", 500, c, &[("opus", c, 9000)], None);
+            db.execute("DELETE FROM run_outcomes WHERE session_id='s2'", []).unwrap();
         }
-        let first = insert(&db, "s2", "alpha", "claude", &turn(300.5, 9000, 900)).unwrap();
-        assert!((first["costUsd"].as_f64().unwrap() - 0.5).abs() < 1e-9, "{first}");
+        let first = claude_turn(&db, "s2", 900, 300.5, &[("opus", 300.5, 9000)], None);
+        assert!((first["costUsd"].as_f64().unwrap() - 0.25).abs() < 1e-9, "{first}");
         // Another provider's cost is its turn's already.
-        let codex = insert(&db, "s3", "alpha", "codex", &turn(0.25, 5, 5)).unwrap();
+        let codex = insert(&db, "s3", "alpha", "codex", &outcome("done", |t| t.see(&json!({"type": "done", "costUsd": 0.25})))).unwrap();
         assert_eq!(codex["costUsd"], 0.25);
         let summed = summary(&db, Some("alpha"), 0, 50).unwrap()["totals"]["costUsd"].as_f64().unwrap();
-        // s1 spent 1.75, then 0.125 on top of the restored 1.625.
-        assert!((summed - (1.875 + 0.5 + 0.25)).abs() < 1e-9, "{summed}");
+        assert!((summed - (5.55 + 0.25 + 0.25)).abs() < 1e-9, "{summed}");
     }
 
     #[test]
-    fn rows_stored_with_running_totals_are_put_right_once() {
+    fn rows_stored_with_running_totals_are_put_right_once_against_what_came_before_them() {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::storage::open(tmp.path()).unwrap();
-        for (session, provider, cost, tin) in [("s1", "claude", 10.0, 1000), ("s1", "claude", 10.25, 1040), ("s1", "claude", 9.75, 980), ("s2", "codex", 0.5, 7)] {
+        let usage = |at_s: i64, cost: f64, tin: i64| {
             db.execute(
-                "INSERT INTO run_outcomes(session_id,project,provider_id,origin,started_at,ended_at,grade,end_kind,cost_usd,tokens_in,tokens_out)
-                 VALUES(?1,'alpha',?2,'ws',1,1,'clean','done',?3,?4,1)",
-                params![session, provider, cost, tin],
+                "INSERT INTO turn_usage(session_id, input_tokens, output_tokens, cost_usd, recorded_at) VALUES('s1', ?1, 1, ?2, datetime(?3,'unixepoch'))",
+                params![tin, cost, at_s],
             )
             .unwrap();
-        }
-        db.execute("INSERT INTO turn_usage(session_id, input_tokens, output_tokens, cost_usd) VALUES('s1', 950, 1, 9.5)", []).unwrap();
+        };
+        let run = |at_s: i64, provider: &str, cost: f64, tin: i64| {
+            db.execute(
+                "INSERT INTO run_outcomes(session_id,project,provider_id,origin,started_at,ended_at,grade,end_kind,cost_usd,tokens_in,tokens_out)
+                 VALUES('s1','alpha',?1,'ws',?2,?3,'clean','done',?4,?5,1)",
+                params![provider, at_s * 1000, at_s * 1000 + 1500, cost, tin],
+            )
+            .unwrap();
+        };
+        usage(900, 9.5, 950);
+        run(1000, "claude", 10.0, 1000);
+        usage(1001, 10.0 - 1e-14, 1000);
+        run(1100, "claude", 10.25, 1040);
+        usage(1101, 10.25, 1040);
+        // A later CLI restored 9.75 and went on to 9.9: neither is before the turns above.
+        run(1200, "claude", 9.75, 980);
+        usage(1201, 9.75, 980);
+        usage(1300, 9.9, 990);
+        run(1400, "codex", 0.5, 7);
         db.execute("UPDATE run_outcomes SET cost_total_usd=NULL, tokens_in_total=NULL, tokens_out_total=NULL", []).unwrap();
         backfill_turn_parts(&db).unwrap();
         backfill_turn_parts(&db).unwrap();
@@ -615,8 +635,11 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        // 10.0 after turn_usage's 9.5; 0.25 more; a restore to 9.75 added 0.25 to 9.5; codex untouched.
-        assert_eq!(got, vec![(0.5, 50, Some(10.0)), (0.25, 40, Some(10.25)), (0.25, 30, Some(9.75)), (0.5, 7, None)]);
+        // 10.0 after 9.5; 0.25 more; the restore to 9.75 added 0.25 to 9.5; codex untouched.
+        let want = [(0.5, 50, Some(10.0)), (0.25, 40, Some(10.25)), (0.25, 30, Some(9.75)), (0.5, 7, None)];
+        for (g, w) in got.iter().zip(want) {
+            assert!((g.0 - w.0).abs() < 1e-9 && (g.1, g.2) == (w.1, w.2), "{got:?}");
+        }
     }
 
     #[test]
