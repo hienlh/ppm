@@ -698,6 +698,7 @@ pub(crate) fn answer_approval_summary(
 pub(crate) async fn call_answer_approval(s: &Server, caller: &str, args: Value) -> Result<Value, Refusal> {
     let resolved: Result<(Listed, String, &'static str, Option<String>), String> = api::db(s.clone(), {
         let args = args.clone();
+        let ppm_home = s.home.clone();
         move |db| {
             let mut st = db.prepare("SELECT name,path FROM projects WHERE name!='__assistant__' ORDER BY sort_order,rowid")?;
             let list: Vec<Listed> = st
@@ -707,7 +708,7 @@ pub(crate) async fn call_answer_approval(s: &Server, caller: &str, args: Value) 
                 Ok(p) => p.clone(),
                 Err(e) => return Ok(Err(e)),
             };
-            let target = match resolve_session_target(db, &project, &args["sessionId"], None) {
+            let target = match resolve_session_target(db, &ppm_home, &project, &args["sessionId"], None) {
                 Ok(t) => t,
                 Err(e) => return Ok(Err(e)),
             };

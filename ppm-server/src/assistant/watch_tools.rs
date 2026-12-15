@@ -34,6 +34,7 @@ pub(crate) async fn call(s: &Server, caller: &str, name: &str, args: &Value) -> 
             let project_arg = args.get("project").cloned().unwrap_or(Value::Null);
             let session_arg = args.get("sessionId").cloned().unwrap_or(Value::Null);
             let provider_arg = args.get("providerId").cloned();
+            let ppm_home = s.home.clone();
             let (project, target) = api::db(s.clone(), move |db| {
                 let mut stmt = db.prepare("SELECT name, path FROM projects ORDER BY sort_order, rowid")?;
                 let list: Vec<Listed> = stmt
@@ -44,6 +45,7 @@ pub(crate) async fn call(s: &Server, caller: &str, name: &str, args: &Value) -> 
                     .clone();
                 let target = project_scope::resolve_session_target(
                     db,
+                    &ppm_home,
                     &proj,
                     &session_arg,
                     provider_arg.as_ref(),

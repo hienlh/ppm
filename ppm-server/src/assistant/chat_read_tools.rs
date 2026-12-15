@@ -266,8 +266,9 @@ pub(crate) async fn read_chat_page(
     let sid_arg = session_id_arg.clone();
     let provider_arg = provider_arg.cloned();
     let proj_for_db = project.clone();
+    let ppm_home = s.home.clone();
     let target = api::db(s.clone(), move |db| {
-        Ok(resolve_session_target(db, &proj_for_db, &sid_arg, provider_arg.as_ref()))
+        Ok(resolve_session_target(db, &ppm_home, &proj_for_db, &sid_arg, provider_arg.as_ref()))
     })
     .await
     .map_err(|e| e.1)??;
