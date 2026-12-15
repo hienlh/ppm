@@ -194,6 +194,38 @@ Shown everywhere a night is visible:
 - The level in force is copied onto the night when it starts (`overnight_nights.autonomy`); changing the setting
   mid-night lowers at once (a lower level applies to the next tool call) but never raises a running night.
 
+### 5.5 The fence below No limits, and what it does not see (review, 2026-12-15)
+
+At *Off* and *Manager decides* every tool call of a night's chat goes through `overnight/hook.rs` before anything
+else, in this order:
+
+1. **MCP tools** (`policy.rs`, `NIGHT_MCP_TOOLS`): only reading memory, tasks and session history and the item's
+   journal. Everything else is refused, PPM's own included (`send_to_session`, `create_session`, schedules,
+   `run_in_terminal`, `open_url`, browser tools), because each hands the work to something the hook never sees.
+2. **Scope** (`scope.rs`): no `cd`/`pushd` out of the worktree; no word or redirect target naming a path elsewhere
+   (absolute, `~`, `..`, `$HOME`, `$(…)`, `--opt=/path`, `NAME=/path`) except system folders, `/tmp` and build
+   caches; nothing under the repository's common git dir or main checkout; not the worktree's `.git`; no
+   `git config` writes. Paths resolve as the kernel does (symlinks followed), for file tools too.
+3. **The dangerous list** (§5.4): refused and queued for the morning.
+4. **PPM's hard limits**: refused at every level.
+
+The chat's CLI is also started with no way to authenticate to a remote (`hook.rs`, `NIGHT_ENV`): empty
+`SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`; `GIT_SSH_COMMAND=false`, `GIT_ASKPASS=false`, `SSH_ASKPASS=false`,
+`GIT_TERMINAL_PROMPT=0`; git's credential helpers cleared through `GIT_CONFIG_*`. *No limits* keeps all of it.
+
+**What this does not catch** — the classifier reads a command's words, so a command it does not know, or one that
+does its work out of sight, goes through. Known misses:
+- deploy CLIs it does not list: `npx vercel`, `wrangler`, `firebase`, `fly`, `gcloud`, `aws s3 sync`, `heroku`,
+  `railway`, `eas`; `glab mr merge`;
+- `make release` and any make/just target that deploys under another name;
+- a script file the chat writes and then runs (`./x.sh`, `python x.py`), and any program that picks its own paths;
+- a key without a passphrase, a stored `gh auth login` or a keyring login: the environment hides the agent and
+  tokens, not the files.
+
+The answer is a sandbox for night chats (bubblewrap: the worktree writable, the repository's git dir read-only
+except the night's refs, home hidden, network allowed), planned after this ships. Until then *Off* and *Manager
+decides* stop the mistakes an agent makes, not one that sets out to get round them.
+
 ## 6. Budget governor (server code)
 
 Per account, from data PPM already polls (`managed_usage`: Claude `five_hour` / `seven_day`

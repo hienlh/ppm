@@ -6877,7 +6877,9 @@ impl Turn {
         let mut retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         // The "1M context" switch is said in the environment too (`context_env`): a CLI this turn starts gets the turn's own
         // entries.
-        let child_env = super::claude_spawn::child_env(&self.server, &self.project);
+        let mut child_env = super::claude_spawn::child_env(&self.server, &self.project);
+        // A night's chat starts with no way to authenticate to a remote (Overnight); its fingerprint holds that too.
+        child_env.extend(crate::overnight::hook::chat_env(&self.server, &self.id));
         let mut claude_env = child_env.clone();
         claude_env.extend(context_env);
         // A kept CLI is matched by the window the chat's own settings give it: a message's own `oneMContext` (an internal

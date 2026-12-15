@@ -52,7 +52,8 @@ while True:
     sid = msg.get("session_id") or "s"
     content = msg["message"]["content"]
     text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content if isinstance(b, dict))
-    log("prompts.jsonl", {"turn": turn, "cwd": os.getcwd(), "text": text})
+    env = {k: os.environ.get(k) for k in ("SSH_AUTH_SOCK", "GH_TOKEN", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")}
+    log("prompts.jsonl", {"turn": turn, "cwd": os.getcwd(), "text": text, "env": env})
     plan = script["turns"][min(turn, len(script["turns"]) - 1)]
     for i, step in enumerate(plan.get("steps", [])):
         rid = "t%d-s%d" % (turn, i)
@@ -339,6 +340,13 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     f.tick("23:33").await;
     f.item_turns(&cli, 2).await;
     assert!(lines(&cli, "prompts.jsonl")[1]["text"].as_str().unwrap().contains("Continue with the task"));
+    // The chat's CLI has no way to authenticate to a remote (review M1).
+    let env = &lines(&cli, "prompts.jsonl")[0]["env"];
+    assert_eq!(
+        env,
+        &json!({"SSH_AUTH_SOCK": "", "GH_TOKEN": "", "GIT_SSH_COMMAND": "false", "GIT_ASKPASS": "false",
+                "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": ""})
+    );
     assert_eq!(f.items()[0].runs, 2);
 
     f.tick("07:30").await;
@@ -375,6 +383,7 @@ async fn no_limits_runs_and_logs_a_push_but_hard_limits_still_refuse() {
     f.item_turns(&cli, 1).await;
     let answers = lines(&cli, "answers.jsonl");
     assert_ne!(answers[0]["response"]["response"]["hookSpecificOutput"]["permissionDecision"], "deny", "the push runs at No limits: {answers:?}");
+    assert_eq!(lines(&cli, "prompts.jsonl")[0]["env"]["GIT_SSH_COMMAND"], Value::Null, "No limits keeps the remote");
     let refused = &answers[1]["response"]["response"]["hookSpecificOutput"];
     assert_eq!(refused["permissionDecision"], "deny");
     assert!(refused["permissionDecisionReason"].as_str().unwrap().contains("hard limits"), "{refused}");

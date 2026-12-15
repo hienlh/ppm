@@ -32,6 +32,10 @@ pub(crate) fn query_env(i: EnvInputs<'_>) -> HashMap<String, String> {
     if let Some(dir) = i.config_dir {
         env.insert("CLAUDE_CONFIG_DIR".into(), dir.to_string_lossy().into_owned());
     }
+    // A night's chat gets no way to reach a remote (`overnight::hook::NIGHT_ENV`).
+    for (k, v) in i.session_id.map(|id| crate::overnight::hook::chat_env(i.server, id)).unwrap_or_default() {
+        env.insert(k.into(), v);
+    }
     crate::chat_session_processes::cli_env_map(env, i.session_id)
 }
 
