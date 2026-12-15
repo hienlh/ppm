@@ -419,7 +419,10 @@ export function ToolCard({
   }
 
   // MCP, web and Grep calls: one row and their output's first lines (Claude Code's new look).
-  if (compactRows && tool.type === "tool_use" && !ppmSummary && !dbToolOf(toolName) && !deviceToolOf(toolName) && usesToolRow(toolName)) {
+  // Only text output: anything else (a raw block array) still goes to the card below, as before.
+  const rawResultOutput = hasResult ? (result as any).output : undefined;
+  const outputIsText = rawResultOutput == null || typeof rawResultOutput === "string";
+  if (compactRows && outputIsText && tool.type === "tool_use" && !ppmSummary && !dbToolOf(toolName) && !deviceToolOf(toolName) && usesToolRow(toolName)) {
     return (
       <ToolRow
         toolName={toolName}
