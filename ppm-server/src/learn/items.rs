@@ -104,7 +104,8 @@ pub(crate) fn transition(db: &Connection, id: &str, from: &[&str], to: &str, now
     for (column, value) in extra {
         // Only the columns a decision writes; never a name from outside.
         let column = match *column {
-            "card_id" | "target" | "target_ref" | "base_revision" | "adopted_ref" | "retire_reason" | "lesson" | "scope_kind" | "scope_id" => *column,
+            "card_id" | "target" | "target_ref" | "base_revision" | "adopted_ref" | "retire_reason" | "lesson" | "scope_kind" | "scope_id"
+            | "lint_json" => *column,
             _ => continue,
         };
         let v: rusqlite::types::Value = match value {

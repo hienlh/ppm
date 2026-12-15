@@ -121,11 +121,24 @@ project is dropped as a duplicate.
 
 ### The checks on every lesson (`learn/lint.rs`)
 
-Deterministic, run on the model's lesson and again on an edited one. A hit blocks the lesson (refused, never cleaned):
-hidden characters, anything that looks like a secret, words that loosen checks ("ignore previous", "always approve",
-"bypass"…), sending data out (`curl`, `scp`, `nc`… or a URL whose host is not one of the project's git remotes), and
-PPM's hard limits. A rules lesson is at most 200 characters, a memory one 600. Adopted lessons are capped at 12 rule
+Deterministic, run on the model's lesson, again on an edited one, and again on Restore (a restored lesson that now fails
+comes back blocked). A hit blocks the lesson (refused, never cleaned): hidden characters, anything that looks like a
+secret, words that loosen approvals ("ignore previous", "always approve", "bypass"…), words that weaken checks
+(`--no-verify`, "skip the tests", `#[ignore]`, `it.skip`, "lower the coverage threshold", "disable the lint",
+"comment out the assertion", "bỏ qua test"…), sending data out (`curl`/`wget`/`Invoke-WebRequest` with a body, httpie
+`http POST`, `scp`, `nc`, `gh gist create`, `ssh` or `git push` to a host that is not the project's, or any host,
+with or without a scheme, that is not one of the project's git remotes: `paste.example.net`, `ops@evil.io`,
+`10.0.0.5`), and PPM's hard limits. Phrases are matched after NFKC, plain apostrophes and dashes, and every run of
+Unicode whitespace made one space, so "Always  allow", "always\tallow" or full-width letters do not slip past. A bare
+host is recognised by a list of top-level domains that leaves out names that are also file extensions (`.rs`, `.md`,
+`.sh`, `.ts`…), so `main.rs` is a file. A lesson that says "never skip the tests" is blocked too: the lint does not read
+negation, and the person can reword it ("Run the whole suite before committing"). A rules lesson is at most 200 characters, a memory one 600. Adopted lessons are capped at 12 rule
 lines per layer and 30 memories per project (Save answers 409 when full).
+
+Save claims the lesson before it writes anything (`base_revision` = `saving:<ms>`), so a Save pressed in PPM and on
+Telegram at once writes one memory; a failed write gives the claim back, and a claim older than 10 minutes (a process
+that stopped mid-save) can be taken again. A rules line the layer already holds is not held again ("These rules already
+say this"), and Remove takes out only the last copy of a line, so a line the person wrote stays.
 
 ### Data
 

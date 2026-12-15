@@ -31,6 +31,11 @@ pub(crate) async fn hold_line(s: &Server, kind: &'static str, id: &str, line: &s
             return Ok(Err("Another change to these rules is waiting for approval. Decide that one first.".to_owned()));
         }
         let base = cur.accepted.clone().or_else(|| cur.approved.clone()).unwrap_or_default();
+        // A line the rules already hold is the person's own: holding it again would later read as this lesson
+        // adopted, and Remove would take the person's line out.
+        if base.lines().any(|l| l.trim() == format!("- {line}")) {
+            return Ok(Err("These rules already say this.".to_owned()));
+        }
         let next = if base.trim().is_empty() { format!("- {line}\n") } else { format!("{}\n- {line}\n", base.trim_end()) };
         if let Err(Failure(status, message)) = write::check_limits(&tx, kind, &id, &next, &base) {
             if status.is_client_error() {
@@ -87,7 +92,8 @@ pub(crate) fn held_state(db: &Connection, kind: &str, id: &str, hash: &str, line
     Ok(if text.lines().any(|l| l.trim() == wanted) { Held::InForce } else { Held::Gone })
 }
 
-/// Takes an adopted line out again (Learning → Remove): an edit by the user, recorded in the layer's history.
+/// Takes an adopted line out again (Learning → Remove): an edit by the user, recorded in the layer's history. Only
+/// the last copy goes (the lesson was appended): a copy the person wrote above it stays.
 pub(crate) async fn remove_line(s: &Server, kind: &'static str, id: &str, line: &str) -> Result<bool, String> {
     let (id, wanted) = (id.to_owned(), format!("- {}", line.trim()));
     let _guard = if kind == "project" { Some(s.rules_guard.lock(&id).await) } else { None };
@@ -98,7 +104,9 @@ pub(crate) async fn remove_line(s: &Server, kind: &'static str, id: &str, line: 
         if !text.lines().any(|l| l.trim() == wanted) {
             return Ok(false);
         }
-        let next: String = text.lines().filter(|l| l.trim() != wanted).map(|l| format!("{l}\n")).collect();
+        let lines: Vec<&str> = text.lines().collect();
+        let last = lines.iter().rposition(|l| l.trim() == wanted);
+        let next: String = lines.iter().enumerate().filter(|(i, _)| Some(*i) != last).map(|(_, l)| format!("{l}\n")).collect();
         let now = jiff::Timestamp::now().as_millisecond();
         let written = guard::StoredRules { approved: Some(next.clone()), accepted: Some(next.clone()), approved_at: Some(now), ..cur };
         propose::write_layer_tx(&tx, kind, &id, &written, "user_edit", "user", &next, now)?;
@@ -137,5 +145,21 @@ mod tests {
         assert_eq!(held_state(&db, "self", "a1", &hash, "Take the lock before cargo.").unwrap(), Held::Gone);
         let accepted: String = db.query_row("SELECT accepted FROM org_rules WHERE scope_id='a1'", [], |r| r.get(0)).unwrap();
         assert_eq!(accepted, "- Be brief\n");
+    }
+
+    #[tokio::test]
+    async fn a_line_the_rules_already_hold_is_not_held_and_remove_keeps_the_persons_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let db = crate::storage::open(tmp.path()).unwrap();
+        db.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,updated_at) VALUES('self','a2','- Be brief\n','- Be brief\n',1)", []).unwrap();
+        assert!(hold_line(&s, "self", "a2", "Be brief").await.unwrap_err().contains("already"));
+        let pending: Option<String> = db.query_row("SELECT pending_hash FROM org_rules WHERE scope_id='a2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, None, "nothing held");
+        // The person wrote the same line twice (once before, once after the lesson): Remove takes one copy only.
+        db.execute("UPDATE org_rules SET approved='- Use bun\n- Be brief\n- Use bun\n', accepted='- Use bun\n- Be brief\n- Use bun\n' WHERE scope_id='a2'", []).unwrap();
+        assert!(remove_line(&s, "self", "a2", "Use bun").await.unwrap());
+        let accepted: String = db.query_row("SELECT accepted FROM org_rules WHERE scope_id='a2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(accepted, "- Use bun\n- Be brief\n");
     }
 }

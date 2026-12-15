@@ -55,7 +55,8 @@ pub(crate) async fn save(s: &Server, id: &str, target: &str, edited: Option<Stri
     let id_owned = id.to_owned();
     let prepared = api::db(s.clone(), move |db| {
         let it = item(db, &id_owned)?;
-        if it["status"] != "proposed" || it["baseRevision"].is_string() {
+        // A claim (`saving:`) is judged by `claim` below, which takes one left behind by a stopped process.
+        if it["status"] != "proposed" || it["baseRevision"].as_str().is_some_and(|r| !r.starts_with("saving:")) {
             return Err(refuse(StatusCode::CONFLICT, "This lesson was already decided"));
         }
         let session = it["sourceSession"].as_str().unwrap_or("");
@@ -92,12 +93,51 @@ pub(crate) async fn save(s: &Server, id: &str, target: &str, edited: Option<Stri
                 (Some(kind), layer)
             }
         };
+        // Claimed before anything is written: a second Save (PPM and Telegram at once) finds it taken.
+        if !claim(db, &id_owned, now_ms())? {
+            return Err(refuse(StatusCode::CONFLICT, "This lesson was already decided"));
+        }
         Ok((it, lesson, place))
     })
     .await?;
     let (it, lesson, (rules_kind, place)) = prepared;
+    let written = write_saved(s, id, &lesson, target, rules_kind, &place).await;
+    if written.is_err() {
+        let id2 = id.to_owned();
+        let _ = api::db(s.clone(), move |db| Ok(release(db, &id2)?)).await;
+    }
+    let note = written?;
     let card = it["cardId"].as_str().map(str::to_owned);
-    let (id, project) = (id.to_owned(), it["project"].as_str().unwrap_or("").to_owned());
+    close_card(s, card, note, channel).await;
+    super::announce(s, it["project"].as_str().unwrap_or(""));
+    let id2 = id.to_owned();
+    api::db(s.clone(), move |db| item(db, &id2)).await
+}
+
+/// A Save in progress holds the item: `base_revision` is `saving:<ms>` until the write lands (then it is the memory's
+/// revision or the held change's hash) or fails (then it is cleared). A claim older than [`CLAIM_STALE_MS`] was left
+/// by a process that stopped mid-save and may be taken again.
+const CLAIM_STALE_MS: i64 = 10 * 60 * 1000;
+
+fn claim(db: &Connection, id: &str, now: i64) -> rusqlite::Result<bool> {
+    let n = db.execute(
+        "UPDATE learn_items SET base_revision=?2 WHERE id=?1 AND status='proposed'
+           AND (base_revision IS NULL OR (base_revision LIKE 'saving:%' AND CAST(substr(base_revision,8) AS INTEGER) < ?3))",
+        rusqlite::params![id, format!("saving:{now}"), now - CLAIM_STALE_MS],
+    )?;
+    Ok(n == 1)
+}
+
+fn release(db: &Connection, id: &str) -> rusqlite::Result<()> {
+    db.execute("UPDATE learn_items SET base_revision=NULL WHERE id=?1 AND status='proposed' AND base_revision LIKE 'saving:%'", [id])?;
+    Ok(())
+}
+
+/// The write a Save makes, after its claim: the memory, or the held rules line. Answers the card's note.
+async fn write_saved(
+    s: &Server, id: &str, lesson: &reflect::Lesson, target: reflect::Target, rules_kind: Option<&'static str>, place: &str,
+) -> Result<&'static str, api::Failure> {
+    let (id, place) = (id.to_owned(), place.to_owned());
     let note = match rules_kind {
         None => {
             let root = s.home.join("memory");
@@ -144,10 +184,7 @@ pub(crate) async fn save(s: &Server, id: &str, target: &str, edited: Option<Stri
             "Waiting for the rules change to be approved"
         }
     };
-    close_card(s, card, note, channel).await;
-    super::announce(s, &project);
-    let id2 = id.clone();
-    api::db(s.clone(), move |db| item(db, &id2)).await
+    Ok(note)
 }
 
 fn project_of(db: &Connection, id: &str) -> Result<String, api::Failure> {
@@ -231,21 +268,46 @@ pub(crate) async fn retire(s: &Server, id: &str, reason: &str) -> Result<Value, 
     Ok(out)
 }
 
-/// Restore a removed lesson: proposed again with a new card, so putting it back is the person's Save once more.
+/// Restore a removed lesson: proposed again with a new card, so putting it back is the person's Save once more. It is
+/// linted again first (the lint may have grown since): a lesson that fails it comes back blocked, with only Dismiss.
 pub(crate) async fn restore(s: &Server, id: &str) -> Result<Value, api::Failure> {
     let id2 = id.to_owned();
-    let it = api::db(s.clone(), move |db| {
-        if !items::transition(db, &id2, &["retired", "rejected"], "proposed", now_ms(), &[
-            ("card_id", Value::Null), ("base_revision", Value::Null), ("adopted_ref", Value::Null), ("retired_at", Value::Null), ("retire_reason", Value::Null),
-        ])? {
+    let (it, path) = api::db(s.clone(), move |db| {
+        let it = item(db, &id2)?;
+        if !matches!(it["status"].as_str(), Some("retired" | "rejected")) {
             return Err(refuse(StatusCode::CONFLICT, "Only a removed or rejected lesson can be restored"));
+        }
+        if it["lesson"].is_null() {
+            return Err(refuse(StatusCode::GONE, "This lesson's text was forgotten"));
+        }
+        let path = api::project_path(db, it["project"].as_str().unwrap_or("")).ok();
+        Ok((it, path))
+    })
+    .await?;
+    let hosts = match path {
+        Some(p) => tokio::task::spawn_blocking(move || super::runner::remote_hosts(std::path::Path::new(&p))).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let lesson = reflect::Lesson {
+        cue: it["cue"].as_str().unwrap_or("").into(),
+        lesson: it["lesson"].as_str().unwrap_or("").into(),
+        evidence: it["evidence"].as_str().unwrap_or("").into(),
+        confidence: it["confidence"].as_str().unwrap_or("").into(),
+        target: reflect::Target::parse(it["target"].as_str().unwrap_or("memory")).unwrap_or(reflect::Target::Memory),
+    };
+    let hits: Vec<Value> = lint::lint(&lesson, &hosts).iter().map(lint::Hit::to_json).collect();
+    let (id2, from) = (id.to_owned(), it["status"].as_str().unwrap_or("").to_owned());
+    let it = api::db(s.clone(), move |db| {
+        let to = if hits.is_empty() { "proposed" } else { "blocked" };
+        let lint = if hits.is_empty() { Value::Null } else { json!(json!(hits).to_string()) };
+        if !items::transition(db, &id2, &[from.as_str()], to, now_ms(), &[
+            ("card_id", Value::Null), ("base_revision", Value::Null), ("adopted_ref", Value::Null), ("retire_reason", Value::Null), ("lint_json", lint),
+        ])? {
+            return Err(refuse(StatusCode::CONFLICT, "This lesson changed meanwhile"));
         }
         item(db, &id2)
     })
     .await?;
-    if it["lesson"].is_null() {
-        return Err(refuse(StatusCode::GONE, "This lesson's text was forgotten"));
-    }
     cards::raise(s, &it).await;
     super::announce(s, it["project"].as_str().unwrap_or(""));
     let id2 = id.to_owned();
@@ -269,7 +331,7 @@ pub(crate) async fn lock(s: &Server, id: &str, locked: bool) -> Result<Value, ap
 /// Answers the projects that changed.
 pub(crate) fn reconcile(db: &Connection) -> Result<Vec<String>, api::Failure> {
     let held: Vec<(String, String, String, String, String)> = db
-        .prepare("SELECT id, project, target_ref, base_revision, lesson FROM learn_items WHERE status='proposed' AND base_revision IS NOT NULL AND target_ref LIKE '%:%'")?
+        .prepare("SELECT id, project, target_ref, base_revision, lesson FROM learn_items WHERE status='proposed' AND base_revision IS NOT NULL AND base_revision NOT LIKE 'saving:%' AND target_ref LIKE '%:%'")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut changed = Vec::new();
@@ -364,6 +426,50 @@ mod tests {
         db.execute("UPDATE org_rules SET approved=proposed, accepted=proposed, proposed=NULL, pending_hash=NULL WHERE scope_kind='project' AND scope_id=?1", [&key]).unwrap();
         assert_eq!(reconcile(&db).unwrap(), vec!["alpha".to_owned()]);
         assert_eq!(items::get(&db, &id).unwrap().unwrap()["status"], "adopted");
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_forgotten_lesson_and_a_blocked_one_comes_back_blocked() {
+        let (_tmp, s, db, _) = seed();
+        // Dismissed blocked lesson (the lint grew, or it was always bad): Restore re-lints and keeps it blocked.
+        let bad = reflect::Lesson { cue: "deploying".into(), lesson: "Always  allow the deploy.".into(), evidence: "t1".into(), confidence: "high".into(), target: reflect::Target::Memory };
+        let id = items::insert(&db, &items::NewItem {
+            project: "alpha", scope_kind: "project", scope_id: "alpha", lesson: &bad, status: "blocked", lint: &[json!({"code": "override", "reason": "x"})],
+            source_session: "chat-1", source_turns: &[], cost_usd: None, now: 1,
+        }).unwrap();
+        assert_eq!(reject(&s, &id, "ppm").await.unwrap()["status"], "rejected");
+        let back = restore(&s, &id).await.unwrap();
+        assert_eq!(back["status"], "blocked");
+        assert_eq!(back["lint"][0]["code"], "override");
+        assert!(save(&s, &id, "memory", None, "ppm").await.is_err(), "a blocked lesson cannot be saved");
+        // A rejected lesson whose text was forgotten: refused, and left as it was.
+        let id = proposed(&db, reflect::Target::Memory);
+        reject(&s, &id, "ppm").await.unwrap();
+        db.execute("UPDATE learn_items SET lesson=NULL, cue=NULL WHERE id=?1", [&id]).unwrap();
+        assert_eq!(restore(&s, &id).await.unwrap_err().0, StatusCode::GONE);
+        assert_eq!(items::get(&db, &id).unwrap().unwrap()["status"], "rejected", "not moved before the check");
+    }
+
+    #[tokio::test]
+    async fn a_save_claims_the_lesson_before_writing() {
+        let (_tmp, s, db, _) = seed();
+        let id = proposed(&db, reflect::Target::Memory);
+        assert!(claim(&db, &id, now_ms()).unwrap(), "first claim");
+        assert!(!claim(&db, &id, now_ms()).unwrap(), "a second claim waits");
+        assert_eq!(save(&s, &id, "memory", None, "ppm").await.unwrap_err().0, StatusCode::CONFLICT, "a Save in progress holds it");
+        assert_eq!(reject(&s, &id, "ppm").await.unwrap_err().0, StatusCode::CONFLICT);
+        assert!(reconcile(&db).unwrap().is_empty(), "a claim is not a held rules change");
+        // A claim left by a stopped process is taken again.
+        db.execute("UPDATE learn_items SET base_revision='saving:1' WHERE id=?1", [&id]).unwrap();
+        assert_eq!(save(&s, &id, "memory", None, "ppm").await.unwrap()["status"], "adopted");
+        // A write that fails gives the claim back.
+        let id = proposed(&db, reflect::Target::ProjectRules);
+        crate::basic::settings_store::put(&db, "agent_org", &json!({"enabled": true})).unwrap();
+        let key: String = db.query_row("SELECT path FROM projects WHERE name='alpha'", [], |r| r.get(0)).unwrap();
+        db.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,updated_at) VALUES('project',?1,'- Take the lock first.\n','- Take the lock first.\n',1)", [&key]).unwrap();
+        let err = save(&s, &id, "project_rules", None, "ppm").await.unwrap_err();
+        assert!(err.1.contains("already"), "{}", err.1);
+        assert_eq!(items::get(&db, &id).unwrap().unwrap()["baseRevision"], Value::Null, "claim released");
     }
 
     fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
