@@ -41,7 +41,9 @@ pub(crate) fn curl_command() -> tokio::process::Command {
 /// Keeps a blocking `std::process::Command` from opening a console window on Windows.
 ///
 /// The counterpart to [`curl_command`] for the helpers the supervisor shells out to directly.
-/// Off Windows the command is left alone.
+/// Off Windows the command is left alone, and nothing calls this — every caller sits inside a
+/// `cfg(windows)` block — so the dead_code lint is waived there.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn hide_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {
