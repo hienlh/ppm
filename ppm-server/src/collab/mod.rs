@@ -298,7 +298,7 @@ pub(crate) async fn status(
                         if trace.is_none() { trace=Some(crate::session_trace::open(&s.home).ok()); }
                         if let Some(Some(tdb))=trace.as_ref() {
                             if let Ok(last)=crate::session_trace::last_answer_for_traces(tdb,&[orig.as_str(),id.as_str()]) {
-                                phase["updatedAt"]=json!(last.ended_at.and_then(|ms|jiff::Timestamp::from_millisecond(ms).ok()).map(|t|t.to_string()));
+                                phase["updatedAt"]=json!(last.ended_at.and_then(crate::session_trace::iso_ms));
                                 if phase["lastAssistantText"].is_null() {
                                     phase["lastAssistantText"]=json!(crate::chat::socket::preview_line_of(last.chunks.iter().map(String::as_str)));
                                 }
