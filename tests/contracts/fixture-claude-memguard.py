@@ -138,21 +138,27 @@ pre_tool_hooks = []
 init_sent = False
 
 
-def find_shell_hook():
-    # Prefer the explicit Bash|PowerShell hook (bypass mode), else catch-all (non-bypass mode).
+def find_shell_hooks():
+    # Every hook a shell call reaches, in the order the CLI would ask them: the explicit Bash|PowerShell hook
+    # (bypass's heavy-command gate) first, then the catch-alls (the permission hook). A chat whose mode can change
+    # registers both (ppm-rs does; TS registers the one its mode needs), and the hook for the mode it is not in
+    # answers `{}`, so the call must go on to the next hook until one gives a verdict.
+    explicit, catch_all = [], []
     for h in pre_tool_hooks:
         matcher = h.get("matcher") or ""
+        ids = h.get("hookCallbackIds") or []
+        if not ids:
+            continue
         if "Bash" in matcher or "PowerShell" in matcher:
-            ids = h.get("hookCallbackIds") or []
-            if ids:
-                return ids[0], h.get("timeout")
-    for h in pre_tool_hooks:
-        matcher = h.get("matcher") or ""
-        if matcher in ("", ".*"):
-            ids = h.get("hookCallbackIds") or []
-            if ids:
-                return ids[0], h.get("timeout")
-    return None, None
+            explicit.append((ids[0], h.get("timeout")))
+        elif matcher in ("", ".*"):
+            catch_all.append((ids[0], h.get("timeout")))
+    return explicit + catch_all
+
+
+def find_shell_hook():
+    hooks = find_shell_hooks()
+    return hooks[0] if hooks else (None, None)
 
 
 def read_control_response(expected_id):
@@ -219,27 +225,34 @@ for line in sys.stdin:
         elif last_line.startswith("HOOK_SHELL "):
             rest = last_line[len("HOOK_SHELL "):]
             tool_name, command = rest.split(" ", 1)
-            cb_id, timeout = find_shell_hook()
-            if not cb_id:
+            shell_hooks = find_shell_hooks()
+            if not shell_hooks:
                 emit_reply(session, json.dumps({"error": "no PreToolUse shell hook registered", "hooks": pre_tool_hooks}))
             else:
-                req_id = str(uuid.uuid4())
-                send({
-                    "type": "control_request",
-                    "request_id": req_id,
-                    "request": {
-                        "subtype": "hook_callback",
-                        "callback_id": cb_id,
-                        "input": {
-                            "hook_event_name": "PreToolUse",
-                            "tool_name": tool_name,
-                            "tool_use_id": "toolu_" + req_id[:8],
-                            "tool_input": {"command": command},
-                            "cwd": os.getcwd(),
+                # The timeout reported is the first hook's (bypass's gate); the answer is the first verdict.
+                timeout = shell_hooks[0][1]
+                resp = None
+                for cb_id, _ in shell_hooks:
+                    req_id = str(uuid.uuid4())
+                    send({
+                        "type": "control_request",
+                        "request_id": req_id,
+                        "request": {
+                            "subtype": "hook_callback",
+                            "callback_id": cb_id,
+                            "input": {
+                                "hook_event_name": "PreToolUse",
+                                "tool_name": tool_name,
+                                "tool_use_id": "toolu_" + req_id[:8],
+                                "tool_input": {"command": command},
+                                "cwd": os.getcwd(),
+                            },
                         },
-                    },
-                })
-                resp = read_control_response(req_id)
+                    })
+                    resp = read_control_response(req_id)
+                    inner = (resp or {}).get("response") or {}
+                    if (inner.get("hookSpecificOutput") or {}).get("permissionDecision"):
+                        break
                 emit_reply(session, json.dumps({"timeout": timeout, "response": resp}))
         else:
             emit_reply(session, f"echo:{text}")
