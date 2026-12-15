@@ -143,12 +143,10 @@ impl Reading {
         })
     }
 
-    /// Reads one piece; a piece after the first is streamed after a short silence.
+    /// Reads one piece; a piece after the first is streamed after a short silence, sent with its first sound (review
+    /// n1: sent before, the pause played while the piece was still being made and the wait came after it).
     pub(crate) async fn read(&mut self, input: &SynthInput<'_>) -> Result<(), String> {
-        if let (Some(rate), Some(f)) = (self.rate, &self.on_chunk) {
-            let silence = vec![0u8; (f64::from(rate) * PIECE_GAP_SEC) as usize * 2];
-            (f.lock().unwrap_or_else(|p| p.into_inner()))(silence, rate);
-        }
+        let mut pause = self.rate.map(|rate| vec![0u8; (f64::from(rate) * PIECE_GAP_SEC) as usize * 2]);
         let wav = catalog::tmp_dir(&self.home).join(format!("{}-{}.wav", self.id, self.wavs.len()));
         let req = synth::Request {
             lib_dir: catalog::lib_dir(&self.home),
@@ -164,7 +162,13 @@ impl Reading {
             max_chunk_chars: None,
         };
         let on_chunk: Option<runner::OnChunk> = self.on_chunk.clone().map(|f| {
-            Box::new(move |pcm: Vec<u8>, rate: u32| (f.lock().unwrap_or_else(|p| p.into_inner()))(pcm, rate)) as runner::OnChunk
+            Box::new(move |pcm: Vec<u8>, rate: u32| {
+                let mut send = f.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(pause) = pause.take() {
+                    send(pause, rate);
+                }
+                send(pcm, rate)
+            }) as runner::OnChunk
         });
         self.wavs.push(wav.clone());
         let timeout = Some(synth_timeout(input.text.chars().count()));
