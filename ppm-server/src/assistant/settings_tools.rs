@@ -108,6 +108,9 @@ fn describe_refused(db: &Connection, r: &Refused) -> Value {
 
 /// `settings_get`: the areas, an area's settings, or named keys.
 pub fn get(db: &Connection, args: &Value) -> Result<Value, String> {
+    if args["area"] == "manager-rules" {
+        return Ok(json!({"area":"manager-rules", "settings":[super::rules_propose_tool::global_setting(db).map_err(|e| e.1)?]}));
+    }
     if let Some(keys) = args.get("keys").filter(|v| !v.is_null()) {
         let keys = keys.as_array().filter(|k| !k.is_empty() && k.len() <= MAX_KEYS && k.iter().all(Value::is_string));
         let Some(keys) = keys else { return Err(format!("`keys` must be a list of 1 to {MAX_KEYS} setting keys.")) };
@@ -115,6 +118,10 @@ pub fn get(db: &Connection, args: &Value) -> Result<Value, String> {
             .iter()
             .map(|k| {
                 let key = k.as_str().unwrap();
+                if key == "manager_rules.global" {
+                    return super::rules_propose_tool::global_setting(db)
+                        .unwrap_or_else(|_| json!({"key":key,"error":"Rules could not be read"}));
+                }
                 match lookup(db, key) {
                     Lookup::Setting(entry) => describe(db, &entry),
                     Lookup::Refused(r) => describe_refused(db, r),
@@ -160,6 +167,7 @@ pub fn get(db: &Connection, args: &Value) -> Result<Value, String> {
     for r in REFUSED_SETTINGS {
         bump(r.category, 0, 1);
     }
+    bump("manager-rules", 0, 1);
     Ok(json!({
         "areas": areas.iter().map(|(id, changeable, refused)| json!({"id":id,"changeable":changeable,"refused":refused})).collect::<Vec<_>>(),
         "elsewhere": UNCOVERED_CATEGORIES.iter().map(|u| json!({"category":u.category,"reason":u.reason})).collect::<Vec<_>>(),
@@ -469,6 +477,13 @@ pub fn plan_undo(db: &Connection, args: &Value) -> Result<UndoPlan, String> {
         return Err(format!("{} Nothing was changed.", apply::undo_block_text(&block)));
     }
     let key = row["key"].as_str().unwrap_or("").to_owned();
+    if crate::org::rules::assistant_log::is_rules(&row) {
+        return Ok(UndoPlan {
+            change_id: id, key, value: row["before"].clone(), label: row["label"].as_str().unwrap_or("Rules").into(),
+            summary: json!({"headline":"Restore the previous manager rules", "body":{"label":"Rules to restore", "format":"code", "text":row["before"]["text"]}}),
+            always_ask: Some(super::rules_change_tool::ALWAYS_ASK.into()),
+        });
+    }
     let Lookup::Setting(entry) = lookup(db, &key) else { return Err("This setting can no longer be changed from here.".into()) };
     let planned = [Planned { key: key.clone(), before: row["after"].clone(), after: row["before"].clone() }];
     Ok(UndoPlan {

@@ -2,6 +2,23 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { until } from './rules-matrix-runtime.mjs';
 
+export async function assistantPropose(rig, kind) {
+  const id = randomUUID();
+  rig.db.prepare('INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?,?,?,?)').run(id, 'claude', 'Matrix proposer', new Date().toISOString());
+  const ws = new WebSocket(rig.base.replace('http:', 'ws:') + `/ws/project/__assistant__/chat/${id}?providerId=claude&token=${encodeURIComponent(rig.token)}`);
+  const frames = [];
+  ws.onmessage = event => frames.push(JSON.parse(String(event.data)));
+  try {
+    await until('Assistant proposer socket', () => ws.readyState === WebSocket.OPEN);
+    ws.send(JSON.stringify({ type: 'message', content: `MATRIX_PROPOSE ${kind}` }));
+    return await until('Assistant creates real proposal', () => {
+      const error = frames.find(f => f.type === 'error');
+      assert.ok(!error, error?.message);
+      return rig.db.prepare("SELECT id,payload_json,title FROM assistant_cards WHERE kind='rules_change' AND status='open' AND json_extract(payload_json,'$.rulesProposer')='assistant' ORDER BY created_at DESC LIMIT 1").get();
+    }, 30000);
+  } finally { ws.send(JSON.stringify({ type: 'cancel' })); ws.close(); }
+}
+
 export async function assistantDecide(rig, item, action) {
   const id = randomUUID();
   rig.db.prepare('INSERT INTO assistant_sessions(id,provider,title,created) VALUES(?,?,?,?)').run(id, 'claude', 'Matrix tool caller', new Date().toISOString());

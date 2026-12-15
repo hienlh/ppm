@@ -4,6 +4,27 @@ The Assistant settings group: `PUT /api/assistant/settings`, `GET /api/assistant
 
 ## Routes
 
+### Assistant manager-rule proposals (Rust, ppm/318)
+
+`manager_rules_propose` accepts `scope: global | project`, `project` (registered name for project
+scope), `mode: append | replace`, `text`, and `reason`. It uses the existing org rules proposal,
+hash, diff, card and Telegram decision flow. The global layer is `global/*`, inherited across
+projects; this is distinct from the manager template used for new manager chats.
+
+| Entry point | Protection |
+|---|---|
+| Assistant `manager_rules_propose` | Approvals/permissions: entire change held, even in Full mode and with automatic AI rule changes enabled. |
+| `settings_get`, key `manager_rules.global` or area `manager-rules` | Read-only accepted text and pending proposal; no writable catalog entry. |
+| Assistant `rules_change_decide` | Approvals/permissions: always asks on a card, then rechecks the hash and baseline. |
+| Assistant `settings_undo` for a rules change | Approvals/permissions: mandatory card; refuses changed text or another pending proposal. |
+| Web / paired Telegram Approve, Revert or Undo | User press; shared decision core and history. Revert discards a pending proposal; Undo restores an approved change. |
+| User's direct Rules editor | Existing user-edit behavior, unchanged. |
+
+Approved Assistant proposals are recorded in `assistant_setting_changes` under `manager_rules.*` keys, plus
+the existing org rule history. Undo is transactional and records a linked undo entry. Ordinary
+project/agent `org_rules_propose` still cannot propose global changes. No provider-specific branch
+grants access: the new tool is on the authenticated Assistant MCP endpoint.
+
 | Route | Behaviour |
 |---|---|
 | `PUT /api/assistant/settings` | Body must be JSON (400 `Body must be JSON`). Every validation problem is listed in the reference's order and joined with `; ` into one 400. Answers the same payload as GET. |

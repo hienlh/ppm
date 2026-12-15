@@ -18,5 +18,49 @@
       "readOnlyHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "title": "Propose manager rules",
+    "description": "Propose append or replace of the global rules layer or a named project manager rules layer. Protection: approvals/permissions. Always creates a Rules change card with the diff; nothing applies until the user presses Approve, even in Full mode. Revert drops the proposal. Read the global text with settings_get keys [manager_rules.global].",
+    "name": "manager_rules_propose",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "global",
+            "project"
+          ]
+        },
+        "project": {
+          "type": "string",
+          "description": "Registered project name; required for project scope."
+        },
+        "reason": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "append",
+            "replace"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "required": [
+        "scope",
+        "text",
+        "reason"
+      ]
+    },
+    "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": false
+    }
   }
 ]

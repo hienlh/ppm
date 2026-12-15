@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { assistantPropose } from './rules-matrix-assistant.mjs';
 
-export const kinds = ['manager-plain', 'manager-bound', 'glossary', 'child_rules', 'agent-own', 'agent-starting', 'reports', 'dept', 'project', 'global'];
+export const kinds = ['manager-plain', 'manager-bound', 'glossary', 'child_rules', 'agent-own', 'agent-starting', 'reports', 'dept', 'project', 'global', 'assistant-global', 'assistant-project'];
 export const surfaces = ['desktop-1440', 'phone-390', 'settings', 'rules', 'telegram', 'assistant-tool', 'layer-api'];
 export function unavailable(kind, surface) {
-  if (surface === 'settings' && !kind.startsWith('manager-')) return 'Manager chats dialog exposes manager rules only';
+  if (surface === 'settings' && !kind.startsWith('manager-') && !kind.startsWith('assistant-')) return 'Manager chats dialog exposes manager rules only';
   if (surface === 'rules' && ['glossary', 'child_rules'].includes(kind)) return 'Held project files have no org Rules screen layer';
   return null;
 }
@@ -14,13 +15,14 @@ export const sha = text => createHash('sha256').update(text).digest('hex');
 
 // Seed only the fresh database returned by the scratch harness. Original IDs deliberately stay in
 // membership, layers and cards when Codex receives its thread ID (the first-turn production behavior).
-export function seed(rig, kind, provider, migration = 'before-original') {
+export async function seed(rig, kind, provider, migration = 'before-original') {
   const { db, project } = rig;
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   const manager = randomUUID(), agent = randomUUID(), child = randomUUID(), thread = randomUUID();
-  const dept = randomUUID(), cardId = randomUUID();
+  const dept = randomUUID();
+  let cardId = randomUUID();
   const base = kind === 'agent-starting' ? '' : '- Keep changes reviewable';
-  const proposed = [base, '- Matrix proposed rule'].filter(Boolean).join('\n');
+  const proposed = [base, '- Matrix proposed rule'].filter(Boolean).join('\n') + (kind.startsWith('assistant-') ? '\n' : '');
   db.exec('DELETE FROM assistant_cards; DELETE FROM org_rules; DELETE FROM org_members; DELETE FROM org_departments; DELETE FROM manager_chats;');
   run('INSERT OR IGNORE INTO projects(path,name,sort_order) VALUES(?,?,0)', project, 'matrix');
   run("INSERT OR REPLACE INTO settings(key,value) VALUES('agent_org',?)", JSON.stringify({ enabled: true }));
@@ -39,12 +41,12 @@ export function seed(rig, kind, provider, migration = 'before-original') {
   };
   if (migration.startsWith('after')) migrate();
   const held = ['glossary', 'child_rules'].includes(kind);
-  const scopeKind = kind.startsWith('manager-') ? 'project' : kind.startsWith('agent-') ? 'self' : kind;
+  const scopeKind = kind.startsWith('assistant-') ? kind.slice(10) : kind.startsWith('manager-') ? 'project' : kind.startsWith('agent-') ? 'self' : kind;
   // ppm/308: fresh layers use the original PPM ID even when proposed after migration.
   const layerId = ['self', 'reports'].includes(scopeKind)
     ? owner
     : scopeKind === 'dept' ? dept : scopeKind === 'global' ? '*' : project;
-  const hash = held || kind === 'manager-plain' ? sha(proposed) : 'b:' + sha(`${scopeKind}/${layerId}\0${base}\0${proposed}`);
+  let hash = held || kind === 'manager-plain' ? sha(proposed) : 'b:' + sha(`${scopeKind}/${layerId}\0${base}\0${proposed}`);
   mkdirSync(join(project, '.ppm'), { recursive: true });
   const file = held ? kind === 'glossary' ? 'glossary.md' : 'child.md' : 'manager.md';
   const store = kind === 'glossary' ? 'card_glossaries' : 'child_rules';
@@ -58,11 +60,22 @@ export function seed(rig, kind, provider, migration = 'before-original') {
   const payload = { rulesHash: hash, rulesComplete: true, projectName: 'matrix', changes: [{ op: 'add', line: '- Matrix proposed rule' }] };
   if (!kind.startsWith('manager-')) payload.rulesScope = { kind: scopeKind, id: layerId };
   run("INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at) VALUES(?,'rules_change',?,?,?,'',?,'open',?,?)", cardId, project, owner, `Matrix ${kind} ${provider}`, JSON.stringify(payload), Date.now(), Date.now());
+  let cardTitle = `Matrix ${kind} ${provider}`;
+  if (kind.startsWith('assistant-')) {
+    await rig.call('PUT', '/api/assistant/settings', { permission_mode: 'full', rule_changes_need_approval: false, settings_tools: true });
+    run('DELETE FROM assistant_cards WHERE id=?', cardId);
+    db.exec('UPDATE org_rules SET proposed=NULL,pending_hash=NULL; UPDATE manager_chats SET rules_proposed=NULL,rules_pending_hash=NULL;');
+    const card = await assistantPropose(rig, scopeKind);
+    cardId = card.id;
+    cardTitle = card.title;
+    hash = JSON.parse(card.payload_json).rulesHash;
+    assert.equal(db.prepare('SELECT accepted FROM org_rules WHERE scope_kind=? AND scope_id=?').get(scopeKind, layerId).accepted, base, 'proposal cannot apply itself');
+  }
   if (!migration.startsWith('after')) migrate();
   const requestId = provider === 'codex' && ['self', 'reports'].includes(scopeKind)
     ? migration.endsWith('thread') ? thread : owner : layerId;
   return {
-    kind, provider, migration, cardId, scopeKind, layerId, requestId, hash, base, proposed, owner, thread,
+    kind, provider, migration, cardId, cardTitle, scopeKind, layerId, requestId, hash, base, proposed, owner, thread,
     subject: scopeKind === 'reports' ? child : provider === 'codex' ? thread : owner,
     status: () => db.prepare('SELECT status FROM assistant_cards WHERE id=?').get(cardId)?.status,
     check(action) {
@@ -79,7 +92,7 @@ export function seed(rig, kind, provider, migration = 'before-original') {
         assert.equal(rows[0].accepted ?? '', expected, 'accepted layer text');
         assert.equal(rows[0].proposed, null, 'proposal cleared');
         assert.equal(rows[0].pending_hash, null, 'hash cleared');
-        if (scopeKind === 'project') assert.equal(readFileSync(join(project, '.ppm', file), 'utf8').trim(), expected, 'manager file text');
+        if (scopeKind === 'project') assert.equal(readFileSync(join(project, '.ppm', file), 'utf8').trim(), expected.trim(), 'manager file text');
       }
     },
   };
