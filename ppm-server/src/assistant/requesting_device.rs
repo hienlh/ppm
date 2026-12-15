@@ -53,6 +53,11 @@ const DEPARTED_KEPT: usize = 16;
 pub(crate) struct Devices(Mutex<HashMap<String, Entry>>);
 
 impl Devices {
+    /// Connected browser viewers; event consumers do not count.
+    pub(crate) fn watching(&self, session: &str) -> bool {
+        self.0.lock().unwrap().get(session).is_some_and(|e| e.clients.iter().any(|c| !c.non_viewer))
+    }
+
     pub(crate) fn connect(&self, session: &str, client: Client) {
         self.0.lock().unwrap().entry(session.to_owned()).or_default().clients.push(client);
     }

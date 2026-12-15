@@ -446,6 +446,7 @@ async fn capped_warm_cli_options_changed_dispatches_queued_messages() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_capped_accounts_stop_initializing_and_show_a_waiting_report() {
+    for fail_report in [false,true] {
     let st=setup(json!([]));
     let server=st.server.clone();
     crate::accounts::seed_claude_account(&server,"jim","sk-ant-oat-test-jim");
@@ -453,6 +454,8 @@ async fn all_capped_accounts_stop_initializing_and_show_a_waiting_report() {
     let sid=new_chat(&server);
     {
         let db=crate::storage::open_known(&server.home,Some(server.db_id)).unwrap();
+        db.execute("INSERT INTO chat_spawns(child,parent) VALUES(?1,'manager')",[&sid]).unwrap();
+        if fail_report {db.execute_batch("CREATE TRIGGER refuse_report BEFORE INSERT ON assistant_cards BEGIN SELECT RAISE(ABORT,'test report unavailable'); END;").unwrap();}
         let mut a=crate::accounts::store::account(&db,"claude","jim").unwrap().unwrap();
         a["usageCaps"]=json!({"weekly":95});
         crate::accounts::store::update(&db,"claude",&a).unwrap();
@@ -470,8 +473,9 @@ async fn all_capped_accounts_stop_initializing_and_show_a_waiting_report() {
     assert_eq!(status["turnStop"]["subtype"],"error_accounts_capped");
     assert_eq!(status["account"]["capState"]["blocked"]["cap"],95);
     let count:i64=db.query_row("SELECT count(*) FROM assistant_cards WHERE session_id=? AND status='open' AND json_extract(payload_json,'$.accountHold')=1",[&sid],|r|r.get(0)).unwrap();
-    assert_eq!(count,1);
+    assert_eq!(count,if fail_report {0} else {1});
     assert!(!st.cli_dir.join("argv.log").exists(),"no provider request was sent");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

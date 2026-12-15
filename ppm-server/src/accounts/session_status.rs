@@ -1,6 +1,6 @@
 //! Operational account facts only: no credentials or conversation content.
 use crate::{api, Server};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
 pub(crate) fn read(db: &Connection, session: &str, provider: &str) -> Result<Value, api::Failure> {
@@ -16,13 +16,14 @@ pub(crate) fn read(db: &Connection, session: &str, provider: &str) -> Result<Val
         "turnStop":stop.and_then(|s|serde_json::from_str::<Value>(&s).ok())}))
 }
 
-/// One waiting report per stopped chat. A retry replaces it instead of piling up cards.
-pub(crate) async fn waiting(s: &Server, project: &str, session: &str, message: &str, subtype: &'static str) -> Result<(), api::Failure> {
+/// One waiting report per incident, guarded against a concurrent resume.
+pub(super) async fn write_card(s: &Server, project: &str, session: &str, message: &str, subtype: &'static str, incident: u64) -> Result<(), api::Failure> {
     let (project, session, message) = (project.to_owned(), session.to_owned(), message.to_owned());
     let card = api::db(s.clone(), move |db| {
         let path: Option<String> = db.query_row("SELECT path FROM projects WHERE name=?", [&project], |r|r.get(0)).optional()?;
         let Some(path) = path else { return Ok(None) };
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !super::hold_reports::current(&session, incident) { return Ok(None); }
         let existing: Option<String> = tx.query_row("SELECT id FROM assistant_cards WHERE session_id=? AND status='open' AND json_extract(payload_json,'$.chatHold')=1 LIMIT 1", [&session], |r|r.get(0)).optional()?;
         let id = existing.unwrap_or_else(||uuid::Uuid::new_v4().to_string());
         let now = chrono::Utc::now().timestamp_millis();
@@ -41,17 +42,22 @@ pub(crate) async fn waiting(s: &Server, project: &str, session: &str, message: &
 /// A real provider turn started: the prior hold is no longer waiting on the user.
 pub(crate) async fn resumed(s: Server, session: String, started_at: i64) {
     let changed=api::db(s.clone(),move|db| {
-        let ids={let mut q=db.prepare("SELECT id FROM assistant_cards WHERE session_id=?1 AND status='open' AND updated_at<=?2 AND json_extract(payload_json,'$.chatHold')=1")?;
+        let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::hold_reports::clear(&session);
+        let ids={let mut q=tx.prepare("SELECT id FROM assistant_cards WHERE session_id=?1 AND status='open' AND updated_at<?2 AND json_extract(payload_json,'$.chatHold')=1")?;
             let ids=q.query_map(rusqlite::params![session,started_at],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;ids};
         let mut cards=Vec::new();
         for id in ids {
-            let moved=crate::assistant::card_store::cas(db,&id,"open","resolved",Some(&json!({"reason":"chat_resumed"})),chrono::Utc::now().timestamp_millis())?;
+            let moved=crate::assistant::card_store::cas_in(&tx,&id,"open","resolved",Some(&json!({"reason":"chat_resumed"})),chrono::Utc::now().timestamp_millis())?;
             if moved.ok { if let Some(card)=moved.card { cards.push(card); } }
         }
+        tx.commit()?;
         Ok(cards)
     }).await.unwrap_or_default();
     for card in changed { crate::assistant::card_store::announce(&s,&card,true,"changed").await; }
 }
+
+pub(crate) use super::hold_reports::waiting;
 
 #[cfg(test)]
 mod tests {
@@ -66,10 +72,15 @@ mod tests {
         {let db=server._db_anchor.lock().unwrap();super::super::bind(&db,&sid,"claude","jim").unwrap();
             let view=read(&db,&sid,"claude").unwrap().to_string();
             assert!(!view.contains("sk-ant") && !view.contains("accessToken"));}
+        {let db=server._db_anchor.lock().unwrap();db.execute("INSERT INTO chat_spawns(child,parent) VALUES(?1,'manager')",[&sid]).unwrap();}
         for _ in 0..2 {waiting(&server,"demo",&sid,"Every Claude account is at its usage cap.",super::super::usage_caps::STOP_SUBTYPE).await.unwrap();}
         let count=|| {let db=server._db_anchor.lock().unwrap();db.query_row("SELECT count(*) FROM assistant_cards WHERE status='open'",[],|r|r.get::<_,i64>(0)).unwrap()};
         assert_eq!(count(),1);
-        resumed(server.clone(),sid.clone(),chrono::Utc::now().timestamp_millis()).await;
+        let refreshed=chrono::Utc::now().timestamp_millis()+10;
+        {let db=server._db_anchor.lock().unwrap();db.execute("UPDATE assistant_cards SET updated_at=?1 WHERE session_id=?2",rusqlite::params![refreshed,sid]).unwrap();}
+        resumed(server.clone(),sid.clone(),refreshed).await;
+        assert_eq!(count(),1,"a hold refreshed at the cutoff is not an old incident");
+        resumed(server.clone(),sid.clone(),refreshed+1).await;
         assert_eq!(count(),0);
         waiting(&server,"demo",&sid,"Claude did not report a process start.","error_startup_timeout").await.unwrap();
         let db=server._db_anchor.lock().unwrap();

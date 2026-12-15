@@ -22,6 +22,7 @@ pub(crate) mod oauth;
 pub(crate) mod store;
 pub(crate) mod retry;
 pub(crate) mod session_status;
+mod hold_reports;
 
 fn valid_strategy(value: &Value) -> bool {
     matches!(
