@@ -30,13 +30,18 @@ const SNAPSHOT = {
 
 describe("process table column alignment", () => {
   it("header, rows and Total row share one grid template and one scrollbar gutter", async () => {
+    // happy-dom gives the virtualizer no height, so the table draws no rows; a row is mounted on its own.
+    const { buildProcessGrid } = await import("../../src/web/components/system/process-columns-grid");
+    const { ProcessRow } = await import("../../src/web/components/system/process-row");
+    const grid = buildProcessGrid(SNAPSHOT.processColumns, null);
+    const rowView = await mount(<ProcessRow proc={proc(1) as never} indent={false} grid={grid} onKillClick={() => {}} />);
     const view = await mount(<ProcessTable snapshot={SNAPSHOT} />);
     try {
       const root = view.container.querySelector('[data-testid="sysmon-processes"]') as HTMLElement;
       const total = root.querySelector('[data-testid="sysmon-total"]') as HTMLElement;
       const header = root.querySelector('[role="row"]') as HTMLElement;
-      const body = root.querySelector('[data-testid="sysmon-process-row"]')!.closest(".overflow-y-auto") as HTMLElement;
-      const row = root.querySelector('[data-testid="sysmon-process-row"]') as HTMLElement;
+      const body = root.querySelector(".overflow-y-auto") as HTMLElement;
+      const row = rowView.container.querySelector('[data-testid="sysmon-process-row"]') as HTMLElement;
 
       for (const el of [header, total, row]) {
         for (const cls of PROCESS_ROW_GRID_CLASS.split(" ")) expect(el.className).toContain(cls);
@@ -51,6 +56,7 @@ describe("process table column alignment", () => {
       for (const el of [header, total]) expect(el.className).toContain("overflow-hidden");
     } finally {
       await view.unmount();
+      await rowView.unmount();
     }
   });
 });
