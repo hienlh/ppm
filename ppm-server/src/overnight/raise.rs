@@ -7,10 +7,11 @@
 //! settings the card would apply are on the card, with the settings they replace: a press applies them only while
 //! those are still the project's settings, so an old card cannot undo a later change.
 //!
-//! What this does not close: a program holding PPM's token that also keeps a `/ws/global` socket open as a tab would,
-//! and a process that writes `ppm-rs.db` directly. A night's chat cannot read the token (`scope` fences PPM's folder
-//! from every tool), but an interpreter's own code is not read by the hook; the design (§5.5) says so, and the sandbox
-//! estimate there is what would close it.
+//! What this does not close: anything that holds PPM's token can keep a `/ws/global` socket open as a tab would and
+//! then press. A night's chat is kept from the token's known places (PPM's folder, credential stores, browser profiles,
+//! which hold it in localStorage) and may read only its worktree, system folders and build caches (`scope`); but the
+//! fence reads command text, so a script or an interpreter that builds its own paths can still find a copy, and a
+//! process can write `ppm-rs.db` directly. The design (§5.5) says so; the sandbox estimate there is what would close it.
 
 use super::settings::{Actor, Autonomy, Settings};
 use super::store;
