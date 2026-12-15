@@ -407,6 +407,10 @@ impl CardReplies {
             "lesson_save" | "lesson_reject" | "lesson_remove" | "lesson_keep" | "lesson_lock" => {
                 drop_group();
                 let Some((item, target)) = &press.lesson else { return "This button is no longer valid.".into() };
+                // A card answered in PPM (or by another press) keeps its old buttons on Telegram: they decide nothing.
+                if !self.actions.get(&press.card_id).await.is_some_and(|c| c["status"] == "open") {
+                    return "This card was already answered.".into();
+                }
                 let action = press.op.trim_start_matches("lesson_");
                 match self.actions.lesson(item, action, target).await {
                     Ok(said) => said,
@@ -477,6 +481,21 @@ mod tests {
             let r = self.0.rules.lock().unwrap().remove(0);
             Box::pin(async move { r })
         }
+    }
+
+    #[tokio::test]
+    async fn a_lesson_button_on_a_card_already_answered_decides_nothing() {
+        let press = CardPress {
+            card_id: "c1".into(),
+            op: "lesson_remove".into(),
+            lesson: Some(("li-1".into(), "memory".into())),
+            ..CardPress::default()
+        };
+        let (answered, _) = rig(json!({"id":"c1","status":"answered"}), vec![]);
+        assert_eq!(answered.press("5", &press, &|| (), &|_, _| String::new(), &|_| ()).await, "This card was already answered.");
+        // An open card reaches the lesson action (which this rig does not have).
+        let (open, _) = rig(json!({"id":"c1","status":"open"}), vec![]);
+        assert_eq!(open.press("5", &press, &|| (), &|_, _| String::new(), &|_| ()).await, "lessons are not available");
     }
 
     fn rig(card: Value, replies: Vec<Result<Sent, Fail>>) -> (CardReplies, Arc<Fake>) {

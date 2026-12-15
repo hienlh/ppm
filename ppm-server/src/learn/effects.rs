@@ -27,7 +27,8 @@ const TOO_EARLY: i64 = 10;
 const UNUSED_AFTER: i64 = 20;
 /// An unused lesson gets a retire card from this many runs on.
 const RETIRE_UNUSED_AFTER: i64 = 40;
-/// Another lesson adopted in the same scope this close in time makes the comparison meaningless.
+/// Another lesson adopted in the same scope this close in time (or before the after window starts) makes the
+/// comparison meaningless.
 const CONFOUND_MS: i64 = 3 * DAY_MS;
 /// How far the rough+failed rate must move (absolute) to say anything.
 const MOVE: f64 = 0.15;
@@ -84,6 +85,10 @@ pub(crate) fn verdict(before: Window, after: Window, runs_since: i64, in_play: i
     if confounded_with > 0 {
         return "confounded";
     }
+    // A handful of runs before says nothing: two rough runs after three clean ones is not a lesson that hurts.
+    if before.runs < TOO_EARLY {
+        return "no_effect";
+    }
     let (Some(rb), Some(ra), Some(cb), Some(ca)) = (before.rate(), after.rate(), before.correction_rate(), after.correction_rate()) else {
         return "no_effect";
     };
@@ -114,6 +119,9 @@ pub(crate) fn line(e: &Effect, adopted_at: i64, memory: bool) -> String {
         "too_early" => format!("{head}{used} · too early to tell"),
         "confounded" => format!("{head}{used} · confounded ({} lessons added within 3 days)", e.confounded_with + 1),
         _ if e.before.runs == 0 => format!("{head}{used} · rough {} · no runs before to compare", pct(e.after)),
+        _ if e.before.runs < TOO_EARLY => {
+            format!("{head}{used} · rough {} · only {} before, too few to compare", pct(e.after), runs(e.before.runs))
+        }
         v => {
             let word = match v {
                 "helped" => "probably helped",
@@ -163,6 +171,11 @@ fn scope_sql(item: &Value) -> (String, Vec<String>) {
 }
 
 fn window(db: &Connection, item: &Value, filter: &str, order_limit: &str, at: &[i64]) -> rusqlite::Result<Window> {
+    Ok(window_span(db, item, filter, order_limit, at)?.0)
+}
+
+/// A window and when its oldest run ended (None when it is empty).
+fn window_span(db: &Connection, item: &Value, filter: &str, order_limit: &str, at: &[i64]) -> rusqlite::Result<(Window, Option<i64>)> {
     let (scope, mut p) = scope_sql(item);
     p.insert(0, item["id"].as_str().unwrap_or("").to_owned());
     let n = p.len();
@@ -171,12 +184,12 @@ fn window(db: &Connection, item: &Value, filter: &str, order_limit: &str, at: &[
     let filter = (0..at.len()).fold(filter.to_owned(), |f, i| f.replace(&format!("$T{i}"), &format!("?{}", n + i + 1)));
     db.query_row(
         &format!(
-            "SELECT count(*), coalesce(sum(grade IN ('rough','failed')),0), coalesce(sum(corrected),0) FROM (
-               SELECT o.grade, o.corrected FROM run_outcomes o
+            "SELECT count(*), coalesce(sum(grade IN ('rough','failed')),0), coalesce(sum(corrected),0), min(ended_at) FROM (
+               SELECT o.grade, o.corrected, o.ended_at FROM run_outcomes o
                WHERE {scope} AND o.grade<>'cancelled' AND ?1 IS NOT NULL AND {filter} {order_limit})"
         ),
         rusqlite::params_from_iter(values),
-        |r| Ok(Window { runs: r.get(0)?, bad: r.get(1)?, corrections: r.get(2)? }),
+        |r| Ok((Window { runs: r.get(0)?, bad: r.get(1)?, corrections: r.get(2)? }, r.get(3)?)),
     )
 }
 
@@ -191,13 +204,15 @@ pub(crate) fn compute(db: &Connection, item: &Value) -> rusqlite::Result<Effect>
     let since = window(db, item, "o.ended_at>=$T0", "", &[adopted])?;
     let played = window(db, item, &format!("o.ended_at>=$T0 AND {PLAYED}"), "", &[adopted])?;
     let after_filter = if memory { format!("o.ended_at>=$T0 AND {PLAYED}") } else { "o.ended_at>=$T0".to_owned() };
-    let after = window(db, item, &after_filter, &last, &[adopted])?;
+    let (after, after_from) = window_span(db, item, &after_filter, &last, &[adopted])?;
     let in_play = if memory { played.runs } else { since.runs };
     // The same scope: an agent's own rules share runs only with that agent's other lessons; project rules and
-    // memory share the project's runs.
+    // memory share the project's runs. Another lesson adopted within 3 days of this one, or at any time before the
+    // first run the after window counts, acts on every run after and none before.
+    let confound_until = after_from.unwrap_or(adopted).max(adopted + CONFOUND_MS);
     let confounded_with: i64 = db.query_row(
         "SELECT count(*) FROM learn_items WHERE id<>?1 AND project=?2 AND status IN ('adopted','retired','superseded')
-           AND decided_at IS NOT NULL AND abs(decided_at-?3)<=?4
+           AND decided_at IS NOT NULL AND decided_at>=?3-?4 AND decided_at<=?7
            AND (CASE WHEN ?5='agent_rules' THEN target='agent_rules' AND source_session=?6 ELSE target<>'agent_rules' END)",
         params![
             item["id"].as_str().unwrap_or(""),
@@ -205,7 +220,8 @@ pub(crate) fn compute(db: &Connection, item: &Value) -> rusqlite::Result<Effect>
             adopted,
             CONFOUND_MS,
             item["target"].as_str().unwrap_or(""),
-            item["sourceSession"].as_str().unwrap_or("")
+            item["sourceSession"].as_str().unwrap_or(""),
+            confound_until
         ],
         |r| r.get(0),
     )?;
@@ -424,9 +440,14 @@ pub(crate) async fn answer_retire(s: &Server, item: &str, action: &str, channel:
     Ok((said.to_owned(), it))
 }
 
+static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The daily job: effects for every lesson, then the retire cards, when `effects` is on. Answers how many lessons
 /// were measured and how many cards went out.
 pub(crate) async fn run_now(s: &Server) -> Result<(usize, usize), api::Failure> {
+    // One job at a time: the cards it picks are counted against those already stored, so the daily run and a
+    // Measure now (or two presses) running together would each see room for three and raise the same lesson twice.
+    let _one = RUN_LOCK.lock().await;
     let now = jiff::Timestamp::now().as_millisecond();
     let (measured, wanted, on, projects) = api::db(s.clone(), move |db| {
         let on = super::settings::read(db).effects;
@@ -492,6 +513,10 @@ mod tests {
             (w(20, 6, 6), w(0, 0, 0), 19, 0, true, 0, "too_early"),
             (w(20, 6, 6), w(0, 0, 0), 40, 0, true, 2, "unused"),
             (w(0, 0, 0), w(20, 2, 1), 20, 20, false, 0, "no_effect"),
+            // Too few runs before: 3 clean, then 2 rough and 1 corrected in 10 is no evidence of harm.
+            (w(3, 0, 0), w(10, 2, 1), 10, 10, false, 0, "no_effect"),
+            (w(9, 0, 0), w(20, 8, 6), 20, 20, false, 0, "no_effect"),
+            (w(10, 0, 0), w(20, 8, 6), 20, 20, false, 0, "hurt"),
             (w(20, 6, 6), w(12, 1, 0), 30, 12, true, 0, "helped"),
         ];
         for (b, a, since, play, needs, conf, want) in cases {
@@ -510,6 +535,7 @@ mod tests {
         assert!(line(&e("confounded", w(1, 0, 0), w(12, 0, 0), 12), at, false).ends_with("confounded (2 lessons added within 3 days)"));
         assert!(line(&e("hurt", w(20, 2, 1), w(20, 6, 5), 30), at, false).ends_with("probably hurt"));
         assert!(line(&e("no_effect", w(0, 0, 0), w(20, 2, 1), 20), at, false).ends_with("no runs before to compare"));
+        assert!(line(&e("no_effect", w(3, 0, 0), w(10, 2, 1), 10), at, false).ends_with("rough 20% · only 3 runs before, too few to compare"));
         assert!(line(&e("too_early", w(5, 1, 1), w(3, 0, 0), 3), at, true).contains("used in 3 · too early to tell"));
     }
 
@@ -615,6 +641,29 @@ mod tests {
     }
 
     #[test]
+    fn a_lesson_adopted_before_the_after_window_starts_is_a_confound_too() {
+        let (_tmp, db) = seed();
+        let now = jiff::Timestamp::now().as_millisecond();
+        let adopted = now - 20 * DAY_MS;
+        let a = adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted, None);
+        runs(&db, "agent-1", "ws", adopted - DAY_MS, 20, 10, 10, None);
+        // The agent's next 20 runs come 8 days on; a second lesson of its own was adopted on day 6, before them.
+        runs(&db, "agent-1", "ws", adopted + 8 * DAY_MS, 20, 0, 0, None);
+        let item = items::get(&db, &a).unwrap().unwrap();
+        assert_eq!(compute(&db, &item).unwrap().verdict, "helped");
+        adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted + 6 * DAY_MS, None);
+        let e = compute(&db, &item).unwrap();
+        assert_eq!((e.confounded_with, e.verdict), (1, "confounded"));
+        // One adopted after the after window began acts on only part of it: not counted.
+        let (_tmp2, db) = seed();
+        let a = adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted, None);
+        runs(&db, "agent-1", "ws", adopted - DAY_MS, 20, 10, 10, None);
+        runs(&db, "agent-1", "ws", adopted + 8 * DAY_MS, 20, 0, 0, None);
+        adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted + 9 * DAY_MS, None);
+        assert_eq!(compute(&db, &items::get(&db, &a).unwrap().unwrap()).unwrap().verdict, "helped");
+    }
+
+    #[test]
     fn at_most_three_retire_cards_a_week_and_never_twice_a_month_for_one_lesson() {
         let (_tmp, db) = seed();
         let now = jiff::Timestamp::now().as_millisecond();
@@ -636,6 +685,33 @@ mod tests {
         assert!(run(&db, now).unwrap().1.is_empty(), "the week's three are spent");
         let later = run(&db, now + 8 * DAY_MS).unwrap().1;
         assert_eq!(later.len(), 2, "a week on: only the two never asked about");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_runs_at_once_raise_three_cards_once_each() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let db = crate::storage::open(tmp.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha','/tmp/alpha',0)", []).unwrap();
+        crate::basic::settings_store::put(&db, "learn", &json!({"effects": true})).unwrap();
+        let now = jiff::Timestamp::now().as_millisecond();
+        for i in 0..5 {
+            let at = now - (40 + i * 5) * DAY_MS;
+            adopt(&db, super::super::reflect::Target::AgentRules, &format!("agent-{i}"), at, None);
+            runs(&db, &format!("agent-{i}"), "ws", at - DAY_MS, 20, 0, 0, None);
+            runs(&db, &format!("agent-{i}"), "ws", at + DAY_MS, 20, 10, 10, None);
+        }
+        // The daily job and a Measure now (or two presses) at the same moment.
+        let (a, b) = tokio::join!(run_now(&s), run_now(&s));
+        assert_eq!(a.unwrap().1 + b.unwrap().1, 3, "three cards between them");
+        let per_lesson: Vec<i64> = db
+            .prepare(&format!("SELECT count(*) FROM assistant_cards WHERE {IS_RETIRE} GROUP BY json_extract(payload_json,'$.learnItem')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(per_lesson, vec![1, 1, 1], "never two cards for one lesson");
     }
 
     #[test]
