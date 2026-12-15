@@ -2,6 +2,7 @@ pub(crate) mod change_cards;
 pub(crate) mod guard;
 pub(crate) mod own_rules;
 pub(crate) mod propose;
+pub(crate) mod assistant_log;
 pub(crate) mod review;
 pub(super) mod write;
 mod managed_file;
@@ -15,6 +16,8 @@ mod identity;
 mod identity_tests;
 #[cfg(test)]
 mod migrated_proposal_tests;
+#[cfg(test)]
+mod assistant_proposal_tests;
 use super::*;
 
 pub(crate) fn manager_rules_view(db:&Connection,key:&str)->Result<Value,Failure>{

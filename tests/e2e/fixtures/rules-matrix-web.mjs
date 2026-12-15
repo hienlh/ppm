@@ -35,7 +35,10 @@ export async function webDecide(rig, browser, item, surface, action) {
       await page.goto(rig.base + '/?openSettings=assistant');
       await page.getByTestId('assistant-settings-tab-managers').click();
       await page.getByRole('button', { name: 'Edit the matrix rules', exact: true }).click();
-      target = page.locator('[data-rules-change]:visible');
+      if (item.scopeKind === 'global') {
+        await page.getByTestId('manager-rules-view-layers').click();
+        target = page.locator('[data-testid="org-rules-held"][data-layer="global"]:visible');
+      } else target = page.locator('[data-rules-change]:visible');
     } else if (surface === 'rules') {
       if (item.scopeKind === 'project') {
         await page.goto(rig.base + '/?openSettings=assistant');
@@ -63,7 +66,10 @@ export async function webDecide(rig, browser, item, surface, action) {
     }
     await target.waitFor();
     assert.ok((await target.textContent()).includes('Matrix proposed rule'), 'visible proposed line');
-    const button = surface === 'rules'
+    if (item.kind === 'assistant-global' && action === 'approve' && ['desktop-1440', 'phone-390'].includes(surface)) {
+      await page.screenshot({ path: join(rig.out, label + '.png') });
+    }
+    const button = surface === 'rules' || (surface === 'settings' && item.scopeKind === 'global')
       ? target.getByTestId(action === 'approve' ? 'org-rules-approve' : 'org-rules-keep')
       : target.getByRole('button', { name: action === 'approve' ? 'Approve change' : 'Revert', exact: true });
     const responsePromise = page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/decision'));

@@ -37,7 +37,7 @@ try {
     const row = { kind: 'project-first-null-baseline', provider: 'claude', surface: 'session-mcp-to-layer-api', action };
     try {
       if (memoryFailure) throw memoryFailure;
-      const item = seed(rig, 'project', 'claude');
+      const item = await seed(rig, 'project', 'claude');
       rig.db.exec('DELETE FROM assistant_cards; DELETE FROM org_rules; UPDATE manager_chats SET rules_approved=NULL,rules_accepted=NULL,rules_proposed=NULL,rules_pending_hash=NULL');
       rmSync(join(rig.project, '.ppm', 'manager.md'), { force: true });
       const before = await rig.call('GET', `/api/org/rules/layer?${new URLSearchParams({ kind: 'project', id: rig.project })}`);
@@ -70,7 +70,7 @@ try {
     const row = { kind: 'create-session-starting', provider, surface: 'session-mcp-to-layer-api', action };
     try {
       if (memoryFailure) throw memoryFailure;
-      const item = seed(rig, 'project', 'claude');
+      const item = await seed(rig, 'project', 'claude');
       rig.db.exec('DELETE FROM assistant_cards; DELETE FROM org_rules; UPDATE manager_chats SET rules_proposed=NULL,rules_pending_hash=NULL');
       rig.db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)").run(JSON.stringify({ ppm_tools: { create_session: true }, session_collab: { askBeforeCreate: false } }));
       await sessionCall(item.owner, { name: 'create_session', arguments: { title: 'Matrix designer', task: 'Stay in the scratch fixture.', provider, role: { title: 'Matrix designer', rules: '- Ask before publishing.' } } });

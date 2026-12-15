@@ -113,6 +113,7 @@ pub(crate) mod card_notes;
 pub(crate) mod card_lookup;
 pub(crate) mod card_offer;
 pub(crate) mod rules_change_tool;
+pub(crate) mod rules_propose_tool;
 pub(crate) mod report_tools;
 pub(crate) mod report_update;
 pub(crate) mod report_cleanup;

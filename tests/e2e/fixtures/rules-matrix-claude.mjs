@@ -25,12 +25,15 @@ for await (const line of createInterface({ input: process.stdin })) {
     const content = frame.message?.content;
     const text = typeof content === 'string' ? content : (content ?? []).map(p => p.text ?? '').join('\n');
     const match = /MATRIX_DECIDE ([a-f0-9-]+) (approve|revert)/.exec(text);
-    if (!match) continue;
+    const proposal = /MATRIX_PROPOSE (global|project)/.exec(text);
+    if (!match && !proposal) continue;
     sid = frame.session_id || sid;
     emit({ type: 'system', subtype: 'init', session_id: sid, tools: [], mcp_servers: [] });
     try {
       const response = await fetch(access.url, { method: 'POST', headers: { ...access.headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'rules_change_decide', arguments: { card: match[1], decision: match[2] } } }) });
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: proposal
+          ? { name: 'manager_rules_propose', arguments: { scope: proposal[1], project: 'matrix', text: '- Matrix proposed rule', reason: 'Matrix Assistant proposal', mode: 'append' } }
+          : { name: 'rules_change_decide', arguments: { card: match[1], decision: match[2] } } }) });
       const result = await response.json();
       const resultText = JSON.stringify(result);
       emit({ type: 'assistant', session_id: sid, message: { id: 'matrix-result', role: 'assistant', content: [{ type: 'text', text: resultText }] } });

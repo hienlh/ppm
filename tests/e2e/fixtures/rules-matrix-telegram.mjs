@@ -26,7 +26,7 @@ export async function telegram(rig) {
     await until('fake Telegram restarted', async () => (await rig.call('GET', '/api/assistant/telegram')).running);
     await message('/cards');
     const sent = await until('Telegram rules buttons', async () => (await calls()).slice(start).find(c =>
-      ['sendMessage', 'editMessageText'].includes(c.method) && c.body.text.includes(`Matrix ${item.kind} ${item.provider}`) && c.body.reply_markup)).catch(async error => {
+      ['sendMessage', 'editMessageText'].includes(c.method) && c.body.text.includes(item.cardTitle) && c.body.reply_markup)).catch(async error => {
         writeFileSync(join(rig.out, `telegram-${item.cardId}.json`), JSON.stringify((await calls()).slice(start).map(c => ({ method: c.method, text: c.body?.text, buttons: c.body?.reply_markup?.inline_keyboard?.flat().map(b => b.text) })), null, 2));
         throw error;
       });

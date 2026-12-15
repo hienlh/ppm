@@ -207,6 +207,9 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
         if managed && change=="approved" && text.len()>16384{return Err(api::bad("That change is larger than 16 KB; shorten it in Settings instead"));}
         if change!="declined" && (project.is_none() || enabled(&tx)?){check_limits(&tx,kind,&id,text,base)?;}
         let now=jiff::Timestamp::now().as_millisecond();
+        if change == "approved" {
+            assistant_log::record_approval(&tx, kind, &id, input["hash"].as_str().unwrap_or(""), &raw_base, text, now)?;
+        }
         if managed {
             let disk_text = if change == "declined" {
                 stored_manager.as_ref().and_then(|r| r.accepted.as_deref())
@@ -293,6 +296,7 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
     for (card,waiting,change) in cards {
         crate::assistant::card_store::announce(&s,&card,waiting,change).await;
     }
+    crate::assistant::settings_log::announce(&s);
     review::sweep_stale_rules_cards(&s).await;
     if let Some(name) = managed_project {
         crate::assistant::announce_managers_for(&s, &[name]).await;

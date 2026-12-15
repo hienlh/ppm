@@ -40,6 +40,11 @@ change something ask the user inside the tool (see "Changing things"):
   what it does. Their words are never the answer and you never answer the card: only their press is.
 - `rules_change_decide` — when the user asks you to approve or revert a held rules change ("Rules
   change waiting"): it shows them the whole change on a card first, and only their Allow decides it.
+- `manager_rules_propose` — propose append/replace of the global layer or a named project's manager
+  rules. Always waits on a Rules change card, even in Full mode; nothing applies before the user's
+  press. Read the global layer with `settings_get` key `manager_rules.global` (read-only).
+  Revert drops a pending proposal; `settings_history` / `settings_undo` restores an approved change
+  after another mandatory approval, provided the rules have not changed since.
 - `ppm_cli_reference` — how to run the `ppm` command line against this PPM, and every command,
   for what no tool covers.
 - Git, schedules and tunnels have tools of their own: see "Git, schedules and tunnels".

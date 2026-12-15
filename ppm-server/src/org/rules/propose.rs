@@ -289,6 +289,22 @@ fn resolve_scope(
     args: &Value,
 ) -> Result<ResolvedScope, ProposeError> {
     let raw_scope = args.get("scope").and_then(Value::as_str);
+    if caller.is_assistant {
+        return match raw_scope {
+            Some("global") => Ok(ResolvedScope {
+                kind: "global", id: "*".into(), project_key: None, actor: "assistant",
+            }),
+            Some("project") => {
+                let name = args["project"].as_str().filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| ProposeError::Refusal("`project` must name a registered project.".into()))?;
+                let project = crate::basic::projects::project_json(db, name)?
+                    .ok_or_else(|| ProposeError::Refusal("No registered project with that name.".into()))?;
+                let key = project["path"].as_str().ok_or_else(|| ProposeError::Refusal("Project has no folder.".into()))?.to_owned();
+                Ok(ResolvedScope { kind: "project", id: key.clone(), project_key: Some(key), actor: "assistant" })
+            }
+            _ => Err(ProposeError::Refusal("The Assistant may propose only global or project manager rules.".into())),
+        };
+    }
     if raw_scope == Some("global") {
         return Err(ProposeError::Refusal(
             "The global rules are the user's alone: no AI may propose a change to them. If a rule belongs there, tell the user in your reply and they edit it on the Rules screen."
@@ -306,12 +322,6 @@ fn resolve_scope(
             ));
         }
     };
-    if caller.is_assistant {
-        return Err(ProposeError::Refusal(
-            "The PPM Assistant does not write agent rules: the user does, on the Rules screen."
-                .into(),
-        ));
-    }
     let id = members::canonical(db, &caller.session_id)?;
     let subject = subjects::subject_of(db, &id)?;
     match kind {
@@ -433,7 +443,9 @@ fn resolve_scope(
 }
 
 pub(super) fn by_words(actor: &str) -> &'static str {
-    if actor == "manager" {
+    if actor == "assistant" {
+        "The PPM Assistant"
+    } else if actor == "manager" {
         "A manager"
     } else {
         "An agent"
@@ -448,6 +460,9 @@ pub(super) fn with_note(body: &str, note: Option<&str>) -> String {
 }
 
 pub(super) fn held_text_for_actor(reason: &str, detail: Option<&str>, actor: &str) -> String {
+    if actor == "assistant" && reason == "approval_required" {
+        return "The Assistant's changes to these rules always need your approval. Nothing changes until you approve.".into();
+    }
     let base = guard::held_text(reason, detail);
     if (reason == "over_org_limit" && detail.is_some_and(|d| !d.is_empty()))
         || (reason == "check_failed"
@@ -634,7 +649,8 @@ async fn decide(
             {
                 return Ok(Ok(Snapshot::Unchanged(label)));
             }
-            let wait_all = crate::assistant::settings::ai_rule_changes_wait_for_approval(db);
+            // Permissions boundary: Assistant proposals never inherit the optional AI auto-apply setting.
+            let wait_all = actor == "assistant" || crate::assistant::settings::ai_rule_changes_wait_for_approval(db);
             let pname = match &project_key {
                 Some(pk) => Some(project_name(db, pk)?),
                 None => None,
@@ -909,6 +925,9 @@ async fn decide(
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("rulesHash".into(), json!(hash_str));
                         obj.insert("rulesReason".into(), json!(h.reason));
+                        if actor == "assistant" {
+                            obj.insert("rulesProposer".into(), json!("assistant"));
+                        }
                         if let Some(ref m) = managed_db {
                             obj.insert("projectName".into(), json!(m.project_name));
                         } else {
@@ -922,9 +941,9 @@ async fn decide(
                         (
                             Some(m.project_key.as_str()),
                             Some(m.session_id.as_str()),
-                            "The manager changed its rules".to_owned(),
+                            if actor == "assistant" { "The PPM Assistant proposed manager rules" } else { "The manager changed its rules" }.to_owned(),
                             with_note(
-                                &guard::held_text(h.reason, h.detail.as_deref()),
+                                &held_text_for_actor(h.reason, h.detail.as_deref(), actor),
                                 Some(&note_db),
                             ),
                         )
@@ -932,11 +951,11 @@ async fn decide(
                         (
                             pkey_db.as_deref(),
                             None,
-                            format!(
+                            if actor == "assistant" { format!("The PPM Assistant proposed {} rules", guard::clean_card_body(&label_db, 80)) } else { format!(
                                 "{} proposed a change to its rules ({})",
                                 by_words(actor),
                                 guard::clean_card_body(&label_db, 80)
-                            ),
+                            ) },
                             with_note(
                                 &held_text_for_actor(h.reason, h.detail.as_deref(), actor),
                                 Some(&note_db),

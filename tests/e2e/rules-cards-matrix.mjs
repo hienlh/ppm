@@ -41,7 +41,7 @@ try {
         if (memoryFailure) throw memoryFailure;
         memoryGate();
         try {
-          const item = seed(rig, kind, provider, migration);
+          const item = await seed(rig, kind, provider, migration);
           if (surface === 'telegram') await telegramDecide(item, action);
           else if (surface === 'layer-api') {
             await rig.call('POST', '/api/org/rules/layer/decision', { kind: item.scopeKind, id: item.requestId, hash: item.hash, action });

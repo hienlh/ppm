@@ -33,6 +33,9 @@ pub fn undo_block_for(db: &Connection, row: &Value) -> Option<Value> {
     if !row["undoes"].is_null() {
         return not_undoable("It put an earlier change back; change the setting again instead.");
     }
+    if crate::org::rules::assistant_log::is_rules(row) {
+        return crate::org::rules::assistant_log::undo_block(db, row);
+    }
     match row["kind"].as_str() {
         Some("install") => return not_undoable("Remove it with Uninstall instead."),
         Some("action") => return not_undoable("It was a one-off action; running it again does not put anything back."),
@@ -90,6 +93,8 @@ enum Claimed {
 /// Puts row `id`'s old value back, as the user (a button) or after a card the caller already got through. Records the
 /// undo as its own row and marks the original; a failed write gives the claim back.
 pub async fn undo_setting_change(s: &Server, route: &CallRoute, id: i64, opts: UndoOpts) -> Result<UndoOutcome, Failure> {
+    let rules = api::db(s.clone(), move |db| Ok(log::get(db, id)?.is_some_and(|r| crate::org::rules::assistant_log::is_rules(&r)))).await?;
+    if rules { return crate::org::rules::assistant_log::undo(s, id, opts).await; }
     let claimed = api::db(s.clone(), move |db| {
         let Some(row) = log::get(db, id)? else {
             return Ok(Claimed::Failed(UndoOutcome::Failed { error: "There is no such change.".into(), block: None }));

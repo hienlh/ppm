@@ -86,7 +86,7 @@ pub(crate) async fn call(
     }
 }
 
-fn propose_answer(o: ProposeOutcome) -> Value {
+pub(crate) fn propose_answer(o: ProposeOutcome) -> Value {
     match o {
         ProposeOutcome::Applied {
             layer,
