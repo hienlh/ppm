@@ -41,3 +41,15 @@ Native and cross gates used checkpoint 7dd794073 plus the reviewed instruction f
 Ready for manager review and merge. No unresolved questions. Due metadata uses waiting age because cards currently have no due timestamp field.
 
 No push, merge, install, live database access, OS input or live-screen capture.
+
+## Release rebase, 15 December 2026 evening
+
+- Rebased onto af6c75ce6. Resolved the card-shell conflict by retaining both the v3 kind appearance and ppm/324's exhausted-wake notice.
+- Claude ppm/334 reviewed the resolution: no blocker. Strengthened the regression assertion to check the header kind chip specifically; four focused tests passed (15 assertions).
+- Rebased waiting web suite: 18 passed, 0 failed, 114 assertions. Full tsc and build:web passed.
+- Instruction contract passed; regeneration produced no fixture delta.
+- Mac targeted Rust: Telegram 287 passed, UI tools 4 passed, wake 71 passed, provider lint 28 passed. Plain non-test build passed.
+- Windows release-fast cross-build passed (exit 0, 9m 58s). Executable SHA256: 881e2fba44a800b30547e9d39de5dc3cb60661349c1286967d1116264ddd4b61.
+- Stage: D:/ppm-wt/ppm306-stage/ppm.exe and web/. Web archive SHA256: 216bf5b339bb6606e1114a6b9d6efbf29ea28fe0922c8fecc0b2cf1656b2862d.
+- This expedited rebase validation used the targeted gates above; the full Rust suite and Windows browser screenshots listed earlier belong to the original implementation. The installer runs its required installation gate separately.
+- The installer owns merge and install. The tailnet preview stays running until installation is confirmed.
