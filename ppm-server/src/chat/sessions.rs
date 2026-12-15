@@ -197,6 +197,8 @@ struct DbSessionRow {
     provider: String,
     rowid: i64,
     backing_path: Option<String>,
+    /// The id PPM gave the chat (`chat_sessions.id`): a Codex chat's trace is kept under it, not under its thread id.
+    orig_id: String,
 }
 
 struct ListedRow {
@@ -207,6 +209,31 @@ struct ListedRow {
     json: Value,
     /// When the chat was last active, in ms: its transcript's mtime (the reference's `updatedAt`), else its creation time.
     activity: Option<i64>,
+}
+
+/// Each listed chat's last turn end in the session trace, by its live id and by the id PPM gave it. Read only (a list
+/// never creates the trace), and nothing when the trace cannot be read: the rows then fall back to the transcript.
+fn trace_turn_ends(home: &std::path::Path, rows: &[DbSessionRow]) -> HashMap<String, i64> {
+    let path = home.join("session-trace.db");
+    if rows.is_empty() || !path.is_file() {
+        return HashMap::new();
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(db) = rusqlite::Connection::open_with_flags(&path, flags) else { return HashMap::new() };
+    let _ = db.busy_timeout(std::time::Duration::from_millis(500));
+    let mut ids: Vec<&str> = Vec::with_capacity(rows.len() * 2);
+    for r in rows {
+        ids.push(&r.live_id);
+        if r.orig_id != r.live_id {
+            ids.push(&r.orig_id);
+        }
+    }
+    crate::session_trace::turn_ends_of(&db, &ids).unwrap_or_default()
+}
+
+/// A time in ms as the list writes its dates (`2026-12-15T06:54:35.770Z`).
+fn iso_ms(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
 /// The reference's `updatedAt ?? createdAt` as a time: the transcript's modification time when there is one.
@@ -318,12 +345,16 @@ pub(crate) fn list_sessions_inner(
                 },
                 rowid: r.get(8)?,
                 backing_path: r.get::<_, Option<String>>(9)?.filter(|p| !p.is_empty()),
+                orig_id: r.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter(|r| provider_filter.is_none_or(|wanted| wanted == r.provider))
         .collect();
+
+    // When each chat's last turn ended, from the session trace in one statement for the whole list.
+    let turn_ends = trace_turn_ends(home, &db_rows);
 
     let has_claude = db_rows.iter().any(|r| r.provider == "claude");
     let has_codex = db_rows.iter().any(|r| r.provider == "codex");
@@ -484,6 +515,8 @@ pub(crate) fn list_sessions_inner(
         };
         seen.insert(row.live_id.clone());
         let title = session_title_without_context(&raw_title);
+        let activity = activity_ms(&row.created_at, transcript_file.as_deref());
+        let ended = [&row.live_id, &row.orig_id].iter().filter_map(|id| turn_ends.get(id.as_str())).max().copied();
         let json_row = json!({
             "id": row.live_id,
             "providerId": row.provider,
@@ -491,11 +524,11 @@ pub(crate) fn list_sessions_inner(
             "projectName": name,
             "projectPath": path,
             "createdAt": row.created_at,
+            "updatedAt": ended.or(activity).and_then(iso_ms),
             "pinned": row.pinned,
             "tag": row.tag,
             "archive": row.archive,
         });
-        let activity = activity_ms(&row.created_at, transcript_file.as_deref());
         items.push(ListedRow {
             pinned: row.pinned,
             created_at: row.created_at,
@@ -1097,6 +1130,58 @@ mod tests {
         // a pinned node is never folded into its group
         db.execute("INSERT INTO session_pins(session_id,pinned_at) VALUES(?1,'2026-12-03')", [original]).unwrap();
         assert_eq!(list(&db, ""), [original, other, fork, edit]);
+    }
+
+    /// ppm/167: a chat PPM keeps a row for gets a date in the list: when its last turn ended (session trace), else its
+    /// transcript's modification time. A warm CLI's idle close and a subagent's end are no turn's end.
+    #[test]
+    fn a_db_chat_is_dated_by_its_last_turn_end_then_by_its_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("ppm-home");
+        let proj = tmp.path().join("demo");
+        let claude_base = tmp.path().join("claude-cfg");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        let db = crate::storage::open(&home).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy().as_ref()]).unwrap();
+        let cdir = crate::chat::history::project_transcript_dir_in(&claude_base, &proj.to_string_lossy());
+        fs::create_dir_all(&cdir).unwrap();
+        let (traced, untraced) = ("bbbbbbbb-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002");
+        let mtime_s = 1_800_000_000u64; // 2027-01-15T08:00:00Z, later than the turn end: the trace still wins
+        for id in [traced, untraced] {
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo','NX',?2)", rusqlite::params![id, "2026-08-28T03:38:34.000Z"]).unwrap();
+            let file = cdir.join(format!("{id}.jsonl"));
+            fs::write(&file, "{}\n").unwrap();
+            fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime_s)).unwrap();
+        }
+        let trace = crate::session_trace::open(&home).unwrap();
+        let ended = 1_797_317_675_770i64; // 2026-12-15T06:54:35.770Z
+        let rows: [(&str, i64, Value); 4] = [
+            ("user_message", ended - 9_000, json!({"type":"user_message"})),
+            ("done", ended, json!({"type":"done"})),
+            ("done", ended + 1_000, json!({"type":"done","parentToolUseId":"t-1"})),
+            ("turn_aborted", ended + 300_000, json!({"type":"turn_aborted","reason":"cache_expired"})),
+        ];
+        for (seq, (kind, ts, payload)) in rows.iter().enumerate() {
+            trace.execute(
+                "INSERT INTO session_events(trace_id,seq,turn_id,ts,source,origin,provider_id,ref_id,type,payload_json) VALUES(?1,?2,NULL,?3,'agent','ws','claude',NULL,?4,?5)",
+                rusqlite::params![traced, seq as i64 + 1, ts, kind, payload.to_string()],
+            ).unwrap();
+        }
+        drop(trace);
+        let res = list_sessions_inner(&db, &home, "demo", None, "", 50, 0, Some(&claude_base)).unwrap();
+        let dated: HashMap<&str, &str> = res["sessions"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap(), s["updatedAt"].as_str().unwrap_or("none"))).collect();
+        assert_eq!(dated[traced], "2026-12-15T06:54:35.770Z", "{res}");
+        assert_eq!(dated[untraced], "2027-01-15T08:00:00.000Z", "{res}");
+
+        // A Stop ends the turn it stopped; ids with no ended turn are left out.
+        let trace = crate::session_trace::open(&home).unwrap();
+        trace.execute(
+            "INSERT INTO session_events(trace_id,seq,turn_id,ts,source,origin,provider_id,ref_id,type,payload_json) VALUES(?1,5,NULL,?2,'agent','ws','claude',NULL,'turn_aborted',?3)",
+            rusqlite::params![traced, ended + 400_000, json!({"type":"turn_aborted","reason":"ws_cancel"}).to_string()],
+        ).unwrap();
+        let ends = crate::session_trace::turn_ends_of(&trace, &[traced, untraced, "nothing"]).unwrap();
+        assert_eq!(ends, HashMap::from([(traced.to_owned(), ended + 400_000)]));
     }
 
     #[test]
