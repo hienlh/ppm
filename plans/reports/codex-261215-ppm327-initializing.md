@@ -1,6 +1,6 @@
 # ppm/327: queued Claude startup and account holds
 
-Branch: `fix/ppm327-cap-switch`, base `0d0c6eda2`. Separate follow-up to the urgent usage hotfix; validation/review still in progress.
+Branch: `fix/ppm327-cap-switch`, base `af6c75ce6`, validated build tip `9299a11ce63f75892a61b92e20e73b6a5c9b9571`. Separate follow-up to the installed usage hotfix.
 
 ## Diagnosis
 
@@ -18,14 +18,25 @@ No Nxsys message content was read and no action was taken on its chat. Recovery 
 - Read accounts.max_retry for real provider-failure account switches. Preserve Settings semantics:0 means all eligible accounts; a positive number limits switches per turn. Pre-request cap selection does not spend this budget. TS getMaxRetry also had no chat consumer; the old Assistant label incorrectly said0 disabled retries.
 - Add read-only `chat_account_status` with sanitized account/cap/hold/queue state, and `chat_switch_account` with an always-required approval card (Full mode included), scoped lookup, atomic expected-binding comparison and existing provider/cap eligibility checks. It changes the next message's binding, not the current turn.
 
-## Validation pending
+## Validation
 
-Claude Opus source review approved `93b061027`; `3d4de1bd4` adds only three explicit provider-lint explanations. Earlier `8aa6eed9f` passed 27 targeted Rust tests (cap selection, retry budgets, account switching, held-card policy, startup timeout and route policy). Its provider-lint run found those three missing explanations, now corrected. SDK regression passed on both Mac and Windows.
+Clean rebase onto `af6c75ce6` (installed usage hotfix + ppm/331): no conflicts, all five patches unchanged in `git range-diff`. Shared accounts and Assistant files remain in scope. Claude Opus approved the source at `93b061027`; the following code commit adds only three provider-lint explanations.
 
-Final native gate on `3d4de1bd4` started at 16:58 UTC on 15 December. Its disk watchdog stopped Cargo during test compilation when free disk fell below 5 GB. Final tests, lint and plain non-test build did not complete: this branch is NOT ready to merge. At 17:16 UTC, the owned runner/Cargo/rustc PIDs were gone and the reserved slot was returned to ppm/334. Log: `/tmp/ppm327-test.log`. The old `/tmp/ppm327-clippy.log` contains baseline errors from an earlier run, not a result of this final attempt. No cap-switch Windows executable has been produced.
+On the rebased tip, the Mac gate passed with `CARGO_BUILD_JOBS=4` and `RUST_MIN_STACK=16777216`:
 
-The separate usage hotfix `fix/ppm327-usage-hotfix` at `86c1aa12c` is fully green and has its verified Windows artifact. Its completed Mac cross-build cache was removed to free disk; the staged executable on D: remains intact. Final cap validation needs disk headroom and another reserved slot. No merge, push or install performed.
+- 28 targeted Rust tests: capped (19), account_retry (2), account_switch (2), account_hold_report (3), startup_timeout (1), chat_routes_all_pass_rule_problem (1).
+- All 28 provider_lint tests, including repository scan.
+- Clippy with existing baseline allowances only: `-A clippy::invisible_characters -A clippy::never_loop`.
+- Plain non-test `cargo build -p ppm-server` (4m 13s).
+- Windows `release-fast` cross-build on Rust 1.100.1, target `x86_64-pc-windows-gnu`, packages ppm-server and ppm-walk (13m 21s, exit 0).
+- SDK process-start regression previously passed on both Windows and Mac; its patch is unchanged by the rebase.
 
+Windows executable SHA256: `9e80c0fb73121118b4de7479dcdcfc7d1955f488af111c43eb28488ff7d815c9`.
+Mac artifact: `/Users/hienlh/ppm-target-327-win/x86_64-pc-windows-gnu/release-fast/ppm-server.exe`.
+Windows staging: `D:/ppm-wt/ppm327-cap-artifact/ppm-server.exe` (copied; local SHA256 matches the Mac artifact).
+Logs: `/tmp/ppm327-test.log`, `/tmp/ppm327-clippy.log`, `/tmp/ppm327-build.log`, `/tmp/ppm327-cap-winbuild.log`; both rebased gate exit files contain 0. Local test evidence: `D:/ppm-wt/ppm327-cap-artifact/native-tests.log`.
+
+Assistant protection: `chat_account_status` is read-only; `chat_switch_account` always requires an approval card, including Full mode. No merge, push or install performed by this chat. The usage hotfix was installed separately with ppm/331 in `af6c75ce6`.
 ## Known limits
 
 Claude has no project account allowlist; Nxsys business-only is manager policy. This patch does not invent one. The usage hotfix report proposes a separate scoped setting and Assistant control.
