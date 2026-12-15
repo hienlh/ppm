@@ -101,7 +101,8 @@ export function stopCoversRun(stop: { at: number } | null | undefined, o: RunOut
 
 const pct = (n: number, of: number) => (of > 0 ? `${Math.round((n / of) * 100)}%` : "–");
 
-/** "Clean 82% · Rough 14% · Failed 4% · Corrections 9 · Avg cost per closed task $0.41" */
+/** "Clean 82% · Rough 14% · Failed 4% · Corrections 9 · Avg cost per closed task $0.41 (API-equivalent on a subscription)".
+ * The cost is what the provider reports at API prices; a subscription is not billed it. */
 export function describeTotals(s: Pick<RunSummary, "totals" | "costPerClosedTask">): string[] {
   const t = s.totals;
   const graded = t.runs - t.cancelled;
@@ -111,6 +112,6 @@ export function describeTotals(s: Pick<RunSummary, "totals" | "costPerClosedTask
     `Failed ${pct(t.failed, graded)}`,
     `Corrections ${t.corrections}`,
   ];
-  if (s.costPerClosedTask != null) parts.push(`Avg cost per closed task $${s.costPerClosedTask.toFixed(2)}`);
+  if (s.costPerClosedTask != null) parts.push(`Avg cost per closed task $${s.costPerClosedTask.toFixed(2)} (API-equivalent on a subscription)`);
   return parts;
 }

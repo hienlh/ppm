@@ -84,6 +84,18 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_outcomes') WHERE name='in_force_json')", [], |r| r.get::<_, bool>(0))? {
         db.execute("ALTER TABLE run_outcomes ADD COLUMN in_force_json TEXT", [])?;
     }
+    // Schema 8: Claude's running totals, so a row keeps only its own turn's cost and tokens (`scorecard::insert`).
+    // Rows stored before held the running total itself; they are put right once, when the columns arrive.
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_outcomes') WHERE name='cost_total_usd')", [], |r| r.get::<_, bool>(0))? {
+        for sql in [
+            "ALTER TABLE run_outcomes ADD COLUMN cost_total_usd REAL",
+            "ALTER TABLE run_outcomes ADD COLUMN tokens_in_total INTEGER",
+            "ALTER TABLE run_outcomes ADD COLUMN tokens_out_total INTEGER",
+        ] {
+            db.execute(sql, [])?;
+        }
+        scorecard::backfill_turn_parts(db)?;
+    }
     Ok(())
 }
 
