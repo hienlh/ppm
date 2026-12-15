@@ -743,3 +743,13 @@ html, body {
 :root[data-console-host-frame] [data-window-kind="remote-desktop"] {
   z-index: 38 !important;
 }
+
+/* Find in chat (`chat-find.ts`): every match, and the one Enter moved to. */
+::highlight(ppm-chat-find) {
+  background-color: color-mix(in srgb, var(--warning) 35%, transparent);
+  color: inherit;
+}
+::highlight(ppm-chat-find-current) {
+  background-color: var(--warning);
+  color: #1a1a1a;
+}
