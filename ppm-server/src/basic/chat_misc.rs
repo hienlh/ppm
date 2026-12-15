@@ -214,14 +214,26 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
     }
     let home = s.home.clone();
     db(s, move |c| {
-        chat_project_path(c, &home, &name)?;
+        let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let c=&tx;
+        let path=chat_project_path(c, &home, &name)?;
+        let target=known(c,&home,&id)?.ok_or_else(||not_found("Session not found"))?;
+        if target.project_path!=path { return Err(bad("Session belongs to a different project")); }
         if !truthy(&body["accountId"]) {
             return Err(bad("accountId is required"));
         }
         let provider=if known(c,&home,&id)?.is_some_and(|k|k.codex){"codex"}else{"claude"};
         let account_id=body["accountId"].as_str().unwrap_or_default();
+        if let Some(expected)=body.get("expectedAccountId") {
+            let current=crate::accounts::session_status::read(c,&id,provider)?;
+            if &current["account"]["id"]!=expected { return Err(bad("The chat's account changed while approval waited")); }
+        }
         // A switch onto an account at its own usage cap is refused: the chat's next turn would only move it away again.
         if let Some(record)=crate::accounts::store::account(c,provider,account_id)? {
+            if record["reauthRequired"]==true { return Err(bad("That account needs to sign in again.")); }
+            if provider=="codex" && crate::accounts::codex_credit_hold::active(&record,chrono::Utc::now().timestamp()) {
+                return Err(bad("That account is held because its credits are depleted."));
+            }
             let caps=crate::accounts::usage_caps::block_for(c,provider,&record,chrono::Utc::now().timestamp_millis(),false);
             if let Some(b)=caps {
                 let label=crate::accounts::usage_caps::label_of(&record);
@@ -231,6 +243,7 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
             }
         }
         crate::accounts::bind(c,&id,provider,account_id)?;
+        tx.commit()?;
         Ok(crate::api::ok(json!({"accountId":body["accountId"]})))
     })
     .await
@@ -839,6 +852,32 @@ fn _keep(_: &dyn Read) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn account_switch_checks_scope_cap_and_atomic_expected_binding() {
+        let dir=tempfile::tempdir().unwrap();
+        let server=crate::test_server(dir.path());
+        let sid={
+            let db=server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0),('other',?2,1)",rusqlite::params![dir.path().join("demo").to_string_lossy(),dir.path().join("other").to_string_lossy()]).unwrap();
+            crate::chat::sessions::insert_session(&db,"demo","test",false).unwrap().0
+        };
+        for id in ["a","b","c"] { crate::accounts::seed_claude_account(&server,id,&format!("sk-ant-oat-test-{id}")); }
+        let call=|project:&str,body:Value|account(State(server.clone()),Path((project.to_owned(),sid.clone())),Bytes::from(body.to_string()));
+        assert!(call("other",json!({"accountId":"a"})).await.is_err());
+        call("demo",json!({"accountId":"a","expectedAccountId":null})).await.unwrap();
+        assert!(call("demo",json!({"accountId":"b","expectedAccountId":null})).await.is_err());
+        let (first,second)=tokio::join!(call("demo",json!({"accountId":"b","expectedAccountId":"a"})),call("demo",json!({"accountId":"c","expectedAccountId":"a"})));
+        assert_ne!(first.is_ok(),second.is_ok(),"exactly one concurrent compare-and-set wins");
+        crate::accounts::seed_claude_usage(&server,"a",0.1,0.95);
+        {
+            let db=server._db_anchor.lock().unwrap();
+            let mut a=crate::accounts::store::account(&db,"claude","a").unwrap().unwrap();a["usageCaps"]=json!({"weekly":95});
+            crate::accounts::store::update(&db,"claude",&a).unwrap();
+        }
+        assert!(call("demo",json!({"accountId":"a"})).await.unwrap_err().1.contains("95%"));
+        assert!(call("demo",json!({"accountId":"absent"})).await.is_err());
+    }
 
     #[test]
     fn voice_upload_receipt_roundtrips_and_enforces_path_ttl_skew_and_format() {

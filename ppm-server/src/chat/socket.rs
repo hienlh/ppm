@@ -1291,7 +1291,7 @@ impl Chats {
         let state=handle.state.lock().unwrap();
         let preview=handle.preview.lock().unwrap();
         let pending=&state["pendingApproval"];
-        json!({"phase":state["phase"],"model":preview.model,"updatedAt":if state["phase"]=="idle"{preview.ended.clone()}else{Some(jiff::Timestamp::now().to_string())},
+        json!({"phase":state["phase"],"model":preview.model,"accountStatus":state["accountStatus"],"turnStop":state["turnStop"],"queueCount":state["queue"].as_array().map_or(0,Vec::len),"updatedAt":if state["phase"]=="idle"{preview.ended.clone()}else{Some(jiff::Timestamp::now().to_string())},
                "lastAssistantText":preview.last,"waitingFor":if pending.is_null(){None}else if pending["tool"]=="AskUserQuestion"{Some("question")}else{Some("approval")}})
     }
     /// A Design chat's answer to `client_message_id`, matching TS `designAnswerReply`: returns `None`
@@ -5817,8 +5817,10 @@ impl Turn {
         }
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {
+            Some("status_update") => s["accountStatus"] = event.clone(),
             Some("turn_started") => {
-                plog!(Info, "chat", &self.id, "turn started turn={} message={}", event["turnId"].as_str().unwrap_or("?"), event["clientMessageId"].as_str().unwrap_or("-"));
+                plog!(Info, "chat", &self.id, "session={} turn started turn={} delivery={}", self.id, event["turnId"].as_str().unwrap_or("?"), event["clientMessageId"].as_str().unwrap_or("-"));
+                tokio::spawn(crate::accounts::session_status::resumed(self.server.clone(),self.id.clone(),chrono::Utc::now().timestamp_millis()));
                 self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned)
             }
             Some("phase_changed") => {
@@ -6041,6 +6043,7 @@ impl Turn {
         self.last_error=Some(message.clone());
         self.emit(json!({"type":"error","message":message}));
         self.record_provider_stop(&message,Some(subtype)).await?;
+        crate::accounts::session_status::waiting(&self.server,&self.project,&self.id,&message,subtype).await.map_err(|e|io::Error::other(e.1))?;
         self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
         Ok(())
     }
@@ -6296,11 +6299,26 @@ impl Turn {
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
             restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools,worktree:worktree_request.as_deref()}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
+        let status_id=self.id.clone();
+        let before=api::db(self.server.clone(),move|db|crate::accounts::session_status::read(db,&status_id,"claude")).await.map_err(|e|io::Error::other(e.1))?;
+        self.emit(json!({"type":"status_update","phase":"routing","message":"Checking account availability..."}));
         let mut account=match crate::accounts::session_login_for(self.server.clone(),self.id.clone(),"claude",Some(effective_model.as_str())).await{
             Ok(account)=>account,
             Err(e) if crate::accounts::usage_caps::is_refusal(&e)=>{let session=self.id.clone();return self.refuse_capped(e.1,session).await;}
             Err(e)=>return Err(io::Error::other(e.1)),
         };
+        if let Some((selected,_))=&account {
+            let old=&before["account"];
+            let block=if !old["capState"]["blocked"].is_null(){&old["capState"]["blocked"]}else if crate::accounts::usage_caps::is_fable_model(Some(&effective_model)){&old["capState"]["fableBlocked"]}else{&Value::Null};
+            if old["id"].as_str().is_some_and(|id|id!=selected) && !block.is_null() {
+                let selected=selected.clone();
+                let label=api::db(self.server.clone(),move|db|Ok(crate::accounts::store::account(db,"claude",&selected)?.map(|a|crate::accounts::usage_caps::label_of(&a)).unwrap_or(selected))).await.map_err(|e|io::Error::other(e.1))?;
+                let reason=if block["early"]==true{"is near"}else{"reached"};
+                let message=format!("{} {reason} its {}% cap; switched to {label}",old["label"].as_str().unwrap_or("The previous account"),block["cap"]);
+                log_info!("accounts","session={} {message}",self.id);
+                self.emit(json!({"type":"status_update","phase":"switching","message":message}));
+            }
+        }
         // A retry on another account honours its Fable cap too when this turn runs on Fable.
         let fable_turn=crate::accounts::usage_caps::is_fable_model(Some(effective_model.as_str()));
         if let Some((account_id,_))=account.as_ref().filter(|_|opened_run){
@@ -6437,6 +6455,10 @@ impl Turn {
         // carry on instead. Streamed text alone never commits anything.
         let mut progressed=false;
         let mut retries=0usize;
+        let max_account_retries=api::db(self.server.clone(),|db| {
+            Ok(crate::accounts::normalize_max_retry(crate::basic::settings_store::get(db,"account_max_retry")?).as_u64().unwrap_or(0))
+        }).await.map_err(|e|io::Error::other(e.1))?;
+        let mut account_switches=0u64;
         let mut auth_retries=0usize;
         // G20: the API refused an image the transcript replays. `strip_pass` is where the next attempt starts in
         // `image_strip::PASSES` (kept across attempts, as TS keeps `stripPass`); `strip_pending` says the retry that is
@@ -7067,13 +7089,15 @@ impl Turn {
                             use crate::accounts::retry::{self,Failure};
                             // Another account takes the turn at once: the same message is sent again on it.
                             macro_rules! switch_to {($exclude:expr,$reason:expr)=>{
-                                if let Some((next,token,event))=retry::switch(self.server.clone(),self.id.clone(),$exclude,id.clone(),$reason,fable_turn).await.map_err(|e|io::Error::other(e.1))?{
+                                if !retry::can_switch(max_account_retries,account_switches) { false }
+                                else if let Some((next,token,event))=retry::switch(self.server.clone(),self.id.clone(),$exclude,id.clone(),$reason,fable_turn).await.map_err(|e|io::Error::other(e.1))?{
+                                    account_switches+=1;
                                     login.token=Some(token.clone());account=Some((next,token));
                                     self.emit(event);retry_at=Some(tokio::time::Instant::now());true
                                 }else{false}
                             }}
                             if let Some(failure)=retry::classify(&f){ 'rejection: {
-                                let message=match failure{
+                                let mut message=match failure{
                                     Failure::Auth=>{
                                         // First the account's own token is renewed; then the turn moves to another account.
                                         if auth_retries==0{
@@ -7113,6 +7137,9 @@ impl Turn {
                                         else{"All accounts are rate limited right now. Add another account in Settings → Accounts, or wait for the limit to reset."}.to_owned()
                                     }
                                 };
+                                if !matches!(failure,Failure::Overloaded) && !retry::can_switch(max_account_retries,account_switches) {
+                                    message=format!("Stopped after {account_switches} account switches, the configured retry limit. Change Max Retry in Settings → Accounts or choose an account for the next message.");
+                                }
                                 self.last_error=Some(message.clone());self.emit(json!({"type":"error","message":message}));
                                 if matches!(failure, Failure::Overloaded) && f["type"]=="assistant" { turn_ended_in_error=true; continue 'frames; }
                                 let mut done=json!({"type":"done","sessionId":self.id});
@@ -7222,6 +7249,7 @@ impl Turn {
                                     self.last_error=Some(message.clone());
                                     self.emit(json!({"type":"error","message":message}));
                                     self.record_provider_stop(&message,Some(subtype)).await?;
+                                    crate::accounts::session_status::waiting(&self.server,&self.project,&self.id,&message,subtype).await.map_err(|e|io::Error::other(e.1))?;
                                     conn.cancel().await?;
                                     {
                                         let mut p=self.preview.lock().unwrap();
@@ -7869,7 +7897,7 @@ impl Turn {
                         let ended_in_error=std::mem::take(&mut turn_ended_in_error);
                         let queue_interrupt=std::mem::take(&mut interrupted_for_queue) && f["subtype"]=="error_during_execution";
                         // A turn the account served resets its refusal count, as the reference's onSuccess does.
-                        if f["subtype"]=="success" {if let Some((id,_))=&account{self.server.account_retries.reset(id);}}
+                        if f["subtype"]=="success" {account_switches=0;if let Some((id,_))=&account{self.server.account_retries.reset(id);}}
 
                         let id=self.id.clone();let user=std::mem::take(&mut active_content);
                         let recorded_turn=turn.clone();let answer=std::mem::take(&mut answer);let tools=std::mem::take(&mut tools);
@@ -8234,6 +8262,11 @@ async fn run(
                     None=>e.to_string(),
                 };
                 turn.last_error=Some(shown.clone());
+                if crate::claude_host::is_startup_timeout(&e) {
+                    turn.pause_queue();
+                    let _=turn.record_provider_stop(&shown,Some("error_startup_timeout")).await;
+                    let _=crate::accounts::session_status::waiting(&turn.server,&turn.project,&turn.id,&shown,"error_startup_timeout").await;
+                }
                 turn.emit(json!({"type":"error","message":shown}));
                 let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
                 turn.claude_done(done);

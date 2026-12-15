@@ -37,6 +37,31 @@ use tokio::sync::watch;
 /// How much of a frame the in-process pipes hold before a writer waits.
 const PIPE_BYTES: usize = 1 << 20;
 
+#[derive(Debug)]
+struct StartupTimeout(String);
+impl std::fmt::Display for StartupTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+impl std::error::Error for StartupTimeout {}
+pub(crate) fn is_startup_timeout(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause|cause.is::<StartupTimeout>())
+}
+fn open_error(error: HostError) -> io::Error {
+    match error {
+        HostError::Op{code,message} if code=="startup_timeout" => io::Error::new(io::ErrorKind::TimedOut,StartupTimeout(message)),
+        error => io::Error::other(format!("Claude is unavailable: {error}")),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn startup_timeout_is_typed_independently_of_its_message() {
+    let error=open_error(HostError::Op{code:"startup_timeout".into(),message:"different wording".into()});
+    assert!(is_startup_timeout(&error));
+    assert_eq!(error.kind(),io::ErrorKind::TimedOut);
+    assert!(!is_startup_timeout(&open_error(HostError::Unavailable("startup_timeout".into()))));
+}
+
 /// A closed CLI's grace before the host SIGKILLs its group, counted from `query.close`: the SDK's own schedule, which
 /// is all TS gives a closed CLI. `close()` ends the CLI's input, SIGTERMs it 2 s later and SIGKILLs it 5 s after
 /// that (`sdk.mjs`, `jXe=2000`), so the group is never killed before the SDK has given up on the CLI itself.
@@ -382,7 +407,7 @@ pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, Dupl
         Ok(v) => v,
         Err(e) => {
             host.forget_query(&q);
-            return Err(io::Error::other(format!("Claude is unavailable: {e}")));
+            return Err(open_error(e));
         }
     };
     let pid = opened["pid"].as_u64().and_then(|p| u32::try_from(p).ok());

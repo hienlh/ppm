@@ -87,7 +87,7 @@ function SettingsContent() {
           }}
         />
         <p className="text-[10px] text-text-subtle">
-          How many accounts to try on failure. 0 = try all available accounts.
+          Account switches after a provider failure. 0 = try all eligible accounts. PPM cap checks before a request do not count.
         </p>
       </div>
 

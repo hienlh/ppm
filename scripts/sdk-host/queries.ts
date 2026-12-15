@@ -230,6 +230,7 @@ export class Queries {
     private log: (line: string) => void,
     private home: string,
     private loadSdk: () => Promise<any>,
+    private spawnTimeoutMs = 60_000,
   ) {}
 
   get size(): number {
@@ -338,8 +339,24 @@ export class Queries {
 
     void this.pump(entry);
     // The CLI is spawned while `query()` starts its transport, or not at all (a missing executable).
-    const child = await Promise.race([spawnedOnce, entry.exited.then(() => ({ pid: entry.pid }))]);
-    return { pid: child.pid, startTime: child.pid ? startTime(child.pid) : null };
+    // Rust cannot enter its timed initialization handshake until this op answers.
+    // In particular, a missing Windows onProcessSpawned callback used to leave
+    // the actor in Initializing with every later delivery stuck in its inbox.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new QueryError("startup_timeout",
+          "Claude did not report a process start. The queued messages are waiting; retry this turn or choose another account.")), this.spawnTimeoutMs);
+      });
+      const child = await Promise.race([spawnedOnce, entry.exited.then(() => ({ pid: entry.pid })), deadline]);
+      return { pid: child.pid, startTime: child.pid ? startTime(child.pid) : null };
+    } catch (error) {
+      try { await this.closeQuery({ q }); }
+      catch { this.log(`query ${q} startup cleanup failed`); }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async pump(entry: Open): Promise<void> {

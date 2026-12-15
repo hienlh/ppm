@@ -1,5 +1,19 @@
 [
   {
+    "name": "chat_account_status",
+    "title": "Read a chat's account and hold reason",
+    "description": "Read only operational metadata: serving account, its PPM caps, the saved turn stop, live phase and queued-message count. Does not read chat messages or credentials. No approval needed.",
+    "inputSchema": {"type":"object","properties":{"project":{"type":"string"},"sessionId":{"type":"string"}},"required":["project","sessionId"],"additionalProperties":false},
+    "annotations": {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
+  },
+  {
+    "name": "chat_switch_account",
+    "title": "Choose a chat's account for its next message",
+    "description": "Switch a Claude or Codex chat to an eligible managed account for its next message. Always asks on a user card, including Full mode. Refuses if the binding changed while the card waited. Does not stop, resend or resume a turn. Use chat_account_status to inspect the hold first.",
+    "inputSchema": {"type":"object","properties":{"project":{"type":"string"},"sessionId":{"type":"string"},"accountId":{"type":"string"}},"required":["project","sessionId","accountId"],"additionalProperties":false},
+    "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
+  },
+  {
     "name": "chat_stop",
     "title": "Stop a chat's running turn",
     "description": "Stop the turn a project's chat is running, as PPM's Stop button does. What it already wrote stays; work in progress, and its background agents and shells, stop. Always asks the user first. Refused, before asking, when the chat is not running. Stops only the turn the card showed: if that turn ends while the card waits, nothing is stopped. The Assistant's own chats are not a target.",

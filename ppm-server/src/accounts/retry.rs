@@ -15,6 +15,20 @@ static SERVER_ERROR: LazyLock<Regex> =
 static AUTH_ERROR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)api error:\s*401\b").unwrap());
 
+/// Zero keeps the Settings contract: try every eligible alternative. A positive
+/// value limits switches after a provider refusal, never pre-request cap routing.
+pub(crate) fn can_switch(max_retry: u64, switches: u64) -> bool {
+    max_retry == 0 || switches < max_retry
+}
+
+#[cfg(test)]
+#[test]
+fn account_retry_budget_matches_settings() {
+    assert!(can_switch(0, 100));
+    assert!(can_switch(3, 2));
+    assert!(!can_switch(3, 3));
+}
+
 pub(crate) enum Failure {
     Auth,
     Transient,

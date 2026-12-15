@@ -134,7 +134,7 @@ fn ai_pointer(db: &Connection, pointer: &str) -> Value {
 
 pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
     let mut out = vec![
-        Base::direct("accounts.max_retry", CATEGORY, "Accounts → Claude → Max retries on another account (0 = none)", Spec::Int { min: 0, max: 20, unit: Some("retries") })
+        Base::direct("accounts.max_retry", CATEGORY, "Accounts → Claude → Max retries on another account after a provider failure (0 = all eligible accounts; pre-request caps do not count)", Spec::Int { min: 0, max: 20, unit: Some("retries") })
             .with(|db| crate::accounts::normalize_max_retry(stored(db, "account_max_retry")), |_, v| put("/api/accounts/settings", json!({"maxRetry": v}))),
         Base::direct("accounts.cooldown_enabled", CATEGORY, "Accounts → Claude → Park an account that hit its limit until it resets", Spec::Boolean)
             .with(|db| json!(stored(db, "account_cooldown_enabled") == Some(json!(true))), |_, v| put("/api/accounts/settings", json!({"cooldownEnabled": v}))),

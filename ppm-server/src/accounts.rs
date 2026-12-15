@@ -21,6 +21,7 @@ pub(crate) mod usage_caps;
 pub(crate) mod oauth;
 pub(crate) mod store;
 pub(crate) mod retry;
+pub(crate) mod session_status;
 
 fn valid_strategy(value: &Value) -> bool {
     matches!(

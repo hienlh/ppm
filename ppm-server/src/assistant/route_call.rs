@@ -41,7 +41,7 @@ fn query_key(s: &str) -> bool {
 }
 
 /// What may follow one chat session's id: its pin, tag and read marks, and the review of its file changes.
-const CHAT_SESSION_MARKS: [&str; 5] = ["pin", "tag", "read", "unread", "file-changes"];
+const CHAT_SESSION_MARKS: [&str; 6] = ["pin", "tag", "read", "unread", "file-changes", "account"];
 const FILE_CHANGES_ROUTES: [&str; 5] = ["answer", "undo", "revert-turn", "diff", "turns"];
 const CHAT_SESSION_LITERALS: [&str; 3] = ["running", "unread", "bulk-tag"];
 
