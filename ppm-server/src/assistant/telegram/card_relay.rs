@@ -676,6 +676,12 @@ impl Relay {
             let key = json!({"text": b.text, "callback_data": codes.mint(chat, &group, Action::Card(press))});
             if b.op == Op::Choose { choices.push(json!([key])) } else { others.push(key) }
         }
+        // Reading a report decides nothing: reuse the report read route, never the decision OK route.
+        if card["status"] == "open" && matches!(card["kind"].as_str(), Some("done" | "failed")) {
+            others.push(json!({"text":"OK (read)","callback_data":codes.mint(chat, &group, Action::Report {
+                project: card["projectName"].as_str().map(str::to_owned), page: 0, dismiss: Some(id.to_owned()),
+            })}));
+        }
         // One choice per row, so a long label is read whole; any other buttons share a row.
         let mut rows = choices;
         if !others.is_empty() {
@@ -1758,6 +1764,23 @@ mod tests {
 
     fn decision(id: &str) -> Value {
         json!({"id":id,"kind":"needs_decision","projectName":"ppm","title":"Ship it?","body":"ready","payload":{},"status":"open","okOffered":true,"answer":null})
+    }
+
+    #[tokio::test]
+    async fn report_read_button_is_chat_bound_and_uses_report_route_not_decision_ok() {
+        for kind in ["done", "failed"] {
+            let r = rig(vec!["5"], Detail::Full);
+            let mut card = decision("read-report");
+            card["kind"] = json!(kind);
+            r.relay.send(&[card], None);
+            r.relay.queue.when_idle().await;
+            let sent = r.fake.sent("sendMessage");
+            let button = &sent[0]["reply_markup"]["inline_keyboard"][0][0];
+            assert_eq!(button["text"], "OK (read)");
+            let code = button["callback_data"].as_str().unwrap();
+            assert!(matches!(r.codes.peek(Some(code), "5"), super::super::buttons::Take::Ok { action: Action::Report { dismiss: Some(id), .. }, .. } if id == "read-report"));
+            assert!(matches!(r.codes.peek(Some(code), "6"), super::super::buttons::Take::No));
+        }
     }
 
     #[tokio::test]

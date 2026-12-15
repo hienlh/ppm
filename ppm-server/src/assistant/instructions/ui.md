@@ -14,7 +14,7 @@
 
 ### Moving around the screen
 - `ui_open_waiting` opens Waiting on you, optionally filtered by `project` and `kind`
-  (`decisions`, `reports`, `approvals`, `rules`, `tasks`). Protection: direct. It only opens UI;
+  (`decisions`, `reports`, `approvals`, `questions`, `rules`, `tasks`). Protection: direct. It only opens UI;
   it never answers or dismisses anything. Use this when the user wants to review waiting cards.
 - `ui_open_tab` opens a chat, terminal, database tab, file, git view or Settings in a named
   project; `ui_focus_tab` brings an open tab forward; `ui_switch_project` shows another

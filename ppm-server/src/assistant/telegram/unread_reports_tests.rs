@@ -14,6 +14,7 @@ async fn reports_filter_page_dismiss_and_links_through_fake_telegram() {
     let first = r.fake.sent("sendMessage").last().unwrap().clone();
     assert!(first["text"].as_str().unwrap().contains("9 reports"));
     let rows = first["reply_markup"]["inline_keyboard"].as_array().unwrap();
+    assert!(rows[0][0]["text"].as_str().unwrap().starts_with("OK (read)"));
     let link = rows[0][1]["url"].as_str().unwrap();
     let url = url::Url::parse(link).unwrap();
     assert_eq!(url.path(), "/waiting");

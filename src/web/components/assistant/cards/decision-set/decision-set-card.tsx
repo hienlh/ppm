@@ -4,7 +4,7 @@
  * the answers as the chat's question form draws them — a numbered tile per choice (or one OK), and
  * "Other" for the user's own words and pictures.
  */
-import { useMemo, type KeyboardEvent, type RefObject } from "react";
+import { useMemo, type KeyboardEvent, type RefObject, type ReactNode } from "react";
 import { BellRing, ExternalLink, Lock, TriangleAlert, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { QuestionOptionTile, type QuestionTone } from "@/components/chat/question-form-parts";
@@ -63,12 +63,12 @@ function Head({ card, onOpenChat, onDismiss, busy }: { card: AssistantCard; onOp
       <span className="flex-1" />
       <time className="shrink-0 text-[11px] tabular-nums text-text-subtle">{cardTime(card.createdAt)}</time>
       {onOpenChat && (
-        <button type="button" className={SET_BUTTON.ghost} onClick={onOpenChat} disabled={!card.sessionId} title="Open manager chat">
+        <button type="button" className={cn(SET_BUTTON.ghost, "@max-[26rem]/set:h-6 max-md:h-[22px]")} onClick={onOpenChat} disabled={!card.sessionId} title="Open manager chat">
           <ExternalLink /><span className="@max-[26rem]/set:hidden">Open chat</span>
         </button>
       )}
       {onDismiss && (
-        <button type="button" className={SET_BUTTON.ghost} onClick={onDismiss} disabled={busy} title="Dismiss this card">
+        <button type="button" className={cn(SET_BUTTON.ghost, "@max-[26rem]/set:h-6 max-md:h-[22px]")} onClick={onDismiss} disabled={busy} title="Dismiss this card">
           <X /><span className="@max-[26rem]/set:hidden">Dismiss</span>
         </button>
       )}
@@ -77,9 +77,11 @@ function Head({ card, onOpenChat, onDismiss, busy }: { card: AssistantCard; onOp
 }
 
 export function DecisionSetCard({
-  card, answer, onAnswer, focusedRow, setFocusedRow, replyRef, onReplyKeyDown, onOpenChat, onDismiss, busy, notice, confirm, onConfirm, onCancelConfirm, onSendNow,
+  card, answer, onAnswer, focusedRow, setFocusedRow, replyRef, onReplyKeyDown, onOpenChat, onDismiss, busy, notice, confirm, onConfirm, onCancelConfirm, onSendNow, pinned = false, footer,
 }: {
   card: AssistantCard;
+  pinned?: boolean;
+  footer?: ReactNode;
   answer: DecisionAnswer | undefined;
   onAnswer: (answer: DecisionAnswer | null) => void;
   focusedRow: number;
@@ -106,7 +108,8 @@ export function DecisionSetCard({
   const asAnswer = (next: ReplyValue): DecisionAnswer | null =>
     next.text.length || next.images.length ? { kind: "reply", text: next.text, images: next.images, ...(next.voice ? { voice: next.voice } : {}) } : null;
   return (
-    <div className="space-y-2.5" data-decision-card={card.id} data-assistant-card={card.kind} data-card-status={card.status}>
+    <div className={pinned ? "@container/set flex h-full min-h-0 flex-col gap-2.5 p-3 md:p-4" : "space-y-2.5"} data-decision-card={card.id} data-assistant-card={card.kind} data-card-status={card.status}>
+      <div className={pinned ? "min-h-0 flex-1 space-y-2.5 overflow-y-auto" : "contents"}>
       <Head card={card} onOpenChat={onOpenChat} onDismiss={onDismiss} busy={busy} />
       {card.provenance && <p className="-mt-1 text-[11px] italic text-text-subtle" data-card-provenance="">{card.provenance}</p>}
       <h4 className="break-words text-[15px] font-semibold leading-snug text-text-primary" data-card-title="">{card.title}</h4>
@@ -124,6 +127,8 @@ export function DecisionSetCard({
       {/* Why a card that was answered waits again (the answer never reached the manager chat). */}
       {card.answer?.note && <p className="rounded-md bg-error/10 px-2.5 py-1.5 text-xs text-error-ink" data-card-notice="">{card.answer.note}</p>}
 
+      </div>
+      <div className={pinned ? "max-h-[65%] shrink-0 space-y-2.5 overflow-y-auto" : "contents"} data-pinned-actions={pinned || undefined}>
       <p className="pt-1 text-[11px] font-semibold uppercase tracking-wide text-text-subtle">
         {tiles.length > 1 ? "Choose one" : "Your answer"}
       </p>
@@ -189,6 +194,8 @@ export function DecisionSetCard({
         </div>
       )}
       {notice && <p className="text-xs text-error-ink" role="alert" data-decision-notice="">{notice}</p>}
+      </div>
+      {footer && <div className="shrink-0">{footer}</div>}
     </div>
   );
 }

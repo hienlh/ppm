@@ -106,12 +106,12 @@ describe("AssistantWaitingChip", () => {
     }
   });
 
-  it("renders zero decisions, grey reports and an English explanation", async () => {
+  it("hides zero decisions, shows grey reports and an English explanation", async () => {
     const view = await mount(<WaitingCounts decisions={0} reports={31} />);
     try {
-      expect(view.container.textContent).toBe("0·31");
-      expect(view.container.querySelector("[data-waiting-decisions]")?.className).toContain("text-primary");
-      expect(view.container.querySelector("[data-waiting-reports]")?.className).toContain("text-text-secondary");
+      expect(view.container.textContent).toBe("31");
+      expect(view.container.querySelector("[data-waiting-decisions]")).toBeNull();
+      expect(view.container.querySelector("[data-waiting-reports]")?.parentElement?.className).toContain("text-text-secondary");
       expect(view.container.querySelector("[title]")?.getAttribute("title")).toBe(waitingCountLabel(0, 31));
     } finally { await view.unmount(); }
   });

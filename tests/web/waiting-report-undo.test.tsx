@@ -15,7 +15,7 @@ test("report Undo is offered only for a successful dismissal, not a stale refusa
     installGlobal("fetch", async () => new Response(JSON.stringify(success ? { ok: true, data: { card: dismissed } } : { ok: false, error: "already_answered", card: dismissed }), { status: success ? 200 : 409, headers: { "Content-Type": "application/json" } }));
     const view = await mount(<CardWindowContext.Provider value={{ reply: null, onReportDismissed: () => undoOffers++ }}><OutcomeCard card={card} onCard={() => {}} /></CardWindowContext.Provider>);
     try {
-      await act(async () => { view.container.querySelector("button")!.click(); await new Promise(resolve => setTimeout(resolve, 10)); });
+      await act(async () => { Array.from(view.container.querySelectorAll("button")).find(button => button.textContent === "OK (read)")!.click(); await new Promise(resolve => setTimeout(resolve, 10)); });
       expect(undoOffers).toBe(success ? 1 : 0);
     } finally { await view.unmount(); }
   }

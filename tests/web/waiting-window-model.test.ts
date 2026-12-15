@@ -23,11 +23,16 @@ describe("Waiting window source and filters", () => {
       }
     }
     expect(waitingView(cards, null, "tasks").map(c => c.id)).toEqual(["8"]);
-    expect(waitingView(cards, null, null).map(c => c.id)).toEqual(["5", "2", "3", "4", "8", "1", "6"]);
+    expect(waitingView(cards, null, null).map(c => c.id)).toEqual(["5", "1", "2", "3", "4", "6", "8"]);
   });
   it("deep links preserve project names and validate kind", () => {
     expect(waitingLink("/waiting", "?project=A+%26+B&kind=reports&card=abc")).toEqual({ project: "A & B", kind: "reports", card: "abc" });
     expect(waitingLink("/waiting", "?kind=unknown")?.kind).toBeNull();
     expect(waitingLink("/waiting/other", "")).toBeNull();
   });
+});
+
+// New arrivals must not bump older non-urgent work just because they are decisions.
+it("urgent first, then oldest regardless of report or decision kind", () => {
+  expect(waitingView([card("4", "urgent", "alpha"), card("2", "done", "alpha"), card("3", "needs_decision", "alpha"), card("1", "urgent", "alpha")], null, null).map(c => c.id)).toEqual(["1", "4", "2", "3"]);
 });

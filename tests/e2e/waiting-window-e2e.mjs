@@ -77,14 +77,16 @@ const waitFor = async (what, fn, ms=45000) => {
 };
 browser = await chromium.launch({executablePath:need('CHROME'),headless:true});
 const errors=[];
-for (const [name,width,height] of [['desktop',1440,900],['phone',390,844]]) {
+for (const theme of ['dark','light']) for (const [device,width,height] of [['desktop',1440,900],['phone',390,844]]) {
+ const name=device+'-'+theme;
+ await call('PUT','/api/settings/theme',{style:'aurora',mode:theme});
  seed();
  const ctx=await browser.newContext({viewport:{width,height},serviceWorkers:'block'});
- await ctx.addInitScript(t=>{
+ await ctx.addInitScript(({t,theme})=>{
   localStorage.setItem('ppm-auth-token',t);
-  localStorage.setItem('ppm-settings',JSON.stringify({themeStyle:'aurora',themeMode:'dark'}));
+  localStorage.setItem('ppm-settings',JSON.stringify({themeStyle:'aurora',themeMode:theme}));
   localStorage.setItem('ppm-onboarding-v1',JSON.stringify({version:1,status:'dismissed',completed:[],skipped:[]}));
- },token);
+ },{t:token,theme});
  const pg=await ctx.newPage(); pg.on('pageerror',e=>errors.push(String(e)));
  await pg.goto(base+'/waiting');
  const win=pg.locator('[data-waiting-window]:visible');
@@ -92,7 +94,7 @@ for (const [name,width,height] of [['desktop',1440,900],['phone',390,844]]) {
  const windowBox=await win.boundingBox();
  assert.ok(windowBox.x>=0 && windowBox.x+windowBox.width<=width,'Waiting stays inside the viewport');
  await waitFor('four list items',async()=>await win.locator('[data-waiting-item]').count()===4);
- await waitFor('dark theme',async()=>await pg.locator('html').evaluate(e=>e.classList.contains('dark')));
+ await waitFor('requested theme',async()=>await pg.locator('html').evaluate((e,t)=>e.classList.contains('dark')===(t==='dark'),theme));
  // This minimal scratch install has no extension host; dismiss its unrelated startup toast.
  await pg.waitForTimeout(1500);
  for(const close of await pg.locator('[data-sonner-toast] [data-close-button]').all()) await close.click();
@@ -108,39 +110,76 @@ for (const [name,width,height] of [['desktop',1440,900],['phone',390,844]]) {
  await project.click();
  await win.locator(`[data-waiting-item="${ids[0]}"]`).click();
  const detail=win.locator('[data-waiting-detail]');
- await detail.getByRole('button',{name:'Merge now',exact:true}).waitFor();
- const primary=detail.getByRole('button',{name:'Merge now',exact:true});
+ await detail.locator('[data-question-option="0"]').waitFor();
+ const primary=detail.getByRole('button',{name:'Send answer',exact:true});
  const primaryBox=await primary.boundingBox();
  assert.equal(primaryBox.height,width<768?26:28);
- if(width<768) {
-  assert.ok(primaryBox.y>height/2 && primaryBox.y+primaryBox.height<=height,'phone actions stay in the visible thumb zone');
-  await detail.getByRole('button',{name:'Write an answer',exact:true}).click();
-  await detail.getByRole('textbox').waitFor();
-  await detail.getByRole('button',{name:'Write an answer',exact:true}).click();
- }
+ if(width<768) assert.equal(await detail.getByTitle('Open manager chat').evaluate(e=>e.getBoundingClientRect().height),22);
+ assert.ok(await detail.locator('[data-question-other]').count(),'existing Other composer is present');
+ if(width<768) assert.ok(primaryBox.y>height/2 && primaryBox.y+primaryBox.height<=height,'phone footer stays in the thumb zone');
  await pg.screenshot({path:join(out,name+'-card.png')});
  const chosen=pg.waitForResponse(r=>r.url().includes('/choose')&&r.request().method()==='POST');
- await detail.getByRole('button',{name:'Merge now',exact:true}).click();
+ await detail.locator('[data-question-option="0"]').click();
+ await primary.click();
  assert.equal((await chosen).status(),200);
  await waitFor('answer advances',async()=>await win.locator('[data-waiting-detail]').getAttribute('data-waiting-detail')===ids[1]);
  if(width<768) await win.getByRole('button',{name:'Back',exact:true}).click();
  await win.getByRole('navigation',{name:'Kind filters'}).getByRole('button',{name:/^Unread reports/}).click();
  assert.equal(await win.locator('[data-waiting-item]').count(),2);
  await win.locator(`[data-waiting-item="${ids[2]}"]`).click();
- await detail.getByRole('button',{name:'Dismiss',exact:true}).click();
+ await pg.screenshot({path:join(out,name+'-report.png')});
+ await detail.getByRole('button',{name:'OK (read)',exact:true}).click();
  await waitFor('one report remains',async()=>await win.locator('[data-waiting-item]').count()===1);
  await pg.getByRole('button',{name:'Undo',exact:true}).last().click();
  await waitFor('single Undo restores report',async()=>await win.locator('[data-waiting-item]').count()===2);
+ if(width<768) await win.getByRole('button',{name:'Back',exact:true}).click();
+ await win.locator(`[data-waiting-item="${ids[2]}"]`).click();
+ await detail.getByRole('button',{name:'Reply',exact:true}).click();
+ await detail.getByRole('textbox').fill('  Please check the preview again.  ');
+ await pg.screenshot({path:join(out,name+'-report-reply.png')});
+ const replied=pg.waitForResponse(r=>r.url().includes('/reply')&&r.request().method()==='POST');
+ await detail.getByRole('button',{name:'Send reply',exact:true}).click();
+ const response=await replied;
+ assert.equal(response.status(),200);
+ assert.equal(response.request().postDataJSON().text,'  Please check the preview again.  ');
+ await waitFor('reply reads report',async()=>await win.locator('[data-waiting-item]').count()===1);
  if(width<768) await win.getByRole('button',{name:'Back',exact:true}).click();
  await win.getByRole('button',{name:'Dismiss all reports',exact:true}).click();
  await waitFor('empty reports',async()=>await win.locator('[data-waiting-item]').count()===0);
  await pg.screenshot({path:join(out,name+'-empty.png')});
  await pg.getByRole('button',{name:'Undo',exact:true}).last().click();
- await waitFor('bulk Undo restores reports',async()=>await win.locator('[data-waiting-item]').count()===2);
+ await waitFor('bulk Undo restores reports',async()=>await win.locator('[data-waiting-item]').count()===1);
+ // Full set for visual comparison with the approved seven-row design.
+ seed();
+ for (const [i,kind,title] of [[5,'urgent','Review the release before handoff'],[6,'question','Which preview should we use?'],[7,'rules_change','Keep release notes concise?']]) {
+   sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at) VALUES('visual-${i}','${kind}','${esc(alpha)}','${manager}','${title}','Fictional review content.','{}','open',${Date.now()-i*3600000},${Date.now()})`);
+ }
+ sql(`UPDATE assistant_cards SET kind='approval' WHERE id='${ids[1]}'`);
+ await pg.goto(base+'/waiting');
+ await waitFor('seven visual rows',async()=>await pg.locator('[data-waiting-window]:visible [data-waiting-item]').count()===7);
+ await pg.waitForTimeout(1500);
+ for(const close of await pg.locator('[data-sonner-toast] [data-close-button]').all()) await close.click();
+ await pg.waitForTimeout(400);
+ await pg.locator('[data-waiting-window]:visible').screenshot({path:join(out,name+'-compact-inbox.png')});
+ await pg.goto(base+'/project/alpha/assistant');
+ const miu=pg.locator('[data-assistant-body]:visible').first();
+ await miu.waitFor({timeout:45000});
+ const launcher=miu.locator('[data-waiting-chip]:visible');
+ await launcher.waitFor({timeout:45000});
+ assert.equal(await miu.locator('[data-decision-card], [data-assistant-card][data-card-status="open"]').count(),0,'Miu has no embedded waiting cards');
+ assert.equal(await launcher.evaluate(e=>getComputedStyle(e).whiteSpace),'nowrap');
+ assert.equal(await launcher.evaluate(e=>e.getBoundingClientRect().height),width<768?26:28);
+ assert.equal(await miu.locator('[data-context-divider]').count(),0,'Miu hides context usage');
+ await pg.waitForTimeout(1500);
+ for(const close of await pg.locator('[data-sonner-toast] [data-close-button]').all()) await close.click();
+ await pg.waitForTimeout(400);
+ await pg.screenshot({path:join(out,name+'-miu.png')});
+ await launcher.click();
+ await pg.locator('[data-waiting-window]:visible').waitFor();
  await ctx.close();
 }
 assert.deepEqual(errors,[]);
-console.log('PASS waiting-window: desktop + phone, filter, answer/advance, single/bulk dismiss/undo, empty');
+console.log('PASS waiting-window: desktop + phone dark/light, filter, shared decision UI, answer/advance, report read/undo/reply verbatim, bulk read/undo, empty');
 } finally {
  if (browser) await browser.close();
  try { server.kill(); } catch {}

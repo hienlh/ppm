@@ -185,7 +185,7 @@ export function CardShell({ card, look, children, actions, secondary, error, met
   const waiting = card.status === "open" && look.tone === "need";
   const sticky = useContext(CardStickyActionsContext);
   const windowCard = useCardWindow();
-  if (windowCard) return <CardWindowShell card={card} actions={actions} secondary={secondary} error={error}>
+  if (windowCard) return <CardWindowShell card={card} look={look} actions={actions} secondary={secondary} error={error}>
     {children}
     {card.wakeStatus === "exhausted" && <p className="text-xs text-text-secondary">The Assistant could not receive this report after three attempts.</p>}
   </CardWindowShell>;

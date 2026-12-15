@@ -1451,13 +1451,13 @@ impl Inbound {
         if let Action::Report { project, page, dismiss } = &action {
             if let Some(card) = dismiss {
                 if self.deps.backend.dismiss_report(card).await.is_err() {
-                    let _ = client.answer_callback_query(id, Some("Report changed or could not be dismissed. Refresh with /reports.")).await;
+                    let _ = client.answer_callback_query(id, Some("Report changed or could not be marked read. Refresh with /reports.")).await;
                     return;
                 }
             }
             self.drop_group(&group);
             if let Some(message_id) = cq["message"]["message_id"].as_i64() { self.remove_buttons(chat, message_id); }
-            let _ = client.answer_callback_query(id, Some(if dismiss.is_some() { "Report dismissed" } else { "Reports" })).await;
+            let _ = client.answer_callback_query(id, Some(if dismiss.is_some() { "Report marked read" } else { "Reports" })).await;
             self.show_reports(chat, project.as_deref(), *page);
             return;
         }
