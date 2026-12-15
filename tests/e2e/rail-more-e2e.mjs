@@ -99,11 +99,31 @@ await page.getByText("Customize rail…", { exact: true }).click();
 await settle();
 const journalRow = page.locator('[data-customize-item="journal"]');
 check("Customize lists the hidden item as Hidden", (await journalRow.locator('[aria-checked="true"]').textContent()) === "Hidden");
+check("Customize says hidden items' alerts are not shown", await page.locator("[data-customize-hidden-note]").count() === 1);
 await page.screenshot({ path: `${shots}/43-customize-1440x900.png` });
 await page.getByRole("button", { name: "Reset to default" }).click();
 await settle(400);
 check("Reset puts Journal back in More", (await journalRow.locator('[aria-checked="true"]').textContent()) === "More");
 await page.getByRole("button", { name: "Done" }).click();
+await settle();
+
+// 4b. Hiding the open section keeps its button until it is closed (review n2).
+await page.locator('[data-rail-item="history"]').click({ button: "right" });
+await settle(300);
+await page.locator('[data-rail-menu="hide"]').click();
+await settle();
+check("the open section stays on the rail after Hide", (await railIds()).includes("history"));
+await page.locator('[data-rail-item="history"]').click(); // closes the sidebar
+await settle();
+check("closed, the hidden section leaves the rail", !(await railIds()).includes("history"));
+await page.locator('[data-rail-item="more"]').click({ button: "right" }); // More's right-click opens Customize
+await settle();
+await page.getByRole("button", { name: "Reset to default" }).click();
+await settle(300);
+await page.getByRole("button", { name: "Done" }).click();
+await settle();
+check("Reset brings the section back", (await railIds()).includes("history"));
+await page.locator('[data-rail-item="history"]').click(); // open the sidebar again
 await settle();
 
 // 5. A short window: the bottom panels go into More; Git and Ports stay.

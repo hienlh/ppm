@@ -62,6 +62,9 @@ export function RailCustomizeDialog({ items, onClose }: { items: RailItem[]; onC
           <DialogDescription>
             Pinned items stay one click away. The rest wait in More; hidden ones show only here. Notifications and Settings always stay.
           </DialogDescription>
+          <p data-customize-hidden-note="" className="text-xs text-text-subtle">
+            A hidden item&apos;s alerts (counts, red dots) are not shown on the rail or on More.
+          </p>
         </DialogHeader>
         <div className="max-h-[60vh] space-y-4 overflow-y-auto pr-1">
           {group("Panels", items.filter((i) => i.group === "panel"))}

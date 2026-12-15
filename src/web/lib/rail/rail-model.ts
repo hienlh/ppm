@@ -77,13 +77,17 @@ export function sanitizeRailPlacements(value: unknown): RailPlacements | null {
   return out;
 }
 
-/** Sort the available items into their three places, keeping their order. */
-export function splitRail<T extends RailEntry>(entries: readonly T[], placements: RailPlacements) {
+/**
+ * Sort the available items into their three places, keeping their order. An id in `keep` (the open
+ * section) stays on the rail whatever its placement says: hidden or moved while open, its button
+ * would vanish and leave the section with nothing on the rail to close it. It goes once closed.
+ */
+export function splitRail<T extends RailEntry>(entries: readonly T[], placements: RailPlacements, keep?: ReadonlySet<string>) {
   const rail: T[] = [];
   const more: T[] = [];
   const hidden: T[] = [];
   for (const e of entries) {
-    const p = placementOf(e.id, placements);
+    const p = keep?.has(e.id) ? "rail" : placementOf(e.id, placements);
     (p === "rail" ? rail : p === "more" ? more : hidden).push(e);
   }
   return { rail, more, hidden };
