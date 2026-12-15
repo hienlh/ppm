@@ -288,6 +288,17 @@ the failover waits for one.
 - Respects `"Cho chạy xuyên đêm"` practice (memory m-2358bfdd): Overnight is the formal version — the
   manager no longer has to stop timers and hand out tasks by hand.
 
+### Deploy steps (before the first night)
+
+1. **The 01:25/01:30 poweroff must read `/api/overnight/status`**, or every night dies at 01:30. The watcher
+   (`/usr/local/bin/ppm-idle-poweroff`, root-owned, on the host) gets one check: `GET
+   http://127.0.0.1:<port>/api/overnight/status`; while it answers `{"active": true, "until": <ms>}` the machine
+   is busy until `until`, and a failed or slow request counts as busy (a night must not be cut by a timeout). The
+   route is behind PPM's login like every `/api` route, so the watcher sends the instance's token. This branch does
+   not change the host script: the user changes it, or allows the change, at deploy.
+2. Ship with or after ppm/154 B and C (schema 7 and 8): this branch is schema 9 (§10).
+3. Overnight stays off for every project until a person turns it on in Settings (§5.4).
+
 ## 8. The manager's part (PPM drives it, does not bypass it)
 
 | Step | Who |
