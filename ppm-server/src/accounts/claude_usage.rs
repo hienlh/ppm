@@ -315,10 +315,57 @@ pub(crate) async fn fetch_for_token(token: &str) -> Result<(Value, chrono::DateT
         let mins = ((epoch(resets).unwrap_or(0) - now.timestamp_millis()).max(0) + 59999) / 60000;
         usage[target] = json!({"utilization":b["utilization"].as_f64().unwrap_or(0.)/100.,"resetsAt":resets,"resetsInMinutes":(hours==5).then_some(mins),"resetsInHours":(hours>5).then_some((mins as f64/60.*100.).round()/100.),"windowHours":hours});
     }
+    let scoped = scoped_limits(&raw, now.timestamp_millis(), usage["weeklyOpus"].is_object(), usage["weeklySonnet"].is_object());
+    if !scoped.is_empty() {
+        usage["weeklyScoped"] = Value::Array(scoped)
+    }
     if let Some(v) = grants(&raw) {
         usage["limitResets"] = v
     }
     Ok((usage, now))
+}
+
+/// One weekly bucket as the cards read it, its countdown worked out against `now_ms` (the shape of every other bucket).
+pub(crate) fn weekly_bucket(label: Option<&str>, utilization: f64, resets: &str, now_ms: i64) -> Value {
+    let mins = ((epoch(resets).unwrap_or(0) - now_ms).max(0) + 59999) / 60000;
+    let mut b = json!({"utilization":utilization,"resetsAt":resets,"resetsInMinutes":null,"resetsInHours":(mins as f64/60.*100.).round()/100.,"windowHours":168});
+    if let Some(l) = label {
+        b["label"] = json!(l)
+    }
+    b
+}
+
+/// `limits[]` → one row per model that has its own weekly cap (TS `parseClaudeScopedLimits`): every `weekly_scoped`
+/// element, named by `scope.model.display_name` and never by a list of models in this code, so the next model shows up
+/// unchanged. Anthropic left `seven_day_opus` / `seven_day_sonnet` null and reports such a cap only here (that is how
+/// "Fable" arrives). An element with no model name or no percentage is skipped (an unlabelled row would read as a second
+/// "Weekly" bar that disagrees with the real one). A model that still has its legacy key is not listed twice, and two
+/// elements naming one model (two surfaces) keep the fuller one, since the card keys its rows by name.
+fn scoped_limits(raw: &Value, now_ms: i64, has_opus: bool, has_sonnet: bool) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for l in raw["limits"].as_array().into_iter().flatten() {
+        if l["kind"] != "weekly_scoped" {
+            continue;
+        }
+        let Some(label) = l["scope"]["model"]["display_name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(percent) = l["percent_precise"].as_f64().or_else(|| l["percent"].as_f64()) else {
+            continue;
+        };
+        let lower = label.to_lowercase();
+        let first = lower.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+        if (has_opus && first == "opus") || (has_sonnet && first == "sonnet") {
+            continue;
+        }
+        let bucket = weekly_bucket(Some(label), (percent / 100.).max(0.), l["resets_at"].as_str().unwrap_or(""), now_ms);
+        match out.iter_mut().find(|b| b["label"] == label) {
+            Some(seen) if seen["utilization"].as_f64() >= bucket["utilization"].as_f64() => {}
+            Some(seen) => *seen = bucket,
+            None => out.push(bucket),
+        }
+    }
+    out
 }
 
 /// TS `getLegacyAccessToken`: the Claude CLI's own login, from the macOS Keychain or
@@ -359,6 +406,25 @@ pub(super) async fn all(State(s): State<Server>, Query(q): Query<HashMap<String,
     api::db(s,move|db|{let mut rows=Vec::new();for a in store::all(db,"claude")?{let id=a["id"].as_str().unwrap_or("");let t=store::tokens(db,&home,"claude",id)?.unwrap_or_default();
     rows.push(json!({"accountId":id,"accountLabel":a["label"],"accountStatus":a["status"],"isOAuth":t["accessToken"].as_str().is_some_and(|v|v.starts_with("sk-ant-oat")),"usage":latest(db,id)?}));}Ok(api::ok(json!(rows)))}).await
 }
+/// A history row's `extra_json`, in TS `serializeUsageExtra`'s shape: the model-scoped weekly limits as
+/// `scoped: [{label, utilization, resetsAt}]` (no countdowns, the reader works those out) and the free resets.
+/// Null when the reading carried neither.
+fn history_extra(u: &Value) -> Option<String> {
+    let mut extra = serde_json::Map::new();
+    let scoped: Vec<Value> = u["weeklyScoped"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|b| json!({"label":b["label"],"utilization":b["utilization"],"resetsAt":b["resetsAt"]}))
+        .collect();
+    if !scoped.is_empty() {
+        extra.insert("scoped".into(), Value::Array(scoped));
+    }
+    if let Some(v) = u.get("limitResets") {
+        extra.insert("limitResets".into(), v.clone());
+    }
+    (!extra.is_empty()).then(|| Value::Object(extra).to_string())
+}
 pub(super) async fn history(
     State(s): State<Server>,
     Path(id): Path<String>,
@@ -373,7 +439,7 @@ pub(super) async fn history(
     api::db(s,move|db|{let mut stmt=db.prepare("SELECT id,recorded_at,usage FROM managed_usage WHERE account_id=? AND recorded_at>datetime('now',?) ORDER BY id")?;
         let mut rows=stmt.query(rusqlite::params![id,format!("-{hours} hours")])?;let mut arr=Vec::new();
         while let Some(row)=rows.next()?{let u:Value=serde_json::from_str(&row.get::<_,String>(2)?)?;
-            let mut r=json!({"id":row.get::<_,i64>(0)?,"account_id":id,"recorded_at":row.get::<_,String>(1)?,"provider":"claude","extra_json":u.get("limitResets").map(|v|json!({"limitResets":v}).to_string())});
+            let mut r=json!({"id":row.get::<_,i64>(0)?,"account_id":id,"recorded_at":row.get::<_,String>(1)?,"provider":"claude","extra_json":history_extra(&u)});
             for(k,p)in[("session","five_hour"),("weekly","weekly"),("weeklyOpus","weekly_opus"),("weeklySonnet","weekly_sonnet")]{r[format!("{p}_util")]=u[k]["utilization"].clone();r[format!("{p}_resets_at")]=u[k]["resetsAt"].clone();}
             arr.push(r);
         }Ok(api::ok(json!(arr)))
@@ -531,6 +597,98 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(CLAUDE_CLI_VERSION, format!("2.1.{patch}"));
+    }
+
+    /// A `limits[]` element of kind `weekly_scoped`, shaped as `/api/oauth/usage` sends it.
+    fn scoped(model: &str, id: &str, percent: f64, resets: &str) -> Value {
+        json!({"kind":"weekly_scoped","group":"weekly","percent":percent.round(),"percent_precise":percent,"resets_at":resets,
+            "severity":"normal","is_active":true,"scope":{"model":{"id":id,"display_name":model},"surface":null}})
+    }
+    const NOW: i64 = 1_797_000_000_000; // 2026-12-11T14:40:00Z
+    const RESETS: &str = "2026-12-16T05:00:00.285411+00:00"; // 4 d 14 h 20 min after NOW → 110.35 h
+
+    #[test]
+    fn one_scoped_limit_becomes_a_row_named_by_its_model() {
+        let raw = json!({"five_hour":{"utilization":3.0,"resets_at":RESETS},"seven_day":{"utilization":10.0,"resets_at":RESETS},
+            "seven_day_opus":null,"seven_day_sonnet":null,
+            "limits":[
+                {"kind":"session","group":"session","percent":3,"resets_at":RESETS},
+                {"kind":"weekly_all","group":"weekly","percent":10,"resets_at":RESETS},
+                scoped("Fable", "claude-fable-5", 0.0, RESETS),
+            ],
+            "weekly_scoped_shares":[{"limit_index":2,"used_percent_of_weekly":0.0,"allowance_percent_of_weekly":30.0}]});
+        let rows = scoped_limits(&raw, NOW, false, false);
+        assert_eq!(rows.len(), 1, "session and weekly_all are not scoped rows: {rows:?}");
+        assert_eq!(rows[0]["label"], "Fable");
+        assert_eq!(rows[0]["utilization"], 0.0);
+        assert_eq!(rows[0]["resetsAt"], RESETS);
+        assert_eq!(rows[0]["windowHours"], 168);
+        assert!(rows[0]["resetsInMinutes"].is_null());
+        assert_eq!(rows[0]["resetsInHours"], 110.35, "countdown rounded to 2 places like every weekly bucket");
+    }
+
+    #[test]
+    fn every_scoped_limit_is_its_own_row_with_the_precise_percent() {
+        let raw = json!({"limits":[scoped("Fable", "f", 42.5, RESETS), scoped("Haiku Max", "h", 7.0, "2026-12-14T00:00:00Z")]});
+        let rows = scoped_limits(&raw, NOW, false, false);
+        let seen: Vec<_> = rows.iter().map(|r| (r["label"].as_str().unwrap(), r["utilization"].as_f64().unwrap())).collect();
+        assert_eq!(seen, [("Fable", 0.425), ("Haiku Max", 0.07)], "named from display_name, 0-1 fractions");
+    }
+
+    #[test]
+    fn no_scoped_limit_leaves_the_reading_as_it_was() {
+        for raw in [
+            json!({}),
+            json!({"limits":[]}),
+            json!({"limits":[{"kind":"session","percent":3},{"kind":"weekly_all","percent":10}]}),
+            json!({"five_hour":{"utilization":3.0,"resets_at":RESETS}}), // an older account or API: no limits[] at all
+        ] {
+            assert!(scoped_limits(&raw, NOW, false, false).is_empty(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn malformed_limits_are_skipped_not_fatal() {
+        let raw = json!({"limits":[
+            "weekly_scoped", null, 7, [],
+            {"kind":"weekly_scoped"},
+            {"kind":"weekly_scoped","percent":5,"scope":{}},
+            {"kind":"weekly_scoped","percent":5,"scope":{"model":{"display_name":"  "}}},
+            {"kind":"weekly_scoped","percent":5,"scope":{"model":{"display_name":7}}},
+            {"kind":"weekly_scoped","percent":"12","scope":{"model":{"display_name":"Stringy"}}},
+            {"kind":"weekly_scoped","percent":null,"scope":{"model":{"display_name":"Nully"}}},
+            {"kind":"weekly_scoped","percent":-3,"resets_at":5,"scope":{"model":{"display_name":" Fable "}}},
+        ]});
+        let rows = scoped_limits(&raw, NOW, false, false);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0]["label"].as_str(), rows[0]["utilization"].as_f64()), (Some("Fable"), Some(0.0)), "trimmed name, negative percent held at 0");
+        assert_eq!(rows[0]["resetsAt"], "", "a non-string reset time reads as none");
+        assert_eq!(rows[0]["resetsInHours"], 0.0);
+        for limits in [json!(null), json!("x"), json!({"a":1}), json!(5)] {
+            assert!(scoped_limits(&json!({"limits":limits}), NOW, false, false).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_model_with_its_legacy_key_is_not_listed_twice_and_one_name_keeps_the_fuller_row() {
+        let raw = json!({"limits":[scoped("Opus 4.5", "o", 20.0, RESETS), scoped("Sonnet", "s", 30.0, RESETS),
+            scoped("Fable", "f1", 10.0, RESETS), scoped("Fable", "f2", 60.0, RESETS), scoped("Fable", "f3", 20.0, RESETS)]});
+        let labels = |o, s| scoped_limits(&raw, NOW, o, s).iter().map(|r| r["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(labels(false, false), ["Opus 4.5", "Sonnet", "Fable"]);
+        assert_eq!(labels(true, false), ["Sonnet", "Fable"]);
+        assert_eq!(labels(true, true), ["Fable"]);
+        assert_eq!(scoped_limits(&raw, NOW, true, true)[0]["utilization"], 0.6);
+    }
+
+    #[test]
+    fn history_rows_carry_the_scoped_limits_in_extra_json() {
+        let live = json!({"session":{"utilization":0.03},"weeklyScoped":scoped_limits(&json!({"limits":[scoped("Fable","f",12.0,RESETS)]}), NOW, false, false)});
+        let extra: Value = serde_json::from_str(&history_extra(&live).unwrap()).unwrap();
+        assert_eq!(extra["scoped"], json!([{"label":"Fable","utilization":0.12,"resetsAt":RESETS}]), "TS StoredScopedLimit: no countdown fields");
+        assert!(extra.get("limitResets").is_none());
+        let both = json!({"weeklyScoped":live["weeklyScoped"],"limitResets":{"grants":[]}});
+        assert!(serde_json::from_str::<Value>(&history_extra(&both).unwrap()).unwrap().get("limitResets").is_some());
+        assert_eq!(history_extra(&json!({"session":{"utilization":0.03}})), None, "an old reading has no extra, as before");
     }
 
     // TS `coolDown`: `retry-after` (60 when absent), floored at a minute, keyed by the token's first 20 characters;
