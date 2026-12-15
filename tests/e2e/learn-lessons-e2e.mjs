@@ -67,7 +67,8 @@ for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending
   await call("POST", "/api/feature-intros/" + encodeURIComponent(intro.id) + "/answer", { answer: "off" });
 }
 // A new install settles every intro to its recommended answer, which for learning is off: turn it on as Settings does.
-assert.equal((await call("PUT", "/api/settings/learn", { reflector: true }))[0], 200);
+// One card per lesson, as before the day's card (phase D3, which learn-daily-e2e.mjs covers).
+assert.equal((await call("PUT", "/api/settings/learn", { reflector: true, daily_card: false }))[0], 200);
 
 const chat = async (title) => {
   const [created, body] = await call("POST", "/api/project/app/chat/sessions", { providerId: "codex", title });
