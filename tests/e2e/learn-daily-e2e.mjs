@@ -19,6 +19,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSy
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { openLearningFromRail } from "./fixtures/learn-open-learning.mjs";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
@@ -193,7 +194,7 @@ try {
   await waitFor("the skill patched", async () => readFileSync(skillMd, "utf8").includes("Run make ship from the repository root."));
   assert.ok(!readFileSync(skillMd, "utf8").includes("Run make ship.\n"), "the old sentence is gone");
   assert.ok(readFileSync(skillMd, "utf8").includes("Then check the release page."), "the rest of the skill is kept");
-  await pgS.locator('[data-rail-util="learning"]').click();
+  await openLearningFromRail(pgS);
   const learning = pgS.locator('[data-learning-app="window"]');
   await learning.waitFor({ timeout: 15000 });
   await learning.locator('[data-testid="learning-tab-changes"]').click();

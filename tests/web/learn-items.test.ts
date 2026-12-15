@@ -1,6 +1,6 @@
 /** What PPM learned (ppm/154 phase B): the Learning window's lists and what "Learn from this turn" says. */
 import { expect, it } from "bun:test";
-import { isHeld, lessonTargetLabel, proposalTargets, sessionLessonsText, splitItems, type LearnItem } from "../../src/shared/learn-items";
+import { asSessionLessons, isHeld, lessonTargetLabel, proposalTargets, sessionLessonsText, splitItems, type LearnItem } from "../../src/shared/learn-items";
 
 const { learnTurnText } = await import("../../src/web/lib/learn-api");
 
@@ -53,6 +53,14 @@ it("says what came of a Learn from this turn", () => {
 it("the line under a chat says what PPM suggested from it, or what it learned on its own (phase D3)", () => {
   expect(sessionLessonsText(null)).toBeNull();
   expect(sessionLessonsText({ suggested: 0, items: [], learned: [] })).toBeNull();
+  // A short answer (an older server, a mocked fetch) draws nothing rather than throwing in the chat tab.
+  for (const odd of [{}, { suggested: 1 }, { learned: null }, "x", 0]) {
+    expect(() => sessionLessonsText(odd as never)).not.toThrow();
+  }
+  expect(sessionLessonsText({} as never)).toBeNull();
+  expect(sessionLessonsText({ suggested: 2 } as never)).toBe("PPM suggested 2 lessons");
+  expect(asSessionLessons({ learned: "no" })).toEqual({ suggested: 0, items: [], learned: [] });
+  expect(asSessionLessons(null)).toBeNull();
   expect(sessionLessonsText({ suggested: 1, items: ["a"], learned: [] })).toBe("PPM suggested 1 lesson");
   expect(sessionLessonsText({ suggested: 3, items: [], learned: [] })).toBe("PPM suggested 3 lessons");
   const learned = { ledgerId: 1, itemId: "a", lesson: "Take the lock.", place: "memory" as const, canUndo: true };

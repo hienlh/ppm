@@ -20,6 +20,7 @@ import { chmodSync, copyFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { openLearningFromRail, RAIL_READY } from "./fixtures/learn-open-learning.mjs";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
@@ -128,9 +129,9 @@ const openLearned = async (pg, phone) => {
 const pages = [];
 try {
   // 1. Measure now: effect lines and two retire cards.
-  const pg = await open(base + "/project/app", false, '[data-rail-util="learning"]');
+  const pg = await open(base + "/project/app", false, RAIL_READY);
   pages.push(pg);
-  await pg.locator('[data-rail-util="learning"]').click();
+  await openLearningFromRail(pg);
   const learning = await openLearned(pg, false);
   await waitFor("two lessons in force", async () => (await learning.locator('[data-testid="learning-learned"]').count()) === 2);
   assert.match(await learning.locator('[data-testid="learning-learned"]').first().innerText(), /Not measured yet/);

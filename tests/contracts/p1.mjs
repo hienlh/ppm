@@ -39,7 +39,8 @@ await compare('/api/settings/ui-prefs','PUT',{sidebarWidth:310});
 await compare('/api/settings/ui-prefs');
 for(const p of ['/api/settings/theme','/api/settings/themes','/api/settings/keybindings','/api/tasks/projects','/api/project/contract/chat/sessions','/api/project/contract/tags','/api/project/contract/git/repos','/api/project/contract/specs','/api/project/contract/designs','/api/chat/sessions/running','/api/assistant/main-session','/api/assistant/waiting','/api/schedules','/api/org','/api/android/capabilities','/api/remote-desktop/capabilities','/api/web-browser/capabilities','/api/tunnel/named/status']) await compare(p);
 // Voice replies (TS `voice-replies-2026-12`) are ported in ppm/89 Batch 3; until then their entry is left out.
-// Learning (`learning-2026-12`, ppm/154 B) is ppm-rs only (`docs/deviations.md`): TS never asks it.
+// Learning (`learning-2026-12`, ppm/154 B, and phase D's daily card, auto-save and unused-archive questions) is ppm-rs only
+// (`docs/deviations.md`): TS never asks them.
 const noDates=([status,v])=>[status,JSON.parse(JSON.stringify(v,(key,val)=>["answeredAt","lastSkipAt"].includes(key)?typeof val:val))];
 // The next-step box's two questions (ppm/155) and find_references' (ppm/245) only ppm-rs asks; they and the switches a new install's answers write are left out too.
 const NOT_IN_TS=['voice-replies-2026-12','next-step-box-2026-12','next-step-fallback-2026-12','next-message-suggestions-2026-12','open-for-user-2026-12','learning-2026-12',
