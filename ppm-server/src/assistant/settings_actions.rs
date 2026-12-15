@@ -16,9 +16,9 @@ use crate::{api, Server};
 use serde_json::{json, Value};
 
 pub(crate) const RUN_TOOL: &str = "settings_run";
-pub(crate) const ACTIONS: [&str; 9] = [
+pub(crate) const ACTIONS: [&str; 10] = [
     "memory_sync", "notification_test", "gpu_check", "query_log_clear", "claude_limit_reset", "codex_reset_credit", "design_app_add", "design_app_edit",
-    "design_app_remove",
+    "design_app_remove", "claude_usage_refresh",
 ];
 const ASSISTANT_PROJECT: &str = "__assistant__";
 const SPENDS: &str = "It spends one of the account's free resets, which do not come back";
@@ -69,6 +69,10 @@ pub(crate) fn plan(args: &Value) -> Result<Planned, String> {
             _ => return Err("`channel` must be telegram, ntfy or push.".into()),
         },
         "query_log_clear" => p("DELETE", "/api/settings/query-audit/logs".into(), None, "Storage → Clear all query logs".into(), Some("It deletes the query log for good")),
+        "claude_usage_refresh" => {
+            let account = need(args, "accountId", id)?;
+            p("POST", format!("/api/accounts/{account}/usage/refresh"), Some(json!({})), "Accounts > Claude > Refresh usage (scope-limited tokens use a one-token Haiku probe)".into(), None)
+        }
         "claude_limit_reset" => {
             let account = need(args, "accountId", id)?;
             let grant = need(args, "grantId", id)?;
@@ -125,7 +129,7 @@ pub(crate) fn route_allowed(method: &str, path: &str) -> bool {
     }
     let tail = |prefix: &str, suffix: &str| path.strip_prefix(prefix).and_then(|r| r.strip_suffix(suffix)).is_some_and(id);
     match method {
-        "POST" if tail("/api/accounts/", "/limit-reset") || tail("/api/codex-accounts/", "/reset-credit") => true,
+        "POST" if tail("/api/accounts/", "/usage/refresh") || tail("/api/accounts/", "/limit-reset") || tail("/api/codex-accounts/", "/reset-credit") => true,
         "POST" | "PATCH" | "DELETE" => {
             let Some(rest) = path.strip_prefix("/api/project/") else { return false };
             let Some((project, rest)) = rest.split_once("/designs/systems") else { return false };
@@ -221,7 +225,7 @@ mod tests {
 
     #[test]
     fn spending_and_deleting_always_ask_and_the_rest_do_not() {
-        for direct in [json!({"action":"memory_sync"}), json!({"action":"gpu_check"}), json!({"action":"notification_test","channel":"ntfy"}),
+        for direct in [json!({"action":"claude_usage_refresh","accountId":"a-1"}), json!({"action":"memory_sync"}), json!({"action":"gpu_check"}), json!({"action":"notification_test","channel":"ntfy"}),
             json!({"action":"design_app_add","project":"web","label":"Admin","platform":"web"}), json!({"action":"design_app_edit","project":"web","appId":"admin","label":"Back office"})] {
             assert_eq!(planned(direct.clone()).always_ask, None, "{direct}");
         }
@@ -233,6 +237,10 @@ mod tests {
 
     #[test]
     fn each_action_calls_its_panes_route_and_nothing_else() {
+        let refresh=planned(json!({"action":"claude_usage_refresh","accountId":"a-1"}));
+        assert_eq!(refresh.path, "/api/accounts/a-1/usage/refresh");
+        assert!(route_allowed(refresh.method,&refresh.path));
+        assert!(!route_allowed("POST","/api/accounts/../usage/refresh"));
         assert_eq!(planned(json!({"action":"claude_limit_reset","accountId":"a-1","grantId":"g-1"})),
             Planned { method: "POST", path: "/api/accounts/a-1/limit-reset".into(), body: Some(json!({"grantId":"g-1"})), label: "Accounts → Claude → Use a free limit reset".into(), always_ask: Some(SPENDS) });
         let remove = planned(json!({"action":"design_app_remove","project":"web","appId":"admin","deleteFiles":true}));

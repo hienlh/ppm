@@ -237,36 +237,28 @@ fn valid_id(id: &str) -> bool {
 }
 /// TS `MIN_COOLDOWN_MS`: a 429 keeps the usage API unasked for at least this long.
 const MIN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
-/// TS `tokenCooldowns`: a token's first 20 characters → when the usage API may be asked for it again.
+/// Usage-API cooldown deadlines keyed by PPM account id, never by credentials or labels.
 fn cooldowns() -> std::sync::MutexGuard<'static, HashMap<String, std::time::Instant>> {
     static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
     MAP.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
-fn cooldown_key(token: &str) -> &str {
-    token.char_indices().nth(20).map_or(token, |(i, _)| &token[..i])
-}
 /// TS `coolDown`: `retry-after` seconds (60 when absent), never under a minute. A value with no leading digits is
 /// TS's `NaN`, which holds nothing back.
-fn cool_down(token: &str, retry_after: &str, what: &str) -> String {
+fn cool_down(account_id: &str, retry_after: &str, what: &str) -> String {
     let given = if retry_after.is_empty() { "60" } else { retry_after.trim_start() };
     let digits: String = given.chars().take_while(|c| c.is_ascii_digit()).collect();
     let Ok(seconds) = digits.parse::<u64>() else {
         return format!("{what} 429 — cooldown NaNs");
     };
     let wait = std::time::Duration::from_secs(seconds).max(MIN_COOLDOWN);
-    cooldowns().insert(cooldown_key(token).to_owned(), std::time::Instant::now() + wait);
+    if !account_id.is_empty() { cooldowns().insert(account_id.to_owned(), std::time::Instant::now() + wait); }
     format!("{what} 429 — cooldown {}s", wait.as_secs())
 }
 /// TS `shouldSkipClaudeAccount`'s last check: the token is still cooling down after a 429.
-pub(crate) fn cooling_down(token: &str) -> Option<std::time::Duration> {
-    let until = *cooldowns().get(cooldown_key(token))?;
+pub(crate) fn cooling_down(account_id: &str) -> Option<std::time::Duration> {
+    let until = *cooldowns().get(account_id)?;
     until.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())
 }
-/// The account's stored access token, for the sweep's checks.
-pub(crate) async fn access_token(s: Server, id: String) -> Option<String> {
-    access(s, id).await.ok().and_then(|(_, t)| t["accessToken"].as_str().map(str::to_owned))
-}
-
 /// Why an account's last usage read failed, by account id, until a read succeeds. Kept in memory only: the card shows
 /// it in place of empty bars, and a restart reads again within one sweep.
 fn read_errors() -> std::sync::MutexGuard<'static, HashMap<String, Value>> {
@@ -279,23 +271,55 @@ pub(crate) fn read_error(id: &str) -> Option<Value> {
 }
 
 pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure> {
+    sample_with_min_age(s, id, 0).await
+}
+
+async fn sample_with_min_age(s: Server, id: String, min_age_ms: i64) -> Result<Value, api::Failure> {
+    // Serialize reads for one account, including import, the poller and manual refresh.
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+    let lock = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(id.clone()).or_default().clone();
+    let _guard = lock.lock().await;
+    if let Some(left) = cooling_down(&id) {
+        return Err(api::Failure(StatusCode::TOO_MANY_REQUESTS, format!("Usage refresh is rate-limited; retry in {} seconds", left.as_secs().max(1))));
+    }
+
     let (a, t) = access(s.clone(), id.clone()).await?;
+    if min_age_ms > 0 {
+        let key=id.clone();
+        let saved=api::db(s.clone(),move |db| latest(db,&key)).await?;
+        if saved["lastFetchedAt"].as_str().and_then(epoch).is_some_and(|t| (0..min_age_ms).contains(&(chrono::Utc::now().timestamp_millis()-t))) {
+            return Ok(saved);
+        }
+    }
     let token = t["accessToken"].as_str().unwrap_or_default();
     if !token.starts_with("sk-ant-oat") {
         return Ok(json!({}));
     }
-    let (usage, now) = match fetch_for_token(token).await {
+    #[cfg(test)]
+    let base = TEST_BASE.try_with(Clone::clone).unwrap_or_else(|_| ANTHROPIC.into());
+    #[cfg(not(test))]
+    let base = ANTHROPIC;
+    let (usage, now) = match fetch_account_at(&base, token, &id).await {
         Ok(read) => read,
         Err(e) => {
+            let deadline = cooldowns().get(&id).copied();
+            if let Some(deadline) = deadline {
+                let source = a.clone();
+                let peers = api::db(s.clone(), move |db| Ok(store::all(db, "claude")?.into_iter()
+                    .filter(|other| same_identity(&source, other)).filter_map(|other| other["id"].as_str().map(str::to_owned)).collect::<Vec<_>>())).await?;
+                let mut holds = cooldowns();
+                for peer in peers { holds.entry(peer).and_modify(|d| *d=(*d).max(deadline)).or_insert(deadline); }
+            }
             // Every caller but the reset route drops this error, so it is said here: once in the log, and on the card.
             let label = a["label"].as_str().filter(|l| !l.trim().is_empty()).or(a["email"].as_str()).unwrap_or(&id);
-            log_warn!("usage", "{label}: usage not read: {}", e.1);
+            log_warn!("usage", "{label} ({id}): usage not read: {}", e.1);
             read_errors().insert(id.clone(), json!({"message": e.1, "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)}));
             return Err(e);
         }
     };
     read_errors().remove(&id);
-    cooldowns().remove(cooldown_key(token)); // TS `fetchClaudeAccountUsage`: cleared on success
+    cooldowns().remove(&id); // TS `fetchClaudeAccountUsage`: cleared on success
+    log_info!("usage", "account {id}: usage read");
     let result = usage.clone();
     api::db(s,move|db|{
         let mut stored=usage;
@@ -334,6 +358,10 @@ pub(crate) async fn fetch_for_token(token: &str) -> Result<(Value, chrono::DateT
 }
 
 async fn fetch_at(base: &str, token: &str) -> Result<(Value, chrono::DateTime<chrono::Utc>), api::Failure> {
+    fetch_account_at(base, token, "").await
+}
+
+async fn fetch_account_at(base: &str, token: &str, account_id: &str) -> Result<(Value, chrono::DateTime<chrono::Utc>), api::Failure> {
     let headers = usage_headers(token);
     let (r, retry_after) = http::send_reading_header(
         "GET",
@@ -345,11 +373,11 @@ async fn fetch_at(base: &str, token: &str) -> Result<(Value, chrono::DateTime<ch
     .await
     .map_err(api::bad)?;
     if r.status == 429 {
-        return Err(api::bad(cool_down(token, &retry_after, "Usage API")));
+        return Err(api::bad(cool_down(account_id, &retry_after, "Usage API")));
     }
     // A `claude setup-token` token may not read the usage endpoint; a message's headers carry the same two windows.
     if is_missing_scope(r.status, &r.body) {
-        return fetch_from_rate_limit_headers(base, token).await;
+        return fetch_from_rate_limit_headers(base, token, account_id).await;
     }
     if r.status != 200 {
         return Err(api::bad(format!("Usage API returned {}", r.status)));
@@ -438,7 +466,7 @@ const RATE_LIMIT_HEADERS: [&str; 5] = [
 /// the account's limit, which is why it is the fallback only, and why the cap re-read leaves such an account alone
 /// (`usage_caps::reread_claude_near_line`): it is read by the sweep (every 5 minutes), a Settings refresh (30 s apart at
 /// the most) and right after it is added, as in TS.
-async fn fetch_from_rate_limit_headers(base: &str, token: &str) -> Result<(Value, chrono::DateTime<chrono::Utc>), api::Failure> {
+async fn fetch_from_rate_limit_headers(base: &str, token: &str, account_id: &str) -> Result<(Value, chrono::DateTime<chrono::Utc>), api::Failure> {
     let bearer = format!("Bearer {token}");
     let body = json!({"model": HEADER_PROBE_MODEL, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}).to_string();
     let (r, values) = http::send_reading_headers(
@@ -462,7 +490,7 @@ async fn fetch_from_rate_limit_headers(base: &str, token: &str) -> Result<(Value
     // needs, so the headers are read whatever the status.
     match usage_from_rate_limit_headers(&values, now) {
         Some(usage) => Ok((usage, now)),
-        None if r.status == 429 => Err(api::bad(cool_down(token, values.get(4).map_or("", String::as_str), "Usage via message"))),
+        None if r.status == 429 => Err(api::bad(cool_down(account_id, values.get(4).map_or("", String::as_str), "Usage via message"))),
         None => Err(api::bad(format!("Usage via message returned {} with no rate-limit headers", r.status))),
     }
 }
@@ -524,6 +552,10 @@ fn credentials_file(home: &std::path::Path) -> Option<Value> {
 fn oauth_token(creds: &Value) -> Option<String> {
     creds["claudeAiOauth"]["accessToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned)
 }
+pub(super) async fn refresh_usage(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
+    Ok(api::ok(sample_with_min_age(s, id, 30_000).await?))
+}
+
 pub(super) async fn usage(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     api::db(s, move |db| Ok(api::ok(latest(db, &id)?))).await
 }
@@ -835,18 +867,18 @@ mod tests {
         assert_eq!(history_extra(&json!({"session":{"utilization":0.03}})), None, "an old reading has no extra, as before");
     }
 
-    // TS `coolDown`: `retry-after` (60 when absent), floored at a minute, keyed by the token's first 20 characters;
+    // `retry-after` (60 when absent), floored at a minute, keyed by account id;
     // a value with no leading digits is TS's NaN, which holds nothing back.
     #[test]
-    fn a_429_cools_the_token_down_as_ts_does() {
+    fn a_429_cools_only_the_account_id() {
         let token = "sk-ant-oat-p51-unit-cooldown-a";
-        assert_eq!(cooldown_key(token), "sk-ant-oat-p51-unit-");
+
         assert!(cooling_down(token).is_none());
         assert_eq!(cool_down(token, "120", "Usage API"), "Usage API 429 — cooldown 120s");
         let left = cooling_down(token).unwrap();
         assert!(left > std::time::Duration::from_secs(115) && left <= std::time::Duration::from_secs(120));
-        // Another token sharing the first 20 characters shares the cooldown, as in TS.
-        assert!(cooling_down("sk-ant-oat-p51-unit-cooldown-b").is_some());
+        // Even ids sharing a prefix are independent.
+        assert!(cooling_down("sk-ant-oat-p51-unit-cooldown-b").is_none());
         let floor = "sk-ant-oat-p51-floor-x";
         assert_eq!(cool_down(floor, "5", "Usage API"), "Usage API 429 — cooldown 60s");
         let absent = "sk-ant-oat-p51-absnt-x";
@@ -854,7 +886,7 @@ mod tests {
         let nan = "sk-ant-oat-p51-nanxx-x";
         assert_eq!(cool_down(nan, "soon", "Usage API"), "Usage API 429 — cooldown NaNs");
         assert!(cooling_down(nan).is_none());
-        cooldowns().remove(cooldown_key(token));
+        cooldowns().remove(token);
         assert!(cooling_down(token).is_none());
     }
 }
@@ -880,3 +912,12 @@ mod legacy_login_tests {
         assert_eq!(oauth_token(&json!({})), None);
     }
 }
+
+/// Only the provider account UUID proves sameness; names, emails and organization alone do not.
+pub(crate) fn same_identity(a: &Value, b: &Value) -> bool {
+    let identity = |v: &Value| v.pointer("/profileData/account/uuid").and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
+    identity(a).is_some_and(|id| identity(b).as_deref() == Some(&id))
+}
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE: String; }

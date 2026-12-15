@@ -52,6 +52,22 @@ describe("cap helpers", () => {
 });
 
 describe("account card", () => {
+  it("refreshes one account and explains unknown usage and duplicate identity", async () => {
+    const { AccountCard } = await import("../../src/web/components/settings/accounts/account-card");
+    let clicks=0;
+    const view=await mount(<AccountCard entry={{accountId:"new",accountLabel:"Alex Nxsys",accountStatus:"active",isOAuth:true,usage:{}} as never}
+      accountInfo={{email:"alex@example.test",sameAccountAs:[{id:"old",label:"Alex"}],usageCooldownSeconds:120} as never}
+      isActive={false} onRefreshUsage={() => {clicks++;}} />);
+    expect(view.container.textContent).toContain("Usage unknown - fallback under lowest-usage rotation");
+    expect(view.container.textContent).toContain("Same Claude account as Alex");
+    expect(view.container.textContent).toContain("alex@example.test");
+    expect(view.container.textContent).toContain("retry in 2 min");
+    const refresh=Array.from(view.container.querySelectorAll("button")).find(b=>b.textContent?.includes("Refresh usage"))!;
+    await act(async()=>refresh.click());
+    expect(clicks).toBe(1);
+    await view.unmount();
+  });
+
   it("shows the chip, the held-back line and the caps row", async () => {
     const state = { blocked: block(), fableBlocked: null };
     const { container, unmount } = await mount(

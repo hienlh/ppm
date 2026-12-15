@@ -46,6 +46,8 @@ export interface AccountInfo {
   profileData: OAuthProfileData | null;
   createdAt: number;
   hasRefreshToken: boolean;
+  sameAccountAs?: { id: string; label: string | null }[];
+  usageCooldownSeconds?: number | null;
   /** When the current sign-in was made. Null for accounts added before PPM recorded it. */
   grantedAt: number | null;
   /** The OAuth server rejected this account's refresh token; only signing in again fixes it. */
@@ -340,4 +342,9 @@ export function getStorageOverview(): Promise<StorageOverview> {
 
 export function updateSessionTraceLimits(params: SessionTraceLimitsInput): Promise<StorageSessionTrace> {
   return api.put<StorageSessionTrace>("/api/settings/session-trace", params);
+}
+
+/** Refresh only this account; errors remain visible to the caller. */
+export function refreshAccountUsage(id: string): Promise<unknown> {
+  return api.post(`/api/accounts/${encodeURIComponent(id)}/usage/refresh`, {});
 }
