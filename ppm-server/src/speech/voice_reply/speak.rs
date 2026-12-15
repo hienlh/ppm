@@ -180,9 +180,15 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
     let mut reading = audio::Reading::start(&s.home, audio_opts, Some(on_chunk)).await.map_err(Failed::NotRead)?;
     reading.read(&SynthInput { text: &spoken.text, lang: &spoken.lang, sid, speed, steps }).await.map_err(Failed::NotRead)?;
     for piece in later.0.iter_mut() {
-        // In the opening's language: one reply is one voice. A piece that cannot be made or read ends the reply where
-        // the listener is: what was heard stays the reply, and nothing after the hole is read (`read` logs why).
-        let Ok(Some(more)) = piece.await else { break };
+        // In the opening's language: one reply is one voice. A piece Haiku says has nothing to read (skip, or a
+        // language the voice cannot read) leaves no hole, so the next one follows. A piece that cannot be read ends
+        // the reply where the listener is: what was heard stays the reply, and nothing after the hole is read (`read`
+        // logs why); so does a call that died (`Err`).
+        let more = match piece.await {
+            Ok(Some(more)) => more,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
         if reading.read(&SynthInput { text: &more.text, lang: &spoken.lang, sid, speed, steps }).await.is_err() {
             break;
         }
@@ -347,6 +353,16 @@ mod tests {
         // Each pause goes out with the next piece's first sound, never before it is made (review n1).
         let (sound, pause) = (vec![7u8, 0, 7, 0], vec![0u8; 800]);
         assert_eq!(chunks, [sound.clone(), pause.clone(), sound.clone(), pause, sound]);
+    }
+
+    #[tokio::test]
+    async fn a_middle_haiku_skips_leaves_no_hole_so_the_last_piece_is_still_read() {
+        let (said, chunks, outcome) = read_three_pieces(Ok(r#"{"skip":true}"#.into())).await;
+        assert_eq!(said, ["ALPHA SPOKEN", "DELTA SPOKEN"]);
+        let Outcome::Made(made) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(made.entry.duration_sec, 2.4, "two pieces and one pause");
+        let (sound, pause) = (vec![7u8, 0, 7, 0], vec![0u8; 800]);
+        assert_eq!(chunks, [sound.clone(), pause, sound]);
     }
 
     #[tokio::test]
