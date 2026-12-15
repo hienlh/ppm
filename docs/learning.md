@@ -28,9 +28,11 @@ PPM measuring how chats go and, in later phases, learning from it. The plan and 
     cost is the provider's figure at API prices, which a subscription does not bill. A task is charged only the turns
     its linked chats ran while it was open, and a turn of a chat linked to several open tasks is split evenly between
     them. A Claude turn reports the chat's running total (`total_cost_usd`, kept across a restart), so each row stores
-    the turn's own part: its total less the largest earlier total below it (a restarted CLI can restore a lower total
-    than it had reached), with the chat's `turn_usage` rows as the earlier totals of a chat older than the scorecard.
-    Tokens are stored the same way, and rows recorded before schema 8 are put right once when it runs. Not handled: a
+    the turn's own part: its total less the newest earlier total of the chat's `turn_usage` rows that is not above it,
+    leaving out the turn's own row (`basic::turn_usage::turn_part`, which the usage list shares). Inside one CLI the
+    totals only climb, so that is the turn before it in the same CLI; a new CLI (a resume, an account switch) restores
+    a lower total or starts from 0, and its first turn falls back to the same rule as a guess. Tokens are stored the
+    same way, and rows recorded before schema 8 are put right once when it runs. Not handled: a
     forked chat's first turn, with no earlier totals of its own, carries its parent's total;
   - the rough and failed turns, newest first, each with its chat's title, why, the project and when; a click opens the chat;
   - **Grade each run**, the scorecard's switch (on by default). Off: nothing new is recorded, rows already kept stay.
