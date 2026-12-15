@@ -243,6 +243,7 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     let in_force = super::effects::in_force_json(db, session, project, &t.memory_refs, &t.skill_refs)?;
     // Claude reports the chat's running totals (`total_cost_usd`, and the usage summed over its life, kept across a
     // restart), not the turn's own: the row keeps the turn's part and the totals it was taken from.
+    // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
     let (cost, tokens_in, tokens_out, totals) = if provider == "claude" {
         let (c, i, out) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, t.tokens_in, t.tokens_out))?;
         (c, i, out, (t.cost_usd, t.tokens_in, t.tokens_out))
