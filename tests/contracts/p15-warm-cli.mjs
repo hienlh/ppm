@@ -608,8 +608,9 @@ const srvGreeting = await both(async (s) => {
   const g = states(srvChats[s.name])[0];
   // The phase is left out: before the CLI's first frame TS says `connecting`, Rust `thinking` (gaps.md G12 h). So are
   // the keys no Rust greeting sends, new entry or not (`promptCache`, `queue`, `turnBindings`: gaps.md G12 i) and
-  // `aiApproved`, which this suite's TS (b22b8718) predates.
-  const unrelated = new Set(["serverTime", "promptCache", "queue", "turnBindings", "aiApproved"]);
+  // `aiApproved`, which this suite's TS (b22b8718) predates. `runOutcome` is ppm-rs only (ppm/154's run scorecard,
+  // `docs/deviations.md`): TS has no scorecard, so its greeting never carries the key.
+  const unrelated = new Set(["serverTime", "promptCache", "queue", "turnBindings", "aiApproved", "runOutcome"]);
   return { keys: Object.keys(g).filter((k) => !unrelated.has(k)).sort(), mcpNeedsAuth: g.mcpNeedsAuth ?? null, thinking: g.thinking ?? null };
 });
 writeFileSync("/scratch/warm-release-srv", "");
