@@ -47,6 +47,12 @@ pub enum Op {
     LessonSave,
     /// A lesson card's Not useful, or Dismiss on a blocked one.
     LessonReject,
+    /// A retire card's Remove: the lesson taken out through its undo path (ppm/154 phase C).
+    LessonRemove,
+    /// A retire card's Keep: nothing changes.
+    LessonKeep,
+    /// A retire card's Lock: kept, and never asked about again.
+    LessonLock,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -529,7 +535,15 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
             buttons.push(Button { text: "Revert".into(), op: Op::Revert, option_id: None });
         }
     }
-    if kind == "lesson" && full && s(card, "status") == "open" {
+    if kind == "lesson" && full && s(card, "status") == "open" && payload["retire"].is_object() && payload["learnItem"].is_string() {
+        // A retire card: what PPM measured, then the person decides. Nothing is removed without this press.
+        if let Some(line) = payload["retire"]["line"].as_str().filter(|l| !l.is_empty()) {
+            lines.push(format!("<i>{}</i>", clean(line, &mut hidden)));
+        }
+        buttons.push(Button { text: "Remove".into(), op: Op::LessonRemove, option_id: None });
+        buttons.push(Button { text: "Keep".into(), op: Op::LessonKeep, option_id: None });
+        buttons.push(Button { text: "Lock".into(), op: Op::LessonLock, option_id: None });
+    } else if kind == "lesson" && full && s(card, "status") == "open" {
         // Save and Not useful only when the whole lesson was shown as written; editing or another target is PPM's.
         let learn = &payload["learn"];
         let whole = hidden == 0 && units(s(card, "body")) <= REVIEW_FIT_MAX;
@@ -696,6 +710,18 @@ mod tests {
         assert!(out.html.contains("🔔 <b>Needs your decision</b> · ppm"));
         let secret = json!({"kind":"needs_decision","title":"x","body":"key sk-ant-api03-abcdefghijklmnopqrstuvwx","payload":{}});
         assert!(format_manager_card(view(&secret, true), Detail::Full).html.contains("1 secret-looking value hidden"));
+    }
+
+    #[test]
+    fn a_retire_card_shows_its_effect_line_and_offers_remove_keep_lock() {
+        let card = json!({"kind":"lesson","status":"open","title":"This lesson may not be helping","body":"\"Take the lock.\" · 30 runs since, rough 18% → 22%.",
+            "payload":{"learnItem":"li-1","retire":{"verdict":"hurt","line":"Since Dec 1 · 30 runs · rough 18% → 22% · corrections 1 → 3 · probably hurt","lesson":"Take the lock.","target":"memory"}}});
+        let out = format_manager_card(view(&card, true), Detail::Full);
+        assert_eq!(out.buttons.iter().map(|b| b.op).collect::<Vec<_>>(), vec![Op::LessonRemove, Op::LessonKeep, Op::LessonLock]);
+        assert!(out.html.contains("<i>Since Dec 1 · 30 runs · rough 18% → 22% · corrections 1 → 3 · probably hurt</i>"), "{}", out.html);
+        assert!(!out.buttons.iter().any(|b| b.op == Op::LessonSave), "a retire card is not a proposal");
+        let answered = json!({"kind":"lesson","status":"answered","title":"t","body":"b","payload":card["payload"].clone()});
+        assert!(format_manager_card(view(&answered, true), Detail::Full).buttons.is_empty());
     }
 
     #[test]

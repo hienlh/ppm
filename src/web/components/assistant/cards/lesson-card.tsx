@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 import { rejectLesson, saveLesson } from "@/lib/learn-api";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { LESSON_TARGET_LABEL, type LessonTarget } from "../../../../shared/learn-items";
+import { RoomPicker, useLessonRoom } from "../../learning/lesson-room";
 import { CardButton, CardShell } from "./card-shell";
 import { useCardAction } from "./use-card-action";
 
@@ -31,11 +32,15 @@ export function LessonCard({ card, onCard }: Props) {
   const [target, setTarget] = useState<LessonTarget>(learn?.target ?? "memory");
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(learn?.lesson ?? "");
+  const [retire, setRetire] = useState<string | null>(null);
+  const open = card.status === "open";
+  const room = useLessonRoom(itemId, target, open && learn?.status === "proposed");
   if (!learn || !itemId) return null;
   const blocked = learn.status === "blocked";
-  const open = card.status === "open";
   const edited = text.trim() !== learn.lesson.trim();
-  const save = () => run(() => saveLesson(itemId, target, edited ? text.trim() : undefined));
+  // A full place needs one lesson in force ticked to retire before Save (phase C).
+  const needsPick = !!room?.full && !retire;
+  const save = () => run(() => saveLesson(itemId, target, edited ? text.trim() : undefined, room?.full ? retire ?? undefined : undefined));
   return (
     <CardShell
       card={card}
@@ -43,7 +48,7 @@ export function LessonCard({ card, onCard }: Props) {
       error={error}
       actions={open && !blocked ? (
         <>
-          <CardButton variant="primary" disabled={busy || !text.trim()} onClick={() => void save()}>
+          <CardButton variant="primary" disabled={busy || !text.trim() || needsPick} onClick={() => void save()}>
             <Save className="size-3.5" />Save
           </CardButton>
           <CardButton disabled={busy} onClick={() => setEditing((e) => !e)}>
@@ -92,7 +97,7 @@ export function LessonCard({ card, onCard }: Props) {
               role="radio"
               aria-checked={target === t}
               disabled={busy}
-              onClick={() => setTarget(t)}
+              onClick={() => { setTarget(t); setRetire(null); }}
               className={cn(
                 "rounded-full border px-2.5 py-0.5 text-xs",
                 target === t ? "border-primary bg-accent-wash text-primary" : "border-border text-text-secondary hover:bg-panel-2",
@@ -103,6 +108,7 @@ export function LessonCard({ card, onCard }: Props) {
           ))}
         </fieldset>
       )}
+      {open && !blocked && room && <RoomPicker room={room} value={retire} onChange={setRetire} disabled={busy} />}
       {open && !blocked && target !== "memory" && (
         <p className="text-xs text-text-subtle">Saving opens a rules change for you to approve; it is not in force until then.</p>
       )}

@@ -32,6 +32,11 @@ pub(crate) struct Tally {
     pub cost_usd: Option<f64>,
     pub tokens_in: Option<i64>,
     pub tokens_out: Option<i64>,
+    /// Memories the turn read (`m-…` ids named by a `memory_read` / `memory_search` call or its result), for the
+    /// effect lines (phase C: a memory is judged only on the runs that used it).
+    pub memory_refs: Vec<String>,
+    /// The tool-use ids of this turn's memory calls, so their results are read for ids too.
+    pub memory_calls: Vec<String>,
 }
 
 impl Tally {
@@ -42,7 +47,20 @@ impl Tally {
     /// One provider event of this turn.
     pub(crate) fn see(&mut self, event: &Value) {
         match event["type"].as_str() {
-            Some("tool_result") if event["isError"] == true => self.tool_errors += 1,
+            Some("tool_use") if is_memory_call(event) => {
+                if let Some(id) = event["toolUseId"].as_str() {
+                    self.memory_calls.push(id.to_owned());
+                }
+                self.note_memory_ids(&event["input"].to_string());
+            }
+            Some("tool_result") => {
+                if event["isError"] == true {
+                    self.tool_errors += 1;
+                } else if event["toolUseId"].as_str().is_some_and(|id| self.memory_calls.iter().any(|c| c == id)) {
+                    let output = event["output"].as_str().map(str::to_owned).unwrap_or_else(|| event["output"].to_string());
+                    self.note_memory_ids(&output);
+                }
+            }
             Some("error") => self.errors += 1,
             Some("done") => {
                 if let Some(sub) = event["resultSubtype"].as_str() {
@@ -66,9 +84,46 @@ impl Tally {
         }
     }
 
+    fn note_memory_ids(&mut self, text: &str) {
+        for id in memory_ids(text) {
+            if !self.memory_refs.contains(&id) && self.memory_refs.len() < 200 {
+                self.memory_refs.push(id);
+            }
+        }
+    }
+
     pub(crate) fn finish(self, turn_id: Option<String>, end_kind: &'static str, ended_at: i64) -> Outcome {
         Outcome { turn_id, origin: self.origin.clone(), end_kind, ended_at, tally: self }
     }
+}
+
+/// A PPM memory read: `mcp__ppm-tabs__memory_read`, Codex's `ppm_tabs:memory_search`, or a call wrapped as
+/// `{server, tool, arguments}`.
+fn is_memory_call(event: &Value) -> bool {
+    let named = |v: &Value| v.as_str().is_some_and(|t| t.ends_with("memory_read") || t.ends_with("memory_search"));
+    named(&event["tool"]) || named(&event["input"]["tool"])
+}
+
+/// Every `m-` + 8 hex digits in `text` standing as a word of its own.
+pub(crate) fn memory_ids(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i + 10 <= b.len() {
+        let starts = b[i] == b'm' && b[i + 1] == b'-' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'-'));
+        let hex = starts && b[i + 2..i + 10].iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+        let ends = hex && b.get(i + 10).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'-'));
+        if ends {
+            let id = text[i..i + 10].to_owned();
+            if !out.contains(&id) {
+                out.push(id);
+            }
+            i += 10;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// A finished turn as the trace saw it. `end_kind`: `done` (the provider said so), `run_failed`, `no_done` (the
@@ -175,14 +230,15 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     let verdict = spec.as_ref().and_then(|s| s.2.clone());
     let grade = grade(o, false, verdict.as_deref());
     let t = &o.tally;
+    let in_force = super::effects::in_force_json(db, session, project, &t.memory_refs)?;
     db.execute(
         "INSERT INTO run_outcomes(session_id,project,provider_id,turn_id,origin,started_at,ended_at,grade,end_kind,subtype,
-           tool_errors,errors,approvals_denied,hard_limits,corrected,cost_usd,tokens_in,tokens_out,spec_slug,spec_task,spec_verdict)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)",
+           tool_errors,errors,approvals_denied,hard_limits,corrected,cost_usd,tokens_in,tokens_out,spec_slug,spec_task,spec_verdict,in_force_json)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)",
         params![
             session, project, provider, o.turn_id, o.origin, t.started_at, o.ended_at, grade, o.end_kind, t.subtype,
             t.tool_errors, t.errors, t.approvals_denied, t.hard_limits, t.cost_usd, t.tokens_in, t.tokens_out,
-            spec.as_ref().map(|s| &s.0), spec.as_ref().map(|s| &s.1), verdict
+            spec.as_ref().map(|s| &s.0), spec.as_ref().map(|s| &s.1), verdict, in_force
         ],
     )?;
     let id = db.last_insert_rowid();
@@ -375,6 +431,18 @@ mod tests {
         let mut codex = Tally::new(5, "ws");
         codex.see(&json!({"type": "done", "costUsd": 0}));
         assert_eq!(codex.cost_usd, None, "a provider that reports no cost stores none, not zero");
+    }
+
+    #[test]
+    fn a_tally_notes_the_memories_a_turn_read() {
+        let mut t = Tally::new(5, "ws");
+        t.see(&json!({"type": "tool_use", "tool": "mcp__ppm-tabs__memory_read", "toolUseId": "u1", "input": {"id": "m-0a3d3309"}}));
+        t.see(&json!({"type": "tool_use", "tool": "ppm_tabs:memory_search", "toolUseId": "u2", "input": {"query": "deploy"}}));
+        t.see(&json!({"type": "tool_result", "toolUseId": "u2", "output": "m-d4cd7ddf  scroll jumps\nm-0a3d3309 again; xm-11111111 m-2222222 m-ABCDEF12"}));
+        t.see(&json!({"type": "tool_use", "tool": "Bash", "toolUseId": "u3", "input": {"command": "echo m-99999999"}}));
+        t.see(&json!({"type": "tool_result", "toolUseId": "u3", "output": "m-99999999"}));
+        assert_eq!(t.memory_refs, vec!["m-0a3d3309".to_owned(), "m-d4cd7ddf".to_owned()], "only memory calls, only whole ids");
+        assert_eq!(memory_ids("(m-0123abcd)"), vec!["m-0123abcd".to_owned()]);
     }
 
     #[test]

@@ -587,6 +587,8 @@ async fn run() -> storage::Result<()> {
     next_step::live::start((*root).clone());
     // ppm/154: rough runs reviewed once their chat has been quiet (only with Learn from rough runs on).
     learn::triggers::start((*root).clone());
+    // ppm/154 phase C: each lesson's effect measured once a day (SQL only), retire cards when effects are on.
+    learn::effects::start((*root).clone());
     let shutdown_signals = ShutdownSignals::install(&root.home);
     assistant::startup::start((*root).clone());
     // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire.

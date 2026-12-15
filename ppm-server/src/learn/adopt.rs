@@ -51,6 +51,16 @@ async fn close_card(s: &Server, card: Option<String>, note: &str, channel: &str)
 /// Save: `target` must be one this chat can keep (`cards::targets_for`); `lesson` is the person's edit, linted again.
 /// `channel` is where the press came from (`ppm`, `telegram`), for the card's answer.
 pub(crate) async fn save(s: &Server, id: &str, target: &str, edited: Option<String>, channel: &str) -> Result<Value, api::Failure> {
+    save_replacing(s, id, target, edited, None, channel).await
+}
+
+/// Save, and when the place is full retire `retire` to make room (phase C consolidation): a lesson in force in the same
+/// place, not locked. A rules line is taken out before the new one is held (the layer never holds 13); a memory is
+/// written first and the old one archived after, so a failed write loses nothing. Either way the old lesson is retired
+/// with reason `consolidated`, and Restore brings it back.
+pub(crate) async fn save_replacing(
+    s: &Server, id: &str, target: &str, edited: Option<String>, retire_id: Option<String>, channel: &str,
+) -> Result<Value, api::Failure> {
     let target = reflect::Target::parse(target).ok_or_else(|| api::bad("target must be memory, agent_rules or project_rules"))?;
     let id_owned = id.to_owned();
     let prepared = api::db(s.clone(), move |db| {
@@ -83,9 +93,22 @@ pub(crate) async fn save(s: &Server, id: &str, target: &str, edited: Option<Stri
         }
         let scope_id = if target == reflect::Target::AgentRules { session.to_owned() } else { it["project"].as_str().unwrap_or("").to_owned() };
         let (cap, what) = if target == reflect::Target::Memory { (items::CAP_MEMORIES, "memories") } else { (items::CAP_RULE_LINES, "rule lines") };
-        if items::adopted_count(db, it["project"].as_str().unwrap_or(""), target, &scope_id)? >= cap {
-            return Err(refuse(StatusCode::CONFLICT, format!("PPM already keeps {cap} learned {what} here. Remove one in Learning first.")));
-        }
+        let full = items::adopted_count(db, it["project"].as_str().unwrap_or(""), target, &scope_id)? >= cap;
+        let old = match (full, retire_id) {
+            (false, _) => None,
+            (true, None) => {
+                return Err(refuse(StatusCode::CONFLICT, format!("PPM already keeps {cap} learned {what} here. Pick one to remove (in Learning) so this one fits.")));
+            }
+            (true, Some(old_id)) => {
+                let fits = super::effects::room(db, &it, target)?["inForce"]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|i| i["id"] == old_id.as_str() && i["locked"] != true));
+                if !fits {
+                    return Err(api::bad("The lesson to remove must be one in force in the same place, and not locked"));
+                }
+                Some(old_id)
+            }
+        };
         let place = match target {
             reflect::Target::Memory => (None, api::project_path(db, it["project"].as_str().unwrap_or(""))?),
             _ => {
@@ -97,21 +120,39 @@ pub(crate) async fn save(s: &Server, id: &str, target: &str, edited: Option<Stri
         if !claim(db, &id_owned, now_ms())? {
             return Err(refuse(StatusCode::CONFLICT, "This lesson was already decided"));
         }
-        Ok((it, lesson, place))
+        Ok((it, lesson, place, old))
     })
     .await?;
-    let (it, lesson, (rules_kind, place)) = prepared;
+    let (it, lesson, (rules_kind, place), old) = prepared;
+    if let (Some(old), Some(_)) = (&old, rules_kind) {
+        if let Err(e) = retire_consolidated(s, old, channel).await {
+            let id2 = id.to_owned();
+            let _ = api::db(s.clone(), move |db| Ok(release(db, &id2)?)).await;
+            return Err(e);
+        }
+    }
     let written = write_saved(s, id, &lesson, target, rules_kind, &place).await;
     if written.is_err() {
         let id2 = id.to_owned();
         let _ = api::db(s.clone(), move |db| Ok(release(db, &id2)?)).await;
     }
     let note = written?;
+    if let (Some(old), None) = (&old, rules_kind) {
+        if let Err(e) = retire_consolidated(s, old, channel).await {
+            log_warn!("learn", "lesson {id} saved, but {old} was not retired: {}", e.1);
+        }
+    }
     let card = it["cardId"].as_str().map(str::to_owned);
     close_card(s, card, note, channel).await;
     super::announce(s, it["project"].as_str().unwrap_or(""));
     let id2 = id.to_owned();
     api::db(s.clone(), move |db| item(db, &id2)).await
+}
+
+async fn retire_consolidated(s: &Server, old: &str, channel: &str) -> Result<Value, api::Failure> {
+    let out = retire(s, old, "consolidated").await?;
+    super::effects::close_retire_cards(s, old, "Removed to make room", channel).await;
+    Ok(out)
 }
 
 /// A Save in progress holds the item: `base_revision` is `saving:<ms>` until the write lands (then it is the memory's
@@ -474,6 +515,39 @@ mod tests {
         let err = save(&s, &id, "project_rules", None, "ppm").await.unwrap_err();
         assert!(err.1.contains("already"), "{}", err.1);
         assert_eq!(items::get(&db, &id).unwrap().unwrap()["baseRevision"], Value::Null, "claim released");
+    }
+
+    #[tokio::test]
+    async fn a_full_place_saves_only_by_retiring_a_lesson_in_force_there() {
+        let (_tmp, s, db, _) = seed();
+        let mut olds = Vec::new();
+        for n in 0..items::CAP_MEMORIES {
+            let lesson = reflect::Lesson { cue: format!("old cue {n}"), lesson: format!("Old lesson {n}."), evidence: "e".into(), confidence: "high".into(), target: reflect::Target::Memory };
+            let id = items::insert(&db, &items::NewItem {
+                project: "alpha", scope_kind: "project", scope_id: "alpha", lesson: &lesson, status: "adopted", lint: &[],
+                source_session: "chat-0", source_turns: &[], cost_usd: None, now: 1,
+            })
+            .unwrap();
+            // Kept where a real Save keeps it; the memory itself need not exist (Remove tolerates one already gone).
+            db.execute("UPDATE learn_items SET adopted_ref=?2 WHERE id=?1", rusqlite::params![id, format!("m-{n:08x}")]).unwrap();
+            olds.push(id);
+        }
+        items::set_locked(&db, &olds[0], true).unwrap();
+        let id = proposed(&db, reflect::Target::Memory);
+        let full = save(&s, &id, "memory", None, "ppm").await.unwrap_err();
+        assert_eq!(full.0, StatusCode::CONFLICT);
+        assert!(full.1.contains("Pick one to remove"), "{}", full.1);
+        let locked = save_replacing(&s, &id, "memory", None, Some(olds[0].clone()), "ppm").await.unwrap_err();
+        assert_eq!(locked.0, StatusCode::BAD_REQUEST, "a locked lesson is never the one removed");
+        assert!(save_replacing(&s, &id, "memory", None, Some("li-nope".into()), "ppm").await.is_err());
+        assert_eq!(items::get(&db, &id).unwrap().unwrap()["baseRevision"], Value::Null, "a refused Save claims nothing");
+        let saved = save_replacing(&s, &id, "memory", None, Some(olds[5].clone()), "ppm").await.unwrap();
+        assert_eq!(saved["status"], "adopted");
+        let old = items::get(&db, &olds[5]).unwrap().unwrap();
+        assert_eq!((old["status"].as_str(), old["retireReason"].as_str()), (Some("retired"), Some("consolidated")));
+        assert_eq!(items::adopted_count(&db, "alpha", reflect::Target::Memory, "alpha").unwrap(), items::CAP_MEMORIES);
+        // A lesson removed to make room comes back through Restore, like any other.
+        assert_eq!(restore(&s, &olds[5]).await.unwrap()["status"], "proposed");
     }
 
     fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
