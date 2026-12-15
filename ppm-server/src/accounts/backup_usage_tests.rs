@@ -32,7 +32,8 @@ async fn usage_import_returns_before_probe_skips_disabled_and_survives_failure()
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst),1,"disabled account was not sampled");
+    tokio::time::sleep(super::super::ACCOUNT_STAGGER + std::time::Duration::from_millis(100)).await;
+    assert_eq!(calls.load(Ordering::SeqCst),1,"disabled account was not sampled after the stagger");
     let backup=seal(&json!([row("failed-import","active")]),"test-password").unwrap();
     super::super::claude_usage::TEST_BASE.scope(base,async {
         let response=import_with(server.clone(),OriginalUri("/api/accounts/import".parse().unwrap()),json!({"data":backup.to_string(),"password":"test-password"})).await.unwrap();
