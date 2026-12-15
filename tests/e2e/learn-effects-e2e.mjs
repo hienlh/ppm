@@ -155,8 +155,10 @@ try {
   await shot(asst, "desktop-retire-card.png");
   await rulesCard.getByRole("button", { name: "Remove" }).click();
   await waitFor("the rules lesson retired", async () => (await item("li-rules")).status === "retired");
-  const accepted = new DatabaseSync(dbFile, { readOnly: true }).prepare("SELECT accepted FROM org_rules WHERE scope_kind='project' AND scope_id=?").get(app).accepted;
-  assert.equal(accepted, "- Be brief\n", "Remove took the line out and kept the person's own");
+  // The lesson is marked retired first and its line taken out right after: wait for the line, not the status.
+  const accepted = () => new DatabaseSync(dbFile, { readOnly: true }).prepare("SELECT accepted FROM org_rules WHERE scope_kind='project' AND scope_id=?").get(app).accepted;
+  await waitFor("the line taken out", async () => accepted() === "- Be brief\n", 10000).catch(() => {});
+  assert.equal(accepted(), "- Be brief\n", "Remove took the line out and kept the person's own");
   await memCard.scrollIntoViewIfNeeded();
   await memCard.getByRole("button", { name: "Keep" }).click();
   await waitFor("the memory card answered", async () => !(await memCard.getByRole("button", { name: "Keep" }).isVisible().catch(() => false)));
