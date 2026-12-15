@@ -176,6 +176,10 @@ async fn speak_ended(s: Server, ended: Ended, turn_id: Option<String>, anchor: O
     }
     let home = s.home.clone();
     if !tokio::task::spawn_blocking(move || crate::speech::tts::install::installed(&home)).await.unwrap_or(false) {
+        if f.source == "telegram" {
+            let lang = if super::spoken::looks_vietnamese(&ended.answer) { "vi" } else { "en" };
+            events::emit_no_voice(events::NoVoice { session_id: f.session_id.clone(), lang });
+        }
         return;
     }
     let keys = events::keys_of(&ended.answer, f.voice_path.as_deref(), turn_id.as_deref());

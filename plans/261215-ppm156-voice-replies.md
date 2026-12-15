@@ -17,12 +17,14 @@ The user's choice (card 441f77aa, 2026-12-15): **the browser's own voice by defa
 - Cause of "the browser option is gone": since TS `c92c1285c` (2026-11-20, voice messages) the mic records a voice message whenever `voice_message.enabled` is on, and Settings hides the "Speech to text" choice. The live ppm-rs has `voice_message.enabled: true`.
 - Settings → Voice always shows the choice: Browser (default where the browser has `SpeechRecognition`) / PPM on this computer (Whisper; with voice messages on, the mic records a voice message as today). Says why the browser cannot (Firefox has no recogniser; plain HTTP blocks the mic). Device-local, as `voiceEngine` already is.
 
-## Commit 3 — The PPM voice on this computer (TS H as is)
+## Commit 3 — The PPM voice on this computer, reading the whole answer
 
-- `ppm-server/src/speech/tts/`: catalog (sherpa-onnx v2.0.3 `-lib` archives + Supertonic 3, pinned SHA-256), install/uninstall (409 without `acceptLicense`, `tts/license-accepted.json`, `.part` + verify + staging + swap, Windows' own `tar.exe`, `bzip2` named when missing), `speech_pauses.rs`, the synth protocol.
-- FFI: `#[repr(C)]` structs written from the v2.0.3 header with compile-time size/offset asserts (456/424/104 as TS pins), the library opened with `dlopen`/`LoadLibraryW`, the progress callback for piece-by-piece output. One reply = one `ppm-server __tts_synth__` process (fresh per reply, one at a time, 90 s SIGKILL timeout, library folder first in `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH`/`PATH`).
-- Voice replies: spoken text (strip + Haiku `{lang, spoken}` + fallback, vault scrub), the follower on the chat lifecycle (same rules as voice self-learning), Ogg/Opus via ffmpeg, the per-session index (`voice:`, `turn:`, `text:` keys), the stream registry and `GET /api/speech/voice-replies/stream/:id` NDJSON, `/speak`, `/tts/preview`, `voice-reply:ready|started` on `/ws/global`, Telegram `sendVoice` for a turn opened from Telegram (caption "Giọng đọc AI"). With `engine: "browser"` the host makes replies only for Telegram turns; the tab speaks itself.
-- Tests: TS unit tests ported to Rust (struct layout, pauses, catalog/runner, install with local archives, spoken text, follower, stream, index/settings, keys); TS web tests as is. Real end to end on a scratch home (downloads go there).
+TS group H (sherpa-onnx install, FFI, `__tts_synth__` per reply, voice replies, streams, Telegram voice notes, the `voice-replies-2026-12` intro) was already ported on main (`p89-h1`…`h3`, see `docs/ts-sync.md` row H); this commit only changes it to fit the browser default and ppm/155's ask:
+
+- `spoken.rs`: Haiku makes the whole answer speakable (numbers, codes, abbreviations as words; code, paths, links left out) instead of a 90-word summary; up to 4,000 characters cut at a sentence; 45 s for Haiku; without it the stripped answer is read as it is.
+- `audio.rs` `synth_timeout`: 90 s plus 40 ms a character past 1,000.
+- With Auto-listen on and no PPM voice installed, a Telegram voice note gets one plain text note per chat saying so (`deliver_no_voice`).
+- `docs/ts-sync.md` → Deliberate differences: browser default, whole answer, the Telegram note, the Speech to text chooser.
 
 ## Out of scope
 
