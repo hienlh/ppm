@@ -784,11 +784,13 @@ pub(crate) mod native {
             unsafe {
                 let all = IOReportCopyAllChannels(0, 0);
                 if all.is_null() {
+                    release(channels_key);
                     return None;
                 }
                 let list = CFDictionaryGetValue(all, channels_key);
                 if list.is_null() {
                     release(all);
+                    release(channels_key);
                     return None;
                 }
                 let count = CFArrayGetCount(list);
@@ -807,6 +809,7 @@ pub(crate) mod native {
                 }
                 if !keep.contains(&true) {
                     release(all);
+                    release(channels_key);
                     return None;
                 }
                 let filtered = CFArrayCreateMutableCopy(std::ptr::null(), 0, list);
@@ -823,9 +826,15 @@ pub(crate) mod native {
                 let subscription = IOReportCreateSubscription(std::ptr::null(), desired, &mut subscribed, 0, std::ptr::null());
                 if subscription.is_null() {
                     release(desired);
+                    release(channels_key);
                     return None;
                 }
-                let channels = if subscribed.is_null() { desired } else { subscribed };
+                let channels = if subscribed.is_null() {
+                    desired
+                } else {
+                    release(desired);
+                    subscribed
+                };
                 Some(IoReport { subscription, channels, channels_key, labels: HashMap::new(), previous: None })
             }
         }
@@ -972,8 +981,6 @@ pub(crate) mod native {
         smc: Option<(Smc, SmcSampler)>,
         io: Option<IoReport>,
         nand: Option<Nand>,
-        dvfs: Option<DvfsTables>,
-        dvfs_tried_at: Option<Instant>,
         epoch: Instant,
     }
 
@@ -987,8 +994,29 @@ pub(crate) mod native {
         super::super::native::sysctl_i64(c"hw.optional.arm64") == Some(1.0)
     }
 
-    /// Everything opened on first use (~70 ms: the SMC plan, IOReport's channel walk, the HID services and `ioreg`
-    /// for the clock tables); a failed clock-table read is retried a minute later.
+    /// The power manager's clock tables, and when they were last asked for.
+    static DVFS: Mutex<(Option<DvfsTables>, Option<Instant>)> = Mutex::new((None, None));
+
+    /// The clock tables, read from `ioreg` on first use and retried a minute after a failure. `ioreg` runs outside
+    /// both locks (it may take its whole 5 s), so a tick meanwhile goes on without clocks rather than waiting.
+    fn dvfs_tables() -> Option<DvfsTables> {
+        {
+            let mut g = DVFS.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0.is_some() || g.1.is_some_and(|t| t.elapsed().as_secs() < 60) {
+                return g.0.clone();
+            }
+            g.1 = Some(Instant::now());
+        }
+        let read = super::super::native::run(&PMGR_ARGV, std::time::Duration::from_secs(5))
+            .and_then(|xml| parse_pmgr_dvfs(crate::darwin_plist::parse_plist_xml(&xml).as_ref()));
+        let mut g = DVFS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.is_none() {
+            g.0 = read;
+        }
+        g.0.clone()
+    }
+
+    /// Everything opened on first use (~70 ms: the SMC plan, IOReport's channel walk and the HID services).
     fn with_all<T>(f: impl FnOnce(&mut All) -> T) -> T {
         let mut guard = SENSORS.lock().unwrap_or_else(|e| e.into_inner());
         let all = guard.0.get_or_insert_with(|| {
@@ -1001,33 +1029,27 @@ pub(crate) mod native {
                 smc,
                 io: if silicon { IoReport::open() } else { None },
                 nand: if silicon { Nand::open() } else { None },
-                dvfs: None,
-                dvfs_tried_at: None,
                 epoch: Instant::now(),
             }
         });
-        if all.dvfs.is_none() && all.dvfs_tried_at.is_none_or(|t| t.elapsed().as_secs() >= 60) {
-            all.dvfs_tried_at = Some(Instant::now());
-            all.dvfs = super::super::native::run(&PMGR_ARGV, std::time::Duration::from_secs(5))
-                .and_then(|xml| parse_pmgr_dvfs(crate::darwin_plist::parse_plist_xml(&xml).as_ref()));
-        }
         f(all)
     }
 
     /// One tick of every sensor.
     pub(crate) fn read() -> Sensors {
+        let dvfs = dvfs_tables();
         with_all(|all| {
             let epoch = all.epoch;
             let smc = all.smc.as_mut().map(|(smc, sampler)| sampler.read(smc, &mut || epoch.elapsed().as_secs_f64() * 1000.0));
-            let io = all.io.as_mut().and_then(|io| io.delta(all.dvfs.as_ref()));
+            let io = all.io.as_mut().and_then(|io| io.delta(dvfs.as_ref()));
             let drive = all.nand.as_mut().and_then(Nand::read);
-            combine(smc, io, drive, all.dvfs.as_ref())
+            combine(smc, io, drive, dvfs.as_ref())
         })
     }
 
     /// The power manager's clock tables, for the CPU inventory's top clock.
     pub(crate) fn dvfs() -> Option<DvfsTables> {
-        with_all(|all| all.dvfs.clone())
+        dvfs_tables()
     }
 }
 

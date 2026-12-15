@@ -69,6 +69,11 @@ impl Plist {
     }
 }
 
+/// Containers nested deeper than this are refused, in both formats: a `Plist` is dropped, cloned and compared
+/// recursively, and a 1 MiB file can nest 100k arrays, which would overflow the stack (an abort, not a panic). The
+/// plists PPM reads (Info.plist, `diskutil`, `ioreg -d ≤ 3`) nest a few levels.
+pub(crate) const MAX_PLIST_DEPTH: usize = 64;
+
 enum Frame {
     Dict(HashMap<String, Plist>, Option<String>),
     Array(Vec<Plist>),
@@ -151,6 +156,9 @@ pub(crate) fn parse_plist_xml(xml: &str) -> Option<Plist> {
                             return None;
                         }
                     } else {
+                        if stack.len() >= MAX_PLIST_DEPTH {
+                            return None;
+                        }
                         stack.push(Frame::Dict(HashMap::new(), None));
                     }
                 }
@@ -160,6 +168,9 @@ pub(crate) fn parse_plist_xml(xml: &str) -> Option<Plist> {
                             return None;
                         }
                     } else {
+                        if stack.len() >= MAX_PLIST_DEPTH {
+                            return None;
+                        }
                         stack.push(Frame::Array(Vec::new()));
                     }
                 }
@@ -368,6 +379,18 @@ mod tests {
         assert_eq!(Plist::Data(b"t8103\0\0".to_vec()).cstring().as_deref(), Some("t8103"));
         assert_eq!(Plist::Data(vec![0]).cstring(), None);
         assert_eq!(Plist::Str("x".into()).cstring().as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn nesting_past_the_depth_limit_is_refused() {
+        let nest = |n: usize| format!("<plist>{}<true/>{}</plist>", "<array>".repeat(n), "</array>".repeat(n));
+        assert!(parse_plist_xml(&nest(MAX_PLIST_DEPTH)).is_some());
+        assert_eq!(parse_plist_xml(&nest(MAX_PLIST_DEPTH + 1)), None);
+        // 100k levels fit in an Info.plist's 1 MiB; built, they would overflow the stack when dropped.
+        assert_eq!(parse_plist_xml(&nest(100_000)), None);
+        let dicts = |n: usize| format!("<plist>{}<true/>{}</plist>", "<dict><key>k</key>".repeat(n), "</dict>".repeat(n));
+        assert!(parse_plist_xml(&dicts(MAX_PLIST_DEPTH)).is_some());
+        assert_eq!(parse_plist_xml(&dicts(MAX_PLIST_DEPTH + 1)), None);
     }
 
     #[test]
