@@ -21,7 +21,11 @@ pub(crate) const ICON_PX: u32 = 64;
 
 const MAGIC: &[u8; 8] = b"bplist00";
 const TRAILER_BYTES: usize = 32;
-const MAX_DEPTH: usize = 64;
+use crate::darwin_plist::MAX_PLIST_DEPTH as MAX_DEPTH;
+/// Values the parsed tree may hold. An object is read once, but every reference to it is a copy of its tree, so
+/// arrays naming the next one twice would unfold to 2^depth values from a few hundred bytes; an Info.plist holds a
+/// few thousand.
+const MAX_NODES: usize = 100_000;
 const CF_EPOCH_SECONDS: f64 = 978_307_200.0;
 
 /// A plist file in either format: binary by its magic, XML otherwise.
@@ -43,14 +47,15 @@ struct Reader<'a> {
     ref_size: usize,
     count: usize,
     table_at: usize,
-    done: HashMap<usize, Parsed>,
+    /// Each object read, with the number of values its tree holds.
+    done: HashMap<usize, (Parsed, usize)>,
     reading: HashSet<usize>,
 }
 
 struct Malformed;
 
 /// None of the file is trusted: every offset and count is checked, a reference back to an object still being read is
-/// a cycle, and each object is read once and shared (arrays naming the next one twice would otherwise unfold to 2^n).
+/// a cycle, each object is read once, and a tree that would hold more than `MAX_NODES` values is refused.
 pub(crate) fn parse_plist_binary(b: &[u8]) -> Option<Plist> {
     if b.len() < MAGIC.len() + TRAILER_BYTES || !b.starts_with(MAGIC) {
         return None;
@@ -68,7 +73,7 @@ pub(crate) fn parse_plist_binary(b: &[u8]) -> Option<Plist> {
         return None;
     }
     let mut r = Reader { b, limit: t, offset_size, ref_size, count, table_at, done: HashMap::new(), reading: HashSet::new() };
-    r.object(top, 0).ok().flatten()
+    r.object(top, 0).ok().and_then(|(v, _)| v)
 }
 
 impl Reader<'_> {
@@ -122,7 +127,8 @@ impl Reader<'_> {
         Ok((n as usize, at + 2 + (1usize << (m & 0x0f))))
     }
 
-    fn object(&mut self, index: usize, depth: usize) -> Result<Parsed, Malformed> {
+    /// The object and the number of values its tree holds.
+    fn object(&mut self, index: usize, depth: usize) -> Result<(Parsed, usize), Malformed> {
         if index >= self.count || depth > MAX_DEPTH {
             return Err(Malformed);
         }
@@ -139,22 +145,34 @@ impl Reader<'_> {
         Ok(v)
     }
 
-    fn refs(&mut self, start: usize, n: usize, depth: usize) -> Result<Vec<Parsed>, Malformed> {
-        (0..n)
-            .map(|i| {
-                let r = self.uint(start + i * self.ref_size, self.ref_size)? as usize;
-                self.object(r, depth + 1)
-            })
-            .collect()
+    /// `n` references, stopping before a copy would take the values past `MAX_NODES`.
+    fn refs(&mut self, start: usize, n: usize, depth: usize, nodes: &mut usize) -> Result<Vec<Parsed>, Malformed> {
+        let mut out = Vec::with_capacity(n.min(1024));
+        for i in 0..n {
+            let r = self.uint(start + i * self.ref_size, self.ref_size)? as usize;
+            if let Some((_, size)) = self.done.get(&r) {
+                if *nodes + size > MAX_NODES {
+                    return Err(Malformed);
+                }
+            }
+            let (v, size) = self.object(r, depth + 1)?;
+            *nodes += size;
+            if *nodes > MAX_NODES {
+                return Err(Malformed);
+            }
+            out.push(v);
+        }
+        Ok(out)
     }
 
-    fn read(&mut self, at: usize, depth: usize) -> Result<Parsed, Malformed> {
+    fn read(&mut self, at: usize, depth: usize) -> Result<(Parsed, usize), Malformed> {
         if at < MAGIC.len() || at >= self.limit {
             return Err(Malformed);
         }
         let marker = self.b[at];
         let info = marker & 0x0f;
-        Ok(match marker >> 4 {
+        let mut nodes = 1;
+        let v = match marker >> 4 {
             0x0 => match marker {
                 0x08 => Some(Plist::Bool(false)),
                 0x09 => Some(Plist::Bool(true)),
@@ -190,13 +208,13 @@ impl Reader<'_> {
             0xa | 0xc => {
                 let (n, start) = self.length(at, info)?;
                 self.end(start, n.checked_mul(self.ref_size).ok_or(Malformed)?)?;
-                Some(Plist::Array(self.refs(start, n, depth)?.into_iter().flatten().collect()))
+                Some(Plist::Array(self.refs(start, n, depth, &mut nodes)?.into_iter().flatten().collect()))
             }
             0xd => {
                 let (n, start) = self.length(at, info)?;
                 self.end(start, n.checked_mul(2 * self.ref_size).ok_or(Malformed)?)?;
-                let keys = self.refs(start, n, depth)?;
-                let values = self.refs(start + n * self.ref_size, n, depth)?;
+                let keys = self.refs(start, n, depth, &mut nodes)?;
+                let values = self.refs(start + n * self.ref_size, n, depth, &mut nodes)?;
                 let mut d = HashMap::new();
                 for (k, v) in keys.into_iter().zip(values) {
                     let Some(Plist::Str(k)) = k else { return Err(Malformed) };
@@ -207,7 +225,8 @@ impl Reader<'_> {
                 Some(Plist::Dict(d))
             }
             _ => return Err(Malformed),
-        })
+        };
+        Ok((v, nodes))
     }
 }
 
@@ -524,6 +543,28 @@ mod tests {
         let mut v = if s.len() < 15 { vec![0x50 | s.len() as u8] } else { vec![0x5f, 0x10, s.len() as u8] };
         v.extend(s.as_bytes());
         v
+    }
+
+    #[test]
+    fn a_tree_that_unfolds_past_the_budget_is_refused() {
+        // Object k is [k+1, k+1]: forty levels in ~200 bytes would unfold to 2^40 values.
+        let deep = 40;
+        let mut objects: Vec<Vec<u8>> = (0..deep).map(|k| vec![0xa2, k as u8 + 1, k as u8 + 1]).collect();
+        objects.push(vec![0x09]);
+        let started = std::time::Instant::now();
+        assert_eq!(parse_plist_binary(&bplist(&objects, 0)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "refused at once, not after unfolding");
+
+        // Shared objects within the budget still read: 2^10 copies of `true`.
+        let mut small: Vec<Vec<u8>> = (0..10).map(|k| vec![0xa2, k as u8 + 1, k as u8 + 1]).collect();
+        small.push(vec![0x09]);
+        let mut leaf = parse_plist_binary(&bplist(&small, 0)).unwrap();
+        for _ in 0..10 {
+            let Plist::Array(items) = leaf else { panic!("an array") };
+            assert_eq!(items.len(), 2);
+            leaf = items.into_iter().next().unwrap();
+        }
+        assert_eq!(leaf, Plist::Bool(true));
     }
 
     #[test]
