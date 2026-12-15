@@ -123,6 +123,11 @@ impl Tabs {
         (TabSlot(id), rx)
     }
 
+    /// Whether a tab with this id has a `/ws/global` socket open right now.
+    pub(crate) fn is_live(&self, client_id: &str) -> bool {
+        self.open.lock().unwrap().iter().any(|(_, id, _, tx)| id == client_id && !tx.is_closed())
+    }
+
     /// Sends to one socket of the tab with this id (the last one it opened) whose token `valid` still accepts; how many
     /// it went to. Never a broadcast: the request names a chat or a file of the user's.
     pub(crate) fn send(&self, client_id: &str, payload: &Value, valid: impl Fn(Option<&str>) -> bool) -> usize {
