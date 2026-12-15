@@ -122,7 +122,6 @@ pub(crate) fn turn_part(earlier: &[Totals], now: Totals) -> Totals {
 }
 
 /// Every turn's part of a chat's totals, oldest first (`turn_part` of each row against the rows before it).
-#[allow(dead_code)] // The usage list's per-turn figures (ppm/168) read it; the scorecard reads `turn_part`.
 pub(crate) fn turn_parts(rows: &[Totals]) -> Vec<Totals> {
     (0..rows.len()).map(|k| turn_part(&rows[..k], rows[k])).collect()
 }
@@ -195,36 +194,95 @@ fn limit_of(text: Option<&str>) -> Result<i64, Failure> {
     Ok(n as i64)
 }
 
+/// One `turn_usage` row: the chat's running totals when read, the turn's own part once `turns_of` has run.
+struct Row {
+    id: i64,
+    recorded_at: Option<String>,
+    model: String,
+    context_window: i64,
+    cold_start: bool,
+    cold_reason: Option<String>,
+    account_id: Option<String>,
+    account_label: Option<String>,
+    /// input, output, cache read, cache write.
+    tokens: [i64; 4],
+    cost: f64,
+}
+
+/// The chat's rows, oldest first, each with its own turn's tokens and cost in place of the running totals: the one call
+/// into `turn_parts`.
+fn turns_of(rows: Vec<Row>) -> Vec<Row> {
+    let totals: Vec<Totals> = rows
+        .iter()
+        .map(|r| {
+            let [input, output, cache_read, cache_write] = r.tokens.map(|n| n as f64);
+            Totals { cost: r.cost, input, output, cache_read, cache_write }
+        })
+        .collect();
+    rows.into_iter()
+        .zip(turn_parts(&totals))
+        .map(|(mut r, p)| {
+            r.tokens = [p.input, p.output, p.cache_read, p.cache_write].map(|n| n.round() as i64);
+            r.cost = p.cost;
+            r
+        })
+        .collect()
+}
+
+fn turn_json(r: &Row) -> Value {
+    let [input, output, read, write] = r.tokens;
+    let prefix = input + read + write;
+    let mut usage = json!({
+        "model": r.model,
+        "inputTokens": input, "outputTokens": output, "cacheReadTokens": read, "cacheWriteTokens": write,
+        "contextWindow": r.context_window, "costUsd": r.cost,
+        "cacheHitRate": if prefix > 0 { read as f64 / prefix as f64 } else { 0.0 },
+        "coldStart": r.cold_start,
+    });
+    for (key, value) in [("coldReason", &r.cold_reason), ("accountId", &r.account_id), ("accountLabel", &r.account_label)] {
+        if let Some(v) = value.as_ref().filter(|v| !v.is_empty()) {
+            usage[key] = json!(v);
+        }
+    }
+    json!({"id": r.id, "recordedAt": r.recorded_at, "usage": usage})
+}
+
+/// The last `limit` turns of the chat, newest first (all of them for a negative `limit`), with their own cost and tokens.
+fn recent_turns(c: &Connection, session: &str, limit: i64) -> rusqlite::Result<Vec<Value>> {
+    // Every row of the chat, not just the page: a turn's part needs the totals before the page too.
+    let mut st = c.prepare(
+        "SELECT id, recorded_at, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason, account_id, account_label
+         FROM turn_usage WHERE session_id=?1 ORDER BY id ASC",
+    )?;
+    let rows = st
+        .query_map([session], |r| {
+            Ok(Row {
+                id: r.get(0)?,
+                recorded_at: r.get(1)?,
+                model: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "unknown".into()),
+                tokens: [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
+                context_window: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                cost: r.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
+                cold_start: r.get::<_, i64>(9)? == 1,
+                cold_reason: r.get(10)?,
+                account_id: r.get(11)?,
+                account_label: r.get(12)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let turns = turns_of(rows);
+    // SQLite's `LIMIT -1` is no limit, and `LIMIT 0` none at all.
+    let keep = if limit < 0 { turns.len() } else { (limit as usize).min(turns.len()) };
+    Ok(turns.iter().rev().take(keep).map(turn_json).collect())
+}
+
 async fn list(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Reply {
     let q = super::query_first(raw.as_deref());
     let limit = limit_of(q.get("limit").map(String::as_str))?;
     let home = s.home.clone();
     db(s, move |c| {
         chat_project_path(c, &home, &name)?;
-        let mut st = c.prepare(
-            "SELECT id, recorded_at, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason, account_id, account_label
-             FROM turn_usage WHERE session_id=?1 ORDER BY id DESC LIMIT ?2",
-        )?;
-        let turns = st
-            .query_map(rusqlite::params![id, limit], |r| {
-                let (input, read, write): (i64, i64, i64) = (r.get(3)?, r.get(5)?, r.get(6)?);
-                let prefix = input + read + write;
-                let mut usage = json!({
-                    "model": r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "unknown".into()),
-                    "inputTokens": input, "outputTokens": r.get::<_, i64>(4)?, "cacheReadTokens": read, "cacheWriteTokens": write,
-                    "contextWindow": r.get::<_, Option<i64>>(7)?.unwrap_or(0), "costUsd": r.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
-                    "cacheHitRate": if prefix > 0 { read as f64 / prefix as f64 } else { 0.0 },
-                    "coldStart": r.get::<_, i64>(9)? == 1,
-                });
-                for (key, index) in [("coldReason", 10), ("accountId", 11), ("accountLabel", 12)] {
-                    if let Some(v) = r.get::<_, Option<String>>(index)?.filter(|v| !v.is_empty()) {
-                        usage[key] = json!(v);
-                    }
-                }
-                Ok(json!({"id": r.get::<_, i64>(0)?, "recordedAt": r.get::<_, Option<String>>(1)?, "usage": usage}))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ok(json!({ "turns": turns })))
+        Ok(ok(json!({ "turns": recent_turns(c, &id, limit)? })))
     })
     .await
 }
@@ -271,5 +329,109 @@ mod tests {
         // No own row (the write failed): only what was recorded before the turn began.
         assert_eq!(costs(totals_before(&c, "s", 1_000_000, 1_001_500, (Some(10.5), None)).unwrap()), vec![9.5]);
         assert_eq!(costs(totals_before(&c, "other", 1_000_000, 1_001_500, (Some(1.0), None)).unwrap()), Vec::<f64>::new());
+    }
+
+    /// A Claude `result` as the CLI sends it: `modelUsage` holds the chat's running totals, a subagent's model beside the main one.
+    fn result(main: [i64; 4], cost: f64) -> Value {
+        let [input, output, read, write] = main;
+        json!({"type": "result", "subtype": "success", "total_cost_usd": cost, "modelUsage": {
+            "claude-opus-5-5[1m]": {"inputTokens": input, "outputTokens": output, "cacheReadInputTokens": read, "cacheCreationInputTokens": write, "contextWindow": 1_000_000, "costUSD": cost - 0.5},
+            "claude-haiku-5-5": {"inputTokens": 10, "outputTokens": 20, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "contextWindow": 200_000, "costUSD": 0.5},
+        }})
+    }
+
+    fn turns(db: &Connection, limit: i64) -> Vec<Value> {
+        recent_turns(db, "s1", limit).unwrap()
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    /// 36 turns of a long chat with two CLI restarts inside the 30 shown: an `options_changed` one at turn 18 and a resume
+    /// onto another account at turn 27. Each came back with the chat's running totals restored to what they had been a few
+    /// turns before (the live manager chat: $793.90 → $787.25), and the turn that followed added its own part to that.
+    #[test]
+    fn each_row_is_its_own_turn_and_the_header_is_their_sum_across_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        // Totals before the first stored turn, as a chat older than the table has them.
+        let mut total = ([1_588_000i64, 4_000_000, 2_300_000_000, 28_000_000], 780.0f64);
+        let mut history = Vec::new(); // the totals after each turn
+        let mut want: Vec<(f64, i64, i64)> = Vec::new(); // cost, prefix, output of each turn
+        for n in 0..36usize {
+            let (cold, restored_to) = match n {
+                18 => (Some("options_changed"), Some(10)),
+                27 => (Some("resume"), Some(20)),
+                _ => (None, None),
+            };
+            if let Some(k) = restored_to {
+                // The new CLI starts from the totals the chat had after turn k, lower than where the last one stopped.
+                let at: &([i64; 4], f64) = &history[k];
+                total = (at.0, at.1);
+            }
+            // A turn grows with the chat; the one a restarted CLI answers first is small, so it stays below the turns that
+            // follow the totals it restored (the rule reads the restore as the newest earlier total not above it).
+            let part = if restored_to.is_some() {
+                ([1, 5, 100, 10], 0.17)
+            } else {
+                ([2 + n as i64, 1_000 + 10 * n as i64, 200_000 + 1_000 * n as i64, 800 + n as i64], 0.1 + 0.01 * n as f64)
+            };
+            for i in 0..4 {
+                total.0[i] += part.0[i];
+            }
+            total.1 += part.1;
+            history.push(total);
+            record(&db, "s1", &result(total.0, total.1), cold, Extra::default()).unwrap();
+            if n == 27 {
+                db.execute("UPDATE turn_usage SET account_id='acct-b', account_label='Second' WHERE id=(SELECT max(id) FROM turn_usage)", []).unwrap();
+            }
+            want.push((part.1, part.0[0] + part.0[2] + part.0[3], part.0[1]));
+        }
+        // The window of 30 holds the restart; the totals before the window still count.
+        let shown = turns(&db, 30);
+        assert_eq!(shown.len(), 30);
+        let (mut sum_cost, mut sum_uncached) = (0.0, 0);
+        for (row, w) in shown.iter().rev().zip(want[6..].iter()) {
+            let u = &row["usage"];
+            let prefix = u["inputTokens"].as_i64().unwrap() + u["cacheReadTokens"].as_i64().unwrap() + u["cacheWriteTokens"].as_i64().unwrap();
+            assert!(close(u["costUsd"].as_f64().unwrap(), w.0), "cost {} vs {}", u["costUsd"], w.0);
+            assert_eq!(prefix, w.1, "prefix");
+            assert_eq!(u["outputTokens"].as_i64().unwrap(), w.2, "output");
+            assert!(u["costUsd"].as_f64().unwrap() < 5.0, "a turn is never the chat's lifetime cost");
+            sum_cost += u["costUsd"].as_f64().unwrap();
+            sum_uncached += u["inputTokens"].as_i64().unwrap() + u["cacheWriteTokens"].as_i64().unwrap();
+        }
+        assert!(close(sum_cost, want[6..].iter().map(|w| w.0).sum()), "header cost is the sum of the rows");
+        assert!(sum_uncached < 1_000_000, "uncached re-send is a turn's own, not hundreds of millions: {sum_uncached}");
+        // Cached share: each turn's own read over its own prefix.
+        let first = &shown[shown.len() - 1]["usage"];
+        assert!(first["cacheHitRate"].as_f64().unwrap() > 0.99);
+        // Each restart row is flagged cold and costs its own turn, not the chat's lifetime and not a negative.
+        for (reason, n) in [("options_changed", 18), ("resume", 27)] {
+            let row = shown.iter().find(|r| r["usage"]["coldReason"] == reason).unwrap();
+            assert!(close(row["usage"]["costUsd"].as_f64().unwrap(), want[n].0), "{reason}: {}", row["usage"]["costUsd"]);
+        }
+        let switched = shown.iter().find(|r| r["usage"]["accountId"] == "acct-b").unwrap();
+        assert_eq!(switched["usage"]["coldReason"], "resume");
+    }
+
+    #[test]
+    fn the_first_turn_of_a_chat_is_all_its_own_and_a_repeated_total_adds_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        record(&db, "s1", &result([100, 50, 1_000, 200], 2.0), None, Extra::default()).unwrap();
+        record(&db, "s1", &result([100, 50, 1_000, 200], 2.0), None, Extra::default()).unwrap();
+        record(&db, "s1", &result([130, 90, 1_900, 200], 2.75), None, Extra::default()).unwrap();
+        // Another chat's totals never subtract from this one's.
+        record(&db, "other", &result([9_000, 9_000, 9_000_000, 9_000], 90.0), None, Extra::default()).unwrap();
+        let got: Vec<(f64, i64)> = turns(&db, 30).iter().map(|t| (t["usage"]["costUsd"].as_f64().unwrap(), t["usage"]["cacheReadTokens"].as_i64().unwrap())).collect();
+        // Newest first: +0.75 and +900 read, then a turn that added nothing, then the first.
+        assert!(close(got[0].0, 0.75) && got[0].1 == 900, "{got:?}");
+        assert!(close(got[1].0, 0.0) && got[1].1 == 0, "{got:?}");
+        assert!(close(got[2].0, 2.0) && got[2].1 == 1_000, "{got:?}");
+        assert!(turns(&db, 0).is_empty());
+        assert_eq!(turns(&db, 2).len(), 2);
+        assert_eq!(turns(&db, -1).len(), 3);
     }
 }
