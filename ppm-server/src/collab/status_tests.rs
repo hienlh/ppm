@@ -58,6 +58,8 @@ async fn a_chat_with_no_handle_shows_its_title_last_answer_and_end_from_the_db_a
         // A later turn that wrote nothing keeps the answer above, as a live handle's preview does, and moves the time.
         ("user_message", T0 + 50, json!({"type":"user_message","text":"ok"})),
         ("done", T0 + 60, json!({"type":"done","sessionId": id})),
+        // The warm CLI closing while idle is no turn's end.
+        ("turn_aborted", T0 + 70, json!({"type":"turn_aborted","reason":"cache_expired"})),
     ]);
     // A transcript far over every read bound, its title on its last line: nothing here may read it.
     // (In the fixture's own folder: a test never writes under the real `~/.claude`.)
@@ -113,7 +115,7 @@ fn the_trace_answer_is_the_newest_turn_that_wrote_text_and_is_bounded() {
     trace(&f, &id, &rows);
     let db = crate::session_trace::open(&f.server.home).unwrap();
     let last = crate::session_trace::last_answer_for_traces(&db, &[&id, &id, "not-a-trace"]).unwrap();
-    assert_eq!(last.ended_at, Some(T0 + 301));
+    assert_eq!(last.ended_at, Some(T0 + 301), "a Stop ends the open turn");
     assert_eq!(last.chunks.first().map(String::as_str), Some("chunk0 "), "the second turn, not the first");
     assert!(last.chunks.len() <= 64);
     let line = crate::chat::socket::preview_line_of(last.chunks.iter().map(String::as_str)).unwrap();

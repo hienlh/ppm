@@ -957,13 +957,28 @@ pub(crate) fn last_answer_for_traces(db: &Connection, trace_ids: &[&str]) -> rus
             continue;
         }
         seen.push(trace_id);
-        let ended: Option<i64> = db
-            .query_row(
-                &format!("SELECT ts FROM session_events WHERE trace_id = ?1 AND {ENDS} AND {TOP} ORDER BY seq DESC LIMIT 1"),
-                [trace_id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        // A `turn_aborted` ends a turn only when one was open (a user message since the last end): the warm CLI's own
+        // close between turns (`cache_expired`, `idle`) writes one too, and a live handle's time is its last turn's end.
+        let mut ended: Option<i64> = None;
+        {
+            let mut stmt = db.prepare(&format!(
+                "SELECT type, ts FROM session_events
+                  WHERE trace_id = ?1 AND (type = 'user_message' OR {ENDS}) AND {TOP}
+                  ORDER BY seq DESC LIMIT 64"
+            ))?;
+            let rows: Vec<(String, i64)> = stmt.query_map([trace_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            for (at, (kind, ts)) in rows.iter().enumerate() {
+                let ends = match kind.as_str() {
+                    "user_message" => false,
+                    "turn_aborted" => rows.get(at + 1).is_some_and(|(older, _)| older == "user_message"),
+                    _ => true,
+                };
+                if ends {
+                    ended = Some(*ts);
+                    break;
+                }
+            }
+        }
         if ended > best.ended_at {
             best.ended_at = ended;
         }
