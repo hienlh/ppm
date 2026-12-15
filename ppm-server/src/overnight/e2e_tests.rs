@@ -278,6 +278,7 @@ async fn off_waits_for_the_evening_card_then_runs_one_item_to_done() {
     let report = f.cards().into_iter().find(|c| c["payload"]["report"] == true).expect("the morning report");
     assert_eq!(report["kind"], "done");
     assert_eq!(report["title"], "Overnight report [Off]: 1 of 1 done");
+    assert_eq!(report["payload"]["overnight"]["outcome"], "done");
     assert!(report["body"].as_str().unwrap().contains("overnight/20300107/bump-the-app"), "{}", report["body"]);
     until("the journal lines", || f.journal().contains("Overnight [Off]: 1 of 1 item(s) done")).await;
     keep_for_screens(&f, "off");
@@ -363,6 +364,7 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     assert_eq!(git(&dir, &["show", "HEAD:NOTES.md"]), "Still going.", "the last turn's work is committed at wake");
     let report = f.cards().into_iter().find(|c| c["payload"]["report"] == true).expect("the morning report");
     assert_eq!(report["title"], "Overnight report [Manager decides]: 0 of 1 done");
+    assert_eq!(report["payload"]["overnight"]["outcome"], "waiting", "a push waits: not a green Done (review M3)");
     let body = report["body"].as_str().unwrap();
     assert!(body.starts_with("## Waiting for you"), "{body}");
     assert!(body.contains(push), "{body}");
@@ -464,6 +466,7 @@ async fn an_item_stops_when_tonights_weekly_allowance_is_spent() {
     assert_eq!(f.night().state, "done");
     let report = f.cards().into_iter().find(|c| c["payload"]["report"] == true).unwrap();
     assert!(report["body"].as_str().unwrap().contains("spent tonight's weekly allowance"));
+    assert_eq!(report["payload"]["overnight"]["outcome"], "not_done");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
