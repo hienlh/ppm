@@ -21,9 +21,19 @@ A reading requires OAuth scope, not a particular token lifetime. A profile-scope
 
 ## Validation
 
-Windows account-card tests: 13 pass, 60 assertions. Full TypeScript check and web production build passed. Final reviewed Rust run and Windows artifact pending. Rust runs only on the Mac; Windows browser check uses a scratch HOME and PPM_RS_HOME under D:, fake account data, and a dead outbound proxy. No install, merge or push.
+Windows account-card tests: 13 pass, 60 assertions. Full TypeScript check and web production build passed. Final reviewed Rust run: 24 targeted tests and 28 provider-lint tests passed; clippy passed with the documented baseline allowances; plain non-test cargo build passed. Windows release-fast cross-build passed on the Mac. Windows headless desktop and phone entry checks passed against the actual executable, including refresh POST, safe identity/duplicate display, error/unknown state and 28/26px button heights. First phone attempt was blocked by the guided tour; corrected the fixture to seed a complete dismissed-onboarding state, then both viewports passed in 3.3 seconds. Rust runs only on the Mac; Windows browser check uses a scratch HOME and PPM_RS_HOME under D:, fake account data, and a dead outbound proxy. No install, merge or push.
 
 Plain clippy on the base has three existing errors (`invisible_characters` in chat/socket.rs and two `never_loop` errors in cli/lifecycle.rs). Targeted lint runs allow those two known lint categories; other diagnostics remain enabled.
+
+## Artifact and review
+
+- Executable code commit: `4a72c31a6c051bedf02db1ceca18fd7c246a61ae`; subsequent commit changes only the test fixture and this report.
+- Windows executable: `D:/ppm-wt/ppm327-usage-artifact/ppm-server.exe`.
+- SHA256: `401a8deb4c2f826cd09323ba0278f66b919aa45c40f2e67bed828edd5e39e5ea` (Mac and Windows agree).
+- Web assets: `D:/ppm-wt/ppm327-usage-hotfix/dist/web`.
+- Entry-check scratch: `D:/ppm-wt/ppm327-usage-entry-2`; exact server child and headless browser closed by harness.
+- Claude Opus review: findings closed through `4a72c31a6`; no remaining blockers.
+- Mac logs: `/tmp/ppm327-usage-test.log`, `/tmp/ppm327-usage-provider-lint.log`, `/tmp/ppm327-usage-clippy.log`, `/tmp/ppm327-usage-build.log`, `/tmp/ppm327-usage-winbuild.log`.
 
 ## Limits and follow-up
 

@@ -32,7 +32,7 @@ try {
   browser=await chromium.launch({executablePath:process.env.CHROME,headless:true});
   for(const [device,width,height] of [["desktop",1440,900],["phone",390,844]]) {
     const context=await browser.newContext({viewport:{width,height}});
-    await context.addInitScript(t=>{localStorage.setItem("ppm-auth-token",t);localStorage.setItem("ppm-onboarding-v1",JSON.stringify({version:1,status:"dismissed",completed:[],skipped:[]}));},token);
+    await context.addInitScript(t=>{localStorage.setItem("ppm-auth-token",t);localStorage.setItem("ppm-onboarding-v1",JSON.stringify({version:1,status:"dismissed",familiarity:null,goal:null,currentStep:null,projectName:null,sessionId:null,completed:[],skipped:[]}));},token);
     const page=await context.newPage();
     await page.goto(base+"/?openSettings=accounts");
     const card=page.locator('[data-testid="account-card"][data-account-id="new"]');
