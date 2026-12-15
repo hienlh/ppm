@@ -17,4 +17,4 @@ On usage HTTP 401, refresh once under the existing OAuth operation lock, reload 
 
 ## Validation
 
-Mac: 5 new recovery tests, 17 Claude usage tests, 1 refresh-gap test and all 28 provider_lint tests passed. Clippy passed with existing baseline allowances (`invisible_characters`, `never_loop`). Plain non-test build and Claude Opus review remain pending. Tests cover four skip cases, successful refresh/retry, refresh rejection, a missing refresh token, and a second 401 without another refresh. No build or install on HIEN-PC.
+Mac: 5 new recovery tests, 17 Claude usage tests, 1 refresh-gap test and all 28 provider_lint tests passed. Clippy passed with existing baseline allowances (`invisible_characters`, `never_loop`). Plain non-test `cargo build -p ppm-server` passed (3m 01s); the complete native gate exited 0. Claude Opus review remains pending and is paused by the manager until after 14:00 UK on 16 December 2026. No Windows build is planned while held. Tests cover four skip cases, successful refresh/retry, refresh rejection, a missing refresh token, and a second 401 without another refresh. No build or install on HIEN-PC.
