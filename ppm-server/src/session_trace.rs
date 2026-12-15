@@ -883,6 +883,80 @@ pub(crate) fn read_turn_status_for_trace(db: &Connection, trace_id: &str) -> rus
     })
 }
 
+/// What `session_status` shows of a chat this process holds no handle for (after a restart, or one nobody opened):
+/// the text of the newest top-level turn that wrote any, in order, and when its newest turn ended. Read from the
+/// trace, never from the transcript, so a chat whose transcript is hundreds of MB costs a few indexed rows.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TraceLastAnswer {
+    pub chunks: Vec<String>,
+    pub ended_at: Option<i64>,
+}
+
+/// The text rows kept per answer: enough for the 300-unit preview however the deltas were coalesced.
+const LAST_ANSWER_MAX_CHUNKS: usize = 64;
+const LAST_ANSWER_MAX_BYTES: usize = 4096;
+
+pub(crate) fn last_answer_for_traces(db: &Connection, trace_ids: &[&str]) -> rusqlite::Result<TraceLastAnswer> {
+    use rusqlite::OptionalExtension;
+    const TOP: &str = "json_extract(payload_json, '$.parentToolUseId') IS NULL";
+    const ENDS: &str = "type IN ('done', 'error', 'run_failed', 'turn_aborted')";
+    let mut best = TraceLastAnswer::default();
+    let mut best_text_ts = i64::MIN;
+    let mut seen = Vec::new();
+    for &trace_id in trace_ids {
+        if trace_id.is_empty() || seen.contains(&trace_id) {
+            continue;
+        }
+        seen.push(trace_id);
+        let ended: Option<i64> = db
+            .query_row(
+                &format!("SELECT ts FROM session_events WHERE trace_id = ?1 AND {ENDS} AND {TOP} ORDER BY seq DESC LIMIT 1"),
+                [trace_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if ended > best.ended_at {
+            best.ended_at = ended;
+        }
+        let newest_text: Option<(i64, i64)> = db
+            .query_row(
+                &format!("SELECT seq, ts FROM session_events WHERE trace_id = ?1 AND type = 'text' AND {TOP} ORDER BY seq DESC LIMIT 1"),
+                [trace_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((text_seq, text_ts)) = newest_text else { continue };
+        if text_ts <= best_text_ts {
+            continue;
+        }
+        let start: i64 = db.query_row(
+            &format!("SELECT coalesce(max(seq), -1) FROM session_events WHERE trace_id = ?1 AND {ENDS} AND {TOP} AND seq < ?2"),
+            params![trace_id, text_seq],
+            |r| r.get(0),
+        )?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT coalesce(json_extract(payload_json, '$.content'), json_extract(payload_json, '$.head'))
+               FROM session_events
+              WHERE trace_id = ?1 AND type = 'text' AND {TOP} AND seq > ?2 AND seq <= ?3
+              ORDER BY seq
+              LIMIT {LAST_ANSWER_MAX_CHUNKS}"
+        ))?;
+        let mut chunks = Vec::new();
+        let mut bytes = 0;
+        for chunk in stmt.query_map(params![trace_id, start, text_seq], |r| r.get::<_, Option<String>>(0))? {
+            let Some(chunk) = chunk? else { continue };
+            bytes += chunk.len();
+            chunks.push(chunk);
+            if bytes >= LAST_ANSWER_MAX_BYTES {
+                break;
+            }
+        }
+        best_text_ts = text_ts;
+        best.chunks = chunks;
+    }
+    Ok(best)
+}
+
 /// Every chat whose turn ended at or after `since_ms`, newest first (`turn-ends-query.ts::turnEndsSince`).
 pub(crate) fn turn_ends_since(
     home: &FsPath,
