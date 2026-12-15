@@ -14,7 +14,7 @@ const report = { id: "report-v3", kind: "done", status: "open", title: "Preview"
 test("window report keeps its kind header and exhausted Assistant wake notice", async () => {
   const view = await mount(<CardWindowContext.Provider value={{ reply: null }}><OutcomeCard card={{ ...report, wakeStatus: "exhausted" }} onCard={() => {}} /></CardWindowContext.Provider>);
   try {
-    expect(view.container.textContent).toContain("Done");
+    expect(view.container.querySelector("[data-assistant-card] span.rounded-full")?.textContent).toBe("Done");
     expect(view.container.textContent).toContain("alpha");
     expect(view.container.textContent).toContain("The Assistant could not receive this report after three attempts.");
     expect(view.container.textContent).toContain("OK (read)");
