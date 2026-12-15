@@ -85,16 +85,19 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
         db.execute("ALTER TABLE run_outcomes ADD COLUMN in_force_json TEXT", [])?;
     }
     // Schema 8: Claude's running totals, so a row keeps only its own turn's cost and tokens (`scorecard::insert`).
-    // Rows stored before held the running total itself; they are put right once, when the columns arrive.
+    // Rows stored before held the running total itself; they are put right once, when the columns arrive. One
+    // transaction: the columns' presence is what says it was done, so a stop halfway must leave neither.
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_outcomes') WHERE name='cost_total_usd')", [], |r| r.get::<_, bool>(0))? {
+        let tx = db.unchecked_transaction()?;
         for sql in [
             "ALTER TABLE run_outcomes ADD COLUMN cost_total_usd REAL",
             "ALTER TABLE run_outcomes ADD COLUMN tokens_in_total INTEGER",
             "ALTER TABLE run_outcomes ADD COLUMN tokens_out_total INTEGER",
         ] {
-            db.execute(sql, [])?;
+            tx.execute(sql, [])?;
         }
-        scorecard::backfill_turn_parts(db)?;
+        scorecard::backfill_turn_parts(&tx)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -483,6 +486,35 @@ mod tests {
         let rough: i64 = db.query_row("SELECT count(*) FROM run_outcomes WHERE corrected=1 AND grade='rough'", [], |r| r.get(0)).unwrap();
         assert_eq!(rough, 20, "every turn was stored before its correction");
         assert!(global.try_recv().unwrap().contains("\"learn:changed\""));
+    }
+
+    /// The totals columns and their backfill land together or not at all: a stop between them must not leave rows
+    /// whose cost is still a running total under columns that say they were put right.
+    #[test]
+    fn the_totals_columns_arrive_only_with_their_backfill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let has = |db: &Connection| -> bool {
+            db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_outcomes') WHERE name='cost_total_usd')", [], |r| r.get(0)).unwrap()
+        };
+        for col in ["cost_total_usd", "tokens_in_total", "tokens_out_total"] {
+            db.execute(&format!("ALTER TABLE run_outcomes DROP COLUMN {col}"), []).unwrap();
+        }
+        db.execute(
+            "INSERT INTO run_outcomes(session_id,project,provider_id,origin,started_at,ended_at,grade,end_kind,cost_usd)
+             VALUES('s','alpha','claude','ws',1000,1500,'clean','done',4.0)",
+            [],
+        )
+        .unwrap();
+        // The backfill fails halfway (its table is gone): the columns go back out with it.
+        db.execute("ALTER TABLE turn_usage RENAME TO turn_usage_away", []).unwrap();
+        assert!(ensure_schema(&db).is_err());
+        assert!(!has(&db), "no columns without their backfill");
+        db.execute("ALTER TABLE turn_usage_away RENAME TO turn_usage", []).unwrap();
+        ensure_schema(&db).unwrap();
+        assert!(has(&db));
+        let (cost, total): (f64, f64) = db.query_row("SELECT cost_usd, cost_total_usd FROM run_outcomes", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((cost, total), (4.0, 4.0));
     }
 
     #[test]
