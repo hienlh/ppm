@@ -58,6 +58,7 @@ import { AiApprovedMarksContext } from "./ai-approved-marks-context";
 import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";
+import { useEscapeStopsTurn } from "@/lib/chat-escape-stop";
 import { QueuedMessagesStack } from "./queued-messages-stack";
 import { QueuedEditBanner } from "./queued-edit-banner";
 import { QUEUED_EDIT_BLOCKED, queuedEditBlocked } from "@/lib/queued-edit-draft";
@@ -687,6 +688,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     if (first || (!key && !current.text)) return;
     saveDraft(current.observed ? current.text : draft?.content ?? current.text, current.attachments ?? draft?.attachments, draftBlocks());
   }, [queuedEdit.link, draft, saveDraft, draftBlocks]);
+  const chatRootRef = useRef<HTMLDivElement>(null);
+  useEscapeStopsTurn(chatRootRef, isStreaming, cancelStreaming);
   sendPermissionModeRef.current = sendPermissionMode;
   // Servers a call of this chat was refused for: its sign-in bar names them even when hidden there.
   const mcpSignInNotices = useMcpSignInNoticesFor(assistant ? null : sessionId);
@@ -1682,6 +1685,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     <div className="@container/spec h-full min-h-0">
     <div className="relative flex h-full min-h-0 flex-col @3xl/spec:flex-row">
     <div
+      ref={chatRootRef}
       data-onboarding="chat"
       // `@container/chat`: the bars and the composer compact on the chat's own width, which a
       // design window's chat column or a split panel decides — not on the viewport.

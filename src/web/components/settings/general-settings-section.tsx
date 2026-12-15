@@ -16,6 +16,7 @@ import { Switch } from "@/components/ui/switch";
 import { useSettingsStore } from "@/stores/settings-store";
 import { wakeLockSupport } from "@/hooks/use-wake-lock";
 import { ChangePasswordSection } from "./change-password-section";
+import { ChatBehaviorSettings } from "./chat-behavior-settings";
 import { UpdateChannelSetting } from "./update-channel-setting";
 import { OnboardingEntry } from "@/components/onboarding/onboarding-entry";
 
@@ -108,6 +109,10 @@ export function GeneralSettingsSection() {
           onCheckedChange={setKeepScreenAwake}
         />
       </section>
+
+      <Separator />
+
+      <ChatBehaviorSettings />
 
       <Separator />
 

@@ -406,6 +406,7 @@ export const MessageInput = memo(function MessageInput({
   // Whisper running on the PPM host (any browser, answers once at the end).
   // Settings picks, per device; an engine the device cannot do falls back.
   const voiceEngine = useSettingsStore((s) => s.voiceEngine);
+  const escapeStops = useSettingsStore((s) => s.escapeStopsTurn);
   // The language chosen in Settings → Voice, else the browser's (`micLanguages`).
   const micLang = micLanguages(useVoiceMessageSettings(projectName).view?.language);
   const browserVoice = useVoiceInput({ lang: micLang.locale });
@@ -1282,6 +1283,7 @@ export const MessageInput = memo(function MessageInput({
           disabled={disabled}
           rows={1}
           aria-label="Message"
+          data-chat-composer=""
           className="block w-full resize-none bg-transparent px-3 pb-0 pt-2 text-sm leading-relaxed text-foreground placeholder:text-text-subtle focus:outline-none disabled:opacity-50 min-h-12 max-h-32 [field-sizing:content] md:hidden"
         />
         {/* The desktop box shares one grid cell with the suggestion's ghost text, which lies under it. */}
@@ -1298,6 +1300,7 @@ export const MessageInput = memo(function MessageInput({
             disabled={disabled}
             rows={1}
             aria-label="Message"
+            data-chat-composer=""
             aria-describedby={ghost ? suggestionDescriptionId : undefined}
             className={`block w-full resize-none self-stretch bg-transparent [grid-area:1/1] ${COMPOSER_DESKTOP_TEXT_BOX} text-foreground placeholder:text-text-subtle focus:outline-none disabled:opacity-50 max-h-[160px] min-h-12 [field-sizing:content]`}
           />
@@ -1405,7 +1408,7 @@ export const MessageInput = memo(function MessageInput({
               onClick={(e) => { e.stopPropagation(); onCancel?.(); }}
               className={cn(ICON_CONTROL_SIZE, "footer-fade-in flex items-center justify-center rounded-md bg-error text-white hover:bg-error/80")}
               aria-label="Stop response"
-              title="Stop"
+              title={escapeStops ? "Stop (Esc)" : "Stop"}
             >
               <Square className="size-4" />
             </button>
