@@ -57,6 +57,14 @@ pub(crate) fn record(
         "INSERT INTO turn_usage(session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason, context_tokens, cache_ttl_ms, compacted_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         rusqlite::params![session, model, input, output, read, write, window, cost, cold_start, cold_reason, extra.context_tokens, extra.cache_ttl_ms, extra.compacted_at],
     )?;
+    // The row keeps the chat's running totals (the rule that reads a turn's part needs them); what `done` carries, and what
+    // the turn's cost notice shows, is this turn's own part.
+    let row = c.last_insert_rowid();
+    let earlier: Vec<Totals> = session_totals(c, session, Some(row))?.into_iter().map(|r| r.1).collect();
+    let now = Totals { cost, input: input as f64, output: output as f64, cache_read: read as f64, cache_write: write as f64 };
+    let part = turn_part(&earlier, now);
+    let [input, output, read, write] = [part.input, part.output, part.cache_read, part.cache_write].map(|n| n.round() as i64);
+    let cost = part.cost;
     let prefix = input + read + write;
     let mut out = json!({
         "model": model,
@@ -124,6 +132,27 @@ pub(crate) fn turn_part(earlier: &[Totals], now: Totals) -> Totals {
 /// Every turn's part of a chat's totals, oldest first (`turn_part` of each row against the rows before it).
 pub(crate) fn turn_parts(rows: &[Totals]) -> Vec<Totals> {
     (0..rows.len()).map(|k| turn_part(&rows[..k], rows[k])).collect()
+}
+
+/// The running totals each of `session`'s rows holds, oldest first with its `recorded_at`; `before` leaves out that row
+/// and the ones after it.
+fn session_totals(c: &Connection, session: &str, before: Option<i64>) -> rusqlite::Result<Vec<(Option<String>, Totals)>> {
+    let mut st = c.prepare_cached(
+        "SELECT recorded_at, coalesce(cost_usd, 0), input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+         FROM turn_usage WHERE session_id=?1 AND (?2 IS NULL OR rowid<?2) ORDER BY rowid",
+    )?;
+    let rows = st.query_map(rusqlite::params![session, before], |r| {
+        let n = |i: usize| r.get::<_, i64>(i).map(|n| n as f64);
+        Ok((r.get(0)?, Totals { cost: r.get(1)?, input: n(2)?, output: n(3)?, cache_read: n(4)?, cache_write: n(5)? }))
+    })?;
+    rows.collect()
+}
+
+/// Every turn of `session`, oldest first, with the time it was recorded and its own part of the running totals.
+pub(crate) fn session_turn_parts(c: &Connection, session: &str) -> rusqlite::Result<Vec<(Option<String>, Totals)>> {
+    let rows = session_totals(c, session, None)?;
+    let totals: Vec<Totals> = rows.iter().map(|r| r.1).collect();
+    Ok(rows.into_iter().zip(turn_parts(&totals)).map(|((at, _), part)| (at, part)).collect())
 }
 
 /// The totals `session`'s turns had reached before the turn that ran from `started_ms` to `ended_ms` and reported
@@ -433,5 +462,27 @@ mod tests {
         assert!(turns(&db, 0).is_empty());
         assert_eq!(turns(&db, 2).len(), 2);
         assert_eq!(turns(&db, -1).len(), 3);
+    }
+
+    /// `done.usage` is what the turn's cost notice shows: the turn's own part, while the row keeps the running totals.
+    #[test]
+    fn done_carries_the_turns_own_part_and_the_row_keeps_the_running_totals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let usage = |main: [i64; 4], cost: f64, cold: Option<&str>| record(&db, "s1", &result(main, cost), cold, Extra::default()).unwrap().unwrap();
+        let first = usage([100, 50, 1_000, 200], 2.0, None);
+        let second = usage([130, 90, 1_900, 200], 2.75, None);
+        // A restarted CLI restored lower totals than it had reached, then the turn added its part to them.
+        let third = usage([120, 60, 1_500, 210], 2.25, Some("resume"));
+        let got = |u: &Value| (u["costUsd"].as_f64().unwrap(), u["inputTokens"].as_i64().unwrap(), u["outputTokens"].as_i64().unwrap(), u["cacheReadTokens"].as_i64().unwrap(), u["cacheWriteTokens"].as_i64().unwrap());
+        // The subagent's 10 input and 20 output tokens are in every total; only the first turn has them as its own.
+        assert_eq!(got(&first), (2.0, 110, 70, 1_000, 200));
+        assert_eq!(got(&second), (0.75, 30, 40, 900, 0));
+        assert_eq!(got(&third), (0.25, 20, 10, 500, 10));
+        assert!(close(second["cacheHitRate"].as_f64().unwrap(), 900.0 / 930.0));
+        assert_eq!(third["coldReason"], "resume");
+        // The stored rows are still the totals, so the next turn can be read against them.
+        let stored: f64 = db.query_row("SELECT cost_usd FROM turn_usage WHERE session_id='s1' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(close(stored, 2.25));
     }
 }
