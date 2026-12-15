@@ -643,6 +643,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     db.execute_batch(include_str!("jira/schema.sql"))?;
     db.execute_batch(include_str!("tasks/schema.sql"))?;
     crate::learn::ensure_schema(&db)?;
+    crate::overnight::ensure_schema(&db)?;
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {
         db.execute("ALTER TABLE manager_chats ADD COLUMN approves INTEGER NOT NULL DEFAULT 0", [])?;
     }
