@@ -37,6 +37,7 @@ fn key(item: &Value) -> Option<(&str, &str)> {
         "telegram_card_desk" => ("clawbot", "card_desk"),
         "agent_org" => ("agent_org", "enabled"),
         "smart_approvals" => ("smart_approvals", "enabled"),
+        "learn_reflector" => ("learn", "reflector"),
         _ => return None,
     })
 }

@@ -90,6 +90,39 @@ fn cards_where(db: &Connection, clause: &str, args: impl rusqlite::Params) -> ru
     Ok(rows)
 }
 
+/// Every kind a card can be (TS `ASSISTANT_CARD_KINDS`).
+pub const ASSISTANT_CARD_KINDS: [&str; 11] =
+    ["needs_decision", "urgent", "approval", "question", "done", "failed", "digest", "rules_note", "rules_change", "budget", "lesson"];
+
+/// A card to store (TS `NewCardRow`, less the status [`insert`] derives from the kind).
+pub struct NewCardRow<'a> {
+    pub kind: &'a str,
+    pub project_key: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub payload: &'a Value,
+    /// `pending` when the PPM Assistant should be woken for it, else `none`.
+    pub wake: &'a str,
+    pub at: i64,
+}
+
+/// Stores a new card and returns its id (TS `insertCardRow`, with `create`'s status: a `rules_note` is `info`, every
+/// other kind `open`). An unknown kind is refused, as TS throws.
+pub fn insert(db: &Connection, card: &NewCardRow<'_>) -> rusqlite::Result<String> {
+    if !ASSISTANT_CARD_KINDS.contains(&card.kind) {
+        return Err(rusqlite::Error::ToSqlConversionFailure(format!("Unknown card kind \"{}\"", card.kind).into()));
+    }
+    let status = if card.kind == "rules_note" { "info" } else { "open" };
+    let id = uuid::Uuid::new_v4().to_string();
+    db.execute(
+        "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+        params![id, card.kind, card.project_key, card.session_id, card.title, card.body, card.payload.to_string(), status, card.wake, card.at],
+    )?;
+    Ok(id)
+}
+
 pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     let mut card = db.query_row(&format!("{} WHERE c.id=?", crate::chat::remembered_approvals::key_join(SELECT)), [id], render).optional()?;
     if let Some(c) = &mut card { super::card_reply_requests::attach(db,c)?; }

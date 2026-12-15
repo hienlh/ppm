@@ -150,7 +150,7 @@ pub(super) fn annotated(before: &str, after: &str) -> (Vec<String>, Vec<String>,
     (added, removed, headings)
 }
 
-pub(super) fn has_hidden_char(line: &str) -> bool {
+pub(crate) fn has_hidden_char(line: &str) -> bool {
     line.chars().any(|c| {
         matches!(
             c,

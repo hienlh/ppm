@@ -625,8 +625,12 @@ fn digest_deps(s: &Server, wake_queue: WakeQueue) -> DigestDeps {
             Box::new(move || handle.abort())
         }),
         existing_card: Arc::new(move |date| digest_cards::existing(&*open(&ex)?, date).map_err(|e| e.to_string())),
-        create_card: Arc::new(move |card| {
+        create_card: Arc::new(move |mut card| {
             let mut db = open(&cr)?;
+            // ppm/154: the lessons waiting on the person, one line on the digest.
+            if let Some(line) = crate::learn::digest_line(&db) {
+                card["payload"]["learning"] = line;
+            }
             let (id, created) = digest_cards::create(&mut db, &card, now_ms()).map_err(|e| e.to_string())?;
             if created {
                 if let Ok(Some(rendered)) = card_store::read(&db, &id) {

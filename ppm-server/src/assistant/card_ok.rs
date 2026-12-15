@@ -87,6 +87,8 @@ mod tests {
             Op::SendChoices => "send_choices",
             Op::Approve => "approve",
             Op::Revert => "revert",
+            Op::LessonSave => "lesson_save",
+            Op::LessonReject => "lesson_reject",
         };
         let buttons: Vec<Value> = f
             .buttons

@@ -1,0 +1,80 @@
+/** The Learning calls (ppm/154 phase B): the lessons, a person's presses on them, and "Learn from this turn". */
+import { api } from "@/lib/api-client";
+import { toast } from "sonner";
+import type { LearnItem, LearnItemsView, LessonTarget } from "../../shared/learn-items";
+
+const item = (id: string, action: string) => `/api/learn/items/${encodeURIComponent(id)}/${action}`;
+
+export function fetchLearnItems(project: string | null, status?: string[]): Promise<LearnItemsView> {
+  const q = new URLSearchParams();
+  if (project) q.set("project", project);
+  if (status?.length) q.set("status", status.join(","));
+  return api.get<LearnItemsView>(`/api/learn/items?${q}`);
+}
+
+export const saveLesson = (id: string, target: LessonTarget, lesson?: string) =>
+  api.post<LearnItem>(item(id, "save"), lesson === undefined ? { target } : { target, lesson });
+export const rejectLesson = (id: string) => api.post<LearnItem>(item(id, "reject"), {});
+export const retireLesson = (id: string) => api.post<LearnItem>(item(id, "retire"), {});
+export const restoreLesson = (id: string) => api.post<LearnItem>(item(id, "restore"), {});
+export const lockLesson = (id: string, locked: boolean) => api.post<LearnItem>(item(id, "lock"), { locked });
+
+export type LearnTurnVerdict = "lesson" | "no_entry" | "duplicate" | "failed" | "budget" | "assistant" | "no_turn" | "off" | "recent" | "backoff";
+
+export const learnFromTurn = (sessionId: string) =>
+  api.post<{ verdict: LearnTurnVerdict; item?: LearnItem; message?: string }>("/api/learn/turn", { sessionId });
+
+/** What "Learn from this turn" says afterwards. */
+export function learnTurnText(verdict: LearnTurnVerdict, message?: string): string {
+  switch (verdict) {
+    case "lesson": return "PPM proposed a lesson: see the card.";
+    case "no_entry": return "Nothing worth keeping in that turn.";
+    case "duplicate": return "PPM already proposed that lesson in this project.";
+    case "budget": return "Today's learning budget is spent. Raise it in Learning.";
+    case "assistant": return "PPM does not learn from the PPM Assistant's own chats.";
+    case "no_turn": return "That turn is no longer in PPM's trace.";
+    case "failed": return `The review failed${message ? `: ${message}` : "."}`;
+    default: return "Not reviewed.";
+  }
+}
+
+const CONFIRMED_KEY = "ppm.learn.turnConfirmedDay";
+
+function today(): string {
+  return new Date().toDateString();
+}
+
+/** Runs the review and says how it went. */
+export function runLearnFromTurn(sessionId: string): Promise<void> {
+  const t = toast.loading("Reviewing the turn…");
+  return learnFromTurn(sessionId).then(
+    (r) => {
+      if (r.verdict === "lesson") toast.success(learnTurnText(r.verdict), { id: t });
+      else toast.info(learnTurnText(r.verdict, r.message), { id: t });
+    },
+    (e: unknown) => { toast.error(e instanceof Error ? e.message : "Could not review the turn.", { id: t }); },
+  );
+}
+
+/**
+ * The menu's Learn from this turn: it spends one call, so the first time each day it says so and
+ * waits for a press; later the same day it runs at once.
+ */
+export function askLearnFromTurn(sessionId: string): void {
+  let confirmed = false;
+  try { confirmed = localStorage.getItem(CONFIRMED_KEY) === today(); } catch { /* private mode: ask */ }
+  if (confirmed) {
+    void runLearnFromTurn(sessionId);
+    return;
+  }
+  toast("This uses one Claude Haiku call on your account (about 2 cents).", {
+    duration: 15_000,
+    action: {
+      label: "Learn",
+      onClick: () => {
+        try { localStorage.setItem(CONFIRMED_KEY, today()); } catch { /* fine */ }
+        void runLearnFromTurn(sessionId);
+      },
+    },
+  });
+}

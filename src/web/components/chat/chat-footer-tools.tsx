@@ -12,6 +12,7 @@
  * bound to outranks whatever the usage endpoint reports last, and another account's numbers are
  * never shown under this chat's account name.
  */
+import { askLearnFromTurn } from "@/lib/learn-api";
 import { useEffect, useRef, useState } from "react";
 import { History } from "@/lib/icons";
 import { MoreHorizontal } from "@/lib/icons";
@@ -314,6 +315,7 @@ export function ChatFooterTools({
                 onShowLogs: () => { close(); openLogs({ chat: sessionId }); },
               } : null}
               bookmarks={canExport ? { count: bookmarkList?.length ?? null, onOpen: () => setMoreView("bookmarks") } : null}
+              onLearnFromTurn={sessionId ? () => { close(); askLearnFromTurn(sessionId); } : undefined}
               onExportMarkdown={canExport ? () => {
                 close();
                 const t = toast.loading("Exporting chat…");

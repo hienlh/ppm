@@ -3,6 +3,7 @@ import type { AssistantCard as Card } from "../../../../shared/assistant-cards";
 import { ApprovalMirrorCard, QuestionMirrorCard } from "./approval-mirror-card";
 import { DecisionCard } from "./decision-card";
 import { DigestFold } from "./digest-fold";
+import { LessonCard } from "./lesson-card";
 import { BudgetCard, OutcomeCard } from "./outcome-card";
 import { RulesChangeCard, RulesNoteCard } from "./rules-cards";
 import { McpSignInNoticeCard } from "./mcp-sign-in-notice-card";
@@ -30,6 +31,8 @@ export function AssistantCard({ card, onCard }: { card: Card; onCard?: (card: Ca
       return <RulesNoteCard card={card} />;
     case "rules_change":
       return <RulesChangeCard card={card} onCard={onCard} />;
+    case "lesson":
+      return <LessonCard card={card} onCard={onCard} />;
     default:
       return null;
   }

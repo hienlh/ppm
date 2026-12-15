@@ -192,5 +192,14 @@
     ],
     "since": "2026-12",
     "recommended": "off"
+  },
+  {
+    "id": "learning-2026-12",
+    "title": "PPM learns from rough runs",
+    "body": "When a run goes badly (errors, a denied approval, you correcting it), PPM can review it once the chat is quiet and propose one lesson for next time: a card you Save to memory or rules, or mark Not useful. Nothing is kept without your Save. Each review is one Claude Haiku call on your account (about 2 cents), capped at $0.50 a day; the cap and the model are in Settings → Learning.",
+    "tools": [],
+    "setting": "learn_reflector",
+    "since": "2026-12",
+    "recommended": "off"
   }
 ]

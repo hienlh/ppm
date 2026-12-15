@@ -606,6 +606,8 @@ async fn run() -> storage::Result<()> {
     speech::tts::start((*root).clone());
     suggestions::start((*root).clone());
     assistant::card_followup::start((*root).clone());
+    // ppm/154: rough runs reviewed once their chat has been quiet (only with Learn from rough runs on).
+    learn::triggers::start((*root).clone());
     assistant::startup::start((*root).clone());
     // Chats a manager handed work to that stopped where nothing will start them again: told to that manager.
     tasks::child_alerts::start((*root).clone());

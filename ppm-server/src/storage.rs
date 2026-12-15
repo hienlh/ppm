@@ -637,6 +637,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('assistant_cards') WHERE name='outbound_error')", [], |r| r.get::<_, bool>(0))? {
         db.execute("ALTER TABLE assistant_cards ADD COLUMN outbound_error TEXT", [])?;
     }
+    crate::learn::schema::ensure(&db)?;
     db.execute_batch(include_str!("vault/schema.sql"))?;
     db.execute_batch(include_str!("proxy/schema.sql"))?;
     db.execute_batch(include_str!("jira/schema.sql"))?;

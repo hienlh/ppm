@@ -35,7 +35,7 @@ const TOAST_MAX_UNITS: usize = 180;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardPress {
     pub card_id: String,
-    /// `ok`, `choose`, `dismiss`, `send_anyway`, `approve`, or `revert`.
+    /// `ok`, `choose`, `dismiss`, `send_anyway`, `approve`, `revert`, `lesson_save` or `lesson_reject`.
     pub op: String,
     pub draft_sha256: Option<String>,
     pub option_id: Option<String>,
@@ -47,6 +47,8 @@ pub struct CardPress {
     pub confirmed: bool,
     /// The card's version the button was drawn for (`report_update` bumps it); a press on another is refused.
     pub rev: Option<i64>,
+    /// A lesson card's item and the target its Save keeps it in (ppm/154).
+    pub lesson: Option<(String, String)>,
 }
 
 /// The confirm message a first press on an irreversible button gets: what it does, repeated, and two buttons.
@@ -91,6 +93,10 @@ pub trait Actions: Send + Sync {
     }
     fn decide_layer(&self, _kind: &str, _id: &str, _action: &str, _hash: &str) -> BoxFut<Result<(), String>> {
         Box::pin(async { Err("rules decisions are not available".into()) })
+    }
+    /// A lesson card's Save (`save`, to `target`) or Not useful (`reject`): the toast.
+    fn lesson(&self, _item: &str, _action: &str, _target: &str) -> BoxFut<Result<String, String>> {
+        Box::pin(async { Err("lessons are not available".into()) })
     }
 }
 
@@ -540,6 +546,15 @@ impl CardReplies {
                         let text = if msg.trim().is_empty() { "Could not decide the change." } else { &msg };
                         units_prefix(text, TOAST_MAX_UNITS)
                     }
+                }
+            }
+            "lesson_save" | "lesson_reject" => {
+                drop_group();
+                let Some((item, target)) = &press.lesson else { return "This button is no longer valid.".into() };
+                let action = if press.op == "lesson_save" { "save" } else { "reject" };
+                match self.actions.lesson(item, action, target).await {
+                    Ok(said) => said,
+                    Err(msg) => units_prefix(if msg.trim().is_empty() { "Could not decide the lesson." } else { &msg }, TOAST_MAX_UNITS),
                 }
             }
             _ => {

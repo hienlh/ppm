@@ -114,6 +114,11 @@ fn one_shot_dir(s: &Server) -> PathBuf {
 
 struct ClaudeOneShot(Weak<Server>);
 
+/// Claude's one-shot for PPM's other small jobs (learning's reviewer, `learn::one_shot`).
+pub(crate) fn claude_one_shot(s: &Server) -> Arc<dyn OneShot> {
+    Arc::new(ClaudeOneShot(s.weak.clone()))
+}
+
 impl OneShot for ClaudeOneShot {
     fn id(&self) -> &str {
         "claude"
