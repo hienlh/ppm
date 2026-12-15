@@ -49,6 +49,7 @@ fn check_blocking(s: &Server, session: &str, tool: &str, input: &Value, hook_cwd
     let paths = binding.settings.dangerous.paths();
     let cwd = hook_cwd.unwrap_or(&worktree);
     let forbidden = shared_git_dirs(Path::new(&worktree));
+    let ppm_home = s.home.to_path_buf();
     let ctx = CallContext {
         worktree: Path::new(&worktree),
         night_branches: &branches,
@@ -56,6 +57,7 @@ fn check_blocking(s: &Server, session: &str, tool: &str, input: &Value, hook_cwd
         extra_paths: &paths,
         cwd: Some(Path::new(cwd)),
         forbidden: &forbidden,
+        secrets: std::slice::from_ref(&ppm_home),
     };
     let call = claude_smart_call(tool, input, Some(cwd));
     let level = binding.settings.autonomy;
