@@ -32,14 +32,6 @@ fn defer_message(hits: &[Hit]) -> String {
     )
 }
 
-/// Paths a file tool writes, outside the worktree.
-fn edits_outside(call: &SmartCall, ctx: &CallContext<'_>) -> Option<String> {
-    match call {
-        SmartCall::Edit { paths, .. } => paths.iter().find(|p| super::danger::outside(ctx.worktree, p)).cloned(),
-        _ => None,
-    }
-}
-
 /// The MCP tools a night's chat may call at *Off* and *Manager decides*: reading memory, sessions and tasks, and its
 /// own journal. Everything else on an MCP server is refused, PPM's own included: `send_to_session`, `create_session`,
 /// `session_schedule_create`, `run_in_terminal`, `open_url` and the browser tools would each hand the work to something
@@ -84,13 +76,8 @@ pub(crate) fn decide(level: Autonomy, enabled: &[Category], call: &SmartCall, ct
             ),
         };
     }
-    if let Some(p) = edits_outside(call, ctx) {
-        return Verdict::Refuse {
-            message: format!(
-                "Overnight: refused. {p} is outside this item's worktree ({}). Work only inside the worktree.",
-                ctx.worktree.display()
-            ),
-        };
+    if let Some(message) = super::scope::escape(call, ctx) {
+        return Verdict::Refuse { message };
     }
     let dangerous: Vec<Hit> = hits.iter().filter(|h| enabled.contains(&h.category)).cloned().collect();
     if dangerous.is_empty() {
@@ -111,7 +98,7 @@ mod tests {
     #[test]
     fn levels() {
         let wt = Path::new("/w/x");
-        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &[] };
+        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[] };
         let all = Category::ALL.to_vec();
         let push = shell("git push origin HEAD");
         assert!(matches!(decide(Autonomy::Off, &all, &push, &ctx), Verdict::Defer { .. }));
@@ -133,7 +120,7 @@ mod tests {
 
     #[test]
     fn mcp_tools_that_hand_work_elsewhere_are_refused_below_no_limits() {
-        let ctx = CallContext { worktree: Path::new("/w/x"), night_branches: &[], extra_commands: &[], extra_paths: &[] };
+        let ctx = CallContext { worktree: Path::new("/w/x"), night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[] };
         let all = Category::ALL.to_vec();
         let mcp = |t: &str| crate::smart_approval::smart_call::claude_smart_call(t, &serde_json::json!({"x": 1}), None);
         for tool in [
@@ -162,7 +149,7 @@ mod tests {
     #[test]
     fn the_message_tells_the_agent_to_carry_on() {
         let wt = Path::new("/w/x");
-        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &[] };
+        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[] };
         let Verdict::Defer { message, .. } = decide(Autonomy::Off, &Category::ALL, &shell("bun run db:migrate"), &ctx) else {
             panic!()
         };
