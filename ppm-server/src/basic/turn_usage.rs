@@ -60,9 +60,9 @@ pub(crate) fn record(
     // The row keeps the chat's running totals (the rule that reads a turn's part needs them); what `done` carries, and what
     // the turn's cost notice shows, is this turn's own part.
     let row = c.last_insert_rowid();
-    let earlier: Vec<Totals> = session_totals(c, session, Some(row))?.into_iter().map(|r| r.1).collect();
     let now = Totals { cost, input: input as f64, output: output as f64, cache_read: read as f64, cache_write: write as f64 };
-    let part = turn_part(&earlier, now);
+    let earlier: Vec<Totals> = session_totals(c, session, Some(row))?.into_iter().filter(|r| r.1).map(|r| r.2).collect();
+    let part = if holds_running_totals(Some(&model)) { turn_part(&earlier, now) } else { now };
     let [input, output, read, write] = [part.input, part.output, part.cache_read, part.cache_write].map(|n| n.round() as i64);
     let cost = part.cost;
     let prefix = input + read + write;
@@ -129,30 +129,56 @@ pub(crate) fn turn_part(earlier: &[Totals], now: Totals) -> Totals {
     }
 }
 
-/// Every turn's part of a chat's totals, oldest first (`turn_part` of each row against the rows before it).
+/// Every turn's part of a chat's totals, oldest first (`turn_part` of each row against the rows before it). The rows that
+/// come from a table go through `own_parts`, which also leaves the rows of other providers as they are.
+#[cfg(test)]
 pub(crate) fn turn_parts(rows: &[Totals]) -> Vec<Totals> {
     (0..rows.len()).map(|k| turn_part(&rows[..k], rows[k])).collect()
 }
 
-/// The running totals each of `session`'s rows holds, oldest first with its `recorded_at`; `before` leaves out that row
-/// and the ones after it.
-fn session_totals(c: &Connection, session: &str, before: Option<i64>) -> rusqlite::Result<Vec<(Option<String>, Totals)>> {
+/// Only Claude's rows hold running totals (its `modelUsage` and `total_cost_usd` count the chat's whole life). The Codex
+/// rows imported from the TS server (model `gpt-…`) hold each turn's own figures, and a part taken from those would
+/// subtract one turn from another. The one place that tells the two apart.
+pub(crate) fn holds_running_totals(model: Option<&str>) -> bool {
+    model.is_some_and(|m| m.starts_with("claude"))
+}
+
+/// Every row's own part, oldest first: a Claude row (`true`) is its totals read against the Claude rows before it
+/// (`turn_part`), any other row already is the turn's own.
+pub(crate) fn own_parts(rows: &[(bool, Totals)]) -> Vec<Totals> {
+    let mut earlier: Vec<Totals> = Vec::new();
+    rows.iter()
+        .map(|&(running, now)| {
+            if !running {
+                return now;
+            }
+            let part = turn_part(&earlier, now);
+            earlier.push(now);
+            part
+        })
+        .collect()
+}
+
+/// `session`'s rows, oldest first: when each was recorded, whether it holds running totals, and what it holds; `before`
+/// leaves out that row and the ones after it.
+fn session_totals(c: &Connection, session: &str, before: Option<i64>) -> rusqlite::Result<Vec<(Option<String>, bool, Totals)>> {
     let mut st = c.prepare_cached(
-        "SELECT recorded_at, coalesce(cost_usd, 0), input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+        "SELECT recorded_at, model, coalesce(cost_usd, 0), input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
          FROM turn_usage WHERE session_id=?1 AND (?2 IS NULL OR rowid<?2) ORDER BY rowid",
     )?;
     let rows = st.query_map(rusqlite::params![session, before], |r| {
         let n = |i: usize| r.get::<_, i64>(i).map(|n| n as f64);
-        Ok((r.get(0)?, Totals { cost: r.get(1)?, input: n(2)?, output: n(3)?, cache_read: n(4)?, cache_write: n(5)? }))
+        let model: Option<String> = r.get(1)?;
+        Ok((r.get(0)?, holds_running_totals(model.as_deref()), Totals { cost: r.get(2)?, input: n(3)?, output: n(4)?, cache_read: n(5)?, cache_write: n(6)? }))
     })?;
     rows.collect()
 }
 
-/// Every turn of `session`, oldest first, with the time it was recorded and its own part of the running totals.
+/// Every turn of `session`, oldest first, with the time it was recorded and its own figures.
 pub(crate) fn session_turn_parts(c: &Connection, session: &str) -> rusqlite::Result<Vec<(Option<String>, Totals)>> {
     let rows = session_totals(c, session, None)?;
-    let totals: Vec<Totals> = rows.iter().map(|r| r.1).collect();
-    Ok(rows.into_iter().zip(turn_parts(&totals)).map(|((at, _), part)| (at, part)).collect())
+    let flagged: Vec<(bool, Totals)> = rows.iter().map(|r| (r.1, r.2)).collect();
+    Ok(rows.into_iter().zip(own_parts(&flagged)).map(|((at, _, _), part)| (at, part)).collect())
 }
 
 /// The totals `session`'s turns had reached before the turn that ran from `started_ms` to `ended_ms` and reported
@@ -239,17 +265,17 @@ struct Row {
 }
 
 /// The chat's rows, oldest first, each with its own turn's tokens and cost in place of the running totals: the one call
-/// into `turn_parts`.
+/// into `own_parts`.
 fn turns_of(rows: Vec<Row>) -> Vec<Row> {
-    let totals: Vec<Totals> = rows
+    let totals: Vec<(bool, Totals)> = rows
         .iter()
         .map(|r| {
             let [input, output, cache_read, cache_write] = r.tokens.map(|n| n as f64);
-            Totals { cost: r.cost, input, output, cache_read, cache_write }
+            (holds_running_totals(Some(&r.model)), Totals { cost: r.cost, input, output, cache_read, cache_write })
         })
         .collect();
     rows.into_iter()
-        .zip(turn_parts(&totals))
+        .zip(own_parts(&totals))
         .map(|(mut r, p)| {
             r.tokens = [p.input, p.output, p.cache_read, p.cache_write].map(|n| n.round() as i64);
             r.cost = p.cost;
@@ -484,5 +510,35 @@ mod tests {
         // The stored rows are still the totals, so the next turn can be read against them.
         let stored: f64 = db.query_row("SELECT cost_usd FROM turn_usage WHERE session_id='s1' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
         assert!(close(stored, 2.25));
+    }
+
+    /// Codex rows imported from the TS server hold each turn's own figures: they are shown as they are, whether the numbers
+    /// go up or down, while Claude rows of the same table are still read as running totals.
+    #[test]
+    fn a_codex_chats_rows_are_its_turns_own_figures_and_never_subtracted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        for (session, model, input, cost) in [
+            ("cx", "gpt-6.2-astra", 10, 0.10),
+            ("cx", "gpt-6.2-astra", 12, 0.12),
+            ("cx", "gpt-6.2-astra", 7, 0.07),
+            ("cl", "claude-opus-5-5", 100, 1.0),
+            ("cl", "claude-opus-5-5", 130, 1.5),
+        ] {
+            db.execute(
+                "INSERT INTO turn_usage(session_id, model, input_tokens, cost_usd) VALUES(?1, ?2, ?3, ?4)",
+                rusqlite::params![session, model, input, cost],
+            )
+            .unwrap();
+        }
+        let figures = |session: &str| -> Vec<(i64, f64)> {
+            recent_turns(&db, session, 30).unwrap().iter().rev().map(|t| (t["usage"]["inputTokens"].as_i64().unwrap(), t["usage"]["costUsd"].as_f64().unwrap())).collect()
+        };
+        assert_eq!(figures("cx"), vec![(10, 0.10), (12, 0.12), (7, 0.07)]);
+        let claude = figures("cl");
+        assert_eq!(claude[0].0, 100);
+        assert_eq!(claude[1].0, 30);
+        assert!(close(claude[1].1, 0.5));
+        assert_eq!(session_turn_parts(&db, "cx").unwrap().iter().map(|p| p.1.input as i64).collect::<Vec<_>>(), vec![10, 12, 7]);
     }
 }

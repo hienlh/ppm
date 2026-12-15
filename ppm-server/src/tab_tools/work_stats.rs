@@ -365,7 +365,7 @@ mod tests {
              CREATE TABLE session_designs (session_id TEXT, design_slug TEXT);
              CREATE TABLE assistant_sessions (id TEXT);
              CREATE TABLE projects (name TEXT, path TEXT);
-             CREATE TABLE turn_usage (session_id TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, cost_usd REAL, recorded_at TEXT);
+             CREATE TABLE turn_usage (session_id TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, cost_usd REAL, recorded_at TEXT, model TEXT);
              INSERT INTO projects VALUES ('p', '/p');
              INSERT INTO chat_sessions VALUES ('c1', 'p', 'Plan', '2026-12-01');",
         )
@@ -392,7 +392,7 @@ mod tests {
         ev(320, "turn_aborted", json!({"reason": "ws_cancel"}));
         ev(400, "turn_started", json!({})); // never ends: it runs to the chat's last event
         ev(410, "account_retry", json!({}));
-        db.execute("INSERT INTO turn_usage VALUES ('c1', 100, 50, 10, 5, 0.014, '2026-12-01 00:00:10'), ('c1', 100, 50, 10, 5, 0.014, '2026-12-01 00:00:20')", []).unwrap();
+        db.execute("INSERT INTO turn_usage VALUES ('c1', 100, 50, 10, 5, 0.014, '2026-12-01 00:00:10', 'claude-opus-5-5'), ('c1', 100, 50, 10, 5, 0.014, '2026-12-01 00:00:20', 'claude-opus-5-5')", []).unwrap();
         let out = chat_stats(&db, &trace, &|t| t.to_owned(), "/p", 0, 1_000_000).unwrap();
         let chat = &out["chats"][0];
         assert_eq!((chat["turns"].as_i64(), chat["stops"].as_i64(), chat["errors"].as_i64(), chat["limitHits"].as_i64()), (Some(4), Some(1), Some(2), Some(2)));
@@ -411,7 +411,7 @@ mod tests {
             let (db, trace) = (chat_db(), Connection::open_in_memory().unwrap());
             db.execute_batch(&format!(
                 "DELETE FROM {table}; INSERT INTO {table}(id, {column}) VALUES ('c1', 'new-id');
-                 INSERT INTO turn_usage VALUES ('c1', 10, 5, 0, 0, 0.5, '2026-12-01 00:00:10'), ('new-id', 20, 7, 0, 0, 0.25, '2026-12-01 00:00:20');"
+                 INSERT INTO turn_usage VALUES ('c1', 10, 5, 0, 0, 0.5, '2026-12-01 00:00:10', 'claude-opus-5-5'), ('new-id', 20, 7, 0, 0, 0.25, '2026-12-01 00:00:20', 'claude-opus-5-5');"
             ))
             .unwrap();
             trace.execute_batch("CREATE TABLE session_events (trace_id TEXT, seq INTEGER, ts INTEGER, type TEXT, payload_json TEXT)").unwrap();
@@ -460,7 +460,7 @@ mod tests {
             (1005, 110, 90_100, 503, 20.25, "2026-12-01 02:00:00"),
             (1015, 150, 91_500, 530, 20.75, "2026-12-01 03:00:00"),
         ] {
-            db.execute("INSERT INTO turn_usage VALUES ('c1', ?1, ?2, ?3, ?4, ?5, ?6)", params![input, output, read, write, cost, at]).unwrap();
+            db.execute("INSERT INTO turn_usage VALUES ('c1', ?1, ?2, ?3, ?4, ?5, ?6, 'claude-opus-5-5')", params![input, output, read, write, cost, at]).unwrap();
         }
         let out = chat_stats(&db, &trace, &|t| t.to_owned(), "/p", start, start + 86_400_000).unwrap();
         let chat = &out["chats"][0];

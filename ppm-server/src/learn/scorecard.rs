@@ -556,7 +556,7 @@ mod tests {
     /// stamped one second after the turn started), then the scorecard row from `done`'s running totals.
     fn claude_turn(db: &Connection, session: &str, at_s: i64, total: f64, models: &[(&str, f64, i64)], cold: Option<&str>) -> Value {
         let usage: serde_json::Map<String, Value> =
-            models.iter().map(|(m, c, i)| (m.to_string(), json!({"costUSD": c, "inputTokens": i, "outputTokens": 1}))).collect();
+            models.iter().map(|(m, c, i)| (format!("claude-{m}"), json!({"costUSD": c, "inputTokens": i, "outputTokens": 1}))).collect();
         let row = crate::basic::turn_usage::record(db, session, &json!({ "modelUsage": usage }), cold, Default::default()).unwrap().unwrap();
         db.execute("UPDATE turn_usage SET recorded_at=datetime(?1,'unixepoch') WHERE id=last_insert_rowid()", [at_s + 1]).unwrap();
         let mut t = Tally::new(at_s * 1000, "ws");
