@@ -76,8 +76,28 @@ async fn a_chat_with_no_handle_shows_its_title_last_answer_and_end_from_the_db_a
     assert_eq!(st["title"], "NX-5175", "{st}");
     assert_eq!(st["phase"], "idle");
     assert_eq!(st["lastAssistantText"], "Đã mở PR #11678 (commit `8d3b7d36a`). CI xanh.", "{st}");
-    assert_eq!(st["updatedAt"], jiff::Timestamp::from_millisecond(T0 + 60).unwrap().to_string());
+    assert_eq!(st["updatedAt"], "2026-12-15T06:43:20.060Z", "the chat list's format");
     assert!(took < std::time::Duration::from_secs(2), "status took {took:?}");
+}
+
+#[tokio::test]
+async fn status_and_the_chat_list_date_a_chat_by_the_same_end_in_the_same_format() {
+    let f = fx();
+    let id = chat(&f, "cut");
+    trace(&f, &id, &[
+        ("user_message", T0, json!({"type":"user_message","text":"a"})),
+        ("text", T0 + 5, json!({"type":"text","content":"answer"})),
+        ("done", T0 + 10, json!({"type":"done"})),
+        // A turn cut without the user's Stop never ended, even right after its message.
+        ("user_message", T0 + 20, json!({"type":"user_message","text":"b"})),
+        ("turn_aborted", T0 + 30, json!({"type":"turn_aborted","reason":"idle_timeout"})),
+    ]);
+    let st = status_of(&f, &id).await;
+    let db = crate::session_trace::open(&f.server.home).unwrap();
+    let listed = crate::session_trace::turn_ends_of(&db, &[&id]).unwrap()[&id];
+    assert_eq!(listed, T0 + 10);
+    assert_eq!(st["updatedAt"], json!(crate::session_trace::iso_ms(listed)), "{st}");
+    assert_eq!(st["updatedAt"], "2026-12-15T06:43:20.010Z");
 }
 
 #[tokio::test]

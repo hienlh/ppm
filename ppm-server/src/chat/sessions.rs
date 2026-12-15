@@ -231,11 +231,6 @@ fn trace_turn_ends(home: &std::path::Path, rows: &[DbSessionRow]) -> HashMap<Str
     crate::session_trace::turn_ends_of(&db, &ids).unwrap_or_default()
 }
 
-/// A time in ms as the list writes its dates (`2026-12-15T06:54:35.770Z`).
-fn iso_ms(ms: i64) -> Option<String> {
-    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-}
-
 /// The reference's `updatedAt ?? createdAt` as a time: the transcript's modification time when there is one.
 fn activity_ms(created_at: &str, transcript: Option<&std::path::Path>) -> Option<i64> {
     transcript
@@ -524,7 +519,7 @@ pub(crate) fn list_sessions_inner(
             "projectName": name,
             "projectPath": path,
             "createdAt": row.created_at,
-            "updatedAt": ended.or(activity).and_then(iso_ms),
+            "updatedAt": ended.or(activity).and_then(crate::session_trace::iso_ms),
             "pinned": row.pinned,
             "tag": row.tag,
             "archive": row.archive,

@@ -908,28 +908,8 @@ pub(crate) fn last_answer_for_traces(db: &Connection, trace_ids: &[&str]) -> rus
             continue;
         }
         seen.push(trace_id);
-        // A `turn_aborted` ends a turn only when one was open (a user message since the last end): the warm CLI's own
-        // close between turns (`cache_expired`, `idle`) writes one too, and a live handle's time is its last turn's end.
-        let mut ended: Option<i64> = None;
-        {
-            let mut stmt = db.prepare(&format!(
-                "SELECT type, ts FROM session_events
-                  WHERE trace_id = ?1 AND (type = 'user_message' OR {ENDS}) AND {TOP}
-                  ORDER BY seq DESC LIMIT 64"
-            ))?;
-            let rows: Vec<(String, i64)> = stmt.query_map([trace_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            for (at, (kind, ts)) in rows.iter().enumerate() {
-                let ends = match kind.as_str() {
-                    "user_message" => false,
-                    "turn_aborted" => rows.get(at + 1).is_some_and(|(older, _)| older == "user_message"),
-                    _ => true,
-                };
-                if ends {
-                    ended = Some(*ts);
-                    break;
-                }
-            }
-        }
+        // The same end the chat list dates a chat by, so the two never disagree.
+        let ended = turn_ends_of(db, &[trace_id])?.remove(trace_id);
         if ended > best.ended_at {
             best.ended_at = ended;
         }
@@ -972,9 +952,15 @@ pub(crate) fn last_answer_for_traces(db: &Connection, trace_ids: &[&str]) -> rus
     Ok(best)
 }
 
-/// When each of `trace_ids`' newest top-level turn ended (done, error, failed run, or the user's Stop), for a chat
-/// list: one statement, each id one backward walk of the `(trace_id, seq)` key from its newest row. Ids with no ended
-/// turn are absent. The warm CLI's own idle close (`turn_aborted` other than `ws_cancel`) is no turn's end.
+/// A trace time in ms as both the chat list and `session_status` write it (`2026-12-15T06:54:35.770Z`).
+pub(crate) fn iso_ms(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+/// When each of `trace_ids`' newest top-level turn ended (done, error, failed run, or the user's Stop), for the chat
+/// list and `session_status` alike: one statement, each id one backward walk of the `(trace_id, seq)` key from its
+/// newest row. Ids with no ended turn are absent. Only the user's Stop (`ws_cancel`) counts among `turn_aborted`s, as
+/// in `last_turn_outcome`: the warm CLI's idle close is no turn's end, and a turn cut by a restart never ended.
 pub(crate) fn turn_ends_of(db: &Connection, trace_ids: &[&str]) -> rusqlite::Result<HashMap<String, i64>> {
     let ids = serde_json::to_string(trace_ids).unwrap_or_else(|_| "[]".into());
     let mut stmt = db.prepare(
