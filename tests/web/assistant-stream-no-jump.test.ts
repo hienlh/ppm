@@ -97,6 +97,40 @@ describe("cards after a /ws/global reconnect", () => {
   });
 });
 
+describe("Load earlier during a resync", () => {
+  it("waits for the resync instead of loading a page its swap would drop", async () => {
+    server = Array.from({ length: 200 }, (_, i) => card(i));
+    useAssistantCardsStore.setState({ cards: null, nextBefore: null, filter: null, loadingEarlier: false });
+    ensureAssistantCards();
+    resyncAssistantCards();
+    await flush();
+    await loadEarlierAssistantCards();
+    expect(ids()).toHaveLength(60);
+
+    // The resync's first page is held, as on a slow network.
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    spies.splice(0).forEach((s) => s.mockRestore());
+    spies.push(spyOn(api, "get").mockImplementation((async (url: string) => {
+      requests.push(url);
+      if (url.includes("limit=100")) await held;
+      return page(url);
+    }) as never));
+    requests.length = 0;
+    resyncAssistantCards();
+    await flush();
+    await loadEarlierAssistantCards(); // the history chain asking while the resync runs
+    release();
+    await flush();
+
+    expect(requests.filter((u) => u.includes("limit=30"))).toEqual([]);
+    expect(ids()).toHaveLength(60);
+    // Once the resync is in, the next page loads as before.
+    await loadEarlierAssistantCards();
+    expect(ids()).toHaveLength(90);
+  });
+});
+
 /** A scroller and its content, sized by hand: happy-dom lays nothing out. */
 function fakeList(scrollHeight: number, clientHeight: number, scrollTop: number) {
   const writes: number[] = [];

@@ -47,6 +47,11 @@ const matches = (card: AssistantCard, filter: string | null) => !filter || card.
 let started = false;
 /** Bumped by every reload, so an answer for an older filter is dropped. */
 let generation = 0;
+/**
+ * The reload in flight, 0 when none. An older page loaded meanwhile would share its generation and
+ * then be dropped by its swap, one request for nothing: "Load earlier" waits for it instead.
+ */
+let reloading = 0;
 
 /**
  * Reads the newest page again, or with `since` every card back to that time, and swaps the list in
@@ -57,6 +62,7 @@ let generation = 0;
  */
 async function reload(since: number | null = null): Promise<void> {
   const mine = ++generation;
+  reloading = mine;
   const { filter } = useAssistantCardsStore.getState();
   const project = filter ? { project: filter } : {};
   try {
@@ -75,6 +81,8 @@ async function reload(since: number | null = null): Promise<void> {
   } catch (e) {
     if (mine !== generation) return;
     useAssistantCardsStore.setState((s) => ({ cards: s.cards ?? [], error: (e as Error).message || "Could not load the cards" }));
+  } finally {
+    if (reloading === mine) reloading = 0;
   }
 }
 
@@ -108,7 +116,7 @@ export function setAssistantCardFilter(filter: string | null): void {
 /** Fetches the next older page of the current filter, once per call. */
 export async function loadEarlierAssistantCards(): Promise<void> {
   const { nextBefore, loadingEarlier, filter } = useAssistantCardsStore.getState();
-  if (nextBefore === null || loadingEarlier) return;
+  if (nextBefore === null || loadingEarlier || reloading) return;
   const mine = generation;
   useAssistantCardsStore.setState({ loadingEarlier: true });
   try {
