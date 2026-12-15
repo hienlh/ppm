@@ -966,6 +966,9 @@ mod tests {
         assert!(fake.seen.iter().any(|c| c.args == ["install", "--frozen-lockfile"]));
     }
 
+    // Symlinks are a Unix call here (on Windows a symlink needs a privilege), and the release folder it guards is
+    // the Linux live deploy's.
+    #[cfg(unix)]
     #[test]
     fn a_binary_reached_through_a_symlink_into_a_release_folder_is_refused() {
         let m = machine("0.28.0");
