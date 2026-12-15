@@ -248,6 +248,8 @@ export interface AISettings {
   memory_block_free_gb?: number;
   idle_cli_release_minutes?: number;
   chat_memory_max_gb?: number;
+  heavy_gate_enabled?: boolean;
+  heavy_jobs_max?: number;
   providers: Record<string, AIProviderSettings>;
 }
 

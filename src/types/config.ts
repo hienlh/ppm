@@ -281,6 +281,10 @@ export interface AIConfig {
   idle_cli_release_minutes?: number;
   /** ppm-rs: GB a chat's commands may hold at once (its systemd slice), 16 when unset, 0 = off. Linux only. */
   chat_memory_max_gb?: number;
+  /** ppm-rs: queue heavy commands (tests, type checks, builds, e2e) behind each other. Off when unset: they never wait. */
+  heavy_gate_enabled?: boolean;
+  /** ppm-rs: with the queue on, heavy jobs that may run at once with memory to spare, 3 when unset, 1 = one at a time, 0 = no limit. */
+  heavy_jobs_max?: number;
   /**
    * Limits for sessions that open and message each other. Read through
    * `resolveSessionCollabSettings` (`src/shared/session-collab-settings.ts`), which fills defaults

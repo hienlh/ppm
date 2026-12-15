@@ -1,7 +1,8 @@
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import {
-  MAX_CHAT_MEMORY_MAX_GB, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB, memoryGuardSettings,
+  MAX_CHAT_MEMORY_MAX_GB, MAX_HEAVY_JOBS_MAX, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB, memoryGuardSettings,
   type MemoryGuardConfig,
 } from "../../../shared/memory-guard";
 
@@ -68,6 +69,28 @@ export function MemoryGuardSettingsFields({
         "ai-memory-block", "Hold heavy commands under (GB, 0 = off)", current.blockFreeGB, MAX_MEMORY_FREE_GB, 0.5,
         "Under this, test runs, type checks, builds and e2e runs a chat starts are refused with a note to wait for memory, chats quiet for 2 minutes are released, and PPM waits for memory before restarting itself.",
         (n) => onSave({ memory_block_free_gb: n }),
+      )}
+      <div className="flex items-start justify-between gap-3 rounded-md border border-border p-3">
+        <div className={fieldGap}>
+          <Label htmlFor="ai-heavy-gate" className={compact ? labelSize : undefined}>
+            Queue heavy jobs (tests, builds)
+          </Label>
+          <p id="ai-heavy-gate-description" className={note}>
+            Off: a test run, type check, build or e2e run never waits for another one. On: they are queued as set below.
+            The hold under the memory level above applies either way (0 there turns it off).
+          </p>
+        </div>
+        <Switch
+          id="ai-heavy-gate"
+          aria-describedby="ai-heavy-gate-description"
+          checked={current.heavyGateEnabled}
+          onCheckedChange={(checked) => onSave({ heavy_gate_enabled: checked })}
+        />
+      </div>
+      {current.heavyGateEnabled && field(
+        "ai-heavy-jobs-max", "Heavy jobs at once (0 = no limit, 1 = one at a time)", current.heavyJobsMax, MAX_HEAVY_JOBS_MAX, 1,
+        "How many heavy jobs may run side by side across all chats while free memory is at or above the warn level above. Under it they run one at a time. A wrapper and the tool it starts count as one job.",
+        (n) => onSave({ heavy_jobs_max: n }),
       )}
       {field(
         "ai-idle-cli-release", "Release a quiet chat's subprocess after (minutes, 0 = never)", current.idleCliReleaseMinutes, MAX_IDLE_CLI_RELEASE_MINUTES, 1,

@@ -683,7 +683,23 @@ pub fn is_heavy_process(cmdline: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcLine {
     pub pid: u32,
+    /// Parent process id; 0 when the platform did not say.
+    pub ppid: u32,
     pub cmdline: String,
+}
+
+/// What the gate weighs a heavy command against (ppm-rs only: `ai.heavy_jobs_max`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateLimits {
+    /// `ai.heavy_gate_enabled`: off = a heavy command never waits for other heavy jobs (only the low-memory hold applies).
+    pub enabled: bool,
+    /// Under this much free memory (GB) a heavy command is refused (`ai.memory_block_free_gb`).
+    pub block_gb: f64,
+    /// Under this much free memory (GB) heavy jobs run one at a time (`ai.memory_warn_free_gb`).
+    pub warn_gb: f64,
+    /// Most heavy jobs at once while memory is at or above `warn_gb` (`ai.heavy_jobs_max`); 1 = one at a time,
+    /// 0 = no limit.
+    pub max_jobs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -706,20 +722,26 @@ fn fmt_gb1(mb: i64) -> String {
     format!("{:.1}", mb as f64 / 1024.0)
 }
 
-/// Pure gate decision (`decideHeavyGate`).
+/// Pure gate decision (`decideHeavyGate`, with ppm-rs's `ai.heavy_jobs_max`).
+///
+/// With the queue off (`limits.enabled` false) only the low-memory hold applies. With it on:
+/// `running` holds one entry per running heavy *job* (see [`filter_running_heavy_processes`]) and `leases` the
+/// commands allowed in the last `LEASE_MS` whose processes may not show yet; each counts as one job. A job may start
+/// while `running + leases` is under `max_jobs` (0 = no limit), but only with free memory at or above the warn threshold: under it
+/// (or with the free figure unknown) the old rule holds and a job starts only when nothing else runs.
 pub fn decide_heavy_gate(
     command: &str,
     free_mb: Option<i64>,
-    block_gb: f64,
+    limits: GateLimits,
     running: &[ProcLine],
-    leased: bool,
+    leases: usize,
     waited_ms: i64,
 ) -> GateVerdict {
     if !is_heavy_command(command) {
         return GateVerdict::Allow;
     }
     if let Some(mb) = free_mb {
-        if below_free_gb(mb, block_gb) {
+        if below_free_gb(mb, limits.block_gb) {
             return GateVerdict::Deny(format!(
                 "PPM held this command: the machine has only {} GB of memory free (under {} GB), and heavy jobs \
                  (tests, type checks, builds, e2e) are not started until memory comes back. Do not wait for it with a loop, a \
@@ -727,30 +749,56 @@ pub fn decide_heavy_gate(
                  this job needs and end your turn, and PPM wakes you once it is free (without that tool, end your turn and say \
                  what is waiting). Or run less at once (for jest: --maxWorkers=1, and no --max-old-space-size above 4096).",
                 fmt_gb1(mb),
-                fmt_gb_number(block_gb)
+                fmt_gb_number(limits.block_gb)
             ));
         }
     }
-    if running.is_empty() && !leased {
+    if !limits.enabled {
+        return GateVerdict::Allow;
+    }
+    let max_jobs = limits.max_jobs;
+    let roomy = free_mb.is_some_and(|mb| !below_free_gb(mb, limits.warn_gb));
+    let allowed = match (roomy, max_jobs) {
+        (false, _) => 1,
+        (true, 0) => usize::MAX,
+        (true, n) => n,
+    };
+    let jobs = running.len() + leases;
+    if jobs < allowed {
         return GateVerdict::Allow;
     }
     if waited_ms < HEAVY_QUEUE_WAIT_MS {
         return GateVerdict::Wait(running.to_vec());
     }
     let what = if !running.is_empty() {
-        running
+        let names = running
             .iter()
             .take(3)
             .map(|p| format!("pid {}: {}", p.pid, short_cmd(&p.cmdline)))
             .collect::<Vec<_>>()
-            .join("; ")
+            .join("; ");
+        format!("{names} is")
     } else {
-        "a heavy command another chat just started".into()
+        "a heavy command another chat just started is".into()
+    };
+    let rule = if max_jobs == 1 {
+        "only one heavy job (tests, type checks, builds, e2e) runs on this machine at a time".to_owned()
+    } else if !roomy {
+        format!(
+            "{jobs} heavy job{} already running, and with free memory under {} GB only one heavy job (tests, type checks, \
+             builds, e2e) runs at a time",
+            if jobs == 1 { "" } else { "s" },
+            fmt_gb_number(limits.warn_gb)
+        )
+    } else {
+        format!(
+            "{jobs} heavy jobs (tests, type checks, builds, e2e) already running, the most this machine allows at once \
+             (Settings → AI Provider → Heavy jobs at once, now {max_jobs})"
+        )
     };
     let mins = (waited_ms as f64 / 60_000.0).round() as i64;
     GateVerdict::Deny(format!(
-        "PPM held this command: only one heavy job (tests, type checks, builds, e2e) runs on this machine at a time, and \
-         {what} is still running after {mins} min. Try again once it has finished."
+        "PPM held this command: {rule}, and {what} still running after {mins} min. Try again once one has finished."
     ))
 }
 
@@ -783,7 +831,11 @@ pub fn list_command_lines() -> Vec<ProcLine> {
                 .collect::<Vec<_>>()
                 .join(" ");
             if !cmdline.is_empty() {
-                out.push(ProcLine { pid, cmdline });
+                let ppid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| ppid_from_proc_stat(&stat))
+                    .unwrap_or(0);
+                out.push(ProcLine { pid, ppid, cmdline });
             }
         }
         out
@@ -803,7 +855,7 @@ pub fn list_command_lines() -> Vec<ProcLine> {
                 p.create_time_100ns,
             ) {
                 if !cmdline.is_empty() {
-                    out.push(ProcLine { pid, cmdline });
+                    out.push(ProcLine { pid, ppid: u32::try_from(p.ppid).unwrap_or(0), cmdline });
                 }
             }
         }
@@ -812,7 +864,7 @@ pub fn list_command_lines() -> Vec<ProcLine> {
     #[cfg(target_os = "macos")]
     {
         let Ok(output) = std::process::Command::new("ps")
-            .args(["-axo", "pid=,command="])
+            .args(["-axo", "pid=,ppid=,command="])
             .output()
         else {
             return Vec::new();
@@ -823,8 +875,11 @@ pub fn list_command_lines() -> Vec<ProcLine> {
                 let trimmed = line.trim();
                 let mut parts = trimmed.splitn(2, char::is_whitespace);
                 let pid = parts.next()?.parse::<u32>().ok()?;
+                let rest = parts.next()?.trim_start();
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let ppid = parts.next()?.parse::<u32>().ok()?;
                 let cmdline = parts.next()?.trim().to_owned();
-                (!cmdline.is_empty()).then_some(ProcLine { pid, cmdline })
+                (!cmdline.is_empty()).then_some(ProcLine { pid, ppid, cmdline })
             })
             .collect()
     }
@@ -834,17 +889,57 @@ pub fn list_command_lines() -> Vec<ProcLine> {
     }
 }
 
-/// Filters a system process list down to other processes running a heavy job, excluding `own_pid`
+/// The parent id in `/proc/<pid>/stat`: the field after the state, which follows the `(comm)` that may itself hold
+/// spaces and parentheses, so it is found from the last `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn ppid_from_proc_stat(stat: &str) -> Option<u32> {
+    let after = &stat[stat.rfind(')')? + 1..];
+    after.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Longest parent chain followed when looking for a heavy ancestor; a loop in stale parent ids ends here.
+const MAX_ANCESTOR_STEPS: usize = 64;
+
+/// Filters a system process list down to the running heavy *jobs*, excluding `own_pid`
 /// (`p.pid !== ownPid && isHeavyProcess(p.cmdline)` in `heavy-command-gate.ts`).
+///
+/// ppm-rs counts jobs, not processes: a wrapper and the tool it starts (`sh -c "bun test"` → `bun test`,
+/// `npm test` → `node …/jest`, a runner that forks workers carrying the same command line) are one job. A heavy
+/// process is dropped when any ancestor, found through the parent ids of the whole `procs` list (a plain `bash
+/// run.sh` between the two does not break the chain), is a heavy process itself; the outermost one is the job's
+/// entry. A parent id of 0, or one with no entry in the list, ends the walk.
 pub fn filter_running_heavy_processes(procs: Vec<ProcLine>, own_pid: u32) -> Vec<ProcLine> {
+    let heavy: std::collections::HashSet<u32> = procs
+        .iter()
+        .filter(|p| p.pid != own_pid && is_heavy_process(&p.cmdline))
+        .map(|p| p.pid)
+        .collect();
+    let parent: std::collections::HashMap<u32, u32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+    let has_heavy_ancestor = |pid: u32| {
+        let mut at = parent.get(&pid).copied().unwrap_or(0);
+        for _ in 0..MAX_ANCESTOR_STEPS {
+            if at == 0 || at == pid {
+                return false;
+            }
+            if heavy.contains(&at) {
+                return true;
+            }
+            at = parent.get(&at).copied().unwrap_or(0);
+        }
+        false
+    };
     procs
         .into_iter()
-        .filter(|p| p.pid != own_pid && is_heavy_process(&p.cmdline))
+        .filter(|p| heavy.contains(&p.pid) && !has_heavy_ancestor(p.pid))
         .collect()
 }
 
+/// A command allowed in the last `LEASE_MS`, whose processes may not show in a scan yet.
 struct GateState {
-    lease_until: i64,
+    /// Expiry (ms) of each lease; each one counts as one running job.
+    leases: Vec<i64>,
+    /// Jobs the previous scan saw, to tell when a lease's job has started.
+    last_running: usize,
 }
 
 /// Live server heavy-command gate, serializing checks across concurrent chats.
@@ -853,7 +948,7 @@ pub struct HeavyCommandGate(Arc<Mutex<GateState>>);
 
 impl Default for HeavyCommandGate {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(GateState { lease_until: 0 })))
+        Self(Arc::new(Mutex::new(GateState { leases: Vec::new(), last_running: 0 })))
     }
 }
 
@@ -874,21 +969,38 @@ impl HeavyCommandGate {
             if *cancel.borrow() {
                 return None;
             }
-            let block_gb = api::db(server.clone(), |db| {
+            let limits = api::db(server.clone(), |db| {
                 let raw: Option<String> = db
                     .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
                     .optional()?;
                 let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))
                     .unwrap_or(Value::Null);
-                Ok(memory_guard_settings(&ai).block_free_gb)
+                let g = memory_guard_settings(&ai);
+                Ok(GateLimits {
+                    enabled: g.heavy_gate_enabled,
+                    block_gb: g.block_free_gb,
+                    warn_gb: g.warn_free_gb,
+                    max_jobs: g.heavy_jobs_max,
+                })
             })
             .await
-            .unwrap_or(super::config::DEFAULT_MEMORY_BLOCK_FREE_GB);
+            .unwrap_or(GateLimits {
+                enabled: super::config::DEFAULT_HEAVY_GATE_ENABLED,
+                block_gb: super::config::DEFAULT_MEMORY_BLOCK_FREE_GB,
+                warn_gb: super::config::DEFAULT_MEMORY_WARN_FREE_GB,
+                max_jobs: super::config::DEFAULT_HEAVY_JOBS_MAX,
+            });
 
             let own_pid = std::process::id();
+            let enabled = limits.enabled;
             let (free_mb, running) = tokio::task::spawn_blocking(move || {
                 let free_mb = read_system_commit().map(|c| c.free_mb);
-                let running = filter_running_heavy_processes(list_command_lines(), own_pid);
+                // With the queue off nobody is counted, so the process list is not read at all.
+                let running = if enabled {
+                    filter_running_heavy_processes(list_command_lines(), own_pid)
+                } else {
+                    Vec::new()
+                };
                 (free_mb, running)
             })
             .await
@@ -898,18 +1010,26 @@ impl HeavyCommandGate {
                 return None;
             }
 
+            if !enabled {
+                let v = decide_heavy_gate(command, free_mb, limits, &[], 0, 0);
+                return match v {
+                    GateVerdict::Deny(reason) => Some(reason),
+                    _ => None,
+                };
+            }
+
             let verdict = {
                 let mut state = self.0.lock().await;
                 let now = jiff::Timestamp::now().as_millisecond();
-                // Once a scan sees a running heavy process, the lease is handed over to the scan.
-                if !running.is_empty() {
-                    state.lease_until = 0;
-                }
-                let leased = now < state.lease_until;
+                state.leases.retain(|&until| now < until);
+                // A job that has started since the last scan is now in `running`: its lease (the oldest) ends.
+                let started = running.len().saturating_sub(state.last_running).min(state.leases.len());
+                state.leases.drain(..started);
+                state.last_running = running.len();
                 let waited = now.saturating_sub(started_ms);
-                let v = decide_heavy_gate(command, free_mb, block_gb, &running, leased, waited);
+                let v = decide_heavy_gate(command, free_mb, limits, &running, state.leases.len(), waited);
                 if matches!(v, GateVerdict::Allow) {
-                    state.lease_until = now + LEASE_MS;
+                    state.leases.push(now + LEASE_MS);
                 }
                 v
             };
@@ -1101,13 +1221,31 @@ mod tests {
         assert!(!is_heavy_process("git commit -m 'fix jest runner'"));
     }
 
+    const GB: i64 = 1024;
+
+    fn limits(max_jobs: usize) -> GateLimits {
+        GateLimits { enabled: true, block_gb: 10.0, warn_gb: 15.0, max_jobs }
+    }
+
+    fn job(pid: u32, cmdline: &str) -> ProcLine {
+        ProcLine { pid, ppid: 1, cmdline: cmdline.into() }
+    }
+
+    fn jobs(n: u32) -> Vec<ProcLine> {
+        (0..n).map(|i| job(100 + i, "bun test")).collect()
+    }
+
+    fn verdict(free_gb: i64, max_jobs: usize, running: &[ProcLine], leases: usize, waited_ms: i64) -> GateVerdict {
+        decide_heavy_gate("npx jest", Some(free_gb * GB), limits(max_jobs), running, leases, waited_ms)
+    }
+
     #[test]
     fn decide_heavy_gate_covers_allow_low_memory_wait_and_timeout() {
         assert_eq!(
-            decide_heavy_gate("git status", Some(500), 10.0, &[], false, 0),
+            decide_heavy_gate("git status", Some(500), limits(3), &[], 0, 0),
             GateVerdict::Allow
         );
-        match decide_heavy_gate("npx jest", Some(5 * 1024), 10.0, &[], false, 0) {
+        match decide_heavy_gate("npx jest", Some(5 * GB), limits(3), &[], 0, 0) {
             GateVerdict::Deny(r) => {
                 assert!(r.contains("5.0 GB of memory free (under 10 GB)"));
                 assert!(r.contains("Call memory_wait"));
@@ -1116,35 +1254,197 @@ mod tests {
             other => panic!("expected deny, got {other:?}"),
         }
         // block_gb = 0 disables low-memory refusal
-        assert_eq!(
-            decide_heavy_gate("npx jest", Some(500), 0.0, &[], false, 0),
-            GateVerdict::Allow
-        );
-        // Active heavy process -> wait, then deny after HEAVY_QUEUE_WAIT_MS
-        let running = vec![ProcLine { pid: 123, cmdline: "bun test".into() }];
-        assert!(matches!(
-            decide_heavy_gate("npx jest", Some(20 * 1024), 10.0, &running, false, 30_000),
-            GateVerdict::Wait(_)
-        ));
-        match decide_heavy_gate("npx jest", Some(20 * 1024), 10.0, &running, false, HEAVY_QUEUE_WAIT_MS) {
+        let no_block = GateLimits { enabled: true, block_gb: 0.0, warn_gb: 15.0, max_jobs: 3 };
+        assert_eq!(decide_heavy_gate("npx jest", Some(500), no_block, &[], 0, 0), GateVerdict::Allow);
+        // An active heavy job with one slot (the old rule) -> wait, then deny after HEAVY_QUEUE_WAIT_MS
+        let running = vec![ProcLine { pid: 123, ppid: 1, cmdline: "bun test".into() }];
+        assert!(matches!(verdict(20, 1, &running, 0, 30_000), GateVerdict::Wait(_)));
+        match verdict(20, 1, &running, 0, HEAVY_QUEUE_WAIT_MS) {
             GateVerdict::Deny(r) => {
                 assert!(r.contains("pid 123: bun test"));
                 assert!(r.contains("after 5 min"));
+                assert!(r.contains("only one heavy job"));
             }
             other => panic!("expected queue deny, got {other:?}"),
         }
     }
 
     #[test]
+    fn below_the_job_limit_with_memory_to_spare_a_heavy_job_starts() {
+        assert_eq!(verdict(20, 3, &[], 0, 0), GateVerdict::Allow);
+        assert_eq!(verdict(20, 3, &jobs(1), 0, 0), GateVerdict::Allow);
+        assert_eq!(verdict(20, 3, &jobs(2), 0, 0), GateVerdict::Allow);
+        // exactly at the warn threshold counts as enough
+        assert_eq!(verdict(15, 3, &jobs(2), 0, 0), GateVerdict::Allow);
+    }
+
+    #[test]
+    fn at_the_job_limit_a_heavy_job_waits_then_is_refused() {
+        assert!(matches!(verdict(20, 3, &jobs(3), 0, 30_000), GateVerdict::Wait(w) if w.len() == 3));
+        match verdict(20, 3, &jobs(3), 0, HEAVY_QUEUE_WAIT_MS) {
+            GateVerdict::Deny(r) => {
+                assert!(r.contains("3 heavy jobs"), "{r}");
+                assert!(r.contains("at once"), "{r}");
+                assert!(r.contains("now 3"), "{r}");
+                assert!(r.contains("after 5 min"), "{r}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+        // over the limit (the setting was lowered while jobs ran) waits too
+        assert!(matches!(verdict(20, 2, &jobs(3), 0, 0), GateVerdict::Wait(_)));
+    }
+
+    #[test]
+    fn under_the_warn_threshold_one_job_at_a_time_as_before() {
+        assert_eq!(verdict(14, 3, &[], 0, 0), GateVerdict::Allow);
+        assert!(matches!(verdict(14, 3, &jobs(1), 0, 0), GateVerdict::Wait(_)));
+        match verdict(12, 3, &jobs(1), 0, HEAVY_QUEUE_WAIT_MS) {
+            GateVerdict::Deny(r) => {
+                assert!(r.contains("1 heavy job already running"), "{r}");
+                assert!(r.contains("under 15 GB only one heavy job"), "{r}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+        // an unknown free figure is not "enough memory"
+        assert!(matches!(
+            decide_heavy_gate("npx jest", None, limits(3), &jobs(1), 0, 0),
+            GateVerdict::Wait(_)
+        ));
+        // warn threshold 0 (off) never narrows the limit
+        let warn_off = GateLimits { enabled: true, block_gb: 0.0, warn_gb: 0.0, max_jobs: 3 };
+        assert_eq!(decide_heavy_gate("npx jest", Some(2 * GB), warn_off, &jobs(2), 0, 0), GateVerdict::Allow);
+    }
+
+    #[test]
+    fn under_the_block_threshold_a_heavy_job_is_refused_whatever_the_limit() {
+        for max in [1, 3, 8] {
+            for running in [jobs(0), jobs(1)] {
+                assert!(matches!(verdict(9, max, &running, 0, 0), GateVerdict::Deny(r) if r.contains("memory_wait")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_lease_counts_as_one_running_job() {
+        // one lease + one running job fills a limit of 2, but not 3
+        assert!(matches!(verdict(20, 2, &jobs(1), 1, 0), GateVerdict::Wait(_)));
+        assert_eq!(verdict(20, 3, &jobs(1), 1, 0), GateVerdict::Allow);
+        // a lease alone no longer blocks everything
+        assert_eq!(verdict(20, 3, &[], 1, 0), GateVerdict::Allow);
+        assert_eq!(verdict(20, 3, &[], 2, 0), GateVerdict::Allow);
+        assert!(matches!(verdict(20, 3, &[], 3, 0), GateVerdict::Wait(_)));
+        // with one slot a lease is the old rule: wait, and the refusal names the command just started
+        assert!(matches!(verdict(20, 1, &[], 1, 0), GateVerdict::Wait(_)));
+        match verdict(20, 1, &[], 1, HEAVY_QUEUE_WAIT_MS) {
+            GateVerdict::Deny(r) => assert!(r.contains("a heavy command another chat just started"), "{r}"),
+            other => panic!("expected deny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_job_slot_is_the_old_behaviour_at_any_memory() {
+        for free in [11, 15, 64] {
+            assert_eq!(verdict(free, 1, &[], 0, 0), GateVerdict::Allow);
+            assert!(matches!(verdict(free, 1, &jobs(1), 0, 0), GateVerdict::Wait(_)));
+            assert!(matches!(verdict(free, 1, &[], 1, 0), GateVerdict::Wait(_)));
+        }
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_no_limit_while_memory_is_plentiful() {
+        assert_eq!(verdict(20, 0, &jobs(8), 4, 0), GateVerdict::Allow);
+        assert_eq!(verdict(15, 0, &jobs(20), 0, 0), GateVerdict::Allow);
+        // under the warn threshold the one-at-a-time rule still holds, and under the block threshold the hold
+        assert!(matches!(verdict(14, 0, &jobs(1), 0, 0), GateVerdict::Wait(_)));
+        assert!(matches!(verdict(9, 0, &[], 0, 0), GateVerdict::Deny(r) if r.contains("memory_wait")));
+    }
+
+    #[test]
+    fn with_the_queue_off_a_heavy_job_never_waits_but_the_memory_hold_stays() {
+        let off = GateLimits { enabled: false, block_gb: 10.0, warn_gb: 15.0, max_jobs: 1 };
+        let heavy = |free_gb: i64, running: &[ProcLine], leases: usize| {
+            decide_heavy_gate("npx jest", Some(free_gb * GB), off, running, leases, 0)
+        };
+        assert_eq!(heavy(20, &jobs(5), 3), GateVerdict::Allow);
+        assert_eq!(heavy(12, &jobs(1), 1), GateVerdict::Allow); // under warn, still no queue
+        assert!(matches!(heavy(9, &[], 0), GateVerdict::Deny(r) if r.contains("memory_wait")));
+        // block threshold 0 turns the hold off too: nothing is ever refused
+        let all_off = GateLimits { block_gb: 0.0, ..off };
+        assert_eq!(decide_heavy_gate("npx jest", Some(GB), all_off, &jobs(5), 3, 0), GateVerdict::Allow);
+        assert_eq!(decide_heavy_gate("npx jest", None, all_off, &jobs(5), 3, 0), GateVerdict::Allow);
+        // a light command is never held, queue on or off
+        assert_eq!(decide_heavy_gate("git status", Some(GB), off, &[], 0, 0), GateVerdict::Allow);
+    }
+
+    fn proc(pid: u32, ppid: u32, cmdline: &str) -> ProcLine {
+        ProcLine { pid, ppid, cmdline: cmdline.into() }
+    }
+
+    #[test]
     fn filter_running_heavy_processes_excludes_own_pid() {
         let procs = vec![
-            ProcLine { pid: 42, cmdline: "bun test tests/unit".into() },
-            ProcLine { pid: 99, cmdline: "python3 -m pytest -q".into() },
-            ProcLine { pid: 100, cmdline: "git status".into() },
+            proc(42, 1, "bun test tests/unit"),
+            proc(99, 1, "python3 -m pytest -q"),
+            proc(100, 1, "git status"),
         ];
         let running = filter_running_heavy_processes(procs, 42);
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].pid, 99);
+    }
+
+    #[test]
+    fn a_wrapper_and_the_tool_it_starts_are_one_job() {
+        let jest = "node /repo/node_modules/jest/bin/jest.js --runInBand";
+        let procs = vec![
+            // sh -c "bun test" → bun test: both look heavy, one job
+            proc(10, 1, "sh -c bun test tests/a.test.ts"),
+            proc(11, 10, "bun test tests/a.test.ts"),
+            // bash run-integ.sh (not heavy itself) → node jest → a jest worker with the same command line
+            proc(20, 1, "bash run-integ.sh"),
+            proc(21, 20, jest),
+            proc(22, 21, jest),
+            // `sh -c npx jest` and `npm exec jest` are not heavy process lines themselves, so the jest below them
+            // is the job's entry
+            proc(30, 1, "sh -c npx jest --ci"),
+            proc(31, 30, "npm exec jest"),
+            proc(32, 31, jest),
+            // an unrelated job
+            proc(40, 1, "python3 -m pytest -q"),
+            proc(50, 1, "git status"),
+        ];
+        let mut pids: Vec<u32> = filter_running_heavy_processes(procs, 0).iter().map(|p| p.pid).collect();
+        pids.sort();
+        assert_eq!(pids, vec![10, 21, 32, 40]);
+    }
+
+    #[test]
+    fn a_heavy_ancestor_two_plain_levels_up_still_merges() {
+        let procs = vec![
+            proc(1, 0, "init"),
+            proc(10, 1, "bun test tests/a.test.ts"),
+            proc(11, 10, "bash helper.sh"),
+            proc(12, 11, "bun test tests/b.test.ts"),
+        ];
+        let running = filter_running_heavy_processes(procs, 0);
+        assert_eq!(running.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![10]);
+    }
+
+    #[test]
+    fn jobs_with_no_shared_ancestor_count_separately_and_a_parent_loop_ends() {
+        let procs = vec![proc(10, 1, "bun test a"), proc(20, 1, "bun test b"), proc(30, 31, "bun test c"), proc(31, 30, "x")];
+        let mut pids: Vec<u32> = filter_running_heavy_processes(procs, 0).iter().map(|p| p.pid).collect();
+        pids.sort();
+        assert_eq!(pids, vec![10, 20, 30]);
+        // no parent ids known (0): every heavy process is its own job, as before
+        let flat = vec![proc(1, 0, "bun test a"), proc(2, 0, "bun test b")];
+        assert_eq!(filter_running_heavy_processes(flat, 0).len(), 2);
+    }
+
+    #[test]
+    fn parent_id_is_read_from_proc_stat_even_with_parentheses_in_the_name() {
+        assert_eq!(ppid_from_proc_stat("1234 (bun) S 77 1234 1234 0 -1"), Some(77));
+        assert_eq!(ppid_from_proc_stat("1234 (a) b (c) R 88 1 1 0"), Some(88));
+        assert_eq!(ppid_from_proc_stat("garbage"), None);
     }
 
     #[test]
