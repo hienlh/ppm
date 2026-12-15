@@ -247,7 +247,7 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
     let (cost, tokens_in, tokens_out, totals) = if provider == "claude" {
         let (c, _, _) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, None, None))?;
-        (c, t.tokens_in, t.tokens_out, (t.cost_usd, None, None))
+        (c, t.tokens_in, t.tokens_out, (t.cost_usd, None::<i64>, None::<i64>))
     } else {
         (t.cost_usd, t.tokens_in, t.tokens_out, (None, None, None))
     };
