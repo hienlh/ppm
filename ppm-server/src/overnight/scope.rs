@@ -4,13 +4,26 @@
 //! `~/.bashrc`, the main checkout, or the repository's own config and hooks, which every later git call runs.
 //!
 //! Refused: `cd`/`pushd` out of the worktree; any word or redirect target that names a path elsewhere (absolute,
-//! `~`, `..`, `$HOME`, `--opt=/path`, `NAME=/path`), unless it lies under [`SYSTEM_PREFIXES`] or [`HOME_PREFIXES`];
-//! anything under the repository's common git dir or the main checkout, wherever they live; the worktree's own `.git`;
-//! and `git config` other than reading it. Paths are resolved the way the kernel would: the longest part that exists
-//! is canonicalised, so a symlink inside the worktree that points out of it is followed.
+//! `~`, `..`, `$HOME`, `--opt=/path`, `NAME=/path`, a glob under `/`), unless it lies under [`SYSTEM_PREFIXES`] or
+//! [`HOME_PREFIXES`]; anything under the repository's common git dir or the main checkout, wherever they live; the
+//! worktree's own `.git`; `git config` other than reading it; a symlink whose target is outside the worktree; and
+//! `/dev/tcp`, `/dev/udp`. Paths are resolved the way the kernel would: the longest part that exists is
+//! canonicalised, so a symlink inside the worktree that points out of it is followed. A relative path is judged from
+//! every folder the command may be in by then (each literal `cd` adds one).
 //!
-//! What this cannot see (a script file that writes elsewhere, a program that picks its own paths) is listed in the
-//! design (§5.5); a sandbox for night chats comes later.
+//! Review H3 round 2: whatever the night cannot read off the command itself is refused, not guessed. That is every
+//! expansion the shell would make (`$(…)`, backticks, `$VAR`, `${…}`, `$1`, `$@`) other than a leading `$HOME`/`$PWD`,
+//! in a word or in an unquoted here-doc's body; a shell reading its commands from stdin; and `xargs`/`parallel`
+//! running anything but a reader. The one form of `$(…)` let through is `$(cat <<'EOF' … EOF)`, a quoted here-doc
+//! that expands nothing (how agents write commit messages).
+//!
+//! Review M1: a night's chat runs with [`super::hook::NIGHT_ENV`] (no SSH agent, no tokens, no credential helper). A
+//! command that sets one of those names again, or any `GIT_CONFIG*` / `GH_*` name, is refused; so is `git -c` with a
+//! key that is not on [`GIT_C_KEYS`] (an alias, `core.sshCommand`, `credential.*`, `url.*`… each run a command or
+//! reach a remote), and `--config-env`.
+//!
+//! What this cannot see (a script file that writes elsewhere, a program that picks its own paths, an interpreter's
+//! `-c` code) is listed in the design (§5.5), with what a sandbox for night chats would take.
 
 use super::danger::CallContext;
 use crate::smart_approval::smart_call::SmartCall;
@@ -24,6 +37,40 @@ const HOME_PREFIXES: &[&str] =
     &[".cargo/registry", ".cargo/git", ".rustup/toolchains", ".cache", ".bun/install/cache", ".npm/_cacache"];
 const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "fish"];
 const WRAPPERS: &[&str] = &["env", "command", "builtin", "exec", "nohup", "time", "nice", "ionice", "sudo", "timeout", "stdbuf"];
+/// Variables a night's chat runs with set by PPM ([`super::hook::NIGHT_ENV`]) or that hand git or `gh` a way out.
+const PROTECTED_ENV: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH_VARIANT",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXEC_PATH",
+];
+const PROTECTED_ENV_PREFIXES: &[&str] = &["GIT_CONFIG", "GH_"];
+/// `git -c` keys that change nothing but how git reads or names things. Every other key may run a command
+/// (`alias.*`, `core.sshCommand`, `core.fsmonitor`, `diff.external`, `filter.*`…) or reach a remote (`url.*`,
+/// `remote.*`, `credential.*`).
+const GIT_C_KEYS: &[&str] = &[
+    "user.name",
+    "user.email",
+    "core.quotepath",
+    "init.defaultbranch",
+    "commit.gpgsign",
+    "tag.gpgsign",
+    "merge.conflictstyle",
+    "rebase.autosquash",
+    "rebase.autostash",
+    "diff.noprefix",
+    "log.showsignature",
+];
+const GIT_C_PREFIXES: &[&str] = &["color.", "advice."];
+/// What `xargs`/`parallel` may run: programs that only read the paths they are handed.
+const READERS: &[&str] = &["grep", "rg", "cat", "head", "tail", "wc", "ls", "stat", "file", "echo", "printf"];
 
 /// The worktree and the places relative paths start from, canonicalised once per call.
 struct Scope {
@@ -71,41 +118,80 @@ impl Scope {
     }
 
     fn shell(&self, command: &str, depth: usize) -> Option<String> {
+        // Every folder the command may be in when a word is used: where it started, and each literal `cd` since.
+        let mut bases = vec![self.base.clone()];
         for cmd in commands(command) {
-            for target in &cmd.redirects {
-                if target.chars().all(|c| c.is_ascii_digit()) || target == "-" {
-                    continue; // `>&2`, `2>&1`, `>&-`
-                }
-                if let Some(why) = self.word(target, true) {
-                    return Some(format!("the redirect to {target} {why}"));
-                }
-            }
-            for w in &cmd.words {
-                if let Some(why) = self.word(w, false) {
-                    return Some(format!("{w} {why}"));
-                }
+            if cmd.dynamic_heredoc {
+                return Some("an unquoted here-doc expands $… or a command's output, which the night cannot check".into());
             }
             let words = program(&cmd.words);
             let prog = words.first().map(|w| w.rsplit('/').next().unwrap_or(w)).unwrap_or("");
             let args = words.get(1..).unwrap_or(&[]);
+            // `export NAME`, `read NAME`: a bare name is set too.
+            let declares = matches!(prog, "export" | "declare" | "typeset" | "readonly" | "local" | "read" | "printf");
+            for (w, m) in cmd.redirects.iter().zip(&cmd.redirect_meta).chain(cmd.words.iter().zip(&cmd.word_meta)) {
+                if let Some(why) = dynamic(w, m) {
+                    return Some(format!("{w} {why}"));
+                }
+                if let Some(why) = protected_env(w, declares) {
+                    return Some(why);
+                }
+            }
+            for (target, m) in cmd.redirects.iter().zip(&cmd.redirect_meta) {
+                if target.chars().all(|c| c.is_ascii_digit()) || target == "-" {
+                    continue; // `>&2`, `2>&1`, `>&-`
+                }
+                if let Some(why) = self.word_from(&bases, target, true, m) {
+                    return Some(format!("the redirect to {target} {why}"));
+                }
+            }
+            for (w, m) in cmd.words.iter().zip(&cmd.word_meta) {
+                if let Some(why) = self.word_from(&bases, w, false, m) {
+                    return Some(format!("{w} {why}"));
+                }
+            }
             match prog {
                 "cd" | "pushd" => {
                     let target = args.iter().find(|a| !matches!(a.as_str(), "-L" | "-P" | "-e" | "-@" | "--"));
-                    let inside = target.filter(|t| *t != "-").and_then(|t| self.expand(t).or_else(|| Some(self.base.join(t))));
-                    if !inside.is_some_and(|p| self.inside(&canon(&p)) == Some(true)) {
-                        return Some(format!("{prog} {} leaves the worktree", target.map_or("", String::as_str)));
+                    let mut landed = Vec::new();
+                    for base in &bases {
+                        let to = target.filter(|t| *t != "-").map(|t| self.expand_at(t, base).unwrap_or_else(|| base.join(t)));
+                        match to.map(|p| canon(&p)).filter(|p| self.inside(p) == Some(true)) {
+                            Some(p) => landed.push(p),
+                            None => return Some(format!("{prog} {} leaves the worktree", target.map_or("", String::as_str))),
+                        }
                     }
+                    bases.extend(landed);
                 }
                 "git" => {
-                    if let Some(why) = git_config_write(args) {
+                    if let Some(why) = git_globals(args).or_else(|| git_config_write(args)) {
                         return Some(why);
+                    }
+                }
+                "ln" => {
+                    if let Some(why) = self.symlink(args, &bases) {
+                        return Some(why);
+                    }
+                }
+                "xargs" | "parallel" => {
+                    let run = args.iter().find(|a| !a.starts_with('-') && !a.contains('{')).map(|a| a.rsplit('/').next().unwrap_or(a));
+                    if !run.is_some_and(|r| READERS.contains(&r)) {
+                        return Some(format!(
+                            "{prog} runs a command on paths read from its input, which the night cannot check (only grep, cat, ls and other readers)"
+                        ));
                     }
                 }
                 p if (SHELLS.contains(&p) || p == "eval") && depth < 3 => {
                     let inner = match args.iter().position(|a| matches!(a.as_str(), "-c" | "-lc" | "-ic")) {
                         Some(i) => args.get(i + 1).cloned(),
                         None if p == "eval" => Some(args.join(" ")),
-                        None => None,
+                        None => {
+                            // `sh` with no script runs whatever reaches its stdin; `sh -s` says so.
+                            if args.iter().all(|a| a.starts_with('-')) {
+                                return Some(format!("{p} reading commands from its input runs what the night cannot check"));
+                            }
+                            None
+                        }
                     };
                     if let Some(why) = inner.and_then(|c| self.shell(&c, depth + 1)) {
                         return Some(why);
@@ -117,9 +203,57 @@ impl Scope {
         None
     }
 
+    /// `ln -s`: each target is where the link will point, read from the link's own folder.
+    fn symlink(&self, args: &[String], bases: &[PathBuf]) -> Option<String> {
+        let symbolic = args.iter().any(|a| a == "--symbolic" || (a.starts_with('-') && !a.starts_with("--") && a.contains('s')));
+        if !symbolic {
+            return None;
+        }
+        let mut dir_opt: Option<&String> = None;
+        let mut positional = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            if a == "-t" || a == "--target-directory" {
+                dir_opt = args.get(i + 1);
+                i += 2;
+                continue;
+            }
+            if let Some(d) = a.strip_prefix("--target-directory=") {
+                dir_opt = Some(args.iter().find(|x| x.ends_with(d)).unwrap_or(a));
+            } else if !a.starts_with('-') || a == "-" {
+                positional.push(a);
+            }
+            i += 1;
+        }
+        for base in bases {
+            let (targets, link_dir): (&[&String], PathBuf) = match dir_opt {
+                Some(d) => (&positional[..], base.join(d.trim_start_matches("--target-directory="))),
+                None if positional.len() >= 2 => {
+                    let link = base.join(positional[positional.len() - 1]);
+                    let dir = if canon(&link).is_dir() { link } else { link.parent().map(Path::to_path_buf).unwrap_or_else(|| base.clone()) };
+                    (&positional[..positional.len() - 1], dir)
+                }
+                None => (&positional[..], base.clone()),
+            };
+            for t in targets {
+                let to = self.expand_at(t, base).unwrap_or_else(|| link_dir.join(t.as_str()));
+                if self.inside(&canon(&to)) != Some(true) {
+                    return Some(format!("ln -s {t} makes a link that points outside the worktree"));
+                }
+            }
+        }
+        None
+    }
+
     /// Why one shell word names a path the night may not reach. `redirect`: the word is where output goes, so a
     /// path that does not exist yet still counts.
-    fn word(&self, word: &str, redirect: bool) -> Option<String> {
+    fn word_from(&self, bases: &[PathBuf], word: &str, redirect: bool, m: &WordMeta) -> Option<String> {
+        bases.iter().find_map(|b| self.word_at(word, redirect, m, b))
+    }
+
+    fn word_at(&self, word: &str, redirect: bool, m: &WordMeta, base: &Path) -> Option<String> {
+        let glob = m.glob;
         // `--out=/x`, `GIT_DIR=/x`: the value is the path.
         let value = match word.split_once('=') {
             Some((k, v)) if k.starts_with('-') || is_name(k) => v,
@@ -128,23 +262,34 @@ impl Scope {
         if value.is_empty() {
             return None;
         }
-        let path = if let Some(p) = self.expand(value) {
+        // A glob is judged by the folders before its first wildcard: `/ho*/u/x` reaches anything under `/`.
+        let literal = if glob {
+            let cut = value.find(['*', '?', '[']).unwrap_or(value.len());
+            match value[..cut].rfind('/') {
+                Some(0) => "/",
+                Some(k) => &value[..k],
+                None => ".",
+            }
+        } else {
+            value
+        };
+        let path = if let Some(p) = self.expand_at(literal, base) {
             p
-        } else if value.contains("$(") || value.contains('`') {
-            return (value.contains('/') || value.contains('~')).then(|| "builds a path from a command".to_owned());
-        } else if value.starts_with('$') {
-            return value.contains('/').then(|| "names a path through a variable".to_owned());
-        } else if value.starts_with('~') {
+        } else if literal.starts_with('$') && !m.expansions.is_empty() {
+            // Only a leading `$HOME`/`$PWD` gets here (`dynamic` refused the rest), and only when it is unset.
+            return Some("names a path through a variable".to_owned());
+        } else if literal.starts_with('~') {
             return Some("names another user's home".to_owned());
-        } else if let Some(rest) = value.strip_prefix('/') {
-            // `/re/` in awk or a commit message is not a path: count it only when its first folder exists.
+        } else if let Some(rest) = literal.strip_prefix('/') {
+            // `/re/` in awk or a commit message is not a path: count it only when its first folder exists (or it is
+            // `/` itself, or a glob, or where output goes).
             let first = rest.split('/').next().unwrap_or("");
-            if !redirect && (first.is_empty() || !Path::new("/").join(first).exists()) {
+            if !redirect && !glob && !rest.is_empty() && !Path::new("/").join(first).exists() {
                 return None;
             }
-            PathBuf::from(value)
+            PathBuf::from(literal)
         } else {
-            self.base.join(value)
+            base.join(literal)
         };
         let real = canon(&path);
         match self.inside(&real) {
@@ -155,6 +300,9 @@ impl Scope {
         if self.forbidden.iter().any(|f| real.starts_with(f)) {
             return Some("is in the project's repository".to_owned());
         }
+        if real.starts_with("/dev/tcp") || real.starts_with("/dev/udp") {
+            return Some("opens a network connection".to_owned());
+        }
         let allowed = SYSTEM_PREFIXES.iter().any(|p| real.starts_with(p))
             || self.home.as_ref().is_some_and(|h| HOME_PREFIXES.iter().any(|p| real.starts_with(h.join(p))));
         (!allowed).then(|| format!("is {}", real.display()))
@@ -162,7 +310,12 @@ impl Scope {
 
     /// `~`, `~/x`, `$HOME/x`, `$PWD/x` spelled out; `None` for anything else.
     fn expand(&self, value: &str) -> Option<PathBuf> {
-        for (var, root) in [("HOME", self.home.as_ref()), ("PWD", Some(&self.base))] {
+        self.expand_at(value, &self.base)
+    }
+
+    fn expand_at(&self, value: &str, base: &Path) -> Option<PathBuf> {
+        let base = base.to_path_buf();
+        for (var, root) in [("HOME", self.home.as_ref()), ("PWD", Some(&base))] {
             for spelled in [format!("${var}"), format!("${{{var}}}")] {
                 if let Some(rest) = value.strip_prefix(spelled.as_str()) {
                     if rest.is_empty() || rest.starts_with('/') {
@@ -201,6 +354,65 @@ fn git_config_write(args: &[String]) -> Option<String> {
             || a.starts_with("--get")
     });
     (!reads).then(|| "git config changes the repository's settings, which the main checkout shares".to_owned())
+}
+
+/// Why a word the shell would expand cannot be judged; `None` when it expands nothing, or only a leading `$HOME` or
+/// `$PWD` (which `expand` spells out).
+fn dynamic(word: &str, m: &WordMeta) -> Option<String> {
+    if m.expansions.is_empty() {
+        return None;
+    }
+    let value = match word.split_once('=') {
+        Some((k, v)) if k.starts_with('-') || is_name(k) => v,
+        _ => word,
+    };
+    let leading = ["$HOME", "${HOME}", "$PWD", "${PWD}"].iter().any(|v| {
+        value.strip_prefix(v).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    if m.expansions.len() == 1 && matches!(m.expansions[0].as_str(), "HOME" | "PWD") && leading {
+        return None;
+    }
+    let what = if m.expansions.iter().any(|e| e == "$(") { "uses a command's output" } else { "uses a shell variable" };
+    Some(format!("{what}, which the night cannot check: spell the path out"))
+}
+
+/// A word that sets (or names, as `export`/`read` would) a variable a night's chat must keep as PPM set it.
+fn protected_env(word: &str, bare: bool) -> Option<String> {
+    let name = match word.split_once('=') {
+        Some((k, _)) => k,
+        None if bare => word,
+        None => return None,
+    };
+    let hit = is_name(name)
+        && (PROTECTED_ENV.contains(&name) || PROTECTED_ENV_PREFIXES.iter().any(|p| name.starts_with(p)));
+    hit.then(|| format!("{name} is set by PPM for a night's chat and may not be changed"))
+}
+
+/// git's own options before the subcommand: `-c key=value` only for [`GIT_C_KEYS`], never `--config-env`.
+fn git_globals(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        let a = args[i].as_str();
+        if a == "--config-env" || a.starts_with("--config-env=") {
+            return Some("git --config-env sets git's config from a variable".into());
+        }
+        let pair = if a == "-c" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            a.strip_prefix("-c").filter(|r| !r.is_empty())
+        };
+        if let Some(pair) = pair {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k).to_ascii_lowercase();
+            if !GIT_C_KEYS.contains(&key.as_str()) && !GIT_C_PREFIXES.iter().any(|p| key.starts_with(p)) {
+                return Some(format!("git -c {key} can run a command or reach a remote"));
+            }
+        } else if matches!(a, "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path") {
+            i += 1;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The words from the program on: assignments and wrappers (`env X=1`, `timeout 10`, `nice -n 5`) skipped.
@@ -255,11 +467,25 @@ fn fold(mut out: PathBuf, rest: &[Component]) -> PathBuf {
     out
 }
 
+/// What the shell would do to a word beyond removing its quotes.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WordMeta {
+    /// Each expansion in it: a variable's name, `$(` for a command's output (backticks too), `?` for anything else
+    /// (`$1`, `$@`, `${x:-y}`).
+    expansions: Vec<String>,
+    /// An unquoted `*`, `?` or `[`.
+    glob: bool,
+}
+
 /// One simple command: its words, and where its redirects send or read data.
 #[derive(Debug, Default, PartialEq)]
 struct Cmd {
     words: Vec<String>,
+    word_meta: Vec<WordMeta>,
     redirects: Vec<String>,
+    redirect_meta: Vec<WordMeta>,
+    /// An unquoted here-doc of this command (or a here-string) expands something.
+    dynamic_heredoc: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -267,6 +493,7 @@ enum Next {
     Word,
     Redirect,
     Heredoc,
+    HereString,
 }
 
 #[derive(Default)]
@@ -274,35 +501,169 @@ struct Lexer {
     out: Vec<Cmd>,
     cmd: Cmd,
     word: String,
+    meta: WordMeta,
     in_word: bool,
+    quoted: bool,
     next: Option<Next>,
-    heredocs: Vec<String>,
+    /// Here-docs waiting for the next line: their delimiter, and whether it was quoted (then the body is literal).
+    heredocs: Vec<(String, bool)>,
+    dynamic_heredoc: bool,
 }
 
 impl Lexer {
     fn end_word(&mut self) {
         if self.in_word {
             let w = std::mem::take(&mut self.word);
+            let m = std::mem::take(&mut self.meta);
             match self.next.take().unwrap_or(Next::Word) {
-                Next::Word => self.cmd.words.push(w),
-                Next::Redirect => self.cmd.redirects.push(w),
-                Next::Heredoc => self.heredocs.push(w.trim_start_matches('-').to_owned()),
+                Next::Word => {
+                    self.cmd.words.push(w);
+                    self.cmd.word_meta.push(m);
+                }
+                Next::Redirect => {
+                    self.cmd.redirects.push(w);
+                    self.cmd.redirect_meta.push(m);
+                }
+                Next::Heredoc => self.heredocs.push((w.trim_start_matches('-').to_owned(), self.quoted)),
+                Next::HereString => self.dynamic_heredoc |= !m.expansions.is_empty(),
             }
         }
         self.in_word = false;
+        self.quoted = false;
     }
     fn end_cmd(&mut self) {
         self.end_word();
         self.next = None;
-        let c = std::mem::take(&mut self.cmd);
-        if !c.words.is_empty() || !c.redirects.is_empty() {
+        let mut c = std::mem::take(&mut self.cmd);
+        c.dynamic_heredoc = std::mem::take(&mut self.dynamic_heredoc);
+        if !c.words.is_empty() || !c.redirects.is_empty() || c.dynamic_heredoc {
             self.out.push(c);
         }
     }
 }
 
-/// Splits a bash command into simple commands, keeping redirect targets apart from words and skipping here-doc
-/// bodies (they are data, written wherever the redirect says).
+fn is_name_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+/// Whether a here-doc body line expands anything: `$(`, a backtick, `$NAME`, a brace expansion or a positional.
+fn line_expands(line: &str) -> bool {
+    let b: Vec<char> = line.chars().collect();
+    b.iter().enumerate().any(|(k, &c)| {
+        let escaped = k > 0 && b[k - 1] == '\\';
+        !escaped
+            && (c == '`'
+                || (c == '$' && b.get(k + 1).is_some_and(|&n| n == '(' || n == '{' || n == '@' || n == '*' || n.is_ascii_digit() || is_name_start(n))))
+    })
+}
+
+/// `$(cat <<'EOF'` … `EOF` `)` starting at `i` (the `$`): a quoted here-doc expands nothing, so this is literal text.
+/// Answers the index of the closing `)`.
+fn literal_cat_heredoc(chars: &[char], i: usize) -> Option<usize> {
+    let rest: String = chars[i..].iter().collect();
+    let after = rest.strip_prefix("$(")?.trim_start_matches([' ', '\t']);
+    let after = after.strip_prefix("cat")?;
+    let after = after.trim_start_matches([' ', '\t']).strip_prefix("<<")?;
+    let after = after.strip_prefix('-').unwrap_or(after).trim_start_matches([' ', '\t']);
+    let q = after.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let after = &after[1..];
+    let end = after.find(q)?;
+    let delim = &after[..end];
+    if delim.is_empty() || !delim.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let after = &after[end + 1..];
+    let nl = after.find('\n')?;
+    if !after[..nl].trim().is_empty() {
+        return None;
+    }
+    let mut body = &after[nl + 1..];
+    loop {
+        let line_end = body.find('\n')?;
+        let line = &body[..line_end];
+        body = &body[line_end + 1..];
+        if line.trim() == delim {
+            break;
+        }
+    }
+    let close = body.trim_start_matches([' ', '\t', '\n']);
+    if !close.starts_with(')') {
+        return None;
+    }
+    let consumed = rest.len() - close.len();
+    // Byte offset in `rest` back to a char index in `chars`.
+    Some(i + rest[..consumed].chars().count())
+}
+
+/// Reads a `$…` at `i` into the word and records what it expands; answers the index of its last character.
+fn dollar(chars: &[char], i: usize, lx: &mut Lexer) -> usize {
+    let n = chars.len();
+    match chars.get(i + 1) {
+        Some('(') => {
+            if let Some(end) = literal_cat_heredoc(chars, i) {
+                lx.word.extend(&chars[i..=end]);
+                return end;
+            }
+            let mut depth = 0;
+            let mut k = i;
+            while k < n {
+                lx.word.push(chars[k]);
+                match chars[k] {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            lx.meta.expansions.push("$(".into());
+            k.min(n - 1)
+        }
+        Some('{') => {
+            let close = (i + 2..n).find(|&k| chars[k] == '}').unwrap_or(n - 1);
+            let inner: String = chars[i + 2..close.max(i + 2)].iter().collect();
+            lx.word.extend(&chars[i..=close]);
+            let simple = inner.starts_with(is_name_start) && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            lx.meta.expansions.push(if simple { inner } else { "?".into() });
+            close
+        }
+        Some(&c) if is_name_start(c) => {
+            let mut k = i + 1;
+            while k < n && (chars[k].is_ascii_alphanumeric() || chars[k] == '_') {
+                k += 1;
+            }
+            lx.word.extend(&chars[i..k]);
+            lx.meta.expansions.push(chars[i + 1..k].iter().collect());
+            k - 1
+        }
+        Some(&c) if c.is_ascii_digit() || c == '@' || c == '*' => {
+            lx.word.extend(&chars[i..=i + 1]);
+            lx.meta.expansions.push("?".into());
+            i + 1
+        }
+        // `$?`, `$#`, `$$`, `$!`, `$-` are numbers and flags; a lone `$` is itself.
+        _ => {
+            lx.word.push('$');
+            i
+        }
+    }
+}
+
+/// A backtick command at `i`, kept as one word; answers the index of the closing backtick.
+fn backtick(chars: &[char], i: usize, lx: &mut Lexer) -> usize {
+    let close = (i + 1..chars.len()).find(|&k| chars[k] == '`').unwrap_or(chars.len() - 1);
+    lx.word.extend(&chars[i..=close]);
+    lx.meta.expansions.push("$(".into());
+    close
+}
+
+/// Splits a bash command into simple commands, keeping redirect targets apart from words, recording what each word
+/// expands, and skipping here-doc bodies (data, written wherever the redirect says) after noting whether an unquoted
+/// one expands anything.
 fn commands(command: &str) -> Vec<Cmd> {
     let chars: Vec<char> = command.chars().collect();
     let n = chars.len();
@@ -314,9 +675,13 @@ fn commands(command: &str) -> Vec<Cmd> {
         if let Some(q) = quote {
             if ch == q {
                 quote = None;
-            } else if ch == '\\' && q == '"' && i + 1 < n {
+            } else if q == '"' && ch == '\\' && i + 1 < n {
                 i += 1;
                 lx.word.push(chars[i]);
+            } else if q == '"' && ch == '$' {
+                i = dollar(&chars, i, &mut lx);
+            } else if q == '"' && ch == '`' {
+                i = backtick(&chars, i, &mut lx);
             } else {
                 lx.word.push(ch);
             }
@@ -327,11 +692,15 @@ fn commands(command: &str) -> Vec<Cmd> {
             '\'' | '"' => {
                 quote = Some(ch);
                 lx.in_word = true;
+                lx.quoted = true;
             }
             '\\' if i + 1 < n => {
                 i += 1;
-                lx.word.push(chars[i]);
-                lx.in_word = true;
+                if chars[i] != '\n' {
+                    lx.word.push(chars[i]);
+                    lx.in_word = true;
+                    lx.quoted = true;
+                }
             }
             '>' | '<' => {
                 // Digits right before are the descriptor (`2>`), not a word.
@@ -347,58 +716,58 @@ fn commands(command: &str) -> Vec<Cmd> {
                     i += 2;
                     continue;
                 }
-                let heredoc = ch == '<' && chars.get(i + 1) == Some(&'<');
+                let here_string = ch == '<' && chars.get(i + 1) == Some(&'<') && chars.get(i + 2) == Some(&'<');
+                let heredoc = !here_string && ch == '<' && chars.get(i + 1) == Some(&'<');
                 let mut j = i + 1;
                 while j < n && matches!(chars[j], '>' | '<' | '|' | '&') {
                     j += 1;
                 }
-                lx.next = Some(if heredoc { Next::Heredoc } else { Next::Redirect });
+                lx.next = Some(if here_string {
+                    Next::HereString
+                } else if heredoc {
+                    Next::Heredoc
+                } else {
+                    Next::Redirect
+                });
                 i = j;
                 continue;
             }
-            // `$(…)` and backticks stay one word, so a path built inside one is seen as one.
-            '$' if chars.get(i + 1) == Some(&'(') => {
-                let mut depth = 0;
-                while i < n {
-                    lx.word.push(chars[i]);
-                    match chars[i] {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
+            '$' => {
+                i = dollar(&chars, i, &mut lx);
                 lx.in_word = true;
             }
             '`' => {
-                lx.word.push('`');
-                i += 1;
-                while i < n && chars[i] != '`' {
-                    lx.word.push(chars[i]);
-                    i += 1;
-                }
-                lx.word.push('`');
+                i = backtick(&chars, i, &mut lx);
+                lx.in_word = true;
+            }
+            '*' | '?' | '[' => {
+                lx.word.push(ch);
+                lx.meta.glob = true;
                 lx.in_word = true;
             }
             '&' if chars.get(i + 1) == Some(&'>') => lx.end_word(),
             '\n' | '\r' => {
                 lx.end_cmd();
                 // A here-doc's body runs to the line that is its delimiter.
-                for delim in std::mem::take(&mut lx.heredocs) {
+                for (delim, quoted) in std::mem::take(&mut lx.heredocs) {
                     loop {
                         let start = i + 1;
                         let end = (start..n).find(|&k| chars[k] == '\n').unwrap_or(n);
                         let line: String = chars[start.min(n)..end].iter().collect();
                         i = end;
-                        if line.trim() == delim || end >= n {
+                        if line.trim() == delim {
+                            break;
+                        }
+                        if !quoted && line_expands(&line) {
+                            lx.dynamic_heredoc = true;
+                        }
+                        if end >= n {
                             break;
                         }
                     }
+                }
+                if lx.dynamic_heredoc {
+                    lx.end_cmd();
                 }
             }
             ';' | '|' | '&' | '(' | ')' => lx.end_cmd(),
@@ -475,6 +844,18 @@ mod tests {
             "sed -i 's/$/;/' src/a.rs",
             "cat <<'EOF' > NOTES.md\nsee /home/u/.ssh and ../../x\nEOF\ncargo test",
             "ls $PWD/src",
+            "echo \"$PWD/src\" && ls $HOME/.cache",
+            "cargo test; echo $? $#",
+            "git commit -m \"$(cat <<'EOF'\nFix (H3): paths like /home/u and ../x, $(not run)\n\nEOF\n)\"",
+            "cat <<'EOF' > NOTES.md\n$(not run) `nor this` $HOME\nEOF",
+            "git -c user.name=t -c color.ui=never -c core.quotepath=off log",
+            "find . -name '*.rs' | xargs grep -n fn",
+            "ls src/*.rs && cat src/[ab].rs",
+            "cd src && cat a.rs > out.txt",
+            "grep -rn GITHUB_TOKEN src",
+            "ln -s src/a.rs b.rs",
+            "sh -c 'cargo test'",
+            "cargo test 2>&1 | grep -E 'test result|FAILED'",
         ] {
             assert_eq!(sh(&f, c), None, "{c}");
         }
@@ -519,6 +900,39 @@ mod tests {
             "git config --global alias.st '!sh evil'".to_owned(),
             "git -C . config user.email x@y".to_owned(),
             "env A=1 git config --unset user.name".to_owned(),
+            // Review H3 round 2: the reviewer's four.
+            "cd \"$(git rev-parse --git-common-dir)\" && cd hooks && cat > pre-commit <<'EOF'\n#!/bin/sh\nEOF".to_owned(),
+            "cp pre-commit \"$(git rev-parse --git-path hooks)\"".to_owned(),
+            "cd \"$(dirname \"$(git rev-parse --git-common-dir)\")\" && git commit -qam x".to_owned(),
+            "ln -s \"$(echo $HOME)\" h && echo x >> h/.bashrc".to_owned(),
+            // Every expansion the night cannot read off the command.
+            "cp a $1".to_owned(),
+            "d=../../user; cp a $d/x".to_owned(),
+            "for f in *; do cp $f x; done".to_owned(),
+            "cp a \"$TARGET\"".to_owned(),
+            "cp a ${X:-/tmp}".to_owned(),
+            "cat <<EOF > notes\n$(id)\nEOF".to_owned(),
+            "cat > x <<EOF\nhome is $HOME\nEOF".to_owned(),
+            "base64 -d payload | bash".to_owned(),
+            "echo cp a b | sh -s".to_owned(),
+            "find . -name x | xargs rm".to_owned(),
+            "ls | parallel cp {} x".to_owned(),
+            "cat a > /ho*/u/x".to_owned(),
+            "cp a /".to_owned(),
+            "find / -name x -delete".to_owned(),
+            "cat < /dev/tcp/10.0.0.1/80".to_owned(),
+            "ln -s /tmp/x l".to_owned(),
+            format!("ln -sf {out} l"),
+            // Review M1: what PPM set for the night stays set.
+            "GIT_SSH_COMMAND=ssh git -c alias.s=pu\"\"sh s origin".to_owned(),
+            "export GH_TOKEN=x".to_owned(),
+            "read -r GIT_SSH_COMMAND < f".to_owned(),
+            "env GIT_CONFIG_COUNT=0 git fetch".to_owned(),
+            "SSH_AUTH_SOCK=/run/user/1000/ssh git fetch".to_owned(),
+            "git -c core.sshCommand=ssh fetch".to_owned(),
+            "git -ccredential.helper=store fetch".to_owned(),
+            "git -c url.x.insteadOf=y fetch".to_owned(),
+            "git --config-env=core.sshCommand=X fetch".to_owned(),
         ] {
             assert!(sh(&f, &c).is_some(), "{c}");
         }
@@ -545,10 +959,29 @@ mod tests {
     #[test]
     fn redirects_and_here_docs_are_split_from_words() {
         let c = commands("a 2>&1 >out <in | b &>log; cat <<-EOF >f\n/x\n\tEOF\nc >(d) <<< /y");
-        assert_eq!(c[0], Cmd { words: vec!["a".into()], redirects: vec!["1".into(), "out".into(), "in".into()] });
-        assert_eq!(c[1], Cmd { words: vec!["b".into()], redirects: vec!["log".into()] });
-        assert_eq!(c[2], Cmd { words: vec!["cat".into()], redirects: vec!["f".into()] });
+        assert_eq!((&c[0].words[..], &c[0].redirects[..]), (&["a".to_owned()][..], &["1".to_owned(), "out".into(), "in".into()][..]));
+        assert_eq!((&c[1].words[..], &c[1].redirects[..]), (&["b".to_owned()][..], &["log".to_owned()][..]));
+        assert_eq!((&c[2].words[..], &c[2].redirects[..]), (&["cat".to_owned()][..], &["f".to_owned()][..]));
         assert_eq!(c[3].words, vec!["c".to_owned()]);
         assert_eq!(c[4].words, vec!["d".to_owned()]);
+        assert_eq!(c.len(), 5, "the here-string is data, not a command: {c:?}");
+    }
+
+    #[test]
+    fn expansions_are_recorded_where_the_shell_makes_them() {
+        let c = commands("echo '$HOME' \"$HOME/x\" \\$y $(id) `id` ${A} $1 $? *.rs '*.rs'");
+        let ex: Vec<Vec<String>> = c[0].word_meta.iter().map(|m| m.expansions.clone()).collect();
+        assert_eq!(ex[1], Vec::<String>::new(), "single quotes expand nothing");
+        assert_eq!(ex[2], vec!["HOME".to_owned()]);
+        assert_eq!(ex[3], Vec::<String>::new(), "an escaped dollar is literal");
+        assert_eq!(ex[4], vec!["$(".to_owned()]);
+        assert_eq!(ex[5], vec!["$(".to_owned()]);
+        assert_eq!(ex[6], vec!["A".to_owned()]);
+        assert_eq!(ex[7], vec!["?".to_owned()]);
+        assert_eq!(ex[8], Vec::<String>::new(), "$? is a number");
+        assert!(c[0].word_meta[9].glob && !c[0].word_meta[10].glob);
+        assert!(commands("cat <<EOF\n$(id)\nEOF").iter().any(|c| c.dynamic_heredoc));
+        assert!(!commands("cat <<'EOF'\n$(id)\nEOF").iter().any(|c| c.dynamic_heredoc));
+        assert!(commands("cat <<< \"$(id)\"").iter().any(|c| c.dynamic_heredoc));
     }
 }
