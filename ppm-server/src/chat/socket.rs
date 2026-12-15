@@ -2860,12 +2860,7 @@ impl Preview {
                 self.full_answer_buf.push(c);
             }
         }
-        for c in chunk.chars() {
-            if self.current.len()>=1204 {break}
-            if c.is_whitespace() {self.space=!self.current.is_empty();continue}
-            if self.space {self.current.push(' ');self.space=false}
-            self.current.push(c);
-        }
+        push_preview(&mut self.current, &mut self.space, chunk);
     }
     fn finish_with_answer(&mut self, record_answer: bool) {
         self.ended=Some(jiff::Timestamp::now().to_string());
@@ -2960,6 +2955,26 @@ fn neutralize_fences(text: &str) -> String {
         }
     }
     quoted
+}
+
+/// A turn's text as its one-line preview gathers it: whitespace runs become one space, at most ~1.2 KB kept.
+fn push_preview(current: &mut String, space: &mut bool, chunk: &str) {
+    for c in chunk.chars() {
+        if current.len()>=1204 {break}
+        if c.is_whitespace() {*space=!current.is_empty();continue}
+        if *space {current.push(' ');*space=false}
+        current.push(c);
+    }
+}
+
+/// The `lastAssistantText` a chat's handle would hold after a turn that wrote `chunks` (`Preview::finish_with_answer`),
+/// for a chat this process has no handle for.
+pub(crate) fn preview_line_of<'a>(chunks: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let (mut current, mut space) = (String::new(), false);
+    for chunk in chunks {
+        push_preview(&mut current, &mut space, chunk);
+    }
+    (!current.is_empty()).then(|| bounded_line(&current, 300))
 }
 
 fn bounded_line(value: &str, limit: usize) -> String {
