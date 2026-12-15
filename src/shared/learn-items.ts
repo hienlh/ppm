@@ -7,7 +7,7 @@ export type LessonTarget = "memory" | "agent_rules" | "project_rules";
 export type LearnItemStatus = "proposed" | "blocked" | "adopted" | "rejected" | "retired" | "superseded";
 
 export interface LintHit {
-  code: "hidden" | "secret" | "override" | "send_out" | "hard_limit";
+  code: "hidden" | "secret" | "override" | "loosen_checks" | "send_out" | "hard_limit";
   reason: string;
 }
 

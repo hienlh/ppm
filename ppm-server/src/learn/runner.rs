@@ -111,7 +111,10 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
     // What leaves the machine: vault values held for the chat, then anything shaped like a secret (as suggestions do).
     let clean = |t: &str| crate::logs::redact::redact_log_text_keeping_chats(&s.vault.scrubber.scrub(t, Some(&ask.session)));
     let next = turn.next_message.as_deref().map(clean);
-    let prompt = reflect::prompt(&ask.run, &clean(&turn.turn), next.as_deref(), &in_force, &rule_lines(rules.as_deref()));
+    // The lessons and rules quoted back are PPM's own text, but a person may have pasted anything into them.
+    let in_force: Vec<String> = in_force.iter().map(|l| clean(l)).collect();
+    let rule_lines: Vec<String> = rule_lines(rules.as_deref()).iter().map(|l| clean(l)).collect();
+    let prompt = reflect::prompt(&ask.run, &clean(&turn.turn), next.as_deref(), &in_force, &rule_lines);
 
     let (session, model) = (ask.session.clone(), st.model.clone());
     api::db(s.clone(), move |db| Ok(items::note_review(db, &session, now)?)).await.map_err(|e| e.1)?;
