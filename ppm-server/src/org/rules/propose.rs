@@ -460,6 +460,9 @@ pub(super) fn with_note(body: &str, note: Option<&str>) -> String {
 }
 
 pub(super) fn held_text_for_actor(reason: &str, detail: Option<&str>, actor: &str) -> String {
+    if actor == "assistant" && reason == "approval_required" {
+        return "The Assistant's changes to these rules always need your approval. Nothing changes until you approve.".into();
+    }
     let base = guard::held_text(reason, detail);
     if (reason == "over_org_limit" && detail.is_some_and(|d| !d.is_empty()))
         || (reason == "check_failed"
@@ -948,11 +951,11 @@ async fn decide(
                         (
                             pkey_db.as_deref(),
                             None,
-                            format!(
+                            if actor == "assistant" { format!("The PPM Assistant proposed {} rules", guard::clean_card_body(&label_db, 80)) } else { format!(
                                 "{} proposed a change to its rules ({})",
                                 by_words(actor),
                                 guard::clean_card_body(&label_db, 80)
-                            ),
+                            ) },
                             with_note(
                                 &held_text_for_actor(h.reason, h.detail.as_deref(), actor),
                                 Some(&note_db),
