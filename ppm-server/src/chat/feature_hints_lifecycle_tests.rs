@@ -21,9 +21,8 @@ fn fake(provider: &str) -> String {
     match provider {
         "claude" => include_str!("../../../tests/e2e/fixtures/send-now-fake-claude.py").replacen(
             HERE,
-            &format!(
-                "{HERE}def _ppm_servers():\n    names = []\n    a = sys.argv[1:]\n    for i, x in enumerate(a):\n        if x == '--mcp-config' and i + 1 < len(a):\n            names += list(json.load(open(a[i + 1]))['mcpServers'].keys())\n    open(os.path.join(here, 'servers.jsonl'), 'a').write(json.dumps({'pid': os.getpid(), 'servers': names}) + '\\n')\n_ppm_servers()\n"
-            ),
+            &(HERE.to_owned()
+                + "def _ppm_servers():\n    names = []\n    a = sys.argv[1:]\n    for i, x in enumerate(a):\n        if x == '--mcp-config' and i + 1 < len(a):\n            names += list(json.load(open(a[i + 1]))['mcpServers'].keys())\n    open(os.path.join(here, 'servers.jsonl'), 'a').write(json.dumps({'pid': os.getpid(), 'servers': names}) + '\\n')\n_ppm_servers()\n"),
             1,
         ),
         "codex" => include_str!("../../../tests/e2e/fixtures/send-now-fake-codex.py").replacen(

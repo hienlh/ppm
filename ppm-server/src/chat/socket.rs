@@ -5107,6 +5107,12 @@ impl Turn {
         trace.user_message(msg, trace_origin(msg))
     }
 
+    /// The PPM tool servers the running provider process or session was started with. The lock is released before
+    /// this returns, so the value can be used across an `.await`.
+    fn live_ppm_servers(&self) -> Option<super::feature_hints::Attached> {
+        self.preview.lock().unwrap().ppm_servers
+    }
+
     /// Builds `<ppm-shared-context>` for `msg`, records `context_added` in the trace, and commits
     /// snapshot + manager task-news cursors (`prepareSendOptions` + `rememberSharedContext`).
     async fn prepare_shared_context(
@@ -7009,7 +7015,7 @@ impl Turn {
                             let next=candidate.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             self.trace_message(&next);
-                            let steer_ctx = self.prepare_shared_context(&next, design, ext_bound, self.preview.lock().unwrap().ppm_servers).await;
+                            let steer_ctx = self.prepare_shared_context(&next, design, ext_bound, self.live_ppm_servers()).await;
                             let mut content = json!(super::shared_context::with_shared_context(
                                 next["content"].as_str().unwrap_or(""),
                                 steer_ctx.as_deref(),
@@ -8937,7 +8943,7 @@ impl Turn {
                             let next=self.take_queued().expect("queue front exists");
                             self.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&next));
                             self.trace_message(&next);
-                            let steer_ctx = self.prepare_shared_context(&next, design, extension, self.preview.lock().unwrap().ppm_servers).await;
+                            let steer_ctx = self.prepare_shared_context(&next, design, extension, self.live_ppm_servers()).await;
                             let steer_input = codex_turn_input(&next, steer_ctx.as_deref());
                             let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":steer_input.clone()})).await?;
                             steer_calls.insert(call,(next,steer_input,false));
@@ -9517,7 +9523,7 @@ impl Turn {
         .map_err(|e| io::Error::other(e.1))?;
 
         // A warm ACP session has the servers it was opened with; a new one gets what the settings give.
-        let live_servers = if self.acp.is_some() { self.preview.lock().unwrap().ppm_servers } else { None };
+        let live_servers = if self.acp.is_some() { self.live_ppm_servers() } else { None };
         let initial_ctx = self.prepare_shared_context(&msg, design, extension, live_servers).await;
 
         self.state.lock().unwrap()["turnStop"] = Value::Null;
@@ -10467,7 +10473,7 @@ impl Turn {
                                 let next = if send_now { self.take_queued_batch() } else { self.take_queued() };
                                 if let Some(next) = next {
                                     self.trace_message(&next);
-                                    let next_ctx = self.prepare_shared_context(&next, design, extension, self.preview.lock().unwrap().ppm_servers).await;
+                                    let next_ctx = self.prepare_shared_context(&next, design, extension, self.live_ppm_servers()).await;
                                     let next_text = next["content"].as_str().unwrap_or("").to_owned();
                                     let next_cmp = is_compact_command(&next_text);
                                     if next_cmp {
