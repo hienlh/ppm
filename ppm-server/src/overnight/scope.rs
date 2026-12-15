@@ -46,13 +46,33 @@ const SECRET_HOME: &[&str] = &[
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc", ".git-credentials", ".config/gh",
     ".config/git/credentials", ".config/gcloud", ".local/share/keyrings", ".password-store", ".cloudflared",
     ".ppm", ".ppm-rs", ".ppm-backups", ".claude/.credentials.json", ".codex/auth.json", ".config/ppm-rs",
-    ".local/state/ppm-rs", ".local/share/ppm-rs",
+    ".local/state/ppm-rs", ".local/share/ppm-rs", ".claude.json", ".claude/settings.json", ".npmrc", ".pypirc",
+    ".cargo/credentials", ".cargo/credentials.toml", ".gradle/gradle.properties", ".m2/settings.xml", ".gem/credentials",
+    ".vault-token", ".terraform.d", ".config/hub", ".config/glab-cli", ".config/op",
+    // Browser profiles: PPM's web app keeps its token in localStorage, which a browser writes to disk as text.
+    ".config/google-chrome", ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge", ".config/vivaldi",
+    ".mozilla", ".var/app", "snap", ".cache/ms-playwright",
 ];
+/// Folder names that hold a browser's stored pages and logins wherever they are (Playwright's temporary profiles live
+/// in `/tmp/playwright_*`).
+fn browser_store(real: &Path) -> bool {
+    real.components().any(|c| {
+        let c = c.as_os_str().to_string_lossy();
+        c.starts_with("playwright_") || c.starts_with("ms-playwright") || matches!(c.as_ref(), "Local Storage" | "Session Storage" | "IndexedDB" | "Cookies" | "cookies.sqlite" | "webappsstore.sqlite")
+    })
+}
 /// The file tools that read: their paths go through [`Scope::read`].
 const READ_TOOLS: &[&str] = &["Read", "Grep", "Glob", "LS", "NotebookRead"];
 /// Caches under the home folder that builds read and fill. Not `~/.cargo/bin` or `~/.bun/bin`: they are on `PATH`.
-const HOME_PREFIXES: &[&str] =
-    &[".cargo/registry", ".cargo/git", ".rustup/toolchains", ".cache", ".bun/install/cache", ".npm/_cacache"];
+/// Not `~/.cache` as a whole: browsers and test runners keep profiles there (review M1 round 4).
+const HOME_PREFIXES: &[&str] = &[
+    ".cargo/registry", ".cargo/git", ".rustup/toolchains", ".bun/install/cache", ".npm/_cacache", ".cache/sccache",
+    ".cache/pip", ".cache/uv", ".cache/go-build", ".cache/yarn", ".cache/pnpm", ".cache/bun", ".cache/node-gyp",
+    ".cache/typescript", ".cache/deno", ".cache/ccache", ".cache/zig", ".cache/pre-commit",
+];
+/// Places a build may use but whose whole contents are other programs' (a browser profile in `/tmp`): a path may go
+/// below them, never name them whole (`grep -r token /tmp`).
+const SHARED_ROOTS: &[&str] = &["/tmp", "/var/tmp"];
 const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "fish"];
 const WRAPPERS: &[&str] = &["env", "command", "builtin", "exec", "nohup", "time", "nice", "ionice", "sudo", "timeout", "stdbuf"];
 /// Variables a night's chat runs with set by PPM ([`super::hook::NIGHT_ENV`]) or that hand git or `gh` a way out.
@@ -150,15 +170,27 @@ impl Scope {
         let p = self.expand(literal).unwrap_or_else(|| self.base.join(literal));
         let real = canon(&p);
         if self.secret(&real) {
-            return Some(format!("{path} is PPM's own folder or a credential store"));
+            return Some(format!("{path} is PPM's own folder, a credential store or a browser profile"));
         }
-        None
+        // The same places a command may name (review M1 round 4): the worktree, system folders and build caches.
+        if self.inside(&real).is_some() || self.allowed(&real) {
+            return None;
+        }
+        Some(format!("{path} is {}, which a night does not read", real.display()))
+    }
+
+    /// System folders and build caches, below a shared root rather than the root itself.
+    fn allowed(&self, real: &Path) -> bool {
+        !SHARED_ROOTS.iter().any(|r| real == Path::new(r))
+            && (SYSTEM_PREFIXES.iter().any(|p| real.starts_with(p))
+                || self.home.as_ref().is_some_and(|h| HOME_PREFIXES.iter().any(|p| real.starts_with(h.join(p)))))
     }
 
     /// Under PPM's folder or a credential store, and not this item's worktree (which lives in PPM's folder).
     fn secret(&self, real: &Path) -> bool {
         self.inside(real).is_none()
             && (self.secrets.iter().any(|s| real.starts_with(s) || s.starts_with(real))
+                || browser_store(real)
                 || (real.starts_with("/proc") && !SYSTEM_PREFIXES.iter().any(|p| real.starts_with(p))))
     }
 
@@ -368,9 +400,7 @@ impl Scope {
         if real.starts_with("/dev/tcp") || real.starts_with("/dev/udp") {
             return Some("opens a network connection".to_owned());
         }
-        let allowed = SYSTEM_PREFIXES.iter().any(|p| real.starts_with(p))
-            || self.home.as_ref().is_some_and(|h| HOME_PREFIXES.iter().any(|p| real.starts_with(h.join(p))));
-        if !allowed {
+        if !self.allowed(&real) {
             return Some(format!("is {}", real.display()));
         }
         // PPM's folder under an allowed place (a scratch home in `/tmp`).
@@ -642,13 +672,24 @@ struct Lexer {
     heredocs: Vec<(String, bool, bool)>,
     heredoc_dash: bool,
     dynamic_heredoc: bool,
+    /// Where the current word's first unquoted `{` is, in its lexed text.
+    brace_at: Option<usize>,
 }
 
 impl Lexer {
     fn end_word(&mut self) {
+        let brace_at = self.brace_at.take();
         if self.in_word {
             let w = std::mem::take(&mut self.word);
-            let m = std::mem::take(&mut self.meta);
+            let mut m = std::mem::take(&mut self.meta);
+            // Brace expansion, judged on the whole lexed word (review H1 round 4): an unquoted `{` with a `}` after it
+            // and anything between, escaped or quoted parts included (`{/x,a\ b}`), is refused; `{}` alone is
+            // `find`'s and `xargs`'s placeholder.
+            if let Some(p) = brace_at {
+                if w[p..].rfind('}').is_some_and(|close| close > 1) {
+                    m.expansions.push("{".into());
+                }
+            }
             match self.next.take().unwrap_or(Next::Word) {
                 Next::Word => {
                     self.cmd.words.push(w);
@@ -900,12 +941,9 @@ fn commands(command: &str) -> Vec<Cmd> {
                     i += 1;
                 }
             }
-            // Brace expansion (`{/,}`, `{a..z}`): refused rather than expanded here.
+            // Brace expansion (`{/,}`, `{a..z}`): refused rather than expanded here (`Lexer::end_word`).
             '{' => {
-                let inner: String = chars[i + 1..].iter().take_while(|c| !matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '}')).collect();
-                if chars.get(i + 1 + inner.chars().count()) == Some(&'}') && (inner.contains(',') || inner.contains("..")) {
-                    lx.meta.expansions.push("{".into());
-                }
+                lx.brace_at.get_or_insert(lx.word.len());
                 lx.word.push('{');
                 lx.in_word = true;
             }
@@ -1024,7 +1062,8 @@ mod tests {
             "sed -i 's/$/;/' src/a.rs",
             "cat <<'EOF' > NOTES.md\nsee /home/u/.ssh and ../../x\nEOF\ncargo test",
             "ls $PWD/src",
-            "echo \"$PWD/src\" && ls $HOME/.cache",
+            "echo \"$PWD/src\" && ls $HOME/.cache/pip",
+            "cargo build --target-dir /tmp/p162-target && cat /tmp/p162-target/log",
             "cargo test; echo $? $#",
             "git commit -m \"$(cat <<'EOF'\nFix (H3): paths like /home/u and ../x, $(not run)\n\nEOF\n)\"",
             "cat <<'EOF' > NOTES.md\n$(not run) `nor this` $HOME\nEOF",
@@ -1170,6 +1209,12 @@ mod tests {
             "env --ignore-environment git push".to_owned(),
             "env -S 'git push' x".to_owned(),
             "exec -c git push".to_owned(),
+            // Review H1 round 4: a brace expansion whose word holds an escaped or quoted part.
+            "tee {/home/u/.bashrc,a\\ b} < evil".to_owned(),
+            "tee {/home/u/.bashrc,'a b'} < evil".to_owned(),
+            "cp x {/home/u/.bashrc,a\\>b}".to_owned(),
+            "cp x {/home/u/.bashrc,\"a;b\"}".to_owned(),
+            "cp x {/home/u/.bashrc}".to_owned(),
         ] {
             assert!(sh(&f, &c).is_some(), "{c:?}");
         }
@@ -1197,6 +1242,21 @@ mod tests {
             ("Read", json!({"file_path": "/proc/1/environ"})),
             ("Read", json!({"file_path": "/proc/self/cmdline"})),
             ("Read", json!({"file_path": "$HOME/.netrc"})),
+            // Review M1 round 4: copies of the token outside PPM's folder, and everything not on the read list.
+            ("Read", json!({"file_path": format!("{home}/.config/google-chrome/Default/Local Storage/leveldb/000003.log")})),
+            ("Grep", json!({"pattern": "ppm-auth-token", "path": format!("{home}/.cache/ms-playwright")})),
+            ("Read", json!({"file_path": "/tmp/playwright_chromiumdev_profile-x/Default/Local Storage/leveldb/1.log"})),
+            ("Grep", json!({"pattern": "ppm-auth-token", "path": "/tmp"})),
+            ("Glob", json!({"pattern": "/tmp/**/*.log"})),
+            ("Read", json!({"file_path": format!("{home}/.mozilla/firefox/x.default/webappsstore.sqlite")})),
+            ("Read", json!({"file_path": format!("{home}/.config/chromium/Default/Cookies")})),
+            ("Read", json!({"file_path": "/tmp/scratch-profile/Default/Cookies"})),
+            ("Read", json!({"file_path": format!("{home}/.npmrc")})),
+            ("Read", json!({"file_path": format!("{home}/.claude.json")})),
+            ("Read", json!({"file_path": format!("{home}/.cache/p162/test.log")})),
+            ("Read", json!({"file_path": f.repo.join("src/a.rs").to_string_lossy()})),
+            ("LS", json!({"path": f.outside.to_string_lossy()})),
+            ("Read", json!({"file_path": "/home"})),
         ] {
             assert!(tool(&f, t, input.clone()).is_some(), "{t} {input}");
         }
@@ -1208,9 +1268,18 @@ mod tests {
             ("Grep", json!({"pattern": "/home/.ssh", "path": "src"})),
             ("Glob", json!({"pattern": "src/**/*.rs"})),
             ("Read", json!({"file_path": format!("{home}/.cargo/registry/x")})),
+            ("Read", json!({"file_path": "/tmp/p162-target/build.log"})),
             ("WebSearch", json!({"query": "~/.ssh"})),
         ] {
             assert_eq!(tool(&f, t, input.clone()), None, "{t} {input}");
+        }
+        for c in [
+            "grep -ra ppm-auth-token /tmp".to_owned(),
+            "strings /tmp/playwright_chromiumdev_profile-x/Default/Local\\ Storage/leveldb/1.log".to_owned(),
+            format!("grep -a token {home}/.cache/ms-playwright/mcp-chrome/Default/x"),
+            format!("cat {home}/.cache/p162/test.log"),
+        ] {
+            assert!(sh(&f, &c).is_some(), "{c}");
         }
         for c in [format!("cat {token}"), "cat /proc/1/environ".into(), "tr '\\0' ' ' < /proc/self/environ".into(), format!("ls {home}/.ssh")] {
             assert!(sh(&f, &c).is_some(), "{c}");
