@@ -2,7 +2,7 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { buildRows, toggleSort } from "./process-table-model";
-import { buildProcessGrid, gridCssVars } from "./process-columns-grid";
+import { buildProcessGrid, gridCssVars, PROCESS_TABLE_GUTTER_CLASS } from "./process-columns-grid";
 import { ProcessTableToolbar, ProcessTableHeader, ProcessTableFooter } from "./process-table-toolbar";
 import { ProcessGroupRow } from "./process-group-row";
 import { ProcessRow } from "./process-row";
@@ -112,7 +112,7 @@ export function ProcessTable({ snapshot }: ProcessTableProps) {
         onSort={handleSort}
         resize={{ onResizeStart, onResizeReset }}
       />
-      <div ref={parentRef} className="flex-1 min-h-0 overflow-y-auto">
+      <div ref={parentRef} className={"flex-1 min-h-0 overflow-y-auto " + PROCESS_TABLE_GUTTER_CLASS}>
         <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
           {virtualizer.getVirtualItems().map((item) => {
             const row = rows[item.index];
