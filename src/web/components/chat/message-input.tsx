@@ -423,6 +423,11 @@ export const MessageInput = memo(function MessageInput({
     project: projectName, sessionId, providerId, getTyped: () => valueRef.current, uploadFile, discardUpload,
     onPersist: onVoiceDraftChange,
   });
+  // Speech to text is this device's choice (Settings → Voice): with "Browser", the default where
+  // the browser has a recogniser, the mic dictates into the box even while voice messages are on;
+  // with "PPM on this computer" (or a browser with no recogniser) it records a voice message.
+  // Before ppm/156 a voice message always took the mic and the browser's recogniser was out of reach.
+  const voiceMsgOn = voiceMsg.enabled && (voiceEngine === "whisper" || !browserVoice.supported);
   // Known before the first Send or mic tap, which is when audio for an Auto-listen reply is unlocked;
   // and reply events heard from now on, so a new chat's first reply can start before any Listen exists.
   useEffect(() => { void voiceEngineInstalled(); ensureVoiceReplyListening(); }, []);
@@ -448,7 +453,7 @@ export const MessageInput = memo(function MessageInput({
   const handleVoiceToggle = useCallback(() => {
     // The shortcut reaches this while Whisper is still working on the last
     // recording, where the button is already disabled.
-    if (voiceMsg.enabled) { void voiceMsg.toggle(); return; }
+    if (voiceMsgOn) { void voiceMsg.toggle(); return; }
     if (isTranscribing) return;
     if (voice.isListening) {
       voice.stop();
@@ -456,7 +461,7 @@ export const MessageInput = memo(function MessageInput({
       preVoiceTextRef.current = valueRef.current.trim();
       voice.start(voiceResultCb);
     }
-  }, [voice.isListening, voice.start, voice.stop, voiceResultCb, isTranscribing, voiceMsg.enabled, voiceMsg.toggle]);
+  }, [voice.isListening, voice.start, voice.stop, voiceResultCb, isTranscribing, voiceMsgOn, voiceMsg.toggle]);
 
   const micLabel = isTranscribing
     ? "Transcribing"
@@ -467,13 +472,13 @@ export const MessageInput = memo(function MessageInput({
   // mounted, so an unguarded listener toggles the mic in all of them at once.
   useEffect(() => {
     const handler = () => {
-      if (!voice.supported && !voiceMsg.enabled) return;
+      if (!voice.supported && !voiceMsgOn) return;
       if (!ownsGlobalShortcut(getVisibleTextarea())) return;
       handleVoiceToggle();
     };
     window.addEventListener("toggle-voice-input", handler);
     return () => window.removeEventListener("toggle-voice-input", handler);
-  }, [voice.supported, voiceMsg.enabled, handleVoiceToggle, getVisibleTextarea]);
+  }, [voice.supported, voiceMsgOn, handleVoiceToggle, getVisibleTextarea]);
 
   // "Send to Chat" (terminal output, other tabs) — add as an attachment chip.
   // Every chat tab stays mounted, so the event is addressed: only the tab it names
@@ -1377,7 +1382,7 @@ export const MessageInput = memo(function MessageInput({
           )}
           <span className="min-w-1 flex-1 !shrink" />
           <PromptCacheChip promptCache={promptCache ?? null} />
-          {voiceMsg.enabled ? (
+          {voiceMsgOn ? (
             <button
               type="button"
               onClick={(e) => {
