@@ -20,7 +20,11 @@ No Nxsys message content was read and no action was taken on its chat. Recovery 
 
 ## Validation pending
 
-Initial targeted Rust tests passed on the Mac; SDK regression passed on both Mac and Windows. Plain clippy encounters baseline invisible_characters/never_loop errors, which the usage hotfix documents. Final review, plain build, final tests and Windows artifact remain to do.
+Claude Opus source review approved `93b061027`; `3d4de1bd4` adds only three explicit provider-lint explanations. Earlier `8aa6eed9f` passed 27 targeted Rust tests (cap selection, retry budgets, account switching, held-card policy, startup timeout and route policy). Its provider-lint run found those three missing explanations, now corrected. SDK regression passed on both Mac and Windows.
+
+Final native gate on `3d4de1bd4` started at 16:58 UTC on 15 December. Its disk watchdog stopped Cargo during test compilation when free disk fell below 5 GB. Final tests, lint and plain non-test build did not complete: this branch is NOT ready to merge. At 17:16 UTC, the owned runner/Cargo/rustc PIDs were gone and the reserved slot was returned to ppm/334. Log: `/tmp/ppm327-test.log`. The old `/tmp/ppm327-clippy.log` contains baseline errors from an earlier run, not a result of this final attempt. No cap-switch Windows executable has been produced.
+
+The separate usage hotfix `fix/ppm327-usage-hotfix` at `86c1aa12c` is fully green and has its verified Windows artifact. Its completed Mac cross-build cache was removed to free disk; the staged executable on D: remains intact. Final cap validation needs disk headroom and another reserved slot. No merge, push or install performed.
 
 ## Known limits
 
