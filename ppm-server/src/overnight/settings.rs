@@ -207,6 +207,84 @@ pub(crate) fn needs_confirm(old: &Settings, new: &Settings) -> bool {
         || new.dangerous.off.iter().any(|c| !old.dangerous.off.contains(c))
 }
 
+/// Every way `new` lets a night do more than `old` (review M2 round 3): `(what an AI is told it may not do, the line a
+/// person reads on the card)`. Empty when `new` is no looser. A request that loosens anything is never saved as it is:
+/// from an AI it is refused, otherwise it becomes a card a person must press (`super::raise`).
+pub(crate) fn loosenings(old: &Settings, new: &Settings) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if new.enabled && !old.enabled {
+        out.push(("turn Overnight on", "Overnight is switched on for this project.".to_owned()));
+    }
+    if new.autonomy > old.autonomy {
+        let warn = if new.autonomy == Autonomy::NoLimits {
+            ": night chats may push, merge, deploy and do everything on the dangerous list without asking"
+        } else {
+            ": the manager starts the night's work without the evening card"
+        };
+        out.push(("raise the autonomy level", format!("Level [{}] → [{}]{warn}.", old.autonomy.badge(), new.autonomy.badge())));
+    }
+    if new.weekly_cap > old.weekly_cap || new.five_hour_stop > old.five_hour_stop {
+        out.push(("raise a budget cap", format!(
+            "Budget: up to {}% of the week (was {}%), stopping at {}% of the 5-hour window (was {}%).",
+            new.weekly_cap, old.weekly_cap, new.five_hour_stop, old.five_hour_stop
+        )));
+    }
+    if new.morning_reserve < old.morning_reserve {
+        out.push(("lower the morning reserve", format!("Morning reserve {}% (was {}%).", new.morning_reserve, old.morning_reserve)));
+    }
+    if new.max_items > old.max_items || new.max_children > old.max_children || new.providers.iter().any(|p| !old.providers.contains(p)) {
+        out.push(("let the night do more", format!(
+            "Up to {} item(s) a night (was {}) and {} chat(s) each (was {}).",
+            new.max_items, old.max_items, new.max_children, old.max_children
+        )));
+    }
+    let (o, n) = (&old.dangerous, &new.dangerous);
+    for c in n.off.iter().filter(|c| !o.off.contains(c)) {
+        out.push(("switch a dangerous category off", format!("Night chats may do \"{}\" without asking.", c.label())));
+    }
+    let gone: Vec<&str> = o
+        .extra_commands
+        .iter()
+        .chain(&o.extra_paths)
+        .filter(|c| !n.extra_commands.contains(c) && !n.extra_paths.contains(c))
+        .map(String::as_str)
+        .chain(
+            o.manager_commands
+                .iter()
+                .chain(&o.manager_paths)
+                .filter(|e| !n.manager_commands.contains(e) && !n.manager_paths.contains(e))
+                .map(|e| e.value.as_str()),
+        )
+        .collect();
+    if !gone.is_empty() {
+        out.push(("remove an entry from the dangerous list", format!("No longer on the dangerous list: {}.", gone.join(", "))));
+    }
+    if [&new.plan_at, &new.card_at, &new.answer_by, &new.start_at, &new.wake_at] != [&old.plan_at, &old.card_at, &old.answer_by, &old.start_at, &old.wake_at]
+        && (night_order(&new.start_at) < night_order(&old.start_at) || night_order(&new.wake_at) > night_order(&old.wake_at))
+    {
+        out.push(("make the night longer", format!("The night runs {}–{} (was {}–{}).", new.start_at, new.wake_at, old.start_at, old.wake_at)));
+    }
+    out
+}
+
+/// What a request with no AI header needs a person's press for: every loosening, and entries recorded as the manager's
+/// (adding one only refuses more, but a request is not the manager and must not write in its name).
+pub(crate) fn card_lines(old: &Settings, new: &Settings) -> Vec<String> {
+    let mut lines: Vec<String> = loosenings(old, new).into_iter().map(|(_, line)| line).collect();
+    let (o, n) = (&old.dangerous, &new.dangerous);
+    let added: Vec<&str> = n
+        .manager_commands
+        .iter()
+        .chain(&n.manager_paths)
+        .filter(|e| !o.manager_commands.contains(e) && !o.manager_paths.contains(e))
+        .map(|e| e.value.as_str())
+        .collect();
+    if !added.is_empty() {
+        lines.push(format!("Recorded as added by the manager: {}.", added.join(", ")));
+    }
+    lines
+}
+
 pub(crate) fn apply(old: &Settings, new: Settings, actor: Actor, confirmed: bool) -> Result<Settings, String> {
     validate(&new)?;
     if actor == Actor::Person {
@@ -215,42 +293,15 @@ pub(crate) fn apply(old: &Settings, new: Settings, actor: Actor, confirmed: bool
         }
         return Ok(new);
     }
-    let refuse = |what: &str| Err(format!("only a person can {what}; ask the user to change it in Settings → Overnight"));
-    if new.enabled && !old.enabled {
-        return refuse("turn Overnight on");
-    }
-    if new.autonomy > old.autonomy {
-        return refuse("raise the autonomy level");
-    }
-    if new.weekly_cap > old.weekly_cap || new.five_hour_stop > old.five_hour_stop {
-        return refuse("raise a budget cap");
-    }
-    if new.morning_reserve < old.morning_reserve {
-        return refuse("lower the morning reserve");
-    }
-    if new.max_items > old.max_items || new.max_children > old.max_children || new.providers.iter().any(|p| !old.providers.contains(p)) {
-        return refuse("let the night do more");
+    if let Some((what, _)) = loosenings(old, &new).first() {
+        return Err(format!("only a person can {what}; ask the user to change it in Settings → Overnight"));
     }
     let (o, n) = (&old.dangerous, &new.dangerous);
-    if n.off.iter().any(|c| !o.off.contains(c)) {
-        return refuse("switch a dangerous category off");
-    }
-    if o.extra_commands.iter().any(|c| !n.extra_commands.contains(c)) || o.extra_paths.iter().any(|c| !n.extra_paths.contains(c)) {
-        return refuse("remove an entry from the dangerous list");
-    }
-    if o.manager_commands.iter().any(|c| !n.manager_commands.contains(c)) || o.manager_paths.iter().any(|c| !n.manager_paths.contains(c)) {
-        return refuse("remove an entry from the dangerous list");
-    }
     if n.extra_commands != o.extra_commands || n.extra_paths != o.extra_paths {
-        return refuse("edit the user's own entries (add to the manager's list instead)");
+        return Err("only a person can edit the user's own entries (add to the manager's list instead); ask the user to change it in Settings → Overnight".into());
     }
     if n.manager_commands.iter().chain(&n.manager_paths).any(|e| e.reason.trim().is_empty()) {
         return Err("each entry the manager adds needs a reason".into());
-    }
-    if [&new.plan_at, &new.card_at, &new.answer_by, &new.start_at, &new.wake_at] != [&old.plan_at, &old.card_at, &old.answer_by, &old.start_at, &old.wake_at]
-        && (night_order(&new.start_at) < night_order(&old.start_at) || night_order(&new.wake_at) > night_order(&old.wake_at))
-    {
-        return refuse("make the night longer");
     }
     Ok(new)
 }
