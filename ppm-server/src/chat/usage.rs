@@ -266,8 +266,21 @@ fn claude_answer(id: &str, label: Option<&Value>, stored: &Value) -> Value {
             "windowHours": hours,
         });
     }
-    if let Some(scoped) = stored.get("weeklyScoped").filter(|s| s.is_array()) {
-        v["weeklyScoped"] = scoped.clone();
+    if let Some(scoped) = stored.get("weeklyScoped").and_then(Value::as_array) {
+        // Counted down against now, as the buckets above are.
+        v["weeklyScoped"] = Value::Array(
+            scoped
+                .iter()
+                .map(|b| {
+                    crate::accounts::claude_usage::weekly_bucket(
+                        b["label"].as_str(),
+                        b["utilization"].as_f64().unwrap_or(0.0),
+                        b["resetsAt"].as_str().unwrap_or(""),
+                        now,
+                    )
+                })
+                .collect(),
+        );
     }
     for (bucket, prefix) in [("session", "fiveHour"), ("weekly", "sevenDay")] {
         if v[bucket].is_object() {
@@ -375,6 +388,20 @@ mod tests {
         assert_eq!(last["sevenDay"], 0.20);
         // An unbound session falls back the same way.
         assert_eq!(get(&s, "&session=unbound").await["activeAccountId"], A);
+    }
+
+    #[test]
+    fn claude_answer_counts_each_scoped_limit_down_against_now() {
+        let stored = json!({"weekly":{"utilization":0.1,"resetsAt":"2099-01-07T00:00:00Z"},
+            "weeklyScoped":[{"label":"Fable","utilization":0.25,"resetsAt":"2099-01-07T00:00:00Z","resetsInHours":1.0,"windowHours":168},
+                            {"label":"Gone","utilization":0.5,"resetsAt":"2020-01-01T00:00:00Z"}]});
+        let answer = claude_answer("a", None, &stored);
+        let scoped = answer["weeklyScoped"].as_array().unwrap();
+        assert_eq!((scoped[0]["label"].as_str(), scoped[0]["utilization"].as_f64()), (Some("Fable"), Some(0.25)));
+        assert!(scoped[0]["resetsInHours"].as_f64().unwrap() > 1000.0, "worked out now, not the stored 1.0: {scoped:?}");
+        assert_eq!(scoped[0]["windowHours"], 168);
+        assert_eq!(scoped[1]["resetsInHours"], 0.0, "a window that has passed counts down to 0");
+        assert!(claude_answer("a", None, &json!({"weekly":stored["weekly"]})).get("weeklyScoped").is_none());
     }
 
     #[tokio::test]

@@ -1,11 +1,12 @@
 import { useState, useEffect, useMemo } from "react";
 import { Loader2 } from "@/lib/icons";
 import { getUsageHistory, type UsageSnapshot } from "../../../lib/api-settings";
+import { scopedLabels, scopedMode, scopedModeLabel, snapshotValue, type UsageViewMode } from "../../../lib/usage-history-modes";
 
 const DAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const HOUR_LABELS = Array.from({ length: 24 }, (_, i) => i);
 
-type ViewMode = "5h" | "weekly";
+type ViewMode = UsageViewMode;
 
 interface AggregatedCell {
   sum: number;
@@ -21,7 +22,7 @@ function buildHeatmap(snapshots: UsageSnapshot[], mode: ViewMode): AggregatedCel
   );
 
   for (const snap of snapshots) {
-    const val = mode === "5h" ? snap.five_hour_util : snap.weekly_util;
+    const val = snapshotValue(snap, mode);
     if (val == null) continue;
     const d = new Date(snap.recorded_at + (snap.recorded_at.endsWith("Z") ? "" : "Z"));
     const dow = (d.getDay() + 6) % 7; // Monday=0
@@ -91,6 +92,7 @@ export function UsagePatternChart({ accountId }: { accountId: string }) {
   const grid = useMemo(() => snapshots ? buildHeatmap(snapshots, mode) : null, [snapshots, mode]);
   const dayAvg = useMemo(() => grid ? buildDayAvg(grid) : [], [grid]);
   const hourAvg = useMemo(() => grid ? buildHourAvg(grid) : [], [grid]);
+  const models = useMemo(() => snapshots ? scopedLabels(snapshots) : [], [snapshots]);
   const maxDay = Math.max(...dayAvg, 0.01);
   const maxHour = Math.max(...hourAvg, 0.01);
 
@@ -110,8 +112,11 @@ export function UsagePatternChart({ accountId }: { accountId: string }) {
     );
   }
 
-  const dataPoints = snapshots.length;
-  const daysWithData = new Set(snapshots.map((s) => new Date(s.recorded_at + (s.recorded_at.endsWith("Z") ? "" : "Z")).toDateString())).size;
+  const model = scopedModeLabel(mode);
+  const windowName = model != null ? `${model} weekly` : mode === "5h" ? "5-hour" : "weekly";
+  const shown = snapshots.filter((s) => snapshotValue(s, mode) != null);
+  const dataPoints = shown.length;
+  const daysWithData = new Set(shown.map((s) => new Date(s.recorded_at + (s.recorded_at.endsWith("Z") ? "" : "Z")).toDateString())).size;
 
   return (
     <div className="mt-2 space-y-2">
@@ -132,12 +137,22 @@ export function UsagePatternChart({ accountId }: { accountId: string }) {
           >
             Wk
           </button>
+          {models.map((label) => (
+            <button
+              key={label}
+              onClick={() => setMode(scopedMode(label))}
+              className={`px-1.5 py-0.5 rounded cursor-pointer transition-colors ${mode === scopedMode(label) ? "bg-primary/15 text-primary" : "text-text-subtle hover:text-text-secondary"}`}
+              title={`${label} weekly limit: its own cap, resets every 7 days`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
       </div>
 
       {/* Explanation */}
       <p className="text-[9px] text-text-subtle leading-tight">
-        Avg {mode === "5h" ? "5-hour" : "weekly"} limit usage over {daysWithData}d ({dataPoints} samples). Higher % = closer to rate limit. Hover cells for details.
+        Avg {windowName} limit usage over {daysWithData}d ({dataPoints} samples). Higher % = closer to rate limit. Hover cells for details.
       </p>
 
       {/* Day of week bars */}
