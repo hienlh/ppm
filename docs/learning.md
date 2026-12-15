@@ -188,7 +188,7 @@ or is never used, a card asks the person whether to remove it. Nothing is remove
 
 - **Effect line** on each lesson in Learning → Learned, on its retire card, and in the pick below:
   `Since Dec 15 · 23 runs · rough 31% → 12% · corrections 6 → 1 · probably helped`, `40 runs · never used`,
-  `Since Dec 15 · 12 runs · confounded (2 lessons added within 3 days)`, `… · too early to tell`,
+  `Since Dec 15 · 12 runs · confounded (1 other lesson added around it)`, `… · too early to tell`,
   `… · no observed effect`. A memory's line also says `used in N`. "Helped" is never said without "probably".
   Learned has **Measure now** (the same job, at once).
 - **Retire card** (PPM, the Assistant, Telegram): "This lesson may not be helping · "…" · 30 runs since, rough 18% →
@@ -204,19 +204,19 @@ or is never used, a card asks the person whether to remove it. Nothing is remove
 
 - **Runs.** An agent's own rules: every run of the chat it was learned in. Project rules and memory: the project's runs a
   person started (`ws`, `telegram`, `watch`) and spec runs. Stopped runs are left out.
-- **Windows.** Before: the last 20 runs, none older than 30 days before adoption. After: the newest 20 runs since. A
-  memory only acts when a run reads it, so its after window is the runs that read it: each scorecard row records the
-  lessons in force and the memories that run read through `memory_read` / `memory_search` (`in_force_json`).
+- **Windows.** Before: the last 20 runs, none older than 30 days before adoption. After: the first 20 runs since, so a
+  verdict settles once a lesson has them. A memory only acts when a run reads it, so its after window is the runs that
+  read it: each scorecard row records the lessons in force and the memories that run read through `memory_read` / `memory_search` (`in_force_json`).
   **Known limitation:** the memory's before window is every run in scope, not the runs that *would* have read it (no
   run before adoption could), so it compares runs that consulted the memory with all runs before. A memory read only
   on hard tasks can therefore look as if it hurt; this is one more reason a card only asks and never removes.
 - **Verdict**, in this order: `unused` (a memory never read in 20+ runs), `too_early` (fewer than 10 runs after),
-  `confounded` (another lesson adopted in the same scope within 3 days of this one, or at any time before the first run
+  `confounded` (another lesson adopted in the same scope within 3 days of this one, or at any time up to the last run
   the after window counts: the same agent's own rules, or the project's rules and memory together), `helped` / `hurt`
   (the rough+failed rate moved by 0.15 or more **and** the correction rate moved the same way), otherwise
   `no_effect`. Fewer than 10 runs before is `no_effect` too ("no runs before to compare", or "only N runs before, too
-  few to compare"): three clean runs then two rough ones in ten is not evidence of harm. An older lesson whose after
-  window is its newest 20 runs is confounded by every lesson the same scope adopted since it and before those runs.
+  few to compare"): three clean runs then two rough ones in ten is not evidence of harm. Because the after window is
+  the first 20 runs, a lesson adopted after those is no confound, however many runs follow.
 - **Retire cards** for `hurt`, and for `unused` from 40 runs on; at most 3 a week across projects; never for a locked
   lesson; never twice for one lesson within 30 days, whatever the answer. Hurting lessons go first, then the oldest.
 - The job runs 5 minutes after start when the last run is a day old, then every 24 hours. It measures whatever the

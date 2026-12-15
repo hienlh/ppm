@@ -5,7 +5,8 @@
 //!
 //! - **Scope.** An agent's own rules count that agent's runs; project rules and memory count the project's runs a
 //!   person started (`PERSON_ORIGINS`) and spec runs. Cancelled runs are not counted.
-//! - **Windows.** Before: the last 20 runs, none older than 30 days before adoption. After: the newest 20 runs since.
+//! - **Windows.** Before: the last 20 runs, none older than 30 days before adoption. After: the first 20 runs since,
+//!   so a lesson's verdict settles once it has them and later lessons cannot confound it for ever.
 //!   For memory only the runs that read the memory count after ([`in_force_json`] records them per run). An agent's
 //!   own rules belong to the chat they were learned in (`source_session`), whatever target the reviewer first picked.
 //! - **Verdicts.** Never "helped" without "probably": an invented attribution would poison what PPM keeps.
@@ -68,7 +69,7 @@ pub(crate) struct Effect {
     pub runs_since: i64,
     /// Runs since adoption that used the lesson (rules: all of them).
     pub in_play: i64,
-    /// Other lessons adopted in the same scope within 3 days.
+    /// Other lessons adopted in the same scope around it (see [`compute`]).
     pub confounded_with: i64,
     pub verdict: &'static str,
 }
@@ -117,7 +118,10 @@ pub(crate) fn line(e: &Effect, adopted_at: i64, memory: bool) -> String {
     match e.verdict {
         "unused" => format!("{} · never used", runs(e.runs_since)),
         "too_early" => format!("{head}{used} · too early to tell"),
-        "confounded" => format!("{head}{used} · confounded ({} lessons added within 3 days)", e.confounded_with + 1),
+        "confounded" => {
+            let n = e.confounded_with;
+            format!("{head}{used} · confounded ({n} other lesson{} added around it)", if n == 1 { "" } else { "s" })
+        }
         _ if e.before.runs == 0 => format!("{head}{used} · rough {} · no runs before to compare", pct(e.after)),
         _ if e.before.runs < TOO_EARLY => {
             format!("{head}{used} · rough {} · only {} before, too few to compare", pct(e.after), runs(e.before.runs))
@@ -174,7 +178,7 @@ fn window(db: &Connection, item: &Value, filter: &str, order_limit: &str, at: &[
     Ok(window_span(db, item, filter, order_limit, at)?.0)
 }
 
-/// A window and when its oldest run ended (None when it is empty).
+/// A window and when its newest run ended (None when it is empty).
 fn window_span(db: &Connection, item: &Value, filter: &str, order_limit: &str, at: &[i64]) -> rusqlite::Result<(Window, Option<i64>)> {
     let (scope, mut p) = scope_sql(item);
     p.insert(0, item["id"].as_str().unwrap_or("").to_owned());
@@ -184,7 +188,7 @@ fn window_span(db: &Connection, item: &Value, filter: &str, order_limit: &str, a
     let filter = (0..at.len()).fold(filter.to_owned(), |f, i| f.replace(&format!("$T{i}"), &format!("?{}", n + i + 1)));
     db.query_row(
         &format!(
-            "SELECT count(*), coalesce(sum(grade IN ('rough','failed')),0), coalesce(sum(corrected),0), min(ended_at) FROM (
+            "SELECT count(*), coalesce(sum(grade IN ('rough','failed')),0), coalesce(sum(corrected),0), max(ended_at) FROM (
                SELECT o.grade, o.corrected, o.ended_at FROM run_outcomes o
                WHERE {scope} AND o.grade<>'cancelled' AND ?1 IS NOT NULL AND {filter} {order_limit})"
         ),
@@ -200,16 +204,17 @@ pub(crate) fn compute(db: &Connection, item: &Value) -> rusqlite::Result<Effect>
     let adopted = item["decidedAt"].as_i64().unwrap_or(0);
     let memory = item["target"] == "memory";
     let last = format!("ORDER BY o.ended_at DESC LIMIT {WINDOW_RUNS}");
+    let first = format!("ORDER BY o.ended_at ASC LIMIT {WINDOW_RUNS}");
     let before = window(db, item, "o.ended_at<$T0 AND o.ended_at>=$T1", &last, &[adopted, adopted - BEFORE_MS])?;
     let since = window(db, item, "o.ended_at>=$T0", "", &[adopted])?;
     let played = window(db, item, &format!("o.ended_at>=$T0 AND {PLAYED}"), "", &[adopted])?;
     let after_filter = if memory { format!("o.ended_at>=$T0 AND {PLAYED}") } else { "o.ended_at>=$T0".to_owned() };
-    let (after, after_from) = window_span(db, item, &after_filter, &last, &[adopted])?;
+    let (after, after_until) = window_span(db, item, &after_filter, &first, &[adopted])?;
     let in_play = if memory { played.runs } else { since.runs };
     // The same scope: an agent's own rules share runs only with that agent's other lessons; project rules and
-    // memory share the project's runs. Another lesson adopted within 3 days of this one, or at any time before the
-    // first run the after window counts, acts on every run after and none before.
-    let confound_until = after_from.unwrap_or(adopted).max(adopted + CONFOUND_MS);
+    // memory share the project's runs. Another lesson adopted within 3 days of this one, or at any time up to the last
+    // run the after window counts, acts on some of the runs after and none before.
+    let confound_until = after_until.unwrap_or(adopted).max(adopted + CONFOUND_MS);
     let confounded_with: i64 = db.query_row(
         "SELECT count(*) FROM learn_items WHERE id<>?1 AND project=?2 AND status IN ('adopted','retired','superseded')
            AND decided_at IS NOT NULL AND decided_at>=?3-?4 AND decided_at<=?7
@@ -532,7 +537,9 @@ mod tests {
         assert!(helped.ends_with("rough 31% → 12% · corrections 6 → 1 · probably helped"), "{helped}");
         assert!(helped.starts_with("Since ") && helped.contains(" · 23 runs · "), "{helped}");
         assert_eq!(line(&e("unused", w(0, 0, 0), w(0, 0, 0), 40), at, true), "40 runs · never used");
-        assert!(line(&e("confounded", w(1, 0, 0), w(12, 0, 0), 12), at, false).ends_with("confounded (2 lessons added within 3 days)"));
+        assert!(line(&e("confounded", w(1, 0, 0), w(12, 0, 0), 12), at, false).ends_with("confounded (1 other lesson added around it)"));
+        let two = Effect { confounded_with: 2, ..e("confounded", w(1, 0, 0), w(12, 0, 0), 12) };
+        assert!(line(&two, at, false).ends_with("confounded (2 other lessons added around it)"));
         assert!(line(&e("hurt", w(20, 2, 1), w(20, 6, 5), 30), at, false).ends_with("probably hurt"));
         assert!(line(&e("no_effect", w(0, 0, 0), w(20, 2, 1), 20), at, false).ends_with("no runs before to compare"));
         assert!(line(&e("no_effect", w(3, 0, 0), w(10, 2, 1), 10), at, false).ends_with("rough 20% · only 3 runs before, too few to compare"));
@@ -641,26 +648,30 @@ mod tests {
     }
 
     #[test]
-    fn a_lesson_adopted_before_the_after_window_starts_is_a_confound_too() {
-        let (_tmp, db) = seed();
+    fn a_lesson_adopted_before_the_after_window_ends_confounds_and_one_after_it_does_not() {
         let now = jiff::Timestamp::now().as_millisecond();
         let adopted = now - 20 * DAY_MS;
-        let a = adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted, None);
-        runs(&db, "agent-1", "ws", adopted - DAY_MS, 20, 10, 10, None);
-        // The agent's next 20 runs come 8 days on; a second lesson of its own was adopted on day 6, before them.
-        runs(&db, "agent-1", "ws", adopted + 8 * DAY_MS, 20, 0, 0, None);
-        let item = items::get(&db, &a).unwrap().unwrap();
-        assert_eq!(compute(&db, &item).unwrap().verdict, "helped");
-        adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted + 6 * DAY_MS, None);
-        let e = compute(&db, &item).unwrap();
-        assert_eq!((e.confounded_with, e.verdict), (1, "confounded"));
-        // One adopted after the after window began acts on only part of it: not counted.
-        let (_tmp2, db) = seed();
-        let a = adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted, None);
-        runs(&db, "agent-1", "ws", adopted - DAY_MS, 20, 10, 10, None);
-        runs(&db, "agent-1", "ws", adopted + 8 * DAY_MS, 20, 0, 0, None);
-        adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted + 9 * DAY_MS, None);
-        assert_eq!(compute(&db, &items::get(&db, &a).unwrap().unwrap()).unwrap().verdict, "helped");
+        // The agent's first 20 runs after adoption come 8 days on, a minute apart; a second lesson of its own adopted
+        // at `other` (days after adoption, as minutes) confounds only while it is in force for some of them.
+        let verdict = |other: Option<i64>, more_runs: bool| {
+            let (_tmp, db) = seed();
+            let a = adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted, None);
+            runs(&db, "agent-1", "ws", adopted - DAY_MS, 20, 10, 10, None);
+            runs(&db, "agent-1", "ws", adopted + 8 * DAY_MS, 20, 0, 0, None);
+            if more_runs {
+                runs(&db, "agent-1", "ws", adopted + 12 * DAY_MS, 30, 30, 30, None);
+            }
+            if let Some(at) = other {
+                adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", adopted + at, None);
+            }
+            compute(&db, &items::get(&db, &a).unwrap().unwrap()).unwrap().verdict
+        };
+        assert_eq!(verdict(None, false), "helped");
+        assert_eq!(verdict(Some(6 * DAY_MS), false), "confounded", "adopted before the after window");
+        assert_eq!(verdict(Some(8 * DAY_MS + 10 * 60_000), false), "confounded", "adopted in the middle of it");
+        assert_eq!(verdict(Some(9 * DAY_MS), false), "helped", "adopted after its last run");
+        // The after window is the first 20 runs: later runs and later lessons do not change the verdict.
+        assert_eq!(verdict(Some(11 * DAY_MS), true), "helped");
     }
 
     #[test]
