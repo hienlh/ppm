@@ -34,8 +34,29 @@ pub(crate) struct TurnFacts {
 /// Keeps the turn's split of tokens from the result's `modelUsage`: summed over the models, labelled by the one
 /// holding the largest prefix (TS `buildTurnUsage`). A result with no usage records nothing.
 pub(crate) fn record(c: &Connection, session: &str, result: &Value, facts: &TurnFacts) -> rusqlite::Result<Option<Value>> {
-    let Some(out) = usage_of(result, facts) else { return Ok(None) };
+    let Some(mut out) = usage_of(result, facts) else { return Ok(None) };
     insert(c, session, &out)?;
+    // The row keeps the chat's running totals (the rule that reads a turn's part needs them); what `done` carries, and
+    // what the turn's cost notice shows, is this turn's own part (ppm/168).
+    let row = c.last_insert_rowid();
+    let earlier: Vec<Totals> = session_totals(c, session, Some(row))?.into_iter().map(|r| r.1).collect();
+    let n = |key: &str| out[key].as_i64().unwrap_or(0) as f64;
+    let now = Totals {
+        cost: out["costUsd"].as_f64().unwrap_or(0.0),
+        input: n("inputTokens"),
+        output: n("outputTokens"),
+        cache_read: n("cacheReadTokens"),
+        cache_write: n("cacheWriteTokens"),
+    };
+    let part = turn_part(&earlier, now);
+    let [input, output, read, write] = [part.input, part.output, part.cache_read, part.cache_write].map(|n| n.round() as i64);
+    let prefix = input + read + write;
+    out["inputTokens"] = json!(input);
+    out["outputTokens"] = json!(output);
+    out["cacheReadTokens"] = json!(read);
+    out["cacheWriteTokens"] = json!(write);
+    out["costUsd"] = json!(part.cost);
+    out["cacheHitRate"] = json!(if prefix > 0 { read as f64 / prefix as f64 } else { 0.0 });
     Ok(Some(out))
 }
 
@@ -204,6 +225,27 @@ pub(crate) fn turn_part(earlier: &[Totals], now: Totals) -> Totals {
 /// Every turn's part of a chat's totals, oldest first (`turn_part` of each row against the rows before it).
 pub(crate) fn turn_parts(rows: &[Totals]) -> Vec<Totals> {
     (0..rows.len()).map(|k| turn_part(&rows[..k], rows[k])).collect()
+}
+
+/// The running totals each of `session`'s rows holds, oldest first with its `recorded_at`; `before` leaves out that row
+/// and the ones after it.
+fn session_totals(c: &Connection, session: &str, before: Option<i64>) -> rusqlite::Result<Vec<(Option<String>, Totals)>> {
+    let mut st = c.prepare_cached(
+        "SELECT recorded_at, coalesce(cost_usd, 0), input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+         FROM turn_usage WHERE session_id=?1 AND (?2 IS NULL OR rowid<?2) ORDER BY rowid",
+    )?;
+    let rows = st.query_map(rusqlite::params![session, before], |r| {
+        let n = |i: usize| r.get::<_, i64>(i).map(|n| n as f64);
+        Ok((r.get(0)?, Totals { cost: r.get(1)?, input: n(2)?, output: n(3)?, cache_read: n(4)?, cache_write: n(5)? }))
+    })?;
+    rows.collect()
+}
+
+/// Every turn of `session`, oldest first, with the time it was recorded and its own part of the running totals.
+pub(crate) fn session_turn_parts(c: &Connection, session: &str) -> rusqlite::Result<Vec<(Option<String>, Totals)>> {
+    let rows = session_totals(c, session, None)?;
+    let totals: Vec<Totals> = rows.iter().map(|r| r.1).collect();
+    Ok(rows.into_iter().zip(turn_parts(&totals)).map(|((at, _), part)| (at, part)).collect())
 }
 
 /// The totals `session`'s turns had reached before the turn that ran from `started_ms` to `ended_ms` and reported
@@ -517,7 +559,7 @@ mod tests {
     }
 
     /// A Claude `result` as the CLI sends it: `modelUsage` holds the chat's running totals, a subagent's model beside the main one.
-    fn result(main: [i64; 4], cost: f64) -> Value {
+    fn totals_result(main: [i64; 4], cost: f64) -> Value {
         let [input, output, read, write] = main;
         json!({"type": "result", "subtype": "success", "total_cost_usd": cost, "modelUsage": {
             "claude-opus-5-5[1m]": {"inputTokens": input, "outputTokens": output, "cacheReadInputTokens": read, "cacheCreationInputTokens": write, "contextWindow": 1_000_000, "costUSD": cost - 0.5},
@@ -527,6 +569,10 @@ mod tests {
 
     fn turns(db: &Connection, limit: i64) -> Vec<Value> {
         recent_turns(db, "s1", limit).unwrap()
+    }
+
+    fn cold_facts(reason: Option<&str>) -> TurnFacts {
+        TurnFacts { cold_reason: reason.map(str::to_owned), ..Default::default() }
     }
 
     fn close(a: f64, b: f64) -> bool {
@@ -567,7 +613,7 @@ mod tests {
             }
             total.1 += part.1;
             history.push(total);
-            record(&db, "s1", &result(total.0, total.1), cold, Extra::default()).unwrap();
+            record(&db, "s1", &totals_result(total.0, total.1), &cold_facts(cold)).unwrap();
             if n == 27 {
                 db.execute("UPDATE turn_usage SET account_id='acct-b', account_label='Second' WHERE id=(SELECT max(id) FROM turn_usage)", []).unwrap();
             }
@@ -605,11 +651,11 @@ mod tests {
     fn the_first_turn_of_a_chat_is_all_its_own_and_a_repeated_total_adds_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::storage::open(tmp.path()).unwrap();
-        record(&db, "s1", &result([100, 50, 1_000, 200], 2.0), None, Extra::default()).unwrap();
-        record(&db, "s1", &result([100, 50, 1_000, 200], 2.0), None, Extra::default()).unwrap();
-        record(&db, "s1", &result([130, 90, 1_900, 200], 2.75), None, Extra::default()).unwrap();
+        record(&db, "s1", &totals_result([100, 50, 1_000, 200], 2.0), &cold_facts(None)).unwrap();
+        record(&db, "s1", &totals_result([100, 50, 1_000, 200], 2.0), &cold_facts(None)).unwrap();
+        record(&db, "s1", &totals_result([130, 90, 1_900, 200], 2.75), &cold_facts(None)).unwrap();
         // Another chat's totals never subtract from this one's.
-        record(&db, "other", &result([9_000, 9_000, 9_000_000, 9_000], 90.0), None, Extra::default()).unwrap();
+        record(&db, "other", &totals_result([9_000, 9_000, 9_000_000, 9_000], 90.0), &cold_facts(None)).unwrap();
         let got: Vec<(f64, i64)> = turns(&db, 30).iter().map(|t| (t["usage"]["costUsd"].as_f64().unwrap(), t["usage"]["cacheReadTokens"].as_i64().unwrap())).collect();
         // Newest first: +0.75 and +900 read, then a turn that added nothing, then the first.
         assert!(close(got[0].0, 0.75) && got[0].1 == 900, "{got:?}");
@@ -618,5 +664,27 @@ mod tests {
         assert!(turns(&db, 0).is_empty());
         assert_eq!(turns(&db, 2).len(), 2);
         assert_eq!(turns(&db, -1).len(), 3);
+    }
+
+    /// `done.usage` is what the turn's cost notice shows: the turn's own part, while the row keeps the running totals.
+    #[test]
+    fn done_carries_the_turns_own_part_and_the_row_keeps_the_running_totals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        let usage = |main: [i64; 4], cost: f64, cold: Option<&str>| record(&db, "s1", &totals_result(main, cost), &cold_facts(cold)).unwrap().unwrap();
+        let first = usage([100, 50, 1_000, 200], 2.0, None);
+        let second = usage([130, 90, 1_900, 200], 2.75, None);
+        // A restarted CLI restored lower totals than it had reached, then the turn added its part to them.
+        let third = usage([120, 60, 1_500, 210], 2.25, Some("resume"));
+        let got = |u: &Value| (u["costUsd"].as_f64().unwrap(), u["inputTokens"].as_i64().unwrap(), u["outputTokens"].as_i64().unwrap(), u["cacheReadTokens"].as_i64().unwrap(), u["cacheWriteTokens"].as_i64().unwrap());
+        // The subagent's 10 input and 20 output tokens are in every total; only the first turn has them as its own.
+        assert_eq!(got(&first), (2.0, 110, 70, 1_000, 200));
+        assert_eq!(got(&second), (0.75, 30, 40, 900, 0));
+        assert_eq!(got(&third), (0.25, 20, 10, 500, 10));
+        assert!(close(second["cacheHitRate"].as_f64().unwrap(), 900.0 / 930.0));
+        assert_eq!(third["coldReason"], "resume");
+        // The stored rows are still the totals, so the next turn can be read against them.
+        let stored: f64 = db.query_row("SELECT cost_usd FROM turn_usage WHERE session_id='s1' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(close(stored, 2.25));
     }
 }
