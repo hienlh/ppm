@@ -66,16 +66,17 @@ function overlayOpen(doc: Document): boolean {
  * Escape in the capture phase, always come first.
  */
 export function useEscapeStopsTurn(root: RefObject<HTMLElement | null>, isStreaming: boolean, onStop: () => void): void {
-  const enabled = useSettingsStore((s) => s.escapeStopsTurn);
-  const live = useRef({ isStreaming, onStop, enabled });
-  live.current = { isStreaming, onStop, enabled };
+  const live = useRef({ isStreaming, onStop });
+  live.current = { isStreaming, onStop };
 
   useEffect(() => {
     const doc = root.current?.ownerDocument ?? document;
     const onKey = (e: KeyboardEvent) => {
       const el = root.current;
       if (!el || e.key !== "Escape") return;
-      const { isStreaming: streaming, onStop: stop, enabled: on } = live.current;
+      const { isStreaming: streaming, onStop: stop } = live.current;
+      // Read at the key press: the switch can change in another tab of Settings with no re-render here.
+      const on = useSettingsStore.getState().escapeStopsTurn;
       const go = escapeStopsTurnNow({
         key: e.key,
         defaultPrevented: e.defaultPrevented,

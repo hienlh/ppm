@@ -4,9 +4,11 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { act } from "react";
-import { installDom, uninstallDom, mount, click, type Mounted } from "./helpers/react-dom";
+import { installDom, installGlobal, uninstallDom, mount, click, type Mounted } from "./helpers/react-dom";
 
 installDom();
+// The bar searches again when the transcript changes.
+installGlobal("MutationObserver", (window as unknown as { MutationObserver: unknown }).MutationObserver);
 afterAll(() => uninstallDom());
 
 const lib = await import("../../src/web/lib/chat-find");
