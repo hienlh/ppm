@@ -434,6 +434,11 @@ fn security_review_gaps_sibling_copies_and_ppm131_cases_match_ts() {
     assert!(cats("PPM_HOME=$PPM_LIVE_HOME ppm config set ai.x y", &root, &root, &prod).contains(&"permissions"));
     assert!(cats("ppm config set ai.providers.claude.permission_mode bypassPermissions", &root, &root, &prod).contains(&"permissions"));
     assert!(cats(r#"sqlite3 ~/.ppm/ppm.db "update config set value=1""#, &root, &root, &prod).contains(&"permissions"));
+    // ppm-rs's own database (and its WAL), and named profiles of either.
+    for db in ["~/.ppm-rs/ppm-rs.db", "~/.ppm-rs/ppm-rs.db-wal", "$HOME/.ppm/ppm.work.db", "/home/u/.ppm-rs/ppm-rs.dev.db"] {
+        assert!(cats(&format!(r#"sqlite3 {db} "UPDATE overnight_settings SET settings='{{}}'""#), &root, &root, &prod).contains(&"permissions"), "{db}");
+    }
+    assert!(cats(r#"PPM_HOME=$(mktemp -d); sqlite3 "$PPM_HOME/ppm-rs.db" .tables"#, &root, &root, &prod).is_empty());
 
     let ps_scratch = scratch.replace('/', "\\");
     assert!(ps_cats(&format!(r#"$s="{ps_scratch}"; Remove-Item "$s\m7-rows.csv""#), &root, &root, &prod).is_empty());
