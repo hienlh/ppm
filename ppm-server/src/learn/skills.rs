@@ -123,7 +123,8 @@ pub(crate) struct Edit {
     pub after: String,
 }
 
-/// The edits as the ledger keeps them, for a byte-exact Undo.
+/// The edits as the ledger keeps them, for a byte-exact Undo. Each holds whole files (SKILL.md and the lessons file,
+/// at most 256 KB each, before and after), which is fine for a write this rare; `ledger::list` never sends them out.
 pub(crate) fn edits_json(edits: &[Edit]) -> serde_json::Value {
     serde_json::Value::Array(
         edits.iter().map(|e| serde_json::json!({"path": e.path.to_string_lossy(), "before": e.before, "after": e.after})).collect(),
@@ -200,7 +201,9 @@ pub(crate) fn plan_add(project: &Path, skill_md: &Path, line: &str) -> Result<Ve
     let after = if current.ends_with('\n') { format!("{current}{entry}") } else { format!("{current}\n{entry}") };
     let mut edits = vec![Edit { path: lessons, before, after }];
     if !points_at_lessons(&text) {
-        edits.push(Edit { path: md, before: Some(text.clone()), after: format!("{}{POINTER}", text.trim_end()) });
+        // Appended to the text as it is (its trailing blank lines kept), so taking the suffix off gives SKILL.md back
+        // byte for byte whichever lesson goes last.
+        edits.push(Edit { path: md, before: Some(text.clone()), after: format!("{text}{POINTER}") });
     }
     Ok(edits)
 }
@@ -378,6 +381,23 @@ mod tests {
         unsave(&project, &md, None, "Tag the release first.", &[]).unwrap();
         assert!(!lessons_path(&md).exists() && !md.parent().unwrap().join("references").exists());
         assert!(!points_at_lessons(&std::fs::read_to_string(&md).unwrap()));
+    }
+
+    /// Two lessons, the first one pointing SKILL.md at them: undone in the order they were saved, the last Undo still
+    /// gives SKILL.md back byte for byte, its trailing spaces and blank lines too.
+    #[test]
+    fn undo_of_two_additions_in_order_gives_skill_md_back_byte_for_byte() {
+        let (_tmp, project, md) = project();
+        let original = "---\nname: deploy\ndescription: Ship\n---\n# Deploy\nRun make ship.  \n\n\n";
+        std::fs::write(&md, original).unwrap();
+        let a = save(&project, &md, None, "Lesson A.").unwrap();
+        let b = save(&project, &md, None, "Lesson B.").unwrap();
+        assert!(b.iter().all(|e| e.path.file_name() != md.file_name()), "only A points SKILL.md at the lessons");
+        unsave(&project, &md, None, "Lesson A.", &a).unwrap();
+        assert!(points_at_lessons(&std::fs::read_to_string(&md).unwrap()), "B still there");
+        unsave(&project, &md, None, "Lesson B.", &b).unwrap();
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), original);
+        assert!(!md.parent().unwrap().join("references").exists());
     }
 
     /// Undo of the only lesson added to a skill leaves SKILL.md and its folder exactly as the save found them.
