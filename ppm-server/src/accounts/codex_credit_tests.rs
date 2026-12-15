@@ -24,6 +24,7 @@ fn hold_persists_until_reset_and_one_card_survives_repeated_refusals_and_dismiss
     let db=server._db_anchor.lock().unwrap(); account(&db,"work","business");
     let usage=crate::chat::codex_usage::quota(&fixture("success"));
     let now=1797325800;
+    db.execute("INSERT INTO projects(name,path,sort_order) VALUES('Fixture Project','/fixture/notice-project',0)",[]).unwrap();
     db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('fixture-chat','Fixture Project','fixture','now')",[]).unwrap();
     let card=record(&db,"work","fixture-chat","Workspace credits depleted",&usage,now).unwrap().unwrap();
     assert_eq!(card["projectName"],"Fixture Project");
