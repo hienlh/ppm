@@ -158,8 +158,8 @@ export function PinnedRail({ className }: { className?: string }) {
     return () => ro.disconnect();
   }, []);
 
-  const { rail, more } = splitRail(items, railPlacements);
   const keep = new Set<string>(sidebarCollapsed ? [] : [sidebarActiveTab]);
+  const { rail, more } = splitRail(items, railPlacements, keep);
   const { shown, overflow } = height > 0 ? fitRail(rail, { height, keep, sizes: RAIL_SIZES }) : { shown: rail, overflow: [] };
   const inMore = [...overflow, ...more];
   const panels = shown.filter((i) => i.group === "panel");

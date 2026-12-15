@@ -420,7 +420,11 @@ pub async fn prefs(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
                         seen.push(id.clone());
                     }
                 }
-                seen.truncate(50);
+                // Over the cap, the oldest go: a tag added by a later build must still be markable.
+                if seen.len() > 50 {
+                    let extra = seen.len() - 50;
+                    seen.drain(..extra);
+                }
                 current["seenFeatureBadges"] = Value::Array(seen);
             } else {
                 current[k] = val;
@@ -811,6 +815,20 @@ mod ui_prefs_tests {
         // A placement moved back to its default is dropped from the map, so the new map replaces the old.
         assert_eq!(answer["data"]["railPlacements"], json!({"journal": "rail"}));
         assert_eq!(answer["data"]["railClassic"], true);
+    }
+
+    /// p164 review n1: past 50 tags the newest are kept, so a new one can still be marked seen.
+    #[tokio::test]
+    async fn seen_feature_badges_keep_the_newest_fifty() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let old: Vec<String> = (0..50).map(|i| format!("old{i}")).collect();
+        put(&server, json!({ "seenFeatureBadges": old })).await;
+        let answer = put(&server, json!({"seenFeatureBadges": ["fresh"]})).await;
+        let seen = answer["data"]["seenFeatureBadges"].as_array().unwrap().clone();
+        assert_eq!(seen.len(), 50);
+        assert_eq!(seen.last().unwrap(), "fresh");
+        assert_eq!(seen.first().unwrap(), "old1", "the oldest one is the one dropped");
     }
 
     #[test]

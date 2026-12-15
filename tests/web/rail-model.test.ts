@@ -56,6 +56,17 @@ describe("moving items", () => {
     expect(ids(more)).not.toContain("w:logs");
   });
 
+  it("the open section stays on the rail while open, even hidden or moved to More (review n2)", () => {
+    const placements = { search: "hidden" as const, journal: "more" as const };
+    const open = splitRail(ALL, placements, new Set(["search"]));
+    expect(ids(open.rail)).toContain("search");
+    expect(ids(open.hidden)).not.toContain("search");
+    expect(ids(open.rail).indexOf("search")).toBe(ids(open.rail).indexOf("explorer") + 1);
+    expect(ids(splitRail(ALL, placements, new Set(["journal"])).rail)).toContain("journal");
+    // Closed, it goes where the user put it.
+    expect(ids(splitRail(ALL, placements, new Set()).hidden)).toContain("search");
+  });
+
   it("does not change the map it was given", () => {
     const before = { journal: "rail" as const };
     withPlacement(before, "teams", "rail");
