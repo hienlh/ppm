@@ -5,7 +5,7 @@
  * compact-row setting says.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { createRef } from "react";
+import { createRef, type ReactNode } from "react";
 import { installDom, uninstallDom, mount, click, type Mounted } from "./helpers/react-dom";
 
 installDom();
@@ -15,6 +15,7 @@ const { tokenizeShell } = await import("../../src/web/lib/shell-highlight");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
 const { useSettingsStore } = await import("../../src/web/stores/settings-store");
 const { useTabStore } = await import("../../src/web/stores/tab-store");
+const { ShellBackgroundContext } = await import("../../src/web/components/chat/bash-block");
 
 describe("tokenizeShell", () => {
   const kinds = (src: string, kind: string) => tokenizeShell(src).filter((t) => t.kind === kind).map((t) => t.text);
@@ -47,14 +48,13 @@ describe("tokenizeShell", () => {
 
 const LONG = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n");
 const bash = (input: Record<string, unknown>) => ({ type: "tool_use", tool: "Bash", toolUseId: "b1", input }) as never;
+const block = () => document.querySelector("[data-bash-block]")!;
 const answer = (output: string, extra: Record<string, unknown> = {}) => ({ type: "tool_result", toolUseId: "b1", output, ...extra }) as never;
 
 describe("<ToolCard> for Bash", () => {
   let view: Mounted | null = null;
   beforeEach(() => useSettingsStore.setState({ compactToolRows: true }));
   afterEach(async () => { await view?.unmount(); view = null; });
-
-  const block = () => document.querySelector("[data-bash-block]")!;
 
   it("draws the command after a prompt, the programs in bold, and the output under it", async () => {
     view = await mount(<ToolCard tool={bash({ command: "git status --short | head -3", description: "Show changed files" })} result={answer("M a.ts\nM b.ts")} completed />);
@@ -111,5 +111,36 @@ describe("<ToolCard> for Bash", () => {
     useSettingsStore.setState({ compactToolRows: false });
     view = await mount(<ToolCard tool={bash({ command: "ls" })} result={answer("a")} completed />);
     expect(block()).not.toBeNull();
+  });
+});
+
+describe("Run in background", () => {
+  let view: Mounted | null = null;
+  afterEach(async () => { await view?.unmount(); view = null; });
+  const link = () => document.querySelector<HTMLButtonElement>("[data-bash-background]");
+  const inChat = (move: ((id: string) => void) | null, card: ReactNode) =>
+    <ShellBackgroundContext.Provider value={move}>{card}</ShellBackgroundContext.Provider>;
+
+  it("shows while the command runs in a chat that can move it, and asks for that call", async () => {
+    const asked: string[] = [];
+    view = await mount(inChat((id) => asked.push(id), <ToolCard tool={bash({ command: "make test" })} />));
+    expect(link()!.textContent).toBe("Run in background");
+    await click(link()!);
+    expect(asked).toEqual(["b1"]);
+    expect(link()!.textContent).toBe("Moving to background…");
+    expect(link()!.disabled).toBe(true);
+  });
+
+  it("is absent once the command answered, when it already runs in the background, or where nothing can move it", async () => {
+    const move = () => {};
+    view = await mount(inChat(move, <ToolCard tool={bash({ command: "make test" })} result={answer("ok")} completed />));
+    expect(link()).toBeNull();
+    await view.rerender(inChat(move, <ToolCard tool={bash({ command: "make test" })} completed />));
+    expect(link()).toBeNull();
+    await view.rerender(inChat(move, <ToolCard tool={bash({ command: "npm run dev", run_in_background: true })} />));
+    expect(link()).toBeNull();
+    expect(block().textContent).toContain("in background");
+    await view.rerender(inChat(null, <ToolCard tool={bash({ command: "make test" })} />));
+    expect(link()).toBeNull();
   });
 });

@@ -4,10 +4,11 @@
  * rule, its output. Long output folds to its first lines with "N more lines" and "Open in editor".
  * Settings → General → Chat → "Bash look" brings back the compact row or the bordered card.
  *
- * No "Run in background" button: the Claude SDK can move a running command to the background
- * (`Query.backgroundTasks(toolUseId)`), but PPM's chat socket has no message that asks it to yet.
+ * "Run in background" shows while the command runs in a chat that can move it (a Claude chat: its live CLI
+ * answers `background_tool` with `Query.backgroundTasks(toolUseId)`); the chat provides the action through
+ * `ShellBackgroundContext`, and anywhere it does not (another provider, an agent's window) the link is absent.
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-is-mobile";
@@ -15,6 +16,12 @@ import { useChatViewMode } from "@/stores/chat-view-mode-store";
 import { TERMINAL_PREVIEW_LINES, moreLinesLabel, previewLines, tailLines } from "@/lib/tool-row";
 import { tokenizeShell, type ShellTokenKind } from "@/lib/shell-highlight";
 import { openOutputInTab, type ToolRowStatus } from "./tool-row";
+
+/** Moves a running shell call to the background, by its tool_use id; null where nothing can. */
+export const ShellBackgroundContext = createContext<((toolUseId: string) => void) | null>(null);
+
+/** How long "Moving…" waits for the CLI's answer before the link comes back. */
+const MOVE_WAIT_MS = 10_000;
 
 const DOT: Record<ToolRowStatus, string> = {
   running: "bg-warning motion-safe:animate-pulse",
@@ -63,6 +70,14 @@ export function BashBlock({ toolName, command, description, background, output, 
   const verbose = useChatViewMode((s) => s.mode === "verbose");
   const phone = useIsMobile();
   const [open, setOpen] = useState(verbose);
+  const moveToBackground = useContext(ShellBackgroundContext);
+  const [moving, setMoving] = useState(false);
+  useEffect(() => {
+    if (!moving) return;
+    const t = setTimeout(() => setMoving(false), MOVE_WAIT_MS);
+    return () => clearTimeout(t);
+  }, [moving]);
+  const canMove = status === "running" && !background && !!toolUseId && !!moveToBackground;
   const firstMode = useRef(true);
   useEffect(() => {
     if (firstMode.current) { firstMode.current = false; return; }
@@ -94,6 +109,17 @@ export function BashBlock({ toolName, command, description, background, output, 
         {description && <span className="min-w-0 truncate text-[11px] text-text-3">{description}</span>}
         <span className="flex-1" />
         {background && <span className="shrink-0 text-[10px] text-text-3">in background</span>}
+        {canMove && (
+          <button
+            type="button"
+            disabled={moving}
+            onClick={() => { setMoving(true); moveToBackground!(toolUseId!); }}
+            className="h-6 shrink-0 text-[11px] text-primary hover:underline disabled:text-text-3 disabled:no-underline max-md:h-[22px]"
+            data-bash-background=""
+          >
+            {moving ? "Moving to background…" : "Run in background"}
+          </button>
+        )}
         {exitCode != null && exitCode !== 0 && (
           <span className="shrink-0 font-mono text-[10px] text-error">exit {exitCode}</span>
         )}

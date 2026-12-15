@@ -4574,6 +4574,16 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             });
                             continue;
                         }
+                        Some("background_tool")=>{
+                            // ppm-rs only (ppm/152): the tab's "Run in background" on a running Bash call. The live CLI
+                            // moves that call (`backgroundTasks(toolUseId)`); only the asking tab hears whether it did.
+                            let Some(tool_use_id)=super::background_tool::tool_use_id(&v) else {continue};
+                            let controller=h.preview.lock().unwrap().claude_control.clone();
+                            let reply=super::background_tool::run(controller,&session,&tool_use_id).await;
+                            log_info!("chat", "session={session} background_tool toolUseId={tool_use_id} backgrounded={}",reply["backgrounded"]);
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            continue;
+                        }
                         Some("set_thinking")=>{
                             // TS `set_thinking`: on = adaptive, off = 0, kept for the chat and winning over the provider's
                             // setting. A Claude CLI kept between turns ends at once (TS `abortQuery(…, "set_thinking")`).
