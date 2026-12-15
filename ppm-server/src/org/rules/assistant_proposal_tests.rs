@@ -34,6 +34,9 @@ async fn assistant_proposals_always_wait_and_user_decisions_are_reversible() {
                 if action == "approve" {
                     assert_eq!(logs.len(), 1);
                     let change_id = logs[0]["id"].as_i64().unwrap();
+                    c.execute("UPDATE org_rules SET pending_hash='another-proposal' WHERE scope_kind=? AND scope_id=?", params![kind,id]).unwrap();
+                    assert!(crate::assistant::settings_tools::plan_undo(&c, &json!({"changeId":change_id})).is_err());
+                    c.execute("UPDATE org_rules SET pending_hash=NULL WHERE scope_kind=? AND scope_id=?", params![kind,id]).unwrap();
                     let plan = crate::assistant::settings_tools::plan_undo(&c, &json!({"changeId":change_id})).unwrap();
                     assert!(plan.always_ask.is_some(), "Full mode cannot skip approval for undo");
                     let result = assistant_log::undo(&s, change_id, crate::assistant::settings_apply::UndoOpts {
@@ -64,6 +67,8 @@ async fn assistant_global_is_read_only_and_stale_approval_fails_closed() {
     let get = crate::assistant::settings_tools::get(&c, &json!({"keys":["manager_rules.global"]})).unwrap();
     assert_eq!(get["settings"][0]["value"], "- User edited");
     assert_eq!(get["settings"][0]["readOnly"], true);
+    assert!(crate::assistant::settings_tools::plan_set(&c, &json!({"changes":[{"key":"manager_rules.global","value":"- Bypass"}]})).is_err());
+    assert_eq!(propose::read_stored(&c, "global", "*").unwrap().unwrap().accepted.as_deref(), Some("- User edited"));
     assert!(!matches!(crate::assistant::settings_entries::lookup(&c, "manager_rules.global"), crate::assistant::settings_catalog::Lookup::Setting(_)));
     assert!(propose::propose(&s, caller(true), json!({"scope":"project","project":"missing","text":"x","reason":"Test"})).await.is_err());
 }
