@@ -261,10 +261,15 @@ else, in this order:
    `$'…'` and `$"…"`, brace expansion (`{a,b}`, `{a..z}`), a control character or unusual space anywhere in the
    command, and the literal `$(cat <<'EOF' …)` anywhere but as a `git … -m`/`--message` value. A here-doc ends only
    at a line that is exactly its delimiter (`<<-` strips tabs only), as in bash, and a comment's quote opens nothing.
-   Review H1 round 3, **reading**: no tool and no shell word may reach PPM's own folder (where its token is) or a
-   credential store under the home folder (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gh`, `~/.git-credentials`,
-   `~/.netrc`, keyrings, `~/.claude/.credentials.json`, `~/.codex/auth.json`, every PPM folder…); Read, Grep, Glob,
-   LS and NotebookRead are checked by path, Glob by its pattern's literal prefix too. `/proc` is closed except
+   Review H1 round 3 and M1 round 4, **reading**: Read, Grep, Glob, LS and NotebookRead may reach only what a
+   command may name: the worktree, system folders and named build caches (no longer all of `~/.cache`, where
+   browsers and Playwright keep profiles), and below `/tmp` but not `/tmp` itself. Neither they nor a shell word may
+   reach PPM's own folder (where its token is), a credential store under the home folder (`~/.ssh`, `~/.gnupg`,
+   `~/.aws`, `~/.config/gh`, `~/.git-credentials`, `~/.netrc`, `~/.npmrc`, `~/.cargo/credentials.toml`,
+   `~/.gradle/gradle.properties`, `~/.claude.json`, `~/.claude/settings.json`, keyrings, every PPM folder…) or a
+   browser profile, wherever it is (`Local Storage`, `IndexedDB`, `playwright_*`): PPM's web app keeps its token in
+   localStorage, which browsers write to disk as text. Paths are checked as given, Glob's pattern by its literal
+   prefix. `/proc` is closed except
    `cpuinfo`, `meminfo`, `loadavg`, `version`, `stat` and `uptime`, since another process's `environ` and `cmdline`
    hold its secrets. The night's own worktree, which lives in PPM's folder, stays open.
 4. **The dangerous list** (§5.4): refused and queued for the morning.
@@ -284,11 +289,19 @@ does its work out of sight, goes through. Known misses:
   tokens, not the files.
 
 - an interpreter's own code (`python3 -c`, `node -e`, `perl -e`) that opens a path it builds;
-- **settings outside a card**: a night's chat can no longer read PPM's token (the read fence above) and a press
-  needs a live tab, so a `curl` cannot press a card. Still open: a program that already holds the token and keeps a
+- **known limits, by design (best effort, no sandbox):** reading files through an interpreter or a script, which the
+  hook never reads; and reading a folder the fence does not know holds a secret (a credential file or a copy of
+  PPM's token somewhere not on its lists). These are not chased further;
+- **settings outside a card**: a press needs a live tab, and the read fence keeps a night's chat from the places the
+  token is known to be (PPM's folder, browser profiles); but a copy elsewhere, or one a script finds, still lets a
+  program open a `/ws/global` socket and press. Still open: a program that already holds the token and keeps a
   `/ws/global` socket open as a tab would, and any process that can write `~/.ppm-rs/ppm-rs.db`
   (`python3 -c 'import sqlite3…'`): an interpreter's code is not read by the hook, so it can reach the token and the
   database by paths it builds. Both are shared by every PPM setting; only the sandbox closes them.
+
+- **the evening card's own window**: an earlier `answerBy` or a later `cardAt` leaves less time to answer the card
+  but is not treated as loosening (review n2): with no answer the night does not run at *Off*, so a shorter window
+  only makes a night less likely.
 
 **The fence is text-based.** It reads each call's words; below *No limits* it stops an agent's common mistakes,
 not a determined bypass through a script or an interpreter. Settings → Overnight says so under the dangerous list,
