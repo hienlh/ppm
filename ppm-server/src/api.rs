@@ -234,7 +234,17 @@ fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
         | "remoteDesktopStatsVisible"
         | "remoteDesktopWarningDismissed"
         | "keepScreenAwake"
+        | "railClassic"
         | "jiraEnabled" => v.is_boolean(),
+        // Where the user moved rail items (`src/web/lib/rail/rail-model.ts`): item id → place.
+        "railPlacements" => v.as_object().is_some_and(|m| {
+            m.len() <= 200
+                && m.iter().all(|(id, at)| {
+                    !id.is_empty()
+                        && id.encode_utf16().count() <= 200
+                        && matches!(at.as_str(), Some("rail" | "more" | "hidden"))
+                })
+        }),
         // BETA/NEW tags already opened (`src/web/lib/feature-badges.ts`). Ids are not checked
         // against a list: the web build owns them and drops ids it does not know on read.
         "seenFeatureBadges" => v.as_array().is_some_and(|a| {
@@ -712,6 +722,79 @@ mod repos_tests {
 }
 
 // Until a manager is assigned or Tasks explicitly enabled, project task lists stay disabled.
+
+#[cfg(test)]
+mod ui_prefs_tests {
+    use super::*;
+
+    async fn put(server: &Server, body: Value) -> Value {
+        let Json(answer) = prefs(State(server.clone()), axum::body::Bytes::from(body.to_string())).await.expect("PUT ui-prefs");
+        answer
+    }
+
+    /// TS ded6733d1 (`mergeRecentOpen`): each device sends the whole `recentOpen` map it read when it loaded,
+    /// so a stale map must not erase what another device opened since. The newest time per project is kept.
+    #[tokio::test]
+    async fn recent_open_keeps_every_devices_newest_open_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        put(&server, json!({"recentOpen": {"ppm": 200, "nesku": 300, "velox": 100}})).await;
+        let answer = put(&server, json!({"recentOpen": {"ppm": 150, "velox": 400, "nxsys-workspace": 250}})).await;
+        let want = json!({"ppm": 200, "nesku": 300, "velox": 400, "nxsys-workspace": 250});
+        assert_eq!(answer["data"]["recentOpen"], want);
+        let Json(stored) = setting(State(server.clone()), Path("ui-prefs".into())).await.expect("GET ui-prefs");
+        assert_eq!(stored["data"]["recentOpen"], want, "the stored map, read back");
+        // Another preference written alone leaves the merged map as it was.
+        let answer = put(&server, json!({"projectSortMode": "recent"})).await;
+        assert_eq!(answer["data"]["recentOpen"], want);
+    }
+
+    /// p164: a seen BETA/NEW tag is never unseen by a device that sends an older list.
+    #[tokio::test]
+    async fn seen_feature_badges_only_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        put(&server, json!({"seenFeatureBadges": ["assistant", "web-browser"]})).await;
+        let answer = put(&server, json!({"seenFeatureBadges": ["assistant", "android"]})).await;
+        assert_eq!(answer["data"]["seenFeatureBadges"], json!(["assistant", "web-browser", "android"]));
+    }
+
+    #[test]
+    fn rail_prefs_validation() {
+        assert_eq!(valid_ui_pref("railClassic", &json!(true)), Some(true));
+        assert_eq!(valid_ui_pref("railClassic", &json!("yes")), Some(false));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({})), Some(true));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({"journal": "rail", "w:logs": "hidden", "git": "more"})), Some(true));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({"journal": "pinned"})), Some(false));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({"": "rail"})), Some(false));
+        assert_eq!(valid_ui_pref("railPlacements", &json!(["journal"])), Some(false));
+        let many: serde_json::Map<String, Value> = (0..201).map(|i| (format!("ext:v{i}"), json!("more"))).collect();
+        assert_eq!(valid_ui_pref("railPlacements", &Value::Object(many)), Some(false));
+    }
+
+    #[tokio::test]
+    async fn rail_placements_are_stored_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        put(&server, json!({"railPlacements": {"journal": "rail", "w:logs": "hidden"}})).await;
+        let answer = put(&server, json!({"railPlacements": {"journal": "rail"}, "railClassic": true})).await;
+        // A placement moved back to its default is dropped from the map, so the new map replaces the old.
+        assert_eq!(answer["data"]["railPlacements"], json!({"journal": "rail"}));
+        assert_eq!(answer["data"]["railClassic"], true);
+    }
+
+    #[test]
+    fn seen_feature_badges_validation() {
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!(["assistant"])), Some(true));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!([])), Some(true));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!("assistant")), Some(false));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!([1])), Some(false));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!([""])), Some(false));
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!(["x".repeat(65)])), Some(false));
+        let many: Vec<String> = (0..51).map(|i| format!("f{i}")).collect();
+        assert_eq!(valid_ui_pref("seenFeatureBadges", &json!(many)), Some(false));
+    }
+}
 
 #[cfg(test)]
 mod token_tests {
