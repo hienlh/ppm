@@ -306,6 +306,23 @@ async fn write_saved(
             .await?;
             "Saved to the skill"
         }
+        // PPM's auto-save (phase D4) writes an agent's own layer at once: no other chat reads it. Every other rules
+        // line, the auto-save's too, is held for its card.
+        Place::Rules { kind: "self", layer } if by == "auto" => {
+            learned::add_own_line(s, layer, &lesson.lesson).await.map_err(|m| refuse(StatusCode::CONFLICT, m))?;
+            let (text, id2, layer) = (lesson.lesson.clone(), id.clone(), layer.clone());
+            api::db(s.clone(), move |db| {
+                items::transition(db, &id2, &["proposed"], "adopted", now_ms(), &[
+                    ("target", json!("agent_rules")), ("target_ref", json!(format!("self:{layer}"))), ("base_revision", Value::Null), ("lesson", json!(text)),
+                ])?;
+                let project = project_of(db, &id2)?;
+                items::note_answer(db, &project, true)?;
+                super::ledger::record(db, &id2, &project, "agent_rules", &by, "saved", Value::Null, json!({"layer": format!("self:{layer}"), "line": text}))?;
+                Ok(())
+            })
+            .await?;
+            "Saved to this agent's rules"
+        }
         Place::Rules { kind, layer } => {
             let (kind, place) = (*kind, layer.clone());
             let hash = learned::hold_line_replacing(s, kind, &place, &lesson.lesson, replacing).await.map_err(|m| refuse(StatusCode::CONFLICT, m))?;

@@ -7,6 +7,7 @@
 //! | `daily_usd` | 0.50 | — |
 //! | `model` | `claude-haiku-5-5` | — |
 //! | `effects` | follows `reflector` until set | no |
+//! | `auto_save` (save a sure, add-only lesson to a private place without a card, Undo in the ledger) | off | no |
 //! | `daily_card` (one "Lessons today" card a day instead of a card per lesson) | on | no |
 //! | `archive_offers` (offer lessons unused 30 days for archive) | on | no |
 //! | `auto_archive` (archive them without asking, Undo in the ledger) | off | no |
@@ -28,6 +29,7 @@ pub(crate) struct Settings {
     pub model: String,
     pub effects: bool,
     pub daily_card: bool,
+    pub auto_save: bool,
     pub archive_offers: bool,
     pub auto_archive: bool,
 }
@@ -46,6 +48,7 @@ fn from_row(row: &Value) -> Settings {
         model: row["model"].as_str().filter(|m| valid_model(m)).unwrap_or(crate::suggestions::settings::DEFAULT_SUGGESTION_MODEL).to_owned(),
         effects: row["effects"].as_bool().unwrap_or(reflector),
         daily_card: row["daily_card"] != false,
+        auto_save: row["auto_save"] == true,
         archive_offers: row["archive_offers"] != false,
         auto_archive: row["auto_archive"] == true,
     }
@@ -54,7 +57,7 @@ fn from_row(row: &Value) -> Settings {
 impl Settings {
     pub(crate) fn to_json(&self) -> Value {
         json!({"scorecard": self.scorecard, "reflector": self.reflector, "daily_usd": self.daily_usd,
-               "model": self.model, "effects": self.effects, "daily_card": self.daily_card, "archive_offers": self.archive_offers, "auto_archive": self.auto_archive})
+               "model": self.model, "effects": self.effects, "daily_card": self.daily_card, "auto_save": self.auto_save, "archive_offers": self.archive_offers, "auto_archive": self.auto_archive})
     }
 }
 
@@ -67,7 +70,7 @@ pub(crate) fn patch(stored: &mut Map<String, Value>, body: &Value) -> Result<(),
     let Some(map) = body.as_object() else { return Err("expected an object".into()) };
     for (key, value) in map {
         match key.as_str() {
-            "scorecard" | "reflector" | "effects" | "daily_card" | "archive_offers" | "auto_archive" => {
+            "scorecard" | "reflector" | "effects" | "daily_card" | "auto_save" | "archive_offers" | "auto_archive" => {
                 if !value.is_boolean() {
                     return Err(format!("{key} must be true or false"));
                 }
@@ -100,7 +103,7 @@ mod tests {
         let s = from_row(&json!({}));
         assert_eq!(s, Settings {
             scorecard: true, reflector: false, daily_usd: 0.5, model: "claude-haiku-5-5".into(), effects: false,
-            daily_card: true, archive_offers: true, auto_archive: false,
+            daily_card: true, auto_save: false, archive_offers: true, auto_archive: false,
         });
         assert!(from_row(&json!({"reflector": true})).effects, "effects follow the reflector until set");
         assert!(!from_row(&json!({"reflector": true, "effects": false})).effects);

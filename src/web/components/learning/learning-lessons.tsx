@@ -229,6 +229,13 @@ export function LearningSettings({ view, load }: { view: LearnItemsView; load: (
       </label>
       <label className="flex items-center justify-between gap-3">
         <span>
+          <span className="block text-[13px] text-text-primary">Save sure lessons without asking</span>
+          Only a new lesson with high confidence, after you corrected a run or a spec check judged it, kept in memory, an agent's own rules or a skill's lessons file — never rules other chats read. Each shows on the day's card with Undo.
+        </span>
+        <Switch checked={view.settings.auto_save === true} onCheckedChange={(on) => void put({ auto_save: on })} aria-label="Save sure lessons without asking" data-testid="learning-auto-save-switch" />
+      </label>
+      <label className="flex items-center justify-between gap-3">
+        <span>
           <span className="block text-[13px] text-text-primary">Offer unused lessons for archive</span>
           A memory or skill lesson no run used for 30 days is listed on Learned with Archive. No tokens.
         </span>

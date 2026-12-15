@@ -3,6 +3,7 @@
 //! chat's last turn when it was not clean and in the Learning window. ppm-rs only; design in
 //! `plans/261215-ppm154-self-improving-agents-design.md`, user docs in `docs/learning.md`.
 pub(crate) mod adopt;
+pub(crate) mod auto_save;
 pub(crate) mod cards;
 pub(crate) mod daily;
 pub(crate) mod effects;
