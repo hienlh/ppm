@@ -695,7 +695,8 @@ async fn drive(s: &Server, n: &Night, settings: &Settings, now: i64) -> Result<(
 
 async fn save_checkpoint(s: &Server, n: &Night, item: &mut Item, dir: &std::path::Path) {
     let (d, msg) = (dir.to_owned(), format!("overnight: {} (turn {})", item.slug, item.runs));
-    let saved = tokio::task::spawn_blocking(move || worktree::checkpoint(&d, &msg)).await.unwrap_or(Checkpoint::Failed("the checkpoint did not run".into()));
+    let branch = item.branch.clone().unwrap_or_default();
+    let saved = tokio::task::spawn_blocking(move || worktree::checkpoint(&d, &branch, &msg)).await.unwrap_or(Checkpoint::Failed("the checkpoint did not run".into()));
     match saved {
         Checkpoint::Saved { sha, left_out } => {
             if !left_out.is_empty() {

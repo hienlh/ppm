@@ -265,6 +265,10 @@ the brake. The stops:
 
 Codex's daily guard (`codex_daily_guard.rs`) still applies: overnight never raises Codex's daily cap.
 
+**First release: Claude only.** `overnight.providers` accepts `claude` alone (review, 2026-12-15): the fence of
+§5.5 is Claude's PreToolUse hook, and Codex and Antigravity have no hook PPM can refuse a call from yet. Step 2 of
+the failover waits for one.
+
 ## 7. Resources and the host
 
 - Children are ordinary chats: memory guard, `heavy_gate` (one heavy job at a time, machine-wide), per-chat
@@ -360,7 +364,7 @@ binary opening a database at 9 takes the fast path and ignores the overnight tab
 - `overnight_events(night_id, at, item_id, kind, account_id, detail)` — the timeline (start, run, limit,
   hand-off, checkpoint, stop); runs also land in ppm/154 `run_outcomes` with origin `overnight`.
 - Settings `overnight.*` per project: `enabled` (off), `plan_at` 21:30, `card_at` 22:00, `answer_by` 00:30,
-  `start_at` 23:30, `wake_at` 07:30, `max_items` 3, `max_children` 2, `providers` [claude, codex, antigravity],
+  `start_at` 23:30, `wake_at` 07:30, `max_items` 3, `max_children` 2, `providers` [claude] (Codex and Antigravity once they have a hook, §6),
   `weekly_cap` 25, `morning_reserve` 20, `five_hour_stop` 90, `autonomy` off, `dangerous` (categories on/off + extra commands/paths, §5.4).
 - Routes `/api/overnight/{status,nights,nights/:id,plan,plan/decision,items/:id/{merge,discard,continue}}`.
 - Tools: `overnight_propose` (manager only), `overnight_status` (manager + Assistant). Both get cards per the
