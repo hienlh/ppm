@@ -17,7 +17,11 @@ const servers=[
 const RUST_ONLY_INTROS=["next-step-box-2026-12","next-step-fallback-2026-12","next-message-suggestions-2026-12","open-for-user-2026-12",
   "learning-2026-12","learning-daily-card-2026-12","learning-auto-save-2026-12","learning-unused-archive-2026-12",
   "find-references-2026-12"];
+// Voice replies' intro text is ppm-rs's own (ppm/156: the browser voice reads with nothing to install, which the TS
+// text, "Once the voice engine is installed…", no longer says): its body is left out, everything else is compared.
+const OWN_TEXT_INTROS=["voice-replies-2026-12"];
 const norm=value=>JSON.parse(JSON.stringify(value,(key,v)=>key==="providers"&&Array.isArray(v)?"<providers>"
+    :OWN_TEXT_INTROS.includes(v?.id)&&typeof v.body==="string"?{...v,body:"<ppm-rs text>"}
     :RUST_ONLY_INTROS.includes(key)?undefined
     :Array.isArray(v)?v.filter(x=>!RUST_ONLY_INTROS.includes(x)&&!RUST_ONLY_INTROS.includes(x?.id)):v)
   .replace(/"(at|undoneAt)":\d+/g,'"$1":"T"')
