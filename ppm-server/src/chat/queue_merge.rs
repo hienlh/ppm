@@ -42,6 +42,7 @@ fn turn_picks(msg: &Value) -> [&Value; 4] {
 /// must stay the whole message for the provider to run it.
 fn joinable(msg: &Value) -> bool {
     msg["_fromUserSocket"] == true
+        && !msg["mediaPaths"].as_array().is_some_and(|paths| !paths.is_empty())
         && !msg["_extension"].is_string()
         && MessagePriority::of_message(msg) != Some(MessagePriority::Later)
         && !msg["content"].as_str().unwrap_or("").trim_start().starts_with('/')
@@ -108,6 +109,7 @@ pub(crate) fn merge(entries: &[Value], own_project: &str) -> Value {
     out["content"] = json!(content);
     out["images"] = concat("images");
     out["imagePaths"] = concat("imagePaths");
+    out["mediaPaths"] = concat("mediaPaths");
     out["replyTo"] = entries.iter().map(|m| &m["replyTo"]).find(|r| !r.is_null()).cloned().unwrap_or(Value::Null);
     out["turnRefs"] = if refs.is_empty() { Value::Null } else { crate::tab_tools::turn_refs_json(&refs) };
     // Every message's client id, so each sender's receipt, unread mark and turn binding still finds it.

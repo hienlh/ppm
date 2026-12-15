@@ -1418,6 +1418,9 @@ fn user_message_payload(msg: &Value) -> Value {
     if msg["imagePaths"].as_array().is_some_and(|p| !p.is_empty()) {
         payload["imagePaths"] = msg["imagePaths"].clone();
     }
+    if msg["mediaPaths"].as_array().is_some_and(|p| !p.is_empty()) {
+        payload["mediaPaths"] = msg["mediaPaths"].clone();
+    }
     for key in ["permissionMode", "model", "effort"] {
         if msg[key].as_str().is_some_and(|v| !v.is_empty()) {
             payload[key] = msg[key].clone();

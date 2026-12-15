@@ -252,6 +252,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     permissionMode?: string;
     images?: Array<{ data: string; mediaType: string }>;
     imagePaths?: string[];
+    mediaPaths?: string[];
     replyTo?: ReplyReference | null;
     turnRefs?: TurnReference[] | null;
     taskRefs?: string[] | null;
@@ -1005,10 +1006,10 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   // Flush pending message once WS connects (replaces unreliable setTimeout)
   useEffect(() => {
     if (isConnected && pendingSendRef.current) {
-      const { content, draftId, permissionMode: pm, images: pendingImages, imagePaths: pendingPaths, replyTo: pendingReply, turnRefs: pendingRefs, taskRefs: pendingTasks } = pendingSendRef.current;
+      const { content, draftId, permissionMode: pm, images: pendingImages, imagePaths: pendingPaths, mediaPaths: pendingMedia, replyTo: pendingReply, turnRefs: pendingRefs, taskRefs: pendingTasks } = pendingSendRef.current;
       pendingSendRef.current = null;
       if (pendingSendTimerRef.current) { clearTimeout(pendingSendTimerRef.current); pendingSendTimerRef.current = null; }
-      sendMessage(content, { permissionMode: pm, replyTo: pendingReply ?? undefined, ...(pendingRefs?.length && { turnRefs: pendingRefs }), ...(pendingTasks?.length && { taskRefs: pendingTasks }), ...(pendingImages?.length && { images: pendingImages }), ...(pendingPaths?.length && { imagePaths: pendingPaths }) });
+      sendMessage(content, { permissionMode: pm, replyTo: pendingReply ?? undefined, ...(pendingRefs?.length && { turnRefs: pendingRefs }), ...(pendingTasks?.length && { taskRefs: pendingTasks }), ...(pendingImages?.length && { images: pendingImages }), ...(pendingPaths?.length && { imagePaths: pendingPaths }), ...(pendingMedia?.length && { mediaPaths: pendingMedia }) });
       firstSendLocked.current = false;
       firstSendContent.current = null;
       setFirstSendPreview(null);
@@ -1252,6 +1253,11 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
       const images = selectInlineImages(attachments);
       const fullContent = buildMessageWithAttachments(content, attachments, images);
       // Providers that take a file rather than a payload (codex) read these instead.
+      const mediaPaths = providerId === "codex" ? attachments
+        .filter((a) => a.serverPath && /\.(mp3|wav|m4a|ogg|mp4|mov|webm)$/i.test(a.name))
+        .map((a) => a.serverPath!) : [];
+      const voicePath = splitVoiceMessage(content).voice?.path;
+      if (providerId === "codex" && voicePath && !mediaPaths.includes(voicePath)) mediaPaths.push(voicePath);
       const imagePaths = attachments.filter((a) => a.isImage && a.serverPath).map((a) => a.serverPath!);
       if (!fullContent.trim() && images.length === 0) return;
 
@@ -1324,7 +1330,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
           setProviderId(session.providerId);
           // Queue message — will be sent by effect when WS reports isConnected. It was
           // composed under the new-tab draft, which is what to clear once it goes.
-          queuePendingSend({ content: fullContent, draftId: newChatDraftId(tabId), permissionMode: selectedPermission, images, imagePaths, replyTo: selectedReply, turnRefs, taskRefs });
+          queuePendingSend({ content: fullContent, draftId: newChatDraftId(tabId), permissionMode: selectedPermission, images, imagePaths, mediaPaths, replyTo: selectedReply, turnRefs, taskRefs });
           return;
         } catch (e) {
           if (attempt !== firstSendAttempt.current) return;
@@ -1336,7 +1342,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
           return;
         }
       }
-      sendMessage(fullContent, { permissionMode, ...(sendNow && { sendNow }), replyTo: selectedReply ?? undefined, ...(turnRefs && { turnRefs }), ...(taskRefs && { taskRefs }), ...(images.length > 0 && { images }), ...(imagePaths.length > 0 && { imagePaths }) });
+      sendMessage(fullContent, { permissionMode, ...(sendNow && { sendNow }), replyTo: selectedReply ?? undefined, ...(turnRefs && { turnRefs }), ...(taskRefs && { taskRefs }), ...(images.length > 0 && { images }), ...(imagePaths.length > 0 && { imagePaths }), ...(mediaPaths.length > 0 && { mediaPaths }) });
       // Only now: the message is on (or queued for) a live session's socket.
       clearDraft();
     },

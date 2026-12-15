@@ -52,6 +52,14 @@ fn top(key: &'static str) -> impl Fn(&Connection, &Value) -> super::settings_cat
 
 pub(super) fn ai_more_rows(db: &Connection) -> Vec<Entry> {
     let mut out = vec![
+        Base::card("ai.codex_cli_version", PROVIDER, "Codex CLI version (path rolls back to PATH)", Spec::Text { max_length: 32, multiline: false })
+            .with(|db| ai(db)["codex_cli_version"].as_str().map(|v| json!(v)).unwrap_or(json!(crate::codex::managed::DEFAULT_VERSION)), top("codex_cli_version"))
+            .reason("It installs and changes the executable used by new Codex chats"),
+        Base::card("ai.codex_media_enabled", PROVIDER, "Codex audio and video attachments", Spec::Boolean)
+            .with(|db| json!(ai(db)["codex_media_enabled"] != false), top("codex_media_enabled"))
+            .reason("It changes whether attachments are sent to the model as audio and sampled frames"),
+        Base::direct("ai.codex_media_frame_cap", PROVIDER, "Codex video frame cap", Spec::Int { min: 1, max: 120, unit: Some("frames") })
+            .with(|db| json!(ai(db)["codex_media_frame_cap"].as_u64().unwrap_or(40)), top("codex_media_frame_cap")),
         Base::direct("ai.new_chat_provider_mode", PROVIDER, "AI Provider → New chat provider", Spec::Enum {
             values: vec!["default".into(), "follow-focus".into()],
             labels: &[("default", "Always the default provider"), ("follow-focus", "The provider of the chat in focus")],
@@ -251,6 +259,9 @@ mod tests {
     #[test]
     fn loosening_asks_with_a_card_and_the_instructions_always_ask() {
         let db = scratch(ai_fixture());
+        assert_eq!(change_tier(&entry(&db, "ai.codex_cli_version"), &json!("0.177.4"), &json!("path")), Tier::Card);
+        assert_eq!(change_tier(&entry(&db, "ai.codex_media_enabled"), &json!(false), &json!(true)), Tier::Card);
+        assert_eq!(change_tier(&entry(&db, "ai.codex_media_frame_cap"), &json!(40), &json!(20)), Tier::Direct);
         let turns = entry(&db, "ai.providers.claude.max_turns");
         assert_eq!(change_tier(&turns, &json!(1000), &json!(0)), Tier::Card, "0 is no limit");
         assert_eq!(change_tier(&turns, &json!(100), &json!(200)), Tier::Card);

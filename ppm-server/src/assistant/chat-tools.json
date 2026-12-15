@@ -199,5 +199,40 @@
       "idempotentHint": false,
       "openWorldHint": false
     }
+  },
+{
+  "name": "chat_send_media",
+  "title": "Send audio or video to a Codex chat",
+  "description": "Send an existing uploaded or project audio/video file and prompt to an existing Codex chat. Always asks with a card. Video is sampled into capped frames plus audio when supported. Files must be PPM uploads or non-private files inside the target project.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "project": {
+        "type": "string"
+      },
+      "sessionId": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "prompt": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "project",
+      "sessionId",
+      "path",
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
   }
+}
 ]

@@ -115,6 +115,7 @@ export interface SendMessageOptions {
   permissionMode?: string;
   images?: Array<{ data: string; mediaType: string }>;
   imagePaths?: string[];
+  mediaPaths?: string[];
   replyTo?: ReplyReference;
   /** The composer's turn chips; sent as their own field, which the server validates and grants. */
   turnRefs?: TurnReference[];
@@ -1897,6 +1898,7 @@ export function useChat(
           permissionMode: opts?.permissionMode,
           images: opts?.images,
           imagePaths: opts?.imagePaths,
+          mediaPaths: opts?.mediaPaths,
           replyTo: opts?.replyTo,
           ...(turnRefs ? { turnRefs } : {}),
           // The task chips go with a queued message as with any other: the composer clears them on send.
@@ -1942,6 +1944,7 @@ export function useChat(
         permissionMode: opts?.permissionMode,
         images: opts?.images,
         imagePaths: opts?.imagePaths,
+          mediaPaths: opts?.mediaPaths,
         replyTo: opts?.replyTo,
         ...(turnRefs ? { turnRefs } : {}),
         ...(taskRefs ? { taskRefs } : {}),

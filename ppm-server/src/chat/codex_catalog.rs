@@ -120,7 +120,8 @@ pub(crate) async fn model_rows(s:&Server,path:&FsPath)->Vec<Value>{
             Ok(CodexListingLogin::Account(home))=>Some(PathBuf::from(home)),
             Ok(CodexListingLogin::None)|Err(_)=>return Loaded::Kept,
         };
-        match read_models(&path,home.as_deref()).await{Ok(models)=>Loaded::Read(models),Err(_)=>Loaded::Kept}
+        let cli = match crate::codex::managed::resolve(&server).await {Ok(cli)=>cli,Err(_)=>return Loaded::Kept};
+        match read_models_with_cli(&path,home.as_deref(),Some(&cli)).await{Ok(models)=>Loaded::Read(models),Err(_)=>Loaded::Kept}
     }).await
 }
 /// The effort levels PPM's pickers offer, in their order. Codex may name more (`ultra` on the gpt-6 line); a level
@@ -135,6 +136,7 @@ fn model_row(item: &Value) -> Option<Value> {
         return None;
     }
     let mut row = json!({"value": id, "label": item["displayName"].as_str().filter(|s| !s.is_empty()).unwrap_or(id)});
+    if item["inputModalities"].is_array() { row["inputModalities"] = item["inputModalities"].clone(); }
     if item["isDefault"] == true {
         row["isDefault"] = json!(true);
     }
@@ -181,7 +183,10 @@ pub(crate) fn fit_effort_cached(s: &Server, model: &str, effort: &str) -> String
 }
 
 async fn read_models(path:&FsPath,home:Option<&FsPath>)->std::io::Result<Vec<Value>>{
-    let mut client=Client::open_scoped(path,home,None,None,None,None,None).await?;
+    read_models_with_cli(path,home,None).await
+}
+async fn read_models_with_cli(path:&FsPath,home:Option<&FsPath>,cli:Option<&std::ffi::OsStr>)->std::io::Result<Vec<Value>>{
+    let mut client=match cli {Some(cli)=>Client::open_with_cli(cli,path,home,None,None,None,None,None).await?,None=>Client::open_scoped(path,home,None,None,None,None,None).await?};
     let result=async {
         let mut out=vec![];let mut cursor=Value::Null;let mut seen=HashSet::new();
         loop{
