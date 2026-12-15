@@ -155,8 +155,10 @@ pub(crate) static PPM_PERMISSION_ROUTES: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// PPM's own database files: TS's `ppm.db` / `ppm.<profile>.db` and ppm-rs's `ppm-rs.db` / `ppm-rs.<profile>.db`,
+/// with their `-wal` / `-shm` siblings (the `\b` after `db` lets those through to the match).
 static PPM_DB_FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i-u)ppm(?:\.dev)?\.db\b").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i-u)ppm(?:-rs)?(?:\.[a-z0-9_-]+)?\.db\b").unwrap());
 
 const MAX_NESTING: usize = 3;
 
