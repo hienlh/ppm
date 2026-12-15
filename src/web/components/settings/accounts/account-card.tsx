@@ -19,6 +19,8 @@
  */
 
 import { CircleHelp, Download, Eye, KeyRound, Pencil, RefreshCw, Trash2 } from "@/lib/icons";
+import { Button } from "@/components/ui/button";
+import { TEXT_BUTTON } from "@/lib/control-size";
 import { Switch } from "@/components/ui/switch";
 import type { AccountInfo, AccountUsageEntry, OAuthProfileData } from "../../../lib/api-settings";
 import { AccountBucketRow } from "./account-bucket-row";
@@ -76,6 +78,8 @@ export interface AccountCardProps {
   reauthHint?: string;
   /** Start signing this account in again. Makes the "Sign in again"/"Expired" chip a button. */
   onReauth?: (id: string) => void;
+  onRefreshUsage?: () => void;
+  refreshingUsage?: boolean;
   /** Codex's free rate-limit resets for this account, shown in the footer. */
   resetCredits?: ResetCredits;
   /** The account's free resets, a section of their own at the bottom of the card. */
@@ -108,7 +112,7 @@ const STRIP_WIDTH = { readOnly: "min-w-[220px]", withActions: "min-w-[330px]" } 
 export function AccountCard({
   entry, isActive, accountInfo, onToggle, toggling, onDelete, onRename, onExport, onViewProfile, flash,
   onSelect, unselectableReason, selecting, planLabel, dailyGuard, onDailyGuardToggle, dailyGuardToggling,
-  reauthHint, onReauth, resetCredits, resetCreditAction, afterBuckets, layout = "list",
+  reauthHint, onReauth, onRefreshUsage, refreshingUsage, resetCredits, resetCreditAction, afterBuckets, layout = "list",
   usageSourceName = "Anthropic", staleUsageHint, bucketRows, usageCaps, capState, onEditCaps,
 }: AccountCardProps) {
   const { usage } = entry;
@@ -350,10 +354,11 @@ export function AccountCard({
         </p>
       ) : (
         <p className="text-xs text-text-subtle">
-          {entry.isOAuth ? "No usage data yet" : "Usage tracking not available for API keys"}
+          {entry.isOAuth ? "Usage unknown - used as a last resort" : "Usage tracking not available for API keys"}
         </p>
       )}
 
+      {!hasBuckets && entry.isOAuth && entry.usageError && <p className="text-xs text-text-subtle">Usage unknown - used as a last resort</p>}
       <AccountUsageCapsRow caps={usageCaps} state={capState} windows={capWindows} onEdit={onEditCaps} />
 
       {dailyGuard && (
@@ -391,6 +396,14 @@ export function AccountCard({
           )}
         </div>
       )}
+
+      {(accountInfo?.email || accountInfo?.profileData?.organization?.name) && <p className="text-xs text-muted-foreground break-all">{[accountInfo?.email, accountInfo?.profileData?.organization?.name].filter(Boolean).join(" / ")}</p>}
+      {accountInfo?.sameAccountAs?.map((other) => <p key={other.id} className="text-xs text-muted-foreground">Same Claude account as {other.label ?? other.id}</p>)}
+      {!!accountInfo?.usageCooldownSeconds && <p className="text-xs text-warning">Usage refresh rate-limited; retry in {Math.ceil(accountInfo.usageCooldownSeconds / 60)} min.</p>}
+      {onRefreshUsage && <Button variant="outline" className={TEXT_BUTTON} onClick={onRefreshUsage} disabled={refreshingUsage} title="Read this account now. Scope-limited tokens use a one-token Haiku request.">
+        <RefreshCw className={`size-3.5 ${refreshingUsage ? "animate-spin" : ""}`} />
+        {refreshingUsage ? "Reading usage..." : "Refresh usage"}
+      </Button>}
 
       {resetCreditAction && <div className="mt-auto">{resetCreditAction}</div>}
 

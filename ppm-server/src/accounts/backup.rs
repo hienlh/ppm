@@ -294,9 +294,10 @@ async fn import_with(
         .to_owned();
     let provider = provider(&uri);
     let home = s.home.clone();
-    let (mut answer,refresh_ids)=api::db(s.clone(),move |db|{
+    let (mut answer,refresh_ids,usage_ids)=api::db(s.clone(),move |db|{
         let payload=open(&data,&password)?;
         let mut refresh_ids=Vec::new();
+        let mut usage_ids=Vec::new();
         let mut imported=0;
         let mut skipped=0;
         if provider=="codex" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
@@ -314,7 +315,7 @@ async fn import_with(
                 store::save(db,&home,provider,&a,&row["creds"])?;
                 imported+=1;
             }
-            return Ok((json!({"imported":imported,"skipped":skipped}),refresh_ids))
+            return Ok((json!({"imported":imported,"skipped":skipped}),refresh_ids,usage_ids))
         }
         let rows=payload.as_array().ok_or_else(||api::bad("Invalid backup format"))?;
         for row in rows{
@@ -325,6 +326,7 @@ async fn import_with(
             let a=if let Some(mut a)=existing{
                 if refresh.is_empty(){continue}
                 a["expiresAt"]=row["expires_at"].clone();
+                a["profileData"]=row["profile_json"].as_str().and_then(|v|serde_json::from_str::<Value>(v).ok()).unwrap_or(Value::Null);
                 if a["status"]!="disabled"{a["status"]=json!("active")}
                 a
             }else{
@@ -333,9 +335,10 @@ async fn import_with(
             let mut a=a;restore_caps(&mut a,&row["usage_caps"],true);
             store::save(db,&home,provider,&a,&json!({"accessToken":access,"refreshToken":refresh}))?;
             if !refresh.is_empty() && a["status"]!="disabled"{refresh_ids.push(a["id"].as_str().unwrap_or_default().to_owned());}
+            usage_ids.push(a["id"].as_str().unwrap_or_default().to_owned());
             imported+=1;
         }
-        Ok((json!({"imported":imported,"refreshed":0}),refresh_ids))
+        Ok((json!({"imported":imported,"refreshed":0}),refresh_ids,usage_ids))
     }).await?;
     let mut refreshed = 0;
     for id in refresh_ids {
@@ -343,6 +346,7 @@ async fn import_with(
             refreshed += 1
         }
     }
+    for id in usage_ids { let _ = super::claude_usage::sample(s.clone(), id).await; }
     if provider == "claude" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         answer["refreshed"] = json!(refreshed);
     }
@@ -352,6 +356,24 @@ async fn import_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn usage_import_samples_a_temporary_account_before_returning() {
+        let app=axum::Router::new().route("/api/oauth/usage",axum::routing::get(|| async {axum::Json(json!({"five_hour":{"utilization":37,"resets_at":"2027-01-01T00:00:00Z"}}))}));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let task=tokio::spawn(async move { axum::serve(listener,app).await.unwrap(); });
+        let home=tempfile::tempdir().unwrap(); let server=crate::test_server(home.path().to_path_buf());
+        let backup=seal(&json!([{"id":"temporary-import","label":"Alex","access_token":"sk-ant-oat01-test-only","refresh_token":"","expires_at":chrono::Utc::now().timestamp()+28800}]),"test-password").unwrap();
+        super::super::claude_usage::TEST_BASE.scope(base, async {
+            let result=import_with(server.clone(),OriginalUri("/api/accounts/import".parse().unwrap()),json!({"data":backup.to_string(),"password":"test-password"})).await.unwrap();
+            assert_eq!(result.0["data"]["imported"],1);
+            assert_eq!(result.0["data"]["refreshed"],0);
+        }).await;
+        let db=server._db_anchor.lock().unwrap();
+        assert_eq!(super::super::claude_usage::latest(&db,"temporary-import").unwrap()["session"]["utilization"],0.37);
+        task.abort();
+    }
 
     #[test]
     fn opens_node_ts_scrypt_aes_gcm_backup_vector_and_roundtrips() {

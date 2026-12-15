@@ -11,9 +11,10 @@ pub(super) async fn list(State(s): State<Server>) -> api::Reply {
     let home = s.home.clone();
     api::db(s, move |db| {
         let mut records = store::all(db, "claude")?;
+        let identities = records.clone();
         for a in &mut records {
-            let id = a["id"].as_str().unwrap_or_default();
-            let token = store::tokens(db, &home, "claude", id)?.unwrap_or_default();
+            let id = a["id"].as_str().unwrap_or_default().to_owned();
+            let token = store::tokens(db, &home, "claude", &id)?.unwrap_or_default();
             a["hasRefreshToken"] = json!(token["refreshToken"]
                 .as_str()
                 .is_some_and(|t| !t.is_empty()));
@@ -21,6 +22,8 @@ pub(super) async fn list(State(s): State<Server>) -> api::Reply {
                 .as_i64()
                 .or_else(|| a["grantedAt"].as_i64().map(|v| v + 28 * 86_400))
                 .into();
+            a["sameAccountAs"] = json!(identities.iter().filter(|other| other["id"] != a["id"] && super::claude_usage::same_identity(a, other)).map(|other| json!({"id":other["id"],"label":other["label"]})).collect::<Vec<_>>());
+            a["usageCooldownSeconds"] = json!(super::claude_usage::cooling_down(&id).map(|d| d.as_secs()));
             a["capState"] = super::usage_caps::state_for(db, "claude", a, chrono::Utc::now().timestamp_millis());
         }
         Ok(api::ok(json!(records)))
@@ -73,6 +76,7 @@ async fn choose(s: Server, consume: bool, exclude: Vec<String>, fable: bool) -> 
         rows.retain(|a| a["status"]=="active" || (a["status"]=="cooldown" && (!cooldown || a["cooldownUntil"].as_i64().unwrap_or(0)<=now)));
         rows.retain(|a| !exclude.iter().any(|id| a["id"]==id.as_str()));
         let mut ranked=Vec::new();
+        let mut unknown=Vec::new();
         for a in rows{
             let id=a["id"].as_str().unwrap_or_default();
             if settings_store::get(db,&format!("claude_limit_until/{id}"))?.and_then(|v|v.as_i64()).unwrap_or(0)>now{continue}
@@ -81,8 +85,9 @@ async fn choose(s: Server, consume: bool, exclude: Vec<String>, fable: bool) -> 
             // An account at its own usage cap is never handed out, not even as the fallback when nothing has room.
             if super::usage_caps::block_for(db,"claude",&a,now*1000,fable).is_some(){continue}
             let u=super::claude_usage::latest(db,id)?;
-            let short=u["session"]["utilization"].as_f64().unwrap_or(0.);
-            let long=u["weekly"]["utilization"].as_f64().unwrap_or(0.);
+            if !usage_known(&u) { unknown.push(a); continue }
+            let short=u["session"]["utilization"].as_f64().unwrap_or(1.);
+            let long=u["weekly"]["utilization"].as_f64().unwrap_or(1.);
             let hours=u["weekly"]["resetsAt"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(168.,|t|(t.timestamp()-now) as f64/3600.);
             ranked.push((a, short<0.95 && long<1., 0.35*(1.-short)+0.325*((1.-long)/(hours/168.).max(0.05)).min(2.)));
         }
@@ -90,7 +95,8 @@ async fn choose(s: Server, consume: bool, exclude: Vec<String>, fable: bool) -> 
         let cursor=settings_store::get(db,"account_round_robin_last")?;
         let strategy=settings_store::get(db,"account_strategy")?.unwrap_or(json!("round-robin"));
         if strategy=="lowest-usage"{ranked.sort_by(|a,b|b.2.total_cmp(&a.2));}
-        let rows:Vec<_>=ranked.into_iter().map(|(a,_,_)|a).collect();
+        let mut rows:Vec<_>=ranked.into_iter().map(|(a,_,_)|a).collect();
+        if rows.is_empty() { rows=unknown; }
         let index=if strategy=="round-robin" {round_robin(&order,cursor.as_ref(),&rows)} else {0};
         let Some(a)=rows.get(index) else{return Ok(api::ok(Value::Null))};
         if consume {
@@ -245,7 +251,7 @@ pub(super) async fn add(
             json!({"id":uuid::Uuid::new_v4().to_string(),"label":label,"email":email,"expiresAt":null,"status":"active","cooldownUntil":null,"priority":0,"totalRequests":0,"lastUsedAt":null,"profileData":profile,"createdAt":chrono::Utc::now().timestamp(),"grantedAt":null,"refreshExpiresAt":null,"reauthRequired":false})
         });
         if !email.is_null(){a["email"]=email.clone()}
-        if !profile.is_null(){a["profileData"]=profile.clone()}
+        a["profileData"]=profile.clone();
         if a["status"]!="disabled" {a["status"]=json!("active")}
         a["cooldownUntil"]=Value::Null;
         let mut tokens=store::tokens(db,&home,"claude",a["id"].as_str().unwrap_or_default())?.unwrap_or(json!({"refreshToken":""}));
@@ -328,6 +334,25 @@ mod tests {
         ids.iter().map(|id| json!({ "id": id })).collect()
     }
 
+    #[tokio::test]
+    async fn usage_unknown_is_last_resort_but_selected_when_known_accounts_are_capped() {
+        let home=tempfile::tempdir().unwrap(); let s=crate::test_server(home.path().to_path_buf());
+        {
+            let db=s._db_anchor.lock().unwrap();
+            super::settings_store::put(&db,"account_strategy",&json!("lowest-usage")).unwrap();
+            for id in ["unknown","known"] {
+                super::store::save(&db,&s.home,"claude",&json!({"id":id,"label":"Alex","status":"active","usageCaps":{"weekly":95}}),&json!({"accessToken":"test-only"})).unwrap();
+            }
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('known',?)",[json!({"weekly":{"utilization":0.94}}).to_string()]).unwrap();
+        }
+        assert_eq!(super::pick_for(s.clone(),false).await.unwrap()["id"],"known");
+        {
+            let db=s._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('known',?)",[json!({"weekly":{"utilization":0.95}}).to_string()]).unwrap();
+        }
+        assert_eq!(super::pick_for(s.clone(),false).await.unwrap()["id"],"unknown");
+    }
+
     #[test]
     fn round_robin_follows_the_full_account_order() {
         let order: Vec<Value> = ["a", "b", "c"].iter().map(|id| json!(id)).collect();
@@ -341,4 +366,9 @@ mod tests {
         assert_eq!(round_robin(&order, Some(&json!("gone")), &rows(&["b", "c"])), 0);
         assert_eq!(round_robin(&order, None, &rows(&["c"])), 0);
     }
+}
+
+/// Unknown is a last resort, never an invented zero-percent reading.
+fn usage_known(u: &Value) -> bool {
+    u["session"]["utilization"].as_f64().is_some() || u["weekly"]["utilization"].as_f64().is_some()
 }

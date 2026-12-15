@@ -83,7 +83,7 @@ pub(crate) fn claude_usage_status(db: &Connection, id: &str) -> String {
     let usage = crate::accounts::claude_usage_latest(db, id).unwrap_or_default();
     let mut lines = Vec::new();
     match usage["lastFetchedAt"].as_str() {
-        None => lines.push("No usage reading yet.".to_owned()),
+        None => lines.push("Usage unknown - used as a last resort after accounts with known usage.".to_owned()),
         Some(at) => {
             let windows: Vec<String> = [("5-hour", &usage["session"]), ("weekly", &usage["weekly"])]
                 .into_iter()
@@ -99,6 +99,14 @@ pub(crate) fn claude_usage_status(db: &Connection, id: &str) -> String {
         lines.push(format!("The last read failed ({}): {}", e["at"].as_str().unwrap_or("?"), e["message"].as_str().unwrap_or("unknown error")));
     }
     let record = crate::accounts::store::account(db, "claude", id).ok().flatten().unwrap_or(Value::Null);
+    if let Some(left) = crate::accounts::claude_usage::cooling_down(id) {
+        lines.push(format!("Usage refresh rate-limited; retry in {} seconds.",left.as_secs().max(1)));
+    }
+    for other in crate::accounts::store::all(db,"claude").unwrap_or_default() {
+        if other["id"] != id && crate::accounts::claude_usage::same_identity(&record,&other) {
+            lines.push(format!("Same Claude account as {} ({}).",other["label"].as_str().unwrap_or("unnamed"),other["id"].as_str().unwrap_or("")));
+        }
+    }
     lines.extend(unchecked_lines(&crate::accounts::usage_caps::state_for(db, "claude", &record, chrono::Utc::now().timestamp_millis())));
     lines.join("\n")
 }
@@ -294,7 +302,7 @@ mod tests {
         let db = scratch();
         let none = entry(&db, "accounts.claude.c-1.usage_status");
         assert_eq!(none.label, "Accounts → Claude → Work → Usage reading");
-        assert_eq!((none.read)(&db), json!("No usage reading yet."));
+        assert_eq!((none.read)(&db), json!("Usage unknown - used as a last resort after accounts with known usage."));
         db.execute_batch(
             r#"CREATE TABLE managed_usage(id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, usage TEXT NOT NULL);
              UPDATE managed_accounts SET metadata='{"id":"c-1","label":"Work","status":"active","usageCaps":{"weekly":95,"fable":90}}' WHERE id='c-1';

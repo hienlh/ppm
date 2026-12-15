@@ -178,6 +178,7 @@ pub fn routes() -> Router<Server> {
         .route("/test-export", post(backup::test_export))
         .route("/usage", get(claude_usage::all))
         .route("/{id}/usage", get(claude_usage::usage))
+        .route("/{id}/usage/refresh", post(claude_usage::refresh_usage))
         .route("/{id}/usage-history", get(claude_usage::history))
         .fallback(crate::static_files::unmatched_req)
         .method_not_allowed_fallback(crate::static_files::unmatched_req);
@@ -307,12 +308,9 @@ async fn sweep_claude_accounts(s:&Server){
         let Some(id)=row["id"].as_str()else{continue};
         if row["reauthRequired"]==true{continue}
         if row["expiresAt"].as_i64().is_some_and(|t|t<=chrono::Utc::now().timestamp()+60) && oauth::refresh(s.clone(),id.into(),false).await.is_err(){continue}
-        // TS `shouldSkipClaudeAccount`: a token still cooling down after a 429 is not asked.
-        if let Some(token)=claude_usage::access_token(s.clone(),id.to_owned()).await{
-            if let Some(left)=claude_usage::cooling_down(&token){
-                log_info!("usage", "{}: rate-limited, {}s remaining",row["label"].as_str().unwrap_or(id),left.as_millis().div_ceil(1000));
-                continue;
-            }
+        if let Some(left)=claude_usage::cooling_down(id){
+            log_info!("usage", "{} ({id}): rate-limited, {}s remaining",row["label"].as_str().unwrap_or(id),left.as_millis().div_ceil(1000));
+            continue;
         }
         if asked{tokio::time::sleep(ACCOUNT_STAGGER).await}
         asked=true;
