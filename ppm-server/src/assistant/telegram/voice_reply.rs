@@ -12,7 +12,7 @@ use super::{
     own_answers::anchored_answer_message,
     send_queue::{outcome_of, Outcome, SendQueue, Task},
 };
-use crate::speech::voice_reply::events::Ready;
+use crate::speech::voice_reply::events::{NoVoice, Ready};
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc,
@@ -72,17 +72,70 @@ pub(crate) fn deliver(e: &Ready, queue: &SendQueue, backend: &dyn Backend, read_
     chats.len()
 }
 
-/// Forwards every stored reply while the bridge runs.
+pub(crate) fn no_voice_note(lang: &str) -> &'static str {
+    if lang == "vi" {
+        "🔇 Trả lời bằng giọng nói đang bật, nhưng máy chạy PPM chưa cài giọng đọc nên không có tin nhắn thoại. Cài trong PPM: Settings → Voice → PPM voice on this computer."
+    } else {
+        "🔇 Voice replies are on, but the PPM voice is not installed on the computer running PPM, so there is no voice note. Install it in PPM: Settings → Voice → PPM voice on this computer."
+    }
+}
+
+/// Tells each chat bound to the session, once per chat while the server runs, that its voice note has no voice reply
+/// because the PPM voice is not installed (the browser voice reads aloud only in a PPM tab). The number of chats told.
+pub(crate) fn deliver_no_voice(e: &NoVoice, queue: &SendQueue, backend: &dyn Backend, told: &std::sync::Mutex<std::collections::HashSet<String>>) -> usize {
+    let mut n = 0;
+    for chat in backend.chats_for(&e.session_id) {
+        if !told.lock().unwrap_or_else(|p| p.into_inner()).insert(chat.clone()) {
+            continue;
+        }
+        let (chat_id, text) = (chat.clone(), no_voice_note(e.lang));
+        queue.enqueue(
+            &chat,
+            Task {
+                key: None,
+                final_: false,
+                label: "voice reply note".into(),
+                run: Arc::new(move |client: Arc<Client>| {
+                    let chat_id = chat_id.clone();
+                    Box::pin(async move {
+                        let opts = SendOptions { reply_markup: None, reply_to: None, silent: true };
+                        match client.send_message(&chat_id, text, &opts).await {
+                            Err(f) if f.maybe_sent => Outcome::Failed("may already have arrived; not sent again".into()),
+                            res => outcome_of(&res.map(|_| ()), 1),
+                        }
+                    })
+                }),
+                on_dropped: None,
+            },
+        );
+        n += 1;
+    }
+    n
+}
+
+/// Forwards every stored reply while the bridge runs, and the note that there is none to make.
 pub(crate) fn spawn(queue: SendQueue, backend: Arc<dyn Backend>) -> tokio::task::JoinHandle<()> {
+    use tokio::sync::broadcast::error::RecvError;
     let mut rx = crate::speech::voice_reply::events::subscribe();
+    let mut no_voice = crate::speech::voice_reply::events::subscribe_no_voice();
+    let told = std::sync::Mutex::new(std::collections::HashSet::new());
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
-                Ok(e) => {
-                    let _ = deliver(&e, &queue, backend.as_ref(), &|p| std::fs::read(p));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => return,
+            tokio::select! {
+                r = rx.recv() => match r {
+                    Ok(e) => {
+                        let _ = deliver(&e, &queue, backend.as_ref(), &|p| std::fs::read(p));
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                },
+                r = no_voice.recv() => match r {
+                    Ok(e) => {
+                        let _ = deliver_no_voice(&e, &queue, backend.as_ref(), &told);
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                },
             }
         }
     })
@@ -157,5 +210,19 @@ mod tests {
         queue.when_idle().await;
         assert_eq!(fake.sent("sendVoice").len(), 1, "a voice note that may have arrived is not sent again");
         assert!(fake.sent("sendVoice")[0].get("reply_parameters").is_none());
+    }
+
+    #[tokio::test]
+    async fn with_no_ppm_voice_each_chat_is_told_once_in_the_answers_language() {
+        let (fake, queue, backend) = setup();
+        let told = std::sync::Mutex::new(std::collections::HashSet::new());
+        let e = NoVoice { session_id: "vr-s".into(), lang: "vi" };
+        assert_eq!(deliver_no_voice(&e, &queue, &backend, &told), 1);
+        assert_eq!(deliver_no_voice(&e, &queue, &backend, &told), 0);
+        queue.when_idle().await;
+        let sent = fake.sent("sendMessage");
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["text"].as_str().unwrap().contains("chưa cài giọng đọc"), "{}", sent[0]);
+        assert!(fake.sent("sendVoice").is_empty());
     }
 }

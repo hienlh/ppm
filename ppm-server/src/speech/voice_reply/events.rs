@@ -97,6 +97,25 @@ pub(crate) fn emit(ready: Ready) {
     let _ = BUS.send(ready);
 }
 
+/// Auto-listen is on and a Telegram voice note was answered, but the PPM voice is not installed on this computer, so
+/// there is no voice note to send: the bridge says so in the chat, once (ppm/156; TS installs nothing and says nothing).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NoVoice {
+    pub session_id: String,
+    /// "vi" or "en": the answer's language, which the note is written in.
+    pub lang: &'static str,
+}
+
+static NO_VOICE_BUS: std::sync::LazyLock<tokio::sync::broadcast::Sender<NoVoice>> = std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(16).0);
+
+pub(crate) fn subscribe_no_voice() -> tokio::sync::broadcast::Receiver<NoVoice> {
+    NO_VOICE_BUS.subscribe()
+}
+
+pub(crate) fn emit_no_voice(e: NoVoice) {
+    let _ = NO_VOICE_BUS.send(e);
+}
+
 impl Ready {
     /// The `/ws/global` message browsers get: the event without its anchor.
     pub(crate) fn browser_message(&self) -> serde_json::Value {

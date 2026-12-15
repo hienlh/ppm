@@ -72,6 +72,13 @@ pub(crate) struct AudioOptions {
     pub skip_memory_check: bool,
 }
 
+/// How long the speech process may take for `chars` characters: TS's 90 s, which covers its ~90-word summary, plus
+/// 40 ms a character past the first 1,000, since the whole answer is read (4,000 characters: 210 s; a desktop CPU reads
+/// about four times faster than that).
+pub(crate) fn synth_timeout(chars: usize) -> std::time::Duration {
+    runner::SYNTH_TIMEOUT + std::time::Duration::from_millis(40 * chars.saturating_sub(1_000) as u64)
+}
+
 /// Reads `input` aloud with the installed model and stores the result in `uploads/`. `Err` (and a log line) when it
 /// cannot: low memory, the speech process failed.
 /// `on_chunk` gets each piece as soon as it is read (16-bit PCM): the reply starts playing before it is all made.
@@ -98,7 +105,8 @@ pub(crate) async fn synthesize(home: &Path, input: &SynthInput<'_>, opts: AudioO
         max_chunk_chars: None,
     };
     let result = async {
-        let res = runner::run(&req, runner::RunOptions { command: opts.synth_command.clone(), on_chunk, ..Default::default() }).await;
+        let timeout = Some(synth_timeout(input.text.chars().count()));
+        let res = runner::run(&req, runner::RunOptions { command: opts.synth_command.clone(), on_chunk, timeout, ..Default::default() }).await;
         let (duration_sec, synth_ms) = match res {
             synth::Response::Done { duration_sec, synth_ms, .. } => (duration_sec, synth_ms),
             synth::Response::Failed { error, .. } => {
@@ -144,6 +152,13 @@ mod tests {
 
     fn input() -> SynthInput<'static> {
         SynthInput { text: "Hello.", lang: "en", sid: 3, speed: 1.0, steps: 5 }
+    }
+
+    #[test]
+    fn a_long_answer_gets_time_to_be_read_whole() {
+        assert_eq!(synth_timeout(0), runner::SYNTH_TIMEOUT);
+        assert_eq!(synth_timeout(1_000), runner::SYNTH_TIMEOUT);
+        assert_eq!(synth_timeout(4_000), std::time::Duration::from_secs(210));
     }
 
     #[tokio::test]
