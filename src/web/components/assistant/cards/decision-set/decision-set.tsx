@@ -20,7 +20,7 @@ import { dismissAssistantCard } from "@/lib/assistant-cards-api";
 import { useWaitingJumpStore } from "@/stores/assistant-waiting-jump-store";
 import { forgetCard, pickAnswer, setConfirm, useDecisionSetStore } from "@/stores/decision-set-store";
 import { QuestionTabStrip, questionFrameClass, questionTone } from "@/components/chat/question-form-parts";
-import { currentPick, decisionTiles, projectCounts, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { currentPick, decisionTiles, isOvernightCard, projectCounts, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
 import type { AssistantCard } from "../../../../../shared/assistant-cards";
 import { openCardManagerChat } from "../use-card-action";
 import { applyAssistantCard } from "@/stores/assistant-cards-store";
@@ -115,7 +115,8 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
     }
   }, [card]);
 
-  const rows = card ? decisionTiles(card).length + 1 : 0;
+  // An Overnight card takes no words, so it has no reply row.
+  const rows = card ? decisionTiles(card).length + (isOvernightCard(card) ? 0 : 1) : 0;
   const pickRow = useCallback((row: number) => {
     if (!card) return;
     const tiles = decisionTiles(card);

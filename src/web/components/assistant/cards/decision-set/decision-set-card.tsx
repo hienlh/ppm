@@ -8,7 +8,7 @@ import { useMemo, type KeyboardEvent, type RefObject, type ReactNode } from "rea
 import { BellRing, ExternalLink, Lock, TriangleAlert, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { QuestionOptionTile, type QuestionTone } from "@/components/chat/question-form-parts";
-import { decisionTiles, isTicked, sameAnswer, toggleOption, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { decisionTiles, isOvernightCard, isTicked, sameAnswer, toggleOption, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
 import { multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../../shared/assistant-cards";
 import { CardText, cardTime } from "../card-shell";
 import { CardImages } from "../card-images";
@@ -166,7 +166,8 @@ export function DecisionSetCard({
             )}
           </QuestionOptionTile>
         ))}
-        <DecisionReplyField
+        {/* An Overnight card takes no words: there is no chat to send them to. */}
+        {!isOvernightCard(card) && <DecisionReplyField
           // A recording made on one card never carries over to the next tab.
           key={card.id}
           voiceTarget={voiceTarget}
@@ -180,7 +181,7 @@ export function DecisionSetCard({
           onKeyDown={onReplyKeyDown}
           placeholder={tiles.length ? "Other — your own words go to the manager chat as written…" : "Your answer, to the manager chat word for word…"}
           onChange={(next) => onAnswer(asAnswer(next))}
-        />
+        />}
       </div>
       {tiles.length === 0 && (
         <p className="text-xs text-text-subtle">

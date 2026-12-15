@@ -84,6 +84,13 @@ export const isTicked = (answer: DecisionAnswer | undefined, optionId: string): 
   answer?.kind === "choose_many" && answer.optionIds.includes(optionId);
 
 /**
+ * An Overnight card PPM asks itself (ppm/162: the evening card, a level change): no manager chat behind it, but
+ * its choices can be pressed. It takes no words: there is no chat to send them to.
+ */
+export const isOvernightCard = (card: Pick<AssistantCard, "sessionId" | "payload">): boolean =>
+  !card.sessionId && !!card.payload?.overnight && !!card.payload.options?.length;
+
+/**
  * The tiles a card offers. None when the server says the card is not shown whole here
  * (`okOffered` false): such a card is answered in words or in its chat.
  */
