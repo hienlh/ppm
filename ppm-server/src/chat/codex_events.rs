@@ -21,6 +21,13 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
     let started = method == "item/started";
     let id = &item["id"];
     let kind = item["type"].as_str()?;
+    // `request_user_input_async`: Codex answers the tool `{"accepted":true}` and completes an agent message carrying the
+    // questions. Dropping it here left the model sure it had asked while the user saw nothing.
+    if !started && matches!(kind, "agentMessage" | "AgentMessage") {
+        if let Some(question) = super::codex_history::async_question(item) {
+            return Some(question);
+        }
+    }
     if matches!(kind, "agentMessage" | "userMessage" | "reasoning" | "plan") {
         return None;
     }
@@ -115,6 +122,23 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_completed_agent_message_with_questions_is_shown_live_as_an_inline_question() {
+        // Codex 0.177.4's `request_user_input_async`: questions named `title`, the message delivered `async`.
+        let item = json!({"type":"agentMessage","id":"call_1","phase":"final_answer","delivery":"async","content":[],
+            "questions":[{"title":"Which auth?","options":[{"label":"IAM"},{"label":"Password"}]}]});
+        let ev = super::item_event("item/completed", &item).expect("an inline question card");
+        assert_eq!(ev["type"], "tool_use");
+        assert_eq!(ev["tool"], "RequestUserInput");
+        assert_eq!(ev["toolUseId"], "call_1");
+        assert_eq!(ev["input"]["questions"][0]["question"], "Which auth?");
+        assert_eq!(ev["input"]["questions"][0]["options"], json!([{"label":"IAM"},{"label":"Password"}]));
+        // Only once, when completed; an ordinary agent message is still streamed as text, not a card.
+        assert!(super::item_event("item/started", &item).is_none());
+        assert!(super::item_event("item/completed", &json!({"type":"agentMessage","id":"m","text":"hi"})).is_none());
+        assert!(super::item_event("item/completed", &json!({"type":"agentMessage","id":"m","questions":[]})).is_none());
+    }
+
     #[test]
     fn an_error_s_text_is_picked_and_redacted_as_the_reference_maps_it() {
         let key = "sk-fixtureFAKEtoken0123456789";

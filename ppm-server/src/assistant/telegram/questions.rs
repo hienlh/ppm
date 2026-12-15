@@ -28,7 +28,7 @@ pub fn secret(q: &Value) -> bool {
     q["secret"] == true
 }
 
-fn normalize_options(raw: &Value) -> Vec<Value> {
+pub(crate) fn normalize_options(raw: &Value) -> Vec<Value> {
     let Some(raw) = raw.as_array() else { return vec![] };
     let mut out = vec![];
     for o in raw {

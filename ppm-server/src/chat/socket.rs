@@ -8485,6 +8485,9 @@ impl Turn {
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass||codex_guard_on){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
+        // Codex offers its blocking `request_user_input` only in Plan mode unless the thread turns this on; PPM never
+        // starts Plan mode, so without it a chat could not ask the user with a card (`buildThreadParams`).
+        params["config"][super::codex_user_input::DEFAULT_MODE_FLAG]=json!(true);
         // The policy this turn runs under: codex fixes it when the turn starts, and a mode change mid-turn stops the turn at a
         // safe point to go on in the new one (`CodexModeState`).
         let turn_policy=json!({"sandbox":params["sandbox"],"approvalPolicy":params["approvalPolicy"]});
@@ -8867,7 +8870,7 @@ impl Turn {
                                 let by = cmd["_answerBy"].as_str().map(str::to_owned)
                                     .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
                                     .or_else(|| is_extension_turn.then(|| "extension".into()));
-                                let remember = (cmd["_recordRemember"] != false && !is_assistant)
+                                let remember = (cmd["_recordRemember"] != false && !is_assistant && entry.tool != "AskUserQuestion")
                                     .then(|| {
                                         // Remembered only as a waiver of exactly the limits the card showed,
                                         // else the fixed rules' own (`rememberRequest`).
@@ -8890,7 +8893,7 @@ impl Turn {
                                     });
                                 let (trace, handoff, req, answered, data) =
                                     (self.trace.clone(), self.live_card(), req_id.to_owned(), cmd.clone(), cmd.get("data").cloned());
-                                let frame = json!({"id":entry.rpc_id,"result":entry.answer.result(approved)});
+                                let frame = json!({"id":entry.rpc_id,"result":entry.answer.result_for(approved, &cmd)});
                                 let dispatch = dispatch.expect("checked above");
                                 // The write, its flush and the hand-off run in one task the actor cannot cancel (Hold 11).
                                 let decided = send_decision(rpc.send_owned(&frame), dispatch, ack, move |ack| {
@@ -9010,10 +9013,33 @@ impl Turn {
                                 use super::codex_mcp_approval::CodexApprovalAnswer;
                                 let legacy = method=="execCommandApproval"||method=="applyPatchApproval";
                                 // An MCP tool asking to run (the user's servers are set to prompt) goes through the same
-                                // pipeline as a command; any other elicitation or question is refused as before.
+                                // pipeline as a command; any other elicitation is refused as before.
                                 let answer = match super::codex_mcp_approval::codex_mcp_approval(method, p) {
                                     Some(approval) => CodexApprovalAnswer::Mcp(Box::new(approval)),
-                                    None if method.starts_with("mcpServer/") || method == "item/tool/requestUserInput" => {
+                                    // The model asking the user (`request_user_input`): PPM's question card, in every mode. It
+                                    // skips the approval pipeline — a question is nothing Smart or a rule may answer.
+                                    None if method == "item/tool/requestUserInput" => {
+                                        let questions = super::codex_user_input::normalize_request(p);
+                                        if questions.is_empty() {
+                                            log_warn!("codex", "session={} request_user_input held no readable question; refused", self.id);
+                                            rpc.send(&json!({"id":f["id"],"error":{"code":-32602,"message":super::codex_user_input::UNREADABLE_REQUEST}})).await?;
+                                            continue;
+                                        }
+                                        let key=uuid::Uuid::new_v4().to_string();
+                                        if let Some(item)=p["itemId"].as_str().filter(|item|!item.is_empty()){approval_items.insert(key.clone(),item.to_owned());}
+                                        let input=json!({"questions":questions});
+                                        let ev=json!({"type":"approval_request","requestId":key,"tool":"AskUserQuestion","input":input,"questions":questions});
+                                        pending.insert(key, PendingCodexApproval {
+                                            rpc_id: f["id"].clone(),
+                                            answer: CodexApprovalAnswer::Questions(questions),
+                                            tool: "AskUserQuestion".to_owned(),
+                                            input,
+                                            hard_limits: Vec::new(),
+                                        });
+                                        self.approval(ev, is_extension_turn);
+                                        continue;
+                                    }
+                                    None if method.starts_with("mcpServer/") => {
                                         rpc.send(&json!({"id":f["id"],"error":{"code":-32601,"message":"Unsupported approval request"}})).await?;
                                         continue;
                                     }
@@ -9212,7 +9238,9 @@ impl Turn {
                                 turn_error=None;
                             }
                             // The calls that have started and not finished: a mode stop waits for them (a spawned agent too).
+                            // An inline async question is no call in flight: it never gets a result to finish it.
                             match (ev["type"].as_str(),ev["toolUseId"].as_str()) {
+                                (Some("tool_use"),_) if ev["tool"]=="RequestUserInput" => {}
                                 (Some("tool_use"),Some(id))=>mode_state.tool_started(id),
                                 (Some("tool_result"),Some(id))=>mode_state.tool_finished(id),
                                 _=>{}
