@@ -9,11 +9,13 @@
  * own function and everything after that is shared.
  */
 import type { AccountInfo, AccountUsageEntry, OAuthProfileData } from "./api-settings";
+import { codexCreditLines } from "../../shared/codex-credit-status";
 import { capRefusal, type CapState } from "../../shared/account-usage-caps";
 import type { ClaudeLimitResets, LimitBucket, ResetCredits } from "../../types/chat";
 import { bucketResetsAt } from "@/components/settings/accounts/account-usage-format";
 
 export interface SwitchAccount {
+  creditLines?: string[];
   id: string;
   label: string;
   /** "Max", "Pro", "Plus"… when the provider says. */
@@ -102,6 +104,7 @@ export function claudeSwitchAccount(entry: AccountUsageEntry, info?: AccountInfo
 }
 
 export interface CodexAccountLike {
+  creditHold?: import("../../shared/codex-credit-status").CodexCreditHold;
   id: string;
   label: string;
   type: string;
@@ -110,6 +113,7 @@ export interface CodexAccountLike {
   capState?: CapState;
 }
 export interface CodexUsageLike {
+  codexRateLimits?: import("../../shared/codex-credit-status").CodexRateLimits;
   fiveHour?: number;
   sevenDay?: number;
   session?: LimitBucket;
@@ -121,6 +125,7 @@ export interface CodexUsageLike {
 export function codexSwitchAccount(account: CodexAccountLike, usage: CodexUsageLike, plan: string | null): SwitchAccount {
   let refusal: string | null = null;
   let signedOut = false;
+  if(account.creditHold && !account.creditHold.clearedAt && (account.creditHold.until == null || account.creditHold.until > Date.now()/1000)) refusal="Held · credits depleted";
   if (account.status === "disabled") refusal = "Disabled";
   else if (account.signedOut) { refusal = "Signed out · sign in again"; signedOut = account.type === "chatgpt"; }
   refusal ??= limitRefusal(
@@ -130,6 +135,7 @@ export function codexSwitchAccount(account: CodexAccountLike, usage: CodexUsageL
   refusal ??= capRefusal(account.capState);
   return {
     id: account.id,
+    creditLines: codexCreditLines(usage.codexRateLimits),
     label: account.label,
     plan,
     fiveHourPct: percent(usage.session?.utilization ?? usage.fiveHour),

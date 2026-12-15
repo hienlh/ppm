@@ -1,0 +1,7 @@
+{
+  "note": "Quota/error fields only from 2026-12-15 rollout. CamelCase is app-server wire mapping. No conversation, account identity or credentials.",
+  "success": {"rateLimits":{"limitId":"codex","planType":"self_serve_business_prolite","primary":{"usedPercent":2,"windowDurationMins":10080,"resetsAt":1797930786},"secondary":null,"credits":{"hasCredits":false,"unlimited":false,"balance":null},"individualLimit":null,"spendControlReached":null,"rateLimitReachedType":null}},
+  "depletion": {"rateLimits":{"limitId":"premium","primary":null,"secondary":null,"credits":{"hasCredits":false,"unlimited":false,"balance":null},"individualLimit":null,"spendControlReached":null,"rateLimitReachedType":"workspace_member_credits_depleted"}},
+  "error": {"error":{"message":"Your workspace is out of credits. Ask your workspace owner to refill in order to continue.","codexErrorInfo":"usageLimitExceeded"}},
+  "complete": {"turn":{"status":"completed","error":null}}
+}

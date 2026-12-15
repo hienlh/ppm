@@ -37,6 +37,7 @@ pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/settings/ui-prefs"),
     ("PUT", "/api/accounts/settings"),
     ("PUT", "/api/codex-accounts/strategy"),
+    ("PUT", "/api/codex-fallback"),
     ("PUT", "/api/antigravity-accounts/strategy"),
     ("POST", "/api/speech/install"),
     ("POST", "/api/speech/uninstall"),

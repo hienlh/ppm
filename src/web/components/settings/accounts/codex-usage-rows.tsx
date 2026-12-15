@@ -15,6 +15,7 @@
  */
 
 import { AccountUsageBar } from "./account-bucket-row";
+import { codexCreditLines } from "../../../../shared/codex-credit-status";
 import { formatResetTime } from "./account-usage-format";
 import type { Usage } from "./use-codex-accounts";
 import { capOf, type UsageCaps } from "../../../../shared/account-usage-caps";
@@ -25,6 +26,7 @@ function toPct(v?: number): number | null { return v != null ? Math.round(v * 10
 export function CodexUsageRows({ usage, caps }: { usage: Usage; caps?: UsageCaps | null }) {
   // Nothing was read — show the shape of the answer rather than an empty card.
   const unread = usage.session == null && usage.weekly == null;
+  const details = codexCreditLines(usage.codexRateLimits);
   return (
     <div className="space-y-2">
       {(unread || usage.session != null) && (
@@ -33,6 +35,11 @@ export function CodexUsageRows({ usage, caps }: { usage: Usage; caps?: UsageCaps
       {(unread || usage.weekly != null) && (
         <AccountUsageBar label="Weekly" pct={toPct(usage.sevenDay)} reset={formatResetTime(usage.weekly)} resetsAt={usage.weekly?.resetsAt} cap={capOf(caps, "weekly")} />
       )}
+      {details.length === 1 && <p className="text-[10px] text-text-secondary tabular-nums">{details[0]}</p>}
+      {details.length > 1 && <details className="text-[10px] text-text-secondary tabular-nums">
+        <summary className="cursor-pointer">{details[0]}</summary>
+        {details.slice(1).map((line,i) => <p key={i}>{line}</p>)}
+      </details>}
     </div>
   );
 }

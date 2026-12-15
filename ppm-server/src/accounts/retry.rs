@@ -52,6 +52,7 @@ fn codex_texts(p: &Value) -> (&str, String) {
 /// Why Codex refused the account behind a turn, when another account could take it:
 /// its login is gone, or its usage limit is reached.
 pub(crate) fn codex_refusal(p: &Value) -> Option<&'static str> {
+    if super::codex_credit_hold::depletion(p).is_some() { return Some("Codex depleted — checking approved fallback accounts"); }
     let (reason, details) = codex_texts(p);
     if CODEX_AUTH.is_match(&details) {
         Some("Account signed out — switching account")
@@ -362,18 +363,20 @@ pub(crate) async fn codex_switch(
     current: String,
     reason: &'static str,
 ) -> Result<Option<(String, String, Value)>, api::Failure> {
-    let picked = super::codex_accounts::select(&s, Some(&current)).await?;
+    let picked = super::codex_fallback::select(&s, &thread, &current).await?;
     let Some(id) = picked["id"].as_str().map(str::to_owned) else {
         return Ok(None);
     };
     api::db(s, move |db| {
-        super::bind(db, &thread, "codex", &id)?;
-        let a = store::account(db, "codex", &id)?.unwrap_or_default();
+        let tx=db.unchecked_transaction()?;
+        let a = super::codex_fallback::authorize(&tx,&thread,&id)?;
+        super::bind(&tx, &thread, "codex", &id)?;
         let home = a["home"]
             .as_str()
             .ok_or_else(|| api::bad("Account login is unavailable."))?
             .to_owned();
         let event = json!({"type":"account_retry","reason":reason,"accountId":id,"accountLabel":a["label"]});
+        tx.commit()?;
         Ok(Some((id, home, event)))
     })
     .await

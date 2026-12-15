@@ -24,7 +24,7 @@ async function freePort(port) {
   await new Promise((ok, no) => { s.once('error', no); s.listen(port, '127.0.0.1', ok); });
   await new Promise(r => s.close(r));
 }
-export async function start({ sessionTools = false } = {}) {
+export async function start({ sessionTools = false, codexFixture } = {}) {
   assert.equal(process.platform, 'win32', 'Run browser matrix on Windows');
   memoryGate();
   const out = resolve(process.argv[2] ?? assert.fail('fresh output directory required'));
@@ -49,8 +49,8 @@ export async function start({ sessionTools = false } = {}) {
     PPM_MATRIX_OUTPUT: out,
     PPM_RS_CLAUDE_SDK_HOST: '1',
     HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1,localhost' };
-  if (sessionTools) {
-    const fixture = fileURLToPath(new URL('./rules-matrix-codex.mjs', import.meta.url));
+  if (sessionTools || codexFixture) {
+    const fixture = codexFixture ?? fileURLToPath(new URL('./rules-matrix-codex.mjs', import.meta.url));
     env.PPM_RS_CODEX_CLI = join(bin, 'matrix-codex.cmd');
     writeFileSync(env.PPM_RS_CODEX_CLI, `@echo off\r\n"${process.execPath}" "${fixture}" %*\r\n`);
   }

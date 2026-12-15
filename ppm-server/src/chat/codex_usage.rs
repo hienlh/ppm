@@ -1,4 +1,6 @@
 use serde_json::{json, Value};
+#[path = "codex_quota_snapshot.rs"]
+mod quota_snapshot;
 
 fn iso(ms: i64) -> Option<String> {
     let stamp = jiff::Timestamp::from_millisecond(ms).ok()?;
@@ -7,6 +9,7 @@ fn iso(ms: i64) -> Option<String> {
 
 pub fn quota(params: &Value) -> Value {
     let mut out = json!({});
+    if let Some(snapshot) = quota_snapshot::read(params) { out["codexRateLimits"] = snapshot; }
     let snap = &params["rateLimits"];
     let now = jiff::Timestamp::now().as_millisecond();
     for (slot, fallback_long) in [("primary", false), ("secondary", true)] {

@@ -208,6 +208,20 @@ pub(super) async fn patch(
     raw: Bytes,
 ) -> api::Reply {
     let b = body(&raw);
+    if b.get("clearCreditHold").is_some() {
+        if b["clearCreditHold"] != true { return Err(bad("clearCreditHold must be true")); }
+        let lookup=id.clone();
+        let (account,card)=api::db(s.clone(), move |db| {
+            let account=super::codex_credit_hold::clear(db,&lookup,chrono::Utc::now().timestamp())?;
+            let card=match account["creditHold"]["incidentId"].as_str() {
+                Some(id)=>crate::assistant::card_store::read(db,id)?, None=>None,
+            };
+            Ok((account,card))
+        }).await?;
+        s.account_codex.clear_refusal(&id);
+        if let Some(card)=card {crate::assistant::card_store::announce(&s,&card,false,"resolved").await;}
+        return Ok(api::ok(account));
+    }
     if let Some(patch) = b.get("usageCaps").cloned() {
         return api::db(s, move |db| {
             let mut a = store::account(db, "codex", &id)?
@@ -789,6 +803,7 @@ async fn cap_blocks(s: &Server, accounts: &[&Value]) -> Vec<Option<usage_caps::C
 }
 /// TS `dailyGuardError`: the refusal of a turn on a live chat whose account opted into pacing and is over its cap.
 pub(crate) async fn guard_refusal(s: &Server, a: &Value) -> Option<String> {
+    if super::codex_credit_hold::active(a,chrono::Utc::now().timestamp()) { return Some(super::codex_credit_hold::message(a)); }
     if a["dailyGuardEnabled"] == false {
         return None;
     }
@@ -829,6 +844,7 @@ pub(crate) async fn select_excluding(s: &Server, rotate_from: Option<&str>, excl
     let eligible: Vec<Value> = accounts
         .into_iter()
         .filter(|a| a["status"] == "active")
+        .filter(|a| !super::codex_credit_hold::active(a, chrono::Utc::now().timestamp()))
         .filter(|a| {
             let id = a["id"].as_str().unwrap_or("");
             if rotate_from.is_some_and(|from| from == id || s.account_codex.refusal(id).is_some()) {
@@ -846,6 +862,7 @@ pub(crate) async fn select_excluding(s: &Server, rotate_from: Option<&str>, excl
     // An account at its own usage cap is never handed out, not even when nothing else is left.
     let capped = cap_blocks(s, &refs).await;
     for ((a, q), cap) in eligible.into_iter().zip(usages).zip(capped) {
+        if super::codex_credit_hold::reading_current(&a,&q,chrono::Utc::now().timestamp()) && super::codex_credit_hold::observe(s,a["id"].as_str().unwrap_or(""),"",&q).await? { continue; }
         if cap.is_some() {
             continue;
         }
@@ -886,6 +903,7 @@ pub(crate) async fn select_one_shot(s: &Server, exclude: &[String]) -> Result<Va
     let eligible: Vec<Value> = accounts
         .into_iter()
         .filter(|a| a["status"] == "active")
+        .filter(|a| !super::codex_credit_hold::active(a, chrono::Utc::now().timestamp()))
         .filter(|a| {
             let id = a["id"].as_str().unwrap_or("");
             s.account_codex.refusal(id).is_none() && !exclude.iter().any(|x| x == id)
@@ -895,6 +913,7 @@ pub(crate) async fn select_one_shot(s: &Server, exclude: &[String]) -> Result<Va
     let usages = usages_of(s, &refs).await;
     let capped = cap_blocks(s, &refs).await;
     for ((a, q), cap) in eligible.into_iter().zip(usages).zip(capped) {
+        if super::codex_credit_hold::reading_current(&a,&q,chrono::Utc::now().timestamp()) && super::codex_credit_hold::observe(s,a["id"].as_str().unwrap_or(""),"",&q).await? { continue; }
         if cap.is_some() {
             continue;
         }
