@@ -11,6 +11,7 @@ import { SESSION_HISTORY_TOOLS } from "./session-history-tools.ts";
 import { MEMORY_TOOLS } from "./memory-tools.ts";
 import { JOURNAL_TOOLS } from "./journal.ts";
 import { PPM_LOGS_SEARCH_TOOL } from "./assistant-system-tool-names.ts";
+import { NEXT_STEP_TOOL } from "./next-step.ts";
 import { SESSION_COLLAB_TOOLS } from "./session-collab.ts";
 import { SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
 import { VAULT_TOOLS } from "./vault.ts";
@@ -26,11 +27,11 @@ export const TERMINAL_TOOLS = [READ_TERMINAL_TOOL, RUN_IN_TERMINAL_TOOL] as cons
 /**
  * What `/api/tab-tools-mcp` serves: the tools that show or read something on the user's side, and
  * the session-history tools that read the project's other chats, the memory tools, the journal tools and the
- * PPM Assistant's log search (ppm-rs offers it to every chat).
+ * PPM Assistant's log search (ppm-rs offers it to every chat), and the next-step box under an answer.
  */
 export const TAB_TOOLS = [
   OPEN_FILE_TOOL, OPEN_PREVIEW_TOOL, OPEN_URL_TOOL, OPEN_BRANCH_REVIEW_TOOL, LIST_TABS_TOOL, CLOSE_TABS_TOOL, ...TERMINAL_TOOLS, ...SESSION_HISTORY_TOOLS, ...MEMORY_TOOLS,
-  ...JOURNAL_TOOLS, PPM_LOGS_SEARCH_TOOL,
+  ...JOURNAL_TOOLS, PPM_LOGS_SEARCH_TOOL, NEXT_STEP_TOOL,
 ] as const;
 /**
  * What `/api/sessions-mcp` serves: opening another PPM session and messaging the project's

@@ -51,6 +51,7 @@ import type { AutoApprovedEvent } from "../../shared/remembered-approvals";
 import { marksFromGreeting } from "../components/chat/ai-approved-marks-context";
 import { isSuggestionStale, rememberTurnId, suggestionFromWire, type ChatSuggestion } from "@/lib/next-message-suggestion";
 import type { SuggestionFeedbackMessage } from "../../shared/next-message-suggestions";
+import { nextStepFromEvent, type NextStepBox } from "@/lib/next-step";
 import type { QueuedMessage } from "../../shared/chat-queue";
 import { showsRunLine, type RunOutcome } from "../../shared/run-outcome";
 
@@ -184,6 +185,8 @@ interface UseChatReturn {
   suggestion: ChatSuggestion | null;
   /** Tell the server what became of a suggestion (it backs off after repeated dismissals). */
   sendSuggestionFeedback: (id: string, action: SuggestionFeedbackMessage["action"]) => void;
+  /** The next-step box under the last answer (ppm/155), cleared like the suggestion. */
+  nextStep: NextStepBox | null;
   /** The git worktree this chat runs in, once its CLI reported one. */
   worktree: SessionWorktree | null;
   /** A new Claude chat's choice to run in a worktree of its own, sent with its first message. */
@@ -340,6 +343,7 @@ export function useChat(
   const [runOutcome, setRunOutcome] = useState<RunOutcome | null>(null);
   const [aiApprovedMarks, setAiApprovedMarks] = useState<ReadonlyMap<string, AutoApprovedEvent>>(() => new Map());
   const [suggestion, setSuggestion] = useState<ChatSuggestion | null>(null);
+  const [nextStep, setNextStep] = useState<NextStepBox | null>(null);
   /** Turn ids this socket saw start, newest last: a suggestion for an older one is out of date. */
   const seenTurnIdsRef = useRef<string[]>([]);
   const [worktree, setWorktree] = useState<SessionWorktree | null>(null);
@@ -1292,6 +1296,7 @@ export function useChat(
       }
       // A new turn: whatever was suggested after the last one no longer applies.
       setSuggestion(null);
+      setNextStep(null);
       return;
     }
 
@@ -1305,6 +1310,17 @@ export function useChat(
     if ((data as any).type === "next_message_suggestion_cleared") {
       const clearedId = (data as unknown as { id?: unknown }).id;
       setSuggestion((cur) => (cur && cur.id === clearedId ? null : cur));
+      return;
+    }
+    // The next-step box, under the same rules.
+    if ((data as any).type === "next_step") {
+      const box = nextStepFromEvent(data, seenTurnIdsRef.current);
+      if (box) setNextStep(box);
+      return;
+    }
+    if ((data as any).type === "next_step_cleared") {
+      const clearedId = (data as unknown as { id?: unknown }).id;
+      setNextStep((cur) => (cur && cur.id === clearedId ? null : cur));
       return;
     }
 
@@ -1419,7 +1435,7 @@ export function useChat(
       if (!wasActive && p !== "idle") turnFinalizedRef.current = false;
       if (p !== "idle") historyActivityRef.current++;
       // A new turn is running, so the last one's stop (and its suggestion) no longer describe the session.
-      if (p !== "idle") { setTurnStop(null); setSuggestion(null); setRunOutcome(null); }
+      if (p !== "idle") { setTurnStop(null); setSuggestion(null); setRunOutcome(null); setNextStep(null); }
       setPhase(p);
       phaseRef.current = p;
       setConnectingElapsed(p === "connecting" ? ((data as any).elapsed ?? 0) : 0);
@@ -1514,6 +1530,8 @@ export function useChat(
         const greeted = suggestionFromWire(state.suggestion);
         setSuggestion(greeted && !isSuggestionStale(greeted.turnId, seenTurnIdsRef.current) ? greeted : null);
       }
+      if (p !== "idle") setNextStep(null);
+      else if ("nextStep" in state) setNextStep(nextStepFromEvent(state.nextStep, seenTurnIdsRef.current));
       // Read back from the session trace on every connect: the transcript has no record of them.
       if ("aiApproved" in state) setAiApprovedMarks(marksFromGreeting(state.aiApproved));
       // The server is the only holder of when the cache was last written and how big the
@@ -1720,6 +1738,7 @@ export function useChat(
     currentTurnIdRef.current = null;
     seenTurnIdsRef.current = [];
     setSuggestion(null);
+    setNextStep(null);
     setEffortStatus(undefined);
     // Clear ephemeral pre-compact expansions on session change
     setExpansions(new Map());
@@ -1882,6 +1901,7 @@ export function useChat(
       setTurnStop(null);
       setSuggestion(null);
       setRunOutcome(null);
+      setNextStep(null);
 
       // Random as well as ordered: `turn_started` hands this id back, and a binding keyed by it
       // must never match a message another tab sent in the same millisecond.
@@ -2298,6 +2318,7 @@ export function useChat(
     aiApprovedMarks,
     suggestion,
     sendSuggestionFeedback,
+    nextStep,
     worktree,
     worktreeWanted,
     setWorktreeWanted,

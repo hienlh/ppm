@@ -40,12 +40,15 @@ await compare('/api/settings/ui-prefs');
 for(const p of ['/api/settings/theme','/api/settings/themes','/api/settings/keybindings','/api/tasks/projects','/api/project/contract/chat/sessions','/api/project/contract/tags','/api/project/contract/git/repos','/api/project/contract/specs','/api/project/contract/designs','/api/chat/sessions/running','/api/assistant/main-session','/api/assistant/waiting','/api/schedules','/api/org','/api/android/capabilities','/api/remote-desktop/capabilities','/api/web-browser/capabilities','/api/tunnel/named/status']) await compare(p);
 // Voice replies (TS `voice-replies-2026-12`) are ported in ppm/89 Batch 3; until then their entry is left out.
 const noDates=([status,v])=>[status,JSON.parse(JSON.stringify(v,(key,val)=>["answeredAt","lastSkipAt"].includes(key)?typeof val:val))];
-const noVoiceReplies=([status,v])=>[status,JSON.parse(JSON.stringify(v,(key,val)=>key==='voice-replies-2026-12'?undefined:Array.isArray(val)?val.filter(x=>x!=='voice-replies-2026-12'&&x?.id!=='voice-replies-2026-12'):val))];
+// The next-step box's two questions (ppm/155) only ppm-rs asks; they and the switches a new install's answers write are left out too.
+const NOT_IN_TS=['voice-replies-2026-12','next-step-box-2026-12','next-step-fallback-2026-12'];
+const noVoiceReplies=([status,v])=>[status,JSON.parse(JSON.stringify(v,(key,val)=>NOT_IN_TS.includes(key)?undefined:Array.isArray(val)?val.filter(x=>!NOT_IN_TS.includes(x)&&!NOT_IN_TS.includes(x?.id)):val))];
+const noNextStep=([status,v])=>[status,JSON.parse(JSON.stringify(v,(key,val)=>key==='next_step_fallback'?undefined:key==='ppm_tools'&&val&&typeof val==='object'&&!Array.isArray(val)?Object.fromEntries(Object.entries(val).filter(([t])=>t!=='next_step')):val))];
 await compare('/api/feature-intros','GET',undefined,true,([status,v])=>noVoiceReplies(noDates([status,v])));
 await compare('/api/logs/issues/summary','GET',undefined,true,([s,v])=>[s,{...v,data:v.data&&{...v.data,running:typeof v.data.running}}]);
 await compare('/api/upgrade','GET',undefined,true,([s,v])=>[s,{...v,data:v.data&&{...v.data,installMethod:['bun','binary'].includes(v.data.installMethod)?'runtime':v.data.installMethod}}]);
 await compare('/api/trace','GET',undefined,false);
-await compare('/api/settings/ai');
+await compare('/api/settings/ai','GET',undefined,true,noNextStep);
 for(const patch of [
   {default_provider:'missing'},
   {providers:{claude:{permission_mode:'invalid'}}},
@@ -54,8 +57,8 @@ for(const patch of [
   {providers:{claude:{api_key:'••••1234'}}},
   {memory_warn_free_gb:2.25},
   {ppm_tools:{invalid:true}},
-])await compare('/api/settings/ai','PUT',patch);
-await compare('/api/settings/ai');
+])await compare('/api/settings/ai','PUT',patch,true,noNextStep);
+await compare('/api/settings/ai','GET',undefined,true,noNextStep);
 await compare('/api/project/contract/chat/providers');
 await compare('/api/project/contract/chat/prepare','POST',{providerId:'absent'});
 for(const action of ['skip','skip','answer']){

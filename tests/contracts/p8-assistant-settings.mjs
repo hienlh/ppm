@@ -11,7 +11,11 @@ const servers=[
   ["rust",Number(process.env.PPM_RS_PORT),process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
   ["ts",Number(process.env.PPM_RS_PORT)+2,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
 ];
-const norm=value=>JSON.parse(JSON.stringify(value,(key,v)=>key==="providers"&&Array.isArray(v)?"<providers>":v)
+// The next-step box's two questions (ppm/155) only ppm-rs asks: left out of the feature-intros answers.
+const RUST_ONLY_INTROS=["next-step-box-2026-12","next-step-fallback-2026-12"];
+const norm=value=>JSON.parse(JSON.stringify(value,(key,v)=>key==="providers"&&Array.isArray(v)?"<providers>"
+    :RUST_ONLY_INTROS.includes(key)?undefined
+    :Array.isArray(v)?v.filter(x=>!RUST_ONLY_INTROS.includes(x)&&!RUST_ONLY_INTROS.includes(x?.id)):v)
   .replace(/"(at|undoneAt)":\d+/g,'"$1":"T"')
   .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g,"UUID"));
 const DAY=86_400_000;

@@ -481,6 +481,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         let extra_codex = initial.codex_account_homes.clone();
         let ppm_memory = crate::memory::enabled(&initial.ai);
         let include_journal = tab_tools_mcp && ppm_tool_on(&initial.ai, "journal_append");
+        let include_next_step = tab_tools_mcp && ppm_tool_on(&initial.ai, crate::next_step::TOOL);
         let include_agy = crate::antigravity::connection::is_available(None);
         if let Ok(built) = tokio::task::spawn_blocking(move || {
             let mut out = provider::build_shared_provider_context(
@@ -513,6 +514,12 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                     out.push_str("\n\n");
                     out.push_str(provider::JOURNAL_GUIDE);
                 }
+            }
+            if include_next_step {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(provider::NEXT_STEP_GUIDE);
             }
             out
         })

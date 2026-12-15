@@ -18,6 +18,7 @@ import { SPEC_TOOLS } from "../../../shared/spec-tools";
 import { MEMORY_TOOLS } from "../../../shared/memory-tools";
 import { JOURNAL_TOOLS } from "../../../shared/journal";
 import { PPM_LOGS_SEARCH_TOOL } from "../../../shared/assistant-system-tool-names";
+import { NEXT_STEP_TOOL } from "../../../shared/next-step";
 import type { SessionCollabSettings } from "../../../shared/session-collab-settings";
 import { VAULT_TOOLS } from "../../../shared/vault";
 import { PPM_TASK_TOOLS } from "../../../shared/ppm-task-tools";
@@ -271,6 +272,10 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Search PPM's logs",
     note: "Reads lines from PPM's own logs (ppm.log, the tunnel's and the browsers' console), at most 500. Secrets, home paths, e-mail addresses, project names and full chat ids are taken out first. Changes nothing.",
   },
+  next_step: {
+    label: "Next-step box",
+    note: "At the end of a turn that leaves you a decision, the AI puts a short question and up to three reply buttons under its answer. A button sends its label as your message; Ctrl/⌘+Enter presses the first while the message box is empty.",
+  },
 };
 
 const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }> = [
@@ -338,6 +343,7 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
   },
   { title: "Memory", intro: "PPM's memory store, shared by Claude, Codex and Antigravity.", tools: MEMORY_TOOLS },
   { title: "Logs", intro: "PPM's own logs, as the Logs window shows them.", tools: [PPM_LOGS_SEARCH_TOOL] },
+  { title: "Next step", intro: "Reply buttons under an answer, in PPM and on Telegram. Settings → AI Provider also has the fallback for when the AI does not fill it.", tools: [NEXT_STEP_TOOL] },
 ];
 
 export function ToolsSettingsSection() {

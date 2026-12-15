@@ -84,6 +84,8 @@ pub enum Action {
     Team(TeamPress),
     /// The next-message suggestion under an Assistant answer (`suggestion_button.rs`).
     Suggestion(super::suggestion_parts::SuggestionPress),
+    /// One reply of the next-step box under an Assistant answer (`suggestion_button.rs`); `suggestion_id` is the box's.
+    NextStep(super::suggestion_parts::SuggestionPress),
 }
 
 /// The PPM Tasks pieces wired into the Telegram inbound router.
@@ -1476,7 +1478,11 @@ impl Inbound {
             return;
         }
         if let Action::Suggestion(press) = &action {
-            self.press_suggestion(chat, press, &group, cq).await;
+            self.press_suggestion(chat, press, &group, cq, false).await;
+            return;
+        }
+        if let Action::NextStep(press) = &action {
+            self.press_suggestion(chat, press, &group, cq, true).await;
             return;
         }
         if let Action::Team(press) = &action {
@@ -1492,7 +1498,7 @@ impl Inbound {
             self.remove_buttons(chat, message_id);
         }
         match action {
-            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) | Action::Team(_) | Action::Suggestion(_) => {}
+            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) | Action::Desk(_) | Action::Task(_) | Action::Team(_) | Action::Suggestion(_) | Action::NextStep(_) => {}
             Action::VoiceEnable => {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
@@ -1548,9 +1554,9 @@ impl Inbound {
         }
     }
 
-    /// The next-message suggestion under an answer: sent as if typed here, unless the chat moved on since it was offered.
-    /// Either way its button goes (only its row: the answer keeps any other).
-    async fn press_suggestion(&self, chat: &str, press: &super::suggestion_parts::SuggestionPress, group: &str, cq: &Value) {
+    /// The next-message suggestion under an answer, or one reply of its next-step box (`next_step`): sent as if typed
+    /// here, unless the chat moved on since it was offered. Either way its row goes (the answer keeps any other).
+    async fn press_suggestion(&self, chat: &str, press: &super::suggestion_parts::SuggestionPress, group: &str, cq: &Value, next_step: bool) {
         use super::suggestion_parts::{markup_task, suggestion_echo_html, suggestion_stale, without_button, StaleFacts, SUGGESTION_OUT_OF_DATE, SUGGESTION_SENT};
         self.deps.codes.drop_group(group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
@@ -1566,7 +1572,11 @@ impl Inbound {
             press,
             &StaleFacts {
                 bound_session_id: bound.as_deref(),
-                current_id: service.as_ref().and_then(|s| s.current(&press.session_id)).map(|s| s.id),
+                current_id: if next_step {
+                    super::suggestion_button::live_next_source().and_then(|s| s.current(&press.session_id)).map(|b| b.id)
+                } else {
+                    service.as_ref().and_then(|s| s.current(&press.session_id)).map(|s| s.id)
+                },
                 live: ports::get().and_then(|p| p.control.live_state(&press.session_id)),
                 same_session: &same_session,
             },
@@ -1576,7 +1586,7 @@ impl Inbound {
             let _ = self.deps.client.answer_callback_query(id, Some(SUGGESTION_OUT_OF_DATE)).await;
             return;
         }
-        if let Some(s) = service {
+        if let (Some(s), false) = (service, next_step) {
             s.feedback(&press.suggestion_id, true);
         }
         let _ = self.deps.client.answer_callback_query(id, Some(SUGGESTION_SENT)).await;
