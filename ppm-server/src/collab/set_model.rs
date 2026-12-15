@@ -205,6 +205,8 @@ mod tests {
             db.execute("INSERT INTO projects(name,path,sort_order) VALUES('other',?1,1)", [other.to_str().unwrap()]).unwrap();
             for (id, project, title) in [(MANAGER, "demo", "QL Demo"), (WORKER, "demo", "Worker"), (PLAIN, "demo", "Plain"), (OTHER_PROJECT_CHAT, "other", "Elsewhere")] {
                 db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,?2,?3,'2026-12-10T00:00:00.000Z')", rusqlite::params![id, project, title]).unwrap();
+                // A chat is named by the title PPM persisted (`session_titles`), as the session tools read it.
+                db.execute("INSERT INTO session_titles(session_id,title) VALUES(?1,?2)", rusqlite::params![id, title]).unwrap();
             }
             db.execute(
                 "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?1,?1,?2,'claude','user',1)",
