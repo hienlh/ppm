@@ -1,6 +1,6 @@
 # ppm/327: urgent Claude usage hotfix
 
-Branch: `fix/ppm327-usage-hotfix`, based on `0d0c6eda2693a2714c5bd4a9d071a01382960a83`.
+Branch: `fix/ppm327-usage-hotfix`, rebased cleanly onto `f9133951680684a005e8b7aeae3dadcb028ae4a0` (original base `0d0c6eda2693a2714c5bd4a9d071a01382960a83`).
 
 ## Problem and change
 
@@ -24,6 +24,8 @@ A reading requires OAuth scope, not a particular token lifetime. A profile-scope
 Windows account-card tests: 13 pass, 60 assertions. Full TypeScript check and web production build passed. Final reviewed Rust run: 24 targeted tests and 28 provider-lint tests passed; clippy passed with the documented baseline allowances; plain non-test cargo build passed. Windows release-fast cross-build passed on the Mac. Windows headless desktop and phone entry checks passed against the actual executable, including refresh POST, safe identity/duplicate display, error/unknown state and 28/26px button heights. First phone attempt was blocked by the guided tour; corrected the fixture to seed a complete dismissed-onboarding state, then both viewports passed in 3.3 seconds. Rust runs only on the Mac; Windows browser check uses a scratch HOME and PPM_RS_HOME under D:, fake account data, and a dead outbound proxy. No install, merge or push.
 
 Plain clippy on the base has three existing errors (`invisible_characters` in chat/socket.rs and two `never_loop` errors in cli/lifecycle.rs). Targeted lint runs allow those two known lint categories; other diagnostics remain enabled.
+
+Rebase verification: all four hotfix commits are unchanged according to `git range-diff`; rebased sequence ends at `2ac7bfd64`. Comparing that tree with validated `86c1aa12c`, differences are only the nine upstream ppm/325 test/report files. The full tree excluding `tests/**` and `plans/reports/**` is identical. No rebuild is needed for this rebase; the executable and web assets below still correspond to the same production source.
 
 ## Artifact and review
 
