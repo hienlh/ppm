@@ -83,6 +83,8 @@ export interface ChatFooterToolsProps {
   onSelectAccount?: (accountId: string, label: string | null) => Promise<string | null>;
   /** Bumped by the usage-limit banner's View usage: opens the usage menu as the ring does. */
   openUsageSignal?: number;
+  /** ··· → Find in chat: opens the transcript's find bar. */
+  onFind?: () => void;
   onSelectSession?: (session: SessionInfo) => void;
   /** Inside a design tab: History lists only that design's sessions. */
   historyFilter?: string;
@@ -104,7 +106,7 @@ export interface ChatFooterToolsProps {
 }
 
 export function ChatFooterTools({
-  tabId, projectName, usageInfo, usageLoading, lastFetchedAt, onRefreshUsage, sessionId, providerId, pickedAccountLabel, pickedAccountId, onSelectAccount, openUsageSignal,
+  tabId, projectName, usageInfo, usageLoading, lastFetchedAt, onRefreshUsage, sessionId, providerId, pickedAccountLabel, pickedAccountId, onSelectAccount, openUsageSignal, onFind,
   onSelectSession, historyFilter, isConnected, onReload, connectionTrouble, teamActivity, teamMessages, onTeamOpen, canBeAgent = true,
   contextPct, onCompact, model,
 }: ChatFooterToolsProps) {
@@ -324,6 +326,7 @@ export function ChatFooterTools({
                 onOpenDebug: () => { close(); setDebugOpen(true); },
                 onShowLogs: () => { close(); openLogs({ chat: sessionId }); },
               } : null}
+              onFind={onFind ? () => { close(); onFind(); } : undefined}
               bookmarks={canExport ? { count: bookmarkList?.length ?? null, onOpen: () => setMoreView("bookmarks") } : null}
               onLearnFromTurn={sessionId ? () => { close(); askLearnFromTurn(sessionId); } : undefined}
               onExportMarkdown={canExport ? () => {

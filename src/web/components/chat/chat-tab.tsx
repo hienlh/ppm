@@ -692,6 +692,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   }, [queuedEdit.link, draft, saveDraft, draftBlocks]);
   const chatRootRef = useRef<HTMLDivElement>(null);
   const [openUsageSignal, setOpenUsageSignal] = useState(0);
+  const [findSignal, setFindSignal] = useState(0);
   useEscapeStopsTurn(chatRootRef, isStreaming, cancelStreaming);
   sendPermissionModeRef.current = sendPermissionMode;
   // Servers a call of this chat was refused for: its sign-in bar names them even when hidden there.
@@ -1767,6 +1768,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         onEdit={!isStreaming ? handleEdit : undefined}
         onReply={sessionId && !draftLoading && !editForking ? handleReply : undefined}
         onAskSide={sessionId && providerId === "claude" && !draftLoading && !editForking ? handleAskSide : undefined}
+        findSignal={findSignal}
         editingMsgId={editFork?.ownMsgId}
         sessionId={sessionId ?? undefined}
         providerId={providerId}
@@ -1873,6 +1875,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             pickedAccountId={servingAccount?.id ?? (claimMatchesProvider ? pickedAccountId ?? null : null)}
             onSelectAccount={!preparation.pending && !firstSendPending ? handleSelectAccount : undefined}
             openUsageSignal={openUsageSignal}
+            onFind={() => setFindSignal((n) => n + 1)}
             onSelectSession={handleSelectSession}
             historyFilter={historyFilter}
             isConnected={isConnected}

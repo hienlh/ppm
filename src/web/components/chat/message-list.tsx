@@ -1,6 +1,7 @@
 import type { ReplyReference } from "../../../shared/chat-reply";
 import { createReplyReference, resolveReplyMessage } from "./message-reply-reference";
 import { SelectionQuoteToolbar } from "./selection-quote-toolbar";
+import { ChatFindBar } from "./chat-find-bar";
 import { excerptReply } from "@/lib/selection-quote";
 import { useEffect, useRef, useState, useMemo, useCallback, useLayoutEffect, startTransition } from "react";
 import { userMessageOrdinals } from "@/lib/message-ordinals";
@@ -53,6 +54,8 @@ interface MessageListProps {
   onReply?: (reply: ReplyReference) => void;
   /** Ask on the side about text selected in a message (a `/btw` with the quote). */
   onAskSide?: (text: string) => void;
+  /** Bumped by the chat's ··· → Find in chat. */
+  findSignal?: number;
   messages: ChatMessage[];
   messagesLoading?: boolean;
   /** Keep the current (stale) transcript on screen while loading instead of the
@@ -207,6 +210,7 @@ export function MessageList({
   onClearErrors,
   onReply,
   onAskSide,
+  findSignal,
   timeline,
 }: MessageListProps) {
   // Non-virtualized transcript: every message lives in the real DOM. Content that
@@ -841,6 +845,14 @@ export function MessageList({
       )}
       </div>
       {!windowView && onReply && <SelectionQuoteToolbar root={scrollEl} onQuote={handleQuote} onAskSide={onAskSide} />}
+      {!windowView && (
+        <ChatFindBar
+          root={scrollEl}
+          openSignal={findSignal}
+          hasOlder={canLoadOlderPage}
+          onLoadOlder={canLoadOlderPage ? () => { void onLoadOlderHistory!(); } : undefined}
+        />
+      )}
       {!windowView && <ChatScrollNav scrollElement={scrollEl} userIndices={userIndices} scrollToBottom={followBottom} hideOnPhone={dockApproval} />}
     </div>
   );
