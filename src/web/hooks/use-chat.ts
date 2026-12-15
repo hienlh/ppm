@@ -52,6 +52,7 @@ import { marksFromGreeting } from "../components/chat/ai-approved-marks-context"
 import { isSuggestionStale, rememberTurnId, suggestionFromWire, type ChatSuggestion } from "@/lib/next-message-suggestion";
 import type { SuggestionFeedbackMessage } from "../../shared/next-message-suggestions";
 import type { QueuedMessage } from "../../shared/chat-queue";
+import { showsRunLine, type RunOutcome } from "../../shared/run-outcome";
 
 /** The toast a session-collaboration card raises while its chat is not on screen. */
 function collabApprovalToast(input: SessionCollabApprovalInput): string {
@@ -169,6 +170,11 @@ interface UseChatReturn {
    * the transcript, so every history reload would otherwise wipe it.
    */
   turnStop: TurnStop | null;
+  /**
+   * How the last turn went when it was rough or failed (ppm/154's scorecard); null otherwise and
+   * while a turn runs. Kept apart from `messages`, like `turnStop`.
+   */
+  runOutcome: RunOutcome | null;
   /** The calls Smart's judge let run, by tool call id: the "AI-approved" marks, kept across reloads. */
   aiApprovedMarks: ReadonlyMap<string, AutoApprovedEvent>;
   /**
@@ -331,6 +337,7 @@ export function useChat(
   /** MCP servers this session's subprocess reported as needing a sign-in. */
   const [mcpNeedsAuth, setMcpNeedsAuth] = useState<string[]>([]);
   const [turnStop, setTurnStop] = useState<TurnStop | null>(null);
+  const [runOutcome, setRunOutcome] = useState<RunOutcome | null>(null);
   const [aiApprovedMarks, setAiApprovedMarks] = useState<ReadonlyMap<string, AutoApprovedEvent>>(() => new Map());
   const [suggestion, setSuggestion] = useState<ChatSuggestion | null>(null);
   /** Turn ids this socket saw start, newest last: a suggestion for an older one is out of date. */
@@ -1372,6 +1379,15 @@ export function useChat(
       return;
     }
 
+    if ((data as any).type === "run_outcome") {
+      // Graded after the turn's `done`, so a new turn may already run: it is about the turn before.
+      if (phaseRef.current === "idle") {
+        const o = (data as any).outcome as RunOutcome | undefined;
+        setRunOutcome(showsRunLine(o) ? o : null);
+      }
+      return;
+    }
+
     if ((data as any).type === "effort_status") {
       setEffortStatus(((data as any).status as EffortStatus | undefined) ?? null);
       return;
@@ -1403,7 +1419,7 @@ export function useChat(
       if (!wasActive && p !== "idle") turnFinalizedRef.current = false;
       if (p !== "idle") historyActivityRef.current++;
       // A new turn is running, so the last one's stop (and its suggestion) no longer describe the session.
-      if (p !== "idle") { setTurnStop(null); setSuggestion(null); }
+      if (p !== "idle") { setTurnStop(null); setSuggestion(null); setRunOutcome(null); }
       setPhase(p);
       phaseRef.current = p;
       setConnectingElapsed(p === "connecting" ? ((data as any).elapsed ?? 0) : 0);
@@ -1486,6 +1502,11 @@ export function useChat(
       // says how the last turn ended. A greeting without the field (a model switch) keeps it.
       if (p !== "idle") setTurnStop(null);
       else if ("turnStop" in state) setTurnStop((state.turnStop as TurnStop | null) ?? null);
+      if (p !== "idle") setRunOutcome(null);
+      else if ("runOutcome" in state) {
+        const o = state.runOutcome as RunOutcome | null;
+        setRunOutcome(showsRunLine(o) ? o : null);
+      }
       // The server sends the current suggestion only while idle; a greeting without the field
       // (a model switch) leaves the one shown alone.
       if (p !== "idle") setSuggestion(null);
@@ -1694,6 +1715,7 @@ export function useChat(
     // Another session's subprocess saw another MCP state; its session_state brings its own.
     setMcpNeedsAuth([]);
     setTurnStop(null);
+    setRunOutcome(null);
     setWorktree(null);
     currentTurnIdRef.current = null;
     seenTurnIdsRef.current = [];
@@ -1859,6 +1881,7 @@ export function useChat(
       // Whatever ended the last turn, this message moves the session past it — and past its suggestion.
       setTurnStop(null);
       setSuggestion(null);
+      setRunOutcome(null);
 
       // Random as well as ordered: `turn_started` hands this id back, and a binding keyed by it
       // must never match a message another tab sent in the same millisecond.
@@ -2271,6 +2294,7 @@ export function useChat(
     promptCache,
     mcpNeedsAuth,
     turnStop,
+    runOutcome,
     aiApprovedMarks,
     suggestion,
     sendSuggestionFeedback,

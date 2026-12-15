@@ -4063,6 +4063,8 @@ impl Drop for DeviceRegistration{
 async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Provider, assistant: bool) {
     // The next-message suggestion on screen, only while the chat is idle (TS `suggestionForGreeting`).
     initial["suggestion"] = crate::suggestions::live::for_greeting(initial["sessionId"].as_str().unwrap_or_default(), initial["phase"] == "idle");
+    // How the last turn went when it was not clean (ppm/154's scorecard), only while the chat is idle.
+    initial["runOutcome"] = crate::learn::greeting_outcome(server, initial["sessionId"].as_str().unwrap_or_default().to_owned(), initial["phase"] == "idle").await;
     // The session's "AI-approved" marks (`aiApprovedMarks`); none when the trace cannot be read.
     let session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
     let home = server.home.clone();
@@ -4480,10 +4482,10 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             add_effort_status(&server,&h,&mut state).await;
                             add_entry_facts(&server,&h,&mut state).await;
                             let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
-                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","aiApproved","turnBindings","boundPermissionMode"]{
+                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","aiApproved","turnBindings","boundPermissionMode","runOutcome"]{
                                 if let Some(value)=state.get(key){reply[key]=value.clone();}
                             }
-                            if reply["phase"]!="idle"{reply["turnStop"]=Value::Null;}
+                            if reply["phase"]!="idle"{reply["turnStop"]=Value::Null;reply["runOutcome"]=Value::Null;}
                             if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
                             if let Some(frame)=turn_events_snapshot(&h){
                                 replayed_through=frame["streamSeq"].as_u64().unwrap_or(0);
@@ -5485,6 +5487,9 @@ impl Turn {
     }
     /// The approval request as the reference's provider yields it, into the trace before PPM decides it.
     fn trace_approval_request(&self, event: &Value) {
+        if event["hardLimits"].as_array().is_some_and(|l| !l.is_empty()) {
+            self.trace.lock().unwrap().note_hard_limit();
+        }
         let mut traced = event.clone();
         if let Some(o) = traced.as_object_mut() {
             o.shift_remove("origin");
@@ -7743,6 +7748,18 @@ async fn run(
         bash_spy_tasks: Default::default(),
         mode_continue: None,
     };
+    {
+        // ppm/154: each finished turn is graded and stored (`learn::scorecard`).
+        let sink = crate::learn::chat_sink(
+            turn.server.clone(),
+            turn.project.clone(),
+            turn.provider.as_str(),
+            turn.id.clone(),
+            turn.events.clone(),
+            turn.state.clone(),
+        );
+        turn.trace.lock().unwrap().set_scores(sink);
+    }
     rx.requests = Some(turn.preview.clone());
     rx.state = Some(turn.state.clone());
     loop {

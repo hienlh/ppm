@@ -8,7 +8,7 @@
 import {
   Terminal, MessageSquare, FileCode, Database, FileDiff, Settings, Puzzle, Sparkles, Users, CircleX,
   GitCommitHorizontal, Palette, Smartphone, Plug, Table, FolderTree, Code, SquareTerminal, ArrowLeftRight, Globe, ScrollText,
-  BotMessageSquare, ListTodo, CalendarClock, BookOpen, type LucideIcon,
+  BotMessageSquare, ListTodo, CalendarClock, BookOpen, Gauge, type LucideIcon,
 } from "@/lib/icons";
 import type { ElementType } from "react";
 import type { TabType } from "@/stores/tab-store";
@@ -48,6 +48,7 @@ export const TAB_TYPE_ICONS: Record<TabType, LucideIcon> = {
   "web-browser": Globe,
   logs: ScrollText,
   schedules: CalendarClock,
+  learning: Gauge,
   "org-chart": Users,
   assistant: BotMessageSquare,
   task: ListTodo,

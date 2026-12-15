@@ -1,0 +1,441 @@
+//! The run scorecard (ppm/154 phase A): one row per finished turn in `run_outcomes`, graded `clean`, `rough`, `failed`
+//! or `cancelled` from what the session trace already sees. Nothing here asks a model.
+//!
+//! The trace's `Recorder` feeds a [`Tally`] with every event of the running turn and hands the finished [`Outcome`] to
+//! the chat's sink (`chat/socket.rs`), which grades it ([`grade`]) and stores it ([`insert`]). A correction is learned
+//! one message later: the next person message in the same chat, within [`CORRECTION_WINDOW_MS`], that reads as one
+//! ([`is_correction`]) marks the turn before it ([`mark_corrected`]).
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+/// How long after a turn ends a person's next message can still be a correction of it.
+pub(crate) const CORRECTION_WINDOW_MS: i64 = 30 * 60 * 1000;
+/// Tool errors in one turn from which the turn counts as rough.
+pub(crate) const ROUGH_TOOL_ERRORS: u32 = 3;
+/// Rows are kept this long; §3's effect windows need months, the session trace is pruned much sooner.
+pub(crate) const RETENTION_MS: i64 = 180 * 24 * 60 * 60 * 1000;
+
+/// What one turn did, counted while it ran.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Tally {
+    pub started_at: i64,
+    /// Which door the turn's message came through (the trace's origin: `ws`, `telegram`, `scheduler`, `session`…).
+    pub origin: String,
+    pub tool_errors: u32,
+    pub errors: u32,
+    pub approvals_denied: u32,
+    pub hard_limits: u32,
+    pub cancelled: bool,
+    pub subtype: Option<String>,
+    pub cost_usd: Option<f64>,
+    pub tokens_in: Option<i64>,
+    pub tokens_out: Option<i64>,
+}
+
+impl Tally {
+    pub(crate) fn new(started_at: i64, origin: &str) -> Self {
+        Self { started_at, origin: origin.to_owned(), ..Self::default() }
+    }
+
+    /// One provider event of this turn.
+    pub(crate) fn see(&mut self, event: &Value) {
+        match event["type"].as_str() {
+            Some("tool_result") if event["isError"] == true => self.tool_errors += 1,
+            Some("error") => self.errors += 1,
+            Some("done") => {
+                if let Some(sub) = event["resultSubtype"].as_str() {
+                    self.subtype = Some(sub.to_owned());
+                }
+                if event["cancelledBy"].is_string() || event["resultSubtype"] == "interrupted" {
+                    self.cancelled = true;
+                }
+                if let Some(cost) = event["costUsd"].as_f64().filter(|c| *c > 0.0) {
+                    self.cost_usd = Some(cost);
+                }
+                let usage = &event["usage"];
+                if let Some(n) = usage["input_tokens"].as_i64().or_else(|| usage["inputTokens"].as_i64()) {
+                    self.tokens_in = Some(n);
+                }
+                if let Some(n) = usage["output_tokens"].as_i64().or_else(|| usage["outputTokens"].as_i64()) {
+                    self.tokens_out = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish(self, turn_id: Option<String>, end_kind: &'static str, ended_at: i64) -> Outcome {
+        Outcome { turn_id, origin: self.origin.clone(), end_kind, ended_at, tally: self }
+    }
+}
+
+/// A finished turn as the trace saw it. `end_kind`: `done` (the provider said so), `run_failed`, `no_done` (the
+/// provider returned mid-turn) or `consumer_closed` (the reader stopped).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Outcome {
+    pub turn_id: Option<String>,
+    pub origin: String,
+    pub end_kind: &'static str,
+    pub ended_at: i64,
+    pub tally: Tally,
+}
+
+/// What the trace hands the chat's sink.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ScoreEvent {
+    Finished(Outcome),
+    /// The person's next message corrected the turn with this id.
+    Corrected { turn_id: String },
+}
+
+pub(crate) type ScoreSink = std::sync::Arc<dyn Fn(ScoreEvent) + Send + Sync>;
+
+/// `clean`, `rough`, `failed` or `cancelled`.
+pub(crate) fn grade(o: &Outcome, corrected: bool, spec_verdict: Option<&str>) -> &'static str {
+    let sub = o.tally.subtype.as_deref().unwrap_or("");
+    if o.tally.cancelled || o.end_kind == "consumer_closed" {
+        return "cancelled";
+    }
+    if o.end_kind == "run_failed" || o.end_kind == "no_done" || sub.starts_with("error") {
+        return "failed";
+    }
+    let spec_bad = spec_verdict.is_some_and(|v| v.ends_with(":broken") || v.ends_with(":empty") || v.ends_with(":timeout"));
+    if corrected || o.tally.approvals_denied > 0 || o.tally.errors > 0 || o.tally.tool_errors >= ROUGH_TOOL_ERRORS || spec_bad {
+        return "rough";
+    }
+    "clean"
+}
+
+/// Openings that, at the start of a person's message, mean "that was not right".
+const STARTS: &[&str] = &[
+    "sai", "không phải", "ko phải", "k phải", "không đúng", "chưa đúng", "làm lại", "nhầm", "đã bảo", "đã nói", "đừng",
+    "sao lại", "không, ", "no,", "no.", "no ", "wrong", "that's not", "that is not", "thats not", "not what", "i said",
+    "i told you", "undo", "revert", "stop",
+];
+/// Phrases that mean it anywhere in the message.
+const ANYWHERE: &[&str] = &[
+    "sai rồi", "hiểu sai", "không đúng ý", "không phải thế", "không phải vậy", "đã bảo là", "anh đã nói", "làm sai",
+    "that's wrong", "that is wrong", "not what i asked", "i told you", "you broke", "you misunderstood",
+];
+/// Openings that look like a correction and are not one.
+const NOT: &[&str] = &[
+    "không phải lo", "không sao", "ko sao", "no problem", "no worries", "no need", "nope, all good", "stop the server",
+    "sai số", "đừng lo",
+];
+
+/// Whether a person's message reads as a correction of the answer before it. Word lists only, no model.
+pub(crate) fn is_correction(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    if t.is_empty() || NOT.iter().any(|p| t.starts_with(p)) {
+        return false;
+    }
+    let head: String = t.chars().take(60).collect();
+    STARTS.iter().any(|p| head.starts_with(p) && word_ends(&head, p.len())) || ANYWHERE.iter().any(|p| t.contains(p))
+}
+
+/// The pattern ends at a word boundary ("no " but not "notes", "sai" but not "saigon").
+fn word_ends(text: &str, at: usize) -> bool {
+    text[at..].chars().next().is_none_or(|c| !c.is_alphanumeric())
+}
+
+/// The last spec gate each task ran in this process, keyed by (project, slug, task id): `"<kind>:<outcome>"`.
+static SPEC_VERDICTS: LazyLock<Mutex<HashMap<(String, String, String), String>>> = LazyLock::new(Mutex::default);
+
+/// `specs/testing.rs` after a red or green check ran.
+pub(crate) fn note_spec_verdict(project: &str, slug: &str, task: &str, kind: &str, outcome: &str) {
+    let mut map = SPEC_VERDICTS.lock().unwrap();
+    if map.len() > 512 {
+        map.clear();
+    }
+    map.insert((project.to_owned(), slug.to_owned(), task.to_owned()), format!("{kind}:{outcome}"));
+}
+
+/// The spec task this chat works on, with the verdict its last gate gave (taken: a verdict counts for one turn).
+fn take_spec(db: &Connection, session: &str) -> rusqlite::Result<Option<(String, String, Option<String>)>> {
+    let bound: Option<(String, String, Option<String>)> = db
+        .query_row("SELECT project,slug,task_id FROM spec_session_bindings WHERE session_id=?", [session], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let Some((project, slug, Some(task))) = bound else { return Ok(None) };
+    let verdict = SPEC_VERDICTS.lock().unwrap().remove(&(project, slug.clone(), task.clone()));
+    Ok(Some((slug, task, verdict)))
+}
+
+/// The scorecard switch (`learn.scorecard`, on unless set off).
+pub(crate) fn enabled(db: &Connection) -> bool {
+    crate::basic::settings_store::get(db, "learn").ok().flatten().is_none_or(|v| v["scorecard"] != false)
+}
+
+/// Stores one finished turn and answers the row as the browser gets it.
+pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &str, o: &Outcome) -> rusqlite::Result<Value> {
+    let spec = take_spec(db, session)?;
+    let verdict = spec.as_ref().and_then(|s| s.2.clone());
+    let grade = grade(o, false, verdict.as_deref());
+    let t = &o.tally;
+    db.execute(
+        "INSERT INTO run_outcomes(session_id,project,provider_id,turn_id,origin,started_at,ended_at,grade,end_kind,subtype,
+           tool_errors,errors,approvals_denied,hard_limits,corrected,cost_usd,tokens_in,tokens_out,spec_slug,spec_task,spec_verdict)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)",
+        params![
+            session, project, provider, o.turn_id, o.origin, t.started_at, o.ended_at, grade, o.end_kind, t.subtype,
+            t.tool_errors, t.errors, t.approvals_denied, t.hard_limits, t.cost_usd, t.tokens_in, t.tokens_out,
+            spec.as_ref().map(|s| &s.0), spec.as_ref().map(|s| &s.1), verdict
+        ],
+    )?;
+    let id = db.last_insert_rowid();
+    maybe_prune(db, o.ended_at);
+    row_by_id(db, id).map(|r| r.unwrap_or(Value::Null))
+}
+
+/// The turn `turn_id` of `session` was corrected; a clean turn becomes rough. Answers the row when there was one.
+pub(crate) fn mark_corrected(db: &Connection, session: &str, turn_id: &str) -> rusqlite::Result<Option<Value>> {
+    let id: Option<i64> = db
+        .query_row(
+            "SELECT id FROM run_outcomes WHERE session_id=? AND turn_id=? ORDER BY id DESC LIMIT 1",
+            params![session, turn_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else { return Ok(None) };
+    db.execute(
+        "UPDATE run_outcomes SET corrected=1, grade=CASE WHEN grade='clean' THEN 'rough' ELSE grade END WHERE id=?",
+        [id],
+    )?;
+    row_by_id(db, id)
+}
+
+const COLUMNS: &str = "id,session_id,project,provider_id,turn_id,origin,started_at,ended_at,grade,end_kind,subtype,
+  tool_errors,errors,approvals_denied,hard_limits,corrected,cost_usd,tokens_in,tokens_out,spec_slug,spec_task,spec_verdict";
+
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut v = json!({
+        "id": r.get::<_, i64>(0)?, "sessionId": r.get::<_, String>(1)?, "project": r.get::<_, String>(2)?,
+        "providerId": r.get::<_, String>(3)?, "turnId": r.get::<_, Option<String>>(4)?, "origin": r.get::<_, String>(5)?,
+        "startedAt": r.get::<_, i64>(6)?, "endedAt": r.get::<_, i64>(7)?, "grade": r.get::<_, String>(8)?,
+        "endKind": r.get::<_, String>(9)?, "subtype": r.get::<_, Option<String>>(10)?,
+        "toolErrors": r.get::<_, i64>(11)?, "errors": r.get::<_, i64>(12)?, "approvalsDenied": r.get::<_, i64>(13)?,
+        "hardLimits": r.get::<_, i64>(14)?, "corrected": r.get::<_, bool>(15)?, "costUsd": r.get::<_, Option<f64>>(16)?,
+        "tokensIn": r.get::<_, Option<i64>>(17)?, "tokensOut": r.get::<_, Option<i64>>(18)?,
+    });
+    if let Some(slug) = r.get::<_, Option<String>>(19)? {
+        v["spec"] = json!({"slug": slug, "task": r.get::<_, Option<String>>(20)?, "verdict": r.get::<_, Option<String>>(21)?});
+    }
+    Ok(v)
+}
+
+fn row_by_id(db: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
+    db.query_row(&format!("SELECT {COLUMNS} FROM run_outcomes WHERE id=?"), [id], row).optional()
+}
+
+/// The newest row of a chat, for the line under its last turn after a reload.
+pub(crate) fn latest_for_session(db: &Connection, sessions: &[&str]) -> rusqlite::Result<Option<Value>> {
+    let mut best: Option<Value> = None;
+    for s in sessions {
+        let found = db
+            .query_row(&format!("SELECT {COLUMNS} FROM run_outcomes WHERE session_id=? ORDER BY id DESC LIMIT 1"), [s], row)
+            .optional()?;
+        if let Some(v) = found {
+            if best.as_ref().is_none_or(|b| v["id"].as_i64() > b["id"].as_i64()) {
+                best = Some(v);
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// A chat's rows, newest first.
+pub(crate) fn for_session(db: &Connection, session: &str, limit: i64) -> rusqlite::Result<Vec<Value>> {
+    let mut st = db.prepare(&format!("SELECT {COLUMNS} FROM run_outcomes WHERE session_id=? ORDER BY id DESC LIMIT ?"))?;
+    let rows = st.query_map(params![session, limit], row)?.collect();
+    rows
+}
+
+/// One project's (or every project's) scorecard since `since`: counts, rates, cost per closed task, and the rough and
+/// failed runs with their chat titles, newest first.
+pub(crate) fn summary(db: &Connection, project: Option<&str>, since: i64, limit: i64) -> rusqlite::Result<Value> {
+    let (filter, p): (&str, Vec<&dyn rusqlite::ToSql>) = match &project {
+        Some(name) => ("ended_at>=? AND project=?", vec![&since, name]),
+        None => ("ended_at>=?", vec![&since]),
+    };
+    let counts = db.query_row(
+        &format!(
+            "SELECT count(*), sum(grade='clean'), sum(grade='rough'), sum(grade='failed'), sum(grade='cancelled'),
+               sum(corrected), sum(approvals_denied), sum(tool_errors), sum(coalesce(cost_usd,0))
+             FROM run_outcomes WHERE {filter}"
+        ),
+        p.as_slice(),
+        |r| {
+            Ok(json!({
+                "runs": r.get::<_, i64>(0)?, "clean": r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                "rough": r.get::<_, Option<i64>>(2)?.unwrap_or(0), "failed": r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                "cancelled": r.get::<_, Option<i64>>(4)?.unwrap_or(0), "corrections": r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                "approvalsDenied": r.get::<_, Option<i64>>(6)?.unwrap_or(0), "toolErrors": r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                "costUsd": r.get::<_, Option<f64>>(8)?.unwrap_or(0.0),
+            }))
+        },
+    )?;
+    // Cost per closed task: tasks closed in the window, each costing what the runs of its linked chats cost.
+    let per_task: Option<f64> = db
+        .query_row(
+            &format!(
+                "SELECT avg(c) FROM (SELECT t.id, sum(coalesce(r.cost_usd,0)) c FROM tasks t
+                   JOIN task_links l ON l.task_id=t.id AND l.kind='session'
+                   JOIN run_outcomes r ON r.session_id=l.ref
+                 WHERE t.closed_at>=? AND t.deleted_at IS NULL AND {} GROUP BY t.id)",
+                if project.is_some() { "r.project=?" } else { "1" }
+            ),
+            p.as_slice(),
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let mut st = db.prepare(&format!(
+        "SELECT {}, (SELECT title FROM chat_sessions c WHERE c.id=o.session_id) FROM run_outcomes o
+         WHERE {} AND grade IN ('rough','failed') ORDER BY ended_at DESC LIMIT {}",
+        COLUMNS.split(',').map(|c| format!("o.{}", c.trim())).collect::<Vec<_>>().join(","),
+        filter.replace("ended_at", "o.ended_at").replace("project=", "o.project="),
+        limit.clamp(1, 500)
+    ))?;
+    let runs = st
+        .query_map(p.as_slice(), |r| {
+            let mut v = row(r)?;
+            v["title"] = json!(r.get::<_, Option<String>>(22)?);
+            Ok(v)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut projects = db.prepare("SELECT DISTINCT project FROM run_outcomes WHERE ended_at>=? ORDER BY project")?;
+    let projects = projects.query_map([since], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({"since": since, "totals": counts, "costPerClosedTask": per_task, "runs": runs, "projects": projects}))
+}
+
+/// Drops rows past [`RETENTION_MS`], at most once a day per process.
+fn maybe_prune(db: &Connection, now: i64) {
+    static LAST: Mutex<i64> = Mutex::new(0);
+    let mut last = LAST.lock().unwrap();
+    if now - *last < 24 * 60 * 60 * 1000 {
+        return;
+    }
+    *last = now;
+    if let Err(e) = prune(db, now) {
+        log_warn!("learn", "pruning run_outcomes failed: {e}");
+    }
+}
+
+pub(crate) fn prune(db: &Connection, now: i64) -> rusqlite::Result<usize> {
+    db.execute("DELETE FROM run_outcomes WHERE ended_at<?", [now - RETENTION_MS])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(end_kind: &'static str, f: impl FnOnce(&mut Tally)) -> Outcome {
+        let mut t = Tally::new(1, "ws");
+        f(&mut t);
+        t.finish(Some("t1".into()), end_kind, 2)
+    }
+
+    #[test]
+    fn grades_follow_the_table() {
+        let done = |sub: &str| {
+            let sub = sub.to_owned();
+            outcome("done", move |t| t.see(&json!({"type": "done", "resultSubtype": sub})))
+        };
+        assert_eq!(grade(&done("success"), false, None), "clean");
+        assert_eq!(grade(&done("error_max_turns"), false, None), "failed");
+        assert_eq!(grade(&done("error_during_execution"), false, None), "failed");
+        assert_eq!(grade(&done("interrupted"), false, None), "cancelled");
+        assert_eq!(grade(&outcome("run_failed", |_| {}), false, None), "failed");
+        assert_eq!(grade(&outcome("no_done", |_| {}), false, None), "failed");
+        assert_eq!(grade(&outcome("consumer_closed", |_| {}), false, None), "cancelled");
+        assert_eq!(grade(&done("success"), true, None), "rough", "a correction makes a clean turn rough");
+        assert_eq!(grade(&done("success"), false, Some("red:broken")), "rough");
+        assert_eq!(grade(&done("success"), false, Some("green:fail")), "clean", "a red test mid-task is work, not a problem");
+        let denied = outcome("done", |t| t.approvals_denied = 1);
+        assert_eq!(grade(&denied, false, None), "rough");
+        let two = outcome("done", |t| t.tool_errors = 2);
+        assert_eq!(grade(&two, false, None), "clean");
+        let three = outcome("done", |t| t.tool_errors = 3);
+        assert_eq!(grade(&three, false, None), "rough");
+        let stopped = outcome("done", |t| t.see(&json!({"type": "done", "resultSubtype": "success", "cancelledBy": "user"})));
+        assert_eq!(grade(&stopped, false, None), "cancelled");
+    }
+
+    #[test]
+    fn a_tally_counts_errors_cost_and_tokens() {
+        let mut t = Tally::new(5, "ws");
+        t.see(&json!({"type": "tool_result", "isError": true}));
+        t.see(&json!({"type": "tool_result", "isError": false}));
+        t.see(&json!({"type": "error", "message": "x"}));
+        t.see(&json!({"type": "done", "resultSubtype": "success", "costUsd": 0.12, "usage": {"input_tokens": 10, "output_tokens": 3}}));
+        assert_eq!((t.tool_errors, t.errors, t.cost_usd, t.tokens_in, t.tokens_out), (1, 1, Some(0.12), Some(10), Some(3)));
+        let mut codex = Tally::new(5, "ws");
+        codex.see(&json!({"type": "done", "costUsd": 0}));
+        assert_eq!(codex.cost_usd, None, "a provider that reports no cost stores none, not zero");
+    }
+
+    #[test]
+    fn corrections_are_read_from_words() {
+        for yes in [
+            "Sai rồi, file kia cơ", "không phải, ý anh là cái khác", "Làm lại đi", "nhầm rồi em", "No, I meant the other one",
+            "That's not what I asked", "I said the left panel", "undo that", "em hiểu sai rồi", "đừng sửa file đó",
+        ] {
+            assert!(is_correction(yes), "{yes}");
+        }
+        for no in [
+            "", "ok tốt", "không phải lo, cứ làm", "no problem, go on", "notes look good", "saigon office", "sai số 2% là được",
+            "Stop the server first then deploy", "không sao", "Now add tests",
+        ] {
+            assert!(!is_correction(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn rows_are_stored_corrected_summed_and_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        assert!(enabled(&db), "on unless set off");
+        let clean = outcome("done", |t| t.see(&json!({"type": "done", "resultSubtype": "success", "costUsd": 0.5})));
+        let row = insert(&db, "s1", "alpha", "claude", &clean).unwrap();
+        assert_eq!(row["grade"], "clean");
+        let fixed = mark_corrected(&db, "s1", "t1").unwrap().unwrap();
+        assert_eq!((fixed["grade"].as_str(), fixed["corrected"].as_bool()), (Some("rough"), Some(true)));
+        assert!(mark_corrected(&db, "s1", "nope").unwrap().is_none());
+        let failed = outcome("run_failed", |_| {});
+        insert(&db, "s2", "beta", "codex", &failed).unwrap();
+        let all = summary(&db, None, 0, 50).unwrap();
+        assert_eq!(all["totals"]["runs"], 2);
+        assert_eq!(all["totals"]["rough"], 1);
+        assert_eq!(all["totals"]["failed"], 1);
+        assert_eq!(all["projects"], json!(["alpha", "beta"]));
+        let alpha = summary(&db, Some("alpha"), 0, 50).unwrap();
+        assert_eq!(alpha["totals"]["runs"], 1);
+        assert_eq!(alpha["runs"][0]["sessionId"], "s1");
+        assert_eq!(latest_for_session(&db, &["s0", "s1"]).unwrap().unwrap()["sessionId"], "s1");
+        assert_eq!(prune(&db, 2 + RETENTION_MS + 1).unwrap(), 2);
+    }
+
+    #[test]
+    fn the_scorecard_switch_reads_the_learn_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        crate::basic::settings_store::put(&db, "learn", &json!({"scorecard": false})).unwrap();
+        assert!(!enabled(&db));
+    }
+
+    #[test]
+    fn a_spec_gate_verdict_rides_on_the_next_turn_of_its_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha','/tmp/alpha',0)", []).unwrap();
+        db.execute("INSERT INTO spec_session_bindings VALUES('s-spec','alpha','auth','3')", []).unwrap();
+        note_spec_verdict("alpha", "auth", "3", "red", "broken");
+        let row = insert(&db, "s-spec", "alpha", "claude", &outcome("done", |_| {})).unwrap();
+        assert_eq!((row["grade"].as_str(), row["spec"]["verdict"].as_str()), (Some("rough"), Some("red:broken")));
+        let next = insert(&db, "s-spec", "alpha", "claude", &outcome("done", |_| {})).unwrap();
+        assert_eq!((next["grade"].as_str(), next["spec"]["verdict"].as_str()), (Some("clean"), None), "taken once");
+    }
+}
