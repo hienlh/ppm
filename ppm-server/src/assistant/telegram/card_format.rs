@@ -43,6 +43,10 @@ pub enum Op {
     Choose,
     Approve,
     Revert,
+    /// A lesson card's Save, to the target the reviewer picked (ppm/154).
+    LessonSave,
+    /// A lesson card's Not useful, or Dismiss on a blocked one.
+    LessonReject,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -94,6 +98,7 @@ fn look(kind: &str) -> (&'static str, &'static str) {
         "rules_note" => ("📝", "Rules updated"),
         "rules_change" => ("📝", "Rules change waiting"),
         "budget" => ("⏸", "Assistant paused messaging"),
+        "lesson" => ("💡", "PPM learned something"),
         _ => ("🔔", ""),
     }
 }
@@ -353,6 +358,9 @@ fn digest_lines(payload: &Value, hidden: &mut usize) -> Vec<String> {
     } else {
         out.extend(journal);
     }
+    if let Some(n) = payload["learning"]["waiting"].as_u64().filter(|n| *n > 0) {
+        out.push(format!("\n<b>💡 Learning:</b> {n} lesson{} waiting — decide in PPM.", if n == 1 { "" } else { "s" }));
+    }
     out
 }
 
@@ -519,6 +527,25 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Op
         }
         if payload["rulesHash"].as_str().is_some_and(|h| !h.is_empty()) {
             buttons.push(Button { text: "Revert".into(), op: Op::Revert, option_id: None });
+        }
+    }
+    if kind == "lesson" && full && s(card, "status") == "open" {
+        // Save and Not useful only when the whole lesson was shown as written; editing or another target is PPM's.
+        let learn = &payload["learn"];
+        let whole = hidden == 0 && units(s(card, "body")) <= REVIEW_FIT_MAX;
+        if learn["status"] == "blocked" {
+            buttons.push(Button { text: "Dismiss".into(), op: Op::LessonReject, option_id: None });
+        } else if whole && payload["learnItem"].is_string() {
+            let target = match learn["target"].as_str() {
+                Some("agent_rules") => "this agent's rules",
+                Some("project_rules") => "project rules",
+                _ => "memory",
+            };
+            lines.push(format!("<i>Keep it in: {target}. Edit it or keep it elsewhere in PPM.</i>"));
+            buttons.push(Button { text: "Save".into(), op: Op::LessonSave, option_id: None });
+            buttons.push(Button { text: "Not useful".into(), op: Op::LessonReject, option_id: None });
+        } else {
+            lines.push(format!("⚠️ {}", escape_html("Open PPM to read the whole lesson and decide.")));
         }
     }
     if hidden > 0 {

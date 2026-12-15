@@ -686,6 +686,14 @@ impl Relay {
                         ..CardPress::default()
                     }
                 }
+                Op::LessonSave | Op::LessonReject => CardPress {
+                    card_id: id.into(),
+                    op: if b.op == Op::LessonSave { "lesson_save".into() } else { "lesson_reject".into() },
+                    lesson: card["payload"]["learnItem"].as_str().map(|item| {
+                        (item.to_owned(), card["payload"]["learn"]["target"].as_str().unwrap_or("memory").to_owned())
+                    }),
+                    ..CardPress::default()
+                },
             };
             let key = json!({"text": b.text, "callback_data": codes.mint(chat, &group, Action::Card(press))});
             if b.op == Op::Choose { choices.push(json!([key])) } else { others.push(key) }
@@ -1607,6 +1615,23 @@ impl Actions for LiveActions {
             (self.0.clone(), kind.to_owned(), id.to_owned(), action.to_owned(), hash.to_owned());
         Box::pin(async move {
             crate::org::decide_layer_from_telegram(s, &kind, &id, &action, &hash).await
+        })
+    }
+
+    fn lesson(&self, item: &str, action: &str, target: &str) -> BoxFut<Result<String, String>> {
+        let (s, item, action, target) = (self.0.clone(), item.to_owned(), action.to_owned(), target.to_owned());
+        Box::pin(async move {
+            let done = if action == "save" {
+                crate::learn::adopt::save(&s, &item, &target, None, "telegram").await
+            } else {
+                crate::learn::adopt::reject(&s, &item, "telegram").await
+            };
+            match done {
+                Ok(it) if it["status"] == "adopted" => Ok("Saved to memory.".into()),
+                Ok(it) if it["status"] == "proposed" => Ok("Saved: approve the rules change to put it in force.".into()),
+                Ok(_) => Ok("Marked not useful.".into()),
+                Err(e) => Err(e.1),
+            }
         })
     }
 }

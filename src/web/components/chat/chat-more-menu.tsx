@@ -7,7 +7,7 @@
  * under "More" and open in place, so the menu stays short until they are wanted.
  */
 import { useState, type ReactNode } from "react";
-import { BellOff, Bookmark, Bug, ChevronDown, ChevronRight, Circle, Download, Eye, MoreHorizontal, RefreshCw, ScrollText, Settings2, UserPlus, Users } from "@/lib/icons";
+import { BellOff, Bookmark, Bug, ChevronDown, ChevronRight, Circle, Download, Eye, Lightbulb, MoreHorizontal, RefreshCw, ScrollText, Settings2, UserPlus, Users } from "@/lib/icons";
 import { CHAT_VIEW_MODE_LABELS, useChatViewMode } from "@/stores/chat-view-mode-store";
 import { cn } from "@/lib/utils";
 import { ProviderBadge } from "./provider-selector";
@@ -46,11 +46,13 @@ export interface ChatMoreMenuProps {
   /** This chat's bookmarked turns (a drill-in), and its export; absent before there is a session. */
   bookmarks?: { count: number | null; onOpen: () => void } | null;
   onExportMarkdown?: () => void;
+  /** Learn from this turn (ppm/154, ppm-rs only): one review of the chat's newest graded turn. */
+  onLearnFromTurn?: () => void;
 }
 
 export function ChatMoreMenu({
   who, fiveHourPct = null, weekPct = null, fiveHourResetsAt = null, weekResetsAt = null, sessionCostUsd, accountCount, onSwitchAccount, providerId,
-  onOpenAISettings, team, agent, onTurnIntoAgent, isConnected, onReload, session, bookmarks, onExportMarkdown,
+  onOpenAISettings, team, agent, onTurnIntoAgent, isConnected, onReload, session, bookmarks, onExportMarkdown, onLearnFromTurn,
 }: ChatMoreMenuProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const viewMode = useChatViewMode((s) => s.mode);
@@ -94,6 +96,9 @@ export function ChatMoreMenu({
         )}
         {onExportMarkdown && (
           <MenuItem icon={<Download />} onClick={onExportMarkdown}>Export as Markdown</MenuItem>
+        )}
+        {onLearnFromTurn && (
+          <MenuItem icon={<Lightbulb />} onClick={onLearnFromTurn}>Learn from this turn</MenuItem>
         )}
         {team && (
           <MenuItem icon={<Users />} onClick={team.onOpen} hint={team.unread > 0 ? <span className="size-2 rounded-full bg-primary" aria-label={`${team.unread} unread`} /> : undefined}>

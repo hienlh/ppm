@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 6; // 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
+pub const SCHEMA_VERSION: i64 = 7; // 7: `learn_items`, `learn_spend`, `learn_backoff`, the `lesson` card kind (ppm/154 B, ppm-rs only); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -507,6 +507,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('assistant_cards') WHERE name='outbound_error')", [], |r| r.get::<_, bool>(0))? {
         db.execute("ALTER TABLE assistant_cards ADD COLUMN outbound_error TEXT", [])?;
     }
+    crate::learn::schema::ensure(&db)?;
     db.execute_batch(include_str!("vault/schema.sql"))?;
     db.execute_batch(include_str!("proxy/schema.sql"))?;
     db.execute_batch(include_str!("jira/schema.sql"))?;

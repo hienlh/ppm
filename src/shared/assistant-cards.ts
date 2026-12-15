@@ -3,6 +3,7 @@
  * what PPM saw in that chat, and stored so every surface (the Assistant window, Telegram, the
  * morning digest) shows the same thing. Shared by the server and the browser.
  */
+import type { LessonCardData } from "./learn-items.ts";
 import type { DigestJournalSuggestion, DigestProject, DigestResurfacedTask, DigestVoiceLearned } from "./assistant-digest.ts";
 import type { CardFile } from "./card-files.ts";
 
@@ -10,6 +11,8 @@ export type { CardFile } from "./card-files.ts";
 
 export const ASSISTANT_CARD_KINDS = [
   "needs_decision", "urgent", "approval", "question", "done", "failed", "digest", "rules_note", "rules_change", "budget",
+  // ppm-rs only (ppm/154): "PPM learned something", decided in the Learning window through `/api/learn/items`.
+  "lesson",
 ] as const;
 export type AssistantCardKind = (typeof ASSISTANT_CARD_KINDS)[number];
 
@@ -210,6 +213,8 @@ export interface AssistantCardPayload {
   voiceLearned?: DigestVoiceLearned[];
   /** Digest cards: projects whose journal page of the day before has a Suggestions section (PPM's own pointer). */
   journalSuggestions?: DigestJournalSuggestion[];
+  /** Digest cards (ppm/154, ppm-rs only): lessons waiting on the person. */
+  learning?: { waiting: number };
   /**
    * Report cards: design screenshots the manager attached (`design_screenshot` ids), shown on the
    * card and sent to Telegram with it as pictures.
@@ -334,6 +339,9 @@ export interface AssistantCardPayload {
    * closes it), and says so. Cleared when the task is opened again.
    */
   taskClosed?: { closedAs: "done" | "dropped" | null; at: number };
+  /** Lesson cards (ppm/154, ppm-rs only): the `learn_items` row the card proposes, and what it says. */
+  learnItem?: string;
+  learn?: LessonCardData;
 }
 
 export interface AssistantCard {

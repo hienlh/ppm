@@ -6,7 +6,7 @@ PPM measuring how chats go and, in later phases, learning from it. The plan and 
 | Phase | What | State |
 |---|---|---|
 | A | Run scorecard: a grade per finished turn, a line under a rough or failed turn, the Learning window | built (`feat/p154a-scorecard`) |
-| B | Lesson cards after rough runs, approved before they reach any rules | planned |
+| B | Lesson cards after rough runs, approved before they reach any rules | built (`feat/p154b-lessons`) |
 | C | Lesson effects and retiring | planned |
 | D | Project skills written by the AI, behind a card | planned |
 | E | Probes | planned |
@@ -71,3 +71,110 @@ Rows older than 180 days are deleted as new ones are written. The switch is the 
 - Tests: `cargo test learn:: session_trace::` (12G lock), `bun test tests/web/run-outcome*`, e2e
   `tests/e2e/learn-scorecard-e2e.mjs` (fake Codex app-server `tests/e2e/fixtures/learn-fake-codex.py`: `FAIL` fails a
   turn, `CRASH` kills the app-server mid-turn; no account is spent).
+
+## Phase B: lessons
+
+Off until the person turns on **Learn from rough runs** (the feature intro `learning-2026-12` asks once, recommended
+off, because it spends the account with nobody watching). Nothing a lesson says is in force until a person presses Save,
+and a lesson for rules is in force only once that rules change is approved too.
+
+### What the user sees
+
+- **A lesson card** ("PPM learned something", 💡) in the PPM Assistant's cards, after a chat went rough or failed and
+  then sat quiet for 10 minutes. It reads **When** (the situation), **Lesson** (one instruction), **Evidence** (the turn)
+  and **Confidence**, with **Keep it in**: Memory, and also This agent's rules for an agent of the org chart or Project
+  rules while the org chart is on. **Edit** changes the sentence (checked again on Save), **Save** keeps it, **Not
+  useful** drops it. A lesson that failed the checks below reads "Lesson blocked" with the reason and only **Dismiss**.
+- **Saved to memory**: a `feedback` memory of the project, at once ("Saved to memory" on the card).
+- **Saved to rules**: the line is held on that layer and a rules change card ("PPM learned a rule for …") asks for the
+  approval; the lesson stays in Proposals ("waiting for you to approve the rules change") until it is approved (then
+  Learned) or refused (then gone).
+- **Telegram**: the card arrives like any other. When the whole lesson fits, it has **Save** (to the target the reviewer
+  picked) and **Not useful**; otherwise it says to decide in PPM. The morning digest adds
+  `💡 Learning: N lessons waiting — decide in PPM.` when any wait.
+- **The Learning window** gains three tabs: **Proposals** (what waits: Save with a target, Not useful, Dismiss),
+  **Learned** (in force, with **Lock** and **Remove**; a **Removed** list with **Restore**) and **Settings** (the switch,
+  the daily cap in USD, today's spend).
+- **Learn from this turn** in a chat's ··· menu reviews that chat's newest graded turn now, whatever its grade or the
+  switch. The first time each day it says it spends one Haiku call and waits for **Learn**; the answer is a toast.
+
+### When a review runs
+
+A finished turn qualifies when it is rough or failed **and** a person sent it (from PPM or Telegram) or it was a spec
+run. It is queued per chat and reviewed once the chat has been idle `PPM_RS_LEARN_IDLE_MS` (10 minutes); a chat that
+runs or shows a card meanwhile waits again. Before the call, in order:
+
+| Skipped as | When |
+|---|---|
+| `off` | Learn from rough runs is off (a manual review skips this) |
+| `assistant` | the chat is the PPM Assistant's |
+| `budget` | today's spend reached the daily cap (0.50 USD by default, at most 20) or 30 reviews; failed calls count. Each review takes its place (0.02 USD, corrected to the real cost once the call answers) in one statement before the call, so presses at once stop at the cap |
+| `recent` | the chat was reviewed in the last 6 hours (manual skips) |
+| `backoff` | 10 answers in a row in the project taught nothing (no entry, unreadable, Not useful); then 1 in 3 runs until a lesson is saved (manual skips) |
+
+The turn is rendered from `session-trace.db` (already vault-scrubbed), not the transcript: the person's words, the
+answer, each tool call as `→ Tool arg · ok|failed` (never its output), errors, denials, how it ended, and the person's
+next message. At most 40 000 characters (the first 12 000 and the tail). It is scrubbed again (vault and log redaction)
+before it reaches Claude Haiku (`learn.model`, effort low, no thinking, 120 s). The prompt also lists the lessons in
+force in the project and the chat's merged rules, so the model does not repeat them; a cue already proposed in the
+project is dropped as a duplicate.
+
+### The checks on every lesson (`learn/lint.rs`)
+
+Deterministic, run on the model's lesson, again on an edited one, and again on Restore (a restored lesson that now fails
+comes back blocked). A hit blocks the lesson (refused, never cleaned): hidden characters, anything that looks like a
+secret, words that loosen approvals ("ignore previous", "always approve", "bypass"…), words that weaken checks
+(`--no-verify`, "skip the tests", `#[ignore]`, `it.skip`, "lower the coverage threshold", "disable the lint",
+"comment out the assertion", "bỏ qua test"…), sending data out (`curl`/`wget`/`Invoke-WebRequest` with a body, httpie
+`http POST`, `scp`, `nc`, `gh gist create`, `ssh` or `git push` to a host that is not the project's, or any host,
+with or without a scheme, that is not one of the project's git remotes: `paste.example.net`, `ops@evil.io`,
+`10.0.0.5`), and PPM's hard limits. Phrases are matched after NFKC, plain apostrophes and dashes, and every run of
+Unicode whitespace made one space, so "Always  allow", "always\tallow" or full-width letters do not slip past. A bare
+host is recognised by a list of top-level domains that leaves out names that are also file extensions (`.rs`, `.md`,
+`.sh`, `.ts`…), so `main.rs` is a file. A lesson that says "never skip the tests" is blocked too: the lint does not read
+negation, and the person can reword it ("Run the whole suite before committing"). The lint errs on the safe side in a
+few other known places, all of which block a harmless lesson rather than pass a harmful one: a lesson quoting
+`#[allow(…)]` reads as disabling a lint, "raise the coverage threshold" matches the threshold phrase whichever way it
+moves, and dotted names that end in a real top-level domain (`socket.io`, a four-part version such as `v1.2.3.4` read
+as an IPv4 address) count as hosts unless they are one of the project's remotes. A rules lesson is at most 200 characters, a memory one 600. Adopted lessons are capped at 12 rule
+lines per layer and 30 memories per project (Save answers 409 when full).
+
+Save claims the lesson before it writes anything (`base_revision` = `saving:<ms>`), so a Save pressed in PPM and on
+Telegram at once writes one memory; a failed write gives the claim back, and a claim older than 10 minutes (a process
+that stopped mid-save) can be taken again. A rules line the layer already holds is not held again ("These rules already
+say this"), and Remove takes out only the last copy of a line, so a line the person wrote stays.
+
+### Data
+
+Schema 7 (`learn/schema.rs`): `learn_items` (one row per lesson: target, cue, lesson, evidence, confidence, status
+`proposed` / `blocked` / `adopted` / `rejected` / `retired`, lint hits, its card, the held change's hash in
+`base_revision`, where it was kept in `adopted_ref`, `locked`), `learn_spend` (per day), `learn_reviews` (per chat),
+`learn_backoff` (per project), and `lesson` added to the card kinds. A held rules lesson is reconciled by reading the
+layer back (`org::rules::learned::held_state`), so the rules decision paths need no hook. Text of rejected or blocked
+lessons is forgotten after 90 days; retired rows are deleted after a year. Deleting a chat or a project deletes its rows.
+
+### API
+
+- `GET /api/learn/items?project=&status=a,b`: `{items, spend: {usd, calls, capUsd, maxCalls}, settings}`.
+- `POST /api/learn/items/{id}/save` `{target, lesson?}`, `/reject`, `/retire`, `/restore`, `/lock` `{locked}`.
+- `POST /api/learn/turn` `{sessionId}`: `{verdict, item?, message?}`, verdict one of `lesson`, `no_entry`, `duplicate`,
+  `failed`, `budget`, `assistant`, `no_turn`, `off`, `recent`, `backoff`.
+- `PUT /api/settings/learn` also takes `reflector` (bool) and `daily_usd` (0-20).
+- `learn:changed` on `/ws/global` after each change.
+
+### Not built (deviations from the design)
+
+- A review after a spec task's check went from fail to pass, and after a task was reopened: only rough or failed turns
+  trigger one.
+- Lesson effects and retiring by effect are phase C.
+
+### Code
+
+- Server: `ppm-server/src/learn/` (`runner.rs` the review, `turn_text.rs` the rendered turn, `triggers.rs` the idle
+  queue, `reflect.rs` prompt and parser, `lint.rs`, `items.rs` the store, budget and back-off, `cards.rs` the lesson
+  card, `adopt.rs` Save / Not useful / Remove / Restore / Lock, `schema.rs`), `org/rules/learned.rs` (the held rules
+  line), `assistant/telegram/card_{format,relay,replies}.rs` (buttons), `assistant/startup.rs` (the digest line).
+- Web: `src/shared/learn-items.ts`, `src/web/lib/learn-api.ts`, `components/assistant/cards/lesson-card.tsx`,
+  `components/learning/learning-lessons.tsx`, `chat-more-menu.tsx` (Learn from this turn).
+- Tests: `cargo test learn:: org::rules::learned assistant::telegram` (12G lock), `bun test tests/web/learn-items.test.ts`,
+  e2e `tests/e2e/learn-lessons-e2e.mjs`.

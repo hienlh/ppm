@@ -2,7 +2,17 @@
 //! (`scorecard.rs`): a grade per finished turn from what the session trace already sees, no model call, shown under a
 //! chat's last turn when it was not clean and in the Learning window. ppm-rs only; design in
 //! `plans/261215-ppm154-self-improving-agents-design.md`, user docs in `docs/learning.md`.
+pub(crate) mod adopt;
+pub(crate) mod cards;
+pub(crate) mod items;
+pub(crate) mod lint;
+pub(crate) mod reflect;
+pub(crate) mod runner;
+pub(crate) mod schema;
 pub(crate) mod scorecard;
+pub(crate) mod settings;
+pub(crate) mod triggers;
+pub(crate) mod turn_text;
 
 use crate::{
     api::{self, bad, ok, Reply},
@@ -14,7 +24,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -54,8 +64,23 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// A deleted chat's graded turns go with it.
+pub(crate) fn forget_session(db: &Connection, session: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM run_outcomes WHERE session_id=?1", [session])?;
+    triggers::forget(session);
+    items::forget_session(db, session)
+}
+
+/// A removed project's graded turns go with it.
+pub(crate) fn forget_project(db: &Connection, project: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM run_outcomes WHERE project=?1", [project])?;
+    items::forget_project(db, project)
+}
+
 /// The sink a chat gives its trace recorder: grades and stores each finished turn off the chat's thread, then tells the
-/// chat's tabs (`run_outcome`) and keeps the row in the chat's state for the next greeting while the chat is idle.
+/// chat's tabs (`run_outcome`), every device (`learn:changed` on `/ws/global`, for the Learning window) and keeps the
+/// row in the chat's state for the next greeting while the chat is idle. One writer per chat takes the events in the
+/// order the trace saw them, so a correction never lands before the row it marks.
 /// A row is keyed by the chat's id as its tabs and its greeting know it (`state.sessionId`, which follows a Claude
 /// rename), never by the provider's own id: a Codex chat keeps its id while its thread has another.
 pub(crate) fn chat_sink(
@@ -66,36 +91,35 @@ pub(crate) fn chat_sink(
     events: tokio::sync::broadcast::Sender<Value>,
     state: std::sync::Arc<std::sync::Mutex<Value>>,
 ) -> scorecard::ScoreSink {
+    let queue: std::sync::Arc<std::sync::Mutex<(std::collections::VecDeque<scorecard::ScoreEvent>, bool)>> = Default::default();
     std::sync::Arc::new(move |event: scorecard::ScoreEvent| {
-        let (server, project, fallback_id, events, state) = (server.clone(), project.clone(), fallback_id.clone(), events.clone(), state.clone());
-        let work = move || {
-            let db = match crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)) {
-                Ok(db) => db,
-                Err(e) => return log_warn!("learn", "scorecard: could not open the database: {e}"),
-            };
-            if !scorecard::enabled(&db) {
-                return;
+        {
+            let mut q = queue.lock().unwrap();
+            q.0.push_back(event);
+            if q.1 {
+                return; // the writer already running takes it next
             }
-            let id = state.lock().unwrap()["sessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or(fallback_id);
-            match event {
-                scorecard::ScoreEvent::Finished(outcome) => match scorecard::insert(&db, &id, &project, provider, &outcome) {
-                    Ok(row) => {
-                        let shown = if row["grade"] == "clean" { Value::Null } else { row.clone() };
-                        {
-                            let mut s = state.lock().unwrap();
-                            if s["phase"] == "idle" || s["phase"].is_null() {
-                                s["runOutcome"] = shown;
-                            }
-                        }
-                        let _ = events.send(json!({"type": "run_outcome", "sessionId": id, "outcome": row}));
-                    }
-                    Err(e) => log_warn!("learn", "session={id} scorecard row not stored: {e}"),
-                },
-                scorecard::ScoreEvent::Corrected { turn_id } => {
-                    if let Err(e) = scorecard::mark_corrected(&db, &id, &turn_id) {
-                        log_warn!("learn", "session={id} correction not stored: {e}");
-                    }
+            q.1 = true;
+        }
+        let (server, project, fallback_id, events, state, queue) =
+            (server.clone(), project.clone(), fallback_id.clone(), events.clone(), state.clone(), queue.clone());
+        let work = move || loop {
+            let Some(event) = ({
+                let mut q = queue.lock().unwrap();
+                let next = q.0.pop_front();
+                if next.is_none() {
+                    q.1 = false;
                 }
+                next
+            }) else {
+                return;
+            };
+            // A panic in one row must not leave the writer marked running, or this chat's scorecard stops until restart.
+            let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_one(&server, &project, provider, &fallback_id, &events, &state, event)
+            }));
+            if wrote.is_err() {
+                log_warn!("learn", "session={fallback_id} scorecard row dropped: the writer panicked");
             }
         };
         match tokio::runtime::Handle::try_current() {
@@ -103,6 +127,83 @@ pub(crate) fn chat_sink(
             Err(_) => drop(std::thread::spawn(work)),
         }
     })
+}
+
+fn write_one(
+    server: &Server,
+    project: &str,
+    provider: &str,
+    fallback_id: &str,
+    events: &tokio::sync::broadcast::Sender<Value>,
+    state: &std::sync::Mutex<Value>,
+    event: scorecard::ScoreEvent,
+) {
+    let db = match crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)) {
+        Ok(db) => db,
+        Err(e) => return log_warn!("learn", "scorecard: could not open the database: {e}"),
+    };
+    let st = settings::read(&db);
+    if !st.scorecard {
+        return;
+    }
+    let reflector = st.reflector;
+    let id = state.lock().unwrap()["sessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| fallback_id.to_owned());
+    match event {
+        scorecard::ScoreEvent::Finished(outcome) => match scorecard::insert(&db, &id, project, provider, &outcome) {
+            Ok(row) => {
+                let shown = if row["grade"] == "clean" { Value::Null } else { row.clone() };
+                {
+                    let mut s = state.lock().unwrap();
+                    if s["phase"] == "idle" || s["phase"].is_null() {
+                        s["runOutcome"] = shown;
+                    }
+                }
+                let _ = events.send(json!({"type": "run_outcome", "sessionId": id, "outcome": row}));
+                announce(server, project);
+                if reflector {
+                    triggers::note(&id, project, &row);
+                }
+            }
+            Err(e) => log_warn!("learn", "session={id} scorecard row not stored: {e}"),
+        },
+        scorecard::ScoreEvent::Corrected { turn_id } => match scorecard::mark_corrected(&db, &id, &turn_id) {
+            Ok(Some(row)) => {
+                // The line under the chat follows when it is about this very turn (a reload, or a turn that ended
+                // before the correction reached the writer).
+                let shown = {
+                    let mut s = state.lock().unwrap();
+                    let same = s["runOutcome"]["id"] == row["id"] || s["runOutcome"].is_null() && s["phase"] == "idle";
+                    if same && (s["phase"] == "idle" || s["phase"].is_null()) {
+                        s["runOutcome"] = row.clone();
+                    }
+                    same
+                };
+                if shown {
+                    let _ = events.send(json!({"type": "run_outcome", "sessionId": id, "outcome": row}));
+                }
+                announce(server, project);
+                if reflector {
+                    triggers::note(&id, project, &row);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => log_warn!("learn", "session={id} correction not stored: {e}"),
+        },
+    }
+}
+
+/// The morning digest's Learning line: how many lessons wait on the person (proposed and not yet saved to rules).
+/// None when nothing waits, so the digest says nothing.
+pub(crate) fn digest_line(db: &Connection) -> Option<Value> {
+    let waiting: i64 = db
+        .query_row("SELECT count(*) FROM learn_items WHERE status='proposed' AND base_revision IS NULL", [], |r| r.get(0))
+        .ok()?;
+    (waiting > 0).then(|| json!({"waiting": waiting}))
+}
+
+/// `learn:changed` on `/ws/global`: the Learning window reads again.
+pub(crate) fn announce(server: &Server, project: &str) {
+    let _ = server.events.send(json!({"type": "learn:changed", "projects": [project]}).to_string());
 }
 
 /// The line under a chat's last turn after a reload: its newest row when that was not clean (`runOutcome` in the
@@ -128,6 +229,84 @@ pub fn routes() -> Router<Server> {
         .route("/api/learn/runs", get(runs))
         .route("/api/learn/sessions/{id}/runs", get(session_runs))
         .route("/api/settings/learn", get(settings).put(set_settings))
+        .route("/api/learn/items", get(list_items))
+        .route("/api/learn/items/{id}/{action}", axum::routing::post(item_action))
+        .route("/api/learn/turn", axum::routing::post(learn_turn))
+}
+
+/// `?project=<name>` (absent = every project), `?status=proposed,adopted,…` (absent = every status). Held rules lines
+/// are read back first, so a rules card decided anywhere shows here at once.
+async fn list_items(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let project = q.get("project").filter(|p| !p.is_empty()).cloned();
+    let statuses: Vec<String> = q.get("status").map(|v| v.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect()).unwrap_or_default();
+    let server = s.clone();
+    let (data, changed) = api::db(s, move |db| {
+        let changed = adopt::reconcile(db)?;
+        let st: Vec<&str> = statuses.iter().map(String::as_str).collect();
+        let list = items::list(db, project.as_deref(), &st, 500)?;
+        let (usd, calls) = items::spent(db, &items::today())?;
+        let cfg = settings::read(db);
+        Ok((json!({"items": list, "spend": {"usd": usd, "calls": calls, "capUsd": cfg.daily_usd, "maxCalls": items::MAX_REVIEWS_PER_DAY}, "settings": cfg.to_json()}), changed))
+    })
+    .await?;
+    for p in changed {
+        announce(&server, &p);
+    }
+    Ok(ok(data))
+}
+
+/// `save` (`{target, lesson?}`), `reject`, `retire`, `restore`, `lock` (`{locked}`): a person's press, never an AI's.
+/// A body is optional: Not useful, Remove and Restore carry none, and a client may still label the empty body JSON.
+async fn item_action(State(s): State<Server>, Path((id, action)): Path<(String, String)>, body: axum::body::Bytes) -> Reply {
+    let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).map_err(|e| bad(format!("expected a JSON body: {e}")))?
+    };
+    let out = match action.as_str() {
+        "save" => adopt::save(&s, &id, body["target"].as_str().unwrap_or("memory"), body["lesson"].as_str().map(str::to_owned), "ppm").await?,
+        "reject" => adopt::reject(&s, &id, "ppm").await?,
+        "retire" => adopt::retire(&s, &id, "user").await?,
+        "restore" => adopt::restore(&s, &id).await?,
+        "lock" => adopt::lock(&s, &id, body["locked"].as_bool().unwrap_or(true)).await?,
+        _ => return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "Unknown action".into())),
+    };
+    Ok(ok(out))
+}
+
+/// Learn from this turn: the chat's newest graded turn reviewed now (one call), whatever its grade. The day's budget
+/// holds; the switch, the 6-hour clock and the back-off do not.
+async fn learn_turn(State(s): State<Server>, Json(body): Json<Value>) -> Reply {
+    let session = body["sessionId"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("sessionId is required"))?.to_owned();
+    let canonical = s.chats.canonical_of(&session);
+    let (sess, can) = (session.clone(), canonical.clone());
+    // A Codex chat's tab may name it by its thread; its rows are keyed by the chat's own id.
+    let run = api::db(s.clone(), move |db| {
+        let by_thread: Option<String> =
+            db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?1", [&sess], |r| r.get(0)).optional()?;
+        let mut ids = vec![sess.as_str(), can.as_str()];
+        ids.extend(by_thread.as_deref());
+        Ok(scorecard::latest_for_session(db, &ids)?)
+    })
+        .await?
+        .ok_or_else(|| api::Failure(axum::http::StatusCode::NOT_FOUND, "This chat has no finished turn to learn from yet".into()))?;
+    let ask = runner::Ask {
+        session: run["sessionId"].as_str().unwrap_or(&session).to_owned(),
+        project: run["project"].as_str().unwrap_or("").to_owned(),
+        run,
+        manual: true,
+    };
+    let verdict = runner::review(&s, crate::suggestions::live::claude_one_shot(s.clone()), ask).await;
+    let mut out = json!({"verdict": verdict.name()});
+    match &verdict {
+        runner::Verdict::Lesson(item) => {
+            cards::raise(&s, item).await;
+            out["item"] = item.clone();
+        }
+        runner::Verdict::Failed(m) => out["message"] = json!(m),
+        _ => {}
+    }
+    Ok(ok(out))
 }
 
 /// `?project=<name>` (absent = every project), `?days=7|30|90` (default 7).
@@ -152,31 +331,24 @@ async fn session_runs(State(s): State<Server>, Path(id): Path<String>) -> Reply 
 }
 
 fn read_settings(db: &Connection) -> Value {
-    json!({"scorecard": scorecard::enabled(db)})
+    settings::read(db).to_json()
 }
 
 async fn settings(State(s): State<Server>) -> Reply {
     api::db(s, |db| Ok(ok(read_settings(db)))).await
 }
 
-/// `{scorecard: bool}`; other keys are refused so a later phase's switches cannot be set before they exist.
+/// The keys in `settings.rs`; a body with any other key, or a wrong value, is refused whole.
 async fn set_settings(State(s): State<Server>, headers: HeaderMap, Json(body): Json<Value>) -> Reply {
-    let Some(map) = body.as_object() else { return Err(bad("expected an object")) };
-    if let Some(key) = map.keys().find(|k| k.as_str() != "scorecard") {
-        return Err(bad(format!("unknown setting: {key}")));
-    }
-    let scorecard = match map.get("scorecard") {
-        None => None,
-        Some(Value::Bool(b)) => Some(*b),
-        Some(_) => return Err(bad("scorecard must be true or false")),
-    };
+    let mut probe = serde_json::Map::new();
+    settings::patch(&mut probe, &body).map_err(bad)?;
     let server = s.clone();
     let out = api::db(s, move |db| {
-        let mut stored = crate::basic::settings_store::get(db, "learn")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
-        if let Some(on) = scorecard {
-            stored["scorecard"] = json!(on);
-        }
-        crate::basic::settings_store::put(db, "learn", &stored)?;
+        let mut stored = crate::basic::settings_store::get(db, "learn")?
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        settings::patch(&mut stored, &body).map_err(bad)?;
+        crate::basic::settings_store::put(db, "learn", &Value::Object(stored))?;
         Ok(read_settings(db))
     })
     .await?;
@@ -222,6 +394,67 @@ mod tests {
         assert!(greeting_outcome(&s, "chat-1".into(), false).await.is_null(), "nothing while a turn runs");
     }
 
+    /// A correction sent right behind the turn it marks lands after that turn's row, every time (one writer per chat).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_correction_right_behind_its_turn_is_never_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        drop(crate::storage::open(tmp.path()).unwrap());
+        let mut global = s.events.subscribe();
+        let (events, _rx) = tokio::sync::broadcast::channel(64);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(json!({"sessionId": "chat-1", "phase": "streaming"})));
+        let sink = chat_sink(s.clone(), "alpha".into(), "claude", "chat-1".into(), events, state);
+        for n in 0..20 {
+            let t = scorecard::Tally::new(1, "ws");
+            sink(scorecard::ScoreEvent::Finished(t.finish(Some(format!("turn-{n}")), "done", 2)));
+            sink(scorecard::ScoreEvent::Corrected { turn_id: format!("turn-{n}") });
+        }
+        let db = crate::storage::open(tmp.path()).unwrap();
+        for _ in 0..100 {
+            let done: i64 = db.query_row("SELECT count(*) FROM run_outcomes WHERE corrected=1", [], |r| r.get(0)).unwrap();
+            if done == 20 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let rough: i64 = db.query_row("SELECT count(*) FROM run_outcomes WHERE corrected=1 AND grade='rough'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rough, 20, "every turn was stored before its correction");
+        assert!(global.try_recv().unwrap().contains("\"learn:changed\""));
+    }
+
+    #[test]
+    fn forgetting_a_project_keeps_other_projects_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        for p in ["alpha", "beta"] {
+            scorecard::insert(&db, "s", p, "claude", &scorecard::Tally::new(1, "ws").finish(None, "done", 2)).unwrap();
+        }
+        forget_project(&db, "alpha").unwrap();
+        let left: String = db.query_row("SELECT group_concat(project) FROM run_outcomes", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, "beta");
+    }
+
+    /// Not useful sends no body, and a browser client still labels the empty body JSON: that is no error.
+    #[tokio::test]
+    async fn an_item_action_takes_an_empty_json_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let app = routes().with_state(s.clone());
+        let id = {
+            let db = crate::storage::open(tmp.path()).unwrap();
+            let lesson = reflect::Lesson { cue: "c".into(), lesson: "Take the lock.".into(), evidence: "t1".into(), confidence: "high".into(), target: reflect::Target::Memory };
+            items::insert(&db, &items::NewItem {
+                project: "alpha", scope_kind: "project", scope_id: "alpha", lesson: &lesson, status: "blocked", lint: &[],
+                source_session: "chat-1", source_turns: &["t1".into()], cost_usd: None, now: 1,
+            })
+            .unwrap()
+        };
+        let req = Request::builder().method("POST").uri(format!("/api/learn/items/{id}/reject")).header("content-type", "application/json").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(call(app, "GET", "/api/learn/items?project=alpha", None).await.1["data"]["items"][0]["status"], "rejected");
+    }
+
     #[tokio::test]
     async fn runs_settings_and_session_rows_answer_over_http() {
         let tmp = tempfile::tempdir().unwrap();
@@ -247,7 +480,9 @@ mod tests {
         assert_eq!((status, set["data"]["scorecard"].as_bool()), (200, Some(false)));
         assert!(events.try_recv().unwrap().contains("\"section\":\"learn\""));
         assert_eq!(call(app.clone(), "GET", "/api/settings/learn", None).await.1["data"]["scorecard"], false);
-        assert_eq!(call(app.clone(), "PUT", "/api/settings/learn", Some(json!({"reflector": true}))).await.0, 400);
+        assert_eq!(call(app.clone(), "PUT", "/api/settings/learn", Some(json!({"probes": true}))).await.0, 400);
+        let (_, set) = call(app.clone(), "PUT", "/api/settings/learn", Some(json!({"reflector": true, "daily_usd": 1}))).await;
+        assert_eq!((set["data"]["reflector"].as_bool(), set["data"]["effects"].as_bool(), set["data"]["scorecard"].as_bool()), (Some(true), Some(true), Some(false)));
         assert_eq!(call(app, "PUT", "/api/settings/learn", Some(json!({"scorecard": "yes"}))).await.0, 400);
     }
 }

@@ -90,8 +90,8 @@ fn cards_where(db: &Connection, clause: &str, args: impl rusqlite::Params) -> ru
 }
 
 /// Every kind a card can be (TS `ASSISTANT_CARD_KINDS`).
-pub const ASSISTANT_CARD_KINDS: [&str; 10] =
-    ["needs_decision", "urgent", "approval", "question", "done", "failed", "digest", "rules_note", "rules_change", "budget"];
+pub const ASSISTANT_CARD_KINDS: [&str; 11] =
+    ["needs_decision", "urgent", "approval", "question", "done", "failed", "digest", "rules_note", "rules_change", "budget", "lesson"];
 
 /// A card to store (TS `NewCardRow`, less the status [`insert`] derives from the kind).
 pub struct NewCardRow<'a> {

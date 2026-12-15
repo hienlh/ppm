@@ -61,7 +61,7 @@ pub(super) fn compose(layers: &[Value]) -> String {
     text
 }
 
-pub(in crate::org) fn text_for_session(db: &Connection, id: &str) -> Result<Option<String>, Failure> {
+pub(crate) fn text_for_session(db: &Connection, id: &str) -> Result<Option<String>, Failure> {
     let all = subjects::agents(db)?;
     let assistant = crate::assistant::sessions::main_id(db)?;
     let id = members::canonical(db, id)?;

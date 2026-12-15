@@ -90,6 +90,15 @@ export function showsRunLine(o: RunOutcome | null | undefined): o is RunOutcome 
   return !!o && (o.grade === "rough" || o.grade === "failed");
 }
 
+/**
+ * Whether the chat's stop bar already says why this run ended: a stop recorded at or after the run started is that
+ * run's own, and the bar names the error with a way out, so the quieter line would only repeat it. A stop older than
+ * the run is a leftover from an earlier turn and hides nothing.
+ */
+export function stopCoversRun(stop: { at: number } | null | undefined, o: RunOutcome | null | undefined): boolean {
+  return !!stop && !!o && stop.at >= o.startedAt;
+}
+
 const pct = (n: number, of: number) => (of > 0 ? `${Math.round((n / of) * 100)}%` : "–");
 
 /** "Clean 82% · Rough 14% · Failed 4% · Corrections 9 · Avg cost per closed task $0.41" */

@@ -82,6 +82,8 @@ const IDLE_TIMEOUT_MS = 45_000;
  *   `/api/schedules`, from this device, another one or the Assistant's tools).
  * - `tasks:*` → re-dispatched as window events (`tasks:changed` with task ids,
  *   `tasks:project_changed`, `tasks:link_states`), which the PPM Tasks store re-reads on.
+ * - `learn:*` → re-dispatched as window events (`learn:changed` with the projects whose graded runs
+ *   changed), which the Learning window re-reads on.
  * - `journal:*` → re-dispatched as window events (`journal:changed` with the project and day of a
  *   page any writer changed, `journal:settings_changed`), which the Journal views re-read on.
  * - `tunnel:*` → re-dispatched as window events (named-tunnel setup flow —
@@ -277,6 +279,7 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         || type.startsWith("approvals:")
         || type.startsWith("voice-reply:")
         || type.startsWith("memory:")
+        || type.startsWith("learn:")
         || type === "agent-activity"
         || type === SESSION_FILE_CHANGES_PUSH
       ) {

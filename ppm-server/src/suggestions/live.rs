@@ -207,6 +207,11 @@ fn result_of(v: &Value) -> OneShotResult {
     }
 }
 
+/// Claude's one-shot as a provider, for PPM's other small jobs (ppm/154's reflector).
+pub(crate) fn claude_one_shot(s: Server) -> Arc<dyn Provider> {
+    Arc::new(ClaudeOneShot(s))
+}
+
 /// Claude's one-shot on the router's next account (TS `claudeCompleteOnce` with no `accountId`), the outcome recorded
 /// against that account; an account problem is `NO_ACCOUNT` (sign-in) or `RATE_LIMITED` (any other), as TS classifies.
 struct ClaudeOneShot(Server);

@@ -585,6 +585,8 @@ async fn run() -> storage::Result<()> {
     suggestions::live::start((*root).clone());
     // The next-step box (ppm/155) listens the same way.
     next_step::live::start((*root).clone());
+    // ppm/154: rough runs reviewed once their chat has been quiet (only with Learn from rough runs on).
+    learn::triggers::start((*root).clone());
     let shutdown_signals = ShutdownSignals::install(&root.home);
     assistant::startup::start((*root).clone());
     // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire.
