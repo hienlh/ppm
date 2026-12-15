@@ -149,6 +149,11 @@ impl GlobalClients {
         self.sockets.lock().unwrap().retain(|c| c.id != id);
     }
 
+    /// Whether a tab with this id has a `/ws/global` socket open right now.
+    pub(crate) fn is_live(&self, client_id: &str) -> bool {
+        self.sockets.lock().unwrap().iter().any(|c| c.client_id == client_id && !c.tx.is_closed())
+    }
+
     /// Sends to one socket of the tab (the last one it opened); how many it went to. A socket whose token has since been
     /// rotated gets nothing (`token_ok`): the request names a chat or a file of the user's.
     pub(crate) fn send_to(&self, client_id: &str, frame: &str, token_ok: &dyn Fn(Option<&str>) -> bool) -> usize {

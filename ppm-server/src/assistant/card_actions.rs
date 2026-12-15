@@ -617,6 +617,9 @@ async fn answer_overnight<C: Cards, E: Env>(card: &Value, option_id: &str, label
     if let Some(f) = &actor.fetch_site {
         answer["fetchSite"] = json!(f);
     }
+    if let Some(c) = &actor.client_id {
+        answer["clientId"] = json!(c);
+    }
     if let Some(t) = &actor.telegram_chat_id {
         answer["telegramChatId"] = json!(t);
     }
