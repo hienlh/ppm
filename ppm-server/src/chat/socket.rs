@@ -4691,6 +4691,8 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
     let (device_tx,mut device_rx)=mpsc::channel(16);
     // The tab's own id, for `note_answering_device`: a person's tab, never a non-viewer or a loopback socket a server door opened.
     let answering_client=client_id.clone().filter(|_|!non_viewer && !has_query_origin);
+    // Frames for this tab alone that are answered off the loop (`background_tool`) come back through the same channel.
+    let tab_tx=device_tx.clone();
     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
     // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
     let _registration={
@@ -5028,10 +5030,9 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             // ppm-rs only (ppm/152): the tab's "Run in background" on a running Bash call. The live CLI
                             // moves that call (`backgroundTasks(toolUseId)`); only the asking tab hears whether it did.
                             let Some(tool_use_id)=super::background_tool::tool_use_id(&v) else {continue};
+                            // Answered through this tab's own channel, off the loop: a CLI between turns answers nothing.
                             let controller=h.preview.lock().unwrap().claude_control.clone();
-                            let reply=super::background_tool::run(controller,&session,&tool_use_id).await;
-                            log_info!("chat", "session={session} background_tool toolUseId={tool_use_id} backgrounded={}",reply["backgrounded"]);
-                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            super::background_tool::spawn(controller,session.clone(),tool_use_id,tab_tx.clone());
                             continue;
                         }
                         Some("suggestion_feedback")=>{

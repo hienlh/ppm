@@ -55,6 +55,22 @@ pub(crate) async fn run(controller: Option<crate::claude::Controller>, session: 
     answer(session, tool_use_id, result)
 }
 
+/// Asks off the tab's socket loop and hands the answer to that tab's own channel. A CLI is read only while a turn
+/// runs, so one whose turn just ended answers nothing until the timeout; awaited inline, that froze the tab's
+/// socket (its Stop included) for up to ten seconds.
+pub(crate) fn spawn(
+    controller: Option<crate::claude::Controller>,
+    session: String,
+    tool_use_id: String,
+    tab: tokio::sync::mpsc::Sender<String>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let reply = run(controller, &session, &tool_use_id).await;
+        log_info!("chat", "session={session} background_tool toolUseId={tool_use_id} backgrounded={}", reply["backgrounded"]);
+        let _ = tab.send(reply.to_string()).await;
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +138,25 @@ for line in sys.stdin:
             assert_eq!(reply["backgrounded"], moved);
             assert_eq!(reply["error"].as_str(), error);
         }
+
+        // Between turns nobody reads the CLI. The socket hands the ask off and goes on at once; the answer reaches
+        // the tab's own channel when the CLI is read again.
+        let (tab, mut tab_rx) = tokio::sync::mpsc::channel(4);
+        let started = std::time::Instant::now();
+        let asking = spawn(Some(conn.controller()), "s1".into(), "toolu_run".into(), tab);
+        assert!(started.elapsed() < Duration::from_millis(50), "spawn waited for the CLI");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(tab_rx.try_recv().is_err(), "answered before the CLI was read");
+        let mut reading = Box::pin(conn.receive());
+        let frame = tokio::select! {
+            f = tab_rx.recv() => f.unwrap(),
+            f = &mut reading => panic!("the answer leaked into the turn loop: {f:?}"),
+        };
+        drop(reading);
+        asking.await.unwrap();
+        let reply: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(reply["type"], "background_tool_result");
+        assert_eq!(reply["toolUseId"], "toolu_run");
+        assert_eq!(reply["backgrounded"], true);
     }
 }
