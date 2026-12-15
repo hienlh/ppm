@@ -18,6 +18,15 @@ pub(crate) fn list(db: &Connection, project: &str) -> Value {
     db.query_row("SELECT extra FROM project_settings WHERE name=?1", [project], |r| r.get::<_,String>(0)).ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.get("codexFallbackAccounts").cloned()).unwrap_or_else(||json!([]))
 }
+/// Recheck in the binding transaction: an allowlist may have changed during asynchronous quota reads.
+pub(crate) fn authorize(db: &Connection, session: &str, id: &str) -> Result<Value,api::Failure> {
+    let project=project(db,session)?.unwrap_or_default();
+    let a=super::store::account(db,"codex",id)?.ok_or_else(||api::bad("Fallback account no longer exists"))?;
+    if !allowed(db,&project,&a) || a["status"]!="active" || super::codex_credit_hold::active(&a,chrono::Utc::now().timestamp()) {
+        return Err(api::bad("Fallback authorization changed; no account was switched"));
+    }
+    Ok(a)
+}
 pub(crate) async fn select(s: &Server, session: &str, current: &str) -> Result<Value, api::Failure> {
     let session = session.to_owned();
     let excluded = api::db(s.clone(), move |db| {

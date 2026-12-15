@@ -33,6 +33,16 @@ fn hold_persists_until_reset_and_one_card_survives_repeated_refusals_and_dismiss
     assert!(!active(&store::account(&db,"codex","work").unwrap().unwrap(),1797930786));
     let cleared=clear(&db,"work",now+20).unwrap(); assert!(!active(&cleared,now+20));
 }
+#[test]
+fn a_card_insert_failure_rolls_back_the_hold_so_a_retry_can_create_the_notice() {
+    let temp=tempfile::tempdir().unwrap();let s=crate::test_server(temp.path().to_path_buf());let db=s._db_anchor.lock().unwrap();
+    account(&db,"work","business");
+    db.execute_batch("CREATE TRIGGER fail_card BEFORE INSERT ON assistant_cards BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
+    assert!(record(&db,"work","fixture","depleted",&json!({}),1).is_err());
+    assert!(!active(&store::account(&db,"codex","work").unwrap().unwrap(),2));
+    db.execute_batch("DROP TRIGGER fail_card").unwrap();
+    assert!(record(&db,"work","fixture","depleted",&json!({}),2).unwrap().is_some());
+}
 #[tokio::test]
 async fn healthy_pin_without_allowlist_is_unchanged_but_depleted_pin_never_rotates_to_personal() {
     let temp=tempfile::tempdir().unwrap(); let s=crate::test_server(temp.path().to_path_buf());
@@ -52,11 +62,22 @@ async fn healthy_pin_without_allowlist_is_unchanged_but_depleted_pin_never_rotat
     let error=crate::accounts::session_login(s.clone(),"fixture-session".into(),"codex").await.unwrap_err();
     assert!(error.1.contains("No allowed fallback"));
     {
+        let db=s._db_anchor.lock().unwrap();let mut a=store::account(&db,"codex","work").unwrap().unwrap();a["status"]=json!("disabled");store::update(&db,"codex",&a).unwrap();
+    }
+    assert!(crate::accounts::session_login(s.clone(),"fixture-session".into(),"codex").await.unwrap_err().1.contains("No allowed fallback"));
+    {
         let db=s._db_anchor.lock().unwrap();
         db.execute("INSERT INTO project_settings(name,extra) VALUES('Nxsys','{\"codexFallbackAccounts\":[\"personal\",\"other\"]}')",[]).unwrap();
         assert!(!codex_fallback::allowed(&db,"Nxsys",&store::account(&db,"codex","personal").unwrap().unwrap()));
     }
     assert_eq!(crate::accounts::session_login(s.clone(),"fixture-session".into(),"codex").await.unwrap().unwrap().0,"other");
+    {
+        let db=s._db_anchor.lock().unwrap();
+        db.execute("UPDATE project_settings SET extra='{}' WHERE name='Nxsys'",[]).unwrap();
+        assert!(codex_fallback::authorize(&db,"fixture-session","other").is_err(),"revoked while quota read was pending");
+        db.execute("DELETE FROM managed_accounts WHERE provider='codex'",[]).unwrap();
+    }
+    assert!(crate::accounts::session_login(s.clone(),"fixture-session".into(),"codex").await.is_err(),"a deleted pin never becomes ambient");
 }
 
 #[test]

@@ -329,6 +329,15 @@ pub(crate) fn stored(db: &Connection, id: &str) -> rusqlite::Result<Value> {
 }
 
 /// A rolling notification is sparse and bucket scoped. Keep other buckets, never infer recovery from nulls.
+fn merge_sparse(old: &mut Value, new: &Value) {
+    if let Some(fields)=new.as_object() {
+        if !old.is_object() { *old=json!({}); }
+        for (key,value) in fields {
+            if value.is_object() { merge_sparse(&mut old[key],value); }
+            else if !value.is_null() || old.get(key).is_none() { old[key]=value.clone(); }
+        }
+    }
+}
 pub(crate) async fn observe(s: &Server, id: &str, params: &Value) {
     let prior = s.account_codex.usage.fresh(id).or(read_stored(s,id).await).unwrap_or_else(||json!({}));
     let mut raw = prior["codexRateLimits"].clone();
@@ -338,9 +347,9 @@ pub(crate) async fn observe(s: &Server, id: &str, params: &Value) {
     if let Some(bucket) = snap["limitId"].as_str() {
         if !raw["rateLimitsByLimitId"].is_object() { raw["rateLimitsByLimitId"] = json!({}); }
         if raw["rateLimits"]["limitId"].as_str() == Some(bucket) {
-            if let Some(fields) = snap.as_object() { for (key,value) in fields { if !value.is_null() { raw["rateLimits"][key] = value.clone(); } } }
+            merge_sparse(&mut raw["rateLimits"],snap);
         }
-        raw["rateLimitsByLimitId"][bucket] = snap.clone();
+        merge_sparse(&mut raw["rateLimitsByLimitId"][bucket],snap);
     }
     if raw["rateLimits"].is_null() { raw["rateLimits"] = snap.clone(); }
     let mut usage = crate::chat::codex_usage::quota(&raw);
@@ -353,6 +362,15 @@ pub(crate) async fn observe(s: &Server, id: &str, params: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sparse_non_primary_bucket_preserves_credits_spend_controls_and_reset() {
+        let mut bucket=json!({"credits":{"hasCredits":false,"balance":"25.5"},"individualLimit":{"used":"7"},"primary":{"usedPercent":3,"resetsAt":1797930786i64},"rateLimitReachedType":"workspace_member_credits_depleted"});
+        merge_sparse(&mut bucket,&json!({"credits":null,"individualLimit":null,"primary":{"usedPercent":4},"rateLimitReachedType":null}));
+        assert_eq!(bucket["credits"]["balance"],"25.5");
+        assert_eq!(bucket["primary"]["resetsAt"],1797930786i64);
+        assert_eq!(bucket["primary"]["usedPercent"],4);
+        assert_eq!(bucket["rateLimitReachedType"],"workspace_member_credits_depleted");
+    }
     #[test]
     fn credit_only_and_multi_bucket_readings_survive_storage_without_becoming_five_hour_limits() {
         let temp=tempfile::tempdir().unwrap();let s=crate::test_server(temp.path().to_path_buf());let db=s._db_anchor.lock().unwrap();

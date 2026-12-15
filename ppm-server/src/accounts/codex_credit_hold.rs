@@ -45,6 +45,8 @@ pub(crate) fn message(record: &Value) -> String {
 
 /// One metadata incident and one notice, even after dismissal/restart or repeated schedule fires.
 pub(crate) fn record(db: &Connection, id: &str, session: &str, reason: &str, usage: &Value, now: i64) -> Result<Option<Value>, api::Failure> {
+    let tx = db.unchecked_transaction()?;
+    let db = &tx;
     let Some(mut account) = store::account(db, "codex", id)? else { return Ok(None) };
     if active(&account, now) { return Ok(None); }
     let card = uuid::Uuid::new_v4().to_string();
@@ -56,7 +58,9 @@ pub(crate) fn record(db: &Connection, id: &str, session: &str, reason: &str, usa
     let payload = json!({"accountId":id,"creditHold":account["creditHold"],"settingsUrl":"/?openSettings=accounts"});
     db.execute("INSERT INTO assistant_cards(id,kind,session_id,title,body,status,payload_json,wake,created_at,updated_at) VALUES(?1,'failed',?2,?3,?4,'open',?5,'none',?6,?6)",
         rusqlite::params![card,session,title,body,payload.to_string(),now*1000])?;
-    Ok(crate::assistant::card_store::read(db, &card)?)
+    let card = crate::assistant::card_store::read(db, &card)?;
+    tx.commit()?;
+    Ok(card)
 }
 
 pub(crate) async fn observe(s: &Server, id: &str, session: &str, event: &Value) -> Result<bool, api::Failure> {
@@ -71,6 +75,8 @@ pub(crate) async fn observe(s: &Server, id: &str, session: &str, event: &Value) 
 }
 
 pub(crate) fn clear(db: &Connection, id: &str, now: i64) -> Result<Value, api::Failure> {
+    let tx = db.unchecked_transaction()?;
+    let db = &tx;
     let mut account = store::account(db, "codex", id)?.ok_or_else(|| api::bad("Account not found"))?;
     if account["creditHold"].is_object() {
         account["creditHold"]["clearedAt"] = json!(now);
@@ -78,5 +84,6 @@ pub(crate) fn clear(db: &Connection, id: &str, now: i64) -> Result<Value, api::F
         db.execute("UPDATE assistant_cards SET status='resolved',updated_at=?2 WHERE id=?1 AND status='open'", rusqlite::params![card,now*1000])?;
         store::update(db, "codex", &account)?;
     }
+    tx.commit()?;
     Ok(account)
 }

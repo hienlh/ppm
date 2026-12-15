@@ -7,6 +7,24 @@ fn field(db: &Connection,id: &str) -> Value {
     crate::accounts::store::account(db,"codex",id).ok().flatten().unwrap_or(Value::Null)
 }
 fn readonly(_: &Value) -> Option<&'static str> { Some("Provider status is read-only") }
+fn whole(v:&Value)->String { v.as_str().and_then(|s|s.parse::<f64>().ok()).map(|n|format!("{n:.0}")).unwrap_or_else(||v.as_str().unwrap_or("unknown").into()) }
+fn status(usage:&Value,account:&Value)->String {
+    let raw=&usage["codexRateLimits"];
+    let mut lines=Vec::new();
+    if let Some(allowed)=raw["ordinaryUsageAllowed"].as_bool(){lines.push(format!("Included usage: {}",if allowed{"available"}else{"blocked"}));}
+    let mut buckets=raw["rateLimitsByLimitId"].as_object().cloned().unwrap_or_default();
+    if raw["rateLimits"].is_object(){buckets.insert(raw["rateLimits"]["limitId"].as_str().unwrap_or("codex").into(),raw["rateLimits"].clone());}
+    for (id,b) in buckets {
+        if b["credits"].is_object(){let c=&b["credits"];lines.push(format!("{id} credits: {}",if c["unlimited"]==true{"unlimited".into()}else if !c["balance"].is_null(){whole(&c["balance"])}else if c["hasCredits"]==true{"available".into()}else{"none reported".into()}));}
+        if let Some(reason)=b["rateLimitReachedType"].as_str(){lines.push(format!("{id}: {reason}"));}
+        if b["individualLimit"].is_object(){let l=&b["individualLimit"];lines.push(format!("{id} spend: {} / {} {}",whole(&l["used"]),whole(&l["limit"]),l["unit"].as_str().unwrap_or("credits")));}
+        if let Some(reached)=b["spendControlReached"].as_bool(){lines.push(format!("{id} spend cap: {}",if reached{"reached"}else{"not reached"}));}
+        for slot in ["primary","secondary"] {let w=&b[slot];if let Some(p)=w["usedPercent"].as_f64(){lines.push(format!("{id} {}h: {p:.0}% · reset {}",w["windowDurationMins"].as_i64().unwrap_or(0)/60,w["resetsAt"].as_i64().and_then(|s|jiff::Timestamp::from_second(s).ok()).map(|t|t.to_string()).unwrap_or_else(||"not reported".into())));}}
+    }
+    if crate::accounts::codex_credit_hold::active(account,chrono::Utc::now().timestamp()){lines.push(crate::accounts::codex_credit_hold::message(account));}
+    if let Some(at)=usage["lastFetchedAt"].as_str(){lines.push(format!("Read {at}"));}
+    if lines.is_empty(){"No credit reading yet".into()}else{lines.join("\n")}
+}
 
 pub(super) fn rows(db: &Connection) -> Vec<Entry> {
     let mut rows = Vec::new();
@@ -22,7 +40,7 @@ pub(super) fn rows(db: &Connection) -> Vec<Entry> {
         rows.push(Base::direct(format!("accounts.codex.{id}.credit_status"),"accounts",format!("Accounts → Codex → {label} → Credits and limits"),Spec::Text{max_length:20000,multiline:true})
             .with(move|db| {
                 let usage=crate::accounts::codex_usage_cache::stored(db,&read).unwrap_or_default();
-                json!(json!({"quota":usage["codexRateLimits"],"weeklyReset":usage["sevenDayResetsAt"],"hold":field(db,&read)["creditHold"],"lastFetchedAt":usage["lastFetchedAt"]}).to_string())
+                json!(status(&usage,&field(db,&read)))
             },|_,_|WriteCall{method:"PATCH",path:String::new(),body:Value::Null}).never(readonly));
     }
     let projects: Vec<String> = db.prepare("SELECT name FROM projects ORDER BY name").and_then(|mut s|s.query_map([],|r|r.get(0))?.collect()).unwrap_or_default();

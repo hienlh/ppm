@@ -368,8 +368,8 @@ pub(crate) async fn codex_switch(
         return Ok(None);
     };
     api::db(s, move |db| {
+        let a = super::codex_fallback::authorize(db,&thread,&id)?;
         super::bind(db, &thread, "codex", &id)?;
-        let a = store::account(db, "codex", &id)?.unwrap_or_default();
         let home = a["home"]
             .as_str()
             .ok_or_else(|| api::bad("Account login is unavailable."))?

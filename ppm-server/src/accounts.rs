@@ -429,7 +429,7 @@ pub(crate) async fn session_login_for(
     let key = session.clone();
     let home = s.home.clone();
     let counts = s.account_retries.clone();
-    let (mut bound,managed,lapsed)=api::db(s.clone(),move|db|{
+    let (mut bound,managed,lapsed,raw_pin)=api::db(s.clone(),move|db|{
         if provider=="claude"{claude_accounts::clear_expired_cooldowns(db,&home,&counts)?;} // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         let id:Option<String>=db.query_row("SELECT account FROM managed_session_accounts WHERE provider=? AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?2),?2)",rusqlite::params![provider,key],|r|r.get(0)).optional()?;
         let rows=store::all(db,provider)?;
@@ -440,7 +440,7 @@ pub(crate) async fn session_login_for(
             }
             _=>None,
         };
-        let mut bound=id.filter(|id|lapsed.is_none() && rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active" && a["reauthRequired"]!=true));
+        let mut bound=id.clone().filter(|id|lapsed.is_none() && rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active" && a["reauthRequired"]!=true));
         if provider=="claude"{ // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
             if let Some(id)=&bound{
                 let usage=claude_usage::latest(db,id)?;
@@ -450,28 +450,29 @@ pub(crate) async fn session_login_for(
                 if parked || capped || usage["session"]["utilization"].as_f64().unwrap_or(0.)>=0.95 || usage["weekly"]["utilization"].as_f64().unwrap_or(0.)>=1.{bound=None;}
             }
         }
-        Ok((bound,!rows.is_empty(),lapsed))
+        Ok((bound,!rows.is_empty(),lapsed,id))
     }).await?;
-    if !managed {
-        return Ok(None);
-    }
     // A durable depletion hold never silently releases the session pin into global rotation.
     // Healthy pins and unconfigured projects retain their existing normal-account behavior.
     if provider == "codex" { // provider-lint: allow(managed Codex depletion holds)
-        if let Some(current) = bound.clone() {
+        if let Some(current) = raw_pin {
             let lookup = current.clone();
-            let held = api::db(s.clone(), move |db| Ok(store::account(db,"codex",&lookup)?.filter(|a| codex_credit_hold::active(a,chrono::Utc::now().timestamp())))).await?;
+            let held = api::db(s.clone(), move |db| Ok(match store::account(db,"codex",&lookup)? {
+                Some(a) => codex_credit_hold::active(&a,chrono::Utc::now().timestamp()).then_some(a),
+                None => Some(json!({"creditHold":{"reason":"the pinned account was removed"}})),
+            })).await?;
             if let Some(held) = held {
                 let picked = codex_fallback::select(&s,&session,&current).await?;
                 let Some(id) = picked["id"].as_str().map(str::to_owned) else { return Err(api::bad(codex_credit_hold::message(&held))); };
                 return api::db(s, move |db| {
-                    let account=store::account(db,"codex",&id)?.ok_or_else(||api::bad("Account no longer available"))?;
+                    let account=codex_fallback::authorize(db,&session,&id)?;
                     let home=account["home"].as_str().ok_or_else(||api::bad("Account login is unavailable"))?.to_owned();
                     bind(db,&session,"codex",&id)?; Ok(Some((id,home)))
                 }).await;
             }
         }
     }
+    if !managed { return Ok(None); }
     if provider=="codex"{ // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         if bound.as_ref().is_some_and(|id|s.account_codex.refusal(id).is_some()){bound=None;}
     }
