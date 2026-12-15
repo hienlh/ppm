@@ -129,7 +129,9 @@ impl Default for Settings {
 
 /// Latest wake time: the host's auto-update reboots it at 08:05 whatever runs.
 pub(crate) const LATEST_WAKE: &str = "07:45";
-pub(crate) const PROVIDERS: [&str; 3] = ["claude", "codex", "antigravity"];
+/// Providers a night may run. Claude only: its chats pass every tool call through PPM's PreToolUse hook, the fence a
+/// night relies on (`hook.rs`). Codex and Antigravity have no such hook yet, so a night on them would run unfenced.
+pub(crate) const PROVIDERS: [&str; 1] = ["claude"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Actor {
@@ -173,7 +175,7 @@ fn validate(s: &Settings) -> Result<(), String> {
         return Err("maxItems must be 1–10 and maxChildren 1–3".into());
     }
     if s.providers.is_empty() || s.providers.iter().any(|p| !PROVIDERS.contains(&p.as_str())) {
-        return Err("providers must name claude, codex or antigravity".into());
+        return Err("providers must be claude: Codex and Antigravity have no hook PPM can fence a night with yet".into());
     }
     for (name, v) in [("weeklyCap", s.weekly_cap), ("morningReserve", s.morning_reserve), ("fiveHourStop", s.five_hour_stop)] {
         if !(0.0..=100.0).contains(&v) || !v.is_finite() {
@@ -312,6 +314,11 @@ mod tests {
         assert!(apply(&s, Settings { start_at: "08:00".into(), ..s.clone() }, Actor::Person, true).is_err());
         assert!(apply(&s, Settings { plan_at: "7pm".into(), ..s.clone() }, Actor::Person, true).is_err());
         assert!(apply(&s, Settings { providers: vec!["gemini".into()], ..s.clone() }, Actor::Person, true).is_err());
+        // No fence on Codex or Antigravity yet (review nit): a person cannot add them either.
+        for p in ["codex", "antigravity"] {
+            let err = apply(&s, Settings { providers: vec!["claude".into(), p.into()], ..s.clone() }, Actor::Person, true).unwrap_err();
+            assert!(err.contains("no hook"), "{err}");
+        }
         let mut custom_off = s.clone();
         custom_off.dangerous.off.push(Category::Custom);
         assert!(apply(&s, custom_off, Actor::Person, true).is_err());

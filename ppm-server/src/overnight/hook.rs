@@ -72,7 +72,7 @@ fn check_blocking(s: &Server, session: &str, tool: &str, input: &Value, hook_cwd
             d["categories"] = json!(hits.iter().map(|h| h.category.key()).collect::<Vec<_>>());
             d["reasons"] = json!(hits.iter().map(|h| h.reason.clone()).collect::<Vec<_>>());
             let _ = store::add_event(&db, &binding.night.id, item, now, "deferred", &d);
-            announce_later(s, &binding.night.project);
+            super::announce(s, &binding.night.project);
             Some(message)
         }
         Verdict::Refuse { message } => {
@@ -102,7 +102,7 @@ fn check_blocking(s: &Server, session: &str, tool: &str, input: &Value, hook_cwd
                 d["reasons"] = json!(outbound.iter().map(|h| h.reason.clone()).collect::<Vec<_>>());
                 let _ = store::add_event(&db, &binding.night.id, item, now, "outbound", &d);
                 journal_outbound(s, &binding.night.project, level, &binding.item.title, &text, &outbound);
-                announce_later(s, &binding.night.project);
+                super::announce(s, &binding.night.project);
             }
             None
         }
@@ -172,10 +172,6 @@ fn truncate(s: &str, n: usize) -> String {
     } else {
         format!("{}…", s.chars().take(n).collect::<String>())
     }
-}
-
-fn announce_later(s: &Server, project: &str) {
-    super::announce(s, project);
 }
 
 /// One journal line per outbound call at *No limits*: the user reads the journal instead of asking what happened.

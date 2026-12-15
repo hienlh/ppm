@@ -118,8 +118,15 @@ fn secret_name(path: &str) -> bool {
         || name.contains("secret")
 }
 
-/// Commits everything new in the worktree as PPM, leaving out large files and secret-looking names.
-pub(crate) fn checkpoint(dir: &Path, message: &str) -> Checkpoint {
+/// Commits everything new in the worktree as PPM, leaving out large files and secret-looking names. Only on the
+/// item's own `branch`: a chat that checked out a commit (detached HEAD) or another branch gets nothing committed,
+/// so a checkpoint never lands where no branch keeps it or on a branch the night did not make.
+pub(crate) fn checkpoint(dir: &Path, branch: &str, message: &str) -> Checkpoint {
+    match git(dir, &["symbolic-ref", "-q", "--short", "HEAD"]) {
+        Ok(head) if head == branch => {}
+        Ok(head) => return Checkpoint::Failed(format!("the worktree is on {head}, not {branch}; nothing was committed")),
+        Err(_) => return Checkpoint::Failed(format!("the worktree's HEAD is detached from {branch}; nothing was committed")),
+    }
     if let Err(e) = git(dir, &["add", "-A"]) {
         return Checkpoint::Failed(e);
     }
@@ -182,13 +189,13 @@ mod tests {
         assert_eq!(current_base(r.path()).unwrap(), "main");
         let sha = create(r.path(), &dir, "overnight/20261215/fix", "main", 0).unwrap();
         assert_eq!(sha.len(), 40);
-        assert_eq!(checkpoint(&dir, "nothing"), Checkpoint::NothingNew);
+        assert_eq!(checkpoint(&dir, "overnight/20261215/fix", "nothing"), Checkpoint::NothingNew);
         std::fs::write(dir.join("b.txt"), "b\n").unwrap();
         std::fs::write(dir.join(".env.local"), "TOKEN=x\n").unwrap();
         std::fs::create_dir_all(dir.join("target")).unwrap();
         std::fs::write(dir.join("target/out"), "ignored\n").unwrap();
         std::fs::write(dir.join("big.bin"), vec![0u8; (MAX_FILE_BYTES + 1) as usize]).unwrap();
-        match checkpoint(&dir, "overnight: run 1") {
+        match checkpoint(&dir, "overnight/20261215/fix", "overnight: run 1") {
             Checkpoint::Saved { sha, mut left_out } => {
                 assert_eq!(sha.len(), 40);
                 left_out.sort();
@@ -205,5 +212,15 @@ mod tests {
         assert!(!r.path().join("b.txt").exists());
         // The same branch twice is refused by git, not overwritten.
         assert!(create(r.path(), &outer.path().join("again"), "overnight/20261215/fix", "main", 0).is_err());
+
+        // A chat that detaches HEAD (`git checkout <sha>`) or moves to another branch gets no checkpoint (review nit).
+        let tip = git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        git(&dir, &["checkout", "-q", &sha]).unwrap();
+        std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+        assert!(matches!(checkpoint(&dir, "overnight/20261215/fix", "run 2"), Checkpoint::Failed(e) if e.contains("detached")));
+        git(&dir, &["checkout", "-q", "-b", "elsewhere"]).unwrap();
+        assert!(matches!(checkpoint(&dir, "overnight/20261215/fix", "run 2"), Checkpoint::Failed(e) if e.contains("elsewhere")));
+        assert_eq!(git(&dir, &["rev-parse", "overnight/20261215/fix"]).unwrap(), tip, "the night's branch did not move");
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]).unwrap(), sha, "nothing was committed anywhere");
     }
 }
