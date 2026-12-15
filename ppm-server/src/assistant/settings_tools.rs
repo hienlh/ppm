@@ -480,7 +480,7 @@ pub fn plan_undo(db: &Connection, args: &Value) -> Result<UndoPlan, String> {
     if crate::org::rules::assistant_log::is_rules(&row) {
         return Ok(UndoPlan {
             change_id: id, key, value: row["before"].clone(), label: row["label"].as_str().unwrap_or("Rules").into(),
-            summary: json!({"headline":"Restore the previous manager rules", "body":{"label":"Rules to restore", "format":"code", "text":row["before"]["text"]}}),
+            summary: json!({"headline":format!("Restore the previous {} rules", row["label"].as_str().unwrap_or("manager")), "body":{"label":"Rules to restore", "format":"code", "text":row["before"]["text"]}}),
             always_ask: Some(super::rules_change_tool::ALWAYS_ASK.into()),
         });
     }

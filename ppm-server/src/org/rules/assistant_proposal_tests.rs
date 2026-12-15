@@ -39,6 +39,7 @@ async fn assistant_proposals_always_wait_and_user_decisions_are_reversible() {
                     c.execute("UPDATE org_rules SET pending_hash=NULL WHERE scope_kind=? AND scope_id=?", params![kind,id]).unwrap();
                     let plan = crate::assistant::settings_tools::plan_undo(&c, &json!({"changeId":change_id})).unwrap();
                     assert!(plan.always_ask.is_some(), "Full mode cannot skip approval for undo");
+                    assert!(plan.summary["headline"].as_str().unwrap().contains(logs[0]["label"].as_str().unwrap()));
                     let result = assistant_log::undo(&s, change_id, crate::assistant::settings_apply::UndoOpts {
                         approval: "user", origin: "ppm", session_id: None,
                     }).await.unwrap();
