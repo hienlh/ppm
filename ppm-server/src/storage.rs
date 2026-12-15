@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 7; // 7: `overnight_*` (ppm/162, ppm-rs only); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
+pub const SCHEMA_VERSION: i64 = 9; // 9: `overnight_*` (ppm/162, ppm-rs only); 8: ppm/154 C (`learn_effects`, `run_outcomes.in_force_json`); 7: ppm/154 B (`learn_*`); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -561,6 +561,36 @@ mod tests {
         let db = super::open(dir.path()).unwrap().detach();
         assert!(has_turn(&db), "a database from before version 5 gets the column at its next open");
         assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn overnight_tables_reach_a_database_at_versions_6_7_and_8() {
+        // Schema 9 is ppm/162's; 7 and 8 are ppm/154 B's and C's (`learn_*`), which reach a database first. Whichever
+        // version it is at, the next open creates the overnight tables (a database is only skipped at or above the
+        // current version) and leaves a table this build does not know alone, as ppm/154's `learn_effects` is here.
+        let has = |db: &rusqlite::Connection, table: &str| {
+            db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1").unwrap().exists([table]).unwrap()
+        };
+        for older in [6, 7, 8] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let db = super::open(dir.path()).unwrap().detach();
+                db.execute_batch(&format!(
+                    "DROP TABLE overnight_events; DROP TABLE overnight_items; DROP TABLE overnight_nights; DROP TABLE overnight_settings;
+                     CREATE TABLE learn_effects(id TEXT PRIMARY KEY); INSERT INTO learn_effects VALUES ('kept');
+                     PRAGMA user_version = {older};"
+                ))
+                .unwrap();
+                assert!(!has(&db, "overnight_nights"));
+            }
+            let db = super::open(dir.path()).unwrap().detach();
+            for table in ["overnight_settings", "overnight_nights", "overnight_items", "overnight_events"] {
+                assert!(has(&db, table), "a database at version {older} gets {table} at its next open");
+            }
+            let kept: String = db.query_row("SELECT id FROM learn_effects", [], |r| r.get(0)).unwrap();
+            assert_eq!(kept, "kept", "a database at version {older} keeps the tables of a later branch");
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 9);
+        }
     }
 
     #[test]
