@@ -6,6 +6,7 @@ pub(crate) mod adopt;
 pub(crate) mod cards;
 pub(crate) mod effects;
 pub(crate) mod items;
+pub(crate) mod ledger;
 pub(crate) mod lint;
 pub(crate) mod one_shot;
 pub(crate) mod reflect;
@@ -273,16 +274,48 @@ pub fn routes() -> Router<Server> {
         .route("/api/learn/turn", axum::routing::post(learn_turn))
         .route("/api/learn/effects/run", axum::routing::post(run_effects))
         .route("/api/learn/room", get(room))
+        .route("/api/learn/ledger", get(ledger_list))
+        .route("/api/learn/ledger/{id}/undo", axum::routing::post(ledger_undo))
+        .route("/api/learn/unused", get(unused_list))
 }
 
 /// `?item=<id>&target=memory|agent_rules|project_rules`: how full that place is, and what is in force there with each
 /// one's effect line, so Save can ask which lesson to retire when it is full.
 async fn room(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
     let id = q.get("item").cloned().unwrap_or_default();
-    let target = q.get("target").and_then(|t| reflect::Target::parse(t)).ok_or_else(|| bad("target must be memory, agent_rules or project_rules"))?;
+    let target = q.get("target").and_then(|t| reflect::Target::parse(t)).ok_or_else(|| bad("target must be skill, memory, agent_rules or project_rules"))?;
     api::db(s, move |db| {
         let it = items::get(db, &id)?.ok_or_else(|| api::Failure(axum::http::StatusCode::NOT_FOUND, "No such lesson".into()))?;
         Ok(ok(effects::room(db, &it, target)?))
+    })
+    .await
+}
+
+/// The ledger (phase D5): `?project=<name>`, `?since=<ms>`, newest first, 200 at most.
+async fn ledger_list(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let project = q.get("project").filter(|p| !p.is_empty()).cloned();
+    let since = q.get("since").and_then(|v| v.parse::<i64>().ok());
+    api::db(s, move |db| Ok(ok(json!({"entries": ledger::list(db, project.as_deref(), since, 200)?})))).await
+}
+
+/// Undo one change in the ledger: a person's press, never an AI's.
+async fn ledger_undo(State(s): State<Server>, Path(id): Path<i64>) -> Reply {
+    Ok(ok(ledger::undo(&s, id).await?))
+}
+
+/// Lessons in force nobody used for 30 days (`?project=<name>`), offered for archive. Empty when offers are off.
+async fn unused_list(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    let project = q.get("project").filter(|p| !p.is_empty()).cloned();
+    api::db(s, move |db| {
+        if !settings::read(db).archive_offers {
+            return Ok(ok(json!({"items": []})));
+        }
+        let mut list: Vec<Value> = ledger::unused(db, jiff::Timestamp::now().as_millisecond())?
+            .into_iter()
+            .filter(|i| project.as_deref().is_none_or(|p| i["project"] == p))
+            .collect();
+        effects::attach(db, &mut list)?;
+        Ok(ok(json!({"items": list})))
     })
     .await
 }
@@ -334,6 +367,8 @@ async fn item_action(State(s): State<Server>, Path((id, action)): Path<(String, 
         "retire" => effects::answer_retire(&s, &id, "remove", "ppm").await?.1,
         "keep" => effects::answer_retire(&s, &id, "keep", "ppm").await?.1,
         "restore" => adopt::restore(&s, &id).await?,
+        // Archive a lesson nobody used for 30 days (phase D5): the person's press on the offer; Undo in the ledger.
+        "archive" => adopt::retire_by(&s, &id, "unused", "person").await?,
         "lock" if body["locked"] != false => effects::answer_retire(&s, &id, "lock", "ppm").await?.1,
         "lock" => adopt::lock(&s, &id, false).await?,
         _ => return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "Unknown action".into())),

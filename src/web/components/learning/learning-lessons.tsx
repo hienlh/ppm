@@ -221,6 +221,20 @@ export function LearningSettings({ view, load }: { view: LearnItemsView; load: (
         <Switch checked={view.settings.effects} onCheckedChange={(on) => void put({ effects: on })} aria-label="Effect lines and retire cards" data-testid="learning-effects-switch" />
       </label>
       <label className="flex items-center justify-between gap-3">
+        <span>
+          <span className="block text-[13px] text-text-primary">Offer unused lessons for archive</span>
+          A memory or skill lesson no run used for 30 days is listed on Learned with Archive. No tokens.
+        </span>
+        <Switch checked={view.settings.archive_offers !== false} onCheckedChange={(on) => void put({ archive_offers: on })} aria-label="Offer unused lessons for archive" data-testid="learning-archive-offers-switch" />
+      </label>
+      <label className="flex items-center justify-between gap-3">
+        <span>
+          <span className="block text-[13px] text-text-primary">Archive unused lessons automatically</span>
+          Once a day, archive them without asking (never on the first start after an update). Each one can be undone in Changes.
+        </span>
+        <Switch checked={view.settings.auto_archive === true} onCheckedChange={(on) => void put({ auto_archive: on })} aria-label="Archive unused lessons automatically" data-testid="learning-auto-archive-switch" />
+      </label>
+      <label className="flex items-center justify-between gap-3">
         <span className="text-[13px] text-text-primary">Daily cap (USD)</span>
         <input
           aria-label="Daily cap"
