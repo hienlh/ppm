@@ -25,6 +25,7 @@ import type { ModelOption } from "../../../types/chat";
 import { LOG_ONLY_IDLE_MINUTES, leftoverIdleMinutes, MAX_LEFTOVER_IDLE_MINUTES } from "../../../shared/leftover-processes";
 import { MemoryGuardSettingsFields } from "./memory-guard-settings";
 import { NextMessageSuggestionsSettings } from "./next-message-suggestions-settings";
+import { NextStepSettingsBlock } from "./next-step-settings";
 import type { ProviderProbeStatus } from "../../../providers/provider-probe";
 
 const PERMISSION_MODE_OPTIONS = [
@@ -317,6 +318,8 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
         labelSize={labelSize}
         fieldGap={fieldGap}
       />
+
+      <NextStepSettingsBlock compact={compact} labelSize={labelSize} fieldGap={fieldGap} />
 
       {/* Provider tabs */}
       {providerTabs.length > 1 && (

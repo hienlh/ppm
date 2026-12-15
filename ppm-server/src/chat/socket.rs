@@ -4065,6 +4065,8 @@ async fn enrich_initial_state(server: &Server, initial: &mut Value, provider: Pr
     initial["suggestion"] = crate::suggestions::live::for_greeting(initial["sessionId"].as_str().unwrap_or_default(), initial["phase"] == "idle");
     // How the last turn went when it was not clean (ppm/154's scorecard), only while the chat is idle.
     initial["runOutcome"] = crate::learn::greeting_outcome(server, initial["sessionId"].as_str().unwrap_or_default().to_owned(), initial["phase"] == "idle").await;
+    // The next-step box under the last answer, only while the chat is idle (ppm/155).
+    initial["nextStep"] = crate::next_step::live::for_greeting(initial["sessionId"].as_str().unwrap_or_default(), initial["phase"] == "idle");
     // The session's "AI-approved" marks (`aiApprovedMarks`); none when the trace cannot be read.
     let session = initial["sessionId"].as_str().unwrap_or_default().to_owned();
     let home = server.home.clone();
@@ -4482,7 +4484,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             add_effort_status(&server,&h,&mut state).await;
                             add_entry_facts(&server,&h,&mut state).await;
                             let mut reply=json!({"type":"session_state","serverTime":jiff::Timestamp::now().as_millisecond()});
-                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","aiApproved","turnBindings","boundPermissionMode","runOutcome"]{
+                            for key in ["sessionId","phase","streamSeq","pendingApproval","sessionTitle","compactStatus","mcpNeedsAuth","model","effort","effortStatus","thinking","promptCache","turnStop","suggestion","nextStep","aiApproved","turnBindings","boundPermissionMode","runOutcome"]{
                                 if let Some(value)=state.get(key){reply[key]=value.clone();}
                             }
                             if reply["phase"]!="idle"{reply["turnStop"]=Value::Null;reply["runOutcome"]=Value::Null;}

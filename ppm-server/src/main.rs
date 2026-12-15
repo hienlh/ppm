@@ -68,6 +68,7 @@ mod media_h264;
 mod android;
 mod speech;
 mod suggestions;
+mod next_step;
 mod remote_desktop;
 mod static_files;
 mod app_files;
@@ -582,6 +583,8 @@ async fn run() -> storage::Result<()> {
     assistant::card_followup::start((*root).clone());
     // Next-message suggestions listen to every chat through the lifecycle bus (TS `startNextMessageSuggestions`).
     suggestions::live::start((*root).clone());
+    // The next-step box (ppm/155) listens the same way.
+    next_step::live::start((*root).clone());
     let shutdown_signals = ShutdownSignals::install(&root.home);
     assistant::startup::start((*root).clone());
     // Deferred cards (a script schedule waiting to be allowed in PPM): armed again, overdue ones expire.

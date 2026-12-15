@@ -48,6 +48,7 @@ import { PromptCacheChip } from "./prompt-cache-chip";
 import type { PromptCacheState } from "../../../shared/prompt-cache-idle";
 import type { EffortStatus } from "../../../shared/effort-status";
 import { acceptsSuggestionKey, typingDismissesSuggestion, type ChatSuggestion } from "@/lib/next-message-suggestion";
+import { pressesFirstReply } from "@/lib/next-step";
 import { COMPOSER_DESKTOP_TEXT_BOX, ComposerSuggestionGhost } from "./composer-suggestion-ghost";
 
 /**
@@ -98,6 +99,8 @@ export interface ChatAttachment {
 
 
 interface MessageInputProps {
+  /** Ctrl/⌘+Enter with nothing typed presses the next-step box's first reply; absent while no box shows. */
+  onQuickReply?: () => void;
   /** Rendered after the mode chip: the chat's workflow (Spec mode). */
   workflowSlot?: React.ReactNode;
   /** Rendered under the permission modes in the Modes menu; `close` shuts the menu. */
@@ -290,6 +293,7 @@ export const MessageInput = memo(function MessageInput({
   offline = false,
   idlePlaceholder,
   configurationPending = false,
+  onQuickReply,
   suggestion = null,
   onSuggestionUsed,
   onSuggestionDismissed,
@@ -1029,6 +1033,13 @@ export const MessageInput = memo(function MessageInput({
         acceptSuggestion();
         return;
       }
+      if (onQuickReply && !disabled && attachments.length === 0 && !agentTag && !turnChips?.length && pressesFirstReply({
+        key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey, altKey: e.altKey, isComposing: e.nativeEvent.isComposing,
+      }, valueRef.current)) {
+        e.preventDefault();
+        onQuickReply();
+        return;
+      }
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         const now = !!isStreaming && (e.ctrlKey || e.metaKey);
@@ -1062,7 +1073,7 @@ export const MessageInput = memo(function MessageInput({
         onModeChange?.(next);
       }
     },
-    [handleSend, boundAwareMode, allowedModeIds, onModeChange, permissionLocked, recallHistory, agentTag, turnChips, isStreaming, attachments.length, onSendNow, suggestion, disabled, acceptSuggestion],
+    [handleSend, boundAwareMode, allowedModeIds, onModeChange, permissionLocked, recallHistory, agentTag, turnChips, isStreaming, attachments.length, onSendNow, suggestion, disabled, acceptSuggestion, onQuickReply],
   );
 
   const updatePickerState = useCallback(

@@ -9,6 +9,7 @@ mod browser;
 pub(crate) mod codex_turns;
 mod journal;
 mod memory;
+mod next_step;
 mod open;
 mod open_branch_review;
 mod open_url;
@@ -58,10 +59,11 @@ const TOOLS_TIMEOUT_MS: u64 = 60_000;
 /// `TAB_TOOLS` of the pinned `ppm-tools.ts`, in its order: what a Codex thread is told it may use from this server.
 /// `list_tabs` and `close_tabs` are ppm-rs's own (`tabs.rs`) and come after the pinned build's tab tools.
 /// `ppm_logs_search` is ppm-rs's own here too: the Assistant's read of PPM's logs, offered to every chat (`docs/deviations.md`).
-const TAB_TOOLS: [&str; 20] = [
+/// `next_step` is ppm-rs's own too (ppm/155): the next-step box under the answer.
+const TAB_TOOLS: [&str; 21] = [
     "open_file", "open_preview", "open_url", "open_branch_review", "list_tabs", "close_tabs", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns",
     "read_session_turns", "memory_search", "memory_read", "memory_write", "memory_forget", "journal_append", "journal_read", "journal_write_section",
-    "work_stats", "ppm_logs_search",
+    "work_stats", "ppm_logs_search", "next_step",
 ];
 pub(crate) const CODEX_TOKEN_ENV: &str = "PPM_TAB_TOOLS_MCP_TOKEN";
 
@@ -392,6 +394,9 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
     }
     if tabs::TOOLS.contains(&tool) {
         return tabs::call(s, session, tool, &args).await;
+    }
+    if next_step::TOOLS.contains(&tool) {
+        return Ok(next_step::call(session, &args));
     }
     if tool == "ppm_logs_search" {
         // The Assistant's own tool, with its checks, limits and redaction.

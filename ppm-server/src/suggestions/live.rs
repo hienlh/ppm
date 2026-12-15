@@ -131,7 +131,7 @@ pub(crate) fn with_native_suggestions(mut init: Value, ai: &Value) -> Value {
     init
 }
 
-struct LiveDeps(Server);
+pub(crate) struct LiveDeps(pub(crate) Server);
 
 impl Deps for LiveDeps {
     fn settings(&self) -> BoxFut<Settings> {

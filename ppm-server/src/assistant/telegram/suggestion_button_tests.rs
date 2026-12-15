@@ -9,9 +9,11 @@ use super::{
         Action,
     },
     send_queue::{Options, SendQueue},
-    suggestion_button::{Deps, Source, SuggestionButtons, TEST_SOURCE},
+    suggestion_button::{Deps, NextSource, Source, SuggestionButtons, TEST_NEXT_SOURCE, TEST_SOURCE},
     suggestion_parts::*,
 };
+use crate::next_step::service::{News as NextNews, Shown as NextShown};
+use crate::next_step::Step;
 use crate::suggestions::service::{News, Shown};
 use serde_json::{json, Value};
 use std::{
@@ -53,6 +55,44 @@ impl Source for FakeSource {
     }
 }
 
+struct FakeNextSource {
+    tx: broadcast::Sender<NextNews>,
+    current: Mutex<HashMap<String, NextShown>>,
+}
+
+impl FakeNextSource {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { tx: broadcast::channel(16).0, current: Mutex::default() })
+    }
+    fn show(&self, b: &NextShown) {
+        self.current.lock().unwrap().insert(b.session_id.clone(), b.clone());
+        let _ = self.tx.send(NextNews::Shown(b.clone()));
+    }
+    fn clear(&self, b: &NextShown) {
+        self.current.lock().unwrap().remove(&b.session_id);
+        let _ = self.tx.send(NextNews::Cleared { session_id: b.session_id.clone(), id: b.id.clone() });
+    }
+}
+
+impl NextSource for FakeNextSource {
+    fn subscribe(&self) -> broadcast::Receiver<NextNews> {
+        self.tx.subscribe()
+    }
+    fn current(&self, session_id: &str) -> Option<NextShown> {
+        self.current.lock().unwrap().get(session_id).cloned()
+    }
+}
+
+fn next_box(id: &str, turn: &str) -> NextShown {
+    NextShown {
+        id: id.into(),
+        session_id: "s1".into(),
+        turn_id: Some(turn.into()),
+        step: Step { recap: "Fixed.".into(), ask: Some("Commit it?".into()), replies: vec!["Commit".into(), "Not yet".into()] },
+        source: "tool",
+    }
+}
+
 fn shown(id: &str, turn: &str, text: &str) -> Shown {
     Shown { id: id.into(), session_id: "s1".into(), turn_id: Some(turn.into()), text: text.into(), source: "one-shot", used: false }
 }
@@ -63,6 +103,7 @@ struct Rig {
     codes: Arc<Codes<Action>>,
     source: Arc<FakeSource>,
     on: Arc<Mutex<bool>>,
+    next: Arc<FakeNextSource>,
     buttons: Arc<SuggestionButtons>,
 }
 
@@ -72,15 +113,18 @@ fn buttons_rig() -> Rig {
     let codes = Arc::new(Codes::system_clock());
     let source = FakeSource::new();
     let on = Arc::new(Mutex::new(true));
-    let (src, flag) = (source.clone(), on.clone());
+    let next = FakeNextSource::new();
+    let (src, flag, nsrc, nflag) = (source.clone(), on.clone(), next.clone(), on.clone());
     let buttons = SuggestionButtons::new(Deps {
         queue: queue.clone(),
         codes: codes.clone(),
         source: Arc::new(move || Some(src.clone() as Arc<dyn Source>)),
         on: Arc::new(move || *flag.lock().unwrap()),
         turn_id_of: Arc::new(|_| Some("t1".into())),
+        next_source: Arc::new(move || Some(nsrc.clone() as Arc<dyn NextSource>)),
+        next_on: Arc::new(move |_| *nflag.lock().unwrap()),
     });
-    Rig { fake, queue, codes, source, on, buttons }
+    Rig { fake, queue, codes, source, on, next, buttons }
 }
 
 impl Rig {
@@ -260,4 +304,80 @@ async fn a_pressed_suggestion_is_sent_as_the_user_s_message_and_a_stale_one_is_r
     let removals = r.fake.sent("editMessageReplyMarkup");
     assert_eq!(removals.len(), 2);
     assert!(removals.iter().all(|b| b["reply_markup"] == json!({"inline_keyboard":[]})));
+}
+
+#[tokio::test]
+async fn the_next_step_box_s_replies_replace_the_suggestion_on_the_answer_and_go_with_it() {
+    let r = buttons_rig();
+    r.buttons.turn_ended("s1", &[("5".into(), "r1".into())]);
+    r.source.show(&shown("g1", "t1", "Run the tests"));
+    r.buttons.page_sent("5", "r1", 42);
+    r.settle().await;
+    assert_eq!(r.markups().len(), 1, "the suggestion first");
+    r.next.show(&next_box("b1", "t1"));
+    r.settle().await;
+    let edits = r.markups();
+    assert_eq!(edits.len(), 2, "{edits:?}");
+    assert_eq!(edits[1]["message_id"], 42);
+    let row = edits[1]["reply_markup"]["inline_keyboard"][0].as_array().unwrap().clone();
+    assert_eq!(row.iter().map(|b| b["text"].as_str().unwrap()).collect::<Vec<_>>(), ["Commit", "Not yet"]);
+    let Take::Ok { action: Action::NextStep(press), .. } = r.codes.peek(row[0]["callback_data"].as_str(), "5") else { panic!("not a next-step code") };
+    assert_eq!(press, SuggestionPress { session_id: "s1".into(), suggestion_id: "b1".into(), turn_id: Some("t1".into()), text: "Commit".into() });
+    // The box withdrawn: the suggestion, still offered, comes back.
+    r.next.clear(&next_box("b1", "t1"));
+    r.settle().await;
+    let edits = r.markups();
+    assert_eq!(edits.len(), 3);
+    assert_eq!(edits[2]["reply_markup"]["inline_keyboard"][0][0]["text"], "Run the tests");
+    // Both gone: no buttons.
+    r.source.clear(&shown("g1", "t1", "Run the tests"));
+    r.settle().await;
+    assert_eq!(r.markups()[3]["reply_markup"], json!({"inline_keyboard":[]}));
+}
+
+#[tokio::test]
+async fn a_box_shown_before_the_turn_end_reached_telegram_is_found_there_and_another_turn_s_waits() {
+    let r = buttons_rig();
+    r.next.current.lock().unwrap().insert("s1".into(), next_box("b1", "t1"));
+    r.buttons.turn_ended("s1", &[("5".into(), "r1".into())]);
+    r.buttons.page_sent("5", "r1", 7);
+    r.settle().await;
+    assert_eq!(r.markups().len(), 1);
+
+    let r = buttons_rig();
+    r.buttons.turn_ended("s1", &[("5".into(), "r1".into())]);
+    r.buttons.page_sent("5", "r1", 7);
+    r.next.show(&next_box("b2", "t2"));
+    r.settle().await;
+    assert!(r.markups().is_empty());
+}
+
+#[tokio::test]
+async fn a_pressed_reply_is_sent_as_the_user_s_message_and_a_stale_one_is_refused() {
+    let _g = PORTS_LOCK.lock().await;
+    let r = rig();
+    let next = FakeNextSource::new();
+    *TEST_NEXT_SOURCE.lock().unwrap() = Some(next.clone());
+    *r.backend.bound.lock().unwrap() = Some(Bound { session_id: "s1".into(), provider_id: "claude".into() });
+    next.current.lock().unwrap().insert("s1".into(), next_box("b1", "t1"));
+    let mint = |id: &str| {
+        r.inbound.mint("5", &format!("suggestion:{id}:5"), Action::NextStep(SuggestionPress {
+            session_id: "s1".into(),
+            suggestion_id: id.into(),
+            turn_id: None,
+            text: "Commit".into(),
+        }))
+    };
+    let stale = mint("old");
+    r.inbound.dispatch(press(&stale));
+    r.settle().await;
+    assert!(r.control.sent.lock().unwrap().is_empty(), "nothing sent");
+    let current = mint("b1");
+    r.inbound.dispatch(press(&current));
+    r.settle().await;
+    *TEST_NEXT_SOURCE.lock().unwrap() = None;
+    let sent = r.control.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].0.as_str(), sent[0].1.as_str(), sent[0].2), ("s1", "Commit", "telegram"));
+    assert!(r.fake.texts().contains(&"↳ Commit".to_owned()));
 }
