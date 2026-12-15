@@ -4242,6 +4242,8 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     let (device_tx,mut device_rx)=mpsc::channel(16);
+    // Frames for this tab alone that are answered off the loop (`background_tool`) come back through the same channel.
+    let tab_tx=device_tx.clone();
     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
     // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
     // Where a manager's `open_for_user` opens: the tab the user writes or answers from (`fromChatSocket`). A program's
@@ -4578,10 +4580,9 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             // ppm-rs only (ppm/152): the tab's "Run in background" on a running Bash call. The live CLI
                             // moves that call (`backgroundTasks(toolUseId)`); only the asking tab hears whether it did.
                             let Some(tool_use_id)=super::background_tool::tool_use_id(&v) else {continue};
+                            // Answered through this tab's own channel, off the loop: a CLI between turns answers nothing.
                             let controller=h.preview.lock().unwrap().claude_control.clone();
-                            let reply=super::background_tool::run(controller,&session,&tool_use_id).await;
-                            log_info!("chat", "session={session} background_tool toolUseId={tool_use_id} backgrounded={}",reply["backgrounded"]);
-                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            super::background_tool::spawn(controller,session.clone(),tool_use_id,tab_tx.clone());
                             continue;
                         }
                         Some("set_thinking")=>{
