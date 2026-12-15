@@ -210,7 +210,13 @@ Shown everywhere a night is visible:
   and the project name typed back, and then a **card** (review H1 round 2): the request saves nothing; PPM raises a
   `needs_decision` card ("Overnight: allow No limits for nesku?", Allow / Keep the current settings) and applies the
   change only when a person presses Allow on it in PPM or on Telegram, the doors remembered approvals count as a
-  person. Switching a dangerous category off goes the same way. The card carries the settings it would apply and
+  person. Switching a dangerous category off goes the same way, and so does **every change that lets nights do
+  more** (review M2 round 3, `settings::loosenings`): turning Overnight on, any higher level (Off → Manager decides
+  too), a bigger budget or a smaller morning reserve, more items or chats, a longer night, an entry taken off the
+  dangerous list, and an entry written in the manager's name. A request that only tightens is saved at once; an AI
+  chat asking to loosen is refused and told to ask the user. A press in PPM counts only from a browser tab that has
+  a `/ws/global` socket open at that moment (review H1 round 3): the route drops a `clientId` that names no live
+  tab, refuses the press with 403, and the stored answer keeps the tab's id, which `raise.rs` requires. The card carries the settings it would apply and
   the settings they replace; a press applies them only while those are still the project's settings
   (`overnight/raise.rs`). `levelSet.by` is `user` (with `via`: `ppm` or `telegram`) only after such a press; a
   request with no AI header is recorded as `request` and shown as "a request to Settings or the API", never "you".
@@ -249,7 +255,18 @@ else, in this order:
    and so is `xargs`/`parallel` running anything but a reader (grep, cat, ls…). Review M1: a word that sets (or,
    after `export`/`read`/`declare`, names) a variable of `NIGHT_ENV`, any `GIT_CONFIG*`/`GH_*`, `GIT_SSH`,
    `GIT_PROXY_COMMAND` or `GIT_EXEC_PATH` is refused, and so is `git -c` with any key outside a short list
-   (`user.*`, `color.*`, `advice.*`, `core.quotepath`…) and `git --config-env`.
+   (`user.*`, `color.*`, `advice.*`, `core.quotepath`…) and `git --config-env`. Review M1 round 3: so is clearing
+   one (`unset`, `env -u`/`--unset`), and `env -i`/`env -`, `env -S` and `exec -c`, which drop or hide them all.
+   Review H3 round 3, where the hook's reading of a command could differ from bash's, it refuses instead of parsing:
+   `$'…'` and `$"…"`, brace expansion (`{a,b}`, `{a..z}`), a control character or unusual space anywhere in the
+   command, and the literal `$(cat <<'EOF' …)` anywhere but as a `git … -m`/`--message` value. A here-doc ends only
+   at a line that is exactly its delimiter (`<<-` strips tabs only), as in bash, and a comment's quote opens nothing.
+   Review H1 round 3, **reading**: no tool and no shell word may reach PPM's own folder (where its token is) or a
+   credential store under the home folder (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gh`, `~/.git-credentials`,
+   `~/.netrc`, keyrings, `~/.claude/.credentials.json`, `~/.codex/auth.json`, every PPM folder…); Read, Grep, Glob,
+   LS and NotebookRead are checked by path, Glob by its pattern's literal prefix too. `/proc` is closed except
+   `cpuinfo`, `meminfo`, `loadavg`, `version`, `stat` and `uptime`, since another process's `environ` and `cmdline`
+   hold its secrets. The night's own worktree, which lives in PPM's folder, stays open.
 4. **The dangerous list** (§5.4): refused and queued for the morning.
 5. **PPM's hard limits**: refused at every level.
 
@@ -267,16 +284,18 @@ does its work out of sight, goes through. Known misses:
   tokens, not the files.
 
 - an interpreter's own code (`python3 -c`, `node -e`, `perl -e`) that opens a path it builds;
-- **settings outside a card**: anything holding PPM's token can call a card's choose route itself (the route cannot
-  tell a person's browser from a `curl`; a chat's shell is fenced from `/api/` only by the hard limit's text match),
-  and any process that can write `~/.ppm-rs/ppm-rs.db` (`python3 -c 'import sqlite3…'`) can change every setting
-  there, Overnight's included. Both are older than Overnight and shared by every PPM setting; the card closes the
-  request path, not these two.
+- **settings outside a card**: a night's chat can no longer read PPM's token (the read fence above) and a press
+  needs a live tab, so a `curl` cannot press a card. Still open: a program that already holds the token and keeps a
+  `/ws/global` socket open as a tab would, and any process that can write `~/.ppm-rs/ppm-rs.db`
+  (`python3 -c 'import sqlite3…'`): an interpreter's code is not read by the hook, so it can reach the token and the
+  database by paths it builds. Both are shared by every PPM setting; only the sandbox closes them.
 
-The answer is a sandbox for night chats, below. Until then *Off* and *Manager decides* stop the mistakes an agent
-makes, not one that sets out to get round them.
+**The fence is text-based.** It reads each call's words; below *No limits* it stops an agent's common mistakes,
+not a determined bypass through a script or an interpreter. Settings → Overnight says so under the dangerous list,
+and nothing in PPM promises more. The user chose no sandbox for now (2026-12-15, card 2d4a99d5); the estimate below
+stays as future work.
 
-#### Sandbox estimate (not built; for the user's decision)
+#### Sandbox estimate (future work; not built, the user chose none for now)
 
 **What**: run a night item's whole Claude CLI under bubblewrap, so its Bash commands, file tools and subagents are
 all inside, not only Bash. Linux only (bwrap 0.13 and unprivileged user namespaces are on this host); macOS and
