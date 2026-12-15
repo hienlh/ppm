@@ -1,8 +1,9 @@
 // End-to-end check of the run scorecard (ppm/154 phase A) in a real browser against a scratch ppm-rs server, with a
 // scripted fake Codex app-server (no account is spent):
 //   1. "hello" ends clean: no line under the chat.
-//   2. "No, that's wrong. FAIL" corrects turn 1 (rough) and fails on its own (Codex error): "Rough run · 1 error".
-//   3. A reload keeps the line (the greeting's `runOutcome`).
+//   2. "No, that's wrong. FAIL" corrects turn 1 (rough) and fails on its own (Codex error): graded "Rough run · 1
+//      error", but the stop bar already names the error, so no line repeats it (`stopCoversRun`).
+//   3. A reload keeps it so: the stop bar and no line.
 //   4. "CRASH" kills the app-server mid-turn: "Failed run · the provider stopped mid-turn".
 //   5. Runs opens the Learning window on the project: 3 runs, Rough 67%, Failed 33%, Corrections 1, three rows.
 //   6. The switch turns grading off (and a turn then stores nothing), and back on.
@@ -132,16 +133,23 @@ try {
 
   await send(pg, "No, that's wrong. FAIL");
   await graded(2);
-  await waitFor("the rough line", async () => (await line(pg).count()) === 1);
-  assert.match(await line(pg).innerText(), /Rough run · 1 error/);
+  const listed = (await runs()).runs;
+  assert.ok(listed.some((r) => r.grade === "rough" && r.errors === 1), JSON.stringify(listed));
   await waitFor("turn 1 marked corrected", async () => (await runs()).totals.corrections === 1);
-  await shot(pg, "desktop-rough-line.png");
-  console.log("PASS a correction and a Codex error: the rough line");
+  // The stop bar names the error with a way out; the quieter run line would only repeat it.
+  const stopBar = (pg) => pg.locator('[data-testid="turn-stop-bar"]:visible');
+  await waitFor("the stop bar", async () => /fixture: the model refused/.test(await stopBar(pg).innerText().catch(() => "")));
+  await pg.waitForTimeout(500);
+  assert.equal(await line(pg).count(), 0, "no rough line beside the stop bar");
+  await shot(pg, "desktop-rough-stop-bar.png");
+  console.log("PASS a correction and a Codex error: graded rough, the stop bar and no line");
 
   await pg.reload();
   await composer(pg).waitFor({ timeout: 30000 });
-  await waitFor("the line after a reload", async () => (await line(pg).count()) === 1);
-  console.log("PASS the line survives a reload");
+  await waitFor("the stop bar after a reload", async () => (await stopBar(pg).count()) === 1);
+  await pg.waitForTimeout(500);
+  assert.equal(await line(pg).count(), 0, "still no line after a reload");
+  console.log("PASS a reload keeps the stop bar and no line");
 
   await send(pg, "CRASH");
   await graded(3);
