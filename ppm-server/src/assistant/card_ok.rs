@@ -87,6 +87,8 @@ mod tests {
             Op::LessonRemove => "lesson_remove",
             Op::LessonKeep => "lesson_keep",
             Op::LessonLock => "lesson_lock",
+            Op::LessonsSaveAll => "lessons_save_all",
+            Op::LessonsReviewEach => "lessons_review_each",
         };
         let buttons: Vec<Value> = f
             .buttons

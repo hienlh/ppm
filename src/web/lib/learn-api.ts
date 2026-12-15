@@ -37,6 +37,11 @@ export function fetchUnused(project: string | null): Promise<{ items: LearnItem[
   if (project) q.set("project", project);
   return api.get<{ items: LearnItem[] }>("/api/learn/unused?" + q.toString());
 }
+/** The "Lessons today" card's buttons (phase D3), and the line under a chat. */
+export const dailySaveAll = () => api.post<{ said: string }>("/api/learn/daily/save-all", {});
+export const dailyReviewEach = () => api.post<{ said: string }>("/api/learn/daily/review-each", {});
+export const fetchSessionLessons = (sessionId: string) =>
+  api.get<import("../../shared/learn-items").SessionLessons>("/api/learn/sessions/" + encodeURIComponent(sessionId) + "/lessons");
 export const archiveLesson = (id: string) => api.post<LearnItem>(item(id, "archive"), {});
 /** Measure every lesson now instead of at the daily run (SQL only, no tokens). */
 export const measureEffects = () => api.post<{ measured: number; retireCards: number }>("/api/learn/effects/run", {});

@@ -1,6 +1,6 @@
 /** What PPM learned (ppm/154 phase B): the Learning window's lists and what "Learn from this turn" says. */
 import { expect, it } from "bun:test";
-import { isHeld, lessonTargetLabel, proposalTargets, splitItems, type LearnItem } from "../../src/shared/learn-items";
+import { isHeld, lessonTargetLabel, proposalTargets, sessionLessonsText, splitItems, type LearnItem } from "../../src/shared/learn-items";
 
 const { learnTurnText } = await import("../../src/web/lib/learn-api");
 
@@ -48,4 +48,14 @@ it("says what came of a Learn from this turn", () => {
   expect(learnTurnText("failed", "timed out")).toBe("The review failed: timed out");
   expect(learnTurnText("failed")).toBe("The review failed.");
   expect(learnTurnText("recent")).toBe("Not reviewed.");
+});
+
+it("the line under a chat says what PPM suggested from it, or what it learned on its own (phase D3)", () => {
+  expect(sessionLessonsText(null)).toBeNull();
+  expect(sessionLessonsText({ suggested: 0, items: [], learned: [] })).toBeNull();
+  expect(sessionLessonsText({ suggested: 1, items: ["a"], learned: [] })).toBe("PPM suggested 1 lesson");
+  expect(sessionLessonsText({ suggested: 3, items: [], learned: [] })).toBe("PPM suggested 3 lessons");
+  const learned = { ledgerId: 1, itemId: "a", lesson: "Take the lock.", place: "memory" as const, canUndo: true };
+  expect(sessionLessonsText({ suggested: 2, items: [], learned: [learned] })).toBe("PPM learned: Take the lock.");
+  expect(sessionLessonsText({ suggested: 0, items: [], learned: [learned, { ...learned, ledgerId: 2 }] })).toBe("PPM learned: Take the lock. (+1 more)");
 });

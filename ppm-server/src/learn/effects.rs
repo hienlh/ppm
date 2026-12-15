@@ -556,6 +556,8 @@ pub(crate) fn start(s: Server) {
                 Ok(n) => log_info!("learn", "auto-archive: {n} unused lessons archived (Undo in Learning → Changes)"),
                 Err(e) => log_warn!("learn", "archive pass failed: {}", e.1),
             }
+            // The day's card: yesterday's handed over, the unused offers brought up to date.
+            super::daily::refresh(&s).await;
         }
     });
 }

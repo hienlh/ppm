@@ -4,6 +4,7 @@
 //! `plans/261215-ppm154-self-improving-agents-design.md`, user docs in `docs/learning.md`.
 pub(crate) mod adopt;
 pub(crate) mod cards;
+pub(crate) mod daily;
 pub(crate) mod effects;
 pub(crate) mod items;
 pub(crate) mod ledger;
@@ -276,6 +277,8 @@ pub fn routes() -> Router<Server> {
         .route("/api/learn/ledger", get(ledger_list))
         .route("/api/learn/ledger/{id}/undo", axum::routing::post(ledger_undo))
         .route("/api/learn/unused", get(unused_list))
+        .route("/api/learn/daily/{action}", axum::routing::post(daily_action))
+        .route("/api/learn/sessions/{id}/lessons", get(session_lessons))
 }
 
 /// `?item=<id>&target=memory|agent_rules|project_rules`: how full that place is, and what is in force there with each
@@ -299,7 +302,9 @@ async fn ledger_list(State(s): State<Server>, Query(q): Query<HashMap<String, St
 
 /// Undo one change in the ledger: a person's press, never an AI's.
 async fn ledger_undo(State(s): State<Server>, Path(id): Path<i64>) -> Reply {
-    Ok(ok(ledger::undo(&s, id).await?))
+    let out = ledger::undo(&s, id).await?;
+    daily::refresh(&s).await;
+    Ok(ok(out))
 }
 
 /// Lessons in force nobody used for 30 days (`?project=<name>`), offered for archive. Empty when offers are off.
@@ -372,7 +377,25 @@ async fn item_action(State(s): State<Server>, Path((id, action)): Path<(String, 
         "lock" => adopt::lock(&s, &id, false).await?,
         _ => return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "Unknown action".into())),
     };
+    // The day's card shows what still waits (phase D3).
+    daily::refresh(&s).await;
     Ok(ok(out))
+}
+
+/// The "Lessons today" card's buttons (phase D3): `save-all`, `review-each`. A person's press.
+async fn daily_action(State(s): State<Server>, Path(action): Path<String>) -> Reply {
+    let said = match action.as_str() {
+        "save-all" => daily::save_all(&s, "ppm").await?,
+        "review-each" => daily::review_each(&s).await?,
+        _ => return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "Unknown action".into())),
+    };
+    Ok(ok(json!({"said": said})))
+}
+
+/// The line under a chat (phase D3): lessons suggested from it that wait, and what PPM saved from it on its own today.
+async fn session_lessons(State(s): State<Server>, Path(id): Path<String>) -> Reply {
+    let canonical = s.chats.canonical_of(&id);
+    api::db(s, move |db| Ok(ok(daily::for_session(db, &[id.as_str(), canonical.as_str()])?))).await
 }
 
 /// Learn from this turn: the chat's newest graded turn reviewed now (one call), whatever its grade. The day's budget

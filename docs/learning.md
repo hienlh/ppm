@@ -336,3 +336,20 @@ chosen by the user on card ba16663b. Schema 10 (`learn/schema.rs` `ensure_d`).
   `learn_state.build`, and a pass that sees a new one only records it.
 - Routes: `GET /api/learn/ledger?project&since`, `POST /api/learn/ledger/{id}/undo`, `GET /api/learn/unused?project`,
   `POST /api/learn/items/{id}/archive`.
+
+### "Lessons today" and the line under a chat
+
+- With `daily_card` on (default), a lesson the reviewer proposes on its own raises no card of its own: it waits on
+  one **Lessons today** card per day (`learn/daily.rs`), rebuilt whenever what it shows changes. Yesterday's open card
+  is closed ("Carried to today's card") and what it still held moves to today's; with nothing left it closes ("All
+  reviewed"). "Learn from this turn" and Restore are a person asking, so they still raise their card at once.
+- **Save all** saves every proposed lesson there to the place the reviewer picked (a rules lesson as a held change
+  with its own card). One that cannot be saved as it stands (its place full, its skill changed) gets its own card.
+  A blocked lesson is never saved by Save all. **Review each** raises every waiting lesson's own card. Both work on
+  Telegram too; Undo and Archive are only in PPM.
+- The card also lists what PPM's auto-save kept today (D4), each with **Undo**, and lessons nobody used for 30 days
+  (D5), each with **Archive**.
+- Under a chat, while it is idle: "PPM suggested N lessons · Review" for its lessons that wait, or "PPM learned: … ·
+  Undo" for one auto-saved from it in the last day (`GET /api/learn/sessions/{id}/lessons`). Read from the tables: no
+  tokens.
+- Routes: `POST /api/learn/daily/save-all`, `POST /api/learn/daily/review-each`.

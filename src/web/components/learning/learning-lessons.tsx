@@ -222,6 +222,13 @@ export function LearningSettings({ view, load }: { view: LearnItemsView; load: (
       </label>
       <label className="flex items-center justify-between gap-3">
         <span>
+          <span className="block text-[13px] text-text-primary">One "Lessons today" card</span>
+          Lessons the reviewer proposes on its own wait on one card a day, with Save all and Review each, instead of a card each. No tokens.
+        </span>
+        <Switch checked={view.settings.daily_card !== false} onCheckedChange={(on) => void put({ daily_card: on })} aria-label="One Lessons today card" data-testid="learning-daily-card-switch" />
+      </label>
+      <label className="flex items-center justify-between gap-3">
+        <span>
           <span className="block text-[13px] text-text-primary">Offer unused lessons for archive</span>
           A memory or skill lesson no run used for 30 days is listed on Learned with Archive. No tokens.
         </span>

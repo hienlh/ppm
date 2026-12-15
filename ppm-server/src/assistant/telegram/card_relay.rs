@@ -686,6 +686,13 @@ impl Relay {
                         ..CardPress::default()
                     }
                 }
+                // The day's card: no lesson of its own, `daily` names it.
+                Op::LessonsSaveAll | Op::LessonsReviewEach => CardPress {
+                    card_id: id.into(),
+                    op: if b.op == Op::LessonsSaveAll { "lesson_save_all" } else { "lesson_review_each" }.into(),
+                    lesson: Some(("daily".to_owned(), String::new())),
+                    ..CardPress::default()
+                },
                 Op::LessonSave | Op::LessonReject | Op::LessonRemove | Op::LessonKeep | Op::LessonLock => CardPress {
                     card_id: id.into(),
                     op: match b.op {
@@ -1628,21 +1635,32 @@ impl Actions for LiveActions {
     fn lesson(&self, item: &str, action: &str, target: &str) -> BoxFut<Result<String, String>> {
         let (s, item, action, target) = (self.0.clone(), item.to_owned(), action.to_owned(), target.to_owned());
         Box::pin(async move {
-            if matches!(action.as_str(), "remove" | "keep" | "lock") {
-                return crate::learn::effects::answer_retire(&s, &item, &action, "telegram").await.map(|(said, _)| said).map_err(|e| e.1);
-            }
-            let done = if action == "save" {
-                crate::learn::adopt::save(&s, &item, &target, None, "telegram").await
-            } else {
-                crate::learn::adopt::reject(&s, &item, "telegram").await
+            let said = match action.as_str() {
+                "save_all" => crate::learn::daily::save_all(&s, "telegram").await.map_err(|e| e.1),
+                "review_each" => crate::learn::daily::review_each(&s).await.map(|n| n + " Decide them in PPM or here.").map_err(|e| e.1),
+                "remove" | "keep" | "lock" => crate::learn::effects::answer_retire(&s, &item, &action, "telegram").await.map(|(said, _)| said).map_err(|e| e.1),
+                _ => lesson_press(&s, &item, &action, &target).await,
             };
-            match done {
-                Ok(it) if it["status"] == "adopted" => Ok("Saved to memory.".into()),
-                Ok(it) if it["status"] == "proposed" => Ok("Saved: approve the rules change to put it in force.".into()),
-                Ok(_) => Ok("Marked not useful.".into()),
-                Err(e) => Err(e.1),
-            }
+            // The day's card shows what still waits (ppm/154 phase D3).
+            crate::learn::daily::refresh(&s).await;
+            said
         })
+    }
+}
+
+/// A lesson card's Save or Not useful, pressed on Telegram.
+async fn lesson_press(s: &crate::Server, item: &str, action: &str, target: &str) -> Result<String, String> {
+    let done = if action == "save" {
+        crate::learn::adopt::save(s, item, target, None, "telegram").await
+    } else {
+        crate::learn::adopt::reject(s, item, "telegram").await
+    };
+    match done {
+        Ok(it) if it["status"] == "adopted" && it["target"] == "skill" => Ok("Saved to the skill.".into()),
+        Ok(it) if it["status"] == "adopted" => Ok("Saved to memory.".into()),
+        Ok(it) if it["status"] == "proposed" => Ok("Saved: approve the rules change to put it in force.".into()),
+        Ok(_) => Ok("Marked not useful.".into()),
+        Err(e) => Err(e.1),
     }
 }
 
