@@ -260,6 +260,8 @@ export interface AssistantCardPayload {
     agentTitle: string;
     providerId: string | null;
     facts: Array<{ label: string; from: string | null; to: string }>;
+    /** What the card says it is when it is not about the team (a chat's model changed): replaces "Team changed". */
+    heading?: string;
   };
   /** Digest cards: the user's local date the digest belongs to ("YYYY-MM-DD"). */
   date?: string;

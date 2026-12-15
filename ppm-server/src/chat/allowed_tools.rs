@@ -79,7 +79,7 @@ pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
 ];
 
 /// Exact 34 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`).
-pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 37] = [
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 38] = [
     // SESSION_COLLAB_TOOLS (4)
     "mcp__ppm-sessions__create_session",
     "mcp__ppm-sessions__send_to_session",
@@ -119,6 +119,8 @@ pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 37] = [
     "mcp__ppm-sessions__org_member_add",
     // CHAT_MODE_TOOLS (1)
     "mcp__ppm-sessions__session_set_mode",
+    // The model and effort change: applied at once, told to the user afterwards on a card.
+    "mcp__ppm-sessions__session_set_model",
     // MANAGER_SPEC_TOOLS (5)
     "mcp__ppm-sessions__manager_spec_status",
     "mcp__ppm-sessions__manager_spec_review",

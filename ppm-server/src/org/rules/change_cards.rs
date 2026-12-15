@@ -21,6 +21,8 @@ pub(crate) enum OrgChangeKind {
     AgentChanged,
     /// An existing chat given a lasting role (`org_member_add`).
     AgentPromoted,
+    /// Any chat's model or effort changed by another chat (`session_set_model`); not about the team's chart.
+    ChatPicksChanged,
 }
 
 pub(crate) struct OrgChange {
@@ -58,6 +60,10 @@ pub(crate) fn note_of(e: &OrgChange) -> (String, String, Value) {
             format!("{who} made a chat the agent \"{agent}\""),
             "Done without asking you. To undo it, remove the role on the chart; the chat stays as it is.",
         ),
+        OrgChangeKind::ChatPicksChanged => (
+            format!("{who} changed the model of \"{agent}\""),
+            "Done without asking you. To put it back, pick the old values in the chat's model chip, or ask the same tool again with them.",
+        ),
     };
     let body = match &e.warning {
         Some(w) => format!("{undo} {}", clean_card_body(w, 300)),
@@ -84,6 +90,9 @@ pub(crate) fn note_of(e: &OrgChange) -> (String, String, Value) {
             "facts": facts,
         },
     });
+    if matches!(e.kind, OrgChangeKind::ChatPicksChanged) {
+        payload["teamChange"]["heading"] = json!("Chat model changed");
+    }
     let rules: Vec<String> = e
         .rules
         .as_deref()

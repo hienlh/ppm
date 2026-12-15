@@ -199,6 +199,10 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Change a chat's mode",
     note: "The PPM Assistant (any project) and a manager chat (its own project) switch one chat's permission mode. Stricter happens at once; more rights wait for your card, in PPM or on Telegram.",
   },
+  session_set_model: {
+    label: "Change a chat's model",
+    note: "The PPM Assistant (any project) and a manager chat (its own project) change one chat's model and effort, the same change as the model chip in that chat's footer. It applies at once and you are told on a card afterwards; the old values are on the card to put back.",
+  },
   spec_status: {
     label: "Read the spec",
     note: "Reads where the chat's spec stands: each document, the tasks and their waves, the last test runs.",

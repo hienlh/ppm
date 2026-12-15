@@ -10,6 +10,7 @@ import {
   isObj, joinParts, jsonAnswer, labelFor, oneLine, plural, posInt, str, type PpmToolContext, type PpmToolSummary,
 } from "./ppm-tool-summary-types";
 import { cardRefList } from "../../shared/card-withdraw";
+import { modelDisplayName } from "./model-display-name";
 
 /** A search hit: `- <session id> · <provider> · …`, one per title or content match. */
 const SEARCH_HIT = /^- \S+ · \S+ · /;
@@ -253,6 +254,41 @@ function setMode(ctx: PpmToolContext): PpmToolSummary {
   };
 }
 
+/** A model and effort as the card shows them: `Sonnet 5.5 · Low`. */
+function modelAndEffort(model: string | undefined, effort: string | undefined): string | undefined {
+  const m = model ? modelDisplayName(model) : undefined;
+  const e = effort ? effort[0]!.toUpperCase() + effort.slice(1) : undefined;
+  return m && e ? `${m} · ${e}` : m ?? e;
+}
+
+/**
+ * `session_set_model`: which chat, from which model and effort to which, from the answer; what was asked
+ * while it runs, or when it was refused. The Open button opens the chat it changed.
+ */
+function setModel(ctx: PpmToolContext): PpmToolSummary {
+  const answer = jsonAnswer(ctx.text);
+  const sessionId = str(answer?.session_id) ?? str(ctx.args.session_id);
+  const providerId = str(answer?.provider);
+  const title = str(answer?.title);
+  const from = isObj(answer?.from) ? modelAndEffort(str(answer.from.model), str(answer.from.effort)) : undefined;
+  const to = isObj(answer?.to)
+    ? modelAndEffort(str(answer.to.model), str(answer.to.effort))
+    : modelAndEffort(str(ctx.args.model), str(ctx.args.effort));
+  const move = from && to && from !== to ? `${from} → ${to}` : to ? `→ ${to}` : undefined;
+  const session = sessionId ? { session: { sessionId, ...(providerId ? { providerId } : {}) } } : {};
+  if (ctx.ok && answer?.changed === false) {
+    return { label: "Chat model unchanged", detail: joinParts(title && oneLine(title, 60), to && `already ${to}`), ...session };
+  }
+  const refused = !ctx.ok && answer?.refused ? "refused" : undefined;
+  return {
+    label: labelFor(ctx, "Change chat model", "Changed chat model"),
+    detail: joinParts(title && oneLine(title, 60), move, refused),
+    // `now` needs no badge: an idle chat starts its next message on it. A running turn finishes first.
+    ...(ctx.ok && answer?.takes_effect === "next_turn" ? { badge: "next turn" } : {}),
+    ...session,
+  };
+}
+
 /** A number of GB as the card shows it: `12 GB`, `10.4 GB`. */
 const gbText = (v: unknown): string | undefined =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? `${Math.round(v * 10) / 10} GB` : undefined;
@@ -312,6 +348,7 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "report_withdraw": return withdraw(ctx);
     case "report_update": return update(ctx);
     case "session_set_mode": return setMode(ctx);
+    case "session_set_model": return setModel(ctx);
     case "memory_wait": return memoryWait(ctx);
     case "open_for_user": return openForUser(ctx);
     default: return ctx.tool.startsWith("session_schedule_") ? schedule(ctx) : null;

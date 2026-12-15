@@ -318,6 +318,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     crate::memory_guard::config::memory_wait_tool_on(&ai)
                 } else if name == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
                     crate::collab::set_mode::tool_on(&ai, is_assistant, is_manager)
+                } else if name == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
+                    crate::collab::set_model::tool_on(&ai, is_assistant, is_manager)
                 } else {
                     crate::collab::enabled(&ai,name)
                 }
@@ -358,6 +360,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         )
                     } else if sessions && tool == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
                         text_result(&crate::collab::set_mode::off_message(&ai, is_assistant, is_manager), true)
+                    } else if sessions && tool == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
+                        text_result(&crate::collab::set_model::off_message(&ai, is_assistant, is_manager), true)
                     } else if antigravity && crate::vault::tools::is_vault_tool(tool) {
                         text_result(VAULT_NOT_FOR_ANTIGRAVITY, true)
                     } else {
@@ -393,6 +397,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::memory_guard::waits::call_memory_wait_tool(s, project, session, args).await
                         } else if tool == crate::collab::set_mode::SESSION_SET_MODE_TOOL {
                             crate::collab::set_mode::call(s, project, session, args).await
+                        } else if tool == crate::collab::set_model::SESSION_SET_MODEL_TOOL {
+                            crate::collab::set_model::call(s, project, session, args).await
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }
