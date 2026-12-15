@@ -428,10 +428,18 @@ impl Service {
     }
 
     fn offer(&self, st: &mut State, fx: &mut Vec<Effect>, sid: &str, turn_id: Option<String>, raw: &str, source: Source) {
+        // Said at info, unlike the other skips: an answer was paid for and nothing is shown, and "the model gave none" is
+        // the usual reason a person turn shows no suggestion — the log is the only place that tells it from a bug (ppm/153).
         let text = match filter::clean(raw, &|t| self.port.held_secret_in(t, sid)) {
             Ok(text) => text,
-            Err(Rejection::Empty | Rejection::Placeholder) => return self.skip(st, sid, Skip::Empty),
-            Err(_) => return self.skip(st, sid, Skip::Filtered),
+            Err(why @ (Rejection::Empty | Rejection::Placeholder)) => {
+                log_info!("suggestions", "session={sid} no suggestion: the {source:?} answer gave none ({why:?})");
+                return self.skip(st, sid, Skip::Empty);
+            }
+            Err(why) => {
+                log_info!("suggestions", "session={sid} no suggestion: the {source:?} answer was filtered out ({why:?})");
+                return self.skip(st, sid, Skip::Filtered);
+            }
         };
         self.withdraw(st, fx, sid);
         let s = Shown { id: (self.new_id)(), session_id: sid.to_owned(), turn_id, text, source, used: false };

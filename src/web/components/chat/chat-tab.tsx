@@ -71,7 +71,7 @@ import { SlashCommandPicker, type SlashItem } from "./slash-command-picker";
 import { FilePicker } from "./file-picker";
 import { ChatFooterTools } from "./chat-footer-tools";
 import { ComposerSuggestionChip } from "./composer-suggestion-chip";
-import { suggestionToShow, type ChatSuggestion } from "@/lib/next-message-suggestion";
+import { feedbackToSend, suggestionToShow, type ChatSuggestion, type SuggestionFeedbackSent } from "@/lib/next-message-suggestion";
 
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { buildMessageWithAttachments } from "./build-message-with-attachments";
@@ -894,12 +894,13 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   }, [queuedEdit.cancel]);
 
   // The next-message suggestion: ghost text in the desktop box, a chip in the context row on a
-  // phone. Shown while the chat is idle and the box is empty, and never again once this tab used
-  // or turned it down — feedback for one suggestion goes out once (the ref guards double events).
+  // phone. Shown while the chat is idle and the box is empty — typing hides it and emptying the
+  // box brings it back, as Claude Code does — until the next message replaces it. Only turning
+  // suggestions off hides one for good. Feedback for one suggestion goes out once per action.
   const isMobile = useIsMobile();
   const [composerEmpty, setComposerEmpty] = useState(true);
-  const [handledSuggestionId, setHandledSuggestionId] = useState<string | null>(null);
-  const handledSuggestionRef = useRef<string | null>(null);
+  const [hiddenSuggestionId, setHiddenSuggestionId] = useState<string | null>(null);
+  const feedbackSentRef = useRef<SuggestionFeedbackSent | null>(null);
   // Claude Code's own guess at the next prompt (`prompt_suggestion`) stands in when no PPM
   // suggestion came. It has no server record, so no feedback is sent for it.
   const claudePromptSuggestion = useMemo<ChatSuggestion | null>(
@@ -908,16 +909,17 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   );
   const shownSuggestion = suggestionToShow({
     suggestion: suggestion ?? claudePromptSuggestion,
-    handledId: handledSuggestionId,
+    hiddenId: hiddenSuggestionId,
     idle: phase === "idle",
     composerEmpty,
     disabled: firstSendPending || !!composerOverride,
   });
-  const settleSuggestion = useCallback((id: string, action: "used" | "dismissed" | null) => {
-    if (handledSuggestionRef.current === id) return;
-    handledSuggestionRef.current = id;
-    setHandledSuggestionId(id);
-    if (action && !id.startsWith(CLAUDE_PROMPT_SUGGESTION_ID)) sendSuggestionFeedback(id, action);
+  const settleSuggestion = useCallback((id: string, action: "used" | "dismissed") => {
+    if (id.startsWith(CLAUDE_PROMPT_SUGGESTION_ID)) return;
+    const next = feedbackToSend(feedbackSentRef.current, id, action);
+    if (!next) return;
+    feedbackSentRef.current = next;
+    sendSuggestionFeedback(id, action);
   }, [sendSuggestionFeedback]);
   const handleSuggestionUsed = useCallback((id: string) => settleSuggestion(id, "used"), [settleSuggestion]);
   const handleSuggestionDismissed = useCallback((id: string) => settleSuggestion(id, "dismissed"), [settleSuggestion]);
@@ -928,8 +930,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     setRestore({ text: shownSuggestion.text, nonce: Date.now(), replace: true });
   }, [shownSuggestion, settleSuggestion]);
   const hideSuggestionAfterTurnOff = useCallback(() => {
-    if (shownSuggestion) settleSuggestion(shownSuggestion.id, null);
-  }, [shownSuggestion, settleSuggestion]);
+    if (shownSuggestion) setHiddenSuggestionId(shownSuggestion.id);
+  }, [shownSuggestion]);
 
   /**
    * Give an unsent message back to the user.

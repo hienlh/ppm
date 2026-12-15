@@ -1168,7 +1168,7 @@ export const MessageInput = memo(function MessageInput({
       // Only trigger re-render on empty↔non-empty transition (for send button state)
       setHasText(text.trim().length > 0);
       setBoxEmpty(text === "");
-      // Typing over a suggestion turns it down; the parent stops offering it, so this says it once.
+      // Typing over a suggestion turns it down; the parent hides it until the box is empty again.
       if (suggestion && typingDismissesSuggestion(true, text)) onSuggestionDismissed?.(suggestion.id);
       // Update picker state (slash/file autocomplete)
       updatePickerState(text, el.selectionStart);
