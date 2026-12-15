@@ -482,7 +482,7 @@ pub(crate) async fn session_login_for(
         // The bound account's own quota check and every guarded or capped account's read run together: one read per
         // account at a time (`usage_of`), so the bound account, when guarded, is read once and both callers share it.
         let record = bound.as_ref().and_then(|id| rows.iter().find(|a| a["id"] == id.as_str()));
-        let (bound_usage, blocked) = tokio::join!(
+        let (mut bound_usage, blocked) = tokio::join!(
             async {
                 match record {
                     Some(record) => Some(codex_accounts::usage_of(&s, record).await),
@@ -491,6 +491,9 @@ pub(crate) async fn session_login_for(
             },
             codex_accounts::guard_blocked(&s, &usable)
         );
+        if let (Some(account),Some(quota))=(record,&bound_usage) {
+            if !codex_credit_hold::reading_current(account,quota,chrono::Utc::now().timestamp()) { bound_usage=None; }
+        }
         // A fresh account/read refusal must follow the same scoped route as a turn notification.
         if let (Some(id),Some(quota))=(&bound,&bound_usage) {
             if codex_credit_hold::observe(&s,id,&session,quota).await? {

@@ -8,10 +8,10 @@ use super::{store, codex_usage_cache};
 mod tests;
 
 pub(crate) fn depletion(value: &Value) -> Option<&'static str> {
-    if matches!(value["rateLimitReachedType"].as_str(), Some("workspace_member_credits_depleted" | "workspace_owner_credits_depleted")) {
+    if value["rateLimitReachedType"].as_str().is_some_and(|s| s.ends_with("credits_depleted")) {
         return Some("Workspace credits depleted");
     }
-    if value["codexErrorInfo"] == "usageLimitExceeded" || value["codexErrorInfo"] == "usage_limit_exceeded" || value["codex_error_info"] == "usage_limit_exceeded"
+    if value["rateLimitReachedType"] == "usage_limit_exceeded" || value["codexErrorInfo"] == "usageLimitExceeded" || value["codexErrorInfo"] == "usage_limit_exceeded" || value["codex_error_info"] == "usage_limit_exceeded"
         || value["code"] == "usage_limit_exceeded" || value["message"].as_str().is_some_and(|s| s.contains("workspace is out of credits")) {
         return Some("Codex usage depleted");
     }
@@ -24,6 +24,13 @@ pub(crate) fn depletion(value: &Value) -> Option<&'static str> {
 pub(crate) fn active(record: &Value, now: i64) -> bool {
     let hold = &record["creditHold"];
     hold.is_object() && hold["clearedAt"].is_null() && hold["until"].as_i64().is_none_or(|until| until > now)
+}
+
+/// Clearing/expiry permits a retry; cached evidence from the old incident cannot create a new one.
+pub(crate) fn reading_current(account: &Value, usage: &Value, now: i64) -> bool {
+    let hold=&account["creditHold"];
+    let cutoff=hold["clearedAt"].as_i64().or_else(||hold["until"].as_i64().filter(|t|*t<=now));
+    cutoff.is_none_or(|cutoff| usage["lastFetchedAt"].as_str().and_then(|s|s.parse::<jiff::Timestamp>().ok()).is_some_and(|t|t.as_millisecond()>cutoff*1000))
 }
 
 fn reset(usage: &Value, now: i64) -> Option<i64> {

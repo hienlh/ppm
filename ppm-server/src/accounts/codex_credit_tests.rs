@@ -90,3 +90,15 @@ fn unknown_reset_stays_held_and_clearing_is_always_protected() {
     assert_eq!(entry.tier,crate::assistant::settings_catalog::Tier::Card);
     assert!((entry.never.unwrap())(&json!(true)).is_some());
 }
+
+#[test]
+fn a_cleared_or_expired_incident_is_not_recreated_from_cached_evidence() {
+    let stale=json!({"lastFetchedAt":"2026-12-15T09:10:00.000Z"});
+    let fresh=json!({"lastFetchedAt":"2026-12-15T09:20:01.000Z"});
+    let cutoff="2026-12-15T09:20:00Z".parse::<jiff::Timestamp>().unwrap().as_second();
+    for hold in [json!({"clearedAt":cutoff}),json!({"until":cutoff})] {
+        let account=json!({"creditHold":hold});
+        assert!(!reading_current(&account,&stale,cutoff));
+        assert!(reading_current(&account,&fresh,cutoff));
+    }
+}

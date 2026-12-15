@@ -103,7 +103,8 @@ pub(crate) async fn refresh(s: &Server, id: &str) -> Value {
     }
     let cache = &s.account_codex.usage;
     let usage = match tokio::time::timeout(FETCH_TIMEOUT, fetch(s, id)).await.unwrap_or_else(|_| Err(format!("codex usage fetch timed out after {}ms", FETCH_TIMEOUT.as_millis()))) {
-        Ok(usage) => {
+        Ok(mut usage) => {
+            usage["lastFetchedAt"] = json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true));
             cache.set(id, usage.clone());
             let (owned, stored) = (id.to_owned(), usage.clone());
             let _ = api::db(s.clone(), move |db| Ok(write_stored_db(db, &owned, &stored)?)).await;
