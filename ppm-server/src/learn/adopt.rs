@@ -34,6 +34,20 @@ fn layer_of(db: &Connection, target: &str, item: &Value) -> Result<(&'static str
     }
 }
 
+/// Where a Save writes: a project memory, a held rules line, or (phase D) a project skill's own files.
+enum Place {
+    Memory { project_path: String },
+    Rules { kind: &'static str, layer: String },
+    /// `old`: the exact sentence a patch replaces in SKILL.md; none for a lesson added to `references/ppm-lessons.md`.
+    Skill { project_path: String, md: String, old: Option<String> },
+}
+
+impl Place {
+    fn is_rules(&self) -> bool {
+        matches!(self, Place::Rules { .. })
+    }
+}
+
 /// Closes the item's lesson card, if it still waits, with what became of it.
 async fn close_card(s: &Server, card: Option<String>, note: &str, channel: &str) {
     let Some(card) = card else { return };
@@ -61,7 +75,7 @@ pub(crate) async fn save(s: &Server, id: &str, target: &str, edited: Option<Stri
 pub(crate) async fn save_replacing(
     s: &Server, id: &str, target: &str, edited: Option<String>, retire_id: Option<String>, channel: &str,
 ) -> Result<Value, api::Failure> {
-    let target = reflect::Target::parse(target).ok_or_else(|| api::bad("target must be memory, agent_rules or project_rules"))?;
+    let target = reflect::Target::parse(target).ok_or_else(|| api::bad("target must be skill, memory, agent_rules or project_rules"))?;
     let id_owned = id.to_owned();
     let prepared = api::db(s.clone(), move |db| {
         let it = item(db, &id_owned)?;
@@ -70,7 +84,7 @@ pub(crate) async fn save_replacing(
             return Err(refuse(StatusCode::CONFLICT, "This lesson was already decided"));
         }
         let session = it["sourceSession"].as_str().unwrap_or("");
-        if !cards::targets_for(db, session).contains(&target.as_str()) {
+        if !cards::item_targets(db, &it).contains(&target.as_str()) {
             return Err(api::bad("This chat cannot keep a lesson there"));
         }
         let mut lesson = reflect::Lesson {
@@ -83,7 +97,7 @@ pub(crate) async fn save_replacing(
         if let Some(text) = edited.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
             lesson.lesson = text;
         }
-        let max = if target == reflect::Target::Memory { reflect::MAX_MEMORY_LESSON } else { reflect::MAX_RULE_LESSON };
+        let max = if matches!(target, reflect::Target::Memory | reflect::Target::Skill) { reflect::MAX_MEMORY_LESSON } else { reflect::MAX_RULE_LESSON };
         if lesson.lesson.chars().count() > max {
             return Err(api::bad(format!("A lesson kept there is at most {max} characters")));
         }
@@ -106,8 +120,20 @@ pub(crate) async fn save_replacing(
             _ => None,
         };
         let scope_id = if target == reflect::Target::AgentRules { session.to_owned() } else { it["project"].as_str().unwrap_or("").to_owned() };
-        let (cap, what) = if target == reflect::Target::Memory { (items::CAP_MEMORIES, "memories") } else { (items::CAP_RULE_LINES, "rule lines") };
-        let full = fix.is_none() && items::adopted_count(db, it["project"].as_str().unwrap_or(""), target, &scope_id)? >= cap;
+        let skill_md = it["skillPath"].as_str().unwrap_or("").to_owned();
+        let patch = it["patchOld"].as_str().map(str::to_owned);
+        let (cap, what) = match target {
+            reflect::Target::Memory => (items::CAP_MEMORIES, "memories"),
+            reflect::Target::Skill => (items::CAP_SKILL_LESSONS, "lessons in this skill"),
+            _ => (items::CAP_RULE_LINES, "rule lines"),
+        };
+        let held = match target {
+            // A patch changes the skill's own text and adds nothing to count.
+            reflect::Target::Skill if patch.is_some() => 0,
+            reflect::Target::Skill => items::adopted_in_skill(db, &skill_md)?,
+            _ => items::adopted_count(db, it["project"].as_str().unwrap_or(""), target, &scope_id)?,
+        };
+        let full = fix.is_none() && held >= cap;
         let old = match (full, retire_id) {
             (false, _) => None,
             (true, None) => {
@@ -124,10 +150,16 @@ pub(crate) async fn save_replacing(
             }
         };
         let place = match target {
-            reflect::Target::Memory => (None, api::project_path(db, it["project"].as_str().unwrap_or(""))?),
+            reflect::Target::Memory => Place::Memory { project_path: api::project_path(db, it["project"].as_str().unwrap_or(""))? },
+            reflect::Target::Skill => {
+                if skill_md.is_empty() {
+                    return Err(api::bad("This lesson names no skill"));
+                }
+                Place::Skill { project_path: api::project_path(db, it["project"].as_str().unwrap_or(""))?, md: skill_md, old: patch }
+            }
             _ => {
                 let (kind, layer) = layer_of(db, target.as_str(), &it)?;
-                (Some(kind), layer)
+                Place::Rules { kind, layer }
             }
         };
         // Claimed before anything is written: a second Save (PPM and Telegram at once) finds it taken.
@@ -137,28 +169,28 @@ pub(crate) async fn save_replacing(
         Ok((it, lesson, place, old, fix))
     })
     .await?;
-    let (it, lesson, (rules_kind, place), old, fix) = prepared;
-    if let (Some(old), Some(_)) = (&old, rules_kind) {
+    let (it, lesson, place, old, fix) = prepared;
+    if let (Some(old), true) = (&old, place.is_rules()) {
         if let Err(e) = retire_consolidated(s, old, channel).await {
             let id2 = id.to_owned();
             let _ = api::db(s.clone(), move |db| Ok(release(db, &id2)?)).await;
             return Err(e);
         }
     }
-    let written = write_saved(s, id, &lesson, target, rules_kind, &place, fix.as_ref().map(|f| f.1.as_str())).await;
+    let written = write_saved(s, id, &lesson, target, &place, fix.as_ref().map(|f| f.1.as_str())).await;
     if written.is_err() {
         let id2 = id.to_owned();
         let _ = api::db(s.clone(), move |db| Ok(release(db, &id2)?)).await;
     }
     let note = written?;
-    if let (Some(old), None) = (&old, rules_kind) {
+    if let (Some(old), false) = (&old, place.is_rules()) {
         if let Err(e) = retire_consolidated(s, old, channel).await {
             log_warn!("learn", "lesson {id} saved, but {old} was not retired: {}", e.1);
         }
     }
     // A memory fix: the corrected memory is written, then the wrong one archived. A rules fix swaps the lines in its
     // held change and the old lesson is retired when that change is approved (`reconcile`).
-    if let (Some((fixed, _)), None) = (&fix, rules_kind) {
+    if let (Some((fixed, _)), false) = (&fix, place.is_rules()) {
         match retire(s, fixed, "replaced").await {
             Ok(_) => super::effects::close_retire_cards(s, fixed, "Replaced by a fix", channel).await,
             Err(e) => log_warn!("learn", "lesson {id} saved, but the lesson it fixes ({fixed}) was not retired: {}", e.1),
@@ -196,14 +228,15 @@ fn release(db: &Connection, id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The write a Save makes, after its claim: the memory, or the held rules line. Answers the card's note.
+/// The write a Save makes, after its claim: the memory, the held rules line, or the skill's files. Answers the card's
+/// note.
 async fn write_saved(
-    s: &Server, id: &str, lesson: &reflect::Lesson, target: reflect::Target, rules_kind: Option<&'static str>, place: &str,
-    replacing: Option<&str>,
+    s: &Server, id: &str, lesson: &reflect::Lesson, target: reflect::Target, place: &Place, replacing: Option<&str>,
 ) -> Result<&'static str, api::Failure> {
-    let (id, place) = (id.to_owned(), place.to_owned());
-    let note = match rules_kind {
-        None => {
+    let id = id.to_owned();
+    let note = match place {
+        Place::Memory { project_path } => {
+            let place = project_path.clone();
             let root = s.home.join("memory");
             let body = format!(
                 "{}\n\n**Why:** {}\n\n**When:** {}\n\nLearned by PPM from a rough run (lesson {id}).",
@@ -235,7 +268,32 @@ async fn write_saved(
             memory_written(s, &place).await;
             "Saved to memory"
         }
-        Some(kind) => {
+        Place::Skill { project_path, md, old } => {
+            let (project, file, old, line) = (project_path.clone(), md.clone(), old.clone(), lesson.lesson.clone());
+            tokio::task::spawn_blocking(move || {
+                let (p, m) = (std::path::Path::new(&project), std::path::Path::new(&file));
+                let edits = match &old {
+                    Some(old) => super::skills::plan_fix(p, m, old, &line)?,
+                    None => super::skills::plan_add(p, m, &line)?,
+                };
+                super::skills::apply(&edits)
+            })
+            .await
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|m| refuse(StatusCode::CONFLICT, m))?;
+            let (text, id2, md) = (lesson.lesson.clone(), id.clone(), md.clone());
+            api::db(s.clone(), move |db| {
+                items::transition(db, &id2, &["proposed"], "adopted", now_ms(), &[
+                    ("target", json!("skill")), ("target_ref", json!(md)), ("adopted_ref", json!(md)), ("base_revision", Value::Null), ("lesson", json!(text)),
+                ])?;
+                items::note_answer(db, &project_of(db, &id2)?, true)?;
+                Ok(())
+            })
+            .await?;
+            "Saved to the skill"
+        }
+        Place::Rules { kind, layer } => {
+            let (kind, place) = (*kind, layer.clone());
             let hash = learned::hold_line_replacing(s, kind, &place, &lesson.lesson, replacing).await.map_err(|m| refuse(StatusCode::CONFLICT, m))?;
             let (text, id2, t) = (lesson.lesson.clone(), id.clone(), target.as_str());
             api::db(s.clone(), move |db| {
@@ -298,7 +356,7 @@ pub(crate) async fn retire(s: &Server, id: &str, reason: &str) -> Result<Value, 
             return Err(refuse(StatusCode::CONFLICT, "This lesson is locked. Unlock it first."));
         }
         let place = match it["target"].as_str() {
-            Some("memory") => api::project_path(db, it["project"].as_str().unwrap_or(""))?,
+            Some("memory" | "skill") => api::project_path(db, it["project"].as_str().unwrap_or(""))?,
             Some(t) => layer_of(db, t, &it)?.1,
             None => String::new(),
         };
@@ -342,6 +400,25 @@ async fn take_out(s: &Server, it: &Value, place: &str) -> Result<(), api::Failur
                 Err(e) => return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
             }
             memory_written(s, place).await;
+        }
+        // A lesson added to a skill leaves its lessons file; a patch puts the sentence it replaced back.
+        Some("skill") => {
+            let (project, md, line, old) = (
+                place.to_owned(),
+                it["skillPath"].as_str().unwrap_or("").to_owned(),
+                it["lesson"].as_str().unwrap_or("").to_owned(),
+                it["patchOld"].as_str().map(str::to_owned),
+            );
+            tokio::task::spawn_blocking(move || {
+                let (p, m) = (std::path::Path::new(&project), std::path::Path::new(&md));
+                match old {
+                    Some(old) => super::skills::revert_fix(p, m, &old, &line).map(|_| ()),
+                    None => super::skills::remove_added(m, &line).map(|_| ()),
+                }
+            })
+            .await
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|m| refuse(StatusCode::CONFLICT, m))?;
         }
         Some(t) => {
             let kind = if t == "agent_rules" { "self" } else { "project" };
@@ -647,5 +724,46 @@ mod tests {
             }
         }
         out
+    }
+    /// Phase D: a lesson for a project skill is added to its lessons file (SKILL.md pointed at it once), a patch
+    /// replaces its one sentence in SKILL.md, refused when that sentence is no longer there exactly once; Remove
+    /// undoes each, and a patch goes nowhere else.
+    #[tokio::test]
+    async fn a_skill_lesson_is_added_or_patched_in_place_and_removed_again() {
+        let (_tmp, s, db, project) = seed();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let dir = project.join(".claude/skills/deploy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = "---\nname: deploy\ndescription: Ship\n---\n# Deploy\nRun make ship.\n";
+        std::fs::write(dir.join("SKILL.md"), original).unwrap();
+        let md = dir.join("SKILL.md").canonicalize().unwrap().to_string_lossy().to_string();
+
+        let add = proposed(&db, reflect::Target::Skill);
+        items::set_skill(&db, &add, "deploy", &md, None).unwrap();
+        assert_eq!(cards::item_targets(&db, &items::get(&db, &add).unwrap().unwrap()), vec!["skill", "memory"]);
+        assert_eq!(save(&s, &add, "skill", None, "ppm").await.unwrap()["status"], "adopted");
+        let lessons = std::fs::read_to_string(dir.join("references/ppm-lessons.md")).unwrap();
+        assert!(lessons.ends_with("- Take the lock first.\n"), "{lessons}");
+        let pointed = std::fs::read_to_string(&md).unwrap();
+        assert!(pointed.starts_with(original.trim_end()) && pointed.contains(super::super::skills::LESSONS_FILE), "{pointed}");
+
+        let patch = proposed(&db, reflect::Target::Skill);
+        db.execute("UPDATE learn_items SET lesson='Run make ship from the repo root.' WHERE id=?1", [&patch]).unwrap();
+        items::set_skill(&db, &patch, "deploy", &md, Some("Run make ship.")).unwrap();
+        assert_eq!(cards::item_targets(&db, &items::get(&db, &patch).unwrap().unwrap()), vec!["skill"], "a patch goes to its skill only");
+        assert_eq!(save(&s, &patch, "memory", None, "ppm").await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        // Someone edits the sentence meanwhile: read before write refuses, and the claim is let go.
+        std::fs::write(&md, pointed.replace("Run make ship.", "Run make ship now.")).unwrap();
+        assert_eq!(save(&s, &patch, "skill", None, "ppm").await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(items::get(&db, &patch).unwrap().unwrap()["status"], "proposed");
+        std::fs::write(&md, &pointed).unwrap();
+        assert_eq!(save(&s, &patch, "skill", None, "ppm").await.unwrap()["status"], "adopted");
+        assert!(std::fs::read_to_string(&md).unwrap().contains("Run make ship from the repo root.\n"));
+
+        retire(&s, &patch, "user").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), pointed, "the patched sentence is back");
+        retire(&s, &add, "user").await.unwrap();
+        assert!(!std::fs::read_to_string(dir.join("references/ppm-lessons.md")).unwrap().contains("Take the lock first."));
+        assert_eq!(restore(&s, &add).await.unwrap()["status"], "proposed", "Restore offers it again");
     }
 }

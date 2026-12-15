@@ -49,8 +49,15 @@ pub(crate) fn ensure(db: &Connection) -> rusqlite::Result<()> {
 pub(crate) fn ensure_d(db: &Connection) -> rusqlite::Result<()> {
     // The lesson in force a new one corrects ("fix in place").
     add_column(db, "learn_items", "replaces_item", "TEXT")?;
-    Ok(())
+    // A lesson kept in a project skill: the skill's name, its SKILL.md, and for a fix the exact text it replaces.
+    add_column(db, "learn_items", "skill", "TEXT")?;
+    add_column(db, "learn_items", "skill_path", "TEXT")?;
+    add_column(db, "learn_items", "patch_old", "TEXT")?;
+    rebuild_check(db, "learn_items", "'skill'", OLD_TARGETS, NEW_TARGETS)
 }
+
+const OLD_TARGETS: &str = "'memory','agent_rules','project_rules'))";
+const NEW_TARGETS: &str = "'memory','agent_rules','project_rules','skill'))";
 
 fn add_column(db: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
     let present: bool = db.query_row(
@@ -71,37 +78,43 @@ const NEW_KINDS: &str = "'rules_change','budget','lesson'))";
 /// only that list replaced (a column a later step added is carried over), its indexes and triggers put back. Foreign
 /// keys are switched off before `BEGIN` (the pragma is a no-op inside a transaction), read back, and restored after.
 pub(crate) fn allow_lesson_cards(db: &Connection) -> rusqlite::Result<()> {
+    rebuild_check(db, "assistant_cards", "'lesson'", OLD_KINDS, NEW_KINDS)
+}
+
+/// Rebuilds `table` with the CHECK list `old` replaced by `new`, unless its recorded SQL already names `done`.
+fn rebuild_check(db: &Connection, table: &str, done: &str, old: &str, new: &str) -> rusqlite::Result<()> {
     let sql: Option<String> = db
-        .query_row("SELECT sql FROM sqlite_schema WHERE type='table' AND name='assistant_cards'", [], |r| r.get(0))
+        .query_row("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1", [table], |r| r.get(0))
         .ok();
     let Some(sql) = sql else { return Ok(()) };
-    if sql.contains("'lesson'") {
+    if sql.contains(done) {
         return Ok(());
     }
-    if !sql.contains(OLD_KINDS) {
+    if !sql.contains(old) {
         // A list this step does not know: leave it rather than guess, and say so.
-        log_warn!("learn", "assistant_cards has an unexpected kind list; lesson cards are not enabled");
+        log_warn!("learn", "{table} has an unexpected CHECK list; it is left as it is");
         return Ok(());
     }
     let fk: bool = db.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
     db.execute_batch("PRAGMA foreign_keys=OFF")?;
     if db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))? {
         // A caller's transaction kept it on: rebuilding now could cascade deletes.
-        return Err(rusqlite::Error::InvalidParameterName("assistant_cards rebuild needs foreign keys off".into()));
+        return Err(rusqlite::Error::InvalidParameterName(format!("{table} rebuild needs foreign keys off")));
     }
     let result = (|| {
         db.execute_batch("PRAGMA legacy_alter_table=ON; BEGIN IMMEDIATE")?;
         let objects = db
-            .prepare("SELECT sql FROM sqlite_schema WHERE tbl_name='assistant_cards' AND type IN ('trigger','index') AND sql IS NOT NULL")?
-            .query_map([], |r| r.get::<_, String>(0))?
+            .prepare("SELECT sql FROM sqlite_schema WHERE tbl_name=?1 AND type IN ('trigger','index') AND sql IS NOT NULL")?
+            .query_map([table], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let create = sql.replacen("assistant_cards", "assistant_cards_v7", 1).replace(OLD_KINDS, NEW_KINDS);
+        let next = format!("{table}_rebuilt");
+        let create = sql.replacen(table, &next, 1).replace(old, new);
         db.execute_batch(&create)?;
-        db.execute_batch(
-            "INSERT INTO assistant_cards_v7 SELECT * FROM assistant_cards;
-             DROP TABLE assistant_cards;
-             ALTER TABLE assistant_cards_v7 RENAME TO assistant_cards;",
-        )?;
+        db.execute_batch(&format!(
+            "INSERT INTO {next} SELECT * FROM {table};
+             DROP TABLE {table};
+             ALTER TABLE {next} RENAME TO {table};"
+        ))?;
         for o in objects {
             db.execute_batch(&o)?;
         }
@@ -149,6 +162,25 @@ mod tests {
         ensure(&db).unwrap(); // a second run changes nothing
         let rows: i64 = db.query_row("SELECT count(*) FROM assistant_cards", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 2);
+    }
+
+    /// Schema 10 lets a lesson be kept in a skill: the target list is rebuilt once, keeping rows and added columns.
+    #[test]
+    fn learn_items_take_the_skill_target_once_rebuilt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        db.execute(
+            "INSERT INTO learn_items(id,project,scope_kind,scope_id,target,cue_hash,status,created_at,skill,skill_path)
+             VALUES('li-1','p','project','p','skill','h','proposed',1,'deploy','/p/.claude/skills/deploy/SKILL.md')",
+            [],
+        )
+        .unwrap();
+        ensure_d(&db).unwrap(); // a second run changes nothing
+        let skill: String = db.query_row("SELECT skill FROM learn_items WHERE id='li-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(skill, "deploy");
+        assert!(db.execute("INSERT INTO learn_items(id,project,scope_kind,scope_id,target,cue_hash,status,created_at) VALUES('li-2','p','project','p','nowhere','h','proposed',1)", []).is_err());
+        let index: i64 = db.query_row("SELECT count(*) FROM sqlite_schema WHERE name='idx_learn_items_cue'", [], |r| r.get(0)).unwrap();
+        assert_eq!(index, 1, "indexes put back");
     }
 
     #[test]

@@ -22,6 +22,23 @@ pub(crate) fn targets_for(db: &Connection, session: &str) -> Vec<&'static str> {
     out
 }
 
+/// The places one lesson may be kept: what its chat can keep, and (phase D) the skill it was learned for. A patch to a
+/// skill's own text goes there only; a fix of a lesson in force goes where that lesson is.
+pub(crate) fn item_targets(db: &Connection, item: &Value) -> Vec<&'static str> {
+    let mut targets = targets_for(db, item["sourceSession"].as_str().unwrap_or(""));
+    if item["skillPath"].is_string() {
+        if item["patchOld"].is_string() {
+            return vec!["skill"];
+        }
+        targets.insert(0, "skill");
+    }
+    if item["replaces"].is_string() {
+        let target = item["target"].as_str().unwrap_or("memory");
+        targets.retain(|t| *t == target);
+    }
+    targets
+}
+
 /// The card's text: the lesson as the person reads it, the same in PPM and on Telegram.
 pub(crate) fn body(item: &Value) -> String {
     let mut lines = vec![
@@ -30,6 +47,12 @@ pub(crate) fn body(item: &Value) -> String {
     ];
     if let Some(old) = item["replacesLesson"].as_str() {
         lines.push(format!("Replaces: {old}"));
+    }
+    if let Some(skill) = item["skill"].as_str() {
+        lines.push(format!("Skill: {skill}"));
+    }
+    if let Some(old) = item["patchOld"].as_str() {
+        lines.push(format!("In the skill, replaces: {old}"));
     }
     lines.extend([
         format!("Evidence: {}", item["evidence"].as_str().unwrap_or("")),
@@ -54,14 +77,10 @@ pub(crate) async fn raise(s: &Server, item: &Value) {
         }
         let (project, session) = (item["project"].as_str().unwrap_or(""), item["sourceSession"].as_str().unwrap_or(""));
         let project_key = api::project_path(db, project).ok();
+        let targets = item_targets(db, &item);
         let mut target = item["target"].as_str().unwrap_or("memory");
-        let mut targets = targets_for(db, session);
         if !targets.contains(&target) {
-            target = "memory";
-        }
-        // A fix is kept where the lesson it corrects is, and nowhere else.
-        if item["replaces"].is_string() {
-            targets.retain(|t| *t == target);
+            target = targets.first().copied().unwrap_or("memory");
         }
         let blocked = item["status"] == "blocked";
         let payload = json!({
@@ -72,6 +91,7 @@ pub(crate) async fn raise(s: &Server, item: &Value) {
                 "confidence": item["confidence"], "target": target, "targets": targets,
                 "status": item["status"], "lint": item["lint"],
                 "replaces": item["replaces"], "replacesLesson": item["replacesLesson"],
+                "skill": item["skill"], "patchOld": item["patchOld"],
             },
         });
         let title = if blocked { "PPM learned something — blocked" } else { "PPM learned something" };

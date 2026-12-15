@@ -12,6 +12,7 @@ pub(crate) mod runner;
 pub(crate) mod schema;
 pub(crate) mod scorecard;
 pub(crate) mod settings;
+pub(crate) mod skills;
 pub(crate) mod triggers;
 pub(crate) mod turn_text;
 

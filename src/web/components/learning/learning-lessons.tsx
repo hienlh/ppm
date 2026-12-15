@@ -13,7 +13,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api-client";
 import { fetchLearnItems, lockLesson, measureEffects, rejectLesson, restoreLesson, retireLesson, saveLesson } from "@/lib/learn-api";
 import { RoomPicker, useLessonRoom } from "./lesson-room";
-import { isHeld, LESSON_TARGET_LABEL, splitItems, type LearnItem, type LearnItemsView, type LessonTarget } from "../../../shared/learn-items";
+import { isHeld, LESSON_TARGET_LABEL, lessonTargetLabel, proposalTargets, splitItems, type LearnItem, type LearnItemsView, type LessonTarget } from "../../../shared/learn-items";
 
 const LEARN_CHANGED_EVENT = "learn:changed";
 
@@ -58,6 +58,7 @@ function LessonText({ item, showProject }: { item: LearnItem; showProject: boole
       <span className="block text-[13px] text-text-primary" data-lesson-text="">{item.lesson ?? "(text forgotten)"}</span>
       <span className="block text-xs text-text-secondary">When: {item.cue ?? "—"}</span>
       {item.replacesLesson && <span className="block text-xs text-text-secondary" data-lesson-replaces="">Replaces: {item.replacesLesson}</span>}
+      {item.patchOld && <span className="block text-xs text-text-secondary" data-lesson-patch="">In the {item.skill} skill, replaces: {item.patchOld}</span>}
       {item.evidence && <span className="block text-xs text-text-3">Evidence: {item.evidence}</span>}
       {showProject && <span className="block text-[11px] text-text-3">{item.project}</span>}
     </span>
@@ -99,8 +100,8 @@ export function ProposalsList({ items, load, showProject, phone }: { items: Lear
                       onChange={(e) => setTargets((t) => ({ ...t, [it.id]: e.target.value as LessonTarget }))}
                       className="h-6 rounded border border-border bg-background px-1 text-xs max-md:h-9"
                     >
-                      {/* A fix is kept where the lesson it corrects is (phase D). */}
-                      {Array.from(new Set<LessonTarget>(it.replaces ? [it.target] : ["memory", it.target])).map((t) => <option key={t} value={t}>{LESSON_TARGET_LABEL[t]}</option>)}
+                      {/* A fix is kept where the lesson it corrects is, a skill patch in its skill (phase D). */}
+                      {proposalTargets(it).map((t) => <option key={t} value={t}>{lessonTargetLabel(t, it.skill)}</option>)}
                     </select>
                     <ProposalSave item={it} target={target} busy={busy === it.id} act={act} />
                   </>
@@ -120,7 +121,7 @@ export function ProposalsList({ items, load, showProject, phone }: { items: Lear
 /** Save on a proposal; when the place is full it first asks which lesson in force to retire (phase C). */
 function ProposalSave({ item, target, busy, act }: { item: LearnItem; target: LessonTarget; busy: boolean; act: (id: string, call: () => Promise<unknown>) => void }) {
   // A fix takes the place of the lesson it corrects, so it never needs room.
-  const room = useLessonRoom(item.id, target, !item.replaces);
+  const room = useLessonRoom(item.id, target, !item.replaces && !item.patchOld);
   const [retire, setRetire] = useState<string | null>(null);
   useEffect(() => setRetire(null), [target]);
   const needsPick = !!room?.full && !retire;
@@ -155,7 +156,7 @@ export function LearnedList({ items, removed, load, showProject, phone }: { item
   };
   const row = (it: LearnItem, inForce: boolean) => (
     <div key={it.id} data-testid={inForce ? "learning-learned" : "learning-removed"} className={cn("flex items-start gap-2 border-b border-border-soft px-3 py-2.5", !inForce && "opacity-70", phone && "py-3")}>
-      <span className="mt-0.5 shrink-0 rounded-full bg-panel-2 px-1.5 py-0.5 text-[10.5px] text-text-secondary">{LESSON_TARGET_LABEL[it.target]}</span>
+      <span className="mt-0.5 shrink-0 rounded-full bg-panel-2 px-1.5 py-0.5 text-[10.5px] text-text-secondary">{lessonTargetLabel(it.target, it.skill)}</span>
       <span className="flex min-w-0 flex-1 flex-col">
         <LessonText item={it} showProject={showProject} />
         {inForce && (

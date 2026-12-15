@@ -1,6 +1,6 @@
 /** What PPM learned (ppm/154 phase B): the Learning window's lists and what "Learn from this turn" says. */
 import { expect, it } from "bun:test";
-import { isHeld, splitItems, type LearnItem } from "../../src/shared/learn-items";
+import { isHeld, lessonTargetLabel, proposalTargets, splitItems, type LearnItem } from "../../src/shared/learn-items";
 
 const { learnTurnText } = await import("../../src/web/lib/learn-api");
 
@@ -16,6 +16,17 @@ it("a lesson saved to rules waits on that change; one for memory never does", ()
   expect(isHeld(item({ target: "project_rules" }))).toBe(false);
   expect(isHeld(item({ target: "memory", baseRevision: "rev" }))).toBe(false);
   expect(isHeld(item({ target: "agent_rules", baseRevision: "h", status: "adopted" }))).toBe(false);
+});
+
+it("a skill lesson is saved in its skill or memory, a patch only in its skill, and never waits on a rules card (phase D)", () => {
+  const md = "/p/.claude/skills/deploy/SKILL.md";
+  expect(proposalTargets(item({ target: "skill", skill: "deploy", skillPath: md }))).toEqual(["skill", "memory"]);
+  expect(proposalTargets(item({ target: "skill", skill: "deploy", skillPath: md, patchOld: "Run make ship." }))).toEqual(["skill"]);
+  expect(proposalTargets(item({ target: "project_rules" }))).toEqual(["memory", "project_rules"]);
+  expect(proposalTargets(item({ target: "agent_rules", replaces: "li-1" }))).toEqual(["agent_rules"]);
+  expect(isHeld(item({ target: "skill", baseRevision: "saving:1" }))).toBe(false);
+  expect(lessonTargetLabel("skill", "deploy")).toBe("Skill: deploy");
+  expect(lessonTargetLabel("memory", "deploy")).toBe("Memory");
 });
 
 it("Proposals holds what waits on the person; Learned only what is in force", () => {

@@ -47,7 +47,7 @@ pub(crate) fn insert(db: &Connection, n: &NewItem<'_>) -> rusqlite::Result<Strin
 
 const COLUMNS: &str = "id,project,scope_kind,scope_id,target,target_ref,cue,lesson,evidence,confidence,status,lint_json,card_id,
   base_revision,adopted_ref,locked,source_session,source_turns_json,created_at,decided_at,retired_at,retire_reason,cost_usd,
-  replaces_item,(SELECT r.lesson FROM learn_items r WHERE r.id=learn_items.replaces_item)";
+  replaces_item,(SELECT r.lesson FROM learn_items r WHERE r.id=learn_items.replaces_item),skill,skill_path,patch_old";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let json_col = |i: usize| -> rusqlite::Result<Value> {
@@ -63,6 +63,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "sourceTurns": json_col(17)?, "createdAt": r.get::<_, i64>(18)?, "decidedAt": r.get::<_, Option<i64>>(19)?,
         "retiredAt": r.get::<_, Option<i64>>(20)?, "retireReason": r.get::<_, Option<String>>(21)?, "costUsd": r.get::<_, Option<f64>>(22)?,
         "replaces": r.get::<_, Option<String>>(23)?, "replacesLesson": r.get::<_, Option<String>>(24)?,
+        "skill": r.get::<_, Option<String>>(25)?, "skillPath": r.get::<_, Option<String>>(26)?, "patchOld": r.get::<_, Option<String>>(27)?,
     }))
 }
 
@@ -150,6 +151,22 @@ pub(crate) fn seen_fix(db: &Connection, project: &str, cue: &str, lesson: &str) 
         |r| r.get(0),
     )
 }
+
+/// Records the project skill a lesson is for: its name, its SKILL.md, and for a fix the exact text it replaces.
+pub(crate) fn set_skill(db: &Connection, id: &str, name: &str, path: &str, patch_old: Option<&str>) -> rusqlite::Result<()> {
+    db.execute("UPDATE learn_items SET skill=?2, skill_path=?3, patch_old=?4 WHERE id=?1", params![id, name, path, patch_old])?;
+    Ok(())
+}
+
+/// Lessons PPM keeps added to one skill (`references/ppm-lessons.md`), and the cap on them.
+pub(crate) fn adopted_in_skill(db: &Connection, skill_path: &str) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT count(*) FROM learn_items WHERE status='adopted' AND target='skill' AND skill_path=?1 AND patch_old IS NULL",
+        [skill_path],
+        |r| r.get(0),
+    )
+}
+pub(crate) const CAP_SKILL_LESSONS: i64 = 20;
 
 /// Records which lesson in force a new one corrects (`learn_items.replaces_item`, schema 10).
 pub(crate) fn set_replaces(db: &Connection, id: &str, replaced: &str) -> rusqlite::Result<()> {

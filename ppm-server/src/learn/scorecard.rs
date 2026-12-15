@@ -35,6 +35,9 @@ pub(crate) struct Tally {
     /// Memories the turn read (`m-…` ids named by a `memory_read` / `memory_search` call or its result), for the
     /// effect lines (phase C: a memory is judged only on the runs that used it).
     pub memory_refs: Vec<String>,
+    /// Project skills the turn loaded (phase D: a skill lesson is judged only on the runs that loaded its skill): the
+    /// Skill tool's name, or a SKILL.md read by path.
+    pub skill_refs: Vec<String>,
     /// The tool-use ids of this turn's memory calls, so their results are read for ids too.
     pub memory_calls: Vec<String>,
 }
@@ -46,6 +49,13 @@ impl Tally {
 
     /// One provider event of this turn.
     pub(crate) fn see(&mut self, event: &Value) {
+        if event["type"] == "tool_use" {
+            for r in super::turn_text::skill_refs(event) {
+                if !self.skill_refs.contains(&r) && self.skill_refs.len() < 50 {
+                    self.skill_refs.push(r);
+                }
+            }
+        }
         match event["type"].as_str() {
             Some("tool_use") if is_memory_call(event) => {
                 if let Some(id) = event["toolUseId"].as_str() {
@@ -230,7 +240,7 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     let verdict = spec.as_ref().and_then(|s| s.2.clone());
     let grade = grade(o, false, verdict.as_deref());
     let t = &o.tally;
-    let in_force = super::effects::in_force_json(db, session, project, &t.memory_refs)?;
+    let in_force = super::effects::in_force_json(db, session, project, &t.memory_refs, &t.skill_refs)?;
     // Claude reports the chat's running totals (`total_cost_usd`, and the usage summed over its life, kept across a
     // restart), not the turn's own: the row keeps the turn's part and the totals it was taken from.
     let (cost, tokens_in, tokens_out, totals) = if provider == "claude" {
