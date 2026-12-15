@@ -5,6 +5,7 @@ if "--version" in sys.argv:
     print("codex-cli 0.163.0-fake")
     sys.exit(0)
 thread = None
+cwd = None
 held = None
 lock = threading.Lock()
 def emit(o):
@@ -32,6 +33,7 @@ for line in sys.stdin:
         emit({"id": rid, "result": {"userAgent": "fake", "platformFamily": "unix", "platformOs": "linux"}})
     elif method in ("thread/start", "thread/resume"):
         thread = p.get("threadId") or str(uuid.uuid4())
+        cwd = p.get("cwd") or cwd
         rollout = os.path.join(here, "rollout-%s.jsonl" % thread)
         emit({"id": rid, "result": {"thread": {"id": thread, "turns": [], "cwd": p.get("cwd"), "path": rollout}, "model": "fake", "reasoningEffort": "low"}})
     elif method == "turn/start":
@@ -39,6 +41,12 @@ for line in sys.stdin:
         text = record(p.get("input", []), "start")
         emit({"id": rid, "result": {"turn": {"id": turn, "status": "inProgress", "items": []}}})
         notice("turn/started", {"turn": {"id": turn, "status": "inProgress", "items": []}})
+        if "use-skill" in text and cwd:
+            # The turn reads the project's deploy skill, as a model does before that kind of work.
+            item = {"type": "commandExecution", "id": "skill-" + turn, "command": "cat " + os.path.join(cwd, ".claude/skills/deploy/SKILL.md"),
+                    "cwd": cwd, "status": "inProgress"}
+            notice("item/started", {"item": item, "turnId": turn})
+            notice("item/completed", {"item": dict(item, status="completed", exitCode=0, aggregatedOutput="# Deploy\nRun make ship.\n"), "turnId": turn})
         if "CRASH" in text:
             # The app-server dies mid-turn: the chat never gets the turn's end.
             os._exit(1)
