@@ -124,6 +124,9 @@ interface SettingsState {
   /** Logs: the red dot on the Logs button when AI finds a likely PPM bug. Device-local, and
    *  off means this device never asks for the count — which is also what starts an Auto run. */
   logsBadge: boolean;
+  /** Chat: Escape stops the running turn (menus and pickers close first). Device-local: whether
+   *  a device has an Escape key worth trusting is a property of that device. */
+  escapeStopsTurn: boolean;
   /** User ticked "don't show again" on the remote-desktop warning that precedes every open
    *  (`remote-desktop-warning-gate.tsx`); once true the viewer connects straight away. */
   remoteDesktopWarningDismissed: boolean;
@@ -239,6 +242,7 @@ interface SettingsState {
   setLogsUtc: (on: boolean) => void;
   setLogsWrap: (on: boolean) => void;
   setLogsBadge: (on: boolean) => void;
+  setEscapeStopsTurn: (on: boolean) => void;
   setRemoteDesktopWarningDismissed: (dismissed: boolean) => void;
   dismissMcpSignIn: (serverNames: string[]) => void;
   undismissMcpSignIn: (serverName: string) => void;
@@ -302,6 +306,7 @@ interface PersistedSettings {
   logsUtc?: boolean;
   logsWrap?: boolean;
   logsBadge?: boolean;
+  escapeStopsTurn?: boolean;
 }
 
 const VALID_STYLES: PpmThemeStyle[] = ["aurora", "slate", "precision", "custom"];
@@ -544,6 +549,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   logsUtc: _initial.logsUtc === true,
   logsWrap: _initial.logsWrap === true,
   logsBadge: _initial.logsBadge !== false,
+  escapeStopsTurn: _initial.escapeStopsTurn !== false,
   remoteDesktopWarningDismissed: _initial.remoteDesktopWarningDismissed ?? false,
   mcpSignInDismissed: sanitizeNameList(_initial.mcpSignInDismissed) ?? [],
   unlinkedSessions: isUnlinkMap(_initial.unlinkedSessions) ? _initial.unlinkedSessions : {},
@@ -801,6 +807,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   setLogsWrap: (on) => {
     persistDevicePref({ logsWrap: on });
     set({ logsWrap: on });
+  },
+
+  setEscapeStopsTurn: (on) => {
+    persistDevicePref({ escapeStopsTurn: on });
+    set({ escapeStopsTurn: on });
   },
 
   setLogsBadge: (on) => {
