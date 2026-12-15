@@ -54,7 +54,7 @@ pub(super) fn check_provider_available(provider: &str, clis: &ProviderClis) -> R
     }
 }
 
-pub(super) fn insert_provider_session(
+pub(crate) fn insert_provider_session(
     tx: &rusqlite::Connection,
     project: &str,
     title: &str,

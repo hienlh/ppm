@@ -2608,5 +2608,36 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "name": "overnight_propose",
+    "description": "Only for a project's manager chat, and only when PPM asks for tonight's Overnight plan. Proposes the work agents do on this project tonight while the user sleeps: each item runs in a fresh chat, in its own git worktree and branch, and cannot ask anyone anything. Pick well-defined, testable items that can be finished in a few hours without the user's answers. Calling again replaces the plan until the night starts. An empty `items` list means nothing runs tonight.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "properties": {
+              "title": {"type": "string", "maxLength": 120, "description": "Short name of the work."},
+              "why": {"type": "string", "maxLength": 600, "description": "Why it is worth doing tonight."},
+              "brief": {"type": "string", "maxLength": 8000, "description": "What a fresh chat needs to do it alone: the goal, where in the code, how to verify it, what done means."},
+              "taskId": {"type": "string", "maxLength": 64, "description": "The PPM task it carries out, when there is one."}
+            },
+            "required": ["title", "why", "brief"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["items"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
   }
 ]

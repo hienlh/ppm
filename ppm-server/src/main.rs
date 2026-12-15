@@ -80,6 +80,7 @@ pub(crate) mod hidden_spawn;
 pub(crate) mod memory_guard;
 pub(crate) mod machine_guard;
 mod smart_approval;
+mod overnight;
 #[cfg(test)]
 mod test_alloc;
 #[cfg(all(test, unix))]
@@ -643,6 +644,7 @@ async fn run() -> storage::Result<()> {
     }
     spawn_usage_pollers(&root);
     tokio::spawn(journal::schedule((*root).clone()));
+    tokio::spawn(overnight::night::serve((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
     basic::settings_ai::bootstrap_codex_probe((*root).clone());
     {
@@ -816,6 +818,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
         .route("/api/project/{name}/designs/{slug}/shares/{id}/changes", get(design_share::links::changes))
         .route("/api/design-preview", axum::routing::post(design_preview::mint))
         .merge(journal::routes())
+        .merge(overnight::routes())
         .merge(learn::routes())
         .merge(notifications::routes())
         .merge(schedules::routes())
