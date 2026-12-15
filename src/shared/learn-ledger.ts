@@ -33,7 +33,7 @@ function skillOf(e: LedgerEntry): string | null {
 /** `…/skills/deploy/SKILL.md` or `…/skills/deploy/references/ppm-lessons.md` → `deploy`. */
 export function skillFromFile(file: string | null): string | null {
   const m = file?.match(/skills\/([^/]+)\/(?:SKILL\.md|references\/)/);
-  return m ? m[1] : null;
+  return m?.[1] ?? null;
 }
 
 /** One line saying what happened: "Saved to Skill: deploy", "PPM archived it from Memory (unused 30 days)". */
