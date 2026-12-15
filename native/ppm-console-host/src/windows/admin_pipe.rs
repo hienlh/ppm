@@ -108,7 +108,7 @@ pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper,
     let refuse = |why: &str| serde_json::json!({"ok": false, "error": why}).to_string();
     let Some(v) = serde_json::from_str::<serde_json::Value>(request).ok() else { return refuse(HELP) };
     let cmd = v["cmd"].as_str().unwrap_or("").to_string();
-    if !["enroll-code", "reopen", "list-passkeys", "remove-passkey", "set-tunnel", "clear-tunnel"].contains(&cmd.as_str()) {
+    if !["enroll-code", "reopen", "list-passkeys", "remove-passkey", "set-tunnel", "clear-tunnel", "bind-ppm-owner", "clear-ppm-owner"].contains(&cmd.as_str()) {
         return refuse(HELP);
     }
     match caller_ok {
@@ -121,6 +121,17 @@ pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper,
             log(&format!("admin pipe: could not check the caller: {e}"));
             return refuse("could not check the caller");
         }
+    }
+    if cmd == "bind-ppm-owner" || cmd == "clear-ppm-owner" {
+        let key = if cmd == "bind-ppm-owner" {
+            let Some(key) = v["publicKey"].as_str() else { return refuse("publicKey is required") };
+            if v["allPasskeys"] != true { return refuse("explicit allPasskeys consent is required") }
+            Some(key)
+        } else { None };
+        return match gate.bind_ppm_owner(key) {
+            Ok(()) => serde_json::json!({"ok": true, "ownerBound": key.is_some()}).to_string(),
+            Err(e) => refuse(&e),
+        };
     }
     if cmd == "set-tunnel" || cmd == "clear-tunnel" {
         let Some(files) = tunnel else { return refuse("the tunnel door cannot be set up in this mode") };
@@ -368,7 +379,7 @@ mod tests {
             name: Some("Test phone".into()),
             last_used_at: Some(at + 5),
         };
-        let store = crate::credential_store::CredentialStore { credentials: vec![cred("abcdefgh-relay-one", Path::Relay, 200), cred("zyxwvuts-direct-one", Path::Direct, 100)] };
+        let store = crate::credential_store::CredentialStore { credentials: vec![cred("abcdefgh-relay-one", Path::Relay, 200), cred("zyxwvuts-direct-one", Path::Direct, 100)], ..Default::default() };
         let g = gate_with(store);
         let ask = |req: &str, ok: bool| -> serde_json::Value { serde_json::from_str(&answer(req, Ok(ok), &g, None, &|_| {})).unwrap() };
 

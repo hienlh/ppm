@@ -13,6 +13,9 @@ pub const MAX_PER_PATH: usize = 16;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CredentialStore {
     pub credentials: Vec<Credential>,
+    /// Explicit administrator delegation of all service passkeys to one PPM owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppm_owner_key: Option<String>,
 }
 
 impl CredentialStore {

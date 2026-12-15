@@ -24,6 +24,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
+#[path = "owner_management.rs"]
+mod owner_management;
+
 /// Handshakes in flight per door; past this a newcomer gets `bye{busy}` at once.
 pub const MAX_PENDING_PER_PATH: usize = 4;
 
@@ -98,6 +101,7 @@ fn clip(s: &str) -> String {
 }
 
 pub struct Gatekeeper {
+    owner_challenges: Mutex<std::collections::HashMap<String, (u64, String, String)>>,
     /// Behind a lock because the direct name is only known once Tailscale answers, while the relay
     /// may already be serving.
     identity: RwLock<ServiceIdentity>,
@@ -130,7 +134,7 @@ pub struct Grant {
 impl Gatekeeper {
     pub fn new(identity: ServiceIdentity, credentials: CredentialStore, lockouts: Lockouts, files: Option<StateFiles>, random: Random) -> Self {
         let state = State { credentials, codes: EnrollCodes::default(), tickets: vec![], lockouts, current: None, next_holder: 1, tunnel_failures: 0 };
-        Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)], privacy_owner: Mutex::new(None), refusal_log: Mutex::new((0, 0, 0)) }
+        Self { owner_challenges: Mutex::new(Default::default()), identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)], privacy_owner: Mutex::new(None), refusal_log: Mutex::new((0, 0, 0)) }
     }
 
     /// The MagicDNS name and `https://<name>:<port>` direct passkeys are enrolled under.

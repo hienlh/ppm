@@ -277,6 +277,9 @@ fn stage_handler(staging: Arc<UiStaging>, core_staging: Option<Arc<CoreStaging>>
 /// The control pipe's answers, from the live gatekeeper and this run's configuration.
 fn control_answers(gate: Arc<Gatekeeper>, cfg: SpikeConfig, deadline: Option<u64>, ui: UiSlot) -> pipes::ControlAnswer {
     Arc::new(move |line: &str| {
+        if let Some(reply) = gate.owner_control(line, unix_now_ms()) {
+            return control_api::Answer::Reply(reply);
+        }
         control_api::answer(line, || {
             let o = gate.overview(unix_now_ms());
             control_api::Facts {

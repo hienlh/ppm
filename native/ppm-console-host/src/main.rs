@@ -93,6 +93,19 @@ fn main() {
                 }
             }
         }
+        Some("bind-ppm-owner") if args.len() == 4 && args[3] == "--all-passkeys" => {
+            let req = serde_json::json!({"cmd":"bind-ppm-owner", "publicKey":args[2], "allPasskeys":true});
+            match admin_pipe::request_json(admin_pipe::ADMIN_PIPE, &req) {
+                Ok(reply) => { println!("{reply}"); if reply.contains("\"ok\":true") { 0 } else { 1 } }
+                Err(e) => { eprintln!("{e}"); 1 }
+            }
+        }
+        Some("clear-ppm-owner") if args.len() == 2 => {
+            match admin_pipe::request_json(admin_pipe::ADMIN_PIPE, &serde_json::json!({"cmd":"clear-ppm-owner"})) {
+                Ok(reply) => { println!("{reply}"); if reply.contains("\"ok\":true") { 0 } else { 1 } }
+                Err(e) => { eprintln!("{e}"); 1 }
+            }
+        }
         // Developer mode: as a normal user, loopback only, input printed, never injected.
         Some("dev") => dev_mode::run(&args[2..]),
         Some("off") => match pipes::send_off(CONTROL_PIPE) {
