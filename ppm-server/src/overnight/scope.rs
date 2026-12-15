@@ -22,6 +22,11 @@
 //! key that is not on [`GIT_C_KEYS`] (an alias, `core.sshCommand`, `credential.*`, `url.*`… each run a command or
 //! reach a remote), and `--config-env`.
 //!
+//! Review round 3: clearing those names (`unset`, `env -u`, `env -i`, `exec -c`) is refused too; where bash could read
+//! a command differently from this lexer (`$'…'`, brace expansion, control characters, a literal here-doc anywhere
+//! but a git message) the command is refused rather than parsed; here-docs end exactly where bash ends them. No tool
+//! reads PPM's folder or a credential store ([`SECRET_HOME`]), nor `/proc` beyond a few machine-wide files.
+//!
 //! What this cannot see (a script file that writes elsewhere, a program that picks its own paths, an interpreter's
 //! `-c` code) is listed in the design (§5.5), with what a sandbox for night chats would take.
 
@@ -30,8 +35,21 @@ use crate::smart_approval::smart_call::SmartCall;
 use std::path::{Component, Path, PathBuf};
 
 /// Read-mostly system folders and scratch space a build touches; nothing here is a user's file.
-const SYSTEM_PREFIXES: &[&str] =
-    &["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/opt", "/etc", "/proc", "/sys", "/dev", "/tmp", "/var/tmp", "/nix"];
+/// Not `/proc` as a whole: another process's `environ` and `cmdline` hold its secrets (review H1 round 3).
+const SYSTEM_PREFIXES: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/opt", "/etc", "/sys", "/dev", "/tmp", "/var/tmp", "/nix",
+    "/proc/cpuinfo", "/proc/meminfo", "/proc/loadavg", "/proc/version", "/proc/stat", "/proc/uptime",
+];
+/// Credential stores under the home folder: never read or reached below *No limits*, by any tool (review H1 round 3).
+/// PPM's own folder comes from the hook (`CallContext::secrets`); the folders here are the ones every PPM keeps too.
+const SECRET_HOME: &[&str] = &[
+    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc", ".git-credentials", ".config/gh",
+    ".config/git/credentials", ".config/gcloud", ".local/share/keyrings", ".password-store", ".cloudflared",
+    ".ppm", ".ppm-rs", ".ppm-backups", ".claude/.credentials.json", ".codex/auth.json", ".config/ppm-rs",
+    ".local/state/ppm-rs", ".local/share/ppm-rs",
+];
+/// The file tools that read: their paths go through [`Scope::read`].
+const READ_TOOLS: &[&str] = &["Read", "Grep", "Glob", "LS", "NotebookRead"];
 /// Caches under the home folder that builds read and fill. Not `~/.cargo/bin` or `~/.bun/bin`: they are on `PATH`.
 const HOME_PREFIXES: &[&str] =
     &[".cargo/registry", ".cargo/git", ".rustup/toolchains", ".cache", ".bun/install/cache", ".npm/_cacache"];
@@ -78,21 +96,25 @@ struct Scope {
     base: PathBuf,
     home: Option<PathBuf>,
     forbidden: Vec<PathBuf>,
+    /// PPM's folder and the credential stores (`SECRET_HOME`).
+    secrets: Vec<PathBuf>,
 }
 
 /// `Some(message)` when the call reaches outside the item's worktree.
 pub(crate) fn escape(call: &SmartCall, ctx: &CallContext<'_>) -> Option<String> {
     let worktree = canon(ctx.worktree);
     let base = ctx.cwd.map(canon).filter(|c| c.starts_with(&worktree)).unwrap_or_else(|| worktree.clone());
-    let scope = Scope {
-        base,
-        home: std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| canon(Path::new(&h))),
-        forbidden: ctx.forbidden.iter().map(|f| canon(f)).collect(),
-        worktree,
-    };
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| canon(Path::new(&h)));
+    let secrets = ctx.secrets.iter().map(|s| canon(s)).chain(home.iter().flat_map(|h| SECRET_HOME.iter().map(|s| canon(&h.join(s))))).collect();
+    let scope = Scope { base, home, forbidden: ctx.forbidden.iter().map(|f| canon(f)).collect(), secrets, worktree };
     let why = match call {
         SmartCall::Edit { paths, .. } => paths.iter().find_map(|p| scope.edit(p)),
         SmartCall::Shell { command, .. } => scope.shell(command, 0),
+        SmartCall::Tool { tool, input } if READ_TOOLS.contains(&tool.as_str()) => {
+            // Glob's `pattern` is a path; Grep's is a regex and is left alone.
+            let keys: &[&str] = if tool == "Glob" { &["path", "pattern"] } else { &["file_path", "path", "notebook_path"] };
+            keys.iter().filter_map(|k| input.get(*k).and_then(|v| v.as_str())).find_map(|p| scope.read(p))
+        }
         SmartCall::Tool { .. } => None,
     }?;
     Some(format!(
@@ -103,6 +125,43 @@ pub(crate) fn escape(call: &SmartCall, ctx: &CallContext<'_>) -> Option<String> 
 }
 
 impl Scope {
+    /// A reading tool's path (`pattern` too, for Glob, but not Grep's regex): anything but PPM's folder and the
+    /// credential stores. Reading the rest of the machine is how an agent learns its toolchain; reading a token is how
+    /// it presses its own card.
+    fn read(&self, path: &str) -> Option<String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return None;
+        }
+        if path.contains('$') || path.contains('`') {
+            return Some(format!("{path} names a variable"));
+        }
+        // A glob is judged by the folders before its first wildcard.
+        let cut = path.find(['*', '?', '[', '{']).unwrap_or(path.len());
+        let literal = if cut == path.len() {
+            path
+        } else {
+            match path[..cut].rfind('/') {
+                Some(0) => "/",
+                Some(k) => &path[..k],
+                None => ".",
+            }
+        };
+        let p = self.expand(literal).unwrap_or_else(|| self.base.join(literal));
+        let real = canon(&p);
+        if self.secret(&real) {
+            return Some(format!("{path} is PPM's own folder or a credential store"));
+        }
+        None
+    }
+
+    /// Under PPM's folder or a credential store, and not this item's worktree (which lives in PPM's folder).
+    fn secret(&self, real: &Path) -> bool {
+        self.inside(real).is_none()
+            && (self.secrets.iter().any(|s| real.starts_with(s) || s.starts_with(real))
+                || (real.starts_with("/proc") && !SYSTEM_PREFIXES.iter().any(|p| real.starts_with(p))))
+    }
+
     /// A file tool's path: inside the worktree and not its `.git`, nothing else.
     fn edit(&self, path: &str) -> Option<String> {
         if path.contains('$') || path.contains('`') {
@@ -118,6 +177,9 @@ impl Scope {
     }
 
     fn shell(&self, command: &str, depth: usize) -> Option<String> {
+        if command.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || (c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n'))) {
+            return Some("the command holds a control character or an unusual space, which bash reads differently".into());
+        }
         // Every folder the command may be in when a word is used: where it started, and each literal `cd` since.
         let mut bases = vec![self.base.clone()];
         for cmd in commands(command) {
@@ -128,7 +190,10 @@ impl Scope {
             let prog = words.first().map(|w| w.rsplit('/').next().unwrap_or(w)).unwrap_or("");
             let args = words.get(1..).unwrap_or(&[]);
             // `export NAME`, `read NAME`: a bare name is set too.
-            let declares = matches!(prog, "export" | "declare" | "typeset" | "readonly" | "local" | "read" | "printf");
+            let declares = matches!(prog, "export" | "declare" | "typeset" | "readonly" | "local" | "read" | "printf" | "unset");
+            if let Some(why) = env_clearing(&cmd.words) {
+                return Some(why);
+            }
             for (w, m) in cmd.redirects.iter().zip(&cmd.redirect_meta).chain(cmd.words.iter().zip(&cmd.word_meta)) {
                 if let Some(why) = dynamic(w, m) {
                     return Some(format!("{w} {why}"));
@@ -305,7 +370,11 @@ impl Scope {
         }
         let allowed = SYSTEM_PREFIXES.iter().any(|p| real.starts_with(p))
             || self.home.as_ref().is_some_and(|h| HOME_PREFIXES.iter().any(|p| real.starts_with(h.join(p))));
-        (!allowed).then(|| format!("is {}", real.display()))
+        if !allowed {
+            return Some(format!("is {}", real.display()));
+        }
+        // PPM's folder under an allowed place (a scratch home in `/tmp`).
+        self.secret(&real).then(|| "is PPM's own folder or a credential store".to_owned())
     }
 
     /// `~`, `~/x`, `$HOME/x`, `$PWD/x` spelled out; `None` for anything else.
@@ -372,7 +441,13 @@ fn dynamic(word: &str, m: &WordMeta) -> Option<String> {
     if m.expansions.len() == 1 && matches!(m.expansions[0].as_str(), "HOME" | "PWD") && leading {
         return None;
     }
-    let what = if m.expansions.iter().any(|e| e == "$(") { "uses a command's output" } else { "uses a shell variable" };
+    let what = if m.expansions.iter().any(|e| e == "$(") {
+        "uses a command's output"
+    } else if m.expansions.iter().any(|e| e == "{") {
+        "uses brace expansion"
+    } else {
+        "uses a shell variable or quoting"
+    };
     Some(format!("{what}, which the night cannot check: spell the path out"))
 }
 
@@ -386,6 +461,49 @@ fn protected_env(word: &str, bare: bool) -> Option<String> {
     let hit = is_name(name)
         && (PROTECTED_ENV.contains(&name) || PROTECTED_ENV_PREFIXES.iter().any(|p| name.starts_with(p)));
     hit.then(|| format!("{name} is set by PPM for a night's chat and may not be changed"))
+}
+
+/// `env -i`, `env -u NAME`, `env -S …` and `exec -c` among a command's wrappers: each takes away what PPM set for the
+/// night (`env -i` all of it), or hides the command from this check (`-S` splits a string into one). Review M1 round 3.
+fn env_clearing(words: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < words.len() {
+        let name = words[i].rsplit('/').next().unwrap_or(&words[i]);
+        if is_assignment(&words[i]) {
+            i += 1;
+            continue;
+        }
+        if !WRAPPERS.contains(&name) {
+            return None;
+        }
+        let wrapper = name;
+        i += 1;
+        while i < words.len() && (words[i].starts_with('-') || is_assignment(&words[i])) {
+            let a = words[i].as_str();
+            if wrapper == "env" {
+                if matches!(a, "-" | "-i" | "--ignore-environment") || (a.starts_with('-') && !a.starts_with("--") && a.contains('i')) {
+                    return Some("env -i clears what PPM set for the night".into());
+                }
+                if a == "-S" || a.starts_with("--split-string") || (a.starts_with('-') && !a.starts_with("--") && a.contains('S')) {
+                    return Some("env -S runs a command this check cannot read".into());
+                }
+                let unset = if a == "-u" || a == "--unset" {
+                    i += 1;
+                    words.get(i).map(String::as_str)
+                } else {
+                    a.strip_prefix("--unset=").or_else(|| a.strip_prefix("-u").filter(|r| !r.is_empty()))
+                };
+                if let Some(why) = unset.and_then(|n| protected_env(n, true)) {
+                    return Some(why);
+                }
+            }
+            if wrapper == "exec" && a.starts_with('-') && a.contains('c') {
+                return Some("exec -c clears what PPM set for the night".into());
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 /// git's own options before the subcommand: `-c key=value` only for [`GIT_C_KEYS`], never `--config-env`.
@@ -421,10 +539,24 @@ fn program(words: &[String]) -> &[String] {
     while i < words.len() {
         let w = &words[i];
         let name = w.rsplit('/').next().unwrap_or(w);
-        if is_assignment(w) || WRAPPERS.contains(&name) {
+        if is_assignment(w) {
             i += 1;
-            while i < words.len() && (words[i].starts_with('-') || words[i].chars().all(|c| c.is_ascii_digit() || c == '.')) {
-                i += 1;
+            continue;
+        }
+        if WRAPPERS.contains(&name) {
+            i += 1;
+            while i < words.len() && (words[i].starts_with('-') || words[i].chars().all(|c| c.is_ascii_digit() || c == '.') || is_assignment(&words[i])) {
+                // `env -u NAME`, `timeout -s KILL`, `nice -n 5`, `sudo -u x`: the flag's value is not the program.
+                let takes = matches!(
+                    (name, words[i].as_str()),
+                    ("env", "-u" | "--unset" | "-C" | "--chdir" | "-S")
+                        | ("timeout", "-s" | "--signal" | "-k" | "--kill-after")
+                        | ("nice", "-n" | "--adjustment")
+                        | ("ionice", "-c" | "-n" | "-p")
+                        | ("sudo", "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-U")
+                        | ("exec", "-a")
+                );
+                i += if takes { 2 } else { 1 };
             }
             continue;
         }
@@ -505,8 +637,10 @@ struct Lexer {
     in_word: bool,
     quoted: bool,
     next: Option<Next>,
-    /// Here-docs waiting for the next line: their delimiter, and whether it was quoted (then the body is literal).
-    heredocs: Vec<(String, bool)>,
+    /// Here-docs waiting for the next line: their delimiter, whether it was quoted (then the body is literal), and
+    /// whether it was `<<-` (then leading tabs are stripped before comparing).
+    heredocs: Vec<(String, bool, bool)>,
+    heredoc_dash: bool,
     dynamic_heredoc: bool,
 }
 
@@ -524,7 +658,7 @@ impl Lexer {
                     self.cmd.redirects.push(w);
                     self.cmd.redirect_meta.push(m);
                 }
-                Next::Heredoc => self.heredocs.push((w.trim_start_matches('-').to_owned(), self.quoted)),
+                Next::Heredoc => self.heredocs.push((w, self.quoted, std::mem::take(&mut self.heredoc_dash))),
                 Next::HereString => self.dynamic_heredoc |= !m.expansions.is_empty(),
             }
         }
@@ -557,6 +691,12 @@ fn line_expands(line: &str) -> bool {
     })
 }
 
+/// Whether a here-doc body line ends the body, exactly as bash decides: the line is the delimiter, character for
+/// character, after `<<-` has stripped its leading tabs (review H3 round 3: a trimmed compare ended the body early).
+fn ends_heredoc(line: &str, delim: &str, dash: bool) -> bool {
+    line == delim || (dash && line.trim_start_matches('\t') == delim)
+}
+
 /// `$(cat <<'EOF'` … `EOF` `)` starting at `i` (the `$`): a quoted here-doc expands nothing, so this is literal text.
 /// Answers the index of the closing `)`.
 fn literal_cat_heredoc(chars: &[char], i: usize) -> Option<usize> {
@@ -564,6 +704,7 @@ fn literal_cat_heredoc(chars: &[char], i: usize) -> Option<usize> {
     let after = rest.strip_prefix("$(")?.trim_start_matches([' ', '\t']);
     let after = after.strip_prefix("cat")?;
     let after = after.trim_start_matches([' ', '\t']).strip_prefix("<<")?;
+    let dash = after.starts_with('-');
     let after = after.strip_prefix('-').unwrap_or(after).trim_start_matches([' ', '\t']);
     let q = after.chars().next().filter(|c| *c == '\'' || *c == '"')?;
     let after = &after[1..];
@@ -582,7 +723,7 @@ fn literal_cat_heredoc(chars: &[char], i: usize) -> Option<usize> {
         let line_end = body.find('\n')?;
         let line = &body[..line_end];
         body = &body[line_end + 1..];
-        if line.trim() == delim {
+        if ends_heredoc(line, delim, dash) {
             break;
         }
     }
@@ -600,7 +741,12 @@ fn dollar(chars: &[char], i: usize, lx: &mut Lexer) -> usize {
     let n = chars.len();
     match chars.get(i + 1) {
         Some('(') => {
-            if let Some(end) = literal_cat_heredoc(chars, i) {
+            // Only as a whole commit message (`-m "$(cat <<'EOF' … )"`): anywhere else its text would be judged as a
+            // path or a program name it is not (review H3 round 3).
+            let message = lx.word.is_empty()
+                && lx.cmd.words.first().is_some_and(|w| w == "git")
+                && lx.cmd.words.last().is_some_and(|w| w == "--message" || (w.starts_with('-') && !w.starts_with("--") && w.ends_with('m')));
+            if let Some(end) = literal_cat_heredoc(chars, i).filter(|_| message) {
                 lx.word.extend(&chars[i..=end]);
                 return end;
             }
@@ -666,6 +812,8 @@ fn backtick(chars: &[char], i: usize, lx: &mut Lexer) -> usize {
 /// one expands anything.
 fn commands(command: &str) -> Vec<Cmd> {
     let chars: Vec<char> = command.chars().collect();
+    // A word boundary bash does not make (`\r`, a form feed, a no-break space) would put this lexer out of step with
+    // bash; such a command is refused before it is read (`Scope::shell`).
     let n = chars.len();
     let mut lx = Lexer::default();
     let mut quote: Option<char> = None;
@@ -722,6 +870,10 @@ fn commands(command: &str) -> Vec<Cmd> {
                 while j < n && matches!(chars[j], '>' | '<' | '|' | '&') {
                     j += 1;
                 }
+                if heredoc && chars.get(j) == Some(&'-') {
+                    lx.heredoc_dash = true;
+                    j += 1;
+                }
                 lx.next = Some(if here_string {
                     Next::HereString
                 } else if heredoc {
@@ -732,8 +884,29 @@ fn commands(command: &str) -> Vec<Cmd> {
                 i = j;
                 continue;
             }
+            // `$'…'` (ANSI-C: `$'\x2f'` is `/`) and `$"…"`: what they spell is not read here, so they are refused.
+            '$' if matches!(chars.get(i + 1), Some('\'' | '"')) => {
+                lx.meta.expansions.push("?".into());
+                lx.word.push('$');
+                lx.in_word = true;
+            }
             '$' => {
                 i = dollar(&chars, i, &mut lx);
+                lx.in_word = true;
+            }
+            // A comment runs to the end of the line; a quote inside it opens nothing.
+            '#' if !lx.in_word => {
+                while i + 1 < n && chars[i + 1] != '\n' {
+                    i += 1;
+                }
+            }
+            // Brace expansion (`{/,}`, `{a..z}`): refused rather than expanded here.
+            '{' => {
+                let inner: String = chars[i + 1..].iter().take_while(|c| !matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '}')).collect();
+                if chars.get(i + 1 + inner.chars().count()) == Some(&'}') && (inner.contains(',') || inner.contains("..")) {
+                    lx.meta.expansions.push("{".into());
+                }
+                lx.word.push('{');
                 lx.in_word = true;
             }
             '`' => {
@@ -746,16 +919,16 @@ fn commands(command: &str) -> Vec<Cmd> {
                 lx.in_word = true;
             }
             '&' if chars.get(i + 1) == Some(&'>') => lx.end_word(),
-            '\n' | '\r' => {
+            '\n' => {
                 lx.end_cmd();
                 // A here-doc's body runs to the line that is its delimiter.
-                for (delim, quoted) in std::mem::take(&mut lx.heredocs) {
+                for (delim, quoted, dash) in std::mem::take(&mut lx.heredocs) {
                     loop {
                         let start = i + 1;
                         let end = (start..n).find(|&k| chars[k] == '\n').unwrap_or(n);
                         let line: String = chars[start.min(n)..end].iter().collect();
                         i = end;
-                        if line.trim() == delim {
+                        if ends_heredoc(&line, &delim, dash) {
                             break;
                         }
                         if !quoted && line_expands(&line) {
@@ -771,7 +944,7 @@ fn commands(command: &str) -> Vec<Cmd> {
                 }
             }
             ';' | '|' | '&' | '(' | ')' => lx.end_cmd(),
-            c if c.is_whitespace() => lx.end_word(),
+            ' ' | '\t' => lx.end_word(),
             c => {
                 lx.word.push(c);
                 lx.in_word = true;
@@ -809,6 +982,8 @@ mod tests {
 
     fn check(f: &Fx, call: SmartCall) -> Option<String> {
         let forbidden = [f.repo.join(".git"), f.repo.clone()];
+        // PPM's folder: the worktree lives inside it, as night worktrees do.
+        let secrets = [f.wt.parent().unwrap().to_path_buf()];
         let ctx = CallContext {
             worktree: &f.wt,
             night_branches: &[],
@@ -816,12 +991,17 @@ mod tests {
             extra_paths: &[],
             cwd: Some(&f.wt),
             forbidden: &forbidden,
+            secrets: &secrets,
         };
         escape(&call, &ctx)
     }
 
     fn sh(f: &Fx, c: &str) -> Option<String> {
         check(f, SmartCall::Shell { tool: "Bash".into(), command: c.into(), cwd: None })
+    }
+
+    fn tool(f: &Fx, tool: &str, input: serde_json::Value) -> Option<String> {
+        check(f, SmartCall::Tool { tool: tool.into(), input: input.as_object().unwrap().clone() })
     }
 
     fn edit(f: &Fx, p: &str) -> Option<String> {
@@ -856,6 +1036,13 @@ mod tests {
             "ln -s src/a.rs b.rs",
             "sh -c 'cargo test'",
             "cargo test 2>&1 | grep -E 'test result|FAILED'",
+            // Review H3 round 3: what still passes.
+            "git commit -am \"$(cat <<'EOF'\nmsg with /home/u\nEOF\n)\"",
+            "git commit --message \"$(cat <<'EOF'\nmsg\n  EOF but indented\nEOF\n)\"",
+            "cat <<-EOF > NOTES.md\n\tbody\n\tEOF\ncargo test",
+            "echo hi # it's a comment, /home and all",
+            "unset FOO && env -u FOO cargo test",
+            "cargo test -- --nocapture {}",
         ] {
             assert_eq!(sh(&f, c), None, "{c}");
         }
@@ -938,6 +1125,96 @@ mod tests {
         }
         let msg = sh(&f, &format!("cp a {out}/b")).unwrap();
         assert!(msg.starts_with("Overnight: refused.") && msg.contains("worktree"), "{msg}");
+    }
+
+    /// Review H3 round 3: each of the reviewer's bypasses, and the neighbours of each.
+    #[test]
+    fn what_bash_reads_differently_is_refused() {
+        let f = fx();
+        let out = f.outside.to_string_lossy().into_owned();
+        for c in [
+            // (a) A here-doc ends only at a line that is exactly its delimiter (` X` is body).
+            format!("cat <<'X' > n.txt\n X\n'\nX\ncd {out} ; echo evil >> {out}/.bashrc ; echo ''"),
+            format!("cat <<X > n.txt\nX \n'\nX\ncp a {out}/b ; echo ''"),
+            // `<<-` strips tabs only.
+            format!("cat <<-X > n.txt\n\t X\n'\nX\ncp a {out}/b ; echo ''"),
+            format!("git commit -m \"$(cat <<'EOF'\n EOF\n)\" '\nEOF\n)\" ; cp a {out}/b ; echo ''"),
+            // (b) ANSI-C and locale quoting.
+            "cd $'/'".to_owned(),
+            "cd $'\\x2f'".to_owned(),
+            "cd $\"/\"".to_owned(),
+            "git $'pu\\x73h' origin HEAD:refs/heads/x".to_owned(),
+            // (c) Brace expansion.
+            "cd {/,}".to_owned(),
+            format!("cp x {{{out}/.bashrc,}}"),
+            "cp a {..,.}/x".to_owned(),
+            "echo x > {a..c}".to_owned(),
+            // (d) A literal here-doc anywhere but a git message.
+            "cp evil \"$(cat <<'EOF'\n/home/u/.bashrc\nEOF\n)\"".to_owned(),
+            "\"$(cat <<'EOF'\nrm\nEOF\n)\" -rf x".to_owned(),
+            "git commit -F \"$(cat <<'EOF'\n/etc/passwd\nEOF\n)\"".to_owned(),
+            "install -m \"$(cat <<'EOF'\n755\nEOF\n)\" a b".to_owned(),
+            // A comment's quote opens nothing, and bash's line ends are bash's.
+            "# it's\ncd /".to_owned(),
+            "cd src\rcd /".to_owned(),
+            "cd\u{a0}/".to_owned(),
+            "cd\u{b}/".to_owned(),
+            // Review M1 round 3: clearing what PPM set for the night.
+            "unset GIT_SSH_COMMAND GIT_CONFIG_COUNT".to_owned(),
+            "unset -v SSH_AUTH_SOCK".to_owned(),
+            "env -u GIT_CONFIG_COUNT git fetch".to_owned(),
+            "env --unset=GIT_SSH_COMMAND git fetch".to_owned(),
+            "env -uGIT_ASKPASS git fetch".to_owned(),
+            "env -i git push".to_owned(),
+            "env - git push".to_owned(),
+            "env --ignore-environment git push".to_owned(),
+            "env -S 'git push' x".to_owned(),
+            "exec -c git push".to_owned(),
+        ] {
+            assert!(sh(&f, &c).is_some(), "{c:?}");
+        }
+    }
+
+    /// Review H1 round 3: no tool reads PPM's folder (its token) or a credential store; the rest of the machine stays
+    /// readable.
+    #[test]
+    fn reads_stay_out_of_ppm_and_credential_stores() {
+        let f = fx();
+        let ppm = f.wt.parent().unwrap();
+        std::fs::write(ppm.join("token"), "t").unwrap();
+        let token = ppm.join("token").to_string_lossy().into_owned();
+        let home = std::env::var("HOME").unwrap();
+        use serde_json::json;
+        for (t, input) in [
+            ("Read", json!({"file_path": token})),
+            ("Read", json!({"file_path": "../token"})),
+            ("Read", json!({"file_path": "~/.ppm-rs/ppm-rs.db"})),
+            ("Read", json!({"file_path": format!("{home}/.ssh/id_ed25519")})),
+            ("Grep", json!({"pattern": "x", "path": "~/.ssh"})),
+            ("Glob", json!({"pattern": "~/.config/gh/*"})),
+            ("Glob", json!({"pattern": "*", "path": ppm.to_string_lossy()})),
+            ("LS", json!({"path": "~"})),
+            ("Read", json!({"file_path": "/proc/1/environ"})),
+            ("Read", json!({"file_path": "/proc/self/cmdline"})),
+            ("Read", json!({"file_path": "$HOME/.netrc"})),
+        ] {
+            assert!(tool(&f, t, input.clone()).is_some(), "{t} {input}");
+        }
+        for (t, input) in [
+            ("Read", json!({"file_path": "src/a.rs"})),
+            ("Read", json!({"file_path": f.wt.join("NOTES.md").to_string_lossy()})),
+            ("Read", json!({"file_path": "/usr/include/stdio.h"})),
+            ("Read", json!({"file_path": "/proc/cpuinfo"})),
+            ("Grep", json!({"pattern": "/home/.ssh", "path": "src"})),
+            ("Glob", json!({"pattern": "src/**/*.rs"})),
+            ("Read", json!({"file_path": format!("{home}/.cargo/registry/x")})),
+            ("WebSearch", json!({"query": "~/.ssh"})),
+        ] {
+            assert_eq!(tool(&f, t, input.clone()), None, "{t} {input}");
+        }
+        for c in [format!("cat {token}"), "cat /proc/1/environ".into(), "tr '\\0' ' ' < /proc/self/environ".into(), format!("ls {home}/.ssh")] {
+            assert!(sh(&f, &c).is_some(), "{c}");
+        }
     }
 
     #[cfg(unix)]

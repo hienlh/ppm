@@ -107,6 +107,9 @@ pub(crate) struct CallContext<'a> {
     pub cwd: Option<&'a Path>,
     /// The repository's common git dir and main checkout: never reached at *Off* and *Manager decides*.
     pub forbidden: &'a [PathBuf],
+    /// PPM's own folder: its token, database and every chat's MCP config. Never read or reached below *No limits*
+    /// (review H1 round 3), beside the credential stores `scope` names under the home folder.
+    pub secrets: &'a [PathBuf],
 }
 
 static LOCAL_HOST: LazyLock<Regex> = LazyLock::new(|| {
@@ -493,7 +496,7 @@ mod tests {
         let night = vec!["overnight/1215/fix".to_owned()];
         let extra = vec!["seed-prod".to_owned()];
         let paths = vec!["infra".to_owned(), ".env*".to_owned()];
-        let ctx = CallContext { worktree: wt, night_branches: &night, extra_commands: &extra, extra_paths: &paths, cwd: None, forbidden: &[] };
+        let ctx = CallContext { worktree: wt, night_branches: &night, extra_commands: &extra, extra_paths: &paths, cwd: None, forbidden: &[], secrets: &[] };
         let call = SmartCall::Shell { tool: "Bash".into(), command: command.into(), cwd: Some(wt.to_string_lossy().into()) };
         classify(&call, &ctx).into_iter().map(|h| h.category).collect()
     }
@@ -570,7 +573,7 @@ mod tests {
     fn edits_to_listed_paths_and_ppm_tools() {
         let wt = Path::new("/w/nesku-night/fix");
         let paths = vec!["infra".to_owned(), ".env*".to_owned()];
-        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &paths, cwd: None, forbidden: &[] };
+        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &paths, cwd: None, forbidden: &[], secrets: &[] };
         let edit = |p: &str| SmartCall::Edit { tool: "Write".into(), paths: vec![p.into()] };
         assert_eq!(classify(&edit("/w/nesku-night/fix/infra/a.tf"), &ctx)[0].category, Category::Custom);
         assert_eq!(classify(&edit("/w/nesku-night/fix/.env.local"), &ctx)[0].category, Category::Custom);

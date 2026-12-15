@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn levels() {
         let wt = Path::new("/w/x");
-        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[] };
+        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[], secrets: &[] };
         let all = Category::ALL.to_vec();
         let push = shell("git push origin HEAD");
         assert!(matches!(decide(Autonomy::Off, &all, &push, &ctx), Verdict::Defer { .. }));
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn mcp_tools_that_hand_work_elsewhere_are_refused_below_no_limits() {
-        let ctx = CallContext { worktree: Path::new("/w/x"), night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[] };
+        let ctx = CallContext { worktree: Path::new("/w/x"), night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[], secrets: &[] };
         let all = Category::ALL.to_vec();
         let mcp = |t: &str| crate::smart_approval::smart_call::claude_smart_call(t, &serde_json::json!({"x": 1}), None);
         for tool in [
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn built_in_tools_outside_the_worktree_s_reach_are_refused_below_no_limits() {
-        let ctx = CallContext { worktree: Path::new("/w/x"), night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[] };
+        let ctx = CallContext { worktree: Path::new("/w/x"), night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[], secrets: &[] };
         let all = Category::ALL.to_vec();
         let call = |t: &str, input: serde_json::Value| crate::smart_approval::smart_call::claude_smart_call(t, &input, None);
         for (tool, input) in [
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn the_message_tells_the_agent_to_carry_on() {
         let wt = Path::new("/w/x");
-        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[] };
+        let ctx = CallContext { worktree: wt, night_branches: &[], extra_commands: &[], extra_paths: &[], cwd: None, forbidden: &[], secrets: &[] };
         let Verdict::Defer { message, .. } = decide(Autonomy::Off, &Category::ALL, &shell("bun run db:migrate"), &ctx) else {
             panic!()
         };
