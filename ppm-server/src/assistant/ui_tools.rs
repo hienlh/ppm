@@ -134,8 +134,8 @@ async fn focus_tab(session: &str, args: &Value) -> Value {
 async fn open_waiting(s: &Server, session: &str, args: &Value) -> Value {
     let kind = match args.get("kind") {
         None | Some(Value::Null) => Value::Null,
-        Some(Value::String(k)) if ["decisions", "reports", "approvals", "rules", "tasks"].contains(&k.as_str()) => json!(k),
-        _ => return error_result("kind must be decisions, reports, approvals, rules or tasks."),
+        Some(Value::String(k)) if ["decisions", "reports", "approvals", "questions", "rules", "tasks"].contains(&k.as_str()) => json!(k),
+        _ => return error_result("kind must be decisions, reports, approvals, questions, rules or tasks."),
     };
     let project = if args["project"].is_null() { Value::Null } else {
         let list = match registered(s).await { Ok(list) => list, Err(error) => return error };

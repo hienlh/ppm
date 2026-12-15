@@ -1,3 +1,4 @@
+import { ReportActions } from "./report-actions";
 /**
  * Cards that only tell the user something: a manager's done or failed report (or a failure PPM
  * saw itself, which carries no manager's provenance line), and the Assistant pausing its own
@@ -16,28 +17,18 @@ import { CardTaskChanges } from "./card-task-items";
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
 
 export function OutcomeCard({ card, onCard }: Props) {
-  const { busy, error, run } = useCardAction(onCard);
   const windowCard = useCardWindow();
   const failed = card.kind === "failed";
   return (
     <CardShell
       card={card}
       look={failed ? { label: "Failed", Icon: XCircle, tone: "fail" } : { label: "Done", Icon: CircleCheckIcon, tone: "ok" }}
-      error={error}
       actions={!windowCard && (
         <CardButton title="Open manager chat" onClick={() => openCardManagerChat(card)} disabled={!card.sessionId}>
           <ExternalLink className="size-3.5" />Open chat
         </CardButton>
       )}
-      secondary={(
-        <CardButton variant="ghost" secondary disabled={busy} onClick={() => void run(async () => {
-          const result = await dismissAssistantCard(card.id);
-          windowCard?.onReportDismissed?.(result.card);
-          return result;
-        })}>
-          <X className="size-3.5" />Dismiss
-        </CardButton>
-      )}
+      secondary={<ReportActions card={card} onCard={onCard} />}
     >
       <h4 className="text-[15px] font-semibold leading-snug text-text-primary" data-card-title="">{card.title}</h4>
       {/* A report only tells: long text folds even while the card is open. */}

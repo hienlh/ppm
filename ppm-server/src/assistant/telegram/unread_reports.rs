@@ -27,7 +27,7 @@ pub fn draw(backend: &dyn Backend, project: Option<&str>, page: usize, mint: imp
         let title = card["title"].as_str().unwrap_or("Report");
         let title: String = title.chars().take(150).collect();
         html.push_str(&format!("\n\n<b>{}</b>\n{}", escape_html(&title), escape_html(card["projectName"].as_str().unwrap_or("PPM"))));
-        let mut row = vec![json!({"text":format!("Dismiss {}", title.chars().take(30).collect::<String>()), "callback_data":mint(Action::Report { project: project.map(str::to_owned), page, dismiss: Some(id.to_owned()) })})];
+        let mut row = vec![json!({"text":format!("OK (read) {}", title.chars().take(30).collect::<String>()), "callback_data":mint(Action::Report { project: project.map(str::to_owned), page, dismiss: Some(id.to_owned()) })})];
         if let Some(url) = base.as_deref().and_then(|b| link(b, card["projectName"].as_str(), Some(id))) { row.push(json!({"text":"Open in PPM","url":url})); }
         buttons.push(row);
     }

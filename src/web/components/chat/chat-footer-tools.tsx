@@ -48,6 +48,7 @@ import { FooterPopover, FooterPopoverHeader } from "./footer-popover";
 import { FOOTER_CLUSTER, FOOTER_GHOST } from "./footer-chip";
 import { UsageWindow } from "./usage-meters";
 import { AntigravityUsagePanel } from "./antigravity-usage-panel";
+import { isAssistantProject } from "../../../shared/assistant-project";
 import { ContextMeterFace, ContextMeterPanel } from "./context-meter";
 
 type Panel = "history" | "more" | "config" | "team" | "usage" | "context" | null;
@@ -199,7 +200,7 @@ export function ChatFooterTools({
   return (
     <>
       <div ref={clusterRef} className={FOOTER_CLUSTER} data-footer-cluster="">
-        {isClaude && sessionId && (freshContextPct ?? contextPct) != null && (
+        {!isAssistantProject(projectName) && isClaude && sessionId && (freshContextPct ?? contextPct) != null && (
           <>
             <button
               type="button"
@@ -340,11 +341,11 @@ export function ChatFooterTools({
         )}
       </FooterPopover>
 
-      <FooterPopover open={panel === "context"} onClose={close} align="right" label="Context" anchorRef={clusterRef} className="w-[min(100%,360px)]">
+      <FooterPopover open={!isAssistantProject(projectName) && panel === "context"} onClose={close} align="right" label="Context" anchorRef={clusterRef} className="w-[min(100%,360px)]">
         <ContextMeterPanel
           projectName={projectName}
           sessionId={sessionId}
-          open={panel === "context"}
+          open={!isAssistantProject(projectName) && panel === "context"}
           lastPct={contextPct ?? null}
           onFresh={setFreshContextPct}
           onCompact={onCompact ? () => { close(); onCompact(); } : undefined}

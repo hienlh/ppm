@@ -1,8 +1,8 @@
 import type { AssistantCard } from "../../../../shared/assistant-cards";
-import { isReportCard, isWaitingCard, orderWaitingCards } from "@/stores/assistant-open-cards-store";
+import { isReportCard, isWaitingCard } from "@/stores/assistant-open-cards-store";
 
 export const WAITING_FILTERS = {
-  decisions: "Needs decision", reports: "Unread reports", approvals: "Tool approvals",
+  decisions: "Needs decision", reports: "Unread reports", approvals: "Tool approvals", questions: "Chat questions",
   rules: "Rules changes", tasks: "Tasks waiting on you",
 } as const;
 export type WaitingKind = keyof typeof WAITING_FILTERS;
@@ -15,14 +15,15 @@ export function matchesWaitingKind(card: AssistantCard, kind: WaitingKind | null
   switch (kind) {
     case "decisions": return !isReportCard(card);
     case "reports": return isReportCard(card);
-    case "approvals": return card.kind === "approval" || card.kind === "question";
+    case "approvals": return card.kind === "approval";
+    case "questions": return card.kind === "question";
     case "rules": return card.kind === "rules_change";
     case "tasks": return !isReportCard(card) && Boolean(card.payload.aboutTask || card.payload.tasks?.length);
     default: return true;
   }
 }
 export function waitingView(cards: readonly AssistantCard[], project: string | null, kind: WaitingKind | null) {
-  return orderWaitingCards(cards.filter(c => isWaitingCard(c) && (project === null || c.projectName === project) && matchesWaitingKind(c, kind)));
+  return cards.filter(c => isWaitingCard(c) && (project === null || c.projectName === project) && matchesWaitingKind(c, kind)).sort((a, b) => Number(b.kind === "urgent") - Number(a.kind === "urgent") || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
 export function waitingLink(path: string, search: string): WaitingTarget | null {
   if (!/^\/waiting\/?$/.test(path)) return null;
