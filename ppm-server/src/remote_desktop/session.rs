@@ -339,6 +339,14 @@ impl RemoteDesktopSession {
                     }
                 }
             }
+            // `captureInputForPlatform`: avfoundation captures one screen at a time, chosen by its index.
+            #[cfg(target_os = "macos")]
+            "darwin" => Ok((
+                CaptureInput::AvFoundation {
+                    screen: super::quality::avfoundation_screen_name(display.map_or(0, |d| d.capture_index)),
+                },
+                Vec::new(),
+            )),
             _ => Err("screen capture is not supported on this platform".into()),
         }
     }

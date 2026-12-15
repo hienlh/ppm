@@ -243,10 +243,16 @@ pub enum CaptureInput {
         rect: Option<CaptureRect>,
     },
     #[cfg(target_os = "macos")]
-    #[allow(dead_code)] // TS remote-desktop-capture-input.ts; pending macOS capture wiring in session.rs.
     AvFoundation {
         screen: String,
     },
+}
+
+/// avfoundation's screen device by name (`avfoundationScreenName`), never by index: the device list reorders at
+/// runtime when a Continuity Camera joins. N is the display's `CGGetActiveDisplayList` position.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn avfoundation_screen_name(capture_index: usize) -> String {
+    format!("Capture screen {capture_index}")
 }
 
 pub fn x11_grab_source(display: &str, rect: Option<&CaptureRect>) -> String {
@@ -483,6 +489,12 @@ pub fn explain_capture_failure(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avfoundation_screen_is_addressed_by_name() {
+        assert_eq!(avfoundation_screen_name(0), "Capture screen 0");
+        assert_eq!(avfoundation_screen_name(2), "Capture screen 2");
+    }
 
     #[test]
     fn congestion_state_requires_sustained_250ms_above_512kib() {
