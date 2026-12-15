@@ -3,11 +3,23 @@ import { installDom, installGlobal, mount, uninstallDom } from "./helpers/react-
 installDom();
 const { act } = await import("react");
 const { ReportActions } = await import("../../src/web/components/assistant/cards/report-actions");
+const { OutcomeCard } = await import("../../src/web/components/assistant/cards/outcome-card");
+const { CardWindowContext } = await import("../../src/web/components/assistant/cards/card-window-context");
 const { historicalCards } = await import("../../src/web/components/assistant/use-assistant-stream-timeline");
 const { waitingAge, waitingAppearance } = await import("../../src/web/components/assistant/waiting/waiting-item-meta");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
 afterAll(uninstallDom);
 const report = { id: "report-v3", kind: "done", status: "open", title: "Preview", body: "", payload: {}, projectName: "alpha", sessionId: "manager", createdAt: Date.now(), updatedAt: 1, answer: null } as Card;
+
+test("window report keeps its kind header and exhausted Assistant wake notice", async () => {
+  const view = await mount(<CardWindowContext.Provider value={{ reply: null }}><OutcomeCard card={{ ...report, wakeStatus: "exhausted" }} onCard={() => {}} /></CardWindowContext.Provider>);
+  try {
+    expect(view.container.textContent).toContain("Done");
+    expect(view.container.textContent).toContain("alpha");
+    expect(view.container.textContent).toContain("The Assistant could not receive this report after three attempts.");
+    expect(view.container.textContent).toContain("OK (read)");
+  } finally { await view.unmount(); }
+});
 
 test("Miu keeps history without embedding any open waiting card", () => {
   const cards = [report, { ...report, id: "decision", kind: "needs_decision" }, { ...report, id: "history", status: "answered" }] as Card[];
