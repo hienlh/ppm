@@ -131,6 +131,7 @@ async fn remove(State(s): State<Server>, Path(name): Path<String>) -> Result<axu
         };
         tx.execute("DELETE FROM jira_config WHERE project_id=?1", [pid])?;
         tx.execute("DELETE FROM projects WHERE name=?1", [&found])?;
+        crate::learn::forget_project(&tx, &found)?;
         tx.commit()?;
         drop_avatar(c, &home, image.as_deref());
         Ok((ok(json!({"removed":name})), watcher_ids))

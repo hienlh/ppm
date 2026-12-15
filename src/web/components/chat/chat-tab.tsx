@@ -48,6 +48,7 @@ import { useManagerTasksSummary } from "@/components/ppm-tasks/chip/use-manager-
 import { SessionSchedulesChip } from "./session-schedules-chip";
 import { CONTINUE_AFTER_STOP, TurnStopBar } from "./turn-stop-bar";
 import { RunOutcomeLine } from "./run-outcome-line";
+import { stopCoversRun } from "../../../shared/run-outcome";
 import { openSettings } from "@/components/settings/open-settings";
 import { isSessionMissingStop } from "../../../shared/turn-stop";
 import { SessionChangesContext, useSessionChangesValue } from "./session-changes-context";
@@ -1708,7 +1709,9 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
       />
 
       {/* How the last turn went, when the scorecard graded it rough or failed (ppm/154) */}
-      {!assistant && <RunOutcomeLine outcome={phase === "idle" ? runOutcome : null} />}
+      {!assistant && (
+        <RunOutcomeLine outcome={phase === "idle" && !stopCoversRun(turnStop, runOutcome) ? runOutcome : null} />
+      )}
       <NextStepBox box={shownNextStep} onReply={sendNextStepReply} />
 
       {/* MCP servers this session cannot use until someone signs in (a project-scoped flow) */}
