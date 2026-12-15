@@ -241,12 +241,13 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     let grade = grade(o, false, verdict.as_deref());
     let t = &o.tally;
     let in_force = super::effects::in_force_json(db, session, project, &t.memory_refs, &t.skill_refs)?;
-    // Claude reports the chat's running totals (`total_cost_usd`, and the usage summed over its life, kept across a
-    // restart), not the turn's own: the row keeps the turn's part and the totals it was taken from.
+    // Claude reports the chat's running cost (`total_cost_usd`, kept across a restart), not the turn's own: the row keeps
+    // the turn's part and the total it was taken from. The tokens on `done.usage` are already the turn's own part
+    // (`turn_usage::record` reads them against the turns before it), so they are kept as they are, with no total.
     // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
     let (cost, tokens_in, tokens_out, totals) = if provider == "claude" {
-        let (c, i, out) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, t.tokens_in, t.tokens_out))?;
-        (c, i, out, (t.cost_usd, t.tokens_in, t.tokens_out))
+        let (c, _, _) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, None, None))?;
+        (c, t.tokens_in, t.tokens_out, (t.cost_usd, None::<i64>, None::<i64>))
     } else {
         (t.cost_usd, t.tokens_in, t.tokens_out, (None, None, None))
     };
@@ -555,7 +556,7 @@ mod tests {
     /// stamped one second after the turn started), then the scorecard row from `done`'s running totals.
     fn claude_turn(db: &Connection, session: &str, at_s: i64, total: f64, models: &[(&str, f64, i64)], cold: Option<&str>) -> Value {
         let usage: serde_json::Map<String, Value> =
-            models.iter().map(|(m, c, i)| (m.to_string(), json!({"costUSD": c, "inputTokens": i, "outputTokens": 1}))).collect();
+            models.iter().map(|(m, c, i)| (format!("claude-{m}"), json!({"costUSD": c, "inputTokens": i, "outputTokens": 1}))).collect();
         let row = crate::basic::turn_usage::record(db, session, &json!({ "modelUsage": usage }), cold, Default::default()).unwrap().unwrap();
         db.execute("UPDATE turn_usage SET recorded_at=datetime(?1,'unixepoch') WHERE id=last_insert_rowid()", [at_s + 1]).unwrap();
         let mut t = Tally::new(at_s * 1000, "ws");
