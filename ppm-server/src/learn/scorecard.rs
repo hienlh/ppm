@@ -241,12 +241,13 @@ pub(crate) fn insert(db: &Connection, session: &str, project: &str, provider: &s
     let grade = grade(o, false, verdict.as_deref());
     let t = &o.tally;
     let in_force = super::effects::in_force_json(db, session, project, &t.memory_refs, &t.skill_refs)?;
-    // Claude reports the chat's running totals (`total_cost_usd`, and the usage summed over its life, kept across a
-    // restart), not the turn's own: the row keeps the turn's part and the totals it was taken from.
+    // Claude reports the chat's running cost (`total_cost_usd`, kept across a restart), not the turn's own: the row keeps
+    // the turn's part and the total it was taken from. The tokens on `done.usage` are already the turn's own part
+    // (`turn_usage::record` reads them against the turns before it), so they are kept as they are, with no total.
     // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
     let (cost, tokens_in, tokens_out, totals) = if provider == "claude" {
-        let (c, i, out) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, t.tokens_in, t.tokens_out))?;
-        (c, i, out, (t.cost_usd, t.tokens_in, t.tokens_out))
+        let (c, _, _) = claude_part(db, session, t.started_at, o.ended_at, (t.cost_usd, None, None))?;
+        (c, t.tokens_in, t.tokens_out, (t.cost_usd, None, None))
     } else {
         (t.cost_usd, t.tokens_in, t.tokens_out, (None, None, None))
     };
