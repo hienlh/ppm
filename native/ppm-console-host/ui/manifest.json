@@ -1,12 +1,12 @@
 {
   "name": "ppm-console-ui",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "minProtocol": 1,
   "files": [
     {
       "path": "index.html",
       "size": 1116,
-      "sha256": "763735398fbedf1bde1d75a029312b3e3a78f925757474762127189b8578a912"
+      "sha256": "884a18a300bf83049f8a569872255be856ce303061c41aedf4f157f8492a3965"
     },
     {
       "path": "viewer-6IgcOCM7.woff2",
@@ -14,9 +14,9 @@
       "sha256": "8fa40e5d248247735eb97a0bd593b8852440430600d6ba01364c31fe0abc1fe1"
     },
     {
-      "path": "viewer-B7LMrjsg.css",
-      "size": 70574,
-      "sha256": "a151a24c003ed6576bce3306ea2fcb7348b94fdbe12d93417150250fcc2d1422"
+      "path": "viewer-BAEfoWKn.js",
+      "size": 556317,
+      "sha256": "e57254b4581c9f28ba98a0be1ed5d35635fbfc8577b53f58ddad83a35f04afac"
     },
     {
       "path": "viewer-BEAKL7Jp.woff2",
@@ -34,9 +34,9 @@
       "sha256": "824f485b5d26e2f2da3c2b236132ece1bc8e4e43373452950bb0e40548b4313f"
     },
     {
-      "path": "viewer-DXh887GN.js",
-      "size": 527460,
-      "sha256": "525689352d131aa8d82c59f97c99ee72a93ba462e8a40aba7a5db418372d14f3"
+      "path": "viewer-DISK1l6A.css",
+      "size": 71775,
+      "sha256": "cdb5c089f351b7bf41115a2833bd43ff4ba6a3548f28dcfcb4c02683b83c83c2"
     },
     {
       "path": "viewer-DjL33-gN.woff2",
