@@ -50,6 +50,7 @@ import type { EffortStatus } from "../../../shared/effort-status";
 import { acceptsSuggestionKey, typingDismissesSuggestion, type ChatSuggestion } from "@/lib/next-message-suggestion";
 import { pressesFirstReply } from "@/lib/next-step";
 import { COMPOSER_DESKTOP_TEXT_BOX, ComposerSuggestionGhost } from "./composer-suggestion-ghost";
+import { micRecordsVoiceMessage } from "@/lib/speech-to-text-mode";
 
 /**
  * Base64 payload for an image file, or undefined when it cannot be read.
@@ -420,7 +421,7 @@ export const MessageInput = memo(function MessageInput({
   // the browser has a recogniser, the mic dictates into the box even while voice messages are on;
   // with "PPM on this computer" (or a browser with no recogniser) it records a voice message.
   // Before ppm/156 a voice message always took the mic and the browser's recogniser was out of reach.
-  const voiceMsgOn = voiceMsg.enabled && (voiceEngine === "whisper" || !browserVoice.supported);
+  const voiceMsgOn = micRecordsVoiceMessage({ voiceMessagesOn: voiceMsg.enabled, engine: voiceEngine, browserRecognizer: browserVoice.supported });
   // Known before the first Send or mic tap, which is when audio for an Auto-listen reply is unlocked;
   // and reply events heard from now on, so a new chat's first reply can start before any Listen exists.
   useEffect(() => { void voiceEngineInstalled(); ensureVoiceReplyListening(); }, []);
