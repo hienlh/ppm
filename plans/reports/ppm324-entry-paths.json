@@ -1,0 +1,81 @@
+{
+  "manifest": {
+    "revision": "fe0377392+ppm324-working",
+    "exeSha256": "635806cfb5bedd32147ca3a6f1d008d13c1e871d0a0e697ee24de1a0d501e80f",
+    "webSha256": "4b72be112d23d2c7447bc54ef51b179cb1326d8b42227186c8432389c641988f",
+    "startedAt": "2026-12-15T12:18:52.950Z",
+    "memoryFloorGb": 10
+  },
+  "results": [
+    {
+      "kind": "project-first-null-baseline",
+      "provider": "claude",
+      "surface": "session-mcp-to-layer-api",
+      "action": "approve",
+      "result": "PASS"
+    },
+    {
+      "kind": "project-first-null-baseline",
+      "provider": "claude",
+      "surface": "session-mcp-to-layer-api",
+      "action": "revert",
+      "result": "PASS"
+    },
+    {
+      "kind": "create-session-starting",
+      "provider": "claude",
+      "surface": "session-mcp-to-layer-api",
+      "action": "approve",
+      "result": "PASS"
+    },
+    {
+      "kind": "create-session-starting",
+      "provider": "claude",
+      "surface": "session-mcp-to-layer-api",
+      "action": "revert",
+      "result": "PASS"
+    },
+    {
+      "kind": "create-session-starting",
+      "provider": "codex",
+      "surface": "session-mcp-to-layer-api",
+      "action": "approve",
+      "result": "PASS"
+    },
+    {
+      "kind": "create-session-starting",
+      "provider": "codex",
+      "surface": "session-mcp-to-layer-api",
+      "action": "revert",
+      "result": "PASS"
+    },
+    {
+      "kind": "standing-project",
+      "provider": "claude",
+      "surface": "direct-user-to-card",
+      "action": "approve",
+      "result": "PASS"
+    },
+    {
+      "kind": "standing-project",
+      "provider": "claude",
+      "surface": "direct-user-to-card",
+      "action": "revert",
+      "result": "PASS"
+    },
+    {
+      "kind": "standing-agent-own",
+      "provider": "claude",
+      "surface": "direct-user-to-card",
+      "action": "approve",
+      "result": "PASS"
+    },
+    {
+      "kind": "standing-agent-own",
+      "provider": "claude",
+      "surface": "direct-user-to-card",
+      "action": "revert",
+      "result": "PASS"
+    }
+  ]
+}
