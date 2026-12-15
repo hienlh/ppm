@@ -955,6 +955,13 @@ pub fn filter_running_heavy_processes(procs: Vec<ProcLine>, own_pid: u32) -> Vec
         .collect()
 }
 
+/// Milliseconds on the monotonic clock since the first call: orders scans, which the wall clock (set by NTP, a
+/// person, a VM resume) cannot be trusted to do.
+fn monotonic_ms() -> i64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    i64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
 /// The commands allowed in the last `LEASE_MS`, whose processes may not show in a scan yet; each counts as one job.
 #[derive(Default)]
 struct LeaseBook {
@@ -962,12 +969,12 @@ struct LeaseBook {
     leases: Vec<i64>,
     /// Jobs the newest scan seen so far saw, to tell when a lease's job has started.
     last_running: usize,
-    /// When that scan began (ms).
+    /// When that scan began (`monotonic_ms`).
     last_scan_at: i64,
 }
 
 impl LeaseBook {
-    /// Takes in a scan of `running` jobs begun at `scanned_at`: expired leases go, and for each job that has started
+    /// Takes in a scan of `running` jobs begun at `scanned_at` (`monotonic_ms`, while `now` is wall-clock time for the lease expiry): expired leases go, and for each job that has started
     /// since the previous scan the oldest lease ends. Scans run outside the gate's lock, so one that began before the
     /// newest one seen says nothing new and is ignored: it must not move `last_running` backwards, or the next scan
     /// would count already-running jobs as new and end leases whose jobs have not started.
@@ -1036,7 +1043,7 @@ impl HeavyCommandGate {
 
             let own_pid = std::process::id();
             let enabled = limits.enabled;
-            let scanned_at = jiff::Timestamp::now().as_millisecond();
+            let scanned_at = monotonic_ms();
             let (free_mb, running) = tokio::task::spawn_blocking(move || {
                 let free_mb = read_system_commit().map(|c| c.free_mb);
                 // With the queue off nobody is counted, so the process list is not read at all.
@@ -1557,6 +1564,13 @@ mod tests {
         book.observe(1_010, 900, 0); // stale scan: ignored
         book.observe(1_020, 1_015, 1); // the newest scan still sees 1 job: nothing new started
         assert_eq!(book.count(), 2);
+    }
+
+    #[test]
+    fn the_scan_clock_never_goes_backwards() {
+        let a = monotonic_ms();
+        let b = monotonic_ms();
+        assert!(b >= a && a >= 0);
     }
 
     #[test]
