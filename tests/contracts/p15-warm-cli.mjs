@@ -606,8 +606,9 @@ const srvGreeting = await both(async (s) => {
   const g = states(srvChats[s.name])[0];
   // `aiApproved` and `suggestion` are left out: this suite's TS (b22b8718) predates them (next-message suggestions are
   // ported from main, `p89-p`). `runOutcome` is ppm-rs only (ppm/154's run scorecard, `docs/deviations.md`): TS has no
-  // scorecard, so its greeting never carries the key.
-  const unrelated = new Set(["serverTime", "aiApproved", "suggestion", "runOutcome"]);
+  // scorecard, so its greeting never carries the key. `nextStep` is ppm-rs only too (ppm/155's next-step box): it is sent
+  // even when null, because the browser keeps its box while a greeting leaves the key out.
+  const unrelated = new Set(["serverTime", "aiApproved", "suggestion", "runOutcome", "nextStep"]);
   return { keys: Object.keys(g).filter((k) => !unrelated.has(k)).sort(), mcpNeedsAuth: g.mcpNeedsAuth ?? null, thinking: g.thinking ?? null };
 });
 writeFileSync("/scratch/warm-release-srv", "");
