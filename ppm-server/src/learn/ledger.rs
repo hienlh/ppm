@@ -48,6 +48,20 @@ pub(crate) fn record(
     Ok(id)
 }
 
+/// The files a skill save of this lesson changed, as its newest `saved` / `restored` row kept them (an empty list for
+/// a row from before PPM kept them).
+pub(crate) fn saved_edits(db: &Connection, item_id: &str) -> rusqlite::Result<Value> {
+    let edits: Option<String> = db
+        .query_row(
+            "SELECT json_extract(after_json,'$.edits') FROM learn_ledger WHERE item_id=?1 AND action IN ('saved','restored')
+             AND json_extract(after_json,'$.edits') IS NOT NULL ORDER BY id DESC LIMIT 1",
+            [item_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(edits.and_then(|e| serde_json::from_str(&e).ok()).unwrap_or_else(|| json!([])))
+}
+
 /// What a lesson is when it leaves force, for a `removed` / `archived` row's `before`.
 pub(crate) fn snapshot(item: &Value) -> Value {
     json!({"lesson": item["lesson"], "ref": item["adoptedRef"], "skill": item["skill"], "patchOld": item["patchOld"]})
@@ -58,7 +72,14 @@ const COLUMNS: &str = "l.id, l.item_id, l.project, l.at, l.by, l.action, l.place
     (SELECT cue FROM learn_items i WHERE i.id=l.item_id)";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+    // A skill save keeps the whole files it changed (`edits`, for Undo); the browser is never sent them.
+    let parse = |s: Option<String>| {
+        let mut v = s.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+        if let Some(o) = v.as_object_mut() {
+            o.remove("edits");
+        }
+        v
+    };
     let id: i64 = r.get(0)?;
     let undone: Option<i64> = r.get(9)?;
     let newest: Option<i64> = r.get(10)?;

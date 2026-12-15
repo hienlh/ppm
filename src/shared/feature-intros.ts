@@ -341,9 +341,11 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     // ppm-rs only (ppm/154 phase D).
     id: "learning-auto-save-2026-12",
     title: "PPM saves sure lessons on its own",
-    body: "Only a new lesson with high confidence, after you corrected a run or a spec check judged it, kept in memo"
-      + "ry, an agent's own rules or a skill's lessons file — never rules other chats read. Each one shows on the "
-      + "day's card and under its chat with Undo. Editing, merging or removing a lesson always asks you.",
+    body: "Only a new lesson with high confidence, after you corrected a run or a spec check judged it. It goes"
+      + " to project memory (every chat of the project reads it), an agent's own rules, or a skill's lessons "
+      + "file — a file in your repository, usually tracked by git, so it shows in your changes. Never the pro"
+      + "ject's rules. Each one shows on the day's card and under its chat with Undo. Editing, merging or rem"
+      + "oving a lesson always asks you.",
     tools: [],
     setting: "learn_auto_save",
     since: "2026-12",

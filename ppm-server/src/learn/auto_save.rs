@@ -6,8 +6,9 @@
 //!   go through a card).
 //! - Its lint was clean (a blocked lesson never gets here), and the reviewer's confidence is `high`.
 //! - The run gave a clear signal: the person corrected it, or a spec check judged it.
-//! - It goes somewhere no other chat reads: a project memory, the agent's own `self` layer (written at once), or a
-//!   skill's `references/ppm-lessons.md` when SKILL.md already points there. Never the project's rules.
+//! - It goes to a project memory (which reaches every chat of the project), the agent's own `self` layer (written at
+//!   once, read by that agent alone), or a skill's `references/ppm-lessons.md` when SKILL.md already points there (a
+//!   file in the user's repository, usually tracked by git). Never the project's rules.
 //! - Its place is not full (a full place needs a person to pick what goes).
 //!
 //! Every auto-save is in the ledger as `by: auto` with its Undo, and on the day's card.

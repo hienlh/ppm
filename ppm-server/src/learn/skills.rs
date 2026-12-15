@@ -102,10 +102,13 @@ pub(crate) fn count(hay: &str, needle: &str) -> usize {
     hay.matches(needle).count()
 }
 
-/// One file written whole, so a chat reading the skill sees the old text or the new, never half.
+/// One file written whole, so a chat reading the skill sees the old text or the new, never half. Its mode is kept.
 pub(crate) fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(".ppm-learn-{}", uuid::Uuid::new_v4().simple()));
-    let done = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
+    let mode = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let done = std::fs::write(&tmp, text)
+        .and_then(|_| mode.map_or(Ok(()), |m| std::fs::set_permissions(&tmp, m)))
+        .and_then(|_| std::fs::rename(&tmp, path));
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -120,20 +123,74 @@ pub(crate) struct Edit {
     pub after: String,
 }
 
+/// The edits as the ledger keeps them, for a byte-exact Undo.
+pub(crate) fn edits_json(edits: &[Edit]) -> serde_json::Value {
+    serde_json::Value::Array(
+        edits.iter().map(|e| serde_json::json!({"path": e.path.to_string_lossy(), "before": e.before, "after": e.after})).collect(),
+    )
+}
+
+pub(crate) fn edits_from(v: &serde_json::Value) -> Vec<Edit> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            Some(Edit { path: PathBuf::from(e["path"].as_str()?), before: e["before"].as_str().map(str::to_owned), after: e["after"].as_str()?.to_owned() })
+        })
+        .collect()
+}
+
+/// One skill write at a time in this process: two saves to one lessons file must not each append to the text they read
+/// and lose the other's line, so every plan and its write happen under this lock.
+static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn writes() -> std::sync::MutexGuard<'static, ()> {
+    WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// SKILL.md's real path, links resolved, when it is a project skill's.
+fn real_skill_md(project: &Path, skill_md: &Path) -> Result<PathBuf, String> {
+    if !inside(project, skill_md) {
+        return Err("This skill is no longer in the project".into());
+    }
+    std::fs::canonicalize(skill_md).map_err(|e| e.to_string())
+}
+
+/// Where an added lesson goes: `references/ppm-lessons.md` in the skill's real folder. Refused when `references` leads
+/// out of that folder or the file itself is a link, so a write never lands outside the skill.
+pub(crate) fn lessons_target(project: &Path, skill_md: &Path) -> Result<PathBuf, String> {
+    let md = real_skill_md(project, skill_md)?;
+    let dir = md.parent().ok_or("This skill has no folder")?.to_owned();
+    let refs = dir.join("references");
+    if refs.symlink_metadata().is_ok() {
+        let real = std::fs::canonicalize(&refs).map_err(|e| e.to_string())?;
+        if !real.starts_with(&dir) || !real.is_dir() {
+            return Err("The skill's references folder leads out of the skill; nothing was written.".into());
+        }
+    }
+    let file = dir.join(LESSONS_FILE);
+    if file.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("The skill's lessons file is a link; nothing was written.".into());
+    }
+    Ok(file)
+}
+
 /// The edits a fix makes: `old` replaced by `new` in SKILL.md, refused unless `old` is there exactly once now.
 pub(crate) fn plan_fix(project: &Path, skill_md: &Path, old: &str, new: &str) -> Result<Vec<Edit>, String> {
-    let text = read(project, skill_md).ok_or("This skill is no longer in the project")?;
+    let md = real_skill_md(project, skill_md)?;
+    let text = read(project, &md).ok_or("This skill is no longer in the project")?;
     if count(&text, old) != 1 {
         return Err("The skill changed since this lesson was proposed: the sentence it replaces is not there exactly once.".into());
     }
-    Ok(vec![Edit { path: skill_md.to_owned(), before: Some(text.clone()), after: text.replacen(old, new, 1) }])
+    Ok(vec![Edit { path: md, before: Some(text.clone()), after: text.replacen(old, new, 1) }])
 }
 
 /// The edits an addition makes: the line appended to `references/ppm-lessons.md`, and SKILL.md pointed at that file
 /// when it is not yet.
 pub(crate) fn plan_add(project: &Path, skill_md: &Path, line: &str) -> Result<Vec<Edit>, String> {
-    let text = read(project, skill_md).ok_or("This skill is no longer in the project")?;
-    let lessons = lessons_path(skill_md);
+    let md = real_skill_md(project, skill_md)?;
+    let text = read(project, &md).ok_or("This skill is no longer in the project")?;
+    let lessons = lessons_target(project, &md)?;
     let before = std::fs::read_to_string(&lessons).ok();
     let entry = format!("- {}\n", line.trim());
     let current = before.clone().unwrap_or_else(|| LESSONS_HEADER.to_owned());
@@ -143,11 +200,12 @@ pub(crate) fn plan_add(project: &Path, skill_md: &Path, line: &str) -> Result<Ve
     let after = if current.ends_with('\n') { format!("{current}{entry}") } else { format!("{current}\n{entry}") };
     let mut edits = vec![Edit { path: lessons, before, after }];
     if !points_at_lessons(&text) {
-        edits.push(Edit { path: skill_md.to_owned(), before: Some(text.clone()), after: format!("{}{POINTER}", text.trim_end()) });
+        edits.push(Edit { path: md, before: Some(text.clone()), after: format!("{}{POINTER}", text.trim_end()) });
     }
     Ok(edits)
 }
 
+/// The lessons file of a skill, for showing (writes go through [`lessons_target`]).
 pub(crate) fn lessons_path(skill_md: &Path) -> PathBuf {
     skill_md.parent().unwrap_or(Path::new(".")).join(LESSONS_FILE)
 }
@@ -157,9 +215,13 @@ pub(crate) fn points_at_lessons(skill_md_text: &str) -> bool {
     skill_md_text.contains(LESSONS_FILE)
 }
 
-/// Applies edits whose files still hold their `before` text; refuses all of them otherwise (read before write).
+/// Applies edits whose files still hold their `before` text; refuses all of them otherwise (read before write). A link
+/// is never written through.
 pub(crate) fn apply(edits: &[Edit]) -> Result<(), String> {
     for e in edits {
+        if e.path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{} is a link; nothing was written.", e.path.display()));
+        }
         let now = std::fs::read_to_string(&e.path).ok();
         if now != e.before {
             return Err(format!("{} changed meanwhile; nothing was written.", e.path.display()));
@@ -174,26 +236,73 @@ pub(crate) fn apply(edits: &[Edit]) -> Result<(), String> {
     Ok(())
 }
 
-/// Takes an added lesson out of the lessons file again (Remove): the last copy of its line.
-pub(crate) fn remove_added(skill_md: &Path, line: &str) -> Result<Option<Edit>, String> {
-    let path = lessons_path(skill_md);
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
+/// Saves a lesson to a skill: a fix of the sentence `old`, or an added line. Answers the edits made, which the ledger
+/// keeps so Undo can put the files back as they were.
+pub(crate) fn save(project: &Path, skill_md: &Path, old: Option<&str>, line: &str) -> Result<Vec<Edit>, String> {
+    let _one = writes();
+    let edits = match old {
+        Some(old) => plan_fix(project, skill_md, old, line)?,
+        None => plan_add(project, skill_md, line)?,
+    };
+    apply(&edits)?;
+    Ok(edits)
+}
+
+/// Takes a saved lesson out again (Remove, Undo). A fix puts its sentence back. An addition takes its line out; when it
+/// was the skill's last lesson, the lessons file and SKILL.md go back to what `saved` found, byte for byte, but only
+/// while each still holds what PPM left there (else only the line goes).
+pub(crate) fn unsave(project: &Path, skill_md: &Path, old: Option<&str>, line: &str, saved: &[Edit]) -> Result<(), String> {
+    let _one = writes();
+    match old {
+        Some(old) => revert_fix(project, skill_md, old, line).map(|_| ()),
+        None => remove_added(project, skill_md, line, saved),
+    }
+}
+
+fn remove_added(project: &Path, skill_md: &Path, line: &str, saved: &[Edit]) -> Result<(), String> {
+    let path = lessons_target(project, skill_md)?;
+    let md = real_skill_md(project, skill_md)?;
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
     let entry = format!("- {}", line.trim());
     let lines: Vec<&str> = text.lines().collect();
-    let Some(at) = lines.iter().rposition(|l| l.trim() == entry) else { return Ok(None) };
-    let after: String = lines.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, l)| format!("{l}\n")).collect();
-    let edit = Edit { path, before: Some(text), after };
-    apply(std::slice::from_ref(&edit))?;
-    Ok(Some(edit))
+    let Some(at) = lines.iter().rposition(|l| l.trim() == entry) else { return Ok(()) };
+    let file_edit = saved.iter().find(|e| e.path == path);
+    // Untouched since this save: back to exactly what it found. Else only the line goes.
+    let rest = match file_edit {
+        Some(e) if e.after == text => e.before.clone(),
+        _ => Some(lines.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, l)| format!("{l}\n")).collect()),
+    };
+    if rest.as_deref().is_some_and(|r| r != LESSONS_HEADER) {
+        return apply(&[Edit { path, before: Some(text), after: rest.unwrap_or_default() }]);
+    }
+    // No lesson left: SKILL.md loses the pointer PPM gave it (byte for byte while it holds what that save wrote), and
+    // the lessons file PPM made goes.
+    let md_now = std::fs::read_to_string(&md).map_err(|e| e.to_string())?;
+    let md_back = match saved.iter().find(|e| e.path == md) {
+        Some(e) if e.after == md_now => e.before.clone(),
+        _ => md_now.strip_suffix(POINTER).map(str::to_owned),
+    };
+    if let Some(back) = md_back {
+        apply(&[Edit { path: md, before: Some(md_now), after: back }])?;
+    }
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        return Err(format!("{} changed meanwhile; nothing was written.", path.display()));
+    }
+    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir); // only when empty
+    }
+    Ok(())
 }
 
 /// Puts a fixed sentence back (Remove of a fix): refused when the new sentence is not there exactly once.
-pub(crate) fn revert_fix(project: &Path, skill_md: &Path, old: &str, new: &str) -> Result<Edit, String> {
-    let text = read(project, skill_md).ok_or("This skill is no longer in the project")?;
+fn revert_fix(project: &Path, skill_md: &Path, old: &str, new: &str) -> Result<Edit, String> {
+    let md = real_skill_md(project, skill_md)?;
+    let text = read(project, &md).ok_or("This skill is no longer in the project")?;
     if count(&text, new) != 1 {
         return Err("The skill changed since the fix was saved. Edit it by hand.".into());
     }
-    let edit = Edit { path: skill_md.to_owned(), before: Some(text.clone()), after: text.replacen(new, old, 1) };
+    let edit = Edit { path: md, before: Some(text.clone()), after: text.replacen(new, old, 1) };
     apply(std::slice::from_ref(&edit))?;
     Ok(edit)
 }
@@ -261,8 +370,78 @@ mod tests {
         let lessons = std::fs::read_to_string(lessons_path(&md)).unwrap();
         assert!(lessons.ends_with("- Take the lock before make ship.\n- Tag the release first.\n"), "{lessons}");
         assert!(plan_add(&project, &md, "Tag the release first.").is_err(), "the same line twice");
-        assert!(remove_added(&md, "Take the lock before make ship.").unwrap().is_some());
-        assert!(!std::fs::read_to_string(lessons_path(&md)).unwrap().contains("Take the lock"));
-        assert!(remove_added(&md, "Take the lock before make ship.").unwrap().is_none(), "gone already");
+        unsave(&project, &md, None, "Take the lock before make ship.", &[]).unwrap();
+        let left = std::fs::read_to_string(lessons_path(&md)).unwrap();
+        assert!(!left.contains("Take the lock") && left.contains("Tag the release first."), "{left}");
+        unsave(&project, &md, None, "Take the lock before make ship.", &[]).unwrap();
+        // The last one out: no lessons file, and SKILL.md without the pointer.
+        unsave(&project, &md, None, "Tag the release first.", &[]).unwrap();
+        assert!(!lessons_path(&md).exists() && !md.parent().unwrap().join("references").exists());
+        assert!(!points_at_lessons(&std::fs::read_to_string(&md).unwrap()));
+    }
+
+    /// Undo of the only lesson added to a skill leaves SKILL.md and its folder exactly as the save found them.
+    #[test]
+    fn undo_of_an_addition_puts_the_skill_back_byte_for_byte() {
+        let (_tmp, project, md) = project();
+        let original = "---\nname: deploy\ndescription: Ship\n---\n# Deploy\nRun make ship.\n\n\n";
+        std::fs::write(&md, original).unwrap();
+        let edits = save(&project, &md, None, "Take the lock first.").unwrap();
+        assert_ne!(std::fs::read_to_string(&md).unwrap(), original, "pointed at its lessons");
+        let kept = edits_from(&edits_json(&edits));
+        assert_eq!(kept, edits, "the ledger keeps the edits whole");
+        unsave(&project, &md, None, "Take the lock first.", &kept).unwrap();
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), original);
+        assert!(!md.parent().unwrap().join("references").exists());
+        // A person changed SKILL.md meanwhile: the pointer goes, their change stays.
+        let edits = save(&project, &md, None, "Take the lock first.").unwrap();
+        let edited = std::fs::read_to_string(&md).unwrap().replace("# Deploy", "# Deploy it");
+        std::fs::write(&md, &edited).unwrap();
+        unsave(&project, &md, None, "Take the lock first.", &edits).unwrap();
+        let now = std::fs::read_to_string(&md).unwrap();
+        assert!(now.contains("# Deploy it") && !points_at_lessons(&now), "{now}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_never_leads_a_write_out_of_the_skill() {
+        let (tmp, project, md) = project();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, md.parent().unwrap().join("references")).unwrap();
+        assert!(save(&project, &md, None, "Take the lock first.").is_err(), "references leads out of the skill");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "nothing written there");
+        assert!(!points_at_lessons(&std::fs::read_to_string(&md).unwrap()), "nor SKILL.md");
+        std::fs::remove_file(md.parent().unwrap().join("references")).unwrap();
+        std::fs::create_dir_all(md.parent().unwrap().join("references")).unwrap();
+        std::os::unix::fs::symlink(outside.join("x.md"), lessons_path(&md)).unwrap();
+        assert!(save(&project, &md, None, "Take the lock first.").is_err(), "the lessons file is a link");
+        assert!(!outside.join("x.md").exists());
+    }
+
+    #[test]
+    fn saves_at_once_keep_every_line() {
+        let (_tmp, project, md) = project();
+        let threads: Vec<_> = (0..8)
+            .map(|n| {
+                let (project, md) = (project.clone(), md.clone());
+                std::thread::spawn(move || save(&project, &md, None, &format!("Lesson {n}.")).unwrap())
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let text = std::fs::read_to_string(lessons_path(&md)).unwrap();
+        assert_eq!((0..8).filter(|n| text.contains(&format!("- Lesson {n}.\n"))).count(), 8, "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_keeps_the_files_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, project, md) = project();
+        std::fs::set_permissions(&md, std::fs::Permissions::from_mode(0o640)).unwrap();
+        save(&project, &md, Some("Run make ship."), "Run make ship from the root.").unwrap();
+        assert_eq!(std::fs::metadata(&md).unwrap().permissions().mode() & 0o777, 0o640);
     }
 }
