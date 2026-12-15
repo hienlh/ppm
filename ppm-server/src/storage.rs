@@ -880,6 +880,57 @@ mod tests {
     }
 
     #[test]
+    fn overnight_tables_reach_a_database_at_versions_6_7_8_and_9() {
+        // `rust-rewrite` numbered these itself: 6 `run_outcomes`, 7 and 8 ppm/154 B's and C's `learn_*`, 9 ppm/162's
+        // `overnight_*` (10 is ppm/154 D's `learn_items.replaces_item`). A database that line left at any of them gets
+        // every learn and overnight table, with every column this build has, at its next open, and ends at the current
+        // version. The older database is built the way `once` tells the lines apart: no decisions recorded, marker kept.
+        let tables = |db: &rusqlite::Connection| -> Vec<(String, Vec<String>)> {
+            let names: Vec<String> = db
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND (substr(name,1,6)='learn_' OR substr(name,1,10)='overnight_') ORDER BY name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            names
+                .into_iter()
+                .map(|table| {
+                    let columns = db
+                        .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+                        .unwrap()
+                        .query_map([&table], |r| r.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                        .unwrap();
+                    (table, columns)
+                })
+                .collect()
+        };
+        for older in [6, 7, 8, 9] {
+            let dir = tempfile::tempdir().unwrap();
+            let made = {
+                let db = super::open(dir.path()).unwrap().detach();
+                let made = tables(&db);
+                for table in ["learn_items", "learn_effects", "overnight_settings", "overnight_nights", "overnight_items", "overnight_events"] {
+                    assert!(made.iter().any(|(t, _)| t == table), "a new database has {table}");
+                }
+                db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+                for (table, _) in &made {
+                    db.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+                }
+                db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+                super::once::make_pre_merge(&db, older, true);
+                assert!(tables(&db).is_empty(), "the learn and overnight tables are gone before the open that must create them again");
+                made
+            };
+            let db = super::open(dir.path()).unwrap().detach();
+            assert_eq!(tables(&db), made, "a database at version {older} has every learn and overnight table after its next open");
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
+        }
+    }
+
+    #[test]
     fn ppm_home_is_always_the_folder_a_run_uses_and_ppm_rs_home_wins_over_it() {
         // ppm/98 ignored a PPM_HOME naming the real `~/.ppm` or PPM_LIVE_HOME, to keep this build in `~/.ppm-rs`.
         // Since ppm/100 the build without PPM_RS_HOME *is* the one that runs in TS's folder, so neither is ignored.

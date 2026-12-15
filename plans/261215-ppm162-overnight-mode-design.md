@@ -314,7 +314,12 @@ Desktop                                            Phone
 
 ## 10. Data and settings
 
-Next schema step after ppm/154's.
+Schema **9** (`SCHEMA_VERSION`, ppm-rs only). 7 is ppm/154 B (`learn_*`) and 8 is ppm/154 C (`learn_effects`,
+`run_outcomes.in_force_json`); both ship before this branch, so it skips them. Every table here is
+`CREATE TABLE IF NOT EXISTS` and a database below 9 runs the full DDL at its next open, so the tables arrive from 6
+(main today), from 7 (after B) and from 8 (after C) alike, and the tables B and C made are left as they are; an older
+binary opening a database at 9 takes the fast path and ignores the overnight tables. The test
+`overnight_tables_reach_a_database_at_versions_6_7_and_8` in `storage.rs` covers all three.
 
 - `overnight_nights(id, project, date, state planned|armed|running|done|skipped|stopped, starts_at, wake_at,
   plan_hash, approved_by, approved_at, budget_json, report_card_id, created_at)`
