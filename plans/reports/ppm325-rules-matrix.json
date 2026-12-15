@@ -1,0 +1,4171 @@
+{
+  "manifest": {
+    "revision": "0d0c6eda2",
+    "exeSha256": "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+    "webSha256": "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+    "startedAt": "2026-12-15T15:36:26.496Z",
+    "memoryFloorGb": 2
+  },
+  "complete": true,
+  "phoneApprovalGaps": [],
+  "results": [
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-plain",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "manager-bound",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Held project files have no org Rules screen layer"
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Held project files have no org Rules screen layer"
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Held project files have no org Rules screen layer"
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Held project files have no org Rules screen layer"
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "glossary",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Held project files have no org Rules screen layer"
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Held project files have no org Rules screen layer"
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Held project files have no org Rules screen layer"
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Held project files have no org Rules screen layer"
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "child_rules",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-own",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "agent-starting",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "before-thread",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "reports",
+      "provider": "codex",
+      "migration": "after-thread",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "dept",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "N/A",
+      "detail": "Manager chats dialog exposes manager rules only"
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-global",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "claude",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "desktop-1440",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "phone-390",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "settings",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "rules",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "telegram",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "assistant-tool",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "approve",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "kind": "assistant-project",
+      "provider": "codex",
+      "migration": "before-original",
+      "surface": "layer-api",
+      "action": "revert",
+      "result": "PASS",
+      "detail": ""
+    }
+  ]
+}

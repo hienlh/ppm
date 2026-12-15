@@ -35,6 +35,14 @@ callback buttons through a local fake Bot API, and the real Assistant `rules_cha
 MCP path with its user approval. A deterministic Claude CLI replaces only the model
 boundary for the Assistant caller; card owners still vary by provider.
 
+Telegram cases stop the bridge before creating their proposal. Restart invalidates button
+codes, and an old in-flight send may arrive after stop returns, so matching a title or
+moving a request timestamp alone is insufficient. The runner selects the exact card ID,
+correlates the callback reply by query ID, and requires the expected decision result.
+Each Telegram case writes `telegram-<card-id>.json` with lifecycle boundaries and fake API
+calls even on failure. Run the focused Windows regression with
+`node --test tests/e2e/rules-matrix-telegram.test.mjs`.
+
 Additional layer API cells exercise original and thread request IDs. For Codex own,
 starting and Reports rules, proposals precede/follow migration. Only `codex_sessions.thread_id`
 changes during migration; card, membership and storage IDs retain original PPM IDs.
