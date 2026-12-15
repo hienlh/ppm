@@ -494,11 +494,7 @@ pub(crate) async fn reread_claude_near_line(s: &crate::Server, session: &str, fa
     .unwrap_or_default();
     futures_util::future::join_all(due.into_iter().map(|id| async move {
         reread_once("claude", &id, async {
-            if let Some(token) = super::claude_usage::access_token(s.clone(), id.clone()).await {
-                if super::claude_usage::cooling_down(&token).is_some() {
-                    return;
-                }
-            }
+            if super::claude_usage::cooling_down(&id).is_some() { return; }
             let _ = super::claude_usage::sample(s.clone(), id.clone()).await;
         })
         .await

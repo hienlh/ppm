@@ -294,9 +294,10 @@ async fn import_with(
         .to_owned();
     let provider = provider(&uri);
     let home = s.home.clone();
-    let (mut answer,refresh_ids)=api::db(s.clone(),move |db|{
+    let (mut answer,refresh_ids,usage_ids)=api::db(s.clone(),move |db|{
         let payload=open(&data,&password)?;
         let mut refresh_ids=Vec::new();
+        let mut usage_ids=Vec::new();
         let mut imported=0;
         let mut skipped=0;
         if provider=="codex" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
@@ -314,7 +315,7 @@ async fn import_with(
                 store::save(db,&home,provider,&a,&row["creds"])?;
                 imported+=1;
             }
-            return Ok((json!({"imported":imported,"skipped":skipped}),refresh_ids))
+            return Ok((json!({"imported":imported,"skipped":skipped}),refresh_ids,usage_ids))
         }
         let rows=payload.as_array().ok_or_else(||api::bad("Invalid backup format"))?;
         for row in rows{
@@ -325,6 +326,7 @@ async fn import_with(
             let a=if let Some(mut a)=existing{
                 if refresh.is_empty(){continue}
                 a["expiresAt"]=row["expires_at"].clone();
+                a["profileData"]=row["profile_json"].as_str().and_then(|v|serde_json::from_str::<Value>(v).ok()).unwrap_or(Value::Null);
                 if a["status"]!="disabled"{a["status"]=json!("active")}
                 a
             }else{
@@ -333,9 +335,10 @@ async fn import_with(
             let mut a=a;restore_caps(&mut a,&row["usage_caps"],true);
             store::save(db,&home,provider,&a,&json!({"accessToken":access,"refreshToken":refresh}))?;
             if !refresh.is_empty() && a["status"]!="disabled"{refresh_ids.push(a["id"].as_str().unwrap_or_default().to_owned());}
+            if a["status"]!="disabled" { usage_ids.push(a["id"].as_str().unwrap_or_default().to_owned()); }
             imported+=1;
         }
-        Ok((json!({"imported":imported,"refreshed":0}),refresh_ids))
+        Ok((json!({"imported":imported,"refreshed":0}),refresh_ids,usage_ids))
     }).await?;
     let mut refreshed = 0;
     for id in refresh_ids {
@@ -343,10 +346,31 @@ async fn import_with(
             refreshed += 1
         }
     }
+    refresh_imported_usage(s, usage_ids);
     if provider == "claude" { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         answer["refreshed"] = json!(refreshed);
     }
     Ok(api::ok(answer))
+}
+
+/// Match TS import: answer once saved, then read enabled accounts in the background.
+fn refresh_imported_usage(s: Server, ids: Vec<String>) {
+    #[cfg(test)]
+    let test_base=super::claude_usage::TEST_BASE.try_with(Clone::clone).ok();
+    let reads=async move {
+        for (index,id) in ids.into_iter().enumerate() {
+            if index>0 { tokio::time::sleep(super::ACCOUNT_STAGGER).await; }
+            let key=id.clone();
+            let enabled=api::db(s.clone(),move |db| Ok(store::account(db,"claude",&key)?.is_some_and(|a|a["status"]!="disabled"))).await.unwrap_or(false);
+            if !enabled { continue; }
+            let _=super::claude_usage::sample(s.clone(),id).await;
+            let _=s.events.send(json!({"type":"settings:changed","section":"accounts"}).to_string());
+        }
+    };
+    #[cfg(test)]
+    tokio::spawn(async move { if let Some(base)=test_base {super::claude_usage::TEST_BASE.scope(base,reads).await} else {reads.await} });
+    #[cfg(not(test))]
+    tokio::spawn(reads);
 }
 
 #[cfg(test)]
@@ -370,3 +394,7 @@ mod tests {
         assert!(open(&sealed.to_string(), "bad-pw").is_err());
     }
 }
+
+#[cfg(test)]
+#[path="backup_usage_tests.rs"]
+mod usage_tests;

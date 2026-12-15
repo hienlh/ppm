@@ -19,7 +19,7 @@ import {
 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { AccountCardRow, AccountsPaneHeader, AccountsPaneMessage } from "./accounts-pane-header";
-import { patchAccount, deleteAccount, type OAuthProfileData } from "../../../lib/api-settings";
+import { refreshAccountUsage, patchAccount, deleteAccount, type OAuthProfileData } from "../../../lib/api-settings";
 import { AccountProfilePanel } from "./account-profile-panel";
 import { AccountDeleteConfirm } from "./account-delete-confirm";
 import { AccountRenameDialog } from "./account-rename-dialog";
@@ -39,6 +39,7 @@ import { formatLastUpdated } from "./account-usage-format";
 export function ClaudeAccountsSection() {
   const { usages, accounts, activeAccountId, initialLoading, refreshing, flashIds, reload } = useAccountsData();
 
+  const [refreshingUsageId, setRefreshingUsageId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; display: string } | null>(null);
@@ -53,6 +54,13 @@ export function ClaudeAccountsSection() {
   function handleSuccess(msg?: string) {
     void reload();
     if (msg) setMessage(msg);
+  }
+
+  async function handleRefreshUsage(id: string) {
+    setRefreshingUsageId(id);
+    try { await refreshAccountUsage(id); }
+    catch (e) { setMessage((e as Error).message); }
+    finally { await reload(); setRefreshingUsageId(null); }
   }
 
   async function handleToggle(id: string, status: string) {
@@ -152,6 +160,8 @@ export function ClaudeAccountsSection() {
                 isActive={entry.accountId === activeAccountId}
                 accountInfo={accountMap.get(entry.accountId)}
                 onToggle={handleToggle}
+                onRefreshUsage={entry.isOAuth ? () => void handleRefreshUsage(entry.accountId) : undefined}
+                refreshingUsage={refreshingUsageId === entry.accountId}
                 toggling={togglingId === entry.accountId}
                 onDelete={(id, display) => setDeleteTarget({ id, display })}
                 onRename={(id, current) => setRenameTarget({ id, current })}

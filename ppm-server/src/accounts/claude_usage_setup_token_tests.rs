@@ -119,10 +119,10 @@ async fn an_exhausted_setup_token_is_still_read_from_the_refusal_s_headers() {
 async fn a_429_with_no_headers_cools_the_token_down_and_any_other_answer_is_an_error() {
     let (base, _, server) = fake(scope_refused((429, vec![("retry-after", "120".into())], "{}".into()))).await;
     let token = "sk-ant-oat01-setup-token-fake-c";
-    let e = fetch_at(&base, token).await.unwrap_err();
+    let e = fetch_account_at(&base, token, token).await.unwrap_err();
     assert_eq!(e.1, "Usage via message 429 — cooldown 120s");
     assert!(cooling_down(token).is_some());
-    cooldowns().remove(cooldown_key(token));
+    cooldowns().remove(token);
     server.abort();
 
     let (base, _, server) = fake(scope_refused((401, vec![], "{}".into()))).await;
@@ -192,4 +192,65 @@ fn headers_with_one_window_or_none_read_as_expected() {
     assert!(usage_from_rate_limit_headers(&v(&["NaN", "1", "abc", "1", ""]), now).is_none());
     assert!(is_missing_scope(403, SCOPE_403.as_bytes()));
     assert!(!is_missing_scope(401, SCOPE_403.as_bytes()) && !is_missing_scope(403, b"forbidden"));
+}
+
+#[tokio::test]
+async fn usage_refresh_temporary_token_and_same_name_accounts_are_independent() {
+    let mut answers = scope_refused((200, vec![], "{}".into()));
+    answers.usage = (200, vec![], r#"{"five_hour":{"utilization":42,"resets_at":"2027-01-01T00:00:00Z"}}"#.into());
+    let (base, seen, server) = fake(answers).await;
+    let temp = tempfile::tempdir().unwrap();
+    let s = crate::test_server(temp.path().to_path_buf());
+    {
+        let db = s._db_anchor.lock().unwrap();
+        for id in ["usage-old-alex", "usage-new-alex"] {
+            store::save(&db, &s.home, "claude", &json!({"id":id,"label":"Alex","status":"active","expiresAt":chrono::Utc::now().timestamp()+28800}), &json!({"accessToken":"sk-ant-oat01-shared-prefix-fake","refreshToken":""})).unwrap();
+        }
+    }
+    cool_down("usage-old-alex", "3600", "Usage API");
+    assert!(cooling_down("usage-new-alex").is_none());
+    TEST_BASE.scope(base, async {
+        let result = refresh_usage(State(s.clone()), Path("usage-new-alex".into())).await.unwrap();
+        assert_eq!(result.0["data"]["session"]["utilization"], 0.42);
+    }).await;
+    assert_eq!(seen.lock().unwrap().len(), 1, "profile-scoped temporary token uses only the usage read");
+    assert!(cooling_down("usage-old-alex").is_some());
+    let db = s._db_anchor.lock().unwrap();
+    assert_eq!(latest(&db,"usage-new-alex").unwrap()["session"]["utilization"],0.42);
+    server.abort();
+}
+
+#[test]
+fn usage_identity_requires_provider_uuid_not_name_email_or_org() {
+    let a=json!({"id":"one","label":"Alex","email":"alex@example.test","profileData":{"account":{"uuid":"provider-one"},"organization":{"uuid":"org"}}});
+    let mut b=a.clone(); b["id"]=json!("two");
+    assert!(same_identity(&a,&b));
+    b["profileData"]["account"]["uuid"]=json!("provider-two");
+    assert!(!same_identity(&a,&b));
+    b["profileData"]["account"]=json!({});
+    assert!(!same_identity(&a,&b));
+}
+
+#[tokio::test]
+async fn usage_duplicate_uuid_shares_cooldown_and_manual_refresh_honors_it() {
+    let mut answers=scope_refused((200,vec![],"{}".into()));
+    answers.usage=(429,vec![("retry-after","120".into())],"{}".into());
+    let (base,seen,server)=fake(answers).await;
+    let temp=tempfile::tempdir().unwrap();let s=crate::test_server(temp.path().to_path_buf());
+    {
+        let db=s._db_anchor.lock().unwrap();
+        for (id,uuid) in [("uuid-one","same"),("uuid-two","same"),("uuid-other","other")] {
+            store::save(&db,&s.home,"claude",&json!({"id":id,"label":"Alex","status":"active","profileData":{"account":{"uuid":uuid}}}),&json!({"accessToken":"sk-ant-oat01-test-duplicate"})).unwrap();
+        }
+    }
+    TEST_BASE.scope(base,async {
+        assert!(sample(s.clone(),"uuid-one".into()).await.is_err());
+        assert!(refresh_usage(State(s.clone()),Path("uuid-two".into())).await.is_err());
+    }).await;
+    assert_eq!(seen.lock().unwrap().len(),1,"manual refresh must respect the provider deadline");
+    let one=cooldowns().get("uuid-one").copied();
+    let two=cooldowns().get("uuid-two").copied();
+    assert_eq!(one,two);
+    assert!(cooling_down("uuid-other").is_none());
+    server.abort();
 }
