@@ -282,17 +282,14 @@ async fn write_saved(
                     (Value::Null, json!({"file": lessons.to_string_lossy(), "line": line}))
                 }
             };
-            tokio::task::spawn_blocking(move || {
-                let (p, m) = (std::path::Path::new(&project), std::path::Path::new(&file));
-                let edits = match &old {
-                    Some(old) => super::skills::plan_fix(p, m, old, &line)?,
-                    None => super::skills::plan_add(p, m, &line)?,
-                };
-                super::skills::apply(&edits)
+            let edits = tokio::task::spawn_blocking(move || {
+                super::skills::save(std::path::Path::new(&project), std::path::Path::new(&file), old.as_deref(), &line)
             })
             .await
             .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|m| refuse(StatusCode::CONFLICT, m))?;
+            let mut after = after;
+            after["edits"] = super::skills::edits_json(&edits);
             let (text, id2, md) = (lesson.lesson.clone(), id.clone(), md.clone());
             api::db(s.clone(), move |db| {
                 items::transition(db, &id2, &["proposed"], "adopted", now_ms(), &[
@@ -306,7 +303,7 @@ async fn write_saved(
             .await?;
             "Saved to the skill"
         }
-        // PPM's auto-save (phase D4) writes an agent's own layer at once: no other chat reads it. Every other rules
+        // PPM's auto-save (phase D4) writes an agent's own layer at once: only that agent reads it. Every other rules
         // line, the auto-save's too, is held for its card.
         Place::Rules { kind: "self", layer } if by == "auto" => {
             learned::add_own_line(s, layer, &lesson.lesson).await.map_err(|m| refuse(StatusCode::CONFLICT, m))?;
@@ -445,6 +442,7 @@ pub(crate) async fn bring_back(s: &Server, id: &str) -> Result<Value, api::Failu
         Ok((it, path))
     })
     .await?;
+    let mut edits_made: Option<Value> = None;
     match it["target"].as_str() {
         Some("memory") => {
             let (root, rid, path) = (s.home.join("memory"), it["adoptedRef"].as_str().unwrap_or("").to_owned(), project_path.clone());
@@ -461,17 +459,13 @@ pub(crate) async fn bring_back(s: &Server, id: &str) -> Result<Value, api::Failu
                 it["lesson"].as_str().unwrap_or("").to_owned(),
                 it["patchOld"].as_str().map(str::to_owned),
             );
-            tokio::task::spawn_blocking(move || {
-                let (p, m) = (std::path::Path::new(&project), std::path::Path::new(&md));
-                let edits = match &old {
-                    Some(old) => super::skills::plan_fix(p, m, old, &line)?,
-                    None => super::skills::plan_add(p, m, &line)?,
-                };
-                super::skills::apply(&edits)
+            let edits = tokio::task::spawn_blocking(move || {
+                super::skills::save(std::path::Path::new(&project), std::path::Path::new(&md), old.as_deref(), &line)
             })
             .await
             .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|m| refuse(StatusCode::CONFLICT, m))?;
+            edits_made = Some(super::skills::edits_json(&edits));
         }
         _ => return restore(s, id).await,
     }
@@ -482,7 +476,11 @@ pub(crate) async fn bring_back(s: &Server, id: &str) -> Result<Value, api::Failu
             return Err(refuse(StatusCode::CONFLICT, "This lesson changed meanwhile"));
         }
         let place = it2["target"].as_str().unwrap_or("");
-        super::ledger::record(db, &id2, it2["project"].as_str().unwrap_or(""), place, "person", "restored", Value::Null, super::ledger::snapshot(&it2))?;
+        let mut after = super::ledger::snapshot(&it2);
+        if let Some(edits) = edits_made {
+            after["edits"] = edits;
+        }
+        super::ledger::record(db, &id2, it2["project"].as_str().unwrap_or(""), place, "person", "restored", Value::Null, after)?;
         item(db, &id2)
     })
     .await?;
@@ -511,12 +509,11 @@ async fn take_out(s: &Server, it: &Value, place: &str) -> Result<(), api::Failur
                 it["lesson"].as_str().unwrap_or("").to_owned(),
                 it["patchOld"].as_str().map(str::to_owned),
             );
+            let item_id = it["id"].as_str().unwrap_or("").to_owned();
+            let saved = api::db(s.clone(), move |db| Ok(super::ledger::saved_edits(db, &item_id)?)).await?;
             tokio::task::spawn_blocking(move || {
-                let (p, m) = (std::path::Path::new(&project), std::path::Path::new(&md));
-                match old {
-                    Some(old) => super::skills::revert_fix(p, m, &old, &line).map(|_| ()),
-                    None => super::skills::remove_added(m, &line).map(|_| ()),
-                }
+                let saved = super::skills::edits_from(&saved);
+                super::skills::unsave(std::path::Path::new(&project), std::path::Path::new(&md), old.as_deref(), &line, &saved)
             })
             .await
             .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -871,7 +868,9 @@ mod tests {
         retire(&s, &patch, "user").await.unwrap();
         assert_eq!(std::fs::read_to_string(&md).unwrap(), pointed, "the patched sentence is back");
         retire(&s, &add, "user").await.unwrap();
-        assert!(!std::fs::read_to_string(dir.join("references/ppm-lessons.md")).unwrap().contains("Take the lock first."));
+        // Its last lesson gone: the skill is back to what the save found, byte for byte (no lessons file, no pointer).
+        assert!(!dir.join("references").exists());
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), original);
         assert_eq!(restore(&s, &add).await.unwrap()["status"], "proposed", "Restore offers it again");
     }
     /// Phase D5: every Save and Remove is in the ledger with its before and after, and each newest change has an Undo:
