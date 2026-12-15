@@ -57,12 +57,13 @@ enter an old relay code at `:8444`. The patch enables direct invitations without
   desktop 1280×900 and phone viewport 390×844; 12 screenshots. This is responsive-layout coverage,
   not Safari/iPhone hardware or a real 1Password extension test.
 - Full TypeScript check passed; `cargo test -p ppm-server -- provider_lint`: **28 tests passed**, including repo scan.
+- Native `cargo clippy --lib --tests` passed with existing warnings (argument counts, enum size and test/style suggestions).
 - `git diff --check` passed. No push, merge, install or live-service mutation.
 
 ## Delivery
 
-Viewer: `fix/ppm314-passkey` from release base `2f12b96c4`.
-Native: `fix/ppm314-passkey-native` from main `2f33397f9`.
+Viewer: `fix/ppm314-passkey` from release base `2f12b96c4`, implementation `f85504d83`.
+Native: `fix/ppm314-passkey-native` from main `2f33397f9`, tip `c2c0f5417`.
 
 Ship the native service and viewer changes together for the complete fix. The release base does not
 contain the native crate implementation: the release integrator must bring the companion native change
