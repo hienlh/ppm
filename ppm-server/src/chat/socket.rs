@@ -3951,7 +3951,15 @@ async fn open_session_inner(s:Server,project:String,session:String,requested:Pro
                     let OpenPolicy::ExistingProjectIn(ref folder) = policy else { unreachable!() };
                     Some(folder.to_string_lossy().into_owned())
                 }
-                Ok(p) => Some(p),
+                // A chat an Overnight night made lives in its worktree: its transcript is filed under that folder,
+                // and a browser opening it in the project's own folder would find no history (ppm/162).
+                Ok(p) => Some(
+                    crate::overnight::store::session_folder(db, &session)
+                        .ok()
+                        .flatten()
+                        .filter(|f| std::path::Path::new(f).is_dir())
+                        .unwrap_or(p),
+                ),
                 // Match TS `src/server/index.ts` + `src/server/ws/chat.ts` (`reportUnregisteredProject`):
                 // an authenticated browser chat socket for a deleted/unregistered project still upgrades
                 // and greets with an idle `session_state` rather than failing the HTTP handshake, while
@@ -7212,6 +7220,14 @@ impl Turn {
                             // through the pipeline below with no saved-rule pass and no legacy rule;
                             // everything else runs as Bypass always has. Turned off mid-chat, it stands aside.
                             let limit_hook = f["request"]["callback_id"] == "hard-limit";
+                            // A chat working for an Overnight night (ppm/162): its fence comes before everything,
+                            // Bypass included, because nobody is awake to answer a card.
+                            if !limit_hook {
+                                if let Some(reason) = crate::overnight::hook::check_claude(&self.server, &self.id, tool_name, &tool["tool_input"], tool["cwd"].as_str()).await {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}}}})).await?;
+                                    continue;
+                                }
+                            }
                             let mut limit_hits = None;
                             if limit_hook {
                                 if tool_name.is_empty() || tool_name == "AskUserQuestion" || !live.is_bypass() || !super::smart::limits_in_bypass(&self.server) {

@@ -333,6 +333,12 @@ pub(crate) async fn switch(
     current: String,
     reason: &'static str,
 ) -> Result<Option<(String, String, Value)>, api::Failure> {
+    // A chat working for an Overnight night stays on the account the night's budget gave it: moving it could spend
+    // an account the night keeps for the morning (ppm/162). The night's controller decides what happens next.
+    let night = session.clone();
+    if api::db(s.clone(), move |db| Ok(crate::overnight::store::binding(db, &night).ok().flatten().is_some())).await? {
+        return Ok(None);
+    }
     let picked = super::claude_accounts::pick_excluding(s.clone(), exclude).await?;
     let Some(id) = picked["id"].as_str().filter(|id| *id != current).map(str::to_owned) else {
         return Ok(None);
