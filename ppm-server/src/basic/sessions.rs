@@ -727,7 +727,7 @@ pub(crate) struct AssistantDeleted {
     pub org_projects: Vec<String>,
 }
 
-fn session_aliases_in_db(c: &Connection, id: &str) -> Result<Vec<String>, Failure> {
+pub(crate) fn session_aliases_in_db(c: &Connection, id: &str) -> Result<Vec<String>, Failure> {
     let mut ids = vec![id.to_owned()];
     for (table, column) in PROVIDER_ID_MAPS {
         let forward: Option<String> = c
