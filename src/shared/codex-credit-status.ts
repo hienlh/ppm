@@ -20,13 +20,12 @@ const whole = (v: string): string => Number.isFinite(Number(v)) ? Math.round(Num
 export function codexCreditLines(limits?: CodexRateLimits): string[] {
   if (!limits) return [];
   const lines: string[] = [];
-  if (limits.ordinaryUsageAllowed != null) lines.push(`Included usage: ${limits.ordinaryUsageAllowed ? "available" : "blocked"}`);
+  if (limits.ordinaryUsageAllowed === false) lines.push("Included usage paused");
   const buckets = { ...(limits.rateLimitsByLimitId ?? {}) };
   if (limits.rateLimits) buckets[limits.rateLimits.limitId ?? "codex"] = limits.rateLimits;
   for (const [id,b] of Object.entries(buckets)) {
     const c=b.credits;
-    if(c) lines.push(`${id} credits: ${c.unlimited ? "unlimited" : c.balance != null ? whole(c.balance) : c.hasCredits ? "available" : "none reported"}`);
-    if(b.rateLimitReachedType) lines.push(`${id}: ${b.rateLimitReachedType.includes("credits_depleted") ? "credits depleted" : "usage limit reached"}`);
+    if(c?.unlimited || c?.balance != null) lines.push(`Credits: ${c.unlimited ? "unlimited" : whole(c.balance!)}`);
     if(b.individualLimit) {
       const l=b.individualLimit;
       lines.push(`${id} spend: ${whole(l.used)} / ${whole(l.limit)} ${l.unit ?? "credits"}${b.spendControlReached ? " · limit reached" : ""}`);

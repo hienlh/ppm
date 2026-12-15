@@ -149,7 +149,7 @@ export function CodexAccountsSection() {
                   <CodexUsageRows usage={u} caps={a.usageCaps} />
                   {a.creditHold && !a.creditHold.clearedAt && (a.creditHold.until == null || a.creditHold.until * 1000 > Date.now()) && (
                     <p className="text-xs text-error" data-testid="codex-credit-hold">
-                      Held · {a.creditHold.reason}{a.creditHold.until ? ` · until ${new Date(a.creditHold.until * 1000).toLocaleString(undefined,{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}` : " · reset not reported"}
+                      On hold: {a.creditHold.reason.toLowerCase().includes("workspace") ? "workspace credits used up" : "usage limit reached"}{a.creditHold.until ? ` · until ${new Date(a.creditHold.until * 1000).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})}` : ""}
                     </p>
                   )}
                   <AccountUsageCapsRow

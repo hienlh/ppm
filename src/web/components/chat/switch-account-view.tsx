@@ -241,7 +241,7 @@ function AccountCard({ account: a, active, picking, onPick, onOpenResets }: {
         )}
         {!a.signedOut && (
           <span className="grid grid-cols-2 items-start gap-2.5">
-            {a.creditLines?.length && a.fiveHourPct == null ? <span className="text-[11px] text-text-3">5h: not reported</span> : <Meter label="5h" pct={a.fiveHourPct} resetsAt={a.fiveHourResetsAt} dim={blocked} />}
+            {a.creditLines?.length && a.fiveHourPct == null ? null : <Meter label="5h" pct={a.fiveHourPct} resetsAt={a.fiveHourResetsAt} dim={blocked} />}
             <Meter label="Week" pct={a.weekPct} resetsAt={a.weekResetsAt} dim={blocked} />
           </span>
         )}

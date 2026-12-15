@@ -24,7 +24,16 @@ fn hold_persists_until_reset_and_one_card_survives_repeated_refusals_and_dismiss
     let db=server._db_anchor.lock().unwrap(); account(&db,"work","business");
     let usage=crate::chat::codex_usage::quota(&fixture("success"));
     let now=1797325800;
+    db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('fixture-chat','Fixture Project','fixture','now')",[]).unwrap();
     let card=record(&db,"work","fixture-chat","Workspace credits depleted",&usage,now).unwrap().unwrap();
+    assert_eq!(card["projectName"],"Fixture Project");
+    assert_eq!(card["payload"]["accountLabel"],"work");
+    assert_eq!(card["payload"]["detected"],true);
+    assert!(card["provenance"].is_null());
+    let body=card["body"].as_str().unwrap();
+    assert!(body.contains("work · Fixture Project"));
+    assert!(body.contains("workspace credits used up"));
+    assert!(!body.contains("T09:13") && body.contains("Dec 22"));
     assert!(active(&store::account(&db,"codex","work").unwrap().unwrap(),now));
     assert!(record(&db,"work","fixture-chat","Workspace credits depleted",&usage,now+5).unwrap().is_none());
     db.execute("UPDATE assistant_cards SET status='dismissed' WHERE id=?1",[card["id"].as_str().unwrap()]).unwrap();

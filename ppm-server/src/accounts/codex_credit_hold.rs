@@ -61,8 +61,15 @@ pub(crate) fn record(db: &Connection, id: &str, session: &str, reason: &str, usa
     account["creditHold"] = json!({"incidentId":card,"reason":reason,"until":until,"at":now});
     store::update(db, "codex", &account)?;
     let title = "Codex account held";
-    let body = message(&account).replace(" No allowed fallback account is available.", " Only approved fallback accounts may be used. Dismissing this notice does not clear the hold.");
-    let payload = json!({"accountId":id,"creditHold":account["creditHold"],"settingsUrl":"/?openSettings=accounts"});
+    let project = super::codex_fallback::project(db, session)?;
+    let label = account["label"].as_str().unwrap_or(id);
+    let reset_text = until.and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| format!("Until {}.", t.with_timezone(&chrono::Local).format("%b %-d, %-I:%M %p %Z")))
+        .unwrap_or_else(|| "Check Accounts before trying again.".into());
+    let body = format!("{} · {}\nOn hold: {}. {}\nOnly approved fallback accounts can be used. Dismissing this notice keeps the hold.",
+        label, project.as_deref().unwrap_or("No project"),
+        if reason.contains("Workspace") { "workspace credits used up" } else { "usage limit reached" }, reset_text);
+    let payload = json!({"detected":true,"projectName":project,"accountLabel":label,"accountId":id,"creditHold":account["creditHold"],"settingsUrl":"/?openSettings=accounts"});
     db.execute("INSERT INTO assistant_cards(id,kind,session_id,title,body,status,payload_json,wake,created_at,updated_at) VALUES(?1,'failed',?2,?3,?4,'open',?5,'none',?6,?6)",
         rusqlite::params![card,session,title,body,payload.to_string(),now*1000])?;
     let card = crate::assistant::card_store::read(db, &card)?;
