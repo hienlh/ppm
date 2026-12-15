@@ -38,6 +38,9 @@ fn key(item: &Value) -> Option<(&str, &str)> {
         "agent_org" => ("agent_org", "enabled"),
         "smart_approvals" => ("smart_approvals", "enabled"),
         "learn_reflector" => ("learn", "reflector"),
+        "learn_daily_card" => ("learn", "daily_card"),
+        "learn_auto_save" => ("learn", "auto_save"),
+        "learn_archive_offers" => ("learn", "archive_offers"),
         _ => return None,
     })
 }
@@ -586,6 +589,9 @@ mod tests {
         assert_eq!(read(&db, "smart_approvals").unwrap()["enabled"], true);
         assert_eq!(states["smart-approvals-2026-11"]["answer"], "on");
         assert_eq!(read(&db, "ui_prefs").unwrap()["gutterChanges"], false);
+        // ppm/154 phase D: the daily card and the archive offers on, auto-save off, each an explicit setting.
+        let learn = read(&db, "learn").unwrap();
+        assert_eq!((learn["daily_card"].as_bool(), learn["archive_offers"].as_bool(), learn["auto_save"].as_bool()), (Some(true), Some(true), Some(false)));
         // A second read is a no-op.
         let (_, again) = view_settle(&mut db).unwrap();
         assert!(!again.new_install && !again.in_settings);

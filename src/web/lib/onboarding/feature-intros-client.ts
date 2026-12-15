@@ -12,7 +12,7 @@ const base = (id: string) => `/api/feature-intros/${encodeURIComponent(id)}`;
 const KNOWN_SETTINGS: readonly FeatureIntroSetting[] = [
   "assistant_permission_mode", "voice_messages", "voice_self_learning", "assistant_settings_tools", "remembered_approvals",
   "web_browser", "telegram_card_desk", "agent_org", "smart_approvals", "voice_replies", "next_message_suggestions",
-  "learn_reflector",
+  "learn_reflector", "learn_daily_card", "learn_auto_save", "learn_archive_offers",
 ];
 const isKnownSetting = (value: unknown): value is FeatureIntroSetting =>
   typeof value === "string" && (KNOWN_SETTINGS as readonly string[]).includes(value);
@@ -27,7 +27,7 @@ export function featureIntroSettingsLink(intro: Pick<FeatureIntro, "setting" | "
   // The org chart has no Settings pane of its own yet: the tour is the only place to decide.
   if (intro.setting === "agent_org") return null;
   // Learning's switches are in the Learning window, which Settings does not link to.
-  if (intro.setting === "learn_reflector") return null;
+  if (intro.setting?.startsWith("learn_")) return null;
   if (intro.setting === "remembered_approvals" || intro.setting === "smart_approvals") return { category: "approvals", label: "Choose in Settings → Approvals instead" };
   if (intro.setting === "web_browser") return { category: "web-browser", label: "Choose in Settings → Web Browser instead" };
   if (intro.setting === "next_message_suggestions") return { category: "ai-provider", label: "Choose in Settings → AI Provider instead" };
