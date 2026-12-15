@@ -127,8 +127,21 @@ export interface SessionLessons {
   learned: Array<{ ledgerId: number; itemId: string; lesson: string; place: LessonTarget; canUndo: boolean }>;
 }
 
+/** The answer of `/lessons` as the line reads it: null for anything that is not an object, empty lists for missing ones
+ *  (an older server, a mocked fetch), so a short answer never takes the chat tab down. */
+export function asSessionLessons(v: unknown): SessionLessons | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Partial<SessionLessons>;
+  return {
+    suggested: typeof o.suggested === "number" ? o.suggested : 0,
+    items: Array.isArray(o.items) ? o.items : [],
+    learned: Array.isArray(o.learned) ? o.learned : [],
+  };
+}
+
 /** "PPM suggested 2 lessons" / "PPM learned: …" — the words of the line under a chat; null when it has nothing. */
-export function sessionLessonsText(v: SessionLessons | null): string | null {
+export function sessionLessonsText(raw: SessionLessons | null): string | null {
+  const v = asSessionLessons(raw);
   if (!v) return null;
   const first = v.learned[0];
   if (first) return "PPM learned: " + first.lesson + (v.learned.length > 1 ? " (+" + (v.learned.length - 1) + " more)" : "");

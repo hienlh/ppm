@@ -8,7 +8,7 @@ import { Lightbulb } from "@/lib/icons";
 import { toast } from "sonner";
 import { fetchSessionLessons, undoChange } from "@/lib/learn-api";
 import { openLearning } from "@/components/learning/open-learning";
-import { sessionLessonsText, type SessionLessons } from "../../../shared/learn-items";
+import { asSessionLessons, sessionLessonsText, type SessionLessons } from "../../../shared/learn-items";
 
 const LEARN_CHANGED_EVENT = "learn:changed";
 
@@ -17,7 +17,7 @@ export function LessonsLine({ sessionId, projectName, idle }: { sessionId: strin
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => {
     if (!sessionId) { setData(null); return; }
-    fetchSessionLessons(sessionId).then(setData).catch(() => setData(null));
+    fetchSessionLessons(sessionId).then((v) => setData(asSessionLessons(v))).catch(() => setData(null));
   }, [sessionId]);
   useEffect(() => { load(); }, [load]);
   useEffect(() => {

@@ -20,6 +20,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSy
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { openLearningFromRail } from "./fixtures/learn-open-learning.mjs";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
 const need = (k) => process.env[k] || assert.fail(k + " is not set");
@@ -183,7 +184,8 @@ try {
   await asst.context().close();
   console.log("PASS both lesson cards show in the PPM Assistant");
 
-  const palette = pg.getByRole("button", { name: "More" });
+  // The chat's own ··· (the pinned rail of ppm/164 has a "More" too).
+  const palette = pg.locator("[data-footer-cluster]:visible").getByRole("button", { name: "More", exact: true });
   await palette.click();
   await pg.getByRole("menuitem", { name: "Learn from this turn" }).or(pg.getByText("Learn from this turn")).first().click();
   await pg.getByText("This uses one Claude Haiku call").waitFor({ timeout: 10000 });
@@ -195,7 +197,7 @@ try {
 
   // Chat A ended on a stop bar, which says why on its own, so its run line (and Runs) is hidden: open from the rail.
   assert.equal(await pg.locator('[data-testid="run-outcome-line"]:visible').count(), 0, "the stop bar speaks for the run");
-  await pg.locator('[data-rail-util="learning"]').click();
+  await openLearningFromRail(pg);
   const learning = pg.locator('[data-learning-app="window"]');
   await learning.waitFor({ timeout: 15000 });
   await learning.locator('[data-testid="learning-tab-proposals"]').click();
