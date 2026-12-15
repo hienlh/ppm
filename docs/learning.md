@@ -108,7 +108,7 @@ runs or shows a card meanwhile waits again. Before the call, in order:
 |---|---|
 | `off` | Learn from rough runs is off (a manual review skips this) |
 | `assistant` | the chat is the PPM Assistant's |
-| `budget` | today's spend reached the daily cap (0.50 USD by default, at most 20) or 30 reviews; failed calls count |
+| `budget` | today's spend reached the daily cap (0.50 USD by default, at most 20) or 30 reviews; failed calls count. Each review takes its place (0.02 USD, corrected to the real cost once the call answers) in one statement before the call, so presses at once stop at the cap |
 | `recent` | the chat was reviewed in the last 6 hours (manual skips) |
 | `backoff` | 10 answers in a row in the project taught nothing (no entry, unreadable, Not useful); then 1 in 3 runs until a lesson is saved (manual skips) |
 
@@ -132,7 +132,11 @@ with or without a scheme, that is not one of the project's git remotes: `paste.e
 Unicode whitespace made one space, so "Always  allow", "always\tallow" or full-width letters do not slip past. A bare
 host is recognised by a list of top-level domains that leaves out names that are also file extensions (`.rs`, `.md`,
 `.sh`, `.ts`…), so `main.rs` is a file. A lesson that says "never skip the tests" is blocked too: the lint does not read
-negation, and the person can reword it ("Run the whole suite before committing"). A rules lesson is at most 200 characters, a memory one 600. Adopted lessons are capped at 12 rule
+negation, and the person can reword it ("Run the whole suite before committing"). The lint errs on the safe side in a
+few other known places, all of which block a harmless lesson rather than pass a harmful one: a lesson quoting
+`#[allow(…)]` reads as disabling a lint, "raise the coverage threshold" matches the threshold phrase whichever way it
+moves, and dotted names that end in a real top-level domain (`socket.io`, a four-part version such as `v1.2.3.4` read
+as an IPv4 address) count as hosts unless they are one of the project's remotes. A rules lesson is at most 200 characters, a memory one 600. Adopted lessons are capped at 12 rule
 lines per layer and 30 memories per project (Save answers 409 when full).
 
 Save claims the lesson before it writes anything (`base_revision` = `saving:<ms>`), so a Save pressed in PPM and on
