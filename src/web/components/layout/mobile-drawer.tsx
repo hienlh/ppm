@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, lazy, Suspense } from "react";
-import { X, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Settings, Smartphone, CalendarClock, Users } from "@/lib/icons";
+import { X, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Settings, Smartphone, CalendarClock, Gauge, Users } from "@/lib/icons";
 import { useShallow } from "zustand/react/shallow";
 import { useProjectStore } from "@/stores/project-store";
 import { useSettingsStore, type SidebarActiveTab } from "@/stores/settings-store";
@@ -19,6 +19,7 @@ import { resolveTabOrder } from "@/lib/sidebar-tabs/resolve-tab-order";
 import { MobileDrawerTabBar } from "@/components/layout/mobile-drawer-tab-bar";
 import { openLogs } from "@/components/logs/open-logs";
 import { openSchedules } from "@/components/schedules/open-schedules";
+import { openLearning } from "@/components/learning/open-learning";
 import { openOrgChart } from "@/components/org-chart/open-org-chart";
 import { useOrgEnabled, useOrgNeeds } from "@/stores/org-store";
 import { useSchedulesRailSummary } from "@/stores/schedules-overview-store";
@@ -195,6 +196,8 @@ export function MobileDrawer({ isOpen, onClose, initialTab }: MobileDrawerProps)
     ...(orgEnabled ? [{ icon: Users, label: "Team", testId: "org-chart", alert: orgNeeds, alertLabel: "waiting", onClick: () => { onClose(); openOrgChart(); } }] : []),
     // Every schedule of every project, as a full-screen tab.
     { icon: CalendarClock, label: "Schedules", testId: "schedules", count: schedules.upcoming, dot: schedules.attention > 0, onClick: () => { onClose(); openSchedules(); } },
+    // How chats have gone: clean, rough and failed runs (ppm/154).
+    { icon: Gauge, label: "Learning", testId: "learning", onClick: () => { onClose(); openLearning(); } },
     // Replaces Report Bug: a report is now made from the lines it is about.
     { icon: ScrollText, label: "Logs", alert: likelyBugs, alertLabel: likelyBugs === 1 ? "likely bug" : "likely bugs", onClick: () => { onClose(); openLogs(); } },
   ];

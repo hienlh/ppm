@@ -18,7 +18,8 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations. The merged schema starts at
 // `once::MERGED_SCHEMA_FIRST` (20), above the 0.28 line's 12 and `rust-rewrite`'s 13, whose numbers 5 to 12 meant
 // different changes; data migrations are decided by name in `once`, never by comparing this number.
-pub const SCHEMA_VERSION: i64 = once::MERGED_SCHEMA_FIRST;
+// 21: the learn and overnight tables (`run_outcomes`, `learn_*`, `overnight_*`, ppm/154, ppm/162).
+pub const SCHEMA_VERSION: i64 = once::MERGED_SCHEMA_FIRST + 1;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -640,6 +641,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
     db.execute_batch(include_str!("proxy/schema.sql"))?;
     db.execute_batch(include_str!("jira/schema.sql"))?;
     db.execute_batch(include_str!("tasks/schema.sql"))?;
+    crate::learn::ensure_schema(&db)?;
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {
         db.execute("ALTER TABLE manager_chats ADD COLUMN approves INTEGER NOT NULL DEFAULT 0", [])?;
     }

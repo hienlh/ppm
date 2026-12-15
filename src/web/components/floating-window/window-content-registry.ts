@@ -26,6 +26,7 @@ export const WINDOW_CONTENT: Record<WindowKind, PreloadableComponent<WindowConte
   settings: lazyWithPreload(() => import("@/components/settings/settings-window-content")),
   logs: lazyWithPreload(() => import("@/components/logs/logs-window-content")),
   schedules: lazyWithPreload(() => import("@/components/schedules/schedules-window-content")),
+  learning: lazyWithPreload(() => import("@/components/learning/learning-window-content")),
   "org-chart": lazyWithPreload(() => import("@/components/org-chart/org-chart-window-content")),
   "release-notes": lazyWithPreload(() => import("@/components/release-notes/release-notes-window-content")),
   "web-browser": lazyWithPreload(() => import("@/components/web-browser/web-browser-window-content")),
@@ -43,6 +44,7 @@ export function windowTitle(kind: WindowKind, payload?: Record<string, unknown>)
   if (kind === "settings") return "Settings";
   if (kind === "logs") return "Logs";
   if (kind === "schedules") return "Schedules";
+  if (kind === "learning") return "Learning";
   if (kind === "org-chart") return "Agent team";
   if (kind === "release-notes") return "Release notes";
   if (kind === "web-browser") return "Browser";

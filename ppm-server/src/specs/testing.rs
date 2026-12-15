@@ -319,6 +319,8 @@ pub(super) async fn task_check(
         &kind,
     )?;
     let run = report(&s, &path, &command, 300).await?;
+    // ppm/154: the verdict rides on the scorecard row of the chat's turn that asked for it.
+    crate::learn::scorecard::note_spec_verdict(&name, &slug, &id, &kind, run["verdict"]["outcome"].as_str().unwrap_or(""));
     let result=api::db(s.clone(),{
         let (s,name,slug,id)=(s.clone(),name.clone(),slug.clone(),id.clone());
         move|_db|{

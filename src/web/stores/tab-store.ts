@@ -32,6 +32,7 @@ export type TabType =
   | "web-browser"
   | "logs"
   | "schedules"
+  | "learning"
   | "org-chart"
   | "waiting"
   | "assistant"

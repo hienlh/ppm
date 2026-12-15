@@ -11,6 +11,7 @@ mod memory;
 mod tasks;
 mod teams;
 mod journal;
+mod learn;
 mod extensions;
 mod lsp;
 mod codex;
@@ -811,6 +812,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
         .route("/api/project/{name}/designs/{slug}/shares/{id}/changes", get(design_share::links::changes))
         .route("/api/design-preview", axum::routing::post(design_preview::mint))
         .merge(journal::routes())
+        .merge(learn::routes())
         .merge(notifications::routes())
         .merge(schedules::routes())
         .merge(teams::routes())

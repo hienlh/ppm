@@ -60,6 +60,7 @@ const POPPABLE_TAB_TYPES: Record<TabType, boolean> = {
   "web-browser": false,
   logs: false,
   schedules: false,
+  learning: false,
   "org-chart": false,
   // The Assistant lives in a floating window on a desktop and comes back in one after a reload.
   assistant: true,

@@ -54,7 +54,7 @@ export const DOCK_ALLOWED_TAB_TYPES = new Set<TabType>(["terminal", "system-moni
  * context-menu item that offers it. Split across two files, adding a window kind meant
  * remembering both, and one of them was always the one that got forgotten.
  */
-export const NON_POPPABLE_TAB_TYPES = new Set<TabType>(["system-monitor", "settings", "problems", "logs", "schedules", "org-chart"]);
+export const NON_POPPABLE_TAB_TYPES = new Set<TabType>(["system-monitor", "settings", "problems", "logs", "schedules", "learning", "org-chart"]);
 
 /**
  * Tab types that may float in a window but never move into picture-in-picture.
@@ -274,6 +274,9 @@ export function deriveTabId(type: TabType, metadata?: Record<string, unknown>): 
     // One list of every schedule: on a phone a second open focuses the first.
     case "schedules":
       return "schedules";
+    // One Learning view: on a phone a second open focuses the first.
+    case "learning":
+      return "learning";
     // One team chart: on a phone a second open focuses the first.
     case "org-chart":
       return "org-chart";

@@ -1509,6 +1509,9 @@ struct Run {
     /// The provider has sent something in this run, and has said `done` at least once.
     heard: bool,
     answered: bool,
+    /// The running turn's scorecard (ppm/154), and the origin each queued follow-up came through.
+    tally: Option<crate::learn::scorecard::Tally>,
+    origins: HashMap<String, String>,
 }
 
 impl Run {
@@ -1541,6 +1544,10 @@ pub(crate) struct Recorder {
     scrubber: crate::vault::scrubber::TurnSecretScrubber,
     vault_names: Box<dyn Fn() -> Vec<String> + Send + Sync>,
     run: Option<Run>,
+    /// Where finished turns are graded (the chat sets it; ppm/154). None: nothing is scored.
+    scores: Option<crate::learn::scorecard::ScoreSink>,
+    /// The last finished turn and when it ended, for a correction in the person's next message.
+    last_done: Option<(String, i64)>,
 }
 
 impl Recorder {
@@ -1551,7 +1558,34 @@ impl Recorder {
         scrubber: crate::vault::scrubber::TurnSecretScrubber,
         vault_names: Box<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Self {
-        Self { home, session, provider, scrubber, vault_names, run: None }
+        Self { home, session, provider, scrubber, vault_names, run: None, scores: None, last_done: None }
+    }
+
+    /// Finished turns go to `sink` from here on (ppm/154's scorecard).
+    pub(crate) fn set_scores(&mut self, sink: crate::learn::scorecard::ScoreSink) {
+        self.scores = Some(sink);
+    }
+
+    /// An approval this turn asked for was a hard limit.
+    pub(crate) fn note_hard_limit(&mut self) {
+        if let Some(t) = self.run.as_mut().and_then(|r| r.tally.as_mut()) {
+            t.hard_limits += 1;
+        }
+    }
+
+    /// Hands the running turn's tally to the sink as finished.
+    fn finish_turn(&mut self, end_kind: &'static str) {
+        let now = now_ms();
+        let Some(run) = self.run.as_mut() else { return };
+        let Some(tally) = run.tally.take() else { return };
+        let turn = run.turn.clone();
+        let outcome = tally.finish(turn.clone(), end_kind, now);
+        if let Some(turn) = turn {
+            self.last_done = Some((turn, now));
+        }
+        if let Some(sink) = &self.scores {
+            sink(crate::learn::scorecard::ScoreEvent::Finished(outcome));
+        }
     }
 
     fn row(&self, trace_id: &str, origin: &str, turn: Option<String>, source: &'static str, ts: i64, payload: Value) {
@@ -1597,6 +1631,13 @@ impl Recorder {
     /// pushed into the live stream and opens a turn of its own (`traceFollowUp`). Says whether a run was opened.
     pub(crate) fn user_message(&mut self, msg: &Value, origin: &str) -> bool {
         let turn = uuid::Uuid::new_v4().to_string();
+        if let (Some(sink), Some((done, at))) = (&self.scores, self.last_done.take()) {
+            use crate::learn::scorecard::{is_correction, ScoreEvent, CORRECTION_WINDOW_MS};
+            let person = matches!(origin, "ws" | "telegram");
+            if person && now_ms() - at <= CORRECTION_WINDOW_MS && is_correction(msg["content"].as_str().unwrap_or("")) {
+                sink(ScoreEvent::Corrected { turn_id: done });
+            }
+        }
         let mut payload = user_message_payload(msg);
         let opened = self.run.is_none();
         if opened {
@@ -1622,6 +1663,8 @@ impl Recorder {
                 open: None,
                 heard: false,
                 answered: false,
+                tally: Some(crate::learn::scorecard::Tally::new(now_ms(), origin)),
+                origins: HashMap::new(),
             });
         } else {
             self.close_block();
@@ -1631,8 +1674,11 @@ impl Recorder {
                 run.turn = Some(turn.clone());
                 // Queued ids still here at an idle point were merged into the turn that just ended.
                 run.pending.clear();
+                run.origins.clear();
+                run.tally = Some(crate::learn::scorecard::Tally::new(now_ms(), origin));
             } else {
                 run.pending.push_back(turn.clone());
+                run.origins.insert(turn.clone(), origin.to_owned());
             }
             run.sync_active();
             if payload.get("priority").is_none() {
@@ -1679,9 +1725,14 @@ impl Recorder {
             self.close_block();
             let run = self.run.as_mut().expect("live run");
             run.turn = run.pending.pop_front();
+            let origin = run.turn.as_ref().and_then(|t| run.origins.remove(t)).unwrap_or_else(|| run.origin.clone());
+            run.tally = Some(crate::learn::scorecard::Tally::new(now, &origin));
         }
         let run = self.run.as_mut().expect("live run");
         let kind = event["type"].as_str().unwrap_or("").to_owned();
+        if let Some(tally) = run.tally.as_mut() {
+            tally.see(event);
+        }
         if matches!(kind.as_str(), "text" | "thinking") && event["content"].is_string() {
             let parent = event["parentToolUseId"].as_str().map(str::to_owned);
             let content = event["content"].as_str().unwrap_or("");
@@ -1721,6 +1772,8 @@ impl Recorder {
                 WRITER.alias(&self.home, new, &run.trace_id.clone());
             }
         } else if kind == "done" {
+            self.finish_turn("done");
+            let run = self.run.as_mut().expect("live run");
             run.turn = None;
             run.answered = true;
             run.sync_active();
@@ -1731,6 +1784,11 @@ impl Recorder {
     /// A row PPM writes about the session itself: an answer, an abort, a refusal (`traceServerEvent`).
     pub(crate) fn server(&mut self, payload: Value) {
         self.close_block();
+        if payload["type"] == "turn_aborted" {
+            if let Some(t) = self.run.as_mut().and_then(|r| r.tally.as_mut()) {
+                t.cancelled = true;
+            }
+        }
         let (trace_id, origin, turn) = match &self.run {
             Some(run) => (run.trace_id.clone(), run.origin.clone(), run.turn.clone()),
             None => (self.session.clone(), "unknown".to_owned(), None),
@@ -1741,6 +1799,11 @@ impl Recorder {
     /// `traceApproval`: the answer to an approval or a question, whoever gave it.
     pub(crate) fn approval(&mut self, request_id: &str, approved: bool, data: Option<&Value>) {
         let mut payload = json!({"type": "approval_resolved", "requestId": request_id, "approved": approved});
+        if !approved {
+            if let Some(t) = self.run.as_mut().and_then(|r| r.tally.as_mut()) {
+                t.approvals_denied += 1;
+            }
+        }
         if let Some(data) = data.filter(|d| !d.is_null()) {
             payload["data"] = data.clone();
         }
@@ -1753,6 +1816,7 @@ impl Recorder {
             return;
         }
         self.server(json!({"type": "run_failed", "message": message}));
+        self.finish_turn("run_failed");
         self.run = None;
         submit(Job::Flush);
     }
@@ -1761,6 +1825,9 @@ impl Recorder {
     /// `no_done` when the provider returned mid-turn, `consumer_closed` when the reader stopped.
     pub(crate) fn end(&mut self, consumer_closed: bool) {
         self.close_block();
+        if self.run.as_ref().is_some_and(|r| r.turn.is_some()) {
+            self.finish_turn(if consumer_closed { "consumer_closed" } else { "no_done" });
+        }
         let Some(run) = self.run.take() else { return };
         if let Some(turn) = run.turn.clone().or_else(|| run.pending.front().cloned()) {
             let reason = if consumer_closed { "consumer_closed" } else { "no_done" };
@@ -1900,6 +1967,74 @@ mod tests {
 
     fn recorder(home: &FsPath, session: &str) -> Recorder {
         Recorder::new(home.to_path_buf(), session.into(), "claude", Default::default(), Box::new(|| vec!["db-password".into()]))
+    }
+
+    fn scored(trace: &mut Recorder) -> std::sync::Arc<Mutex<Vec<crate::learn::scorecard::ScoreEvent>>> {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        trace.set_scores(std::sync::Arc::new(move |e| sink.lock().unwrap().push(e)));
+        seen
+    }
+
+    #[test]
+    fn each_finished_turn_is_scored_and_a_correction_marks_the_one_before() {
+        use crate::learn::scorecard::ScoreEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = recorder(dir.path(), "s-score");
+        let seen = scored(&mut trace);
+        trace.user_message(&json!({"content": "fix it"}), "ws");
+        trace.observe(&json!({"type": "tool_result", "isError": true, "output": "boom"}));
+        trace.approval("req-1", false, None);
+        trace.note_hard_limit();
+        trace.observe(&json!({"type": "done", "sessionId": "s-score", "resultSubtype": "success", "costUsd": 0.2}));
+        let first = match seen.lock().unwrap().first().cloned() {
+            Some(ScoreEvent::Finished(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((first.end_kind, first.origin.as_str()), ("done", "ws"));
+        assert_eq!((first.tally.tool_errors, first.tally.approvals_denied, first.tally.hard_limits), (1, 1, 1));
+        assert_eq!(first.tally.cost_usd, Some(0.2));
+        // A scheduler's message is no correction, whatever it says; a person's is.
+        trace.user_message(&json!({"content": "sai rồi"}), "scheduler");
+        trace.observe(&json!({"type": "done", "sessionId": "s-score", "resultSubtype": "success"}));
+        assert_eq!(seen.lock().unwrap().len(), 2, "no correction from a schedule");
+        trace.user_message(&json!({"content": "Sai rồi, file kia cơ"}), "ws");
+        let turn = match &seen.lock().unwrap()[1] {
+            ScoreEvent::Finished(o) => o.turn_id.clone().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(seen.lock().unwrap()[2], ScoreEvent::Corrected { turn_id: turn });
+        // A follow-up queued behind a running turn is its own turn, with its own origin.
+        trace.user_message(&json!({"content": "and this"}), "telegram");
+        trace.observe(&json!({"type": "done", "sessionId": "s-score", "resultSubtype": "success"}));
+        trace.observe(&json!({"type": "text", "content": "next"}));
+        trace.observe(&json!({"type": "done", "sessionId": "s-score", "resultSubtype": "error_max_turns"}));
+        let events = seen.lock().unwrap().clone();
+        let finished: Vec<_> = events.iter().filter_map(|e| match e { ScoreEvent::Finished(o) => Some(o.clone()), _ => None }).collect();
+        assert_eq!(finished.len(), 4);
+        assert_eq!(finished[3].origin, "telegram");
+        assert_eq!(finished[3].tally.subtype.as_deref(), Some("error_max_turns"));
+    }
+
+    #[test]
+    fn a_stopped_or_failed_turn_is_scored_once() {
+        use crate::learn::scorecard::ScoreEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let mut trace = recorder(dir.path(), "s-stop");
+        let seen = scored(&mut trace);
+        trace.user_message(&json!({"content": "go"}), "ws");
+        trace.heard();
+        trace.server(json!({"type": "turn_aborted", "reason": "ws_cancel"}));
+        trace.claude_stopped("s-stop");
+        trace.user_message(&json!({"content": "again"}), "ws");
+        trace.fail("CLI died");
+        trace.user_message(&json!({"content": "third"}), "ws");
+        trace.end(false);
+        let kinds: Vec<_> = seen.lock().unwrap().iter().map(|e| match e {
+            ScoreEvent::Finished(o) => (o.end_kind, o.tally.cancelled),
+            other => panic!("{other:?}"),
+        }).collect();
+        assert_eq!(kinds, vec![("done", true), ("run_failed", false), ("no_done", false)]);
     }
 
     #[test]
