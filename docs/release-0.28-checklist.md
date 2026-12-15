@@ -32,6 +32,12 @@ publishing 0.28.
   - The container test covers this from 0.26.30: scenario F (bun, systemd), F-npm (npm, systemd) and G (bun,
     `ppm start`).
 
+## Release notes: lines to include
+
+- [ ] Voice (ppm/156): "The web mic now uses the browser's speech recognition by default (audio goes to the browser
+      vendor); switch back in Settings → Speech to text." It applies to every browser with no saved choice, existing
+      ones included (anh, card d5d6c1f8). The PPM Android app and Telegram voice messages still use Whisper on the host.
+
 ## Decisions still open (anh)
 
 1. **An npm-installed 0.27 cannot upgrade itself.**

@@ -102,6 +102,17 @@ pub(crate) fn start(s: &Server, job: Job, seams: Seams) -> (Arc<stream::Stream>,
     (stream, is_new)
 }
 
+/// The later pieces' Haiku calls, running beside the opening's; cancelled when the reading ends before them.
+struct Later(Vec<tokio::task::JoinHandle<Option<spoken::SpokenText>>>);
+
+impl Drop for Later {
+    fn drop(&mut self) {
+        for call in &self.0 {
+            call.abort();
+        }
+    }
+}
+
 async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<Entry, Failed> {
     // Looked up again inside the stream: a reading of this answer that ended between the caller's lookup and this
     // stream's start has stored its reply by now, and reading it a second time would cost a Haiku call and a file.
@@ -111,36 +122,84 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
     let started = std::time::Instant::now();
     let settings = api::db(s.clone(), |db| Ok(crate::speech::tts::settings::read(db))).await.map_err(|e| Failed::NotRead(e.1))?;
     let hint = lang_memo::language_of(&job.session_id, jiff::Timestamp::now().as_millisecond());
-    let scrub = |t: &str| s.vault.scrubber.scrub(t, Some(&job.session_id));
-    let ask_seam = seams.ask.clone();
-    let built = spoken::build_spoken_text(speech_part(&job.answer), hint.as_deref(), &scrub, |system, prompt| async move {
-        match ask_seam {
-            Some(f) => f(system, prompt),
-            None => crate::speech::voice::ask_claude_haiku(s, &system, &prompt, spoken::SPOKEN_HAIKU_TIMEOUT_MS).await,
-        }
-    })
-    .await;
-    let Some(spoken) = built else { return Err(Failed::NothingToRead) };
-    let built_ms = started.elapsed().as_millis();
-    let input = SynthInput {
-        text: &spoken.text,
-        lang: &spoken.lang,
-        sid: settings["sid"].as_i64().unwrap_or(0),
-        speed: settings["speed"].as_f64().unwrap_or(1.0),
-        steps: crate::speech::tts::settings::steps(&settings),
+    // What reaches Haiku and the voice: vault values out, then secrets, home paths and emails, as the next-step
+    // suggestions do (`suggestions/live.rs`). Owned, so a later piece's task can take a copy.
+    let scrub = {
+        let (s, sid) = (s.clone(), job.session_id.clone());
+        move |t: &str| crate::logs::redact::redact_log_text_keeping_chats(&s.vault.scrubber.scrub(t, Some(&sid)))
     };
+    // One Haiku call; the tests' seam stands in for it.
+    let Seams { audio: audio_opts, ask: ask_seam } = seams;
+    let ask = {
+        let s = s.clone();
+        move |system: String, prompt: String| {
+            let (ask_seam, s) = (ask_seam.clone(), s.clone());
+            async move {
+                match ask_seam {
+                    Some(f) => f(system, prompt),
+                    None => crate::speech::voice::ask_claude_haiku(&s, &system, &prompt, spoken::SPOKEN_HAIKU_TIMEOUT_MS).await,
+                }
+            }
+        }
+    };
+    let Some(plan) = spoken::plan(speech_part(&job.answer), hint.as_deref(), &scrub) else { return Err(Failed::NothingToRead) };
+    // A long answer is read in pieces, the opening first (review N2: Haiku took ~10 s for 1,400 characters, so 4,000 at
+    // once kept the listener waiting ~25 s for the first sound).
+    let (opening, later) = match plan {
+        spoken::Plan::Ready(t) => (Ok(t), Vec::new()),
+        spoken::Plan::Whole(stripped) => (Err(stripped), Vec::new()),
+        spoken::Plan::Pieces(mut pieces) => {
+            let opening = pieces.remove(0);
+            (Err(opening), pieces)
+        }
+    };
+    // Every later piece's Haiku call starts now, beside the opening's, and the pieces are read in order.
+    let mut later = Later(
+        later
+            .into_iter()
+            .map(|text| {
+                let (ask, scrub, hint) = (ask.clone(), scrub.clone(), hint.clone());
+                tokio::spawn(async move { spoken::spoken_by_haiku(&text, hint.as_deref(), &scrub, ask).await })
+            })
+            .collect(),
+    );
+    let (sid, speed, steps) = (settings["sid"].as_i64().unwrap_or(0), settings["speed"].as_f64().unwrap_or(1.0), crate::speech::tts::settings::steps(&settings));
     let first_audio_ms = Arc::new(std::sync::OnceLock::<u128>::new());
     let first = first_audio_ms.clone();
     let on_chunk: crate::speech::tts::runner::OnChunk = Box::new(move |pcm, sample_rate| {
         first.get_or_init(|| started.elapsed().as_millis());
         sink.chunk(pcm, sample_rate);
     });
-    let made = audio::synthesize(&s.home, &input, seams.audio, Some(on_chunk)).await.map_err(Failed::NotRead)?;
+    // A failed opening ends the reading at once, the later pieces' calls with it (`Later` cancels them).
+    let spoken = match opening {
+        Ok(ready) => Some(ready),
+        Err(text) => spoken::spoken_by_haiku(&text, hint.as_deref(), &scrub, ask).await,
+    };
+    let spoken = spoken.ok_or(Failed::NothingToRead)?;
+    let built_ms = started.elapsed().as_millis();
+    let mut reading = audio::Reading::start(&s.home, audio_opts, Some(on_chunk)).await.map_err(Failed::NotRead)?;
+    reading.read(&SynthInput { text: &spoken.text, lang: &spoken.lang, sid, speed, steps }).await.map_err(Failed::NotRead)?;
+    for piece in later.0.iter_mut() {
+        // In the opening's language: one reply is one voice. A piece Haiku says has nothing to read (skip, or a
+        // language the voice cannot read) leaves no hole, so the next one follows. A piece that cannot be read ends
+        // the reply where the listener is: what was heard stays the reply, and nothing after the hole is read (`read`
+        // logs why); so does a call that died (`Err`).
+        let more = match piece.await {
+            Ok(Some(more)) => more,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
+        if reading.read(&SynthInput { text: &more.text, lang: &spoken.lang, sid, speed, steps }).await.is_err() {
+            break;
+        }
+    }
+    drop(later);
+    let made = reading.finish().await.map_err(Failed::NotRead)?;
     let entry = Entry {
         path: made.path.to_string_lossy().into_owned(),
         duration_sec: (made.duration_sec * 10.0).round() / 10.0,
         lang: spoken.lang.clone(),
-        sid: input.sid,
+        sid,
         created_at: now_iso(),
     };
     let (home, sid, keys, stored) = (s.home.clone(), job.session_id.clone(), job.keys.clone(), entry.clone());
@@ -205,6 +264,114 @@ mod tests {
         let (stream, new) = start(&s, job, seams);
         assert!(new);
         assert_eq!(stream.wait().await, Outcome::Made(Made { entry: stored, keys }));
+    }
+
+    #[tokio::test]
+    async fn haiku_never_sees_a_secret_an_email_or_a_home_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        let asked = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = asked.clone();
+        let seams = Seams {
+            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true },
+            ask: Some(Arc::new(move |_, prompt| {
+                *seen.lock().unwrap() = prompt;
+                Err("no account".into())
+            })),
+        };
+        let answer = "I rotated the key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123 for you. Mail ann@example.com if it fails, \
+            the log sits in /home/ann/logs. Step 1 is done and step 2 starts tomorrow at 9.";
+        let job = Job { session_id: uuid::Uuid::new_v4().to_string(), answer: answer.into(), keys: events::keys_of(answer, None, None), source: "ws", anchor: None, requested: true };
+        let (stream, _) = start(&s, job, seams);
+        let _ = stream.wait().await;
+        let prompt = asked.lock().unwrap().clone();
+        assert!(prompt.contains("Step 1 is done"), "{prompt}");
+        for leaked in ["sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123", "ann@example.com", "/home/ann"] {
+            assert!(!prompt.contains(leaked), "{leaked} reached Haiku: {prompt}");
+        }
+    }
+
+    /// Reads a three-piece answer (11 "Alpha" sentences, 44 "Bravo", 10 "Delta": exactly the opening, the middle and
+    /// the rest) with `bravo` as Haiku's answer for the middle. What the speech process was asked to read, in order,
+    /// what the stream carried, and how it ended.
+    async fn read_three_pieces(bravo: Result<String, String>) -> (Vec<String>, Vec<Vec<u8>>, Outcome) {
+        let _serial = crate::speech::tts::runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        let (log, wav) = (dir.path().join("said.log"), dir.path().join("piece.wav"));
+        std::fs::write(&wav, crate::speech::tts::pauses::wav16(&[0.5; 10], 1000)).unwrap();
+        // A speech process that notes each request, streams one piece of sound, and fails on "FAILSYNTH".
+        let script = dir.path().join("synth.sh");
+        crate::test_fake_script::write_fake_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nreq=$(cat)\nprintf '%s\\n' \"$req\" >> '{log}'\n\
+                 case \"$req\" in *FAILSYNTH*) echo '{{\"ok\":false,\"error\":\"synth died\"}}'; exit 0;; esac\n\
+                 out=$(printf '%s' \"$req\" | sed -n 's/.*\"outPath\":\"\\([^\"]*\\)\".*/\\1/p')\ncp '{wav}' \"$out\"\n\
+                 echo '{{\"chunk\":\"BwAHAA==\",\"sr\":1000,\"atMs\":1}}'\n\
+                 echo '{{\"ok\":true,\"durationSec\":1,\"sampleRate\":1000,\"loadMs\":1,\"synthMs\":2}}'\n",
+                log = log.display(),
+                wav = wav.display()
+            ),
+        );
+        let bravo = Arc::new(bravo);
+        let seams = Seams {
+            audio: AudioOptions { synth_command: Some(vec![script.into_os_string()]), ffmpeg: Some(None), skip_memory_check: true },
+            ask: Some(Arc::new(move |_, prompt: String| {
+                if prompt.contains("Bravo") {
+                    (*bravo).clone()
+                } else if prompt.contains("Alpha") {
+                    Ok(r#"{"lang":"en","spoken":"ALPHA SPOKEN."}"#.into())
+                } else {
+                    Ok(r#"{"lang":"en","spoken":"DELTA SPOKEN."}"#.into())
+                }
+            })),
+        };
+        let answer = format!("{}{}{}", "Alpha step 1 is done here. ".repeat(11), "Bravo step 2 is done here. ".repeat(44), "Delta step 3 is done here. ".repeat(10));
+        let job = Job { session_id: uuid::Uuid::new_v4().to_string(), answer: answer.clone(), keys: events::keys_of(&answer, None, None), source: "ws", anchor: None, requested: true };
+        let (stream, _) = start(&s, job, seams);
+        let outcome = stream.wait().await;
+        let mut events = stream::follow(&stream.id);
+        let mut chunks = Vec::new();
+        while let Some(stream::Event::Chunk { pcm, .. }) = events.recv().await {
+            chunks.push(pcm.to_vec());
+        }
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        let said = said
+            .lines()
+            .map(|req| ["ALPHA SPOKEN", "Bravo step 2", "DELTA SPOKEN", "FAILSYNTH"].into_iter().find(|m| req.contains(m)).unwrap_or("?").to_owned())
+            .collect();
+        (said, chunks, outcome)
+    }
+
+    #[tokio::test]
+    async fn a_middle_haiku_cannot_write_is_read_as_it_is_between_the_other_two() {
+        let (said, chunks, outcome) = read_three_pieces(Err("Haiku is down".into())).await;
+        assert_eq!(said, ["ALPHA SPOKEN", "Bravo step 2", "DELTA SPOKEN"]);
+        let Outcome::Made(made) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(made.entry.duration_sec, 3.8, "three pieces and two pauses");
+        // Each pause goes out with the next piece's first sound, never before it is made (review n1).
+        let (sound, pause) = (vec![7u8, 0, 7, 0], vec![0u8; 800]);
+        assert_eq!(chunks, [sound.clone(), pause.clone(), sound.clone(), pause, sound]);
+    }
+
+    #[tokio::test]
+    async fn a_middle_haiku_skips_leaves_no_hole_so_the_last_piece_is_still_read() {
+        let (said, chunks, outcome) = read_three_pieces(Ok(r#"{"skip":true}"#.into())).await;
+        assert_eq!(said, ["ALPHA SPOKEN", "DELTA SPOKEN"]);
+        let Outcome::Made(made) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(made.entry.duration_sec, 2.4, "two pieces and one pause");
+        let (sound, pause) = (vec![7u8, 0, 7, 0], vec![0u8; 800]);
+        assert_eq!(chunks, [sound.clone(), pause, sound]);
+    }
+
+    #[tokio::test]
+    async fn a_middle_that_cannot_be_read_ends_the_reply_after_the_opening() {
+        let (said, chunks, outcome) = read_three_pieces(Ok(r#"{"lang":"en","spoken":"FAILSYNTH."}"#.into())).await;
+        assert_eq!(said, ["ALPHA SPOKEN", "FAILSYNTH"], "nothing after the hole is read");
+        let Outcome::Made(made) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(made.entry.duration_sec, 1.0, "the opening the listener heard is the reply");
+        assert_eq!(chunks, [vec![7u8, 0, 7, 0]], "no pause for a piece that never sounded");
     }
 
     #[test]

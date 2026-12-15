@@ -54,6 +54,17 @@ export async function streamAudioAllowed(): Promise<boolean> {
   return c.state === "running";
 }
 
+/**
+ * Pause and Resume of a reply playing as it is made: the page's one clock stops, so every piece
+ * already scheduled waits, and one arriving meanwhile is scheduled after them.
+ */
+export function suspendStreamAudio(): void {
+  void ctx?.suspend().catch(() => {});
+}
+export function resumeStreamAudio(): void {
+  void ctx?.resume().catch(() => {});
+}
+
 /** 16-bit little-endian PCM to float samples. */
 export function pcm16ToFloat(bytes: Uint8Array): Float32Array<ArrayBuffer> {
   const n = Math.floor(bytes.length / 2);

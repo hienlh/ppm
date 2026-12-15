@@ -27,6 +27,7 @@ import {
 import {
   clampCustomScale, parseViewStyle, type ViewStyle,
 } from "@/components/remote-desktop/remote-desktop-view-style";
+import { initialVoiceEngine } from "@/lib/speech-to-text-mode";
 
 export type GitStatusViewMode = "flat" | "tree";
 /** Chat History: every chat on its own row, or AI-opened chats folded under their creator. */
@@ -559,7 +560,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   remoteDesktopCodec: typeof _initial.remoteDesktopCodec === "string" ? _initial.remoteDesktopCodec : null,
   mobileWordWrap: _initial.mobileWordWrap ?? true,
   lspEnabled: _initial.lspEnabled ?? false,
-  voiceEngine: _initial.voiceEngine === "whisper" ? "whisper" : "browser",
+  voiceEngine: initialVoiceEngine(_initial.voiceEngine),
   tabWrap: _initial.tabWrap ?? false,
   editorTabStyle: (_initial.editorTabStyle === "boxed" || _initial.editorTabStyle === "pill") ? _initial.editorTabStyle : "default",
   sidebarActiveTab: isValidSidebarTab(_initial.sidebarActiveTab) ? _initial.sidebarActiveTab : "history",

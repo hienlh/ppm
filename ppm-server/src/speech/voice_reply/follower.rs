@@ -169,8 +169,17 @@ async fn speak_ended(s: Server, ended: Ended, turn_id: Option<String>, anchor: O
     if settings["enabled"] != true || (f.voice_path.is_none() && settings["when"] != "always") {
         return;
     }
+    // With the browser voice (the default) the tab that sent the message reads the answer itself; only a Telegram
+    // voice note needs a file made here.
+    if f.source != "telegram" && !crate::speech::tts::settings::host_reads_every_reply(&settings) {
+        return;
+    }
     let home = s.home.clone();
     if !tokio::task::spawn_blocking(move || crate::speech::tts::install::installed(&home)).await.unwrap_or(false) {
+        if f.source == "telegram" {
+            let lang = if super::spoken::looks_vietnamese(&ended.answer) { "vi" } else { "en" };
+            events::emit_no_voice(events::NoVoice { session_id: f.session_id.clone(), lang });
+        }
         return;
     }
     let keys = events::keys_of(&ended.answer, f.voice_path.as_deref(), turn_id.as_deref());

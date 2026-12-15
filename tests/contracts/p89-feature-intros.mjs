@@ -211,7 +211,9 @@ try {
   const tts = await call("rs", "GET", "/api/speech/tts/status");
   const ttsTs = await call("ts", "GET", "/api/speech/tts/status");
   // `settings.enabled` is left out: TS settles the voice-replies question on a new install, which ppm/89 H3 ports.
-  const ttsSame = (d) => d && { supported: d.supported, installed: d.installed, modelId: d.modelId, downloadBytes: d.downloadBytes, license: d.license, licenseAccepted: d.licenseAccepted, job: d.job, voices: d.voices, restrictions: d.restrictions, settings: { ...d.settings, enabled: undefined } };
+  // `settings.engine` is ppm-rs only (ppm/156: which voice reads, the browser's by default); checked on its own below.
+  const ttsSame = (d) => d && { supported: d.supported, installed: d.installed, modelId: d.modelId, downloadBytes: d.downloadBytes, license: d.license, licenseAccepted: d.licenseAccepted, job: d.job, voices: d.voices, restrictions: d.restrictions, settings: { ...d.settings, enabled: undefined, engine: undefined } };
+  check("tts status: RS reads with the browser's voice on a fresh home (ppm/156)", tts.json?.data?.settings?.engine === "browser", JSON.stringify(tts.json?.data?.settings));
   check(
     "tts status: RS answers as TS on a fresh home",
     tts.status === ttsTs.status && deepEq(ttsSame(tts.json?.data), ttsSame(ttsTs.json?.data)),

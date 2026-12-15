@@ -28,6 +28,11 @@ function getSpeechRecognition(): SpeechRecognitionConstructor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
+/** Whether this browser has a speech recogniser of its own (Chrome, Edge, Safari; Firefox has none). */
+export function browserRecognizerSupported(): boolean {
+  return typeof window !== "undefined" && getSpeechRecognition() !== null;
+}
+
 export function useVoiceInput(options?: { lang?: string }) {
   const [isListening, setIsListening] = useState(false);
   const [interimText, setInterimText] = useState("");
@@ -35,7 +40,7 @@ export function useVoiceInput(options?: { lang?: string }) {
   // Accumulate finalized text across multiple result events
   const finalizedRef = useRef("");
 
-  const supported = typeof window !== "undefined" && getSpeechRecognition() !== null;
+  const supported = browserRecognizerSupported();
 
   const start = useCallback(
     (onResult: (text: string, isFinal: boolean) => void) => {
