@@ -6,7 +6,7 @@ pub(super) async fn status(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Refusal
     let chat = resolve_chat(ctx, args).await.map_err(Refusal::Text)?;
     let id=chat.session_id.clone();
     let provider=chat.provider_id;
-    if !matches!(provider,"claude"|"codex") { return text("This provider has no managed account switch."); }
+    if !matches!(provider,"claude"|"codex") { return text("This provider has no managed account switch."); } // provider-lint: allow(managed account bindings exist only for Claude and Codex; reject other providers explicitly)
     let mut out=api::db(ctx.s.clone(),move|db|crate::accounts::session_status::read(db,&id,provider)).await.map_err(|e|Refusal::Text(e.1))?;
     let live=ctx.s.chats.collab_status(&chat.project.name,&chat.session_id);
     for key in ["phase","waitingFor","accountStatus","queueCount"] { out[key]=live[key].clone(); }
@@ -17,7 +17,7 @@ pub(super) async fn status(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Refusal
 
 pub(super) async fn switch(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Refusal> {
     let chat=resolve_chat(ctx,args).await.map_err(Refusal::Text)?;
-    if !matches!(chat.provider_id,"claude"|"codex") { return text("This provider has no managed account switch."); }
+    if !matches!(chat.provider_id,"claude"|"codex") { return text("This provider has no managed account switch."); } // provider-lint: allow(managed account switching supports only Claude and Codex; no inferred fallback)
     let target=args["accountId"].as_str().filter(|s|!s.is_empty()).ok_or_else(||Refusal::Text("accountId is required".into()))?.to_owned();
     let (id,provider,lookup)=(chat.session_id.clone(),chat.provider_id,target.clone());
     let (before,label)=api::db(ctx.s.clone(),move|db|{

@@ -231,7 +231,7 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
         // A switch onto an account at its own usage cap is refused: the chat's next turn would only move it away again.
         if let Some(record)=crate::accounts::store::account(c,provider,account_id)? {
             if record["reauthRequired"]==true { return Err(bad("That account needs to sign in again.")); }
-            if provider=="codex" && crate::accounts::codex_credit_hold::active(&record,chrono::Utc::now().timestamp()) {
+            if provider=="codex" && crate::accounts::codex_credit_hold::active(&record,chrono::Utc::now().timestamp()) { // provider-lint: allow(credit depletion metadata is Codex-specific; other providers still receive the common cap check)
                 return Err(bad("That account is held because its credits are depleted."));
             }
             let caps=crate::accounts::usage_caps::block_for(c,provider,&record,chrono::Utc::now().timestamp_millis(),false);
