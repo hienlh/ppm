@@ -6,7 +6,7 @@
  */
 import {
   AppWindow, BotMessageSquare, Bug, CircleX, Cloud, Columns2, Cpu, Database, FilePlus, GitCommitHorizontal, Globe,
-  MessageSquare, Mic, MonitorSmartphone, Pin, ScrollText, CalendarClock, Settings, Terminal, WrapText, X, Zap,
+  MessageSquare, Mic, MonitorSmartphone, Pin, ScrollText, CalendarClock, Gauge, Settings, Terminal, WrapText, X, Zap,
 } from "@/lib/icons";
 import { openExplorer } from "@/components/os-explorer/open-explorer";
 import { openSettings } from "@/components/settings/open-settings";
@@ -16,6 +16,7 @@ import { openPortForwarding } from "@/components/tunnels/open-port-forwarding";
 import { openSystemMonitor } from "@/components/system/use-open-system-monitor";
 import { openLogs } from "@/components/logs/open-logs";
 import { openSchedules } from "@/components/schedules/open-schedules";
+import { openLearning } from "@/components/learning/open-learning";
 import { openConnectionForm } from "@/components/database/open-connection-form";
 import { openNewQuery } from "@/components/database/explorer/open-new-query";
 import { useTabStore, type TabType } from "@/stores/tab-store";
@@ -185,6 +186,11 @@ export function builtInCommands(ctx: CommandContext): AppCommand[] {
       id: "schedules", label: "Schedules", icon: CalendarClock, changesData: false,
       keywords: "schedules cron reminders timers scheduled prompts runs bypass next run",
       run: () => openSchedules(),
+    },
+    {
+      id: "learning", label: "Learning", icon: Gauge, changesData: false,
+      keywords: "learning scorecard runs rough failed clean corrections cost per task quality",
+      run: () => openLearning(),
     },
     {
       id: "logs", label: "Logs", icon: ScrollText, changesData: false,

@@ -47,6 +47,7 @@ import { ChatTaskStrip } from "@/components/ppm-tasks/chat-strip/chat-task-strip
 import { useManagerTasksSummary } from "@/components/ppm-tasks/chip/use-manager-tasks-summary";
 import { SessionSchedulesChip } from "./session-schedules-chip";
 import { CONTINUE_AFTER_STOP, TurnStopBar } from "./turn-stop-bar";
+import { RunOutcomeLine } from "./run-outcome-line";
 import { openSettings } from "@/components/settings/open-settings";
 import { isSessionMissingStop } from "../../../shared/turn-stop";
 import { SessionChangesContext, useSessionChangesValue } from "./session-changes-context";
@@ -613,6 +614,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     promptCache,
     mcpNeedsAuth,
     turnStop,
+    runOutcome,
     aiApprovedMarks,
     suggestion,
     sendSuggestionFeedback,
@@ -1695,6 +1697,9 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         onOpenAccounts={() => openSettings("accounts")}
         onOpenRecoverySettings={() => openSettings("ai-provider")}
       />
+
+      {/* How the last turn went, when the scorecard graded it rough or failed (ppm/154) */}
+      {!assistant && <RunOutcomeLine outcome={phase === "idle" ? runOutcome : null} />}
 
       {/* MCP servers this session cannot use until someone signs in (a project-scoped flow) */}
       {!assistant && <McpSignInBar key={sessionId ?? "draft"} needsAuth={mcpNeedsAuth} projectName={projectName || undefined} />}

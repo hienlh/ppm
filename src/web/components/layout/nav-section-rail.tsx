@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useMemo, memo } from "react";
 import { createPortal } from "react-dom";
-import { Settings, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Smartphone, CalendarClock, Users } from "@/lib/icons";
+import { Settings, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Smartphone, CalendarClock, Gauge, Users } from "@/lib/icons";
 import { AssistantBotIcon } from "@/components/assistant/assistant-bot-icon";
 import { toggleAssistant } from "@/components/assistant/open-assistant";
 import { useAssistantWindowShown } from "@/components/assistant/use-assistant-window-shown";
@@ -33,6 +33,7 @@ import { isMobileDevice } from "@/hooks/use-is-mobile";
 import { cn } from "@/lib/utils";
 import { usePpmTasksRailCount } from "@/hooks/use-ppm-tasks-rail-count";
 import { openSchedules } from "@/components/schedules/open-schedules";
+import { openLearning } from "@/components/learning/open-learning";
 import { openOrgChart } from "@/components/org-chart/open-org-chart";
 import { useOrgEnabled, useOrgNeeds } from "@/stores/org-store";
 import { useSchedulesRailSummary } from "@/stores/schedules-overview-store";
@@ -211,6 +212,7 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
   const orgNeeds = useOrgNeeds();
   const orgOpen = useWindowStore((s) => Object.values(s.windows).some((w) => w.kind === "org-chart" && w.state !== "minimized"));
   const schedulesOpen = useWindowStore((s) => Object.values(s.windows).some((w) => w.kind === "schedules" && w.state !== "minimized"));
+  const learningOpen = useWindowStore((s) => Object.values(s.windows).some((w) => w.kind === "learning" && w.state !== "minimized"));
 
   // Rail tab click: collapsed → open on any tab; open → clicking the active tab closes it.
   const handleTabClick = (tabId: SidebarActiveTab) => {
@@ -314,6 +316,8 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
           active={schedulesOpen}
           onClick={() => openSchedules()}
         />
+        {/* How chats have gone: clean, rough and failed runs (ppm/154). */}
+        <FooterUtil icon={Gauge} testId="learning" label="Learning" active={learningOpen} onClick={() => openLearning()} />
         {/* Replaces Report Bug: a report is now made from the lines it is about. */}
         <FooterUtil
           icon={ScrollText}
