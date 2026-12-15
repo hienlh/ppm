@@ -79,60 +79,179 @@ pub(crate) fn synth_timeout(chars: usize) -> std::time::Duration {
     runner::SYNTH_TIMEOUT + std::time::Duration::from_millis(40 * chars.saturating_sub(1_000) as u64)
 }
 
+/// Silence between two pieces of one reply (the opening, then the rest): about a sentence's pause.
+const PIECE_GAP_SEC: f64 = 0.4;
+
+/// The sample rate and PCM data of a WAV the speech process wrote (`pauses::wav16`: 44-byte header, mono 16-bit).
+fn wav_pcm(bytes: &[u8]) -> Result<(u32, &[u8]), String> {
+    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" || &bytes[36..40] != b"data" {
+        return Err("the speech process wrote no WAV".into());
+    }
+    let rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap_or_default());
+    Ok((rate, &bytes[44..]))
+}
+
+/// The pieces' WAVs as one, [`PIECE_GAP_SEC`] of silence between two.
+fn join_wavs(pieces: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let mut pcm = Vec::new();
+    let mut rate = 0;
+    for (n, bytes) in pieces.iter().enumerate() {
+        let (r, data) = wav_pcm(bytes)?;
+        if n > 0 {
+            pcm.resize(pcm.len() + (f64::from(r) * PIECE_GAP_SEC) as usize * 2, 0);
+        }
+        pcm.extend_from_slice(data);
+        rate = r;
+    }
+    // The speech process's own header, sized for the joined samples.
+    let mut out = crate::speech::tts::pauses::wav16(&[], rate);
+    out[4..8].copy_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    out[40..44].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(&pcm);
+    Ok(out)
+}
+
+/// One reply read aloud in one or more pieces, each streamed as it is read, then stored as one file.
+pub(crate) struct Reading {
+    home: PathBuf,
+    opts: AudioOptions,
+    id: String,
+    wavs: Vec<PathBuf>,
+    rate: Option<u32>,
+    duration_sec: f64,
+    synth_ms: u64,
+    on_chunk: Option<std::sync::Arc<std::sync::Mutex<runner::OnChunk>>>,
+}
+
+impl Reading {
+    /// `Err` (and a log line) when the machine is too short of memory to read.
+    pub(crate) async fn start(home: &Path, opts: AudioOptions, on_chunk: Option<runner::OnChunk>) -> Result<Self, String> {
+        if !opts.skip_memory_check && tokio::task::spawn_blocking(crate::speech::tts::memory_too_low).await.unwrap_or(false) {
+            plog!(Warn, "voice-reply", "", "voice reply skipped: the machine is out of memory");
+            return Err("the machine is out of memory".into());
+        }
+        std::fs::create_dir_all(catalog::tmp_dir(home)).map_err(|e| e.to_string())?;
+        Ok(Reading {
+            home: home.to_owned(),
+            opts,
+            id: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
+            wavs: Vec::new(),
+            rate: None,
+            duration_sec: 0.0,
+            synth_ms: 0,
+            on_chunk: on_chunk.map(|f| std::sync::Arc::new(std::sync::Mutex::new(f))),
+        })
+    }
+
+    /// Reads one piece; a piece after the first is streamed after a short silence.
+    pub(crate) async fn read(&mut self, input: &SynthInput<'_>) -> Result<(), String> {
+        if let (Some(rate), Some(f)) = (self.rate, &self.on_chunk) {
+            let silence = vec![0u8; (f64::from(rate) * PIECE_GAP_SEC) as usize * 2];
+            (f.lock().unwrap_or_else(|p| p.into_inner()))(silence, rate);
+        }
+        let wav = catalog::tmp_dir(&self.home).join(format!("{}-{}.wav", self.id, self.wavs.len()));
+        let req = synth::Request {
+            lib_dir: catalog::lib_dir(&self.home),
+            model_dir: catalog::model_dir(&self.home),
+            text: input.text.to_owned(),
+            lang: input.lang.to_owned(),
+            sid: input.sid as i32,
+            speed: input.speed as f32,
+            steps: input.steps,
+            num_threads: 4,
+            out_path: wav.clone(),
+            stream: self.on_chunk.is_some(),
+            max_chunk_chars: None,
+        };
+        let on_chunk: Option<runner::OnChunk> = self.on_chunk.clone().map(|f| {
+            Box::new(move |pcm: Vec<u8>, rate: u32| (f.lock().unwrap_or_else(|p| p.into_inner()))(pcm, rate)) as runner::OnChunk
+        });
+        self.wavs.push(wav.clone());
+        let timeout = Some(synth_timeout(input.text.chars().count()));
+        match runner::run(&req, runner::RunOptions { command: self.opts.synth_command.clone(), on_chunk, timeout, ..Default::default() }).await {
+            synth::Response::Done { duration_sec, synth_ms, .. } => {
+                if self.duration_sec > 0.0 {
+                    self.duration_sec += PIECE_GAP_SEC;
+                }
+                self.duration_sec += duration_sec;
+                self.synth_ms += synth_ms;
+                if self.rate.is_none() {
+                    self.rate = std::fs::read(&wav).ok().and_then(|b| wav_pcm(&b).ok().map(|(r, _)| r));
+                }
+                Ok(())
+            }
+            synth::Response::Failed { error, .. } => {
+                // The pieces read before this one stay; this one leaves nothing.
+                self.wavs.pop();
+                let _ = std::fs::remove_file(&wav);
+                plog!(Warn, "voice-reply", "", "voice reply not read: {error}");
+                Err(error)
+            }
+        }
+    }
+
+    /// The pieces as one file in `uploads/`: Ogg/Opus where ffmpeg exists, else the WAV.
+    pub(crate) async fn finish(mut self) -> Result<Audio, String> {
+        let wavs = std::mem::take(&mut self.wavs);
+        let result = self.store(&wavs).await;
+        for w in &wavs {
+            let _ = std::fs::remove_file(w);
+        }
+        result
+    }
+
+    async fn store(&self, wavs: &[PathBuf]) -> Result<Audio, String> {
+        let wav = match wavs {
+            [] => return Err("nothing was read".into()),
+            [one] => one.clone(),
+            many => {
+                let joined = catalog::tmp_dir(&self.home).join(format!("{}.wav", self.id));
+                let pieces = many.iter().map(std::fs::read).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+                std::fs::write(&joined, join_wavs(&pieces)?).map_err(|e| e.to_string())?;
+                joined
+            }
+        };
+        let result = async {
+            let uploads = crate::assistant::telegram::documents::uploads_dir(&self.home);
+            std::fs::create_dir_all(&uploads).map_err(|e| e.to_string())?;
+            let ffmpeg = match self.opts.ffmpeg.clone() {
+                Some(f) => f,
+                None => crate::media_h264::find_ffmpeg_binary("ffmpeg"),
+            };
+            let ogg = uploads.join(format!("{}-voice-reply.ogg", self.id));
+            if let Some(ffmpeg) = ffmpeg {
+                if to_ogg_opus(&ffmpeg, &wav, &ogg).await {
+                    return Ok(Audio { path: ogg, mime: "audio/ogg", duration_sec: self.duration_sec, synth_ms: self.synth_ms });
+                }
+            }
+            let kept = uploads.join(format!("{}-voice-reply.wav", self.id));
+            std::fs::rename(&wav, &kept).or_else(|_| std::fs::copy(&wav, &kept).map(|_| ())).map_err(|e| e.to_string())?;
+            Ok(Audio { path: kept, mime: "audio/wav", duration_sec: self.duration_sec, synth_ms: self.synth_ms })
+        }
+        .await;
+        if wavs.len() > 1 {
+            let _ = std::fs::remove_file(&wav);
+        }
+        result
+    }
+}
+
+impl Drop for Reading {
+    /// A reading given up half way leaves no WAV behind.
+    fn drop(&mut self) {
+        for w in &self.wavs {
+            let _ = std::fs::remove_file(w);
+        }
+    }
+}
+
 /// Reads `input` aloud with the installed model and stores the result in `uploads/`. `Err` (and a log line) when it
 /// cannot: low memory, the speech process failed.
 /// `on_chunk` gets each piece as soon as it is read (16-bit PCM): the reply starts playing before it is all made.
 pub(crate) async fn synthesize(home: &Path, input: &SynthInput<'_>, opts: AudioOptions, on_chunk: Option<runner::OnChunk>) -> Result<Audio, String> {
-    if !opts.skip_memory_check && tokio::task::spawn_blocking(crate::speech::tts::memory_too_low).await.unwrap_or(false) {
-        plog!(Warn, "voice-reply", "", "voice reply skipped: the machine is out of memory");
-        return Err("the machine is out of memory".into());
-    }
-    let tmp = catalog::tmp_dir(home);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
-    let wav = tmp.join(format!("{id}.wav"));
-    let req = synth::Request {
-        lib_dir: catalog::lib_dir(home),
-        model_dir: catalog::model_dir(home),
-        text: input.text.to_owned(),
-        lang: input.lang.to_owned(),
-        sid: input.sid as i32,
-        speed: input.speed as f32,
-        steps: input.steps,
-        num_threads: 4,
-        out_path: wav.clone(),
-        stream: on_chunk.is_some(),
-        max_chunk_chars: None,
-    };
-    let result = async {
-        let timeout = Some(synth_timeout(input.text.chars().count()));
-        let res = runner::run(&req, runner::RunOptions { command: opts.synth_command.clone(), on_chunk, timeout, ..Default::default() }).await;
-        let (duration_sec, synth_ms) = match res {
-            synth::Response::Done { duration_sec, synth_ms, .. } => (duration_sec, synth_ms),
-            synth::Response::Failed { error, .. } => {
-                plog!(Warn, "voice-reply", "", "voice reply not read: {error}");
-                return Err(error);
-            }
-        };
-        let uploads = crate::assistant::telegram::documents::uploads_dir(home);
-        std::fs::create_dir_all(&uploads).map_err(|e| e.to_string())?;
-        let ffmpeg = match opts.ffmpeg.clone() {
-            Some(f) => f,
-            None => crate::media_h264::find_ffmpeg_binary("ffmpeg"),
-        };
-        let ogg = uploads.join(format!("{id}-voice-reply.ogg"));
-        if let Some(ffmpeg) = ffmpeg {
-            if to_ogg_opus(&ffmpeg, &wav, &ogg).await {
-                return Ok(Audio { path: ogg, mime: "audio/ogg", duration_sec, synth_ms });
-            }
-        }
-        let kept = uploads.join(format!("{id}-voice-reply.wav"));
-        std::fs::rename(&wav, &kept).or_else(|_| std::fs::copy(&wav, &kept).map(|_| ())).map_err(|e| e.to_string())?;
-        Ok(Audio { path: kept, mime: "audio/wav", duration_sec, synth_ms })
-    }
-    .await;
-    let _ = std::fs::remove_file(&wav);
-    result
+    let mut reading = Reading::start(home, opts, on_chunk).await?;
+    reading.read(input).await?;
+    reading.finish().await
 }
 
 #[cfg(test)]
@@ -152,6 +271,57 @@ mod tests {
 
     fn input() -> SynthInput<'static> {
         SynthInput { text: "Hello.", lang: "en", sid: 3, speed: 1.0, steps: 5 }
+    }
+
+    #[test]
+    fn two_pieces_become_one_wav_with_a_pause_between() {
+        use crate::speech::tts::pauses::wav16;
+        let joined = join_wavs(&[wav16(&[0.5; 10], 1000), wav16(&[-0.5; 6], 1000)]).unwrap();
+        let (rate, pcm) = wav_pcm(&joined).unwrap();
+        assert_eq!(rate, 1000);
+        assert_eq!(pcm.len(), (10 + 400 + 6) * 2, "both pieces and 0.4 s of silence");
+        assert_eq!(u32::from_le_bytes(joined[4..8].try_into().unwrap()) as usize, joined.len() - 8);
+        assert!(pcm[20..820].iter().all(|b| *b == 0));
+        assert!(join_wavs(&[b"RIFF".to_vec()]).is_err(), "no WAV, no file");
+    }
+
+    #[tokio::test]
+    async fn a_reply_read_in_two_pieces_is_one_file_and_a_failed_second_piece_keeps_the_first() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (piece, fail_next) = (dir.path().join("piece.wav"), dir.path().join("fail-next"));
+        std::fs::write(&piece, crate::speech::tts::pauses::wav16(&[0.5; 100], 1000)).unwrap();
+        // A speech process that copies a real WAV where it was asked to, and fails once when `fail-next` exists.
+        let script = dir.path().join("synth-copy.sh");
+        crate::test_fake_script::write_fake_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nreq=$(cat)\nif [ -e '{f}' ]; then rm '{f}'; echo '{{\"ok\":false,\"error\":\"died\"}}'; exit 0; fi\n\
+                 out=$(printf '%s' \"$req\" | sed -n 's/.*\"outPath\":\"\\([^\"]*\\)\".*/\\1/p')\ncp '{p}' \"$out\"\n\
+                 echo '{{\"ok\":true,\"durationSec\":1,\"sampleRate\":1000,\"loadMs\":1,\"synthMs\":2}}'\n",
+                f = fail_next.display(),
+                p = piece.display()
+            ),
+        );
+        let opts = || AudioOptions { synth_command: Some(vec![script.clone().into_os_string()]), ffmpeg: Some(None), skip_memory_check: true };
+        let pcm_len = |audio: &Audio| wav_pcm(&std::fs::read(&audio.path).unwrap()).unwrap().1.len();
+
+        let mut reading = Reading::start(&home, opts(), None).await.unwrap();
+        reading.read(&input()).await.unwrap();
+        reading.read(&input()).await.unwrap();
+        let both = reading.finish().await.unwrap();
+        assert!((both.duration_sec - 2.4).abs() < 1e-9 && both.synth_ms == 4, "{} s, {} ms", both.duration_sec, both.synth_ms);
+        assert_eq!(pcm_len(&both), (100 + 400 + 100) * 2, "both pieces and the pause, in one file");
+        assert!(std::fs::read_dir(catalog::tmp_dir(&home)).unwrap().next().is_none(), "no WAV is left in tmp");
+
+        let mut reading = Reading::start(&home, opts(), None).await.unwrap();
+        reading.read(&input()).await.unwrap();
+        std::fs::write(&fail_next, "").unwrap();
+        assert_eq!(reading.read(&input()).await, Err("died".into()));
+        let opening = reading.finish().await.unwrap();
+        assert_eq!((opening.duration_sec, pcm_len(&opening)), (1.0, 100 * 2), "the piece already heard is the reply");
+        assert!(std::fs::read_dir(catalog::tmp_dir(&home)).unwrap().next().is_none(), "no WAV is left in tmp");
     }
 
     #[test]

@@ -301,25 +301,50 @@ fn language_for(text: &str, hint: Option<&str>) -> Option<String> {
     hint.is_none().then(|| "en".to_owned())
 }
 
+/// A long answer's opening, up to about this many characters cut at a sentence, is made speakable and read on its own
+/// while Haiku writes the rest. Measured with the real model (ppm/156 review N2): Haiku 4.5 took 9.5-10.3 s to rewrite
+/// 1,400 characters, so a whole 4,000-character answer would start speaking only after about 25 s; an opening this
+/// short is back in about 2 s.
+pub(crate) const OPENING_CHARS: usize = 300;
+
+/// How an answer is read: as it is, or through Haiku whole, or through Haiku in two pieces (the opening first).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Plan {
+    Ready(SpokenText),
+    Whole(String),
+    Split { opening: String, rest: String },
+}
+
 /// What to read for `answer`, or `None` when there is nothing to say or only in a language the voice cannot read.
-/// `scrub` takes vault values (and anything secret-shaped) out; `ask` is one Haiku call `(system, prompt)`.
-pub(crate) async fn build_spoken_text<F, Fut>(answer: &str, hint_lang: Option<&str>, scrub: &(dyn Fn(&str) -> String + Sync), ask: F) -> Option<SpokenText>
-where
-    F: FnOnce(String, String) -> Fut,
-    Fut: Future<Output = Result<String, String>>,
-{
+/// `scrub` takes vault values (and anything secret-shaped) out.
+pub(crate) fn plan(answer: &str, hint_lang: Option<&str>, scrub: &(dyn Fn(&str) -> String + Sync)) -> Option<Plan> {
     let stripped = strip_for_speech(&scrub(answer));
     if stripped.is_empty() {
         return None;
     }
-    let spoken_lang = |l: &str| crate::speech::tts::catalog::is_spoken_language(l);
     if readable_as_is(&stripped) {
-        let lang = language_for(&stripped, hint_lang).filter(|l| spoken_lang(l))?;
-        return Some(SpokenText { lang, text: NEWLINES_FLAT.replace_all(&stripped, " ").into_owned(), via: "direct" });
+        let lang = language_for(&stripped, hint_lang).filter(|l| crate::speech::tts::catalog::is_spoken_language(l))?;
+        return Some(Plan::Ready(SpokenText { lang, text: NEWLINES_FLAT.replace_all(&stripped, " ").into_owned(), via: "direct" }));
     }
     // What is read: the stripped answer, cut at a sentence once it passes the cap.
     let stripped = if stripped.chars().count() > READ_MAX_CHARS { leading_sentences(&stripped, READ_MAX_CHARS) } else { stripped };
-    let answer = match tokio::time::timeout(std::time::Duration::from_millis(SPOKEN_HAIKU_TIMEOUT_MS), ask(SPOKEN_SYSTEM_PROMPT.to_owned(), haiku_prompt(&stripped, hint_lang))).await {
+    if stripped.chars().count() <= OPENING_CHARS * 2 {
+        return Some(Plan::Whole(stripped));
+    }
+    let opening = leading_sentences(&stripped, OPENING_CHARS);
+    match flat(&stripped).strip_prefix(opening.as_str()).map(|r| js_trim(r).to_owned()) {
+        Some(rest) if !opening.is_empty() && !rest.is_empty() => Some(Plan::Split { opening, rest }),
+        _ => Some(Plan::Whole(stripped)),
+    }
+}
+
+/// One piece made speakable by Haiku (`ask` is one call `(system, prompt)`), or read as it is when Haiku cannot.
+pub(crate) async fn spoken_by_haiku<F, Fut>(stripped: &str, hint_lang: Option<&str>, scrub: &(dyn Fn(&str) -> String + Sync), ask: F) -> Option<SpokenText>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: Future<Output = Result<String, String>>,
+{
+    let answer = match tokio::time::timeout(std::time::Duration::from_millis(SPOKEN_HAIKU_TIMEOUT_MS), ask(SPOKEN_SYSTEM_PROMPT.to_owned(), haiku_prompt(stripped, hint_lang))).await {
         Ok(Ok(raw)) => parse_spoken_answer(&raw),
         Ok(Err(e)) => HaikuAnswer::Error(e),
         Err(_) => HaikuAnswer::Error(format!("Claude Haiku did not answer within {} s", SPOKEN_HAIKU_TIMEOUT_MS / 1000)),
@@ -327,7 +352,7 @@ where
     match answer {
         HaikuAnswer::Skip => None,
         HaikuAnswer::Spoken { lang, spoken } => {
-            if !spoken_lang(&lang) {
+            if !crate::speech::tts::catalog::is_spoken_language(&lang) {
                 plog!(Info, "voice-reply", "", "voice reply skipped: the answer is in {lang}, which the voice cannot read");
                 return None;
             }
@@ -335,10 +360,24 @@ where
         }
         HaikuAnswer::Error(e) => {
             plog!(Warn, "voice-reply", "", "spoken version not written ({e}); reading the answer as it is instead");
-            let lead = leading_sentences(&stripped, READ_MAX_CHARS);
-            let lang = language_for(&lead, hint_lang).filter(|l| spoken_lang(l))?;
+            let lead = leading_sentences(stripped, READ_MAX_CHARS);
+            let lang = language_for(&lead, hint_lang).filter(|l| crate::speech::tts::catalog::is_spoken_language(l))?;
             (!lead.is_empty()).then_some(SpokenText { lang, text: lead, via: "fallback" })
         }
+    }
+}
+
+/// The whole answer as one piece: [`plan`] without the split, for the tests of what is read.
+#[cfg(test)]
+pub(crate) async fn build_spoken_text<F, Fut>(answer: &str, hint_lang: Option<&str>, scrub: &(dyn Fn(&str) -> String + Sync), ask: F) -> Option<SpokenText>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: Future<Output = Result<String, String>>,
+{
+    match plan(answer, hint_lang, scrub)? {
+        Plan::Ready(t) => Some(t),
+        Plan::Whole(stripped) => spoken_by_haiku(&stripped, hint_lang, scrub, ask).await,
+        Plan::Split { opening, rest } => spoken_by_haiku(&format!("{opening} {rest}"), hint_lang, scrub, ask).await,
     }
 }
 
@@ -458,5 +497,17 @@ mod tests {
         let over = "A sentence with 1 number in it. ".repeat(200);
         let cut = build_spoken_text(&over, Some("en"), &scrub, |_, _| async { Err("no account".to_owned()) }).await.unwrap();
         assert!(cut.text.chars().count() <= READ_MAX_CHARS && cut.text.ends_with("in it."), "{}", cut.text.len());
+    }
+
+    #[test]
+    fn a_long_answer_is_read_from_its_opening_while_haiku_writes_the_rest() {
+        let scrub = |t: &str| t.to_owned();
+        let short = "The release 0.26 went out today. All 42 tests pass and the docs are updated.";
+        assert!(!matches!(plan(short, Some("en"), &scrub), Some(Plan::Split { .. })), "a short answer is not split");
+        let long = "The step number 1 is done. ".repeat(40);
+        let Some(Plan::Split { opening, rest }) = plan(&long, Some("en"), &scrub) else { panic!("not split") };
+        assert!(opening.chars().count() <= OPENING_CHARS && opening.ends_with("is done."), "{opening}");
+        assert_eq!(format!("{opening} {rest}"), long.trim_end(), "nothing lost or repeated between the two");
+        assert!(rest.starts_with("The step"), "{rest}");
     }
 }
