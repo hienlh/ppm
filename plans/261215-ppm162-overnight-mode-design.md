@@ -175,8 +175,33 @@ a feature intro never sets it above Off. Lowering it is allowed from anywhere (a
 | Level | Who picks the night's work | Deny list | Git and outside world |
 |---|---|---|---|
 | **Off** (default) | the user ticks the evening card; silence = skip | proposed by the manager, **approved by the user** on a `rules_change`-style card | worktree branches only; the base deny list (push, merge, deploy, publish, migrations, remote DB hosts, ssh…) always on |
-| **Manager decides** | the manager's list runs without a card at `start_at`; the evening card becomes an FYI ("Tonight the manager will run…", with **Stop tonight**) | **set by the manager** (no card); recorded with its reason | still worktree branches only; the base deny list stays on |
+| **Manager decides** (recommended once the user turns autonomy on) | the manager's list runs without a card at `start_at`; the evening card becomes an FYI ("Tonight the manager will run…", with **Stop tonight**) | the **dangerous list** below (user-editable) + anything the manager adds (it may only add) | the AI decides everything else itself; an action on the dangerous list is **not done**: PPM refuses it, keeps the work prepared up to that point (committed on the item's branch), and queues it as a **"Waiting for you"** entry on the morning card |
 | **No limits** | as Manager decides | none of Overnight's own | the manager and its children **may merge, push, deploy, run migrations and touch the production database**. Only PPM's own **hard limits** still apply (Smart approvals: force/deleting pushes and pushes to protected branches, `deploy`-class commands that hit `production` markers, destructive SQL, money, messages, secrets, permissions) — and at night a hard limit means **refused**, because an unattended turn never shows a card. Vault/secret rules unchanged. |
+
+**The rule behind *Manager decides*** (user, 2026-12-15): *only what is truly dangerous waits for the morning for a
+human to decide; everything else the AI decides itself.*
+
+**The dangerous list** — Settings → Overnight → "Waits for you in the morning", per project, one switch per
+category plus extra command words and paths. Visible at every level; at *Off* and *Manager decides* a match is
+refused and queued for the morning; at *No limits* it is ignored (hard limits still apply). Only a person can
+switch a category off or remove an entry; the manager may add entries (recorded with its reason). Default, all on:
+
+| Category | Matches (PreToolUse, on the parsed command / tool call) |
+|---|---|
+| `push` | any `git push`, `git remote add/set-url` |
+| `merge_shared` | `git merge` / `rebase` / `cherry-pick` / `reset` / `checkout -B` that writes a branch the night did not create (base, `main`, `master`, `develop`, `release/*`) |
+| `deploy` | the Smart approvals deploy class (`fly`, `firebase`, `wrangler`, `cdk`, `gcloud deploy`, `kubectl apply/delete`, `helm`, `terraform apply/destroy`…), `npm/cargo/bun/gem publish`, `docker/podman push`, project scripts named `deploy*`/`release*` |
+| `migration` | running a migration: `migrate`, `db:migrate`, `prisma migrate`, `alembic upgrade`, `flyway`, `liquibase`, `sqlx migrate run`, `diesel migration run`, `rails db:*`, `knex migrate`, `sequelize db:migrate` (writing a migration file is allowed: that is preparing) |
+| `prod_data` | a DB client or URL with a non-local host, any Smart approvals `production` marker, every `ppm-db` tool |
+| `data_delete` | destructive SQL (`DROP`, `TRUNCATE`, `DELETE`/`UPDATE` without `WHERE`), `rm -r` outside the worktree |
+| `secrets` | reading `.env*`, key files, the vault, `printenv`/`env` dumps |
+| `outbound` | messages, email, issues and PRs (`gh pr|issue|release create`, Slack/mail MCP tools, `report_to_assistant` to people), `curl`/`wget` with a body to a non-local host |
+| `remote_shell` | `ssh`, `scp`, `rsync host:`, `sftp` |
+| `spend` | anything past the night budget (§6) and the Smart approvals `money` class |
+
+A "Waiting for you" entry holds: the item, the chat, the exact command or call, its cwd and branch, why it
+matched, and what was prepared. Buttons: **Do it** (sends the chat an attended message "the user approved: …"
+so it runs with the user present and normal approvals), **Open chat**, **Dismiss**.
 
 Shown everywhere a night is visible:
 - **Settings**: the three levels as radio cards; *No limits* in red with: "**No limits**: overnight agents may
@@ -478,8 +503,8 @@ binary opening a database at 9 takes the fast path and ignores the overnight tab
 - `overnight_events(night_id, at, item_id, kind, account_id, detail)` — the timeline (start, run, limit,
   hand-off, checkpoint, stop); runs also land in ppm/154 `run_outcomes` with origin `overnight`.
 - Settings `overnight.*` per project: `enabled` (off), `plan_at` 21:30, `card_at` 22:00, `answer_by` 00:30,
-  `start_at` 23:30, `wake_at` 07:30, `max_items` 3, `max_children` 2, `providers` [claude] (Codex and Antigravity once they have a hook, §6),
-  `weekly_cap` 25, `morning_reserve` 20, `five_hour_stop` 90, `autonomy` off, `dangerous` (categories on/off + extra commands/paths, §5.4).
+  `start_at` 23:30, `wake_at` 07:30, `max_items` 3, `max_children` 2, `providers` [claude, codex, antigravity],
+  `weekly_cap` 25, `morning_reserve` 20, `five_hour_stop` 90, `usd_cap` 40, `autonomy` off, `dangerous` (categories on/off + extra commands/paths, §5.4).
 - Routes `/api/overnight/{status,nights,nights/:id,plan,plan/decision,items/:id/{merge,discard,continue}}`.
 - Tools: `overnight_propose` (manager only), `overnight_status` (manager + Assistant). Both get cards per the
   "Every PPM tool gets a card" rule.
