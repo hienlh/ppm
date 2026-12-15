@@ -55,6 +55,8 @@ async fn open_claude_chat(server: &Server, proj: &std::path::Path, phase: &str) 
     let sid = uuid::Uuid::new_v4().to_string();
     add_chat(server, &sid).await;
     let handle = handle_for(server, proj, Provider::Claude, &sid, phase);
+    // A tab has attached to it: every greeting after the first carries the effort.
+    handle.state.lock().unwrap()["mcpNeedsAuth"] = json!([]);
     {
         let mut p = handle.preview.lock().unwrap();
         p.warm = true;
