@@ -17,7 +17,8 @@ use std::time::Duration;
 
 /// A Claude CLI that answers the handshake, then for each user message: records it, runs the turn's steps (each a
 /// PreToolUse `approve-write` hook call whose answer it records; a string is a Bash command, `{tool, input}` any
-/// tool), writes the turn's files and, when told, DONE.md in its working folder, and ends the turn. `script.json` beside it holds `{"turns": [...]}`; the last turn repeats.
+/// tool), with `hang` runs until PPM stops it, writes the turn's files and, when told, DONE.md in its working
+/// folder, and ends the turn. `script.json` beside it holds `{"turns": [...]}`; the last turn repeats.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 here = os.path.dirname(os.path.abspath(__file__))
@@ -62,6 +63,10 @@ while True:
               "input": {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, "cwd": os.getcwd()}}})
         answer = recv(rid)
         log("answers.jsonl", {"turn": turn, "command": step, "response": answer["response"]})
+    if plan.get("hang"):
+        # A long turn: it ends only when PPM stops the CLI.
+        recv()
+        sys.exit(0)
     for name, body in plan.get("files", {}).items():
         with open(os.path.join(os.getcwd(), name), "w") as f:
             f.write(body)
@@ -362,6 +367,39 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     assert!(body.starts_with("## Waiting for you"), "{body}");
     assert!(body.contains(push), "{body}");
     keep_for_screens(&f, "manager-decides");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_spends_past_the_allowance_is_stopped_mid_turn() {
+    let f = fixture(Autonomy::ManagerDecides, 0.40).await;
+    f.plan("Rewrite the export").await;
+    let dir = f.item_dir("rewrite-the-export");
+    let cli = cli_for(f._tmp.path(), "item", &dir, json!({"turns": [{"hang": true}]}));
+
+    f.tick("21:31").await;
+    f.tick("23:30").await;
+    until("the item's first turn", || !lines(&cli, "prompts.jsonl").is_empty()).await;
+    let session = f.items()[0].session_id.clone().unwrap();
+    until("the turn to be running", || f.s.chats.phase("demo", &session)["running"] == true).await;
+    // Still within the allowance: the turn goes on.
+    f.tick("23:31").await;
+    assert!(f.events("budget_cancel").is_empty());
+    assert_eq!(f.s.chats.phase("demo", &session)["running"], true);
+
+    // The week is nearly spent while the turn runs (review M2): it is interrupted now, not at its end.
+    set_usage(&f.s, 0.95);
+    f.tick("23:32").await;
+    let cancelled = f.events("budget_cancel");
+    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+    assert!(cancelled[0]["detail"]["reason"].as_str().unwrap().contains("allowance"), "{cancelled:?}");
+    until("the turn to be stopped", || f.s.chats.phase("demo", &session)["running"] == false).await;
+
+    // With the chat idle the next tick stops the item for the night, checkpointed.
+    f.tick("23:35").await;
+    let item = &f.items()[0];
+    assert_eq!(item.state, "stopped");
+    assert!(item.result["reason"].as_str().unwrap().contains("allowance"), "{:?}", item.result);
+    assert_eq!(lines(&cli, "prompts.jsonl").len(), 1, "no new turn after the stop");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

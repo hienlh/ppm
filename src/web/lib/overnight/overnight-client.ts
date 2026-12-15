@@ -30,7 +30,6 @@ export interface OvernightSettings {
   weeklyCap: number;
   morningReserve: number;
   fiveHourStop: number;
-  usdCap: number;
   dangerous: OvernightDangerous;
   /** Who last changed the level and when; written by the server. */
   levelSet?: { by: string; at: number } | null;

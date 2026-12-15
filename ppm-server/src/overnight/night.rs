@@ -618,7 +618,22 @@ async fn drive(s: &Server, n: &Night, settings: &Settings, now: i64) -> Result<(
     let accounts = accounts_now(s).await;
     for item in items.iter_mut().filter(|i| i.state == "running") {
         let Some(session) = item.session_id.clone() else { continue };
+        let acc = accounts.iter().find(|(a, _)| Some(&a.id) == item.account_id.as_ref()).map(|(a, _)| a);
+        let allowed = acc.and_then(|a| allowances.iter().find(|x| x.account_id == a.id).map(|x| (a, x)));
+        let check = allowed.map(|(a, x)| budget::check(a, x, n.wake_at, &b));
         if s.chats.phase(&n.project, &session)["running"] == true {
+            // Checked every tick during a turn, not only before the next: a turn that spends past the allowance or
+            // into a full window is stopped now. The next tick, with the chat idle, checkpoints it and decides.
+            if !matches!(check, Some(RunCheck::Go)) {
+                let reason = match &check {
+                    Some(RunCheck::Done(r)) => r.clone(),
+                    Some(RunCheck::WaitUntil(at)) => format!("waiting for a window to reset at {}", fmt_time(*at)),
+                    _ => "its account is no longer available tonight".to_owned(),
+                };
+                if s.chats.cancel_by(&n.project, &session, "overnight").is_ok() {
+                    event(s, n, Some(item.id.as_str()), "budget_cancel", json!({"reason": reason})).await;
+                }
+            }
             continue;
         }
         let last = item.result["lastNudgeAt"].as_i64().unwrap_or(0);
@@ -642,9 +657,7 @@ async fn drive(s: &Server, n: &Night, settings: &Settings, now: i64) -> Result<(
             event(s, n, Some(item.id.as_str()), "item_failed", item.result.clone()).await;
             continue;
         }
-        let acc = accounts.iter().find(|(a, _)| Some(&a.id) == item.account_id.as_ref()).map(|(a, _)| a);
-        let allowed = acc.and_then(|a| allowances.iter().find(|x| x.account_id == a.id).map(|x| (a, x)));
-        match allowed.map(|(a, x)| budget::check(a, x, n.wake_at, &b)) {
+        match check {
             Some(RunCheck::Go) => nudge(s, n, item, now).await,
             Some(RunCheck::WaitUntil(_)) => {}
             Some(RunCheck::Done(reason)) => {

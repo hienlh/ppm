@@ -91,8 +91,6 @@ pub(crate) struct Settings {
     pub morning_reserve: f64,
     /// Percent of the 5-hour window.
     pub five_hour_stop: f64,
-    /// Equivalent list-price dollars per night: a runaway brake, not money spent.
-    pub usd_cap: f64,
     pub dangerous: Dangerous,
     /// Who last changed the level, and when. Written by the server from the request's sender; a request's own value is
     /// ignored. The evening and FYI cards show it.
@@ -123,7 +121,6 @@ impl Default for Settings {
             weekly_cap: 25.0,
             morning_reserve: 20.0,
             five_hour_stop: 90.0,
-            usd_cap: 40.0,
             dangerous: Dangerous::default(),
             level_set: None,
         }
@@ -183,9 +180,6 @@ fn validate(s: &Settings) -> Result<(), String> {
             return Err(format!("{name} must be 0–100"));
         }
     }
-    if !(0.0..=1000.0).contains(&s.usd_cap) {
-        return Err("usdCap must be 0–1000".into());
-    }
     let d = &s.dangerous;
     if d.off.contains(&Category::Custom) {
         return Err("the custom list cannot be switched off; empty it instead".into());
@@ -222,7 +216,7 @@ pub(crate) fn apply(old: &Settings, new: Settings, actor: Actor, confirmed: bool
     if new.autonomy > old.autonomy {
         return refuse("raise the autonomy level");
     }
-    if new.weekly_cap > old.weekly_cap || new.five_hour_stop > old.five_hour_stop || new.usd_cap > old.usd_cap {
+    if new.weekly_cap > old.weekly_cap || new.five_hour_stop > old.five_hour_stop {
         return refuse("raise a budget cap");
     }
     if new.morning_reserve < old.morning_reserve {
