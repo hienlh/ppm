@@ -460,10 +460,18 @@ impl Service {
     fn offer(&self, sid: &str, turn_id: Option<String>, raw: &str, source: &'static str) {
         let deps = self.deps.clone();
         let cleaned = filter::clean(raw, &|t| deps.held_secret_in(t, sid));
+        // Said at info, unlike the other skips: an answer was paid for and nothing is shown, and "the model gave none"
+        // is the usual reason a person turn shows no suggestion — the log is the only place that tells it from a bug.
         let text = match cleaned {
             Ok(text) => text,
-            Err(filter::Rejection::Empty | filter::Rejection::Placeholder) => return self.skip(sid, Skip::Empty),
-            Err(_) => return self.skip(sid, Skip::Filtered),
+            Err(why @ (filter::Rejection::Empty | filter::Rejection::Placeholder)) => {
+                log_info!("suggestions", "session={sid} no suggestion: the {source} answer gave none ({why:?})");
+                return self.skip(sid, Skip::Empty);
+            }
+            Err(why) => {
+                log_info!("suggestions", "session={sid} no suggestion: the {source} answer was filtered out ({why:?})");
+                return self.skip(sid, Skip::Filtered);
+            }
         };
         self.withdraw(sid);
         let shown = Shown { id: self.deps.new_id(), session_id: sid.to_owned(), turn_id: turn_id.clone(), text, source, used: false };

@@ -5,7 +5,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   acceptsSuggestionKey, isSuggestionStale, rememberTurnId, SEEN_TURN_IDS_KEPT, suggestionDescription,
-  suggestionFromWire, suggestionToShow, typingDismissesSuggestion, type SuggestionKey,
+  feedbackToSend, suggestionFromWire, suggestionToShow, typingDismissesSuggestion, type SuggestionKey,
 } from "../../src/web/lib/next-message-suggestion";
 
 const s = { id: "sug-1", turnId: "t-1", text: "Run the tests" };
@@ -57,7 +57,7 @@ describe("stale turns", () => {
 });
 
 describe("suggestionToShow", () => {
-  const base = { suggestion: s, handledId: null, idle: true, composerEmpty: true };
+  const base = { suggestion: s, hiddenId: null, idle: true, composerEmpty: true };
 
   it("shows a suggestion in an idle chat with an empty box", () => {
     expect(suggestionToShow(base)).toBe(s);
@@ -69,9 +69,9 @@ describe("suggestionToShow", () => {
     expect(suggestionToShow({ ...base, disabled: true })).toBeNull();
   });
 
-  it("never offers one this tab already used or dismissed", () => {
-    expect(suggestionToShow({ ...base, handledId: "sug-1" })).toBeNull();
-    expect(suggestionToShow({ ...base, handledId: "older" })).toBe(s);
+  it("never offers one this tab hid by turning suggestions off", () => {
+    expect(suggestionToShow({ ...base, hiddenId: "sug-1" })).toBeNull();
+    expect(suggestionToShow({ ...base, hiddenId: "older" })).toBe(s);
   });
 
   it("shows nothing when there is no suggestion", () => {
@@ -128,5 +128,26 @@ describe("dismissal and description", () => {
 
   it("tells a screen reader the text and the key", () => {
     expect(suggestionDescription("Run the tests")).toBe("Suggestion: Run the tests, press Tab to use it");
+  });
+});
+
+describe("feedbackToSend", () => {
+  it("sends each action once per suggestion", () => {
+    const first = feedbackToSend(null, "sug-1", "dismissed");
+    expect(first).toEqual({ id: "sug-1", used: false, dismissed: true });
+    expect(feedbackToSend(first, "sug-1", "dismissed")).toBeNull();
+  });
+
+  it("still sends used after the suggestion was typed over, and nothing after used", () => {
+    const dismissed = feedbackToSend(null, "sug-1", "dismissed");
+    const used = feedbackToSend(dismissed, "sug-1", "used");
+    expect(used).toEqual({ id: "sug-1", used: true, dismissed: true });
+    expect(feedbackToSend(feedbackToSend(null, "sug-1", "used"), "sug-1", "dismissed")).toBeNull();
+    expect(feedbackToSend(used, "sug-1", "used")).toBeNull();
+  });
+
+  it("starts afresh for a new suggestion", () => {
+    const old = feedbackToSend(null, "sug-1", "used");
+    expect(feedbackToSend(old, "sug-2", "used")).toEqual({ id: "sug-2", used: true, dismissed: false });
   });
 });
