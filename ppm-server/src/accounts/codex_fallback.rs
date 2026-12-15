@@ -41,6 +41,17 @@ pub(crate) async fn select(s: &Server, session: &str, current: &str) -> Result<V
     super::codex_accounts::select_excluding(s, Some(current), &excluded).await
 }
 
+pub(crate) async fn held_login(s: Server, session: String, current: &str, held: &Value) -> Result<Option<(String,String)>,api::Failure> {
+    let picked=select(&s,&session,current).await?;
+    let Some(id)=picked["id"].as_str().map(str::to_owned) else {return Err(api::bad(super::codex_credit_hold::message(held)))};
+    api::db(s,move|db| {
+        let account=authorize(db,&session,&id)?;
+        let home=account["home"].as_str().ok_or_else(||api::bad("Account login is unavailable"))?.to_owned();
+        super::bind(db,&session,"codex",&id)?;
+        Ok(Some((id,home)))
+    }).await
+}
+
 pub(crate) async fn set_route(axum::extract::State(s): axum::extract::State<Server>, axum::Json(body): axum::Json<Value>) -> api::Reply {
     let project = body["project"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| api::bad("project required"))?.to_owned();
     let ids = body["accountIds"].as_array().filter(|a| a.len() <= 100).ok_or_else(|| api::bad("accountIds must be a list"))?.clone();

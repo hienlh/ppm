@@ -462,13 +462,7 @@ pub(crate) async fn session_login_for(
                 None => Some(json!({"creditHold":{"reason":"the pinned account was removed"}})),
             })).await?;
             if let Some(held) = held {
-                let picked = codex_fallback::select(&s,&session,&current).await?;
-                let Some(id) = picked["id"].as_str().map(str::to_owned) else { return Err(api::bad(codex_credit_hold::message(&held))); };
-                return api::db(s, move |db| {
-                    let account=codex_fallback::authorize(db,&session,&id)?;
-                    let home=account["home"].as_str().ok_or_else(||api::bad("Account login is unavailable"))?.to_owned();
-                    bind(db,&session,"codex",&id)?; Ok(Some((id,home)))
-                }).await;
+                return codex_fallback::held_login(s,session,&current,&held).await;
             }
         }
     }
@@ -497,6 +491,14 @@ pub(crate) async fn session_login_for(
             },
             codex_accounts::guard_blocked(&s, &usable)
         );
+        // A fresh account/read refusal must follow the same scoped route as a turn notification.
+        if let (Some(id),Some(quota))=(&bound,&bound_usage) {
+            if codex_credit_hold::observe(&s,id,&session,quota).await? {
+                let lookup=id.clone();
+                let held=api::db(s.clone(),move|db|Ok(store::account(db,"codex",&lookup)?.unwrap_or_default())).await?;
+                return codex_fallback::held_login(s,session,id,&held).await;
+            }
+        }
         if bound_usage.is_some_and(|q| ["fiveHour", "sevenDay"].iter().any(|k| q[*k].as_f64().unwrap_or(0.) >= 1.)) {
             bound = None;
         }

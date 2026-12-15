@@ -853,6 +853,7 @@ pub(crate) async fn select_excluding(s: &Server, rotate_from: Option<&str>, excl
     // An account at its own usage cap is never handed out, not even when nothing else is left.
     let capped = cap_blocks(s, &refs).await;
     for ((a, q), cap) in eligible.into_iter().zip(usages).zip(capped) {
+        if super::codex_credit_hold::observe(s,a["id"].as_str().unwrap_or(""),"",&q).await? { continue; }
         if cap.is_some() {
             continue;
         }
@@ -903,6 +904,7 @@ pub(crate) async fn select_one_shot(s: &Server, exclude: &[String]) -> Result<Va
     let usages = usages_of(s, &refs).await;
     let capped = cap_blocks(s, &refs).await;
     for ((a, q), cap) in eligible.into_iter().zip(usages).zip(capped) {
+        if super::codex_credit_hold::observe(s,a["id"].as_str().unwrap_or(""),"",&q).await? { continue; }
         if cap.is_some() {
             continue;
         }

@@ -55,10 +55,11 @@ async fn healthy_pin_without_allowlist_is_unchanged_but_depleted_pin_never_rotat
     }
     for id in ["work","personal","other"] {s.account_codex.set_quota(id,json!({"fiveHour":0.02,"sevenDay":0.02}));}
     assert_eq!(crate::accounts::session_login(s.clone(),"fixture-session".into(),"codex").await.unwrap().unwrap().0,"work");
-    {
-        let db=s._db_anchor.lock().unwrap();
-        record(&db,"work","fixture-session","Workspace credits depleted",&json!({}),chrono::Utc::now().timestamp()).unwrap();
-    }
+    // The refusal can arrive in account/rateLimits/read before any turn starts.
+    let mut depleted=fixture("success");
+    depleted["rateLimits"]["rateLimitReachedType"]=json!("workspace_member_credits_depleted");
+    depleted["rateLimits"]["primary"]["usedPercent"]=json!(100);
+    s.account_codex.set_quota("work",crate::chat::codex_usage::quota(&depleted));
     let error=crate::accounts::session_login(s.clone(),"fixture-session".into(),"codex").await.unwrap_err();
     assert!(error.1.contains("No allowed fallback"));
     {
