@@ -270,12 +270,12 @@ The 5-hour window resets every 5 h, so at night it is nearly free; the **weekly*
 the formula only spends what would otherwise be lost. An account whose weekly reset is days away and whose
 daytime use is high gets `allow = 0` and is shown "kept for the morning".
 
-**Stops**, checked every 60 s while a child runs and before every new run:
+**Stops**, checked every minute while a child runs (a turn that crosses one is cancelled at once, then checkpointed)
+and before every new run. There is no dollar cap: subscriptions are not billed per turn, and the weekly allowance is
+the brake. The stops:
 - weekly used ≥ start + `allow` → account done for the night;
 - 5-hour used ≥ `overnight.five_hour_stop` (90 %) → wait for that window's reset if it comes before wake;
 - any limit frame (`retry::classify` → `Limit`) → account parked until reset (`retry::park`), never continued;
-- equivalent-$ sanity cap `overnight.usd_cap` (default $40 a night, from turn cost the trace already records) —
-  not money spent (subscriptions), a runaway brake;
 - API-key / pay-as-you-go accounts are never used at night (`managed_accounts` type), and an account flagged
   with extra/overage usage is excluded (PPM cannot read overage state today: until it can, a limit always
   means stop).
@@ -386,7 +386,7 @@ binary opening a database at 9 takes the fast path and ignores the overnight tab
   hand-off, checkpoint, stop); runs also land in ppm/154 `run_outcomes` with origin `overnight`.
 - Settings `overnight.*` per project: `enabled` (off), `plan_at` 21:30, `card_at` 22:00, `answer_by` 00:30,
   `start_at` 23:30, `wake_at` 07:30, `max_items` 3, `max_children` 2, `providers` [claude, codex, antigravity],
-  `weekly_cap` 25, `morning_reserve` 20, `five_hour_stop` 90, `usd_cap` 40, `autonomy` off, `dangerous` (categories on/off + extra commands/paths, §5.4).
+  `weekly_cap` 25, `morning_reserve` 20, `five_hour_stop` 90, `autonomy` off, `dangerous` (categories on/off + extra commands/paths, §5.4).
 - Routes `/api/overnight/{status,nights,nights/:id,plan,plan/decision,items/:id/{merge,discard,continue}}`.
 - Tools: `overnight_propose` (manager only), `overnight_status` (manager + Assistant). Both get cards per the
   "Every PPM tool gets a card" rule.
