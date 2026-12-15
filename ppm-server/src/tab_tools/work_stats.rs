@@ -444,20 +444,6 @@ mod tests {
         let (start, end) = window("2026-12-02", "2026-12-02", ms("2026-12-05T00:00:00Z"), "Pacific/Kiritimati");
         assert_eq!(traces(&c, start, end), vec!["at", "last"]);
     }
-}
-
-#[cfg(test)]
-mod internal_reader_tests {
-    /// `work_stats` (and the journal it feeds) counts no internal chat (`chat::internal`) as work.
-    #[test]
-    fn an_internal_chat_is_no_work_chat() {
-        let f = crate::chat::internal::fixture::new();
-        let db = f.db();
-        for id in f.internal() {
-            assert!(super::chat_facts(&db, id).unwrap().skip, "{id}");
-        }
-        assert!(!super::chat_facts(&db, &f.project_chat).unwrap().skip);
-    }
 
     /// `turn_usage` rows hold Claude's running totals, so a range adds up each turn's own part, not the totals.
     #[test]
@@ -482,5 +468,19 @@ mod internal_reader_tests {
         assert_eq!(chat["costUsd"], 1.25);
         assert_eq!(chat["inputTokens"], 2_575);
         assert_eq!(chat["outputTokens"], 80);
+    }
+}
+
+#[cfg(test)]
+mod internal_reader_tests {
+    /// `work_stats` (and the journal it feeds) counts no internal chat (`chat::internal`) as work.
+    #[test]
+    fn an_internal_chat_is_no_work_chat() {
+        let f = crate::chat::internal::fixture::new();
+        let db = f.db();
+        for id in f.internal() {
+            assert!(super::chat_facts(&db, id).unwrap().skip, "{id}");
+        }
+        assert!(!super::chat_facts(&db, &f.project_chat).unwrap().skip);
     }
 }
