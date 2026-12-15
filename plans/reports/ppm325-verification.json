@@ -1,0 +1,240 @@
+﻿[
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-1",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-1",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:24:25.447Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-2",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-2",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:24:59.206Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-3",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-3",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:25:30.465Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-4",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-4",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:26:00.836Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-5",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-5",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:26:35.992Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-6",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-6",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:27:19.532Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-7",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-7",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:27:51.093Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-8",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-8",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:28:22.419Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-9",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-9",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:28:54.079Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  8,
+        "fail":  0,
+        "name":  "telegram-10",
+        "out":  "D:/ppm-wt/ppm325-verify3-telegram-10",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:29:25.310Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  48,
+        "fail":  0,
+        "name":  "other-1",
+        "out":  "D:/ppm-wt/ppm325-verify3-other-1",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:30:08.645Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  48,
+        "fail":  0,
+        "name":  "other-2",
+        "out":  "D:/ppm-wt/ppm325-verify3-other-2",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:32:12.084Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  false,
+        "exit":  1,
+        "pass":  48,
+        "fail":  0,
+        "name":  "other-3",
+        "out":  "D:/ppm-wt/ppm325-verify3-other-3",
+        "na":  0,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:34:28.181Z",
+                         "memoryFloorGb":  2
+                     }
+    },
+    {
+        "complete":  true,
+        "exit":  0,
+        "pass":  404,
+        "fail":  0,
+        "name":  "full",
+        "out":  "D:/ppm-wt/ppm325-verify3-full",
+        "na":  58,
+        "remainingPids":  0,
+        "manifest":  {
+                         "revision":  "0d0c6eda2",
+                         "exeSha256":  "8488de54710b4cde9df5e0adfc04404d027d49a64a4aaa5a810591b72c39091f",
+                         "webSha256":  "fab8d085884c71e2a14ea079264f0b67b9ce222f6ca499ff3f88fd69b5473b4c",
+                         "startedAt":  "2026-12-15T15:36:26.496Z",
+                         "memoryFloorGb":  2
+                     }
+    }
+]

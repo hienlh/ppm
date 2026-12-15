@@ -1,0 +1,196 @@
+{
+  "cardId": "ecd1a598-c65d-41e9-a14d-e2052e9b2167",
+  "kind": "assistant-global",
+  "provider": "claude",
+  "action": "approve",
+  "start": 3,
+  "phases": [
+    {
+      "name": "before-stop",
+      "at": 1797343866477,
+      "requestCount": 3
+    },
+    {
+      "name": "old-card-delivered",
+      "at": 1797343866646,
+      "requestCount": 5
+    },
+    {
+      "name": "stopped",
+      "at": 1797343866651,
+      "requestCount": 5
+    },
+    {
+      "name": "restarted",
+      "at": 1797343866655,
+      "requestCount": 5
+    },
+    {
+      "name": "callback-pushed",
+      "at": 1797343866658,
+      "requestCount": 5
+    }
+  ],
+  "selected": {
+    "method": "sendMessage",
+    "body": {
+      "chat_id": "7",
+      "text": "📝 <b>Rules change waiting</b>\n<b>The PPM Assistant proposed Global rules</b>\nThe Assistant's changes to these rules always need your approval. Nothing changes until you approve. Its reason: “Matrix Assistant proposal”\n<pre>+ - Matrix proposed rule</pre>\n\nOpen in PPM: http://localhost:39525/waiting?card=ecd1a598-c65d-41e9-a14d-e2052e9b2167",
+      "parse_mode": "HTML",
+      "link_preview_options": {
+        "is_disabled": true
+      },
+      "reply_markup": {
+        "inline_keyboard": [
+          [
+            {
+              "text": "Approve change",
+              "callback_data": "a:bo-XpdIMkC_8vn5k"
+            },
+            {
+              "text": "Revert",
+              "callback_data": "a:Dr_xLWLDYwDWWoIT"
+            }
+          ]
+        ]
+      }
+    },
+    "message_id": 504
+  },
+  "status": "open",
+  "calls": [
+    {
+      "method": "sendMessage",
+      "body": {
+        "chat_id": "7",
+        "text": "✅ Nothing is waiting for you.",
+        "parse_mode": "HTML",
+        "link_preview_options": {
+          "is_disabled": true
+        }
+      },
+      "message_id": 503
+    },
+    {
+      "method": "sendMessage",
+      "body": {
+        "chat_id": "7",
+        "text": "📝 <b>Rules change waiting</b>\n<b>The PPM Assistant proposed Global rules</b>\nThe Assistant's changes to these rules always need your approval. Nothing changes until you approve. Its reason: “Matrix Assistant proposal”\n<pre>+ - Matrix proposed rule</pre>\n\nOpen in PPM: http://localhost:39525/waiting?card=ecd1a598-c65d-41e9-a14d-e2052e9b2167",
+        "parse_mode": "HTML",
+        "link_preview_options": {
+          "is_disabled": true
+        },
+        "reply_markup": {
+          "inline_keyboard": [
+            [
+              {
+                "text": "Approve change",
+                "callback_data": "a:bo-XpdIMkC_8vn5k"
+              },
+              {
+                "text": "Revert",
+                "callback_data": "a:Dr_xLWLDYwDWWoIT"
+              }
+            ]
+          ]
+        }
+      },
+      "message_id": 504
+    },
+    {
+      "method": "setMyCommands",
+      "body": {
+        "commands": [
+          {
+            "command": "reports",
+            "description": "Unread reports with dismiss buttons (optionally: a project)"
+          },
+          {
+            "command": "new",
+            "description": "Start a new conversation (optionally: claude or codex)"
+          },
+          {
+            "command": "sessions",
+            "description": "Switch to another conversation"
+          },
+          {
+            "command": "status",
+            "description": "Which chats need you today"
+          },
+          {
+            "command": "tasks",
+            "description": "What to do first, across projects (optionally: a project)"
+          },
+          {
+            "command": "cards",
+            "description": "The list of cards waiting for you, at the bottom"
+          },
+          {
+            "command": "team",
+            "description": "Your agents and what each is doing"
+          },
+          {
+            "command": "stop",
+            "description": "Stop the answer in progress"
+          },
+          {
+            "command": "quiet",
+            "description": "Silence the phone while you are at PPM (on/off)"
+          },
+          {
+            "command": "help",
+            "description": "What this bot can do"
+          }
+        ]
+      }
+    },
+    {
+      "method": "answerCallbackQuery",
+      "body": {
+        "callback_query_id": "cq104",
+        "text": "This button is no longer valid."
+      }
+    },
+    {
+      "method": "sendMessage",
+      "body": {
+        "chat_id": "7",
+        "text": "🔔 <b>Waiting for you (1)</b>\n▸ <b>1.</b> 📝 The PPM Assistant proposed Global rules <i>now</i>\n───\n📝 <b>Rules change waiting</b>\n<b>The PPM Assistant proposed Global rules</b>\nThe Assistant's changes to these rules always need your approval. Nothing changes until you approve. Its reason: “Matrix Assistant proposal”\n<pre>+ - Matrix proposed rule</pre>\n\nOpen in PPM: http://localhost:39525/waiting?card=ecd1a598-c65d-41e9-a14d-e2052e9b2167",
+        "parse_mode": "HTML",
+        "link_preview_options": {
+          "is_disabled": true
+        },
+        "reply_markup": {
+          "inline_keyboard": [
+            [
+              {
+                "text": "Approve change",
+                "callback_data": "a:r87M_JLA3HfUZJuG"
+              },
+              {
+                "text": "Revert",
+                "callback_data": "a:v_DaSqQ83xz5vt-m"
+              }
+            ],
+            [
+              {
+                "text": "⬇️ Bring the card down here",
+                "callback_data": "a:I26L_WpZ6mVJsrow"
+              }
+            ]
+          ]
+        },
+        "disable_notification": true
+      },
+      "message_id": 506
+    },
+    {
+      "method": "pinChatMessage",
+      "body": {
+        "chat_id": "7",
+        "message_id": 506,
+        "disable_notification": true
+      }
+    }
+  ]
+}

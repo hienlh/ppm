@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { start, memoryGate } from './fixtures/rules-matrix-runtime.mjs';
 import { kinds, surfaces, seed, unavailable } from './fixtures/rules-matrix-seed.mjs';
 import { launchBrowser, webDecide } from './fixtures/rules-matrix-web.mjs';
-import { telegram } from './fixtures/rules-matrix-telegram.mjs';
+import { prepareTelegram, telegram } from './fixtures/rules-matrix-telegram.mjs';
 import { assistantDecide } from './fixtures/rules-matrix-assistant.mjs';
 import { evidence } from './fixtures/rules-matrix-evidence.mjs';
 import assert from 'node:assert/strict';
@@ -41,6 +41,7 @@ try {
         if (memoryFailure) throw memoryFailure;
         memoryGate();
         try {
+          if (surface === 'telegram') await prepareTelegram(rig);
           const item = await seed(rig, kind, provider, migration);
           if (surface === 'telegram') await telegramDecide(item, action);
           else if (surface === 'layer-api') {
