@@ -4,7 +4,8 @@
 //! and the user is told afterwards on a note card (`chat::model_change`). Undo is this tool again with the old values.
 
 use super::*;
-use crate::chat::model_change::{self, Change, Picks, Subject};
+use crate::chat::model_change::{self, Change, Subject, Want, DEFAULT};
+use crate::chat::session_picks::Pick;
 use crate::mcp_http::text_result;
 use serde_json::Value;
 
@@ -85,22 +86,25 @@ pub(crate) async fn call(s: Server, project: String, caller: String, args: Value
         return Ok(text_result(NOT_ALLOWED, true));
     }
     // What was asked: a model, an effort, or both.
+    let is_default = |v: &str| v.trim().eq_ignore_ascii_case(DEFAULT);
     let model = match args.get("model") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(m)) if !m.trim().is_empty() && m.chars().count() <= MAX_MODEL_CHARS => Some(m.trim().to_owned()),
-        Some(_) => return Ok(text_result("`model` must be a model id, as the chat's model chip lists it.", true)),
+        None | Some(Value::Null) => Pick::Keep,
+        Some(Value::String(m)) if is_default(m) => Pick::Clear,
+        Some(Value::String(m)) if !m.trim().is_empty() && m.chars().count() <= MAX_MODEL_CHARS => Pick::Set(m.trim().to_owned()),
+        Some(_) => return Ok(text_result("`model` must be a model id, as the chat's model chip lists it, or `default`.", true)),
     };
     let effort = match args.get("effort") {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => Pick::Keep,
+        Some(Value::String(e)) if is_default(e) => Pick::Clear,
         Some(v) => match crate::chat::session_picks::valid_effort(v) {
-            Some(e) => Some(e.to_owned()),
+            Some(e) => Pick::Set(e.to_owned()),
             None => {
-                let message = format!("`effort` must be one of: {}.", crate::chat::session_picks::EFFORT_LEVELS.join(", "));
+                let message = format!("`effort` must be one of: {}, or `default`.", crate::chat::session_picks::EFFORT_LEVELS.join(", "));
                 return Ok(text_result(&message, true));
             }
         },
     };
-    if model.is_none() && effort.is_none() {
+    if model == Pick::Keep && effort == Pick::Keep {
         return Ok(text_result("Give `model`, `effort` or both: that is what the tool changes.", true));
     }
     if args.get("reason").is_some_and(|r| !r.is_null() && !r.is_string()) {
@@ -117,7 +121,7 @@ pub(crate) async fn call(s: Server, project: String, caller: String, args: Value
         return Ok(text_result("PPM changes the model and effort of Claude and Codex chats only.", true));
     }
     // The model must be one the chat's own provider offers; a chat never changes provider here.
-    if let Some(model) = &model {
+    if let Pick::Set(model) = &model {
         if let Err(message) = model_change::check_model(&s, &subject.provider_id, &subject.project_name, model).await {
             return Ok(json_result(
                 &json!({
@@ -128,7 +132,7 @@ pub(crate) async fn call(s: Server, project: String, caller: String, args: Value
             ));
         }
     }
-    let result = model_change::change(&s, &subject, Picks { model: model.clone(), effort }).await?;
+    let result = model_change::change(&s, &subject, Want { model, effort }).await?;
     let base = json!({
         "ok": true, "session_id": subject.session_id, "provider": subject.provider_id, "title": subject.title,
         "project": subject.project_name,
@@ -142,18 +146,21 @@ pub(crate) async fn call(s: Server, project: String, caller: String, args: Value
             out["message"] = json!(format!("\"{}\" already runs that model and effort; nothing changed.", subject.title));
             json_result(&out, false)
         }
-        Change::Changed { from, to, session_id, running } => {
+        Change::Changed { from, to, session_id, running, undo } => {
             let (when, said) = model_change::takes_effect(running);
             let note = model_change::note(&subject, &resolved.by_chat, &from, &to, reason.as_deref());
-            crate::org::announce_org_change(&s, note).await;
+            // A pick that became the chat's own without changing what it runs on has nothing to tell the user.
+            if !note.changes.is_empty() {
+                crate::org::announce_org_change(&s, note).await;
+            }
             let mut out = base;
             out["session_id"] = json!(session_id);
             out["changed"] = json!(true);
             out["from"] = model_change::picks_json(&from);
             out["to"] = model_change::picks_json(&to);
             out["takes_effect"] = json!(when);
-            // Undo is this tool again with the old values; the user can also pick them in the chat's model chip.
-            out["undo"] = json!({"model": from.model, "effort": from.effort});
+            // Undo is this tool again with these values: each pick the chat had of its own, else `default`, which clears it.
+            out["undo"] = model_change::picks_json(&undo);
             let mut message = format!("{said} The user was told on a card and can pick the old values in the chat's model chip.");
             if to.model.as_deref().is_some_and(|m| m.contains("haiku")) && to.effort.is_some() {
                 message.push_str(" Haiku takes no effort level, so the effort has no effect on it.");
@@ -227,7 +234,7 @@ mod tests {
         assert_eq!(out["from"]["model"], "claude-opus-5-5", "what the chat ran on: its provider's setting");
         assert_eq!(out["to"], json!({"model": "claude-sonnet-5-5", "effort": "medium"}));
         assert_eq!(out["takes_effect"], "now", "an idle chat");
-        assert_eq!(out["undo"]["model"], "claude-opus-5-5", "undo is this tool again with the old values");
+        assert_eq!(out["undo"], json!({"model": "default", "effort": "default"}), "the chat had no pick of its own: undo clears them");
         assert_eq!(picks_of(&server, WORKER), (Some("claude-sonnet-5-5".into()), Some("medium".into())));
         let db = server._db_anchor.lock().unwrap();
         let (title, payload): (String, String) = db
@@ -239,6 +246,46 @@ mod tests {
         assert_eq!((facts[0]["label"].as_str(), facts[0]["from"].as_str(), facts[0]["to"].as_str()), (Some("Model"), Some("claude-opus-5-5"), Some("claude-sonnet-5-5")));
         assert_eq!(facts[1]["label"], "Effort");
         assert_eq!(payload["teamChange"]["agentSessionId"], WORKER, "the card opens the chat");
+    }
+
+    #[tokio::test]
+    async fn undo_puts_a_chat_back_even_when_it_ran_on_its_providers_defaults() {
+        let (_dir, server) = setup();
+        // No stored picks, no provider model: the chat inherits everything.
+        let (is_error, first) = ask(&server, MANAGER, json!({"session_id": WORKER, "model": "claude-haiku-5-5", "effort": "low"})).await;
+        assert!(!is_error, "{first}");
+        assert_eq!(picks_of(&server, WORKER), (Some("claude-haiku-5-5".into()), Some("low".into())));
+        let undo = first["undo"].clone();
+        let (is_error, back) = ask(&server, MANAGER, json!({"session_id": WORKER, "model": undo["model"], "effort": undo["effort"], "reason": "Undo"})).await;
+        assert!(!is_error && back["changed"] == true, "{back}");
+        assert_eq!(picks_of(&server, WORKER), (None, None), "the overrides are gone, not turned into permanent ones");
+        assert_eq!(back["to"], json!({"model": "claude-opus-5-5", "effort": "high"}), "it runs on its provider's setting again");
+        // `default` on a chat with no pick of its own changes nothing, and a chat's own pick is kept when only the other is cleared.
+        let (_, again) = ask(&server, MANAGER, json!({"session_id": WORKER, "model": "default"})).await;
+        assert_eq!(again["changed"], false, "{again}");
+        let (_, _) = ask(&server, MANAGER, json!({"session_id": WORKER, "model": "claude-sonnet-5-5", "effort": "max"})).await;
+        let (_, half) = ask(&server, MANAGER, json!({"session_id": WORKER, "effort": "default"})).await;
+        assert_eq!(picks_of(&server, WORKER), (Some("claude-sonnet-5-5".into()), None), "{half}");
+        assert_eq!(half["undo"], json!({"model": "claude-sonnet-5-5", "effort": "max"}));
+    }
+
+    #[tokio::test]
+    async fn session_status_tells_what_a_chat_runs_on_and_which_picks_are_its_own() {
+        let (_dir, server) = setup();
+        let status = |server: &Server| {
+            let server = server.clone();
+            async move {
+                let out = crate::collab::status(server, "demo".into(), MANAGER.into(), json!({"session_ids": [WORKER]}), false).await.unwrap();
+                let v: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+                v["sessions"][0]["picks"].clone()
+            }
+        };
+        let before = status(&server).await;
+        assert_eq!((before["model"].as_str(), before["effort"].as_str()), (Some("claude-opus-5-5"), Some("high")), "a closed chat shows what its next turn runs on");
+        assert_eq!((before["modelIsChatsOwn"].clone(), before["appliesFrom"].as_str()), (json!(false), Some("now")));
+        ask(&server, MANAGER, json!({"session_id": WORKER, "model": "claude-sonnet-5-5"})).await;
+        let after = status(&server).await;
+        assert_eq!((after["model"].as_str(), after["modelIsChatsOwn"].clone(), after["effortIsChatsOwn"].clone()), (Some("claude-sonnet-5-5"), json!(true), json!(false)));
     }
 
     #[tokio::test]

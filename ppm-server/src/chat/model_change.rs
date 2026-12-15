@@ -12,7 +12,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use super::prepare::CLAUDE_MODELS;
-use super::session_picks;
+use super::session_picks::{self, Pick};
 use crate::org::{OrgChange, OrgChangeKind, OrgFieldChange};
 use crate::{api, Server};
 
@@ -110,28 +110,75 @@ pub(crate) struct Subject {
     pub(crate) project_key: String,
 }
 
+/// What was asked of the model and the effort.
+#[derive(Clone, Debug)]
+pub(crate) struct Want {
+    pub(crate) model: Pick,
+    pub(crate) effort: Pick,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
     Unchanged { picks: Picks },
-    Changed { from: Picks, to: Picks, session_id: String, running: bool },
+    /// `undo` is what to ask for to put the chat back exactly as it was: each pick it had of its own, else `default`.
+    Changed { from: Picks, to: Picks, session_id: String, running: bool, undo: Picks },
 }
 
-/// Applies `want` to the chat and returns what it was and what it is. Only the values that differ are sent on.
-pub(crate) async fn change(s: &Server, subject: &Subject, want: Picks) -> Result<Change, api::Failure> {
+/// What differs between a pick asked for and the chat's own stored pick: a pick equal to the provider's setting still
+/// becomes the chat's own, and a chat with no pick of its own has nothing to clear.
+fn differs(want: &Pick, stored: &Option<String>) -> bool {
+    match want {
+        Pick::Keep => false,
+        Pick::Set(v) => stored.as_deref() != Some(v.as_str()),
+        Pick::Clear => stored.is_some(),
+    }
+}
+
+/// Applies `want` to the chat and returns what it ran on and what it runs on now. Only the picks that differ are sent on.
+pub(crate) async fn change(s: &Server, subject: &Subject, want: Want) -> Result<Change, api::Failure> {
     let (session, provider) = (subject.session_id.clone(), subject.provider_id.clone());
-    let from = api::db(s.clone(), move |db| {
+    let (from, stored) = api::db(s.clone(), {
+        let (session, provider) = (session.clone(), provider.clone());
+        move |db| {
+            let ai = super::prepare::config(db)?;
+            Ok((current(db, &ai, &session, &provider)?, session_picks::stored(db, &session)?))
+        }
+    })
+    .await?;
+    let model = if differs(&want.model, &stored.0) { want.model } else { Pick::Keep };
+    let effort = if differs(&want.effort, &stored.1) { want.effort } else { Pick::Keep };
+    if model == Pick::Keep && effort == Pick::Keep {
+        return Ok(Change::Unchanged { picks: from });
+    }
+    let applied = s.chats.apply_picks(s, &subject.session_id, &model, &effort).await?;
+    let to = api::db(s.clone(), move |db| {
         let ai = super::prepare::config(db)?;
         Ok(current(db, &ai, &session, &provider)?)
     })
     .await?;
-    let model = want.model.clone().filter(|m| Some(m) != from.model.as_ref());
-    let effort = want.effort.clone().filter(|e| Some(e) != from.effort.as_ref());
-    if model.is_none() && effort.is_none() {
-        return Ok(Change::Unchanged { picks: from });
-    }
-    let applied = s.chats.apply_picks(s, &subject.session_id, model.as_deref(), effort.as_deref()).await?;
-    let to = Picks { model: model.or_else(|| from.model.clone()), effort: effort.or_else(|| from.effort.clone()) };
-    Ok(Change::Changed { from, to, session_id: applied.session_id, running: applied.running })
+    let undo = Picks {
+        model: Some(stored.0.unwrap_or_else(|| DEFAULT.into())),
+        effort: Some(stored.1.unwrap_or_else(|| DEFAULT.into())),
+    };
+    Ok(Change::Changed { from, to, session_id: applied.session_id, running: applied.running, undo })
+}
+
+/// The word that clears a chat's own pick, so it runs on its provider's setting again.
+pub(crate) const DEFAULT: &str = "default";
+
+/// What the status read shows of a chat's picks: what it runs on now, which of them are its own, and when a change
+/// applies (a running turn finishes on the model it started with).
+pub(crate) fn view(db: &Connection, ai: &Value, session: &str, provider: &str, live: &Value) -> rusqlite::Result<Value> {
+    let (own_model, own_effort) = session_picks::stored(db, session)?;
+    let now = current(db, ai, session, provider)?;
+    let running = live["phase"] != "idle";
+    let running_model = if running { live["model"].clone() } else { Value::Null };
+    let applies = if running_model.is_string() && running_model != json!(now.model) { "next_turn" } else { "now" };
+    Ok(json!({
+        "model": now.model, "effort": now.effort,
+        "modelIsChatsOwn": own_model.is_some(), "effortIsChatsOwn": own_effort.is_some(),
+        "runningTurnModel": running_model, "appliesFrom": applies,
+    }))
 }
 
 fn shown(v: &Option<String>) -> String {

@@ -149,7 +149,7 @@
   {
     "name": "session_status",
     "title": "Check on PPM sessions",
-    "description": "Report on sessions of this project: whether each is running, idle or waiting on the user, its title, AI and model, who created it, the opening of its last answer, and how many of its messages to you arrived outside a wait. Without session_ids it reports the sessions linked to yours (created by you, your creator, and those you exchanged messages with); for the PPM Assistant, every project's manager chat. Use it to check progress instead of waiting, or before messaging a session.",
+    "description": "Report on sessions of this project: whether each is running, idle or waiting on the user, its title, AI and model, who created it, the opening of its last answer, and how many of its messages to you arrived outside a wait. Without session_ids it reports the sessions linked to yours (created by you, your creator, and those you exchanged messages with); for the PPM Assistant, every project's manager chat. Use it to check progress instead of waiting, or before messaging a session. Each session also carries `picks`: the model and effort it runs on now, whether each is the chat's own pick, the model a running turn started on, and whether a change applies `now` or from the `next_turn`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2206,7 +2206,7 @@
   },
   {
     "name": "session_set_model",
-    "description": "Change one chat's model and/or effort: the same change the chat footer's model chip makes (for example Opus 5.5 · High). Only the PPM Assistant (any project) and a project's manager chat (its own project) may call it. The chat keeps its provider: give a model that chat's provider offers (Claude model ids for a Claude chat, Codex model ids for a Codex chat). `effort` is optional: low, medium, high, xhigh or max (Haiku takes none). Nothing asks the user first, up or down; the user is told afterwards on a card that names you and shows each value before and after, so give a `reason`. An idle chat starts its next message on the new picks (a Claude process kept for it is restarted); a running turn finishes on the old ones and its next turn uses the new. `takes_effect` says which (`now` or `next_turn`). To undo, call this tool again with the old values the result returns in `undo`.",
+    "description": "Change one chat's model and/or effort: the same change the chat footer's model chip makes (for example Opus 5.5 · High). Only the PPM Assistant (any project) and a project's manager chat (its own project) may call it. The chat keeps its provider: give a model that chat's provider offers (Claude model ids for a Claude chat, Codex model ids for a Codex chat); whether the chat's own account offers it is not checked, so a model the account lacks fails at the chat's next turn. `effort` is optional: low, medium, high, xhigh or max (Haiku takes none). Give `default` as `model` or `effort` to clear the chat's own pick so it runs on its provider's setting again. Nothing asks the user first, up or down; the user is told afterwards on a card that names you and shows each value before and after, so give a `reason`. An idle chat starts its next message on the new picks (a Claude process kept for it is restarted); a running turn finishes on the old ones and its next turn uses the new. `takes_effect` says which (`now` or `next_turn`). To undo, call this tool again with the values the result returns in `undo` (each pick the chat had of its own, else `default`). To read a chat's current model and effort first, use session_status: its `picks` says what the chat runs on, which picks are its own, and whether a running turn is on another model.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2216,7 +2216,7 @@
         },
         "model": {
           "type": "string",
-          "description": "The model id the chat should use, one its own provider offers (e.g. claude-sonnet-5-5). Leave it out to change only the effort."
+          "description": "The model id the chat should use, one its own provider offers (e.g. claude-sonnet-5-5), or `default` to clear the chat's own pick. Leave it out to change only the effort."
         },
         "effort": {
           "type": "string",
@@ -2225,9 +2225,10 @@
             "medium",
             "high",
             "xhigh",
-            "max"
+            "max",
+            "default"
           ],
-          "description": "The effort level to run at. Optional."
+          "description": "The effort level to run at, or `default` to clear the chat's own pick. Optional."
         },
         "reason": {
           "type": "string",

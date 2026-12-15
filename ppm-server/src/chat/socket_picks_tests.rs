@@ -2,6 +2,7 @@
 //! chat, the footer chip's own follow-up for an open chat (`take_pick`), a running turn left alone, and every tab told.
 
 use super::*;
+use crate::chat::session_picks::Pick;
 
 fn setup() -> (tempfile::TempDir, Server, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
@@ -71,7 +72,7 @@ async fn an_idle_chat_keeps_its_picks_drops_its_warm_cli_and_its_tabs_are_told()
     let (_tmp, server, proj) = setup();
     let (sid, handle) = open_claude_chat(&server, &proj, "idle").await;
     let mut tab = handle.events.subscribe();
-    let applied = server.chats.apply_picks(&server, &sid, Some("claude-sonnet-5-5"), Some("low")).await.unwrap();
+    let applied = server.chats.apply_picks(&server, &sid, &Pick::Set("claude-sonnet-5-5".into()), &Pick::Set("low".into())).await.unwrap();
     assert!(!applied.running);
     assert_eq!(picks(&server, &sid), (Some("claude-sonnet-5-5".into()), Some("low".into())), "kept for the chat, where its next turn reads them");
     let preview = handle.preview.lock().unwrap();
@@ -89,7 +90,7 @@ async fn an_idle_chat_keeps_its_picks_drops_its_warm_cli_and_its_tabs_are_told()
 async fn a_running_turn_finishes_on_the_old_picks_and_its_cli_is_not_reused_as_it_is() {
     let (_tmp, server, proj) = setup();
     let (sid, handle) = open_claude_chat(&server, &proj, "streaming").await;
-    let applied = server.chats.apply_picks(&server, &sid, Some("claude-haiku-5-5"), None).await.unwrap();
+    let applied = server.chats.apply_picks(&server, &sid, &Pick::Set("claude-haiku-5-5".into()), &Pick::Keep).await.unwrap();
     assert!(applied.running);
     assert_eq!(picks(&server, &sid), (Some("claude-haiku-5-5".into()), None));
     let preview = handle.preview.lock().unwrap();
@@ -104,14 +105,16 @@ async fn a_codex_chat_and_a_closed_chat_just_keep_the_picks_for_their_next_turn(
     add_chat(&server, &sid).await;
     let handle = handle_for(&server, &proj, Provider::Codex, &sid, "streaming");
     server.chats.0.lock().unwrap().insert(format!("demo/{sid}"), handle.clone());
-    let applied = server.chats.apply_picks(&server, &sid, Some("gpt-6.1-sol"), Some("high")).await.unwrap();
+    let applied = server.chats.apply_picks(&server, &sid, &Pick::Set("gpt-6.1-sol".into()), &Pick::Set("high".into())).await.unwrap();
     assert!(applied.running);
     assert_eq!(picks(&server, &sid), (Some("gpt-6.1-sol".into()), Some("high".into())));
     assert!(!handle.preview.lock().unwrap().picks_stale, "a Codex turn reads the picks at its own start");
 
     let closed = uuid::Uuid::new_v4().to_string();
     add_chat(&server, &closed).await;
-    let applied = server.chats.apply_picks(&server, &closed, None, Some("max")).await.unwrap();
+    let applied = server.chats.apply_picks(&server, &closed, &Pick::Keep, &Pick::Set("max".into())).await.unwrap();
     assert!(!applied.running, "no open chat, nothing running");
     assert_eq!(picks(&server, &closed), (None, Some("max".into())), "an effort alone leaves the model as it was");
+    server.chats.apply_picks(&server, &closed, &Pick::Set("gpt-6.1-sol".into()), &Pick::Clear).await.unwrap();
+    assert_eq!(picks(&server, &closed), (Some("gpt-6.1-sol".into()), None), "Clear drops the chat's own pick, the other stays");
 }

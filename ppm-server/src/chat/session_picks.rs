@@ -35,6 +35,32 @@ pub(crate) fn store_model(db: &Connection, id: &str, model: &str) -> rusqlite::R
     Ok(())
 }
 
+/// What a caller asks of one pick: leave it, set it, or clear the chat's own pick so it runs on its provider's setting again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Pick {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// The chat's own model pick, changed as `pick` says.
+pub(crate) fn apply_model(db: &Connection, id: &str, pick: &Pick) -> rusqlite::Result<()> {
+    match pick {
+        Pick::Keep => Ok(()),
+        Pick::Set(model) => store_model(db, id, model),
+        Pick::Clear => db.execute("UPDATE chat_model_picks SET model=NULL WHERE id=?1", [id]).map(|_| ()),
+    }
+}
+
+/// The chat's own effort pick, changed as `pick` says.
+pub(crate) fn apply_effort(db: &Connection, id: &str, pick: &Pick) -> rusqlite::Result<()> {
+    match pick {
+        Pick::Keep => Ok(()),
+        Pick::Set(effort) => store_effort(db, id, effort),
+        Pick::Clear => db.execute("UPDATE chat_model_picks SET effort=NULL WHERE id=?1", [id]).map(|_| ()),
+    }
+}
+
 /// TS `setSessionEffort`.
 pub(crate) fn store_effort(db: &Connection, id: &str, effort: &str) -> rusqlite::Result<()> {
     db.execute(

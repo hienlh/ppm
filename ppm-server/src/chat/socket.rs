@@ -1391,11 +1391,12 @@ impl Chats {
         &self,
         server: &Server,
         session: &str,
-        model: Option<&str>,
-        effort: Option<&str>,
+        model: &super::session_picks::Pick,
+        effort: &super::session_picks::Pick,
     ) -> Result<AppliedPicks, api::Failure> {
+        use super::session_picks::Pick;
         let id = self.canonical_of(session);
-        let (store_id, chosen_model, chosen_effort) = (id.clone(), model.map(str::to_owned), effort.map(str::to_owned));
+        let (store_id, chosen_model, chosen_effort) = (id.clone(), model.clone(), effort.clone());
         let aliases = api::db(server.clone(), move |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut aliases = super::permission_mode::mode_ids(&tx, &store_id)?;
@@ -1403,12 +1404,8 @@ impl Chats {
                 aliases.push(store_id.clone());
             }
             for alias in &aliases {
-                if let Some(m) = &chosen_model {
-                    super::session_picks::store_model(&tx, alias, m)?;
-                }
-                if let Some(e) = &chosen_effort {
-                    super::session_picks::store_effort(&tx, alias, e)?;
-                }
+                super::session_picks::apply_model(&tx, alias, &chosen_model)?;
+                super::session_picks::apply_effort(&tx, alias, &chosen_effort)?;
             }
             tx.commit()?;
             Ok(aliases)
@@ -1421,10 +1418,10 @@ impl Chats {
             return Ok(AppliedPicks { session_id: id, running: false });
         };
         let running = handle.state.lock().unwrap()["phase"] != "idle";
-        if model.is_some() {
+        if *model != Pick::Keep {
             take_pick(server, &handle, "set_model");
         }
-        if effort.is_some() {
+        if *effort != Pick::Keep {
             take_pick(server, &handle, "set_effort");
         }
         if running && handle.provider == Provider::Claude {
