@@ -4,6 +4,10 @@
  */
 import { useState, useEffect, useRef, useMemo, lazy, Suspense } from "react";
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
+import { useSettingsStore } from "@/stores/settings-store";
+import { ToolRow, type ToolRowStatus } from "./tool-row";
+import { BashBlock } from "./bash-block";
+import { usesToolRow } from "@/lib/tool-row";
 import type { BashPartialEntry } from "../../hooks/use-chat";
 import { MiniMarkdown } from "./mini-markdown";
 import {
@@ -197,6 +201,7 @@ export function ToolCard({
   variant?: "chat" | "window";
 }) {
   const verbose = useChatViewMode((s) => s.mode === "verbose");
+  const compactRows = useSettingsStore((s) => s.compactToolRows);
   const openByDefault = () => {
     // Edit/MultiEdit cards open by default so the inline diff is visible without
     // a click — unless the edit failed (diff was never applied, so it's noise).
@@ -384,6 +389,59 @@ export function ToolCard({
     !!addressableAgentName(toolName, input),
   );
   const isInteractive = toolName === "AskUserQuestion" || toolName === "ExitPlanMode" || isSubagent;
+
+  const rowStatus: ToolRowStatus = isError ? "error" : hasResult || hasAnswers || wasApproved ? "done" : completed ? "stopped" : "running";
+  const readOnlyNote = ranReadOnlyUnasked ? (
+    <p className="-mt-0.5 mb-1 flex items-center gap-1 text-[10px] text-text-3" data-testid="tool-ran-readonly">
+      <ShieldCheck className="size-3 shrink-0" />{READONLY_UNASKED_NOTE}
+    </p>
+  ) : undefined;
+
+  // A shell command: always the terminal block on a timeline (the look of Claude's desktop app).
+  // The bordered card below still handles it if this branch is taken out.
+  if (tool.type === "tool_use" && (toolName === "Bash" || toolName === "PowerShell")) {
+    const shellInput = (input ?? {}) as { command?: unknown; description?: unknown; run_in_background?: unknown };
+    return (
+      <BashBlock
+        toolName={toolName}
+        command={typeof shellInput.command === "string" ? shellInput.command : ""}
+        description={typeof shellInput.description === "string" ? shellInput.description : undefined}
+        background={shellInput.run_in_background === true}
+        output={rawOutput}
+        streaming={partial ? { content: partial.content, lineCount: partial.lineCount } : undefined}
+        status={rowStatus}
+        exitCode={exitCode}
+        note={readOnlyNote}
+        toolUseId={toolUseId}
+        projectName={projectName}
+      />
+    );
+  }
+
+  // MCP, web and Grep calls: one row and their output's first lines (Claude Code's new look).
+  // Only text output: anything else (a raw block array) still goes to the card below, as before.
+  const rawResultOutput = hasResult ? (result as any).output : undefined;
+  const outputIsText = rawResultOutput == null || typeof rawResultOutput === "string";
+  if (compactRows && outputIsText && tool.type === "tool_use" && !ppmSummary && !dbToolOf(toolName) && !deviceToolOf(toolName) && usesToolRow(toolName)) {
+    return (
+      <ToolRow
+        toolName={toolName}
+        summary={<ToolSummary name={toolName} input={input} />}
+        request={<ToolDetails name={toolName} input={input} projectName={projectName} toolUseId={toolUseId} />}
+        output={rawOutput}
+        streaming={partial ? { content: partial.content, lineCount: partial.lineCount } : undefined}
+        status={rowStatus}
+        exitCode={exitCode}
+        note={ranReadOnlyUnasked ? (
+          <p className="-mt-0.5 mb-1 ml-3.5 flex items-center gap-1 text-[10px] text-text-3" data-testid="tool-ran-readonly">
+            <ShieldCheck className="size-3 shrink-0" />{READONLY_UNASKED_NOTE}
+          </p>
+        ) : undefined}
+        toolUseId={toolUseId}
+        projectName={projectName}
+      />
+    );
+  }
 
   const headerButton = (
       <button

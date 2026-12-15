@@ -45,6 +45,7 @@ pub(crate) mod claude_live;
 pub(crate) mod live_tasks;
 pub(crate) mod session_worktree;
 pub(crate) mod background_shells;
+pub(crate) mod background_tool;
 pub(crate) mod bash_output;
 pub(crate) mod context_meter;
 pub(crate) mod claude_messages;

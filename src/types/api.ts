@@ -54,6 +54,9 @@ export type ChatWsClientMessage =
   | { type: "suggestion_feedback"; id: string; action: "used" | "dismissed" }
   /** Stop one of the CLI's background tasks (`background_tasks`) directly, with no model turn. */
   | { type: "stop_background_task"; taskId: string }
+  /** ppm-rs only (ppm/152): move one running Bash call to the background; answered to the sender with
+   *  `background_tool_result` (`backgrounded`, `error` on a refusal). */
+  | { type: "background_tool"; toolUseId: string }
   /** Take a queued message out of the queue; answered to the sender with `queue_taken_back`. */
   | { type: "queue_take_back"; id: string }
   /** Have the AI read the queue now (Claude Code's Send now). */

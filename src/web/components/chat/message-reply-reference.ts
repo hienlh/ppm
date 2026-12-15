@@ -33,7 +33,12 @@ export function resolveReplyMessage(messages: ChatMessage[], reply: ReplyReferen
   const matchesQuote = (message: ChatMessage) => {
     if (message.role !== reply.role) return false;
     const text = replyMessageText(message);
-    return reply.truncated ? Array.from(text).slice(0, MAX_REPLY_QUOTE_LENGTH).join("") === reply.quote : text === reply.quote;
+    if (reply.truncated ? Array.from(text).slice(0, MAX_REPLY_QUOTE_LENGTH).join("") === reply.quote : text === reply.quote) return true;
+    // A Quote of selected text carries an excerpt. The selection is taken from the rendered
+    // Markdown, so compare with whitespace and Markdown marks taken out of both sides.
+    const flat = (s: string) => s.replace(/[*_`#>~|[\]()-]/g, "").replace(/\s+/g, " ").trim();
+    const quote = flat(reply.quote);
+    return quote.length > 0 && flat(text).includes(quote);
   };
   const native = messages.filter((message) => (
     (reply.sdkUuid && message.sdkUuid === reply.sdkUuid) || (message.id === reply.messageId && message.timestamp === reply.timestamp)) && matchesQuote(message));

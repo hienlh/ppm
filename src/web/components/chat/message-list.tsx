@@ -1,5 +1,8 @@
 import type { ReplyReference } from "../../../shared/chat-reply";
 import { createReplyReference, resolveReplyMessage } from "./message-reply-reference";
+import { SelectionQuoteToolbar } from "./selection-quote-toolbar";
+import { ChatFindBar } from "./chat-find-bar";
+import { excerptReply } from "@/lib/selection-quote";
 import { useEffect, useRef, useState, useMemo, useCallback, useLayoutEffect, startTransition } from "react";
 import { userMessageOrdinals } from "@/lib/message-ordinals";
 import { useStickToBottom } from "use-stick-to-bottom";
@@ -50,6 +53,10 @@ const RELOCK_AFTER_SCROLL_MS = 2;
 
 interface MessageListProps {
   onReply?: (reply: ReplyReference) => void;
+  /** Ask on the side about text selected in a message (a `/btw` with the quote). */
+  onAskSide?: (text: string) => void;
+  /** Bumped by the chat's ··· → Find in chat. */
+  findSignal?: number;
   messages: ChatMessage[];
   messagesLoading?: boolean;
   /** Keep the current (stale) transcript on screen while loading instead of the
@@ -203,6 +210,8 @@ export function MessageList({
   onDismissMessage,
   onClearErrors,
   onReply,
+  onAskSide,
+  findSignal,
   timeline,
 }: MessageListProps) {
   // Non-virtualized transcript: every message lives in the real DOM. Content that
@@ -435,6 +444,13 @@ export function MessageList({
     if (!sessionId || !providerId) return;
     const reply = createReplyReference(message, sessionId, providerId);
     if (reply) onReply?.(reply);
+  }, [sessionId, providerId, onReply]);
+  /** Quote: a Reply to the selected message carrying only the selected text. */
+  const handleQuote = useCallback((messageId: string, text: string) => {
+    if (!sessionId || !providerId) return;
+    const message = filteredRef.current.find((m) => m.id === messageId);
+    const reply = message ? createReplyReference(message, sessionId, providerId) : null;
+    if (reply) onReply?.(excerptReply(reply, text));
   }, [sessionId, providerId, onReply]);
   const replyFlashCleanup = useRef<(() => void) | null>(null);
   useEffect(() => () => replyFlashCleanup.current?.(), []);
@@ -838,6 +854,15 @@ export function MessageList({
         <HistoryWindowPendingPrompts approval={pendingApproval} onRespond={onApprovalResponse} question={pendingQuestion} />
       )}
       </div>
+      {!windowView && onReply && <SelectionQuoteToolbar root={scrollEl} onQuote={handleQuote} onAskSide={onAskSide} />}
+      {!windowView && (
+        <ChatFindBar
+          root={scrollEl}
+          openSignal={findSignal}
+          hasOlder={canLoadOlderPage}
+          onLoadOlder={canLoadOlderPage ? () => { void onLoadOlderHistory!(); } : undefined}
+        />
+      )}
       {!windowView && <ChatScrollNav scrollElement={scrollEl} userIndices={userIndices} scrollToBottom={followBottom} hideOnPhone={dockApproval} />}
     </div>
   );

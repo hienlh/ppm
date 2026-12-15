@@ -7,7 +7,8 @@
  * under "More" and open in place, so the menu stays short until they are wanted.
  */
 import { useState, type ReactNode } from "react";
-import { BellOff, Bookmark, Bug, ChevronDown, ChevronRight, Circle, Download, Eye, Lightbulb, MoreHorizontal, RefreshCw, ScrollText, Settings2, UserPlus, Users } from "@/lib/icons";
+import { BellOff, Bookmark, Bug, ChevronDown, ChevronRight, Circle, Download, Eye, Lightbulb, MoreHorizontal, RefreshCw, ScrollText, Search, Settings2, UserPlus, Users } from "@/lib/icons";
+import { formatCombo, useKeybindingsStore } from "@/stores/keybindings-store";
 import { CHAT_VIEW_MODE_LABELS, useChatViewMode } from "@/stores/chat-view-mode-store";
 import { cn } from "@/lib/utils";
 import { ProviderBadge } from "./provider-selector";
@@ -48,11 +49,13 @@ export interface ChatMoreMenuProps {
   onExportMarkdown?: () => void;
   /** Learn from this turn (ppm/154, ppm-rs only): one review of the chat's newest graded turn. */
   onLearnFromTurn?: () => void;
+  /** Opens the transcript's find bar (Ctrl/Cmd+F on a desktop). */
+  onFind?: () => void;
 }
 
 export function ChatMoreMenu({
   who, fiveHourPct = null, weekPct = null, fiveHourResetsAt = null, weekResetsAt = null, sessionCostUsd, accountCount, onSwitchAccount, providerId,
-  onOpenAISettings, team, agent, onTurnIntoAgent, isConnected, onReload, session, bookmarks, onExportMarkdown, onLearnFromTurn,
+  onOpenAISettings, team, agent, onTurnIntoAgent, isConnected, onReload, session, bookmarks, onExportMarkdown, onLearnFromTurn, onFind,
 }: ChatMoreMenuProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const viewMode = useChatViewMode((s) => s.mode);
@@ -89,6 +92,11 @@ export function ChatMoreMenu({
         <MenuItem icon={<Eye />} onClick={cycleViewMode} hint={<span data-view-mode={viewMode}>{CHAT_VIEW_MODE_LABELS[viewMode]} · Ctrl+O</span>}>
           View
         </MenuItem>
+        {onFind && (
+          <MenuItem icon={<Search />} onClick={onFind} hint={<span className="max-md:hidden">{formatCombo(useKeybindingsStore.getState().getBinding("chat-find"))}</span>}>
+            Find in chat
+          </MenuItem>
+        )}
         {bookmarks && (
           <MenuItem icon={<Bookmark />} onClick={bookmarks.onOpen} hint={<>{bookmarks.count ? <span className="tabular-nums">{bookmarks.count}</span> : null}<ChevronRight className="!size-3" /></>}>
             Bookmarks

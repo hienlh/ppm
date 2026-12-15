@@ -47,6 +47,7 @@ export const KEY_ACTIONS: KeyAction[] = [
   { id: "voice-input", label: "Voice Input", category: "general", defaultKey: "Mod+Shift+V", note: "Toggle speech-to-text in chat" },
   { id: "chat-nav-prev", label: "Previous Chat Message", category: "general", defaultKey: "Alt+ArrowUp", note: "Jump to your previous message in the visible chat transcript" },
   { id: "chat-nav-next", label: "Next Chat Message", category: "general", defaultKey: "Alt+ArrowDown", note: "Jump to your next message in the visible chat transcript" },
+  { id: "chat-find", label: "Find in Chat", category: "general", defaultKey: "Mod+F", note: "Finds text in the focused chat's loaded messages. Only from the chat or the page: the editor and the terminal keep their own Find" },
   { id: "chat-view-mode", label: "Chat View Mode", category: "general", defaultKey: "Ctrl+O", note: "Cycles Normal → Thinking (thinking stays open) → Verbose (every tool card open too); Claude Code's shortcut. Fires in the composer too" },
   { id: "chat-toggle-thinking", label: "Toggle Thinking", category: "general", defaultKey: "Alt+T", note: "Extended thinking on or off for the focused chat's next message; Claude Code's Option+T" },
   { id: "chat-model-picker", label: "Choose Model", category: "general", defaultKey: "Alt+P", note: "Opens the focused chat's model and effort picker; Claude Code's Option+P" },

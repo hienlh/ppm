@@ -54,9 +54,13 @@ import { openSettings } from "@/components/settings/open-settings";
 import { isSessionMissingStop } from "../../../shared/turn-stop";
 import { SessionChangesContext, useSessionChangesValue } from "./session-changes-context";
 import { AiApprovedMarksContext } from "./ai-approved-marks-context";
+import { ShellBackgroundContext } from "./bash-block";
 import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";
+import { useEscapeStopsTurn } from "@/lib/chat-escape-stop";
+import { UsageLimitBanner } from "./usage-limit-banner";
+import { sideQuestionDraft } from "@/lib/selection-quote";
 import { QueuedMessagesStack } from "./queued-messages-stack";
 import { SlashCommandPicker, type SlashItem } from "./slash-command-picker";
 import { FilePicker } from "./file-picker";
@@ -651,6 +655,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     killBackgroundShell,
     liveTasks,
     stopBackgroundTask,
+    backgroundTool,
     worktree,
     worktreeWanted,
     setWorktreeWanted,
@@ -660,6 +665,10 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     takenBack,
     clearTakenBack,
   } = useChat(sessionId, providerId, projectName, handleSessionMigrated, observeAttempt, replyTransportOptions);
+  const chatRootRef = useRef<HTMLDivElement>(null);
+  const [openUsageSignal, setOpenUsageSignal] = useState(0);
+  const [findSignal, setFindSignal] = useState(0);
+  useEscapeStopsTurn(chatRootRef, isStreaming, cancelStreaming);
   sendPermissionModeRef.current = sendPermissionMode;
 
   // The chat's stored mode replaces whatever this tab carries, so the chip shows the mode the
@@ -1350,6 +1359,14 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   slashItemsRef.current = slashItems;
 
   const sideQuestion = useSideQuestion(projectName, sessionId);
+  /** Ask on the side about a selected excerpt: a `/btw` draft, only into an empty box. */
+  const handleAskSide = useCallback((text: string) => {
+    if (composerDraftRef.current.text.trim()) {
+      toast.info("Send or clear your message first, then ask on the side");
+      return;
+    }
+    setRestore({ text: sideQuestionDraft(text), nonce: Date.now(), replace: true });
+  }, []);
 
   /**
    * Stable wrapper for MessageInput onSend — drops the prefill and delegates.
@@ -1612,6 +1629,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     <div className="@container/spec h-full min-h-0">
     <div className="relative flex h-full min-h-0 flex-col @3xl/spec:flex-row">
     <div
+      ref={chatRootRef}
       data-onboarding="chat"
       // `@container/chat`: the bars and the composer compact on the chat's own width, which a
       // design window's chat column or a split panel decides — not on the viewport.
@@ -1659,7 +1677,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             <span>Starting conversation...</span>
           </div>
         </div>
-      ) : <AsyncQuestionContext.Provider value={{ messages: renderedMessages, queued: queuedMessages, onSend: isConnected ? (content) => sendMessage(content, { permissionMode, sendNow: true }) : undefined }}><SessionChangesContext.Provider value={sessionChangesValue}><AiApprovedMarksContext.Provider value={aiApprovedMarks}><MessageList
+      ) : <AsyncQuestionContext.Provider value={{ messages: renderedMessages, queued: queuedMessages, onSend: isConnected ? (content) => sendMessage(content, { permissionMode, sendNow: true }) : undefined }}><SessionChangesContext.Provider value={sessionChangesValue}><AiApprovedMarksContext.Provider value={aiApprovedMarks}><ShellBackgroundContext.Provider value={providerId === "claude" && isConnected ? backgroundTool : null}><MessageList
         messages={renderedMessages}
         onExpandCompact={expandCompact}
         isCompactExpanded={isCompactExpanded}
@@ -1681,6 +1699,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         onFork={!isStreaming ? handleFork : undefined}
         onEdit={!isStreaming ? handleEdit : undefined}
         onReply={sessionId && !draftLoading && !editForking ? handleReply : undefined}
+        onAskSide={sessionId && providerId === "claude" && !draftLoading && !editForking ? handleAskSide : undefined}
+        findSignal={findSignal}
         editingMsgId={editFork?.ownMsgId}
         sessionId={sessionId ?? undefined}
         providerId={providerId}
@@ -1691,7 +1711,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         onClearErrors={clearErrors}
         bashPartialOutput={bashPartialOutput}
         timeline={timeline}
-      /></AiApprovedMarksContext.Provider></SessionChangesContext.Provider></AsyncQuestionContext.Provider>}
+      /></ShellBackgroundContext.Provider></AiApprovedMarksContext.Provider></SessionChangesContext.Provider></AsyncQuestionContext.Provider>}
 
       {/* A manager chat's own reports still waiting on the user in the PPM Assistant */}
       {!assistant && <ManagerChatWaitingCards sessionId={sessionId} />}
@@ -1787,6 +1807,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             pickedAccountLabel={servingAccount?.label ?? (claimMatchesProvider ? pickedAccountLabel : null)}
             pickedAccountId={servingAccount?.id ?? (claimMatchesProvider ? pickedAccountId ?? null : null)}
             onSelectAccount={!preparation.pending && !firstSendPending ? handleSelectAccount : undefined}
+            openUsageSignal={openUsageSignal}
+            onFind={() => setFindSignal((n) => n + 1)}
             onSelectSession={handleSelectSession}
             historyFilter={historyFilter}
             isConnected={isConnected}
@@ -1864,6 +1886,16 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             keeps the box out of the layout unless a host's override hides it. */}
         <div className={composerOverride ? "hidden" : "contents"}>
           <MessageInput
+            topBanner={(
+              <UsageLimitBanner
+                usageInfo={usageInfo}
+                providerId={providerId}
+                model={shownModel}
+                pickedAccountId={servingAccount?.id ?? (claimMatchesProvider ? pickedAccountId ?? null : null)}
+                onViewUsage={() => setOpenUsageSignal((n) => n + 1)}
+                onSwitchAccount={!preparation.pending && !firstSendPending ? handleSelectAccount : undefined}
+              />
+            )}
             draftReady={!draftLoading}
             configurationPending={preparation.pending}
             tabId={tabId}

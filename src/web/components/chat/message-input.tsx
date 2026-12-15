@@ -101,6 +101,8 @@ export interface ChatAttachment {
 interface MessageInputProps {
   /** Ctrl/⌘+Enter with nothing typed presses the next-step box's first reply; absent while no box shows. */
   onQuickReply?: () => void;
+  /** A notice across the top of the box, inside its border (the usage-limit banner). */
+  topBanner?: React.ReactNode;
   /** Rendered after the mode chip: the chat's workflow (Spec mode). */
   workflowSlot?: React.ReactNode;
   /** Rendered under the permission modes in the Modes menu; `close` shuts the menu. */
@@ -234,6 +236,7 @@ interface MessageInputProps {
 }
 
 export const MessageInput = memo(function MessageInput({
+  topBanner,
   workflowSlot,
   modeMenuFooter,
   tabId,
@@ -405,6 +408,7 @@ export const MessageInput = memo(function MessageInput({
   // Whisper running on the PPM host (any browser, answers once at the end).
   // Settings picks, per device; an engine the device cannot do falls back.
   const voiceEngine = useSettingsStore((s) => s.voiceEngine);
+  const escapeStops = useSettingsStore((s) => s.escapeStopsTurn);
   const browserVoice = useVoiceInput();
   const whisperVoice = useWhisperVoiceInput();
   const useWhisper = voiceEngine === "whisper" && whisperVoice.supported;
@@ -1236,6 +1240,7 @@ export const MessageInput = memo(function MessageInput({
           getVisibleTextarea()?.focus();
         }}
       >
+        {topBanner && <div className="overflow-hidden rounded-t-[17px]">{topBanner}</div>}
         {replyTo && <div className="px-2 md:px-4 pt-2">
           <ReplyCard reply={replyTo} preview onCancel={onCancelReply} />
         </div>}
@@ -1278,6 +1283,7 @@ export const MessageInput = memo(function MessageInput({
           disabled={disabled}
           rows={1}
           aria-label="Message"
+          data-chat-composer=""
           className="block w-full resize-none bg-transparent px-3 pb-0 pt-2 text-sm leading-relaxed text-foreground placeholder:text-text-subtle focus:outline-none disabled:opacity-50 min-h-12 max-h-32 [field-sizing:content] md:hidden"
         />
         {/* The desktop box shares one grid cell with the suggestion's ghost text, which lies under it. */}
@@ -1294,6 +1300,7 @@ export const MessageInput = memo(function MessageInput({
             disabled={disabled}
             rows={1}
             aria-label="Message"
+            data-chat-composer=""
             aria-describedby={ghost ? suggestionDescriptionId : undefined}
             className={`block w-full resize-none self-stretch bg-transparent [grid-area:1/1] ${COMPOSER_DESKTOP_TEXT_BOX} text-foreground placeholder:text-text-subtle focus:outline-none disabled:opacity-50 max-h-[160px] min-h-12 [field-sizing:content]`}
           />
@@ -1401,7 +1408,7 @@ export const MessageInput = memo(function MessageInput({
               onClick={(e) => { e.stopPropagation(); onCancel?.(); }}
               className="footer-fade-in flex size-9 items-center justify-center rounded-[11px] max-md:size-8 max-md:rounded-[10px] bg-error text-white shadow-[var(--shadow-float)] transition-[background-color,transform] duration-150 motion-safe:active:scale-[0.97] hover:bg-error/80"
               aria-label="Stop response"
-              title="Stop"
+              title={escapeStops ? "Stop (Esc)" : "Stop"}
             >
               <Square className="size-4" />
             </button>
