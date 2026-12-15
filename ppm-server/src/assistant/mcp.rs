@@ -522,6 +522,7 @@ mod tests {
             "session_schedule_propose_script",
             "session_schedule_claim",
             "open_for_user",
+            "overnight_propose",
         ];
         let sessions: Vec<Value> = serde_json::from_str(include_str!("../collab/tools.json"))
             .expect("collab/tools.json definitions");

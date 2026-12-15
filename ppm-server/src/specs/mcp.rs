@@ -294,7 +294,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     // A project's manager chat only, while the user has it on: ordinary chats have none, the Assistant has
                     // `ui_open_tab`.
                     is_manager && !is_assistant && crate::collab::enabled(&ai, name)
-                } else if super::manager_actions::is_tool(name) {
+                } else if super::manager_actions::is_tool(name) || crate::overnight::tools::is_tool(name) {
                     is_manager && !is_assistant
                 } else if crate::tasks::mcp_tools::is_task_tool(name) {
                     !task_tools_off.contains_key(name)
@@ -340,6 +340,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         text_result(crate::collab::org_tools::ORG_OFF_MESSAGE, true)
                     } else if sessions && super::manager_actions::is_tool(tool) {
                         text_result(super::manager_actions::NOT_THE_MANAGER, true)
+                    } else if sessions && crate::overnight::tools::is_tool(tool) {
+                        text_result("Only this project's manager chat plans its nights.", true)
                     } else if sessions && crate::tasks::mcp_tools::is_task_tool(tool) {
                         text_result(
                             task_tools_off
@@ -377,6 +379,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::collab::org_tools::call(s, project, session, tool, args).await
                         } else if super::manager_actions::is_tool(tool) {
                             super::manager_actions::call(s, project, session, tool, args).await
+                        } else if crate::overnight::tools::is_tool(tool) {
+                            crate::overnight::tools::call(s, project, session, args).await
                         } else if crate::tasks::mcp_tools::is_task_tool(tool) {
                             crate::tasks::mcp_tools::call(s, project, session, tool, args).await
                         } else if tool == crate::memory_guard::config::MEMORY_WAIT_TOOL {
