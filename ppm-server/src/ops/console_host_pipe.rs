@@ -280,13 +280,17 @@ impl ControlResult {
 
 /// `controlRequest`: one command on the control pipe of `pipes`, answered within `timeout`.
 pub(crate) async fn control_request(pipes: &Pipes, cmd: &str, timeout: Duration) -> ControlResult {
-    match tokio::time::timeout(timeout, control_inner(pipes, cmd, timeout)).await {
+    control_json(pipes, &serde_json::json!({"cmd":cmd}), timeout).await
+}
+
+pub(crate) async fn control_json(pipes: &Pipes, request: &Value, timeout: Duration) -> ControlResult {
+    match tokio::time::timeout(timeout, control_inner(pipes, request, timeout)).await {
         Ok(r) => r,
         Err(_) => ControlResult::Timeout,
     }
 }
 
-async fn control_inner(pipes: &Pipes, cmd: &str, timeout: Duration) -> ControlResult {
+async fn control_inner(pipes: &Pipes, request: &Value, timeout: Duration) -> ControlResult {
     let mut pipe = match connect(&pipes.control, pipes.check_server, timeout).await {
         Ok(p) => p,
         Err(ConnectError::Absent) => return ControlResult::Absent,
@@ -294,7 +298,7 @@ async fn control_inner(pipes: &Pipes, cmd: &str, timeout: Duration) -> ControlRe
         Err(ConnectError::Refused(why)) => return ControlResult::Refused(why),
         Err(ConnectError::NotTheService(why)) => return ControlResult::NotTheService(why),
     };
-    let line = format!("{}\n", serde_json::json!({ "cmd": cmd }));
+    let line = format!("{request}\n");
     if let Err(e) = pipe.write_all(line.as_bytes()).await {
         return ControlResult::Refused(e.to_string());
     }

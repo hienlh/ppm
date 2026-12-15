@@ -35,6 +35,8 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     tools.extend(schedules);
     let tunnels: Vec<Value> = serde_json::from_str(include_str!("tunnel-tools.json")).expect("tunnel tool definitions");
     tools.extend(tunnels);
+    let passkeys: Vec<Value> = serde_json::from_str(include_str!("remote-desktop-passkey-tools.json")).expect("passkey tools");
+    tools.extend(passkeys);
     let system: Vec<Value> = serde_json::from_str(include_str!("system-tools.json")).expect("system tool definitions");
     tools.extend(system);
     let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
@@ -325,6 +327,13 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
         }
         Some("tools/call") if p["name"].as_str().is_some_and(|n| super::manager_tools::TOOLS.contains(&n)) => {
             match super::manager_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::remote_desktop_passkeys::TOOLS.contains(&n)) => {
+            match super::remote_desktop_passkeys::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
                 Ok(value) => text_result(&bounded_json(value, None), false),
                 Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
                 Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),

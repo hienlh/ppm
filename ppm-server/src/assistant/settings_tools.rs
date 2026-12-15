@@ -93,6 +93,12 @@ fn describe(db: &Connection, entry: &Entry) -> Value {
 
 fn describe_refused(db: &Connection, r: &Refused) -> Value {
     let mut out = json!({"key":r.key,"label":r.label,"refused":r.reason});
+    match r.key {
+        "remote_desktop.passkeys" => out["protection"] = json!("owner-read-only"),
+        "remote_desktop.passkey_remove" => out["protection"] = json!("always-card"),
+        "remote_desktop.owner_binding" => out["protection"] = json!("administrator-only"),
+        _ => {},
+    }
     if let Some(is_set) = r.is_set {
         out["secret"] = json!(true);
         out["set"] = json!(is_set(db));
