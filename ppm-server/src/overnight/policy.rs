@@ -40,10 +40,49 @@ fn edits_outside(call: &SmartCall, ctx: &CallContext<'_>) -> Option<String> {
     }
 }
 
+/// The MCP tools a night's chat may call at *Off* and *Manager decides*: reading memory, sessions and tasks, and its
+/// own journal. Everything else on an MCP server is refused, PPM's own included: `send_to_session`, `create_session`,
+/// `session_schedule_create`, `run_in_terminal`, `open_url` and the browser tools would each hand the work to something
+/// this hook never sees (another chat, a terminal, a browser), and any other server is a door nobody checked.
+const NIGHT_MCP_TOOLS: &[&str] = &[
+    "memory_search",
+    "memory_read",
+    "journal_read",
+    "journal_append",
+    "journal_write_section",
+    "work_stats",
+    "ppm_task_get",
+    "ppm_task_list",
+    "ppm_task_project",
+    "search_sessions",
+    "list_session_turns",
+    "read_session_turns",
+];
+
+/// `Some(name)` for an MCP tool a night's chat may not call below *No limits*.
+fn mcp_refused(tool: &str) -> Option<String> {
+    let rest = tool.strip_prefix("mcp__")?;
+    let allowed = match rest.split_once("__") {
+        Some((server, name)) => {
+            matches!(server, "ppm-tabs" | "ppm_tabs" | "ppm-sessions" | "ppm_sessions") && NIGHT_MCP_TOOLS.contains(&name)
+        }
+        None => false,
+    };
+    (!allowed).then(|| tool.to_owned())
+}
+
 pub(crate) fn decide(level: Autonomy, enabled: &[Category], call: &SmartCall, ctx: &CallContext<'_>) -> Verdict {
     let hits = classify(call, ctx);
     if level == Autonomy::NoLimits {
         return Verdict::Allow { outbound: hits.into_iter().filter(|h| h.category.is_outbound()).collect() };
+    }
+    if let Some(tool) = mcp_refused(call.tool()) {
+        return Verdict::Refuse {
+            message: format!(
+                "Overnight: refused. {tool} is not one of the tools a night's chat may use at this level (memory, journal, \
+                 tasks and session history only). Do the work yourself in the worktree, or write in NOTES.md what you needed."
+            ),
+        };
     }
     if let Some(p) = edits_outside(call, ctx) {
         return Verdict::Refuse {
@@ -90,6 +129,34 @@ mod tests {
         let edit = SmartCall::Edit { tool: "Write".into(), paths: vec!["/home/u/.bashrc".into()] };
         assert!(matches!(decide(Autonomy::Off, &all, &edit, &ctx), Verdict::Refuse { .. }));
         assert!(matches!(decide(Autonomy::NoLimits, &all, &edit, &ctx), Verdict::Allow { .. }));
+    }
+
+    #[test]
+    fn mcp_tools_that_hand_work_elsewhere_are_refused_below_no_limits() {
+        let ctx = CallContext { worktree: Path::new("/w/x"), night_branches: &[], extra_commands: &[], extra_paths: &[] };
+        let all = Category::ALL.to_vec();
+        let mcp = |t: &str| crate::smart_approval::smart_call::claude_smart_call(t, &serde_json::json!({"x": 1}), None);
+        for tool in [
+            "mcp__ppm-sessions__send_to_session",
+            "mcp__ppm-sessions__create_session",
+            "mcp__ppm-sessions__session_schedule_create",
+            "mcp__ppm-tabs__run_in_terminal",
+            "mcp__ppm-tabs__open_url",
+            "mcp__ppm-tabs__browser_open",
+            "mcp__ppm-tabs__memory_write",
+            "mcp__ppm-db__db_execute",
+            "mcp__slack__conversations_add_message",
+            "mcp__other__memory_search",
+            "mcp__ppm-tabs",
+        ] {
+            for level in [Autonomy::Off, Autonomy::ManagerDecides] {
+                assert!(matches!(decide(level, &all, &mcp(tool), &ctx), Verdict::Refuse { .. }), "{tool} at {level:?}");
+            }
+            assert!(matches!(decide(Autonomy::NoLimits, &all, &mcp(tool), &ctx), Verdict::Allow { .. }), "{tool}");
+        }
+        for tool in ["mcp__ppm-tabs__memory_search", "mcp__ppm-tabs__journal_append", "mcp__ppm-sessions__ppm_task_get"] {
+            assert_eq!(decide(Autonomy::Off, &all, &mcp(tool), &ctx), Verdict::Allow { outbound: vec![] }, "{tool}");
+        }
     }
 
     #[test]

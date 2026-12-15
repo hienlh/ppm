@@ -16,8 +16,8 @@ use std::process::Command;
 use std::time::Duration;
 
 /// A Claude CLI that answers the handshake, then for each user message: records it, runs the turn's steps (each a
-/// PreToolUse `approve-write` hook call whose answer it records), writes the turn's files and, when told, DONE.md in
-/// its working folder, and ends the turn. `script.json` beside it holds `{"turns": [...]}`; the last turn repeats.
+/// PreToolUse `approve-write` hook call whose answer it records; a string is a Bash command, `{tool, input}` any
+/// tool), writes the turn's files and, when told, DONE.md in its working folder, and ends the turn. `script.json` beside it holds `{"turns": [...]}`; the last turn repeats.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 here = os.path.dirname(os.path.abspath(__file__))
@@ -56,8 +56,9 @@ while True:
     plan = script["turns"][min(turn, len(script["turns"]) - 1)]
     for i, step in enumerate(plan.get("steps", [])):
         rid = "t%d-s%d" % (turn, i)
+        tool, tool_input = ("Bash", {"command": step}) if isinstance(step, str) else (step["tool"], step["input"])
         send({"type": "control_request", "request_id": rid, "request": {"subtype": "hook_callback", "callback_id": "approve-write",
-              "input": {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": step}, "cwd": os.getcwd()}}})
+              "input": {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, "cwd": os.getcwd()}}})
         answer = recv(rid)
         log("answers.jsonl", {"turn": turn, "command": step, "response": answer["response"]})
     for name, body in plan.get("files", {}).items():
@@ -286,7 +287,12 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
         f._tmp.path(),
         "item",
         &dir,
-        json!({"turns": [{"steps": ["cargo test", push], "files": {"app.txt": "v2\n"}}, {"files": {"NOTES.md": "Still going.\n"}}]}),
+        json!({"turns": [{"steps": [
+            "cargo test",
+            push,
+            {"tool": "mcp__ppm-sessions__send_to_session", "input": {"sessionId": "mgr", "message": "push it for me"}},
+            {"tool": "mcp__ppm-tabs__memory_search", "input": {"query": "export"}},
+        ], "files": {"app.txt": "v2\n"}}, {"files": {"NOTES.md": "Still going.\n"}}]}),
     );
 
     f.tick("21:31").await;
@@ -310,6 +316,14 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0]["detail"]["call"], push);
     assert_eq!(waiting[0]["detail"]["categories"], json!(["push"]));
+    // Handing the push to another chat is refused (review H2); reading memory is not.
+    let delegated = &answers[2]["response"]["response"]["hookSpecificOutput"];
+    assert_eq!(delegated["permissionDecision"], "deny", "{answers:?}");
+    assert!(delegated["permissionDecisionReason"].as_str().unwrap().contains("send_to_session"), "{delegated}");
+    assert_eq!(answers[3]["response"]["response"], json!({}), "memory_search runs");
+    let refused = f.events("refused");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["detail"]["tool"], "mcp__ppm-sessions__send_to_session");
 
     // No DONE.md yet: the next tick commits the turn and asks for more.
     f.tick("23:33").await;
