@@ -1,7 +1,7 @@
 // Sanitized protocol fixture. No authentication or external network requests.
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 if (process.argv.includes('--version')) { console.log('codex-cli 0.177.4-fixture'); process.exit(0); }
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
@@ -14,6 +14,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (method === 'initialize') result = { userAgent: 'credits-fixture', platformFamily: 'windows', platformOs: 'windows' };
   if (method === 'thread/start' || method === 'thread/resume') {
     thread = params.threadId || randomUUID();
+    if (method === 'thread/start') {
+      const sessions=join(process.env.CODEX_HOME, 'sessions');
+      mkdirSync(sessions,{recursive:true});
+      writeFileSync(join(sessions,`rollout-fixture-${thread}.jsonl`),JSON.stringify({type:'session_meta',payload:{id:thread,cwd:params.cwd}})+'\n');
+    }
     result = { thread: { id: thread, turns: [], cwd: params.cwd }, model: 'fixture', reasoningEffort: 'low' };
   }
   if (method === 'account/read') result = { account: { type: 'chatgpt', email: 'fixture@example.invalid', planType: 'business' }, requiresOpenaiAuth: false };
