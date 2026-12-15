@@ -61,6 +61,9 @@ export async function seed(rig, kind, provider, migration = 'before-original') {
   if (!kind.startsWith('manager-')) payload.rulesScope = { kind: scopeKind, id: layerId };
   run("INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at) VALUES(?,'rules_change',?,?,?,'',?,'open',?,?)", cardId, project, owner, `Matrix ${kind} ${provider}`, JSON.stringify(payload), Date.now(), Date.now());
   let cardTitle = `Matrix ${kind} ${provider}`;
+  const logKey = scopeKind === 'global' ? 'manager_rules.global' : `manager_rules.project:${project}`;
+  const logCount = () => db.prepare('SELECT count(*) AS n FROM assistant_setting_changes WHERE key=?').get(logKey).n;
+  const logsBefore = kind.startsWith('assistant-') ? logCount() : 0;
   if (kind.startsWith('assistant-')) {
     await rig.call('PUT', '/api/assistant/settings', { permission_mode: 'full', rule_changes_need_approval: false, settings_tools: true });
     run('DELETE FROM assistant_cards WHERE id=?', cardId);
@@ -80,6 +83,7 @@ export async function seed(rig, kind, provider, migration = 'before-original') {
     status: () => db.prepare('SELECT status FROM assistant_cards WHERE id=?').get(cardId)?.status,
     check(action) {
       assert.ok(['answered', 'resolved'].includes(this.status()), 'rules card closed');
+      if (kind.startsWith('assistant-')) assert.equal(logCount(), logsBefore + (action === 'approve' ? 1 : 0), 'only approved changes enter undo history');
       const expected = action === 'approve' ? proposed : base;
       if (held) {
         const state = JSON.parse(db.prepare('SELECT value FROM settings WHERE key=?').get(store).value)[project];
