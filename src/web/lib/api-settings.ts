@@ -192,6 +192,8 @@ export interface UsageSnapshot {
   weekly_util: number | null;
   weekly_opus_util: number | null;
   weekly_sonnet_util: number | null;
+  /** What has no column of its own, as JSON: the per-model weekly limits (`scoped`), free resets. */
+  extra_json?: string | null;
   recorded_at: string;
 }
 

@@ -388,6 +388,17 @@ pub(crate) fn is_missing_scope(status: u16, body: &[u8]) -> bool {
 }
 
 /// One window as the card and the caps read it: utilization 0–1, its reset, and how long until it.
+/// One weekly bucket as the cards read it, its countdown worked out against `now_ms` (the shape of every other bucket);
+/// the chat usage answer counts the stored model-scoped limits down with it (ppm/169).
+pub(crate) fn weekly_bucket(label: Option<&str>, utilization: f64, resets: &str, now_ms: i64) -> Value {
+    let mins = ((epoch(resets).unwrap_or(0) - now_ms).max(0) + 59999) / 60000;
+    let mut b = json!({"utilization":utilization,"resetsAt":resets,"resetsInMinutes":null,"resetsInHours":(mins as f64/60.*100.).round()/100.,"windowHours":168});
+    if let Some(l) = label {
+        b["label"] = json!(l)
+    }
+    b
+}
+
 fn bucket_json(utilization: f64, resets: &str, hours: i64, now: chrono::DateTime<chrono::Utc>) -> Value {
     let mins = ((epoch(resets).unwrap_or(0) - now.timestamp_millis()).max(0) + 59999) / 60000;
     json!({"utilization":utilization,"resetsAt":resets,"resetsInMinutes":(hours==5).then_some(mins),"resetsInHours":(hours>5).then_some((mins as f64/60.*100.).round()/100.),"windowHours":hours})
