@@ -151,7 +151,7 @@ static DELETE_PROGRAMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 
 pub(crate) static PPM_PERMISSION_ROUTES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"(?i-u)/permission-mode\b|sessions-collab/approvals|approval-rules|ai-approvals|/api/settings/ai\b|/api/projects/(?u:[^{WS_CHARS}/'"])+/settings|/api/assistant/settings|/api/feature-intros"#
+        r#"(?i-u)/permission-mode\b|sessions-collab/approvals|approval-rules|ai-approvals|/api/settings/ai\b|/api/projects/(?u:[^{WS_CHARS}/'"])+/settings|/api/assistant/settings|/api/feature-intros|/api/overnight/"#
     ))
     .unwrap()
 });

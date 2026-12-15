@@ -61,7 +61,10 @@ export function OvernightSettingsSection() {
   const [nights, setNights] = useState<OvernightNight[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [confirmNoLimits, setConfirmNoLimits] = useState(false);
+  /** What the confirm dialog is asking about: No limits, or switching one dangerous category off. */
+  const [confirming, setConfirming] = useState<null | { kind: "no_limits" } | { kind: "category"; key: string; label: string }>(null);
+  /** The project name typed in that dialog, sent with the next save (the server checks it). */
+  const [confirmedName, setConfirmedName] = useState<string | null>(null);
   const [typed, setTyped] = useState("");
   const [commands, setCommands] = useState("");
   const [paths, setPaths] = useState("");
@@ -102,9 +105,10 @@ export function OvernightSettingsSection() {
     };
     setSaving(true);
     try {
-      const s = await overnightClient.save(project, next);
+      const s = await overnightClient.save(project, next, confirmedName ?? undefined);
       setData(s);
       setDraft(s.settings);
+      setConfirmedName(null);
       toast.success("Overnight settings saved");
     } catch (e) {
       toast.error(`Could not save: ${errorText(e)}`);
@@ -117,7 +121,7 @@ export function OvernightSettingsSection() {
     if (!draft) return;
     if (level === "no_limits") {
       setTyped("");
-      setConfirmNoLimits(true);
+      setConfirming({ kind: "no_limits" });
       return;
     }
     setDraft({ ...draft, autonomy: level });
@@ -144,6 +148,11 @@ export function OvernightSettingsSection() {
           {projects.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
         </select>
         {draft && <AutonomyBadge level={draft.autonomy} />}
+        {data?.settings.levelSet && (
+          <span className="text-xs text-muted-foreground" data-overnight-level-set="">
+            set by {data.settings.levelSet.by === "user" ? "you" : "an AI chat"} on {new Date(data.settings.levelSet.at).toLocaleString()}
+          </span>
+        )}
       </div>
 
       {loadError && <p className="text-sm text-error">Could not load Overnight settings: {loadError}</p>}
@@ -252,10 +261,14 @@ export function OvernightSettingsSection() {
                       checked={on}
                       disabled={c.key === "custom"}
                       aria-label={c.label}
-                      onCheckedChange={(v) => setDraft({
-                        ...draft,
-                        dangerous: { ...draft.dangerous, off: v ? draft.dangerous.off.filter((k) => k !== c.key) : [...draft.dangerous.off, c.key] },
-                      })}
+                      onCheckedChange={(v) => {
+                        if (v) {
+                          setDraft({ ...draft, dangerous: { ...draft.dangerous, off: draft.dangerous.off.filter((k) => k !== c.key) } });
+                        } else {
+                          setTyped("");
+                          setConfirming({ kind: "category", key: c.key, label: c.label });
+                        }
+                      }}
                     />
                   </div>
                 );
@@ -302,25 +315,36 @@ export function OvernightSettingsSection() {
         </>
       )}
 
-      <Dialog open={confirmNoLimits} onOpenChange={setConfirmNoLimits}>
+      <Dialog open={confirming !== null} onOpenChange={(open) => { if (!open) setConfirming(null); }}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle className="text-red-700 dark:text-red-300">Turn on No limits for {project}?</DialogTitle>
+            <DialogTitle className="text-red-700 dark:text-red-300">
+              {confirming?.kind === "category" ? `Let night chats do "${confirming.label}"?` : `Turn on No limits for ${project}?`}
+            </DialogTitle>
             <DialogDescription>
-              Tonight's agents may merge, push, deploy, run migrations and change the production database while nobody is awake. This
-              touches real production data. Only PPM's hard limits still stop them. Type the project's name to confirm.
+              {confirming?.kind === "category"
+                ? "At Off and Manager decides this category no longer waits for you in the morning: night chats do it on their own. "
+                : "Tonight's agents may merge, push, deploy, run migrations and change the production database while nobody is awake. This touches real production data. Only PPM's hard limits still stop them. "}
+              Type the project's name to confirm.
             </DialogDescription>
           </DialogHeader>
           <Input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={project} aria-label="Project name" />
           <DialogFooter>
-            <Button variant="outline" size="sm" onClick={() => setConfirmNoLimits(false)}>Cancel</Button>
+            <Button variant="outline" size="sm" onClick={() => setConfirming(null)}>Cancel</Button>
             <Button
               variant="destructive"
               size="sm"
               disabled={typed.trim() !== project}
-              onClick={() => { if (draft) setDraft({ ...draft, autonomy: "no_limits" }); setConfirmNoLimits(false); }}
+              onClick={() => {
+                if (draft && confirming?.kind === "no_limits") setDraft({ ...draft, autonomy: "no_limits" });
+                if (draft && confirming?.kind === "category") {
+                  setDraft({ ...draft, dangerous: { ...draft.dangerous, off: [...draft.dangerous.off, confirming.key] } });
+                }
+                setConfirmedName(project);
+                setConfirming(null);
+              }}
             >
-              Turn on No limits
+              {confirming?.kind === "category" ? "Switch it off" : "Turn on No limits"}
             </Button>
           </DialogFooter>
         </DialogContent>

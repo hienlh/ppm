@@ -32,6 +32,8 @@ export interface OvernightSettings {
   fiveHourStop: number;
   usdCap: number;
   dangerous: OvernightDangerous;
+  /** Who last changed the level and when; written by the server. */
+  levelSet?: { by: string; at: number } | null;
 }
 
 export interface OvernightSettingsResponse {
@@ -59,8 +61,10 @@ const q = (project: string) => encodeURIComponent(project);
 
 export const overnightClient = {
   settings: (project: string) => api.get<OvernightSettingsResponse>(`/api/overnight/projects/${q(project)}/settings`),
-  save: (project: string, settings: OvernightSettings) =>
-    api.put<OvernightSettingsResponse>(`/api/overnight/projects/${q(project)}/settings`, settings),
+  /** `confirm`: the project's name as typed in the confirm dialog; the server needs it for No limits and for switching a
+   *  dangerous category off. */
+  save: (project: string, settings: OvernightSettings, confirm?: string) =>
+    api.put<OvernightSettingsResponse>(`/api/overnight/projects/${q(project)}/settings`, confirm ? { ...settings, confirm } : settings),
   nights: (project: string) => api.get<OvernightNight[]>(`/api/overnight/nights?project=${q(project)}`),
   stop: (id: string) => api.post<{ stopped: boolean }>(`/api/overnight/nights/${encodeURIComponent(id)}/stop`, {}),
   dismiss: (eventId: number) => api.post<{ dismissed: boolean }>(`/api/overnight/waiting/${eventId}/dismiss`, {}),

@@ -120,7 +120,7 @@ async fn fixture(level: Autonomy, weekly_used: f64) -> Fixture {
     )
     .unwrap();
     let settings = Settings { enabled: true, autonomy: level, max_items: 1, ..Settings::default() };
-    store::save_settings(&db, "demo", settings, Actor::Person, "user", 0).unwrap().unwrap();
+    store::save_settings(&db, "demo", settings, Actor::Person, true, "user", 0).unwrap().unwrap();
     drop(db);
     crate::accounts::seed_claude_account(&s, "acc-1", "sk-ant-oat01-test");
     set_usage(&s, weekly_used);
@@ -237,6 +237,7 @@ async fn off_waits_for_the_evening_card_then_runs_one_item_to_done() {
     assert_eq!(card["title"], "Overnight tonight? [Off]");
     assert_eq!(card["payload"]["options"][0]["id"], night::CARD_START);
     assert_eq!(card["payload"]["overnight"]["badge"], "Off");
+    assert!(card["body"].as_str().unwrap().contains("Level [Off], never changed from the default."), "{}", card["body"]);
     // Nothing starts at the start time while the card waits.
     f.tick("23:30").await;
     assert_eq!(f.night().state, "awaiting");
@@ -296,6 +297,7 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
     assert!(cards.iter().all(|c| c["kind"] != "needs_decision"), "{cards:?}");
     let fyi = cards.iter().find(|c| c["kind"] == "done").expect("the FYI card");
     assert_eq!(fyi["title"], "Overnight tonight: 1 item(s) [Manager decides]");
+    assert!(fyi["body"].as_str().unwrap().contains("Level [Manager decides], set by you on "), "who set the level: {}", fyi["body"]);
 
     f.tick("23:30").await;
     f.item_turns(&cli, 1).await;
