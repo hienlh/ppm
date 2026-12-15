@@ -42,6 +42,8 @@ struct Options {
     surface: SurfaceKind,
     /// False: JPEG only, for a viewer that does not decode H.264 yet.
     h264: bool,
+    owner_public_key: Option<String>,
+    control_pipe: Option<String>,
 }
 
 fn surface_named(s: &str) -> Option<SurfaceKind> {
@@ -58,7 +60,7 @@ fn surface_named(s: &str) -> Option<SurfaceKind> {
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
-    let mut o = Options { port: 9444, state: PathBuf::new(), ui: None, pipe: DEV_PIPE.into(), tls: None, desktop: false, surface: SurfaceKind::None, h264: true };
+    let mut o = Options { port: 9444, state: PathBuf::new(), ui: None, pipe: DEV_PIPE.into(), tls: None, desktop: false, surface: SurfaceKind::None, h264: true, owner_public_key: None, control_pipe: None };
     let (mut cert, mut key) = (None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -68,6 +70,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--state" => o.state = PathBuf::from(val()?),
             "--ui" => o.ui = Some(PathBuf::from(val()?)),
             "--pipe" => o.pipe = val()?,
+            "--owner-public-key" => o.owner_public_key = Some(val()?),
+            "--control-pipe" => o.control_pipe = Some(val()?),
             "--cert" => cert = Some(PathBuf::from(val()?)),
             "--key" => key = Some(PathBuf::from(val()?)),
             "--screen" => o.desktop = match val()?.as_str() { "desktop" => true, "synthetic" => false, other => return Err(format!("--screen {other}")) },
@@ -79,7 +83,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if o.state.as_os_str().is_empty() {
         return Err("--state <empty folder for test passkeys and keys> is required".into());
     }
-    if o.pipe.to_ascii_lowercase().contains("protectedprefix") {
+    if o.pipe.to_ascii_lowercase().contains("protectedprefix") || o.control_pipe.as_ref().is_some_and(|p| p.to_ascii_lowercase().contains("protectedprefix")) {
         return Err("the developer mode cannot use a ProtectedPrefix pipe name".into());
     }
     o.tls = match (cert, key) {
@@ -212,6 +216,20 @@ pub fn run(args: &[String]) -> i32 {
     let lockouts = Lockouts::load(&files.lockouts);
     let identity = ServiceIdentity { static_key, direct_rp_id: "localhost".into(), direct_origin: origin.clone(), machine_name: "DEV".into(), core_version: env!("CARGO_PKG_VERSION").into(), relay_enabled: true, allow_localhost_relay: true, tunnel: None };
     let gate = Arc::new(Gatekeeper::new(identity, credentials, lockouts, Some(files), Box::new(|b: &mut [u8]| getrandom::getrandom(b).expect("system randomness"))));
+    if let Some(key) = &opts.owner_public_key {
+        if gate.bind_ppm_owner(Some(key)).is_err() { eprintln!("dev: owner binding failed"); return 2; }
+    }
+    if let Some(name) = opts.control_pipe.clone() {
+        // Synthetic dev service only; production always uses the protected service pipe.
+        let first = match super::pipes::bind_control(&name, SDDL_DEV_RELAY) {
+            Ok(p) => p, Err(e) => { eprintln!("dev: control: {e}"); return 2; }
+        };
+        let g = gate.clone();
+        std::thread::spawn(move || super::pipes::serve_control(first, &name, SDDL_DEV_RELAY,
+            crate::lifecycle::StopSignal::new(), Arc::new(move |line| crate::control_api::Answer::Reply(
+                g.owner_control(line, unix_now_ms()).unwrap_or_else(|| r#"{"ok":false,"error":"unknown command"}"#.into()))),
+            Arc::new(|_, _, _| r#"{"ok":false}"#.into()), |_| {}));
+    }
     let source = if opts.desktop { desktop_frames() } else { Box::new(test_pattern) as FrameSource };
     let open_h264 = opts.h264.then(super::h264_mft::opener);
     let screen = Arc::new(DevScreen::new(opts.surface, source, Box::new(|l: &str| emit(l)), open_h264));
