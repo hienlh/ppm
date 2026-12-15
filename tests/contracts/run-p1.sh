@@ -68,11 +68,12 @@ case "$suite" in basic-tab-drafts) default_ts_ref=ab4cd705c2bbae9a922227997e0dbf
 # basic-usage-refresh reads ppm/51 (Settings' refresh button asks Anthropic: GET /api/accounts/usage?refresh=1), on ~/Projects/ppm only.
 case "$suite" in basic-usage-refresh) default_ts_ref=b1376c2b442d8d8a2123225cbaf2ba4680a2e06a ;; esac
 # Suites whose checks cover origin/main commits ported after local/test 62d8b6e2b (R tasks/cards/git-409, K devBuild,
-# P next-message-suggestions, S open_for_user/reply-language) read a dedicated TS reference built from 62d8b6e2b + those
-# commits by scripts/build-ts-ref.sh (read-only on $reference). PPM_TS_REF overrides; PPM_TS_REF_REPO sets the cache dir.
+# P next-message-suggestions, S open_for_user/reply-language, L ppm_status.remoteDesktop) read a dedicated TS reference
+# built from 62d8b6e2b + those commits by scripts/build-ts-ref.sh (read-only on $reference). PPM_TS_REF overrides;
+# PPM_TS_REF_REPO sets the cache dir.
 ts_archive_repo="$reference"
 case "$suite" in
-    p1|p8-ppm-task-tools|p10-upgrade|p8-route-parity|p5-voice-settings|p8-assistant-settings)
+    p1|p8-ppm-task-tools|p10-upgrade|p8-route-parity|p5-voice-settings|p8-assistant-settings|p8-assistant-tools-system-tunnels)
         if [ -z "${PPM_TS_REF:-}" ]; then
             ts_ref_repo=${PPM_TS_REF_REPO:-"${XDG_CACHE_HOME:-$HOME/.cache}/ppm-rs-ts-ref"}
             default_ts_ref=$("$repo/scripts/build-ts-ref.sh" --ts "$reference" --out "$ts_ref_repo" --print-sha)

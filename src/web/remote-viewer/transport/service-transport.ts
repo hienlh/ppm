@@ -15,7 +15,7 @@
  */
 import {
   FRAME_LIMITS, FrameKind,
-  type Bytes, type AudioHeader, type ChallengeMsg, type Path, type ServiceMsg, type SessionMsg, type VideoHeader,
+  type Bytes, type AudioHeader, type ChallengeMsg, type Path, type ReclaimOffer, type ServiceMsg, type SessionMsg, type VideoHeader,
   type ViewerPreSessionMsg, type ViewerSessionMsg,
 } from "./sealed-channel-format";
 import {
@@ -82,6 +82,11 @@ export interface ServiceTransportEvents {
 
 interface ResumeTicket { ticketId: string; secret: string; expiresAt: number }
 
+/** A `bye`'s `reclaim`, when it is one this page knows. */
+function knownOffer(v: unknown): ReclaimOffer | null {
+  return v === "disconnected" || v === "remote" || v === "none" ? v : null;
+}
+
 /** A challenge older than this is not worth a scan: the service drops its nonce at 60 s. */
 const CHALLENGE_FRESH_MS = 50_000;
 /** How long a scan waits for a fresh challenge before asking for another tap: the browser keeps a
@@ -126,6 +131,11 @@ export class ServiceTransport {
   private sessionId: string | null = null;
   private pendingConfirm: { resolve: (m: ConfirmChallengeMsg) => void; reject: (e: Error) => void } | null = null;
   private pendingConfirmed: { n: number; resolve: (m: ConfirmedMsg) => void; reject: (e: Error) => void } | null = null;
+  /** This sign-in is to bring the user's session back to the machine's screen (`reclaim()`): the
+   *  hello says so, no resume ticket is used, and `reclaim` follows the scan or the enrolment. */
+  private reclaiming = false;
+  /** What the last `bye{no-console-user}` said the user could bring back, if anything. */
+  private byeReclaim: ReclaimOffer | null = null;
   /** A scan waiting for the challenge of the connection it just opened. */
   private challengeWaiter: { resolve: () => void; reject: (e: Error) => void } | null = null;
 
@@ -158,7 +168,8 @@ export class ServiceTransport {
     const socket = (this.opts.socketFactory ?? ((u) => new WebSocket(u) as unknown as SocketLike))(this.opts.url);
     socket.binaryType = "arraybuffer";
     this.socket = socket;
-    socket.onopen = () => socket.send(encodeHelloFrame(this.opts.path, eph.publicRaw));
+    const reclaim = this.reclaiming;
+    socket.onopen = () => socket.send(encodeHelloFrame(this.opts.path, eph.publicRaw, reclaim));
     socket.onmessage = (ev) => {
       if (socket !== this.socket) return;
       const data = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : ev.data instanceof Uint8Array ? new Uint8Array(ev.data) : null;
@@ -176,7 +187,7 @@ export class ServiceTransport {
     if (data[0] === FrameKind.plain) {
       const msg = decodePlainFrame(data);
       if (!msg) return this.fail("protocol");
-      if (msg.t === "bye") return this.finish(msg.reason);
+      if (msg.t === "bye") { this.byeReclaim = knownOffer(msg.reclaim); return this.finish(msg.reason); }
       if (msg.t !== "challenge" || this.channel) return this.fail("protocol");
       return this.onChallenge(msg, eph);
     }
@@ -212,7 +223,8 @@ export class ServiceTransport {
     const pin = this.opts.pins.get(this.opts.path, this.pinScope);
     if (this.pendingEnroll) return this.beginEnroll();
     if (pin && pin.serviceStatic !== c.serviceStatic) return this.setState("key-changed");
-    if (this.ticket && this.ticket.expiresAt > this.now()) {
+    // Bringing a session back needs a fresh scan: a resume ticket never does it.
+    if (!this.reclaiming && this.ticket && this.ticket.expiresAt > this.now()) {
       const t = this.ticket;
       this.ticket = null; // single use
       this.setState("authenticating");
@@ -289,6 +301,37 @@ export class ServiceTransport {
     this.sessionCredId = a.credId;
     this.sessionRpId = rpId;
     await this.sendPre({ t: "auth", ...auth });
+    await this.sendReclaim();
+  }
+
+  /**
+   * Brings this user's Windows session back to the machine's screen (relay only), after the person
+   * confirmed it. Call from a real tap: it opens a fresh connection whose hello announces the
+   * reclaim and, when this page holds a pin, scans within the same tap. Without one, the gate shows
+   * enrolment and the reclaim follows that instead.
+   */
+  async reclaim(): Promise<void> {
+    if (this.opts.path !== "relay") throw new Error("Only Remote Desktop through PPM brings a session back.");
+    this.reclaiming = true;
+    this.ticket = null;
+    try {
+      await this.freshChallenge();
+    } catch (e) {
+      this.reclaiming = false;
+      throw e;
+    }
+    if (this.state === "ready-to-scan") await this.scan();
+  }
+
+  /** Whether the sign-in under way is to bring the session back. */
+  get isReclaiming(): boolean { return this.reclaiming; }
+
+  /** What the last `bye{no-console-user}` offered: `disconnected`, `remote`, `none`, or null. */
+  get reclaimOffer(): ReclaimOffer | null { return this.byeReclaim; }
+
+  /** Right behind `auth` or `enroll-finish`, sealed: only this page can ask for the reclaim. */
+  private async sendReclaim(): Promise<void> {
+    if (this.reclaiming) await this.sendSealed({ t: "reclaim" });
   }
 
   /**
@@ -352,17 +395,21 @@ export class ServiceTransport {
     this.sessionCredId = reg.credId;
     this.sessionRpId = msg.rpId;
     await this.sendPre({ t: "enroll-finish", ...reg, ...(p.name ? { name: p.name.slice(0, 64) } : {}) });
+    await this.sendReclaim();
   }
 
   private async onControl(msg: ServiceMsg): Promise<void> {
     switch (msg.t) {
       case "bye":
+        this.byeReclaim = knownOffer(msg.reclaim);
         return this.finish(msg.reason);
       case "enroll-options":
         return this.onEnrollOptions(msg);
       case "enrolled":
         return;
       case "session": {
+        this.reclaiming = false;
+        this.byeReclaim = null;
         this.sessionId = msg.sessionId;
         this.setState("session");
         if (this.pendingEnroll) { this.pendingEnroll.resolve(); this.pendingEnroll = null; }
@@ -527,9 +574,15 @@ export class ServiceTransport {
     // drop the connection quietly and keep the gate as it is (see WAITING_ON_PERSON).
     if (!explicit && WAITING_ON_PERSON.has(this.state) && IDLE_DROP_REASONS.has(reason) && !this.pendingEnroll) {
       this.teardown();
+      // A confirmed reclaim is for the scan that followed it, not for one much later: the next
+      // scan on a fresh connection is an ordinary sign-in.
+      if (this.reclaiming) { this.reclaiming = false; this.setState(this.state); }
       return;
     }
     this.lastByeReason = reason;
+    // A reclaim is one attempt: whatever ended it, the next connection is an ordinary one.
+    this.reclaiming = false;
+    if (reason !== "no-console-user") this.byeReclaim = null;
     this.teardown();
     const closed = new Error(`The machine closed the connection (${reason}).`);
     this.pendingConfirm?.reject(closed);

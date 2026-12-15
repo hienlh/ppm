@@ -314,8 +314,22 @@ async fn ppm_status(s: &Server) -> Result<String, String> {
         "supervisor": supervisor,
         "runtime": { "bun": Value::Null, "node": Value::Null },
         "platform": { "os": platform_os(), "arch": platform_arch(), "release": platform_release() },
+        "remoteDesktop": remote_desktop(s).await,
     });
     Ok(bounded_json_32k(payload, None))
+}
+
+/// Per control request (`hello`, then `status`): the pipe answers in milliseconds, and a service that hangs must not
+/// hold the whole status for more than about three seconds (TS `CONSOLE_HOST_STATUS_TIMEOUT_MS`).
+const CONSOLE_HOST_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// `ppm_status` → `remoteDesktop` (TS f04c72f11): the two addresses Remote Desktop opens at, read live from the
+/// Console Host's status and PPM's tunnel; never a code or a password. `status_at` reports a service it cannot read
+/// as `service: "error"`, so this never fails the status.
+async fn remote_desktop(s: &Server) -> Value {
+    let status = crate::ops::console_host_service::status_within(CONSOLE_HOST_STATUS_TIMEOUT).await;
+    let tunnel = s.network.tunnel_service.get_tunnel_url(&s.home);
+    crate::ops::console_host_links::remote_desktop_links(&status, tunnel.as_deref())
 }
 
 // ============================================================================
