@@ -16,6 +16,7 @@ import {
 import { sanitizeLookupDescriptions, withLookupDescription, type DbLookupDescriptions } from "../../shared/db-lookup-prefs";
 import { parseTempUnit, type TempUnit } from "../lib/temperature";
 import { sanitizeSeenFeatureBadges, type FeatureBadgeId } from "../lib/feature-badges";
+import { sanitizeRailPlacements, withPlacement, type RailPlacement, type RailPlacements } from "../lib/rail/rail-model";
 import {
   parseCpuGraphMode, parseCpuBottomGraph,
   type CpuGraphMode, type CpuBottomGraph,
@@ -141,6 +142,11 @@ interface SettingsState {
   /** BETA/NEW tags the user has already opened the feature behind; a seen tag is no longer drawn
    *  on the rail or the phone's icons. Synced, so opening a feature on one device clears it on all. */
   seenFeatureBadges: FeatureBadgeId[];
+  /** Where the user moved rail items: on the rail, into "⋯ More", or hidden (`lib/rail/rail-model.ts`).
+   *  Only departures from the default set are stored. Synced. */
+  railPlacements: RailPlacements;
+  /** Settings → Appearance → Classic rail: every item on the rail, as before p164. Synced. */
+  railClassic: boolean;
   /**
    * Image quality rung to ask for on connect — RustDesk's three, or `"custom"`.
    *
@@ -232,6 +238,10 @@ interface SettingsState {
   setSidebarTabOrder: (order: SidebarActiveTab[]) => void;
   /** Record that the feature behind a BETA/NEW tag was opened. Does nothing for an untagged one. */
   markFeatureSeen: (id: FeatureBadgeId | undefined) => void;
+  /** Move one rail item; `null` puts it back where the default set has it. */
+  setRailPlacement: (id: string, to: RailPlacement | null) => void;
+  resetRailPlacements: () => void;
+  setRailClassic: (on: boolean) => void;
   setDockPosition: (position: DockPosition) => void;
   setDbExplorer: (next: DbExplorerPrefs) => void;
   setDbExplorerView: (next: DbExplorerView) => void;
@@ -290,6 +300,8 @@ interface PersistedSettings {
   unlinkedSessions?: UnlinkMap;
   keepScreenAwake?: boolean;
   seenFeatureBadges?: FeatureBadgeId[];
+  railPlacements?: RailPlacements;
+  railClassic?: boolean;
   remoteDesktopQuality?: QualityChoice;
   remoteDesktopViewStyle?: ViewStyle;
   remoteDesktopCustomScale?: number;
@@ -480,6 +492,9 @@ function applyServerUiPrefs(data: Record<string, unknown>) {
   if (typeof data.keepScreenAwake === "boolean") patch.keepScreenAwake = data.keepScreenAwake;
   const seenBadges = sanitizeSeenFeatureBadges(data.seenFeatureBadges);
   if (seenBadges) patch.seenFeatureBadges = seenBadges;
+  const railPlacements = sanitizeRailPlacements(data.railPlacements);
+  if (railPlacements) patch.railPlacements = railPlacements;
+  if (typeof data.railClassic === "boolean") patch.railClassic = data.railClassic;
   const dbExplorer = sanitizeDbExplorer(data.dbExplorer);
   if (dbExplorer) patch.dbExplorer = dbExplorer;
   const lookupDescriptions = sanitizeLookupDescriptions(data.dbLookupDescriptions);
@@ -558,6 +573,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   unlinkedSessions: isUnlinkMap(_initial.unlinkedSessions) ? _initial.unlinkedSessions : {},
   keepScreenAwake: _initial.keepScreenAwake ?? true,
   seenFeatureBadges: sanitizeSeenFeatureBadges(_initial.seenFeatureBadges) ?? [],
+  railPlacements: sanitizeRailPlacements(_initial.railPlacements) ?? {},
+  railClassic: _initial.railClassic === true,
   deviceName: null,
   version: null,
   tunnelActive: false,
@@ -871,6 +888,22 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const next = [...get().seenFeatureBadges, id];
     persistUiPref({ seenFeatureBadges: next });
     set({ seenFeatureBadges: next });
+  },
+
+  setRailPlacement: (id, to) => {
+    const next = withPlacement(get().railPlacements, id, to);
+    persistUiPref({ railPlacements: next });
+    set({ railPlacements: next });
+  },
+
+  resetRailPlacements: () => {
+    persistUiPref({ railPlacements: {} });
+    set({ railPlacements: {} });
+  },
+
+  setRailClassic: (on) => {
+    persistUiPref({ railClassic: on });
+    set({ railClassic: on });
   },
 
   setDockPosition: (position) => {

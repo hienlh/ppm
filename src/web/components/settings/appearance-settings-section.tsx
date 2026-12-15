@@ -5,7 +5,7 @@
  * light/dark within it, and System follows the OS.
  */
 
-import { FileDiff, WrapText } from "@/lib/icons";
+import { FileDiff, PanelLeft, WrapText } from "@/lib/icons";
 import { useShallow } from "zustand/react/shallow";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -75,6 +75,8 @@ export function AppearanceSettingsSection() {
     })),
   );
   const gutterChanges = useSettingsStore((s) => s.gutterChanges);
+  const railClassic = useSettingsStore((s) => s.railClassic);
+  const setRailClassic = useSettingsStore((s) => s.setRailClassic);
   const setGutterChanges = useSettingsStore((s) => s.setGutterChanges);
   const isMobile = useIsMobile();
 
@@ -152,6 +154,22 @@ export function AppearanceSettingsSection() {
         </div>
         <Switch aria-label="Changed lines in the gutter" checked={gutterChanges} onCheckedChange={setGutterChanges} />
       </section>
+
+      {/* The rail's pinned layout came with p164; this keeps the one before it a switch away. */}
+      {!isMobile && (
+        <section className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <PanelLeft className="size-4 text-muted-foreground shrink-0" />
+            <div className="min-w-0">
+              <p className="text-sm font-medium">Classic Rail</p>
+              <p className="text-xs text-muted-foreground">
+                Show every item on the left rail. Off: pinned items only, the rest in ⋯ More.
+              </p>
+            </div>
+          </div>
+          <Switch aria-label="Classic rail" checked={railClassic} onCheckedChange={setRailClassic} />
+        </section>
+      )}
 
       <section className="space-y-2">
         <h3 className="text-sm font-medium">Tab Style</h3>

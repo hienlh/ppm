@@ -37,6 +37,7 @@ import { openLearning } from "@/components/learning/open-learning";
 import { openOrgChart } from "@/components/org-chart/open-org-chart";
 import { useOrgEnabled, useOrgNeeds } from "@/stores/org-store";
 import { useSchedulesRailSummary } from "@/stores/schedules-overview-store";
+import { PinnedRail } from "./nav-rail-pinned";
 
 /**
  * The rail's own hover label, standing in for a tooltip on an icon-only button.
@@ -84,7 +85,7 @@ export function RailDot({ tone = "accent", className }: { tone?: "accent" | "err
 
 // Section nav item: 38×38, active = tinted bg + inset accent bar + bolder icon.
 export function NavItem({ icon: Icon, label, active, badge, badgeTone, dot, dotTone, featureBadge, onClick, onContextMenu, dragging, dropBefore, onDragStart, onDragOver, onDrop, onDragEnd, testId }: {
-  icon: React.ElementType; label: string; active: boolean; badge?: number; badgeTone?: RailCountTone; dot?: boolean; dotTone?: "accent" | "error"; featureBadge?: FeatureBadgeId; onClick: () => void;
+  icon: React.ElementType; label: string; active: boolean; badge?: number; badgeTone?: RailCountTone; dot?: boolean; dotTone?: "accent" | "error"; featureBadge?: FeatureBadgeId; onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   testId?: string;
   onContextMenu?: (e: React.MouseEvent) => void;
   dragging?: boolean; dropBefore?: boolean;
@@ -127,7 +128,7 @@ export function NavItem({ icon: Icon, label, active, badge, badgeTone, dot, dotT
 
 // Footer utility item: 32×32, 16px icon.
 export function FooterUtil({ icon: Icon, label, onClick, onContextMenu, active, featureBadge, alert, count, dot, testId }: {
-  icon: React.ElementType; label: string; onClick?: () => void; active?: boolean; featureBadge?: FeatureBadgeId;
+  icon: React.ElementType; label: string; onClick?: (e: React.MouseEvent<HTMLButtonElement>) => void; active?: boolean; featureBadge?: FeatureBadgeId;
   onContextMenu?: (e: React.MouseEvent) => void;
   /** A count that waits on the user (the Assistant's cards, the agent team), drawn red in the corner. */
   alert?: number;
@@ -185,7 +186,17 @@ export function railTabSignal(
   return tab.count != null ? { badge: tab.count } : {};
 }
 
+/**
+ * The rail. Since p164 it shows the pinned items with the rest in "⋯ More" (`PinnedRail`);
+ * Settings → Appearance → Classic rail, and minimal mode, keep the full rail below.
+ */
 export const NavSectionRail = memo(function NavSectionRail({ className }: { className?: string }) {
+  const classic = useSettingsStore((s) => s.railClassic || s.minimalMode);
+  return classic ? <ClassicNavSectionRail className={className} /> : <PinnedRail className={className} />;
+});
+
+/** Every item on the rail at once: the layout before p164, kept behind the Classic rail switch. */
+export const ClassicNavSectionRail = memo(function ClassicNavSectionRail({ className }: { className?: string }) {
   const { activeProject } = useProjectStore(useShallow((s) => ({ activeProject: s.activeProject })));
   const minimalMode = useSettingsStore((s) => s.minimalMode);
   const sidebarActiveTab = useSettingsStore((s) => s.minimalMode && !isMinimalSidebarTab(s.sidebarActiveTab) ? "history" : s.sidebarActiveTab);

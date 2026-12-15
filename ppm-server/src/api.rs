@@ -261,7 +261,17 @@ fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
         | "remoteDesktopStatsVisible"
         | "remoteDesktopWarningDismissed"
         | "keepScreenAwake"
+        | "railClassic"
         | "jiraEnabled" => v.is_boolean(),
+        // Where the user moved rail items (`src/web/lib/rail/rail-model.ts`): item id → place.
+        "railPlacements" => v.as_object().is_some_and(|m| {
+            m.len() <= 200
+                && m.iter().all(|(id, at)| {
+                    !id.is_empty()
+                        && id.encode_utf16().count() <= 200
+                        && matches!(at.as_str(), Some("rail" | "more" | "hidden"))
+                })
+        }),
         // BETA/NEW tags already opened (`src/web/lib/feature-badges.ts`). Ids are not checked
         // against a list: the web build owns them and drops ids it does not know on read.
         "seenFeatureBadges" => v.as_array().is_some_and(|a| {
@@ -777,6 +787,30 @@ mod ui_prefs_tests {
         put(&server, json!({"seenFeatureBadges": ["assistant", "web-browser"]})).await;
         let answer = put(&server, json!({"seenFeatureBadges": ["assistant", "android"]})).await;
         assert_eq!(answer["data"]["seenFeatureBadges"], json!(["assistant", "web-browser", "android"]));
+    }
+
+    #[test]
+    fn rail_prefs_validation() {
+        assert_eq!(valid_ui_pref("railClassic", &json!(true)), Some(true));
+        assert_eq!(valid_ui_pref("railClassic", &json!("yes")), Some(false));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({})), Some(true));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({"journal": "rail", "w:logs": "hidden", "git": "more"})), Some(true));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({"journal": "pinned"})), Some(false));
+        assert_eq!(valid_ui_pref("railPlacements", &json!({"": "rail"})), Some(false));
+        assert_eq!(valid_ui_pref("railPlacements", &json!(["journal"])), Some(false));
+        let many: serde_json::Map<String, Value> = (0..201).map(|i| (format!("ext:v{i}"), json!("more"))).collect();
+        assert_eq!(valid_ui_pref("railPlacements", &Value::Object(many)), Some(false));
+    }
+
+    #[tokio::test]
+    async fn rail_placements_are_stored_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        put(&server, json!({"railPlacements": {"journal": "rail", "w:logs": "hidden"}})).await;
+        let answer = put(&server, json!({"railPlacements": {"journal": "rail"}, "railClassic": true})).await;
+        // A placement moved back to its default is dropped from the map, so the new map replaces the old.
+        assert_eq!(answer["data"]["railPlacements"], json!({"journal": "rail"}));
+        assert_eq!(answer["data"]["railClassic"], true);
     }
 
     #[test]
