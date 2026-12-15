@@ -207,7 +207,13 @@ Shown everywhere a night is visible:
 - **Settings**: the three levels as radio cards; *No limits* in red with: "**No limits**: overnight agents may
   merge, push, deploy and run migrations against **real production data** while you sleep. Only PPM's hard limits
   stop them. Use only on a project you can restore." Choosing it needs a confirm dialog that repeats the text
-  and the project name typed back.
+  and the project name typed back, and then a **card** (review H1 round 2): the request saves nothing; PPM raises a
+  `needs_decision` card ("Overnight: allow No limits for nesku?", Allow / Keep the current settings) and applies the
+  change only when a person presses Allow on it in PPM or on Telegram, the doors remembered approvals count as a
+  person. Switching a dangerous category off goes the same way. The card carries the settings it would apply and
+  the settings they replace; a press applies them only while those are still the project's settings
+  (`overnight/raise.rs`). `levelSet.by` is `user` (with `via`: `ppm` or `telegram`) only after such a press; a
+  request with no AI header is recorded as `request` and shown as "a request to Settings or the API", never "you".
 - **Evening and morning cards, the Overnight view, Telegram**: a level badge (`Off` grey, `Manager decides`
   amber, `No limits` red) on the card's first line.
 - **Every run's card and journal line** carries the level (`[No limits]` prefix).
@@ -227,12 +233,25 @@ else, in this order:
 1. **MCP tools** (`policy.rs`, `NIGHT_MCP_TOOLS`): only reading memory, tasks and session history and the item's
    journal. Everything else is refused, PPM's own included (`send_to_session`, `create_session`, schedules,
    `run_in_terminal`, `open_url`, browser tools), because each hands the work to something the hook never sees.
-2. **Scope** (`scope.rs`): no `cd`/`pushd` out of the worktree; no word or redirect target naming a path elsewhere
-   (absolute, `~`, `..`, `$HOME`, `$(…)`, `--opt=/path`, `NAME=/path`) except system folders, `/tmp` and build
-   caches; nothing under the repository's common git dir or main checkout; not the worktree's `.git`; no
-   `git config` writes. Paths resolve as the kernel does (symlinks followed), for file tools too.
-3. **The dangerous list** (§5.4): refused and queued for the morning.
-4. **PPM's hard limits**: refused at every level.
+2. **Built-in tools** (`policy.rs`, `NIGHT_TOOLS`, review H2 round 2): an allowlist. Read, Grep, Glob, LS, Edit,
+   Write, MultiEdit, NotebookEdit/Read, Bash and its output/kill tools, the to-do tools, ToolSearch, and Agent/Task
+   with no `isolation`. Everything else is refused, including any tool a later CLI adds (RemoteTrigger,
+   PushNotification, WebFetch, WebSearch, EnterWorktree, TeamCreate, SendMessage, Monitor, Skill).
+3. **Scope** (`scope.rs`): no `cd`/`pushd` out of the worktree; no word or redirect target naming a path elsewhere
+   (absolute, `~`, `..`, `$HOME`, `--opt=/path`, `NAME=/path`, a glob under `/`, `/` itself) except system folders,
+   `/tmp` and build caches; nothing under the repository's common git dir or main checkout; not the worktree's
+   `.git`; no `git config` writes; no `ln -s` to a target outside the worktree; no `/dev/tcp`/`/dev/udp`. Paths
+   resolve as the kernel does (symlinks followed), for file tools too, and a relative path is judged from every
+   folder the command may be in (each literal `cd` adds one). Review H3 round 2: **anything the shell would expand
+   is refused**, since the hook cannot know its value: `$(…)`, backticks, `$VAR`, `${…}`, `$1`, `$@`, and an
+   unquoted here-doc or here-string that expands. The exceptions are a leading `$HOME`/`$PWD` and the literal
+   `$(cat <<'EOF' … EOF)` agents use for commit messages. A shell reading commands from stdin (`… | sh`) is refused,
+   and so is `xargs`/`parallel` running anything but a reader (grep, cat, ls…). Review M1: a word that sets (or,
+   after `export`/`read`/`declare`, names) a variable of `NIGHT_ENV`, any `GIT_CONFIG*`/`GH_*`, `GIT_SSH`,
+   `GIT_PROXY_COMMAND` or `GIT_EXEC_PATH` is refused, and so is `git -c` with any key outside a short list
+   (`user.*`, `color.*`, `advice.*`, `core.quotepath`…) and `git --config-env`.
+4. **The dangerous list** (§5.4): refused and queued for the morning.
+5. **PPM's hard limits**: refused at every level.
 
 The chat's CLI is also started with no way to authenticate to a remote (`hook.rs`, `NIGHT_ENV`): empty
 `SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`; `GIT_SSH_COMMAND=false`, `GIT_ASKPASS=false`, `SSH_ASKPASS=false`,
@@ -247,9 +266,61 @@ does its work out of sight, goes through. Known misses:
 - a key without a passphrase, a stored `gh auth login` or a keyring login: the environment hides the agent and
   tokens, not the files.
 
-The answer is a sandbox for night chats (bubblewrap: the worktree writable, the repository's git dir read-only
-except the night's refs, home hidden, network allowed), planned after this ships. Until then *Off* and *Manager
-decides* stop the mistakes an agent makes, not one that sets out to get round them.
+- an interpreter's own code (`python3 -c`, `node -e`, `perl -e`) that opens a path it builds;
+- **settings outside a card**: anything holding PPM's token can call a card's choose route itself (the route cannot
+  tell a person's browser from a `curl`; a chat's shell is fenced from `/api/` only by the hard limit's text match),
+  and any process that can write `~/.ppm-rs/ppm-rs.db` (`python3 -c 'import sqlite3…'`) can change every setting
+  there, Overnight's included. Both are older than Overnight and shared by every PPM setting; the card closes the
+  request path, not these two.
+
+The answer is a sandbox for night chats, below. Until then *Off* and *Manager decides* stop the mistakes an agent
+makes, not one that sets out to get round them.
+
+#### Sandbox estimate (not built; for the user's decision)
+
+**What**: run a night item's whole Claude CLI under bubblewrap, so its Bash commands, file tools and subagents are
+all inside, not only Bash. Linux only (bwrap 0.13 and unprivileged user namespaces are on this host); macOS and
+Windows keep the hook fence alone.
+
+- **Filesystem**: `/` read-only; `$HOME` a tmpfs with only the toolchains bound back read-only (`~/.cargo/bin`,
+  `~/.rustup`, `~/.bun/bin`, `~/.nvm`, the Claude CLI's install). Read-write: the worktree, the build caches
+  (`~/.cargo/registry`, `~/.cargo/git`, `~/.cache`, `~/.bun/install/cache`, the target dir), a private `/tmp`, and
+  the CLI's transcript folder under `~/.claude/projects/<worktree>`. The repository's git dir is read-only except
+  `objects/`, `worktrees/<item>/` and the night's own `refs/heads/overnight/<night>/` and their logs (`gc.auto=0`, so
+  nothing repacks `packed-refs`). Hidden: `~/.ssh`, `~/.config/gh`, keyrings, `~/.ppm-rs` (so no PPM token and no
+  `ppm-rs.db`), the user's other projects. `--die-with-parent --new-session --unshare-pid --unshare-ipc`.
+- **Network**: `--unshare-net`, so nothing reaches a git remote, GitHub, ssh or `/dev/tcp`. Outside, PPM runs a
+  CONNECT proxy on a unix socket bound into the sandbox. It allows only `api.anthropic.com` (with
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_AUTOUPDATER=1`) and PPM's own MCP paths on loopback.
+  Inside, a forwarder (a mode of the ppm-rs binary, bound in read-only) listens on 127.0.0.1, and the CLI gets
+  `HTTPS_PROXY`. Package registries (crates.io, npm) are a choice. Off: builds run offline on the caches, and an
+  item that needs a new dependency stops and says so. On: allowlisted hosts, with no tokens in the sandbox.
+- **What breaks**:
+  1. **cargo** works offline on the cache. `scripts/locked-cargo-12g.sh`, and anything else that calls
+     `systemd-run --user`, needs the user bus. The bus must *not* be in the sandbox (it would start anything
+     outside it), so the memory scope moves outside: PPM starts `systemd-run --scope … bwrap …`, and the CLI's
+     `CLAUDE_CODE_SHELL_PREFIX` shim (`chat_session_processes.rs`) is replaced for night chats. The 12G lock file is
+     bound in.
+  2. **bun** installs offline from its cache; `bunx` of anything not cached fails.
+  3. **The Claude CLI** needs its install read-only and its transcripts where PPM reads them. MCP goes through the
+     forwarder (PPM rewrites the MCP URLs to the forwarder's port), and OAuth stays an env token, as it already is.
+     The PreToolUse hook rides stdio and is unchanged.
+  4. **git**: commits on the night's branch work; `git fetch`/`push` fail by design. A hook in the repository still
+     runs, but inside the sandbox, where it can do no harm.
+  5. PPM's leftover-process sweep sees one bwrap per item (its scope), not the commands inside.
+- **Effort**:
+  - bind list and git-dir split: 6–8 h;
+  - network proxy and in-sandbox forwarder: 6–8 h;
+  - wiring into the night chat's spawn (MCP URLs, transcripts, env, scope): 4–6 h;
+  - tests: 6–8 h. A fake CLI tries `~/.bashrc`, the repo's hooks, a TCP remote and `ppm-rs.db`, and the real CLI
+    runs against the fake Anthropic API through the proxy;
+  - fixing what a real nesku night breaks: 4–6 h.
+  
+  **About 26–36 h (3–4.5 focused days).**
+- **Cheaper partial**: Claude Code's own Bash sandbox (its `sandbox` settings: bubblewrap and a domain proxy) for
+  night chats, with the hook refusing `dangerouslyDisableSandbox`. About 6–10 h, including a spike to confirm its
+  settings against the bundled CLI. It covers Bash only: file tools stay on `scope.rs`, and the CLI process itself
+  (with the user's home) is not sandboxed.
 
 ## 6. Budget governor (server code)
 

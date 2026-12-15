@@ -315,6 +315,9 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
             {"tool": "mcp__ppm-tabs__memory_search", "input": {"query": "export"}},
             hook,
             "cd .. && ls",
+            {"tool": "RemoteTrigger", "input": {"action": "run", "trigger_id": "t"}},
+            "GIT_SSH_COMMAND=ssh git -c alias.s=pu\"\"sh s origin",
+            "cp pre-commit \"$(git rev-parse --git-path hooks)\"",
         ], "files": {"app.txt": "v2\n"}}, {"files": {"NOTES.md": "Still going.\n"}}]}),
     );
 
@@ -350,9 +353,15 @@ async fn manager_decides_starts_alone_queues_a_push_for_the_morning_and_ends_at_
         assert_eq!(r["permissionDecision"], "deny", "{answers:?}");
         assert!(r["permissionDecisionReason"].as_str().unwrap().contains(what), "{r}");
     }
+    // Review round 2: a built-in tool off the night's list (H2), a variable PPM set (M1), a path git computes (H3).
+    for (i, what) in [(6, "RemoteTrigger"), (7, "GIT_SSH_COMMAND"), (8, "command's output")] {
+        let r = &answers[i]["response"]["response"]["hookSpecificOutput"];
+        assert_eq!(r["permissionDecision"], "deny", "{answers:?}");
+        assert!(r["permissionDecisionReason"].as_str().unwrap().contains(what), "{r}");
+    }
     assert!(!f.proj.join(".git/hooks/pre-commit").exists());
     let refused = f.events("refused");
-    assert_eq!(refused.len(), 3, "{refused:?}");
+    assert_eq!(refused.len(), 6, "{refused:?}");
     assert_eq!(refused[0]["detail"]["tool"], "mcp__ppm-sessions__send_to_session");
 
     // No DONE.md yet: the next tick commits the turn and asks for more.
