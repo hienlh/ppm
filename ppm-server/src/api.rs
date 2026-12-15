@@ -219,6 +219,24 @@ pub async fn setting(State(s): State<Server>, Path(key): Path<String>) -> Reply 
 }
 /// The first frame of every `/ws/global` socket. It carries the server's version, as `ws/global.ts` does, so a
 /// page left open across an upgrade can tell it runs an older bundle (`src/web/lib/stale-web-version.ts`).
+/// What `/ws/global` sends for one receive from the event broadcast; `None` ends the socket.
+///
+/// A socket that falls behind the broadcast (`Lagged`: more than its capacity queued while this loop was busy, as
+/// in a burst of card and attention events) used to be closed. The browser then reconnected and its `global_ready`
+/// re-read every store at once, the Assistant's cards included, several times a minute (ppm/161). The socket is
+/// kept instead, and since events were dropped the tab is sent `global_ready`, which is what makes it read
+/// everything again. Only a closed broadcast (the server going away) ends it.
+fn global_frame(event: Result<String, tokio::sync::broadcast::error::RecvError>) -> Option<String> {
+    match event {
+        Ok(text) => Some(text),
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+            log_warn!("ws-global", "/ws/global fell {missed} events behind: kept open, global_ready sent to resync");
+            Some(global_ready_frame())
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+    }
+}
+
 fn global_ready_frame() -> String {
     json!({"type":"global_ready","version":crate::ops::upgrade::VERSION}).to_string()
 }
@@ -523,7 +541,7 @@ pub async fn socket(
                 agents=back;
                 for f in frames { if ws.send(Message::Text(f.into())).await.is_err(){break 'socket;} }
             },
-            event=events.recv()=>match event{Ok(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},Err(_)=>break},
+            event=events.recv()=>match global_frame(event){Some(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},None=>break},
             ask=async{match tab.as_mut(){Some((_,rx))=>rx.recv().await,None=>std::future::pending().await}}=>match ask{
                 Some(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},
                 None=>tab=None,
@@ -871,6 +889,23 @@ mod token_tests {
         assert!(!live.is_empty());
         assert!(live.is(Some("rotated-secret")));
         assert!(!live.is(Some("wrong")));
+    }
+
+    #[tokio::test]
+    async fn a_lagged_global_socket_stays_open_and_tells_the_tab_to_resync() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(2);
+        for i in 0..5 { tx.send(format!("event-{i}")).unwrap(); }
+        // Three events were dropped for this receiver: the socket gets global_ready, not a close.
+        let resync: Value = serde_json::from_str(&global_frame(rx.recv().await).expect("kept open")).unwrap();
+        assert_eq!(resync["type"], "global_ready");
+        // And goes on with what is still queued.
+        assert_eq!(global_frame(rx.recv().await).as_deref(), Some("event-3"));
+        assert_eq!(global_frame(rx.recv().await).as_deref(), Some("event-4"));
+        tx.send("event-5".into()).unwrap();
+        assert_eq!(global_frame(rx.recv().await).as_deref(), Some("event-5"));
+        // Only the broadcast closing ends it.
+        drop(tx);
+        assert_eq!(global_frame(rx.recv().await), None);
     }
 
     #[test]
