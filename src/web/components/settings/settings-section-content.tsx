@@ -24,6 +24,7 @@ export const SECTIONS: Record<SettingsCategoryId, PreloadableComponent<object>> 
   tools: lazyWithPreload(() => import("./tools-settings-section").then((m) => ({ default: m.ToolsSettingsSection }))),
   memory: lazyWithPreload(() => import("./memory-settings-section").then((m) => ({ default: m.MemorySettingsSection }))),
   journal: lazyWithPreload(() => import("./journal-settings-section").then((m) => ({ default: m.JournalSettingsSection }))),
+  overnight: lazyWithPreload(() => import("./overnight-settings-section").then((m) => ({ default: m.OvernightSettingsSection }))),
   accounts: lazyWithPreload(() => import("./accounts/accounts-settings-section").then((m) => ({ default: m.AccountsSettingsSection }))),
   assistant: lazyWithPreload(() => import("./assistant-settings-section").then((m) => ({ default: m.AssistantSettingsSection }))),
   vault: lazyWithPreload(() => import("./vault/vault-settings-section").then((m) => ({ default: m.VaultSettingsSection }))),

@@ -31,6 +31,7 @@ import {
   ShieldCheck,
   Brain,
   BookOpen,
+  Moon,
 } from "@/lib/icons";
 
 /**
@@ -50,6 +51,7 @@ export type SettingsCategoryId =
   | "tools"
   | "memory"
   | "journal"
+  | "overnight"
   | "accounts"
   | "assistant"
   | "vault"
@@ -106,6 +108,7 @@ export const SETTINGS_CATEGORIES: SettingsCategoryDef[] = [
   { id: "tools", group: "ai", label: "Tools", subtitle: "PPM tools the AI can use", icon: Wrench },
   { id: "memory", group: "ai", label: "Memory", subtitle: "One memory store for every provider, synced", icon: Brain },
   { id: "journal", group: "ai", label: "Journal", subtitle: "Each project's daily page and its evening summary", icon: BookOpen },
+  { id: "overnight", group: "ai", label: "Overnight", subtitle: "Agents work on a project while you sleep", icon: Moon },
   { id: "accounts", group: "ai", label: "Accounts", subtitle: "Claude, Codex and Antigravity sign-ins, rotation", icon: KeyRound },
   { id: "assistant", group: "ai", label: "PPM Assistant", subtitle: "Its own model, instructions, MCP servers, Telegram", icon: Sparkles },
   { id: "vault", group: "ai", label: "Vault", subtitle: "Personal details the AI may read, behind passwords", icon: Lock },

@@ -280,6 +280,20 @@ function openForUser(ctx: PpmToolContext): PpmToolSummary {
   }
 }
 
+/**
+ * `overnight_propose`: the manager's plan for tonight's Overnight run — how many items, the first
+ * titles — and what PPM answered (it starts by itself, waits for the user's card, or nothing runs).
+ * A refusal shows PPM's reason; an answer it cannot read falls back to the items asked for.
+ */
+function overnightPropose(ctx: PpmToolContext): PpmToolSummary {
+  const items = Array.isArray(ctx.args.items) ? ctx.args.items.filter(isObj) : [];
+  const titles = items.map((i) => str(i.title)).filter((t): t is string => !!t);
+  const what = items.length === 0 ? "nothing tonight" : joinParts(plural(items.length, "item"), oneLine(titles.slice(0, 2).join(", "), 90));
+  const answer = str(ctx.text);
+  if (ctx.isError) return { label: "Overnight plan refused", detail: joinParts(what, answer && oneLine(answer, 120)) };
+  return { label: labelFor(ctx, "Plan tonight's Overnight", "Planned tonight's Overnight"), detail: what };
+}
+
 export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
   switch (ctx.tool) {
     case "ui_open_file_browser": return openFileBrowser(ctx);
@@ -291,6 +305,7 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "session_set_mode": return setMode(ctx);
     case "memory_wait": return memoryWait(ctx);
     case "open_for_user": return openForUser(ctx);
+    case "overnight_propose": return overnightPropose(ctx);
     default: return ctx.tool.startsWith("session_schedule_") ? schedule(ctx) : null;
   }
 }
