@@ -23,11 +23,20 @@ export function ChatFindBar({ root, openSignal, hasOlder, onLoadOlder }: {
   const [ranges, setRanges] = useState<Range[]>([]);
   const [index, setIndex] = useState(-1);
   const input = useRef<HTMLInputElement>(null);
+  // Focus once the bar is on screen: opened from the menu, `show` runs in an effect and a frame
+  // callback could fire before the input exists, leaving the box open with no caret.
+  const [focusTick, setFocusTick] = useState(0);
 
   const show = useCallback(() => {
     setOpen(true);
-    requestAnimationFrame(() => { input.current?.focus(); input.current?.select(); });
+    setFocusTick((n) => n + 1);
   }, []);
+
+  useEffect(() => {
+    if (!focusTick) return;
+    input.current?.focus();
+    input.current?.select();
+  }, [focusTick]);
 
   useEffect(() => { if (openSignal) show(); }, [openSignal, show]);
 

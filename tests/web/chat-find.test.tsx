@@ -122,8 +122,17 @@ describe("<ChatFindBar>", () => {
 
   it("opens from the ··· menu's signal and offers older messages when there are some", async () => {
     let loads = 0;
-    await view!.rerender(<ChatFindBar root={root} openSignal={1} hasOlder onLoadOlder={() => { loads += 1; }} />);
+    // A browser can run a frame callback before React has put the bar on screen; run them at once.
+    const raf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => { cb(0); return 0; }) as typeof raf;
+    try {
+      await view!.rerender(<ChatFindBar root={root} openSignal={1} hasOlder onLoadOlder={() => { loads += 1; }} />);
+    } finally {
+      globalThis.requestAnimationFrame = raf;
+    }
     const bar = document.querySelector("[data-chat-find-bar]")!;
+    // Typing goes straight into the box: the phone opens it from the menu, with no shortcut.
+    expect(document.activeElement).toBe(bar.querySelector("input"));
     expect(bar.textContent).toContain("Searches the messages loaded here.");
     await click([...bar.querySelectorAll("button")].find((b) => b.textContent === "Load earlier messages")!);
     expect(loads).toBe(1);
