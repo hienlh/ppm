@@ -183,6 +183,7 @@ mod imp {
 /// service process itself, or the core its launcher started, i.e. a `ppm-console-host` process whose
 /// parent is the service and that was created no earlier than it (a parent id alone can be a reused
 /// one). A pure function so every case is a table test.
+#[cfg(any(windows, test))]
 pub(crate) fn server_is_service(server: u32, service: u32, table: &[crate::win_proc_tree::reaper::ProcessEntry]) -> bool {
     if service == 0 || server == 0 {
         return false;
