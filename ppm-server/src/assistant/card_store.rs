@@ -180,6 +180,12 @@ pub fn amend_answer(db: &Connection, id: &str, patch: &Value, now: i64) -> rusql
 /// with the counts, and — when the waiting counts moved — the manager list again, whose rows carry each project's count.
 /// The card listeners hear it as `change`.
 pub async fn announce(s: &Server, card: &Value, waiting_moved: bool, change: &'static str) {
+    // Persist next-user-turn news before the lossy broadcast; a lagged listener must not lose a decision.
+    if let Some(note) = super::card_notes::listener::note_from_card_change(card, change) {
+        if let Ok(Some(main)) = crate::api::db(s.clone(), |db| Ok(super::sessions::main_id(db)?)).await {
+            super::card_notes::note_card_answered(&main, note);
+        }
+    }
     announce_screens(s, card, waiting_moved).await;
     let _ = changes().send(CardChange { card: card.clone(), change });
 }

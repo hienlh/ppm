@@ -108,7 +108,7 @@ export function useChatTurnJump(p: {
           return finish();
         }
         if (request.messageId) {
-          const index = filtered.findIndex((m) => m.id === request.messageId);
+          const index = filtered.findIndex((m) => m.id === request.messageId || m.clientId === request.messageId);
           if (index >= 0 && showMessageAt(index)) return finish();
         }
         if (request.turnId) {

@@ -9,6 +9,7 @@
  */
 import { Check, Layers, Loader2, MessageCircle, ScrollText, Settings, Undo2, Users } from "@/lib/icons";
 import { openManagerChat } from "../open-manager-chat";
+import { useChatJumpStore } from "@/stores/chat-jump-store";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { decideChildRulesChange, decideGlossaryChange, decideRulesChange } from "@/lib/assistant-cards-api";
@@ -171,6 +172,14 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
     >
       <h4 className="text-sm font-semibold">{card.title}</h4>
       {card.body && <p className="text-text-secondary">{card.body}</p>}
+      {card.payload.sourceMessage && card.projectName && (
+        <CardButton secondary onClick={() => {
+          const source = card.payload.sourceMessage!;
+          useChatJumpStore.getState().jump({ sessionId: source.sessionId, messageId: source.messageId, turnId: source.turnId });
+          void openManagerChat({ projectName: source.project ?? card.projectName!, sessionId: source.sessionId,
+            chat: { title: "Source instruction", providerId: source.providerId ?? "claude" } });
+        }}>View source message</CardButton>
+      )}
       {shown ? <RulesChangeFull change={shown} /> : <Lines changes={card.payload.changes ?? []} />}
       {!whole && card.status === "open" && !shown && (
         <p className="text-xs text-text-secondary" data-rules-incomplete="">

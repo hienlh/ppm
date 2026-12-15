@@ -11,6 +11,7 @@ fn turn<'a>(r: &'a Rig, session: &'a str, message: &'a str) -> shared_context::T
         project: "demo",
         project_path: std::path::Path::new(&r.path),
         message,
+        message_id: None,
         origin: Some("ws"),
         is_design: false,
         is_extension_bound: false,

@@ -105,6 +105,12 @@ fn bare_answer(a: &NotedCardAnswer) -> &'static str {
         NotedCardAnswer::Choice { .. } => "pressed one of its choices",
         NotedCardAnswer::Decision { approved: true } => "pressed Allow",
         NotedCardAnswer::Decision { approved: false } => "pressed Deny",
+        NotedCardAnswer::Outcome { outcome } => match outcome.as_str() {
+            "approved" => "approved the rules change",
+            "reverted" => "reverted the rules change",
+            "skipped" => "skipped the question",
+            _ => "answered the card",
+        },
         NotedCardAnswer::Dismissed => "dismissed it",
         NotedCardAnswer::Reply { voice: true, .. } => "answered with a voice message",
         NotedCardAnswer::Reply { voice: false, .. } => "replied in their own words",
@@ -138,6 +144,7 @@ fn answer_line(a: &NotedCardAnswer, card: Option<&Value>, scrub: &dyn Fn(&str) -
             card.map(|c| quoted(card_title(c), TITLE_MAX, "(none)")).unwrap_or_else(|| "a tool".to_owned()),
         ),
         NotedCardAnswer::Dismissed => "dismissed the card.".to_owned(),
+        NotedCardAnswer::Outcome { outcome } => format!("Recorded outcome: {}.", quoted(outcome, 40, "answered")),
         NotedCardAnswer::Choice { id, label } => {
             let description = choice_description(card, id);
             format!(
@@ -177,6 +184,7 @@ fn sent_line(to_chat: bool, answer: &NotedCardAnswer, hidden: bool) -> String {
             format!("PPM gave the answer to {asker} at once; {}.", if *approved { "it went ahead" } else { "it was told no" })
         }
         NotedCardAnswer::Dismissed => "Nothing was sent to its chat.".to_owned(),
+        NotedCardAnswer::Outcome { .. } => "PPM recorded the decision. This does not mean any subsequent work is complete.".to_owned(),
         NotedCardAnswer::Reply { .. } => format!("PPM forwarded it word for word {to}."),
     }
 }

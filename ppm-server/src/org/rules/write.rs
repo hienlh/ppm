@@ -247,7 +247,8 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
                 "declined"=>("answered","user","Change reverted"),
                 _=>("resolved","ppm","The rules were edited, so there is nothing left to decide"),
             };
-            let answer=json!({"by":by,"channel":"ppm","at":now,"note":note});
+            let answer=json!({"by":by,"channel":"ppm","at":now,"note":note,
+                "outcome": if change == "approved" { "approved" } else if change == "declined" { "reverted" } else { "resolved" }});
             let mut q=tx.prepare("SELECT id FROM assistant_cards WHERE status='open' AND kind='rules_change' AND json_extract(payload_json,'$.rulesHash')=?")?;
             let ids=q.query_map([hash],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {

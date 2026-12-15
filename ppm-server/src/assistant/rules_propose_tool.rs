@@ -6,9 +6,13 @@ use rusqlite::OptionalExtension;
 pub(crate) const TOOL: &str = "manager_rules_propose";
 
 pub(crate) async fn call(s: &Server, caller: &str, args: &Value) -> Result<Value, String> {
-    let outcome = propose::propose(s, ProposeCaller {
+    if !matches!(args["scope"].as_str(), Some("global" | "project")) {
+        return Err("Use agent_rules_propose with a source message and baseHash for self/reports rules.".into());
+    }
+    // Keep the large proposal future off the MCP dispatcher's runtime stack (debug builds too).
+    let outcome = Box::pin(propose::propose(s, ProposeCaller {
         session_id: caller.into(), is_assistant: true,
-    }, args.clone()).await.map_err(|e| match e {
+    }, args.clone())).await.map_err(|e| match e {
         ProposeError::Refusal(message) | ProposeError::Internal(message) => message,
     })?;
     Ok(crate::collab::org_tools::propose_answer(outcome))

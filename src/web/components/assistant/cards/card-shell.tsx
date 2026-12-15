@@ -185,7 +185,10 @@ export function CardShell({ card, look, children, actions, secondary, error, met
   const waiting = card.status === "open" && look.tone === "need";
   const sticky = useContext(CardStickyActionsContext);
   const windowCard = useCardWindow();
-  if (windowCard) return <CardWindowShell card={card} actions={actions} secondary={secondary} error={error}>{children}</CardWindowShell>;
+  if (windowCard) return <CardWindowShell card={card} actions={actions} secondary={secondary} error={error}>
+    {children}
+    {card.wakeStatus === "exhausted" && <p className="text-xs text-text-secondary">The Assistant could not receive this report after three attempts.</p>}
+  </CardWindowShell>;
   const article = (
     <article
       // A long press opens the card's menu on a phone, so it must not start a text selection there.
@@ -215,6 +218,7 @@ export function CardShell({ card, look, children, actions, secondary, error, met
       {(children || card.openChat) && (
         <div className="space-y-2.5 px-3.5 pb-3 pt-2 text-sm leading-relaxed text-text-primary">
           {children}
+          {card.wakeStatus === "exhausted" && <p className="text-xs text-text-secondary">The Assistant could not receive this report after three attempts.</p>}
           {/* The chat doing the work the report is about: a row with Open chat. */}
           <CardWorkingChat card={card} />
           <CardReplacesLine card={card} />

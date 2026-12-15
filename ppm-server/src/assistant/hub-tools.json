@@ -6,6 +6,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "answeredHours": {
+          "type": "integer", "minimum": 1, "maximum": 168,
+          "description": "Recently answered cards over this many hours (default 24): cardId, kind, outcome, answeredAt and project. Read-only; independent of since."
+        },
         "project": {
           "type": "string",
           "description": "Only this project's chats."

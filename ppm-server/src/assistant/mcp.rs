@@ -249,6 +249,18 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Err(error) => text_result(&error, true),
             }
         }
+        Some("tools/call") if p["name"] == super::agent_rules_tools::READ => {
+            match super::agent_rules_tools::read_visible(&s, &caller, &p["arguments"]).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(error) => text_result(&error, true),
+            }
+        }
+        Some("tools/call") if p["name"] == super::agent_rules_tools::PROPOSE => {
+            match super::agent_rules_tools::propose(&s, &caller, &p["arguments"]).await {
+                Ok(value) => value,
+                Err(error) => text_result(&error, true),
+            }
+        }
         Some("tools/call") if p["name"] == super::rules_change_tool::TOOL => {
             match super::rules_change_tool::call(&s, &caller, &p["arguments"]).await {
                 Ok(value) => text_result(&bounded_json(value, None), false),

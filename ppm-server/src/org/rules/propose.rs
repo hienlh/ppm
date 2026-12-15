@@ -28,6 +28,10 @@ pub(crate) enum ProposeOutcome {
         withdrew: bool,
     },
     Held {
+        card_id: String,
+        pending_added: usize,
+        pending_removed: usize,
+        pending_lines: usize,
         layer: String,
         reason: &'static str,
         hash: String,
@@ -38,10 +42,35 @@ pub(crate) enum ProposeOutcome {
     },
     AlreadyHeld {
         layer: String,
+        card_id: String,
+        pending_added: usize,
+        pending_removed: usize,
+        pending_lines: usize,
     },
     Unchanged {
         layer: String,
     },
+}
+
+async fn held_card_id(s: &Server, hash: &str) -> Result<String, ProposeError> {
+    let hash = hash.to_owned();
+    api::db(s.clone(), move |db| {
+        db.query_row("SELECT id FROM assistant_cards WHERE kind='rules_change' AND status='open'
+            AND json_extract(payload_json,'$.rulesHash')=?1", [hash], |r| r.get(0)).map_err(Failure::from)
+    }).await.map_err(ProposeError::from)
+}
+
+/// Read one agent-owned layer without loading any chat messages.
+pub(crate) fn agent_rules(db: &Connection, agent: &str, scope: &str) -> Result<Value, Failure> {
+    if !enabled(db)? { return Err(api::bad("The agent org chart is turned off")); }
+    if !matches!(scope, "self" | "reports") { return Err(api::bad("scope must be self or reports")); }
+    let id = checked_id(db, scope, agent)?;
+    let view = layer::view(db, scope, &id)?;
+    let project = subjects::subject_of(db, &members::canonical(db, &id)?)?
+        .map(|subject| subject.project_key);
+    let text = view["accepted"].as_str().unwrap_or("");
+    Ok(json!({"agent":id,"scope":scope,"text":text,"pending":view["held"],"projectKey":project,
+        "baseHash":proposal_hash(scope,&id,text,text)}))
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +93,8 @@ struct ParsedText {
     text: String,
     reason: String,
     mode: &'static str,
+    base_hash: Option<String>,
+    source: Option<Value>,
 }
 
 /// Exact ECMAScript `WhiteSpace` + `LineTerminator` set (`String.prototype.trim` and RegExp `\s`).
@@ -138,6 +169,8 @@ fn parse_text(args: &Value) -> Result<ParsedText, ProposeError> {
         text: text.to_owned(),
         reason,
         mode,
+        base_hash: args["baseHash"].as_str().map(str::to_owned),
+        source: args.get("sourceMessage").filter(|v| v.is_object()).cloned(),
     })
 }
 
@@ -183,6 +216,7 @@ pub(crate) fn proposal_hash(kind: &str, id: &str, base: &str, next: &str) -> Str
 fn unchanged_stored(cur: &guard::StoredRules, before: Option<&guard::StoredRules>) -> bool {
     cur.approved == before.and_then(|b| b.approved.clone())
         && cur.accepted == before.and_then(|b| b.accepted.clone())
+        && cur.pending_hash == before.and_then(|b| b.pending_hash.clone())
 }
 
 pub(super) fn read_org_rules_row(
@@ -302,7 +336,16 @@ fn resolve_scope(
                 let key = project["path"].as_str().ok_or_else(|| ProposeError::Refusal("Project has no folder.".into()))?.to_owned();
                 Ok(ResolvedScope { kind: "project", id: key.clone(), project_key: Some(key), actor: "assistant" })
             }
-            _ => Err(ProposeError::Refusal("The Assistant may propose only global or project manager rules.".into())),
+            Some("self" | "reports") => {
+                let target = args["agent"].as_str().filter(|s| !s.is_empty())
+                    .ok_or_else(|| ProposeError::Refusal("agent must name an agent or manager session.".into()))?;
+                let kind = if raw_scope == Some("self") { "self" } else { "reports" };
+                let id = checked_id(db, kind, target)?;
+                let subject = subjects::subject_of(db, &members::canonical(db, &id)?)?
+                    .ok_or_else(|| ProposeError::Refusal("No agent or manager for that session.".into()))?;
+                Ok(ResolvedScope { kind, id, project_key: Some(subject.project_key), actor: "assistant" })
+            }
+            _ => Err(ProposeError::Refusal("The Assistant may propose global, project, self or reports rules.".into())),
         };
     }
     if raw_scope == Some("global") {
@@ -509,6 +552,7 @@ enum WriteTx {
         withdrawn: Vec<(Value, bool)>,
         note_card: Option<Value>,
         held_card: Option<Value>,
+        held_card_id: Option<String>,
     },
 }
 
@@ -599,6 +643,7 @@ async fn decide(
         let project_key = project_key.clone();
         let text = parsed.text.clone();
         let mode = parsed.mode;
+        let expected_base = parsed.base_hash.clone();
         api::db(s.clone(), move |db| {
             let label = layer::label(db, kind, &id)?;
             let before = read_stored(db, kind, &id)?;
@@ -619,6 +664,9 @@ async fn decide(
                     .as_ref()
                     .and_then(|r| r.accepted.clone())
                     .unwrap_or_else(|| approved.clone());
+            }
+            if expected_base.as_deref().is_some_and(|h| h != proposal_hash(kind, &id, &accepted, &accepted)) {
+                return Ok(Err(ProposeError::Refusal(CHANGED_MEANWHILE.into())));
             }
             let next = if mode == "replace" {
                 if text.ends_with('\n') {
@@ -756,7 +804,23 @@ async fn decide(
         && !changes_now
         && before.as_ref().and_then(|b| b.pending_hash.as_deref()) == hash.as_deref()
     {
-        return Ok(ProposeOutcome::AlreadyHeld { layer: label });
+        let (pending_added, pending_removed) = diff::changes(in_force, &next);
+        return Ok(ProposeOutcome::AlreadyHeld { layer: label,
+            card_id: held_card_id(s, hash.as_deref().unwrap_or("")).await?,
+            pending_added: pending_added.len(), pending_removed: pending_removed.len(),
+            pending_lines: next.lines().filter(|l| !l.trim().is_empty()).count() });
+    }
+    // Source-linked drafts require the user's answer, including when the agent itself
+    // subsequently calls its ordinary (potentially auto-applying) rules tool.
+    if let Some(pending) = before.as_ref().and_then(|b| b.pending_hash.as_ref()) {
+        let pending = pending.clone();
+        let protected = api::db(s.clone(), move |db| Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assistant_cards WHERE kind='rules_change' AND status='open'
+             AND json_extract(payload_json,'$.rulesHash')=?1 AND json_type(payload_json,'$.sourceMessage')='object')",
+            [pending], |r| r.get::<_, bool>(0))?)).await.map_err(ProposeError::from)?;
+        if parsed.source.is_some() || protected {
+            return Err(ProposeError::Refusal("This layer already has a pending rules card. Answer it before proposing another draft.".into()));
+        }
     }
 
     // Pre-check before writing `.ppm/manager.md` so an already-moved layer never touches disk.
@@ -795,6 +859,8 @@ async fn decide(
     }
 
     let diff_lines = held.as_ref().and_then(|_| diff::held_change_lines(in_force, &next));
+    let source_message = parsed.source.clone();
+    let base_hash = proposal_hash(kind, &id, in_force, in_force);
     let outcome = {
         let id = id.clone();
         let before = before.clone();
@@ -923,6 +989,8 @@ async fn decide(
                 } else {
                     let mut payload = guard::held_change_payload(diff_lines.as_deref());
                     if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("baseHash".into(), json!(base_hash));
+                        if let Some(source) = source_message { obj.insert("sourceMessage".into(), source); }
                         obj.insert("rulesHash".into(), json!(hash_str));
                         obj.insert("rulesReason".into(), json!(h.reason));
                         if actor == "assistant" {
@@ -978,12 +1046,16 @@ async fn decide(
                 None
             };
 
+            let held_card_id = if let Some(hash) = hash_db.as_deref() {
+                Some(tx.query_row("SELECT id FROM assistant_cards WHERE kind='rules_change' AND status='open' AND json_extract(payload_json,'$.rulesHash')=?1", [hash], |r| r.get::<_, String>(0))?)
+            } else { None };
             tx.commit()?;
             Ok(WriteTx::Stored {
                 withdrew,
                 withdrawn,
                 note_card,
                 held_card,
+                held_card_id,
             })
         })
         .await
@@ -1007,6 +1079,7 @@ async fn decide(
             withdrawn,
             note_card,
             held_card,
+            held_card_id,
         } => {
             for (card, waiting_moved) in withdrawn {
                 card_store::announce(s, &card, waiting_moved, "changed").await;
@@ -1021,8 +1094,12 @@ async fn decide(
             if let Some(ref m) = managed {
                 crate::assistant::announce_managers_for(s, &[m.project_name.clone()]).await;
             }
+            let (pending_added, pending_removed) = diff::changes(in_force, &next);
             match (held, hash) {
                 (Some(h), Some(hash)) => Ok(ProposeOutcome::Held {
+                    card_id: held_card_id.ok_or_else(|| ProposeError::Internal("Held proposal has no approval card".into()))?,
+                    pending_added: pending_added.len(), pending_removed: pending_removed.len(),
+                    pending_lines: next.lines().filter(|l| !l.trim().is_empty()).count(),
                     layer: label,
                     reason: h.reason,
                     hash,

@@ -5046,7 +5046,7 @@ impl Turn {
             .canonical
             .clone()
             .unwrap_or_else(|| self.id.clone());
-        let prepared = super::shared_context::prepare_for_turn(
+        let prepared = Box::pin(super::shared_context::prepare_for_turn(
             &self.server,
             super::shared_context::TurnInput {
                 provider_id: self.provider.as_str(),
@@ -5054,6 +5054,7 @@ impl Turn {
                 project: &self.project,
                 project_path: &self.cwd,
                 message: msg["content"].as_str().unwrap_or(""),
+                message_id: msg["clientMessageId"].as_str(),
                 origin: Some(trace_origin(msg)),
                 is_design,
                 is_extension_bound,
@@ -5066,7 +5067,7 @@ impl Turn {
                     .flatten(),
                 ui_summary: msg.get("uiSummary"),
             },
-        )
+        ))
         .await;
         if let Some(ref ctx) = prepared.shared_context {
             self.trace
@@ -5709,6 +5710,7 @@ impl Turn {
     }
     fn emit_with(&self, mut event: Value, trace: bool) {
         use crate::assistant::telegram::ports::{self,Lifecycle};
+        crate::assistant::rule_source::bound(&self.server, &self.id, &event);
         if matches!(event["type"].as_str(), Some("tool_use" | "tool_result")) {
             self.observe_mcp_call(&event);
         }

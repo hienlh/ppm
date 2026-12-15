@@ -111,6 +111,7 @@ pub(crate) fn propose_answer(o: ProposeOutcome) -> Value {
             )
         }
         ProposeOutcome::Held {
+            card_id, pending_added, pending_removed, pending_lines,
             layer,
             reason,
             lines,
@@ -134,20 +135,24 @@ pub(crate) fn propose_answer(o: ProposeOutcome) -> Value {
                 json!({
                     "applied": !added.is_empty() || !removed.is_empty(),
                     "held": true,
+                    "cardId": card_id,
+                    "appliedCounts": {"added":added.len(),"removed":removed.len()},
+                    "pending": {"added":pending_added,"removed":pending_removed,"lines":pending_lines},
                     "layer": layer,
                     "reason": reason,
                     "waiting": lines,
-                    "added": added.len(),
-                    "removed": removed.len(),
                     "note": format!("{base}{extra}"),
                 }),
                 false,
             )
         }
-        ProposeOutcome::AlreadyHeld { layer } => json_result(
+        ProposeOutcome::AlreadyHeld { layer, card_id, pending_added, pending_removed, pending_lines } => json_result(
             json!({
                 "applied": false,
                 "held": true,
+                "cardId": card_id,
+                "appliedCounts": {"added":0,"removed":0},
+                "pending": {"added":pending_added,"removed":pending_removed,"lines":pending_lines},
                 "layer": layer,
                 "note": "This very change already waits for the user's decision. Nothing new was sent.",
             }),
@@ -175,14 +180,14 @@ async fn call_rules_propose(
         return Ok(fail(ORG_OFF_MESSAGE));
     }
     let is_assistant = project == crate::assistant::sessions::PROJECT;
-    match propose::propose(
+    match Box::pin(propose::propose(
         &s,
         ProposeCaller {
             session_id: caller.clone(),
             is_assistant,
         },
         args,
-    )
+    ))
     .await
     {
         Ok(outcome) => Ok(propose_answer(outcome)),

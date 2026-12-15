@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { start, until, memoryGate } from './fixtures/rules-matrix-runtime.mjs';
 import { seed } from './fixtures/rules-matrix-seed.mjs';
 import { evidence } from './fixtures/rules-matrix-evidence.mjs';
+import { standingInstructions } from './fixtures/rules-matrix-standing.mjs';
 
 let rig;
 let watchdog, memoryFailure;
@@ -44,7 +45,7 @@ try {
       const base = before.detail.layer.accepted ?? '';
       assert.ok(base.length, 'inherited manager template is nonempty');
       const params = { name: 'org_rules_propose', arguments: { scope: 'project', text: '- Ask before publishing.', reason: 'Safe starting rules' } };
-      await sessionCall(item.owner, params, () => {
+      const reply = await sessionCall(item.owner, params, () => {
         // Manager turn preparation can initialize its file. Restore the precise first-proposal
         // precondition after provider startup, immediately before the real MCP request.
         rig.db.exec('DELETE FROM assistant_cards; DELETE FROM org_rules; UPDATE manager_chats SET rules_approved=NULL,rules_accepted=NULL,rules_proposed=NULL,rules_pending_hash=NULL');
@@ -55,6 +56,11 @@ try {
       const card = rig.db.prepare("SELECT id,payload_json FROM assistant_cards WHERE kind='rules_change' AND status='open'").get();
       assert.ok(card, 'real proposal created held card');
       const payload = JSON.parse(card.payload_json);
+      const heldReply = JSON.parse(reply.result.content[0].text);
+      assert.equal(heldReply.cardId, card.id);
+      assert.deepEqual(heldReply.appliedCounts, {added:0,removed:0});
+      assert.ok(heldReply.pending.added > 0 && heldReply.pending.lines > 0);
+      assert.equal(heldReply.added, undefined);
       const state = rig.db.prepare('SELECT rules_proposed FROM manager_chats').get();
       assert.ok(state.rules_proposed.includes('Ask before publishing.'), 'actual proposed line persisted');
       await rig.call('POST', '/api/org/rules/layer/decision', { kind: 'project', id: rig.project, hash: payload.rulesHash, action });
@@ -91,6 +97,7 @@ try {
     } catch (error) { results.push({ ...row, result: 'FAIL', detail: error.message }); }
     console.log(results.at(-1));
   }
+  results.push(...await standingInstructions(rig));
   writeFileSync(join(rig.out, 'entry-paths.json'), JSON.stringify({ manifest, results }, null, 2));
   process.exitCode = results.some(r => r.result === 'FAIL') ? 1 : 0;
 } finally { clearInterval(watchdog); try { rig?.db.close(); } finally { rig?.stop(); } }

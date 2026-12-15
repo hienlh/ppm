@@ -206,6 +206,7 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
         "answer":answer,"outbound":string("outbound")?,"provenance":provenance,"createdAt":row.get::<_,i64>("created_at")?,
         "updatedAt":row.get::<_,i64>("updated_at")?});
     let follow=follow.filter(is_round);
+    if result["payload"]["wakeStatus"] == "exhausted" { result["wakeStatus"] = json!("exhausted"); }
     let rounds=rounds_of(kept_rounds.as_ref(),follow.as_ref());
     if let Some(f)=follow{result["followUp"]=f;}
     if !rounds.is_empty(){result["followUps"]=Value::Array(rounds);}
