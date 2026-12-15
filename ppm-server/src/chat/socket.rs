@@ -5024,6 +5024,16 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             });
                             continue;
                         }
+                        Some("background_tool")=>{
+                            // ppm-rs only (ppm/152): the tab's "Run in background" on a running Bash call. The live CLI
+                            // moves that call (`backgroundTasks(toolUseId)`); only the asking tab hears whether it did.
+                            let Some(tool_use_id)=super::background_tool::tool_use_id(&v) else {continue};
+                            let controller=h.preview.lock().unwrap().claude_control.clone();
+                            let reply=super::background_tool::run(controller,&session,&tool_use_id).await;
+                            log_info!("chat", "session={session} background_tool toolUseId={tool_use_id} backgrounded={}",reply["backgrounded"]);
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
+                            continue;
+                        }
                         Some("suggestion_feedback")=>{
                             // What became of a next-message suggestion, for the back-off; nothing for the provider.
                             if let (Some(id),Some(action))=(v["id"].as_str(),v["action"].as_str()){server.suggestions.feedback(id,action);}

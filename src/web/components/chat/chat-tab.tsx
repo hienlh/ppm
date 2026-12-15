@@ -55,6 +55,7 @@ import { openSettings } from "@/components/settings/open-settings";
 import { isSessionMissingStop } from "../../../shared/turn-stop";
 import { SessionChangesContext, useSessionChangesValue } from "./session-changes-context";
 import { AiApprovedMarksContext } from "./ai-approved-marks-context";
+import { ShellBackgroundContext } from "./bash-block";
 import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";
@@ -660,6 +661,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     killBackgroundShell,
     liveTasks,
     stopBackgroundTask,
+    backgroundTool,
     worktree,
     worktreeWanted,
     setWorktreeWanted,
@@ -1745,7 +1747,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             <span>Starting conversation...</span>
           </div>
         </div>
-      ) : <AsyncQuestionContext.Provider value={{ messages: renderedMessages, queued: queuedMessages, onSend: isConnected ? (content) => sendMessage(content, { permissionMode, sendNow: true }) : undefined }}><SessionChangesContext.Provider value={sessionChangesValue}><AiApprovedMarksContext.Provider value={aiApprovedMarks}><MessageList
+      ) : <AsyncQuestionContext.Provider value={{ messages: renderedMessages, queued: queuedMessages, onSend: isConnected ? (content) => sendMessage(content, { permissionMode, sendNow: true }) : undefined }}><SessionChangesContext.Provider value={sessionChangesValue}><AiApprovedMarksContext.Provider value={aiApprovedMarks}><ShellBackgroundContext.Provider value={providerId === "claude" && isConnected ? backgroundTool : null}><MessageList
         messages={renderedMessages}
         onExpandCompact={expandCompact}
         isCompactExpanded={isCompactExpanded}
@@ -1779,7 +1781,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         onClearErrors={clearErrors}
         bashPartialOutput={bashPartialOutput}
         timeline={timeline}
-      /></AiApprovedMarksContext.Provider></SessionChangesContext.Provider></AsyncQuestionContext.Provider>}
+      /></ShellBackgroundContext.Provider></AiApprovedMarksContext.Provider></SessionChangesContext.Provider></AsyncQuestionContext.Provider>}
 
       {/* A manager chat's own reports still waiting on the user in the PPM Assistant */}
       {!assistant && <ManagerChatWaitingCards sessionId={sessionId} />}

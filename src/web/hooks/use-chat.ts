@@ -242,6 +242,8 @@ interface UseChatReturn {
   /** The CLI's background tasks right now (shells, agents, monitors, workflows), each stoppable. */
   liveTasks: LiveBackgroundTask[];
   stopBackgroundTask: (taskId: string) => void;
+  /** "Run in background" on a running Bash call (Claude): the live CLI moves it; a refusal shows a toast. */
+  backgroundTool: (toolUseId: string) => void;
   findBackgroundShellByOutput: (name: string) => BackgroundShell | undefined;
   sendMessage: (content: string, opts?: SendMessageOptions) => void;
   /** Messages sent while the AI worked, not yet read by it, in the order it will read them. */
@@ -1098,6 +1100,14 @@ export function useChat(
 
       case "background_tasks": {
         setLiveTasks(Array.isArray(ev.tasks) ? ev.tasks as LiveBackgroundTask[] : []);
+        break;
+      }
+
+      case "background_tool_result": {
+        // Only the tab that asked hears this; a move that worked shows as the call's own result.
+        if (ev.backgrounded === false) {
+          toast.error("Couldn't run the command in the background", { description: typeof ev.error === "string" ? ev.error : undefined });
+        }
         break;
       }
 
@@ -2160,6 +2170,11 @@ export function useChat(
     send(JSON.stringify({ type: "stop_background_task", taskId }));
   }, [send]);
 
+  const backgroundTool = useCallback((toolUseId: string) => {
+    if (!toolUseId) return;
+    send(JSON.stringify({ type: "background_tool", toolUseId }));
+  }, [send]);
+
   /** Resolve a `.output` basename (e.g. "b7z9yvujn.output" or "b7z9yvujn") to a tracked shell. */
   const findBackgroundShellByOutput = useCallback((name: string): BackgroundShell | undefined => {
     if (!name) return undefined;
@@ -2394,6 +2409,7 @@ export function useChat(
     killBackgroundShell,
     liveTasks,
     stopBackgroundTask,
+    backgroundTool,
     findBackgroundShellByOutput,
     sendMessage,
     queuedMessages,
