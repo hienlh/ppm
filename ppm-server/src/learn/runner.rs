@@ -114,7 +114,8 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
     let clean = |t: &str| crate::logs::redact::redact_log_text_keeping_chats(&s.vault.scrubber.scrub(t, Some(&ask.session)));
     let next = turn.next_message.as_deref().map(clean);
     // The lessons and rules quoted back are PPM's own text, but a person may have pasted anything into them.
-    let in_force: Vec<String> = in_force.iter().map(|l| clean(l)).collect();
+    let in_force_ids: Vec<String> = in_force.iter().map(|(id, _)| id.clone()).collect();
+    let in_force: Vec<String> = in_force.iter().map(|(_, l)| clean(l)).collect();
     let rule_lines: Vec<String> = rule_lines(rules.as_deref()).iter().map(|l| clean(l)).collect();
     let prompt = reflect::prompt(&ask.run, &clean(&turn.turn), next.as_deref(), &in_force, &rule_lines);
 
@@ -143,8 +144,8 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
 
     let (project, session, turn_id) = (ask.project.clone(), ask.session.clone(), ask.run["turnId"].as_str().unwrap_or("").to_owned());
     let verdict = api::db(s.clone(), move |db| {
-        let lesson = match reflect::parse(&text) {
-            reflect::Answer::Lesson(l) => l,
+        let (lesson, extra) = match reflect::parse(&text) {
+            reflect::Answer::Lesson(l, extra) => (l, extra),
             reflect::Answer::NoEntry => {
                 items::note_answer(db, &project, false)?;
                 return Ok(Verdict::NoEntry);
@@ -155,7 +156,19 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
                 return Ok(Verdict::NoEntry);
             }
         };
-        if items::seen_cue(db, &project, &lesson.cue)? {
+        // A fix names a lesson in force by its number in the list shown; it stands only for one still in force, not
+        // locked, and kept in the same place (a fix lands where the wrong lesson is, never beside it elsewhere).
+        let replaces = match extra.replaces.and_then(|n| in_force_ids.get(n - 1)) {
+            Some(old) => items::get(db, old)?
+                .filter(|o| o["status"] == "adopted" && o["locked"] != true && o["target"] == lesson.target.as_str())
+                .map(|_| old.clone()),
+            None => None,
+        };
+        let repeat = match &replaces {
+            Some(_) => items::seen_fix(db, &project, &lesson.cue, &lesson.lesson)?,
+            None => items::seen_cue(db, &project, &lesson.cue)?,
+        };
+        if repeat {
             items::note_answer(db, &project, false)?;
             return Ok(Verdict::Duplicate);
         }
@@ -179,6 +192,9 @@ async fn review_in(s: &Server, provider: Arc<dyn Provider>, ask: &Ask) -> Result
                 now,
             },
         )?;
+        if let Some(old) = &replaces {
+            items::set_replaces(db, &id, old)?;
+        }
         Ok(Verdict::Lesson(items::get(db, &id)?.unwrap_or(Value::Null)))
     })
     .await
@@ -356,6 +372,26 @@ lesson: Take the 12G lock before any cargo build.\nevidence: turn t1: OOM kill (
         assert_eq!(item["status"], "blocked");
         assert_eq!(item["lint"][0]["code"], "override");
         assert_eq!(spend(tmp.path()).1, 3, "every call is counted, a failed one too");
+    }
+
+    /// A fix names the lesson it corrects by its number in `<in_force>`; it keeps the cue, so it is no repeat.
+    #[tokio::test]
+    async fn a_fix_is_proposed_in_place_of_the_lesson_it_corrects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = seed(tmp.path());
+        let p = Scripted::new(vec![Ok(LESSON.into())]);
+        let Verdict::Lesson(first) = review(&s, p, ask(true)).await else { panic!() };
+        let db = crate::storage::open(tmp.path()).unwrap();
+        items::transition(&db, first["id"].as_str().unwrap(), &["proposed"], "adopted", 5, &[]).unwrap();
+        let fix = LESSON.replace("Take the 12G lock before any cargo build.", "Take the 12G lock (scripts/locked-cargo.sh) before any cargo command.")
+            .replace("target: memory", "target: memory\nreplaces: L1");
+        let p = Scripted::new(vec![Ok(fix.clone())]);
+        let Verdict::Lesson(item) = review(&s, p.clone(), ask(true)).await else { panic!() };
+        assert!(p.prompts.lock().unwrap()[0].prompt.contains("L1: running cargo while other chats build → Take the 12G lock"));
+        assert_eq!(item["replaces"], first["id"]);
+        assert_eq!(item["replacesLesson"], "Take the 12G lock before any cargo build.");
+        // The same fix again is a repeat.
+        assert_eq!(review(&s, Scripted::new(vec![Ok(fix)]), ask(true)).await, Verdict::Duplicate);
     }
 
     #[test]

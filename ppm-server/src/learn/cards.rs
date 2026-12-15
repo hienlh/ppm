@@ -27,9 +27,14 @@ pub(crate) fn body(item: &Value) -> String {
     let mut lines = vec![
         format!("When: {}", item["cue"].as_str().unwrap_or("")),
         format!("Lesson: {}", item["lesson"].as_str().unwrap_or("")),
+    ];
+    if let Some(old) = item["replacesLesson"].as_str() {
+        lines.push(format!("Replaces: {old}"));
+    }
+    lines.extend([
         format!("Evidence: {}", item["evidence"].as_str().unwrap_or("")),
         format!("Confidence: {}", item["confidence"].as_str().unwrap_or("")),
-    ];
+    ]);
     if item["status"] == "blocked" {
         let reasons: Vec<&str> = item["lint"].as_array().into_iter().flatten().filter_map(|h| h["reason"].as_str()).collect();
         lines.push(format!("Blocked: {}", reasons.join("; ")));
@@ -50,9 +55,13 @@ pub(crate) async fn raise(s: &Server, item: &Value) {
         let (project, session) = (item["project"].as_str().unwrap_or(""), item["sourceSession"].as_str().unwrap_or(""));
         let project_key = api::project_path(db, project).ok();
         let mut target = item["target"].as_str().unwrap_or("memory");
-        let targets = targets_for(db, session);
+        let mut targets = targets_for(db, session);
         if !targets.contains(&target) {
             target = "memory";
+        }
+        // A fix is kept where the lesson it corrects is, and nowhere else.
+        if item["replaces"].is_string() {
+            targets.retain(|t| *t == target);
         }
         let blocked = item["status"] == "blocked";
         let payload = json!({
@@ -62,6 +71,7 @@ pub(crate) async fn raise(s: &Server, item: &Value) {
                 "cue": item["cue"], "lesson": item["lesson"], "evidence": item["evidence"],
                 "confidence": item["confidence"], "target": target, "targets": targets,
                 "status": item["status"], "lint": item["lint"],
+                "replaces": item["replaces"], "replacesLesson": item["replacesLesson"],
             },
         });
         let title = if blocked { "PPM learned something — blocked" } else { "PPM learned something" };

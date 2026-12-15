@@ -91,9 +91,23 @@ pub(crate) async fn save_replacing(
         if let Some(hit) = lint::lint(&lesson, &hosts).into_iter().next() {
             return Err(api::bad(format!("Not saved: {}", hit.reason)));
         }
+        // A fix (phase D) goes where the lesson it corrects is, and takes its place: it never needs room.
+        let fix = match it["replaces"].as_str().map(|r| items::get(db, r)).transpose()?.flatten() {
+            Some(o) if o["status"] == "adopted" => {
+                if o["target"] != target.as_str() {
+                    return Err(api::bad("A fix is kept where the lesson it corrects is"));
+                }
+                if o["locked"] == true {
+                    return Err(refuse(StatusCode::CONFLICT, "The lesson this corrects is locked. Unlock it first."));
+                }
+                Some((o["id"].as_str().unwrap_or("").to_owned(), o["lesson"].as_str().unwrap_or("").to_owned()))
+            }
+            // Gone meanwhile: the fix is a new lesson like any other.
+            _ => None,
+        };
         let scope_id = if target == reflect::Target::AgentRules { session.to_owned() } else { it["project"].as_str().unwrap_or("").to_owned() };
         let (cap, what) = if target == reflect::Target::Memory { (items::CAP_MEMORIES, "memories") } else { (items::CAP_RULE_LINES, "rule lines") };
-        let full = items::adopted_count(db, it["project"].as_str().unwrap_or(""), target, &scope_id)? >= cap;
+        let full = fix.is_none() && items::adopted_count(db, it["project"].as_str().unwrap_or(""), target, &scope_id)? >= cap;
         let old = match (full, retire_id) {
             (false, _) => None,
             (true, None) => {
@@ -120,10 +134,10 @@ pub(crate) async fn save_replacing(
         if !claim(db, &id_owned, now_ms())? {
             return Err(refuse(StatusCode::CONFLICT, "This lesson was already decided"));
         }
-        Ok((it, lesson, place, old))
+        Ok((it, lesson, place, old, fix))
     })
     .await?;
-    let (it, lesson, (rules_kind, place), old) = prepared;
+    let (it, lesson, (rules_kind, place), old, fix) = prepared;
     if let (Some(old), Some(_)) = (&old, rules_kind) {
         if let Err(e) = retire_consolidated(s, old, channel).await {
             let id2 = id.to_owned();
@@ -131,7 +145,7 @@ pub(crate) async fn save_replacing(
             return Err(e);
         }
     }
-    let written = write_saved(s, id, &lesson, target, rules_kind, &place).await;
+    let written = write_saved(s, id, &lesson, target, rules_kind, &place, fix.as_ref().map(|f| f.1.as_str())).await;
     if written.is_err() {
         let id2 = id.to_owned();
         let _ = api::db(s.clone(), move |db| Ok(release(db, &id2)?)).await;
@@ -140,6 +154,14 @@ pub(crate) async fn save_replacing(
     if let (Some(old), None) = (&old, rules_kind) {
         if let Err(e) = retire_consolidated(s, old, channel).await {
             log_warn!("learn", "lesson {id} saved, but {old} was not retired: {}", e.1);
+        }
+    }
+    // A memory fix: the corrected memory is written, then the wrong one archived. A rules fix swaps the lines in its
+    // held change and the old lesson is retired when that change is approved (`reconcile`).
+    if let (Some((fixed, _)), None) = (&fix, rules_kind) {
+        match retire(s, fixed, "replaced").await {
+            Ok(_) => super::effects::close_retire_cards(s, fixed, "Replaced by a fix", channel).await,
+            Err(e) => log_warn!("learn", "lesson {id} saved, but the lesson it fixes ({fixed}) was not retired: {}", e.1),
         }
     }
     let card = it["cardId"].as_str().map(str::to_owned);
@@ -177,6 +199,7 @@ fn release(db: &Connection, id: &str) -> rusqlite::Result<()> {
 /// The write a Save makes, after its claim: the memory, or the held rules line. Answers the card's note.
 async fn write_saved(
     s: &Server, id: &str, lesson: &reflect::Lesson, target: reflect::Target, rules_kind: Option<&'static str>, place: &str,
+    replacing: Option<&str>,
 ) -> Result<&'static str, api::Failure> {
     let (id, place) = (id.to_owned(), place.to_owned());
     let note = match rules_kind {
@@ -213,7 +236,7 @@ async fn write_saved(
             "Saved to memory"
         }
         Some(kind) => {
-            let hash = learned::hold_line(s, kind, &place, &lesson.lesson).await.map_err(|m| refuse(StatusCode::CONFLICT, m))?;
+            let hash = learned::hold_line_replacing(s, kind, &place, &lesson.lesson, replacing).await.map_err(|m| refuse(StatusCode::CONFLICT, m))?;
             let (text, id2, t) = (lesson.lesson.clone(), id.clone(), target.as_str());
             api::db(s.clone(), move |db| {
                 items::transition(db, &id2, &["proposed"], "proposed", now_ms(), &[
@@ -405,6 +428,14 @@ pub(crate) fn reconcile(db: &Connection) -> Result<Vec<String>, api::Failure> {
         };
         if items::transition(db, &id, &["proposed"], to, now_ms(), &extra)? {
             items::note_answer(db, &project, to == "adopted")?;
+            // An approved fix took the old line's place: the lesson it corrected is no longer in force.
+            if to == "adopted" {
+                db.execute(
+                    "UPDATE learn_items SET status='retired', retired_at=?2, retire_reason='replaced'
+                     WHERE id=(SELECT replaces_item FROM learn_items WHERE id=?1) AND status='adopted'",
+                    rusqlite::params![id, now_ms()],
+                )?;
+            }
             if !changed.contains(&project) {
                 changed.push(project);
             }
@@ -568,6 +599,41 @@ mod tests {
         assert_eq!(items::adopted_count(&db, "alpha", reflect::Target::Memory, "alpha").unwrap(), items::CAP_MEMORIES);
         // A lesson removed to make room comes back through Restore, like any other.
         assert_eq!(restore(&s, &olds[5]).await.unwrap()["status"], "proposed");
+    }
+
+    /// Fix in place (phase D): a memory fix archives the memory it corrects once written; a rules fix swaps the line
+    /// in its held change, and the old lesson leaves force only when that change is approved.
+    #[tokio::test]
+    async fn a_fix_takes_the_place_of_the_lesson_it_corrects() {
+        let (_tmp, s, db, project) = seed();
+        let old = proposed(&db, reflect::Target::Memory);
+        save(&s, &old, "memory", None, "ppm").await.unwrap();
+        let fix = proposed(&db, reflect::Target::Memory);
+        items::set_replaces(&db, &fix, &old).unwrap();
+        assert_eq!(save(&s, &fix, "project_rules", None, "ppm").await.unwrap_err().0, StatusCode::BAD_REQUEST, "kept where the old one is");
+        items::set_locked(&db, &old, true).unwrap();
+        assert_eq!(save(&s, &fix, "memory", None, "ppm").await.unwrap_err().0, StatusCode::CONFLICT, "a locked lesson is never replaced");
+        items::set_locked(&db, &old, false).unwrap();
+        assert_eq!(save(&s, &fix, "memory", Some("Take the 12G lock first.".into()), "ppm").await.unwrap()["status"], "adopted");
+        let gone = items::get(&db, &old).unwrap().unwrap();
+        assert_eq!((gone["status"].as_str(), gone["retireReason"].as_str()), (Some("retired"), Some("replaced")));
+
+        crate::basic::settings_store::put(&db, "agent_org", &json!({"enabled": true})).unwrap();
+        let key = project.to_string_lossy().to_string();
+        db.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,updated_at) VALUES('project',?1,'- Be brief\n- Take the lock first.\n','- Be brief\n- Take the lock first.\n',1)", [&key]).unwrap();
+        let line = proposed(&db, reflect::Target::ProjectRules);
+        items::transition(&db, &line, &["proposed"], "adopted", 2, &[("target", json!("project_rules"))]).unwrap();
+        let rules_fix = proposed(&db, reflect::Target::ProjectRules);
+        items::set_replaces(&db, &rules_fix, &line).unwrap();
+        save(&s, &rules_fix, "project_rules", Some("Take the 12G lock first.".into()), "ppm").await.unwrap();
+        let held: String = db.query_row("SELECT proposed FROM org_rules WHERE scope_kind='project'", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, "- Be brief\n- Take the 12G lock first.\n");
+        assert_eq!(items::get(&db, &line).unwrap().unwrap()["status"], "adopted", "in force until the card is approved");
+        db.execute("UPDATE org_rules SET approved=proposed, accepted=proposed, proposed=NULL, pending_hash=NULL WHERE scope_kind='project'", []).unwrap();
+        reconcile(&db).unwrap();
+        assert_eq!(items::get(&db, &rules_fix).unwrap().unwrap()["status"], "adopted");
+        let replaced = items::get(&db, &line).unwrap().unwrap();
+        assert_eq!((replaced["status"].as_str(), replaced["retireReason"].as_str()), (Some("retired"), Some("replaced")));
     }
 
     fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

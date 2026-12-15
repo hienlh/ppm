@@ -37,6 +37,9 @@ export interface LearnItem {
   retiredAt: number | null;
   retireReason: string | null;
   costUsd: number | null;
+  /** A fix (phase D): the lesson in force it corrects, and that lesson's text. Saved, it takes that one's place. */
+  replaces?: string | null;
+  replacesLesson?: string | null;
   /** The newest measured effect (phase C), absent before the first daily run. */
   effect?: LearnEffect;
 }
@@ -88,6 +91,9 @@ export interface LessonCardData {
   targets: LessonTarget[];
   status: "proposed" | "blocked";
   lint: LintHit[] | null;
+  /** A fix: the lesson in force it corrects (phase D). */
+  replaces?: string | null;
+  replacesLesson?: string | null;
 }
 
 export interface LearnItemsView {
