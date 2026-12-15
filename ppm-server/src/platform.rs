@@ -42,6 +42,7 @@ pub(crate) fn curl_command() -> tokio::process::Command {
 ///
 /// The counterpart to [`curl_command`] for the helpers the supervisor shells out to directly.
 /// Off Windows the command is left alone.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn hide_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {
