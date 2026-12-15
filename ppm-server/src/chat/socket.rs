@@ -5991,6 +5991,13 @@ impl Turn {
         self.emit(json!({"type":"turn_stop","stop":stop}));
         Ok(())
     }
+    async fn clear_provider_stop(&self) -> io::Result<()> {
+        let id = self.id.clone();
+        api::db(self.server.clone(),move |db| { db.execute("DELETE FROM chat_turn_stops WHERE id=?",[id])?; Ok(()) }).await.map_err(|e|io::Error::other(e.1))?;
+        self.state.lock().unwrap()["turnStop"] = Value::Null;
+        self.emit(json!({"type":"turn_stop","stop":null}));
+        Ok(())
+    }
     /// `queued`: taken in while a turn runs, so it waits in the queue; otherwise it opens the turn now. Said on
     /// `message_accepted` for an internal message only (TS runs those outside the socket), for its reader.
     async fn accept(&self, msg:&Value, queued: bool) -> io::Result<bool> {
@@ -8677,13 +8684,19 @@ impl Turn {
         // `turn_error` is the error standing as the turn's last word (output after it clears it): the turn's stop at
         // `turn/completed`, as the reference's turn-stop reader reads an error row with no output after it before `done`.
         let mut turn_error=None::<String>;
+        let mut visible_work = false;
         loop {
             if let Some((p,from_start))=refusal.take(){
                 if let Some((id,_))=account.clone() {
-                    let refused=crate::accounts::retry::codex_rejection(&self.server,&id,&p).await.map_err(|e|io::Error::other(e.1))?;
+                    let depleted = crate::accounts::codex_credit_hold::observe(&self.server,&id,&canonical,&p).await.map_err(|e|io::Error::other(e.1))?;
+                    let refused = if depleted {
+                        let lookup = id.clone();
+                        let record = api::db(self.server.clone(),move |db| Ok(crate::accounts::store::account(db,"codex",&lookup)?.unwrap_or_default())).await.map_err(|e|io::Error::other(e.1))?;
+                        Some(crate::accounts::codex_credit_hold::message(&record))
+                    } else { crate::accounts::retry::codex_rejection(&self.server,&id,&p).await.map_err(|e|io::Error::other(e.1))? };
                     // The refused account is replaced: a new app-server on another account resumes
                     // the thread and is sent the same turn. The old one's remaining events are dropped.
-                    if let Some(reason)=crate::accounts::retry::codex_refusal(&p) {
+                    if let Some(reason)=crate::accounts::retry::codex_refusal(&p).filter(|_| !visible_work) {
                         if let Some((next,dir,event))=crate::accounts::retry::codex_switch(self.server.clone(),canonical.clone(),id.clone(),reason).await.map_err(|e|io::Error::other(e.1))? {
                             self.emit(event);
                             let (server,path,cwd,thread)=(self.server.clone(),std::path::PathBuf::from(&dir),self.cwd.clone(),canonical.clone());
@@ -9179,6 +9192,12 @@ impl Turn {
                     }
 
                     match method{
+                        "account/rateLimits/updated"=>{
+                            if let Some((id,_))=&account {
+                                crate::accounts::codex_usage_cache::observe(&self.server,id,p).await;
+                                crate::accounts::codex_credit_hold::observe(&self.server,id,&canonical,p).await.map_err(|e|io::Error::other(e.1))?;
+                            }
+                        }
                         "thread/tokenUsage/updated"=>{usage=super::codex_usage::turn(p,msg["model"].as_str().or(response["model"].as_str()).unwrap_or(""));}
                         "thread/compacted"=>{self.emit(json!({"type":"system","subtype":"compact_done"}));}
                         "item/started"|"item/completed"=>if let Some(mut ev)=super::codex_events::item_event(method,&p["item"]){
@@ -9186,6 +9205,7 @@ impl Turn {
                                 ev["autoApproved"] = json!("readonly");
                             }
                             if ev["type"]=="tool_use" {
+                                visible_work = true;
                                 turn_tool_uses.called(ev["tool"].as_str().unwrap_or(""), ev["toolUseId"].as_str().unwrap_or(""));
                                 turn_error=None;
                             }
@@ -9197,11 +9217,16 @@ impl Turn {
                             }
                             self.emit(ev);
                         },
-                        "item/agentMessage/delta"=>{turn_error=None;self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
+                        "item/agentMessage/delta"=>{visible_work=true;turn_error=None;self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
                         "item/reasoning/textDelta"|"item/reasoning/summaryTextDelta"|"item/reasoning/summaryPartAdded"=>{
                             if let Some(ev)=super::codex_events::reasoning_event(method,p){self.emit_thinking(ev,true);}
                         }
                         "turn/completed"=>{
+                            // Some app-server versions report depletion only on the terminal event.
+                            if account.is_some() && crate::accounts::codex_credit_hold::depletion(&p["turn"]).is_some() {
+                                refusal=Some((p["turn"].clone(),false));
+                                continue;
+                            }
                             // A failed turn's own error is shown, picked and redacted as a notification's is, unless it repeats the
                             // error still standing as the turn's last word (deviation: the reference never reads `turn.error`).
                             if p["turn"]["error"]["message"].is_string() {
@@ -9210,6 +9235,7 @@ impl Turn {
                             }
                             // `done` stays `success`, as the reference's mapper sends it: the error before it is what fails the turn.
                             if let Some(err)=turn_error.take(){self.record_provider_stop(&err,Some("success")).await?;}
+                            else if !stopped { self.clear_provider_stop().await?; self.last_error=None; }
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){
                                 let (thread,mut row,account_id)=(canonical.clone(),value.clone(),account.as_ref().map(|(id,_)|id.clone()));
@@ -15525,6 +15551,9 @@ mod internal_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_suggestion_tests.rs"]
 mod suggestion_tests;
+#[cfg(test)]
+#[path = "socket_credit_tests.rs"]
+mod credit_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_notify_done_tests.rs"]

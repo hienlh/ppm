@@ -208,6 +208,11 @@ pub(super) async fn patch(
     raw: Bytes,
 ) -> api::Reply {
     let b = body(&raw);
+    if b.get("clearCreditHold").is_some() {
+        if b["clearCreditHold"] != true { return Err(bad("clearCreditHold must be true")); }
+        s.account_codex.clear_refusal(&id);
+        return api::db(s, move |db| Ok(api::ok(super::codex_credit_hold::clear(db,&id,chrono::Utc::now().timestamp())?))).await;
+    }
     if let Some(patch) = b.get("usageCaps").cloned() {
         return api::db(s, move |db| {
             let mut a = store::account(db, "codex", &id)?
@@ -789,6 +794,7 @@ async fn cap_blocks(s: &Server, accounts: &[&Value]) -> Vec<Option<usage_caps::C
 }
 /// TS `dailyGuardError`: the refusal of a turn on a live chat whose account opted into pacing and is over its cap.
 pub(crate) async fn guard_refusal(s: &Server, a: &Value) -> Option<String> {
+    if super::codex_credit_hold::active(a,chrono::Utc::now().timestamp()) { return Some(super::codex_credit_hold::message(a)); }
     if a["dailyGuardEnabled"] == false {
         return None;
     }
@@ -829,6 +835,7 @@ pub(crate) async fn select_excluding(s: &Server, rotate_from: Option<&str>, excl
     let eligible: Vec<Value> = accounts
         .into_iter()
         .filter(|a| a["status"] == "active")
+        .filter(|a| !super::codex_credit_hold::active(a, chrono::Utc::now().timestamp()))
         .filter(|a| {
             let id = a["id"].as_str().unwrap_or("");
             if rotate_from.is_some_and(|from| from == id || s.account_codex.refusal(id).is_some()) {
@@ -886,6 +893,7 @@ pub(crate) async fn select_one_shot(s: &Server, exclude: &[String]) -> Result<Va
     let eligible: Vec<Value> = accounts
         .into_iter()
         .filter(|a| a["status"] == "active")
+        .filter(|a| !super::codex_credit_hold::active(a, chrono::Utc::now().timestamp()))
         .filter(|a| {
             let id = a["id"].as_str().unwrap_or("");
             s.account_codex.refusal(id).is_none() && !exclude.iter().any(|x| x == id)

@@ -52,6 +52,7 @@ fn codex_texts(p: &Value) -> (&str, String) {
 /// Why Codex refused the account behind a turn, when another account could take it:
 /// its login is gone, or its usage limit is reached.
 pub(crate) fn codex_refusal(p: &Value) -> Option<&'static str> {
+    if super::codex_credit_hold::depletion(p).is_some() { return Some("Codex depleted — checking approved fallback accounts"); }
     let (reason, details) = codex_texts(p);
     if CODEX_AUTH.is_match(&details) {
         Some("Account signed out — switching account")
@@ -362,7 +363,7 @@ pub(crate) async fn codex_switch(
     current: String,
     reason: &'static str,
 ) -> Result<Option<(String, String, Value)>, api::Failure> {
-    let picked = super::codex_accounts::select(&s, Some(&current)).await?;
+    let picked = super::codex_fallback::select(&s, &thread, &current).await?;
     let Some(id) = picked["id"].as_str().map(str::to_owned) else {
         return Ok(None);
     };

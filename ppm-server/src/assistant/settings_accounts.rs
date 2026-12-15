@@ -124,7 +124,7 @@ fn ai_pointer(db: &Connection, pointer: &str) -> Value {
     stored(db, "ai").and_then(|ai| ai.pointer(pointer).cloned()).filter(|v| v.as_str().is_some_and(|s| STRATEGIES.contains(&s))).unwrap_or(json!("round-robin"))
 }
 
-pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
+pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
     let mut out = vec![
         Base::direct("accounts.max_retry", CATEGORY, "Accounts → Claude → Max retries on another account (0 = none)", Spec::Int { min: 0, max: 20, unit: Some("retries") })
             .with(|db| crate::accounts::normalize_max_retry(stored(db, "account_max_retry")), |_, v| put("/api/accounts/settings", json!({"maxRetry": v}))),
@@ -137,6 +137,7 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
             .with(|db| ai_pointer(db, "/providers/antigravity/account_strategy"), |_, v| put("/api/antigravity-accounts/strategy", json!({"strategy": v})))
             .reason(CHARGED),
     ];
+    out.extend(super::settings_codex_credits::rows(db));
     for a in crate::accounts::store::all(db, "claude").unwrap_or_default() {
         let Some(id) = a["id"].as_str().map(str::to_owned) else { continue };
         let name = a["label"].as_str().filter(|l| !l.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| id.chars().take(8).collect());

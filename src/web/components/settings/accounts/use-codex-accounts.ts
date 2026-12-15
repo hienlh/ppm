@@ -1,6 +1,7 @@
 /** State and requests for the Codex accounts pane, including cancellable login flows. */
 
 import type { CapState, UsageCaps } from "../../../../shared/account-usage-caps";
+import type { CodexRateLimits, CodexCreditHold } from "../../../../shared/codex-credit-status";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, getAuthToken } from "@/lib/api-client";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
@@ -9,6 +10,7 @@ import type { CodexStrategy } from "./codex-rotation-dialog";
 
 export type Strategy = CodexStrategy;
 export interface CodexAccount {
+  creditHold?: CodexCreditHold;
   id: string; label: string; type: string; planType?: string | null; status?: "active" | "disabled"; dailyGuardEnabled?: boolean;
   /** The server saw this account's login refused (revoked or expired). Live, not stored. */
   signedOut?: boolean;
@@ -27,6 +29,7 @@ export const CODEX_SIGNED_OUT_HINT =
  * Claude card does.
  */
 export interface Usage {
+  codexRateLimits?: CodexRateLimits;
   fiveHour?: number;
   sevenDay?: number;
   session?: LimitBucket;

@@ -241,11 +241,12 @@ function AccountCard({ account: a, active, picking, onPick, onOpenResets }: {
         )}
         {!a.signedOut && (
           <span className="grid grid-cols-2 items-start gap-2.5">
-            <Meter label="5h" pct={a.fiveHourPct} resetsAt={a.fiveHourResetsAt} dim={blocked} />
+            {a.creditLines?.length && a.fiveHourPct == null ? <span className="text-[11px] text-text-3">5h: not reported</span> : <Meter label="5h" pct={a.fiveHourPct} resetsAt={a.fiveHourResetsAt} dim={blocked} />}
             <Meter label="Week" pct={a.weekPct} resetsAt={a.weekResetsAt} dim={blocked} />
           </span>
         )}
       </button>
+      {a.creditLines?.map((line,i)=><span key={i} className="px-2.5 pb-1 text-[10px] text-text-2 tabular-nums">{line}</span>)}
       {a.resets && <ResetsLine resets={a.resets} onOpen={onOpenResets} />}
     </div>
   );

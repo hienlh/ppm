@@ -15,6 +15,7 @@
  */
 
 import { AccountUsageBar } from "./account-bucket-row";
+import { codexCreditLines } from "../../../../shared/codex-credit-status";
 import { formatResetTime } from "./account-usage-format";
 import type { Usage } from "./use-codex-accounts";
 import { capOf, type UsageCaps } from "../../../../shared/account-usage-caps";
@@ -33,6 +34,8 @@ export function CodexUsageRows({ usage, caps }: { usage: Usage; caps?: UsageCaps
       {(unread || usage.weekly != null) && (
         <AccountUsageBar label="Weekly" pct={toPct(usage.sevenDay)} reset={formatResetTime(usage.weekly)} resetsAt={usage.weekly?.resetsAt} cap={capOf(caps, "weekly")} />
       )}
+      {usage.codexRateLimits && usage.session == null && <p className="text-[10px] text-text-subtle">5h: not reported</p>}
+      {codexCreditLines(usage.codexRateLimits).map((line,i) => <p key={i} className="text-[10px] text-text-secondary tabular-nums">{line}</p>)}
     </div>
   );
 }

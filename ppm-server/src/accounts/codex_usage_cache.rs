@@ -223,6 +223,7 @@ fn to_usage(row: &Row) -> Value {
         }
     }
     let extra = row.extra_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).unwrap_or(Value::Null);
+    if extra["codexRateLimits"].is_object() { out["codexRateLimits"] = extra["codexRateLimits"].clone(); }
     if extra["resetCredits"].is_object() {
         out["resetCredits"] = extra["resetCredits"].clone();
     }
@@ -237,6 +238,7 @@ fn to_usage(row: &Row) -> Value {
 /// TS `serializeUsageExtra`, for what a Codex reading carries.
 fn extra_of(usage: &Value) -> Option<String> {
     let mut extra = serde_json::Map::new();
+    if usage["codexRateLimits"].is_object() { extra.insert("codexRateLimits".into(), usage["codexRateLimits"].clone()); }
     if usage["resetCredits"].is_object() {
         extra.insert("resetCredits".into(), usage["resetCredits"].clone());
     }
@@ -257,7 +259,7 @@ fn signature(extra: Option<&str>) -> String {
     };
     let (id, label) = (e["activeAccountId"].as_str().unwrap_or(""), e["activeAccountLabel"].as_str().unwrap_or(""));
     let account = if id.is_empty() && label.is_empty() { String::new() } else { format!("|{id}:{label}") };
-    format!("|{credits}{account}")
+    format!("|{credits}{account}|{}", e["codexRateLimits"])
 }
 
 /// TS `hasChanged`.
@@ -274,7 +276,7 @@ fn changed(usage: &Value, last: &Row, extra: Option<&str>) -> bool {
 /// TS `writeStoredUsage`: a row only when something moved, else the account's newest row is touched; a reading with
 /// no bucket is not stored.
 fn write_stored_db(db: &Connection, id: &str, usage: &Value) -> rusqlite::Result<()> {
-    let any = ["session", "weekly", "weeklyOpus", "weeklySonnet", "resetCredits"].iter().any(|k| !usage[*k].is_null())
+    let any = ["session", "weekly", "weeklyOpus", "weeklySonnet", "resetCredits", "codexRateLimits"].iter().any(|k| !usage[*k].is_null())
         || usage["weeklyScoped"].as_array().is_some_and(|a| !a.is_empty());
     if !any {
         return Ok(());
@@ -322,9 +324,52 @@ async fn read_stored(s: &Server, id: &str) -> Option<Value> {
     api::db(s.clone(), move |db| Ok(latest(db, &owned)?.map(|r| to_usage(&r)))).await.ok().flatten()
 }
 
+pub(crate) fn stored(db: &Connection, id: &str) -> rusqlite::Result<Value> {
+    Ok(latest(db, id)?.map(|row| to_usage(&row)).unwrap_or_else(|| json!({})))
+}
+
+/// A rolling notification is sparse and bucket scoped. Keep other buckets, never infer recovery from nulls.
+pub(crate) async fn observe(s: &Server, id: &str, params: &Value) {
+    let prior = s.account_codex.usage.fresh(id).or(read_stored(s,id).await).unwrap_or_else(||json!({}));
+    let mut raw = prior["codexRateLimits"].clone();
+    if !raw.is_object() { raw = json!({}); }
+    let next = crate::chat::codex_usage::quota(params);
+    let snap = &next["codexRateLimits"]["rateLimits"];
+    if let Some(bucket) = snap["limitId"].as_str() {
+        if !raw["rateLimitsByLimitId"].is_object() { raw["rateLimitsByLimitId"] = json!({}); }
+        if raw["rateLimits"]["limitId"].as_str() == Some(bucket) {
+            if let Some(fields) = snap.as_object() { for (key,value) in fields { if !value.is_null() { raw["rateLimits"][key] = value.clone(); } } }
+        }
+        raw["rateLimitsByLimitId"][bucket] = snap.clone();
+    }
+    if raw["rateLimits"].is_null() { raw["rateLimits"] = snap.clone(); }
+    let mut usage = crate::chat::codex_usage::quota(&raw);
+    usage["activeAccountId"] = json!(id);
+    s.account_codex.usage.set(id, usage.clone());
+    let owned = id.to_owned();
+    let _ = api::db(s.clone(), move |db| Ok(write_stored_db(db, &owned, &usage)?)).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn credit_only_and_multi_bucket_readings_survive_storage_without_becoming_five_hour_limits() {
+        let temp=tempfile::tempdir().unwrap();let s=crate::test_server(temp.path().to_path_buf());let db=s._db_anchor.lock().unwrap();
+        let fixtures:Value=serde_json::from_str(include_str!("codex_credit_fixtures.json")).unwrap();
+        let mut raw=fixtures["success"].clone();
+        raw["rateLimitsByLimitId"]=json!({"premium":fixtures["depletion"]["rateLimits"]});
+        raw["rateLimitsByLimitId"]["premium"]["individualLimit"]=json!({"unit":"credit","limit":"100","used":"25.5","remainingPercent":74,"resetsAt":1797930786i64});
+        raw["ordinaryUsageAllowed"]=Value::Null;
+        let q=crate::chat::codex_usage::quota(&raw);
+        write_stored_db(&db,"fixture-account",&q).unwrap();
+        assert_eq!(stored(&db,"fixture-account").unwrap()["codexRateLimits"],raw);
+        let q=crate::chat::codex_usage::quota(&fixtures["depletion"]);
+        write_stored_db(&db,"fixture-account",&q).unwrap();
+        let restored=stored(&db,"fixture-account").unwrap();
+        assert_eq!(restored["codexRateLimits"]["rateLimits"]["rateLimitReachedType"],"workspace_member_credits_depleted");
+        assert!(restored.get("fiveHour").is_none());
+    }
 
     fn server(dir: &std::path::Path) -> Server {
         let s = crate::test_server(dir);

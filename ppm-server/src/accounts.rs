@@ -14,6 +14,8 @@ pub(crate) mod claude_fable;
 pub(crate) use claude_usage::{fetch_for_token as claude_usage_for_token, latest as claude_usage_latest, legacy_access_token as claude_legacy_access_token, sample as claude_usage_sample};
 pub(crate) mod codex_accounts;
 pub(crate) mod codex_usage_cache;
+pub(crate) mod codex_credit_hold;
+pub(crate) mod codex_fallback;
 mod codex_daily_guard;
 pub(crate) mod usage_caps;
 pub(crate) mod oauth;
@@ -239,6 +241,7 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .nest("/api/accounts", claude)
         .nest("/api/codex-accounts", codex)
+        .route("/api/codex-fallback", axum::routing::put(codex_fallback::set_route))
 }
 
 /// A CLI login is selected by its configuration directory. The host passes
@@ -396,6 +399,7 @@ pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Optio
     })
     .await?;
     Ok(match account {
+        Some(account) if codex_credit_hold::active(&account,chrono::Utc::now().timestamp()) => None,
         Some(account) => codex_accounts::guard_refusal(&s, &account).await,
         None => None,
     })
@@ -450,6 +454,23 @@ pub(crate) async fn session_login_for(
     }).await?;
     if !managed {
         return Ok(None);
+    }
+    // A durable depletion hold never silently releases the session pin into global rotation.
+    // Healthy pins and unconfigured projects retain their existing normal-account behavior.
+    if provider == "codex" { // provider-lint: allow(managed Codex depletion holds)
+        if let Some(current) = bound.clone() {
+            let lookup = current.clone();
+            let held = api::db(s.clone(), move |db| Ok(store::account(db,"codex",&lookup)?.filter(|a| codex_credit_hold::active(a,chrono::Utc::now().timestamp())))).await?;
+            if let Some(held) = held {
+                let picked = codex_fallback::select(&s,&session,&current).await?;
+                let Some(id) = picked["id"].as_str().map(str::to_owned) else { return Err(api::bad(codex_credit_hold::message(&held))); };
+                return api::db(s, move |db| {
+                    let account=store::account(db,"codex",&id)?.ok_or_else(||api::bad("Account no longer available"))?;
+                    let home=account["home"].as_str().ok_or_else(||api::bad("Account login is unavailable"))?.to_owned();
+                    bind(db,&session,"codex",&id)?; Ok(Some((id,home)))
+                }).await;
+            }
+        }
     }
     if provider=="codex"{ // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         if bound.as_ref().is_some_and(|id|s.account_codex.refusal(id).is_some()){bound=None;}
@@ -729,6 +750,9 @@ pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> 
         let named = rows.iter().find(|a| a["id"] == explicit.as_str());
         if named.is_none_or(|a| a["status"] == "disabled") {
             return Err(PickRefusal::new("BAD_REQUEST", "accountId does not name an active Codex account"));
+        }
+        if let Some(a)=named.filter(|a|codex_credit_hold::active(a,chrono::Utc::now().timestamp())) {
+            return Err(PickRefusal::new("NO_ACCOUNT",codex_credit_hold::message(a)));
         }
     }
     if rows.is_empty() {

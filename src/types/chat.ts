@@ -372,6 +372,7 @@ export interface UsageInfo {
   weeklyScoped?: ScopedLimitBucket[];
   /** Codex's free rate-limit resets still available to this account. */
   resetCredits?: ResetCredits;
+  codexRateLimits?: import("../shared/codex-credit-status").CodexRateLimits;
   /** Claude's free limit resets ("Reset for free" on claude.ai) held by this account. */
   limitResets?: ClaudeLimitResets;
   activeAccountId?: string;

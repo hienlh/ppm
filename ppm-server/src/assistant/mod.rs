@@ -53,6 +53,7 @@ pub(crate) mod settings_voice;
 pub(crate) mod settings_voice_gpu;
 pub(crate) mod settings_ai_more;
 pub(crate) mod settings_accounts;
+mod settings_codex_credits;
 pub(crate) mod settings_assistant_more;
 pub(crate) mod settings_misc;
 pub(crate) mod settings_actions;
