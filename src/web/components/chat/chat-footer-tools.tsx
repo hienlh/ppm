@@ -79,6 +79,8 @@ export interface ChatFooterToolsProps {
   pickedAccountId?: string | null;
   /** Route this chat onto another account. */
   onSelectAccount?: (accountId: string, label: string | null) => Promise<string | null>;
+  /** Bumped by the usage-limit banner's View usage: opens the usage menu as the ring does. */
+  openUsageSignal?: number;
   onSelectSession?: (session: SessionInfo) => void;
   /** Inside a design tab: History lists only that design's sessions. */
   historyFilter?: string;
@@ -100,7 +102,7 @@ export interface ChatFooterToolsProps {
 }
 
 export function ChatFooterTools({
-  tabId, projectName, usageInfo, usageLoading, lastFetchedAt, onRefreshUsage, sessionId, providerId, pickedAccountLabel, pickedAccountId, onSelectAccount,
+  tabId, projectName, usageInfo, usageLoading, lastFetchedAt, onRefreshUsage, sessionId, providerId, pickedAccountLabel, pickedAccountId, onSelectAccount, openUsageSignal,
   onSelectSession, historyFilter, isConnected, onReload, connectionTrouble, teamActivity, teamMessages, onTeamOpen, canBeAgent = true,
   contextPct, onCompact, model,
 }: ChatFooterToolsProps) {
@@ -140,6 +142,14 @@ export function ChatFooterTools({
   const hasAccounts = isClaude || isCodex;
   const providerName = isCodex ? "Codex" : "Claude";
   const switcher = useSwitchAccounts(isCodex ? "codex" : "claude", hasAccounts && panel === "more");
+
+  useEffect(() => {
+    if (!openUsageSignal) return;
+    setMoreFrom("ring");
+    setMoreView("main");
+    setReturned(false);
+    setPanel(isAntigravity ? "usage" : "more");
+  }, [openUsageSignal, isAntigravity]);
 
   const toggle = (next: Exclude<Panel, null>) => {
     setPanel((prev) => (prev === next ? null : next));

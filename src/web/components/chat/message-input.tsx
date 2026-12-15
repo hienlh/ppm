@@ -101,6 +101,8 @@ export interface ChatAttachment {
 interface MessageInputProps {
   /** Ctrl/⌘+Enter with nothing typed presses the next-step box's first reply; absent while no box shows. */
   onQuickReply?: () => void;
+  /** A notice across the top of the box, inside its border (the usage-limit banner). */
+  topBanner?: React.ReactNode;
   /** Rendered after the mode chip: the chat's workflow (Spec mode). */
   workflowSlot?: React.ReactNode;
   /** Rendered under the permission modes in the Modes menu; `close` shuts the menu. */
@@ -234,6 +236,7 @@ interface MessageInputProps {
 }
 
 export const MessageInput = memo(function MessageInput({
+  topBanner,
   workflowSlot,
   modeMenuFooter,
   tabId,
@@ -1237,6 +1240,7 @@ export const MessageInput = memo(function MessageInput({
           getVisibleTextarea()?.focus();
         }}
       >
+        {topBanner && <div className="overflow-hidden rounded-t-[17px]">{topBanner}</div>}
         {replyTo && <div className="px-2 md:px-4 pt-2">
           <ReplyCard reply={replyTo} preview onCancel={onCancelReply} />
         </div>}

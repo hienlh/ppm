@@ -56,6 +56,7 @@ import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";
 import { useEscapeStopsTurn } from "@/lib/chat-escape-stop";
+import { UsageLimitBanner } from "./usage-limit-banner";
 import { QueuedMessagesStack } from "./queued-messages-stack";
 import { SlashCommandPicker, type SlashItem } from "./slash-command-picker";
 import { FilePicker } from "./file-picker";
@@ -660,6 +661,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     clearTakenBack,
   } = useChat(sessionId, providerId, projectName, handleSessionMigrated, observeAttempt, replyTransportOptions);
   const chatRootRef = useRef<HTMLDivElement>(null);
+  const [openUsageSignal, setOpenUsageSignal] = useState(0);
   useEscapeStopsTurn(chatRootRef, isStreaming, cancelStreaming);
   sendPermissionModeRef.current = sendPermissionMode;
 
@@ -1785,6 +1787,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             pickedAccountLabel={servingAccount?.label ?? (claimMatchesProvider ? pickedAccountLabel : null)}
             pickedAccountId={servingAccount?.id ?? (claimMatchesProvider ? pickedAccountId ?? null : null)}
             onSelectAccount={!preparation.pending && !firstSendPending ? handleSelectAccount : undefined}
+            openUsageSignal={openUsageSignal}
             onSelectSession={handleSelectSession}
             historyFilter={historyFilter}
             isConnected={isConnected}
@@ -1862,6 +1865,16 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             keeps the box out of the layout unless a host's override hides it. */}
         <div className={composerOverride ? "hidden" : "contents"}>
           <MessageInput
+            topBanner={(
+              <UsageLimitBanner
+                usageInfo={usageInfo}
+                providerId={providerId}
+                model={shownModel}
+                pickedAccountId={servingAccount?.id ?? (claimMatchesProvider ? pickedAccountId ?? null : null)}
+                onViewUsage={() => setOpenUsageSignal((n) => n + 1)}
+                onSwitchAccount={!preparation.pending && !firstSendPending ? handleSelectAccount : undefined}
+              />
+            )}
             draftReady={!draftLoading}
             configurationPending={preparation.pending}
             tabId={tabId}
