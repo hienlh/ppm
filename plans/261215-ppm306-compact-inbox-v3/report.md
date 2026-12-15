@@ -20,18 +20,24 @@ Approved by the user on card 4958ad04, 15 December 2026 08:44 UK.
 - card_dismiss_reports/card_restore_reports: existing direct, reversible report-state tools.
 - Replies: existing user-word route and its validation; no new tool allowing the Assistant to author a user's reply. No new setting is required for these presentation changes.
 
-## Checks so far
+## Final checks
 
-- Full TypeScript noEmit: passed twice before the last small filter/context-panel edits; rerun pending.
-- Web build: passed after those edits.
-- Web unit suite: latest run pending (earlier 149 passed, one assertion expected explicit false instead of omitted force; corrected to assert not true).
-- Interim Windows scratch E2E: passed desktop 1440x900 and phone 390x844, dark/light. Filtering, shared decision UI, answer/advance, read/undo, verbatim report reply, bulk read/undo, empty and Miu launcher.
-- Interim E2E used prior ppm306-server.exe because the Mac is offline. It is not the final backend gate.
-- Preview artifacts: D:/ppm-wt/ppm306-v3-preview-2. Clean screenshots without unrelated scratch extension notices pending.
+- Final full TypeScript noEmit: passed, exit 0.
+- Full build:web (main/share Vite builds, Monaco staging and precompression): passed, exit 0.
+- Final web unit suite: 150 passed, 0 failed, 640 assertions after phone badge/icon sizing.
+- Mac full Rust suite: 3492 passed, 0 failed, 5 ignored. Provider lint: 28 passed.
+- Mac plain non-test cargo build -p ppm-server: passed, exit 0 (existing compiler/linker warnings).
+- Instruction golden regeneration reviewed: six tool-enabled variants gain 13 bytes for Questions; no-tool variants unchanged. Regenerated contract test passed.
+- Windows release cross-build passed. Binary SHA256: 6bbff309eb37df538293b6173f45bafdd1e153e8652320c1fe6f0f7acc1c33f3.
+- Final Windows scratch E2E passed on the new binary: desktop 1440x900 and phone 390x844, dark/light. Filtering, shared decision UI, answer/advance, read/undo, verbatim report reply, bulk read/undo, empty and Miu launcher.
+- Browser testing caught a container rule overriding phone icon height to 24px. Restricted that rule to desktop; full build:web and full browser suite passed after the fix (phone icons 22px, primary buttons 26px).
+- Final screenshots: D:/ppm-wt/ppm306-v3-final-e2e-2. Inspected phone dark inbox/Miu, phone light decision/report composer, and desktop light inbox; desktop dark inbox also reviewed in the first run.
 - Validation scripts/logs: D:/ppm-wt/ppm306-v3-validation. Windows jobs use heap <=4096 MB and a 2 GB free-commit stop guard under the user's exception through 15 December UK.
 
-## Remaining gates / blockers
+## Handoff
 
-Mac 100.84.122.101 offline, confirmed by manager. No Rust job started. Required before merge: exact-tip Mac full cargo test, provider_lint, plain cargo build -p ppm-server, own Windows cross-build, then final scratch Windows E2E/screenshots against that binary. UI instruction golden fixture needs reviewed regeneration for the added questions filter.
+Native and cross gates used checkpoint 7dd794073 plus the reviewed instruction fixture. Subsequent product change is only the two responsive CSS class strings verified by the rebuilt web assets and final browser suite. Own Mac targets were removed after verifying resolved paths and no own running jobs. Final scratch server PID 8208 and its test processes are gone. HIEN-PC heavy slot handed directly to ppm/315.
+
+Ready for manager review and merge. No unresolved questions. Due metadata uses waiting age because cards currently have no due timestamp field.
 
 No push, merge, install, live database access, OS input or live-screen capture.

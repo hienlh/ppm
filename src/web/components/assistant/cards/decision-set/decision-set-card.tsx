@@ -63,12 +63,12 @@ function Head({ card, onOpenChat, onDismiss, busy }: { card: AssistantCard; onOp
       <span className="flex-1" />
       <time className="shrink-0 text-[11px] tabular-nums text-text-subtle">{cardTime(card.createdAt)}</time>
       {onOpenChat && (
-        <button type="button" className={cn(SET_BUTTON.ghost, "@max-[26rem]/set:h-6 max-md:h-[22px]")} onClick={onOpenChat} disabled={!card.sessionId} title="Open manager chat">
+        <button type="button" className={cn(SET_BUTTON.ghost, "md:@max-[26rem]/set:h-6 max-md:h-[22px]")} onClick={onOpenChat} disabled={!card.sessionId} title="Open manager chat">
           <ExternalLink /><span className="@max-[26rem]/set:hidden">Open chat</span>
         </button>
       )}
       {onDismiss && (
-        <button type="button" className={cn(SET_BUTTON.ghost, "@max-[26rem]/set:h-6 max-md:h-[22px]")} onClick={onDismiss} disabled={busy} title="Dismiss this card">
+        <button type="button" className={cn(SET_BUTTON.ghost, "md:@max-[26rem]/set:h-6 max-md:h-[22px]")} onClick={onDismiss} disabled={busy} title="Dismiss this card">
           <X /><span className="@max-[26rem]/set:hidden">Dismiss</span>
         </button>
       )}
