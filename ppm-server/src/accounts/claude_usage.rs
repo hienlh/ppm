@@ -270,6 +270,12 @@ pub(crate) fn read_error(id: &str) -> Option<Value> {
     read_errors().get(id).cloned()
 }
 
+/// Fixed reason codes/messages only: never include credential or provider response bodies.
+pub(crate) fn record_skip(id: &str, reason: &str, message: &str) {
+    log_info!("usage", "account {id}: usage skipped ({reason})");
+    read_errors().insert(id.to_owned(), json!({"reason":reason,"message":message,"at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}));
+}
+
 pub(crate) async fn sample(s: Server, id: String) -> Result<Value, api::Failure> {
     sample_with_min_age(s, id, 0).await
 }
@@ -284,6 +290,14 @@ async fn sample_with_min_age(s: Server, id: String, min_age_ms: i64) -> Result<V
     }
 
     let (a, t) = access(s.clone(), id.clone()).await?;
+    if a["status"] == "disabled" {
+        record_skip(&id, "disabled", "Usage refresh skipped: account disabled");
+        return Ok(json!({}));
+    }
+    if a["reauthRequired"] == true {
+        record_skip(&id, "reauth", "Usage refresh skipped: sign in again");
+        return Ok(json!({}));
+    }
     if min_age_ms > 0 {
         let key=id.clone();
         let saved=api::db(s.clone(),move |db| latest(db,&key)).await?;
@@ -293,13 +307,24 @@ async fn sample_with_min_age(s: Server, id: String, min_age_ms: i64) -> Result<V
     }
     let token = t["accessToken"].as_str().unwrap_or_default();
     if !token.starts_with("sk-ant-oat") {
+        record_skip(&id, "no_oauth_access", "Usage refresh skipped: no OAuth access token");
         return Ok(json!({}));
     }
     #[cfg(test)]
     let base = TEST_BASE.try_with(Clone::clone).unwrap_or_else(|_| ANTHROPIC.into());
     #[cfg(not(test))]
     let base = ANTHROPIC;
-    let (usage, now) = match fetch_account_at(&base, token, &id).await {
+    let mut read = fetch_account_at(&base, token, &id).await;
+    if read.as_ref().is_err_and(|e| e.0 == StatusCode::UNAUTHORIZED) {
+        // Retry exactly once after refreshing; never recurse through the per-account lock.
+        if oauth::refresh(s.clone(), id.clone(), true).await.is_err() {
+            record_skip(&id, "refresh_failed", "Usage token refresh failed; sign in again");
+            return Err(api::Failure(StatusCode::UNAUTHORIZED, "Usage token refresh failed; sign in again".into()));
+        }
+        let (_, refreshed) = access(s.clone(), id.clone()).await?;
+        read = fetch_account_at(&base, refreshed["accessToken"].as_str().unwrap_or_default(), &id).await;
+    }
+    let (usage, now) = match read {
         Ok(read) => read,
         Err(e) => {
             let deadline = cooldowns().get(&id).copied();
@@ -380,6 +405,7 @@ async fn fetch_account_at(base: &str, token: &str, account_id: &str) -> Result<(
         return fetch_from_rate_limit_headers(base, token, account_id).await;
     }
     if r.status != 200 {
+        if r.status == 401 { return Err(api::Failure(StatusCode::UNAUTHORIZED, "Usage API returned 401".into())); }
         return Err(api::bad(format!("Usage API returned {}", r.status)));
     }
     let raw: Value = serde_json::from_slice(&r.body)?;

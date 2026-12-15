@@ -300,14 +300,19 @@ pub(crate) const ACCOUNTS_REFRESH_MIN_GAP: std::time::Duration = std::time::Dura
 /// TS `ACCOUNT_STAGGER_MS`: the gap between two accounts in one sweep.
 const ACCOUNT_STAGGER: std::time::Duration = std::time::Duration::from_secs(1);
 
+#[cfg(test)]
+#[path = "accounts/usage_recovery_tests.rs"]
+mod usage_recovery_tests;
+
 /// One pass over the Claude accounts, in series (TS `sweepSource` over `claudeUsageSource`).
 async fn sweep_claude_accounts(s:&Server){
     let Ok(rows)=api::db(s.clone(),|db|store::all(db,"claude")).await else{return};
     let mut asked=false;
     for row in rows{
         let Some(id)=row["id"].as_str()else{continue};
-        if row["reauthRequired"]==true{continue}
-        if row["expiresAt"].as_i64().is_some_and(|t|t<=chrono::Utc::now().timestamp()+60) && oauth::refresh(s.clone(),id.into(),false).await.is_err(){continue}
+        if row["status"]=="disabled"{claude_usage::record_skip(id,"disabled","Usage refresh skipped: account disabled");continue}
+        if row["reauthRequired"]==true{claude_usage::record_skip(id,"reauth","Usage refresh skipped: sign in again");continue}
+        if row["expiresAt"].as_i64().is_some_and(|t|t<=chrono::Utc::now().timestamp()+60) && oauth::refresh(s.clone(),id.into(),false).await.is_err(){claude_usage::record_skip(id,"refresh_failed","Usage token refresh failed; sign in again");continue}
         if let Some(left)=claude_usage::cooling_down(id){
             log_info!("usage", "{} ({id}): rate-limited, {}s remaining",row["label"].as_str().unwrap_or(id),left.as_millis().div_ceil(1000));
             continue;
