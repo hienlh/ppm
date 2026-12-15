@@ -1,5 +1,6 @@
 pub mod cli_hello;
 pub mod console_host;
+pub(crate) mod console_host_passkeys;
 pub mod console_host_files;
 pub mod console_host_pipe;
 pub mod console_host_relay;

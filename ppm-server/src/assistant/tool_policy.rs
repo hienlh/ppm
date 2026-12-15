@@ -26,6 +26,8 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
     HashSet::from([
         // ASSISTANT_TOOLS (mcp__ppm-assistant__*)
         "mcp__ppm-assistant__projects_list",
+        "mcp__ppm-assistant__remote_desktop_passkeys_list",
+        "mcp__ppm-assistant__remote_desktop_passkey_remove",
         "mcp__ppm-assistant__project_add",
         "mcp__ppm-assistant__chat_list_sessions",
         "mcp__ppm-assistant__chat_search",

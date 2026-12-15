@@ -41,6 +41,8 @@ const MAX_REASON_CHARS: usize = 80;
 pub fn routes() -> Router<Server> {
     let console_host = Router::new()
         .route("/status", get(status))
+        .route("/owner-public-key", get(owner_public_key))
+        .route("/passkeys", get(passkeys))
         .route("/off", post(off))
         .route("/path-used", post(path_used))
         .route("/files", put(files))
@@ -53,6 +55,26 @@ pub fn routes() -> Router<Server> {
 
 fn err_json(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "ok": false, "error": message.into() }))).into_response()
+}
+
+fn owner_authorized(s: &Server, headers: &HeaderMap) -> bool {
+    s.token.is(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")))
+}
+
+async fn owner_public_key(State(s): State<Server>, headers: HeaderMap) -> Response {
+    if !owner_authorized(&s, &headers) { return err_json(StatusCode::UNAUTHORIZED, "PPM owner authentication required"); }
+    match super::console_host_passkeys::public_key(&s).await {
+        Ok(v) => ok(v).into_response(),
+        Err(e) => err_json(StatusCode::FORBIDDEN, e),
+    }
+}
+
+async fn passkeys(State(s): State<Server>, headers: HeaderMap) -> Response {
+    if !owner_authorized(&s, &headers) { return err_json(StatusCode::UNAUTHORIZED, "PPM owner authentication required"); }
+    match super::console_host_passkeys::list(&s).await {
+        Ok(v) => ok(json!({"passkeys":v})).into_response(),
+        Err(e) => err_json(StatusCode::FORBIDDEN, e),
+    }
 }
 
 fn host_only(raw: &str) -> Option<String> {
