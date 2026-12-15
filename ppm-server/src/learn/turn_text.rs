@@ -23,6 +23,8 @@ pub(crate) struct TurnText {
     pub turn: String,
     /// What the person wrote next (from PPM or Telegram), when they did.
     pub next_message: Option<String>,
+    /// The skills the turn loaded (phase D): names given to the Skill tool, and paths of a SKILL.md it read.
+    pub skills: Vec<String>,
 }
 
 /// The turn `turn_id` of `session`, or None when the trace has no row of it (a trace cleaned up, or never written).
@@ -55,6 +57,7 @@ pub(crate) fn read_in(db: &Connection, session: &str, turn_id: &str) -> rusqlite
     let mut tools: Vec<(String, usize, String)> = Vec::new();
     let mut status: HashMap<String, &'static str> = HashMap::new();
     let mut next_message = None;
+    let mut skills: Vec<String> = Vec::new();
     let flush = |prose: &mut String, lines: &mut Vec<String>| {
         if !prose.trim().is_empty() {
             lines.push(format!("Assistant: {}", cut(prose.trim(), MAX_MESSAGE_CHARS)));
@@ -82,6 +85,11 @@ pub(crate) fn read_in(db: &Connection, session: &str, turn_id: &str) -> rusqlite
             "text" => prose.push_str(&text_of(&p)),
             "tool_use" => {
                 flush(&mut prose, &mut lines);
+                for r in skill_refs(&p) {
+                    if !skills.contains(&r) && skills.len() < 20 {
+                        skills.push(r);
+                    }
+                }
                 let tool = one_line(p["tool"].as_str().unwrap_or("tool"), 80);
                 let arg = short_arg(&p["input"]);
                 let id = p["toolUseId"].as_str().unwrap_or("").to_owned();
@@ -123,7 +131,31 @@ pub(crate) fn read_in(db: &Connection, session: &str, turn_id: &str) -> rusqlite
         lines[at] = format!("{text} · {}", status.get(&id).copied().unwrap_or("no result"));
     }
     let turn = lines.into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
-    Ok(Some(TurnText { turn: fit(&turn), next_message: next_message.filter(|m| !m.is_empty()) }))
+    Ok(Some(TurnText { turn: fit(&turn), next_message: next_message.filter(|m| !m.is_empty()), skills }))
+}
+
+/// The skills one tool call loaded: the Skill tool's name, or a SKILL.md read by path (a Read, or a shell command
+/// such as Codex's `sed -n 1,200p …/SKILL.md`).
+pub(crate) fn skill_refs(p: &Value) -> Vec<String> {
+    let input = &p["input"];
+    if p["tool"] == "Skill" {
+        return ["skill", "command", "name"].iter().find_map(|k| input[*k].as_str()).map(|n| vec![n.trim().trim_start_matches('/').to_owned()]).unwrap_or_default();
+    }
+    let mut out = Vec::new();
+    for key in ["file_path", "path", "command", "cmd"] {
+        let text = match &input[key] {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+            _ => continue,
+        };
+        for word in text.split_whitespace() {
+            let w = word.trim_matches(['"', '\'', '`', ';', ',']);
+            if w.ends_with("/SKILL.md") && w.starts_with('/') {
+                out.push(w.to_owned());
+            }
+        }
+    }
+    out
 }
 
 /// A message's text, or the start of a row the trace cut for its size.
@@ -214,6 +246,23 @@ mod tests {
         assert!(!got.turn.contains("SECRET"), "tool output is never shown");
         assert_eq!(got.next_message.as_deref(), Some("no, use the lock"), "the person's next words, not a schedule's");
         assert_eq!(read_in(&db, "s1", "nope").unwrap(), None);
+    }
+
+    /// Phase D: the skills a turn loaded, by the Skill tool or by reading a SKILL.md; a subagent's and another
+    /// turn's do not count.
+    #[test]
+    fn the_skills_a_turn_loaded_are_named() {
+        let db = trace(&[
+            ("ws", Some("t1"), "user_message", json!({"type":"user_message","text":"ship it"})),
+            ("ws", Some("t1"), "tool_use", json!({"type":"tool_use","tool":"Skill","toolUseId":"u1","input":{"skill":"deploy"}})),
+            ("ws", Some("t1"), "tool_use", json!({"type":"tool_use","tool":"Read","toolUseId":"u2","input":{"file_path":"/p/.claude/skills/release/SKILL.md"}})),
+            ("ws", Some("t1"), "tool_use", json!({"type":"tool_use","tool":"exec_command","toolUseId":"u3","input":{"cmd":"sed -n 1,200p '/p/.agents/skills/notes/SKILL.md'"}})),
+            ("ws", Some("t1"), "tool_use", json!({"type":"tool_use","tool":"Skill","toolUseId":"u4","parentToolUseId":"x","input":{"skill":"sub"}})),
+            ("ws", Some("t1"), "tool_use", json!({"type":"tool_use","tool":"Skill","toolUseId":"u5","input":{"skill":"deploy"}})),
+            ("ws", Some("t2"), "tool_use", json!({"type":"tool_use","tool":"Skill","toolUseId":"u6","input":{"skill":"later"}})),
+        ]);
+        let got = read_in(&db, "s1", "t1").unwrap().unwrap();
+        assert_eq!(got.skills, vec!["deploy", "/p/.claude/skills/release/SKILL.md", "/p/.agents/skills/notes/SKILL.md"]);
     }
 
     #[test]

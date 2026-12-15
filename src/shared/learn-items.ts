@@ -3,7 +3,7 @@
  * only when a person presses Save (`ppm-server/src/learn/`). ppm-rs only.
  */
 
-export type LessonTarget = "memory" | "agent_rules" | "project_rules";
+export type LessonTarget = "skill" | "memory" | "agent_rules" | "project_rules";
 export type LearnItemStatus = "proposed" | "blocked" | "adopted" | "rejected" | "retired" | "superseded";
 
 export interface LintHit {
@@ -40,6 +40,11 @@ export interface LearnItem {
   /** A fix (phase D): the lesson in force it corrects, and that lesson's text. Saved, it takes that one's place. */
   replaces?: string | null;
   replacesLesson?: string | null;
+  /** A lesson for a project skill (phase D): its name and SKILL.md. `patchOld`: the sentence a patch replaces there;
+   * none for a lesson added to the skill's `references/ppm-lessons.md`. */
+  skill?: string | null;
+  skillPath?: string | null;
+  patchOld?: string | null;
   /** The newest measured effect (phase C), absent before the first daily run. */
   effect?: LearnEffect;
 }
@@ -87,13 +92,16 @@ export interface LessonCardData {
   confidence: string;
   /** The reviewer's pick, already narrowed to `targets`. */
   target: LessonTarget;
-  /** Where this chat can keep it: memory always; its own rules only for an org agent. */
+  /** Where this chat can keep it: memory always; its own rules only for an org agent; the skill it was learned for. */
   targets: LessonTarget[];
   status: "proposed" | "blocked";
   lint: LintHit[] | null;
   /** A fix: the lesson in force it corrects (phase D). */
   replaces?: string | null;
   replacesLesson?: string | null;
+  /** A skill lesson (phase D): the skill, and for a patch the sentence it replaces. */
+  skill?: string | null;
+  patchOld?: string | null;
 }
 
 export interface LearnItemsView {
@@ -103,14 +111,30 @@ export interface LearnItemsView {
 }
 
 export const LESSON_TARGET_LABEL: Record<LessonTarget, string> = {
+  skill: "The skill",
   memory: "Memory",
   agent_rules: "This agent's rules",
   project_rules: "Project rules",
 };
 
+/** A place's name, with the skill's own name for a skill lesson. */
+export function lessonTargetLabel(target: LessonTarget, skill?: string | null): string {
+  return target === "skill" && skill ? "Skill: " + skill : LESSON_TARGET_LABEL[target];
+}
+
+/** Where a proposal can be saved from the Learning list: a fix only where the lesson it corrects is, a patch only in
+ * its skill, a skill lesson in its skill or memory (phase D); otherwise memory or the reviewer's pick. */
+export function proposalTargets(item: Pick<LearnItem, "target" | "replaces" | "patchOld" | "skillPath">): LessonTarget[] {
+  if (item.replaces) return [item.target];
+  if (item.patchOld) return ["skill"];
+  const out: LessonTarget[] = item.skillPath ? ["skill", "memory"] : ["memory"];
+  if (!out.includes(item.target)) out.push(item.target);
+  return out;
+}
+
 /** Saved to rules and still waiting for the person to approve that change. */
 export function isHeld(item: Pick<LearnItem, "status" | "baseRevision" | "target">): boolean {
-  return item.status === "proposed" && !!item.baseRevision && item.target !== "memory";
+  return item.status === "proposed" && !!item.baseRevision && (item.target === "agent_rules" || item.target === "project_rules");
 }
 
 /** The Learning window's two lists: what waits on the person, and what is in force. */

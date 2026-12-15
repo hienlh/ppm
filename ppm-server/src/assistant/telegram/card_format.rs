@@ -647,9 +647,14 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
         if learn["status"] == "blocked" {
             buttons.push(Button { text: "Dismiss".into(), op: Op::LessonReject, option_id: None });
         } else if whole && payload["learnItem"].is_string() {
+            let skill;
             let target = match learn["target"].as_str() {
                 Some("agent_rules") => "this agent's rules",
                 Some("project_rules") => "project rules",
+                Some("skill") => {
+                    skill = format!("the {} skill", clean(learn["skill"].as_str().unwrap_or(""), &mut hidden));
+                    skill.as_str()
+                }
                 _ => "memory",
             };
             lines.push(format!("<i>Keep it in: {target}. Edit it or keep it elsewhere in PPM.</i>"));

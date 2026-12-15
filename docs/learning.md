@@ -296,3 +296,24 @@ chosen by the user on card ba16663b. Schema 10 (`learn/schema.rs` `ensure_d`).
   the old one stands (`learned::hold_line_replacing`), so declining it leaves the old line in force and approving it
   swaps them; `reconcile` then retires the old lesson. A fix never needs room. A locked lesson is never replaced.
 
+
+### A lesson for a project skill
+
+- Only project skills are offered: a `skills/<name>/SKILL.md` under `.ppm`, `.claw`, `.codex`, `.claude` or `.agents`
+  from the project folder up to its git root, its real path inside the project (`learn/skills.rs`). User-wide skills
+  (`~/.claude/skills`) and plugin skills are never written.
+- Only skills the turn **loaded** are offered: the Skill tool, or a `SKILL.md` read by path (`turn_text.rs`
+  `skill_refs`, top level only). The reviewer sees each one's text (`<skills>`, 12,000 characters at most) and is told
+  to prefer the skill over memory, memory over rules, and rules only for preferences true in every kind of work; a
+  lesson goes to a skill only when the turn really was that skill's kind of work.
+- Two shapes. **Add**: `skill: deploy`, saved as a line in that skill's `references/ppm-lessons.md`; the first one also
+  appends a one-line pointer to `SKILL.md`. At most 20 such lessons per skill (`CAP_SKILL_LESSONS`; full, Save asks which
+  to remove, as for memory). **Patch**: `skill: deploy` plus `replace: <one exact sentence>`, saved by replacing that
+  sentence in `SKILL.md`. The sentence must be there exactly once when the lesson is proposed and again when it is
+  saved; every file is read again just before writing and nothing is written if one changed (read before write).
+- The card offers the skill and memory for an add, the skill only for a patch, and always goes through Save.
+- Remove takes an added line out of the lessons file, or puts a patched sentence back (refused when the new sentence is
+  no longer there exactly once: edit it by hand). Restore offers the lesson again.
+- A skill lesson counts as used (effect lines, phase C) only in runs that loaded its skill (`in_force_json`'s `inPlay`).
+- Columns `learn_items.skill`, `skill_path`, `patch_old`; `target` accepts `skill` (the table is rebuilt once for its
+  CHECK, like `assistant_cards` for `lesson`).

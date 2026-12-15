@@ -35,7 +35,8 @@ export function LessonCard({ card, onCard }: Props) {
   const [retire, setRetire] = useState<string | null>(null);
   const open = card.status === "open";
   // A fix takes the place of the lesson it corrects (phase D), so it never needs room.
-  const room = useLessonRoom(itemId, target, open && learn?.status === "proposed" && !learn?.replaces);
+  // A patch to a skill's own sentence adds nothing to count either.
+  const room = useLessonRoom(itemId, target, open && learn?.status === "proposed" && !learn?.replaces && !learn?.patchOld);
   if (!learn || !itemId) return null;
   const blocked = learn.status === "blocked";
   const edited = text.trim() !== learn.lesson.trim();
@@ -80,6 +81,8 @@ export function LessonCard({ card, onCard }: Props) {
           <Field label="Lesson">{text}</Field>
         )}
         {learn.replacesLesson && <Field label="Replaces">{learn.replacesLesson}</Field>}
+        {learn.skill && <Field label="Skill">{learn.skill}</Field>}
+        {learn.patchOld && <Field label="In the skill, replaces">{learn.patchOld}</Field>}
         <Field label="Evidence">{learn.evidence}</Field>
         <Field label="Confidence">{learn.confidence}</Field>
         {blocked && (
@@ -105,14 +108,19 @@ export function LessonCard({ card, onCard }: Props) {
                 target === t ? "border-primary bg-accent-wash text-primary" : "border-border text-text-secondary hover:bg-panel-2",
               )}
             >
-              {LESSON_TARGET_LABEL[t]}
+              {t === "skill" && learn.skill ? "Skill: " + learn.skill : LESSON_TARGET_LABEL[t]}
             </button>
           ))}
         </fieldset>
       )}
       {open && !blocked && room && <RoomPicker room={room} value={retire} onChange={setRetire} disabled={busy} />}
-      {open && !blocked && target !== "memory" && (
+      {open && !blocked && (target === "agent_rules" || target === "project_rules") && (
         <p className="text-xs text-text-subtle">Saving opens a rules change for you to approve; it is not in force until then.</p>
+      )}
+      {open && !blocked && target === "skill" && (
+        <p className="text-xs text-text-subtle" data-lesson-skill-note="">
+          {learn.patchOld ? "Saving changes that sentence in the skill's SKILL.md." : "Saving adds it to the skill's references/ppm-lessons.md."} Remove in Learning undoes it.
+        </p>
       )}
     </CardShell>
   );

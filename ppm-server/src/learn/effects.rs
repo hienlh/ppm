@@ -146,22 +146,37 @@ pub(crate) fn line(e: &Effect, adopted_at: i64, memory: bool) -> String {
 
 /// What `run_outcomes.in_force_json` records for one run: the adopted lessons that applied to it (`items`) and those
 /// it used (`inPlay`: a rules lesson always, a memory only when the run read it through `memory_read` /
-/// `memory_search`). An agent's own rules apply only to that agent's chat.
-pub(crate) fn in_force_json(db: &Connection, session: &str, project: &str, memory_refs: &[String]) -> rusqlite::Result<Option<String>> {
+/// `memory_search`, a skill lesson only when the run loaded that skill). An agent's own rules apply only to that
+/// agent's chat.
+pub(crate) fn in_force_json(
+    db: &Connection, session: &str, project: &str, memory_refs: &[String], skill_refs: &[String],
+) -> rusqlite::Result<Option<String>> {
     let mut st = db.prepare(
-        "SELECT id, target, coalesce(adopted_ref,'') FROM learn_items
+        "SELECT id, target, coalesce(adopted_ref,''), coalesce(skill,''), coalesce(skill_path,'') FROM learn_items
          WHERE project=?1 AND status='adopted' AND (target<>'agent_rules' OR source_session=?2)",
     )?;
-    let rows = st.query_map(params![project, session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+    let rows = st.query_map(params![project, session], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
+    })?;
     let (mut in_force, mut in_play) = (Vec::new(), Vec::new());
     for row in rows {
-        let (id, target, adopted_ref) = row?;
-        if target != "memory" || memory_refs.iter().any(|m| *m == adopted_ref) {
+        let (id, target, adopted_ref, skill, skill_path) = row?;
+        let used = match target.as_str() {
+            "memory" => memory_refs.iter().any(|m| *m == adopted_ref),
+            "skill" => skill_refs.iter().any(|r| *r == skill || *r == skill_path || r.ends_with(&format!("/{skill}/SKILL.md"))),
+            _ => true,
+        };
+        if used {
             in_play.push(id.clone());
         }
         in_force.push(id);
     }
     Ok((!in_force.is_empty()).then(|| json!({"items": in_force, "inPlay": in_play}).to_string()))
+}
+
+/// Whether a lesson counts only the runs that used it (a memory read, a skill loaded) rather than every run in scope.
+fn used_only(item: &Value) -> bool {
+    matches!(item["target"].as_str(), Some("memory" | "skill"))
 }
 
 /// The runs a lesson is judged on, as SQL over `run_outcomes o` with its parameters after `?1` (the lesson's id).
@@ -203,7 +218,8 @@ const PLAYED: &str = "EXISTS(SELECT 1 FROM json_each(coalesce(o.in_force_json,'{
 /// Compares one adopted lesson's runs before and after it.
 pub(crate) fn compute(db: &Connection, item: &Value) -> rusqlite::Result<Effect> {
     let adopted = item["decidedAt"].as_i64().unwrap_or(0);
-    let memory = item["target"] == "memory";
+    // Memory and skill lessons are judged on the runs that used them; rules lessons on every run in scope.
+    let memory = matches!(item["target"].as_str(), Some("memory" | "skill"));
     let last = format!("ORDER BY o.ended_at DESC LIMIT {WINDOW_RUNS}");
     let first = format!("ORDER BY o.ended_at ASC LIMIT {WINDOW_RUNS}");
     let before = window(db, item, "o.ended_at<$T0 AND o.ended_at>=$T1", &last, &[adopted, adopted - BEFORE_MS])?;
@@ -237,7 +253,7 @@ pub(crate) fn compute(db: &Connection, item: &Value) -> rusqlite::Result<Effect>
 
 fn store(db: &Connection, item: &Value, e: &Effect, now: i64) -> rusqlite::Result<()> {
     let id = item["id"].as_str().unwrap_or("");
-    let text = line(e, item["decidedAt"].as_i64().unwrap_or(0), item["target"] == "memory");
+    let text = line(e, item["decidedAt"].as_i64().unwrap_or(0), used_only(item));
     db.execute(
         "INSERT INTO learn_effects(item_id,computed_at,runs_before,runs_after,rate_before,rate_after,corr_before,corr_after,
            in_play,verdict,runs_since,confounded_with,line) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
@@ -277,10 +293,20 @@ pub(crate) fn room(db: &Connection, item: &Value, target: super::reflect::Target
     use super::reflect::Target;
     let project = item["project"].as_str().unwrap_or("");
     let session = item["sourceSession"].as_str().unwrap_or("");
-    let (cap, what) = if target == Target::Memory { (items::CAP_MEMORIES, "memories") } else { (items::CAP_RULE_LINES, "rule lines") };
+    let (cap, what) = match target {
+        Target::Memory => (items::CAP_MEMORIES, "memories"),
+        Target::Skill => (items::CAP_SKILL_LESSONS, "lessons in this skill"),
+        _ => (items::CAP_RULE_LINES, "rule lines"),
+    };
+    // A skill's room is its lessons file: the lessons added to that same skill (a patch takes no room).
+    let same_place = |i: &Value| match target {
+        Target::AgentRules => i["sourceSession"] == session,
+        Target::Skill => i["skillPath"] == item["skillPath"] && i["patchOld"].is_null(),
+        _ => true,
+    };
     let mut in_force: Vec<Value> = items::list(db, Some(project), &["adopted"], 500)?
         .into_iter()
-        .filter(|i| i["id"] != item["id"] && i["target"] == target.as_str() && (target != Target::AgentRules || i["sourceSession"] == session))
+        .filter(|i| i["id"] != item["id"] && i["target"] == target.as_str() && same_place(i))
         .collect();
     attach(db, &mut in_force)?;
     let used = in_force.len() as i64;
@@ -370,7 +396,7 @@ fn kept_same(db: &Connection, item_id: &str, e: &Effect) -> rusqlite::Result<boo
 
 /// A retire card's payload: the lesson, and the verdict, line and numbers it was raised on.
 pub(crate) fn retire_payload(item: &Value, e: &Effect) -> Value {
-    let line = line(e, item["decidedAt"].as_i64().unwrap_or(0), item["target"] == "memory");
+    let line = line(e, item["decidedAt"].as_i64().unwrap_or(0), used_only(item));
     json!({
         "learnItem": item["id"],
         "projectName": item["project"],
@@ -793,13 +819,22 @@ mod tests {
         let own = adopt(&db, super::super::reflect::Target::AgentRules, "agent-1", 1, None);
         let other = adopt(&db, super::super::reflect::Target::AgentRules, "agent-2", 1, None);
         let mem = adopt(&db, super::super::reflect::Target::Memory, "alpha", 1, Some("m-12345678"));
-        let read: Value = serde_json::from_str(&in_force_json(&db, "agent-1", "alpha", &["m-12345678".into()]).unwrap().unwrap()).unwrap();
+        let read: Value = serde_json::from_str(&in_force_json(&db, "agent-1", "alpha", &["m-12345678".into()], &[]).unwrap().unwrap()).unwrap();
         let ids = |v: &Value| v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(ids(&read["items"]), [&rules, &own, &mem].into_iter().cloned().collect());
         assert!(!ids(&read["items"]).contains(&other), "another agent's own rules do not apply");
         assert_eq!(ids(&read["inPlay"]), [&rules, &own, &mem].into_iter().cloned().collect());
-        let unread: Value = serde_json::from_str(&in_force_json(&db, "agent-1", "alpha", &[]).unwrap().unwrap()).unwrap();
+        let unread: Value = serde_json::from_str(&in_force_json(&db, "agent-1", "alpha", &[], &[]).unwrap().unwrap()).unwrap();
         assert!(!ids(&unread["inPlay"]).contains(&mem));
-        assert_eq!(in_force_json(&db, "x", "beta", &[]).unwrap(), None, "nothing in force: no column value");
+        assert_eq!(in_force_json(&db, "x", "beta", &[], &[]).unwrap(), None, "nothing in force: no column value");
+        // Phase D: a skill lesson is in play only in a run that loaded its skill, by name or by its SKILL.md.
+        let skill = adopt(&db, super::super::reflect::Target::Skill, "alpha", 1, None);
+        items::set_skill(&db, &skill, "deploy", "/p/alpha/.claude/skills/deploy/SKILL.md", None).unwrap();
+        for (refs, played) in [(vec!["deploy"], true), (vec!["/p/alpha/.claude/skills/deploy/SKILL.md"], true), (vec!["release"], false), (vec![], false)] {
+            let refs: Vec<String> = refs.into_iter().map(str::to_owned).collect();
+            let v: Value = serde_json::from_str(&in_force_json(&db, "agent-1", "alpha", &[], &refs).unwrap().unwrap()).unwrap();
+            assert!(ids(&v["items"]).contains(&skill));
+            assert_eq!(ids(&v["inPlay"]).contains(&skill), played, "{refs:?}");
+        }
     }
 }
