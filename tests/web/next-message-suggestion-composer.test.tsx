@@ -1,15 +1,18 @@
 /**
  * The composer with a next-message suggestion: drawn as ghost text in the empty desktop box, put
- * in the box (never sent) by Tab, left alone by Enter, and turned down by typing.
+ * in the box (never sent) by Tab, left alone by Enter, turned down by typing — and, wired the way
+ * the chat tab wires it, back again once the box is emptied (Claude Code's behaviour, ppm/153).
  */
 import { afterAll, afterEach, expect, it, spyOn } from "bun:test";
-import { act } from "react";
+import { act, useCallback, useRef, useState } from "react";
 import { installDom, uninstallDom, mount, type Mounted } from "./helpers/react-dom";
 
 installDom();
 afterAll(uninstallDom);
 const { MessageInput } = await import("../../src/web/components/chat/message-input");
 const { api } = await import("../../src/web/lib/api-client");
+const { feedbackToSend, suggestionToShow } = await import("../../src/web/lib/next-message-suggestion");
+type SuggestionFeedbackSent = import("../../src/web/lib/next-message-suggestion").SuggestionFeedbackSent;
 
 const suggestion = { id: "sug-1", turnId: "t-1", text: "Now run the unit tests" };
 
@@ -94,4 +97,75 @@ it("dismisses the suggestion when a character is typed", async () => {
   });
   expect(calls.dismissed).toEqual([suggestion.id]);
   expect(calls.used).toEqual([]);
+});
+
+/** Sets the desktop box's text the way typing or deleting does. */
+async function typeInto(el: HTMLTextAreaElement, text: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(el, text);
+    el.setSelectionRange(text.length, text.length);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+const ghostText = () => view!.container.querySelector("[data-composer-suggestion]")?.textContent ?? null;
+
+/** The composer with the chat tab's own wiring: `suggestionToShow` over the box's emptiness, feedback once per action. */
+function TabWiring({ feedback }: { feedback: string[] }) {
+  const [composerEmpty, setComposerEmpty] = useState(true);
+  const sent = useRef<SuggestionFeedbackSent | null>(null);
+  const settle = useCallback((id: string, action: "used" | "dismissed") => {
+    const next = feedbackToSend(sent.current, id, action);
+    if (!next) return;
+    sent.current = next;
+    feedback.push(action + ":" + id);
+  }, [feedback]);
+  const shown = suggestionToShow({ suggestion, hiddenId: null, idle: true, composerEmpty });
+  return (
+    <MessageInput
+      projectName="ppm"
+      onSend={() => {}}
+      suggestion={shown}
+      onEmptyChange={setComposerEmpty}
+      onSuggestionUsed={(id) => settle(id, "used")}
+      onSuggestionDismissed={(id) => settle(id, "dismissed")}
+    />
+  );
+}
+
+async function mountWired() {
+  stubGet();
+  const feedback: string[] = [];
+  view = await mount(<TabWiring feedback={feedback} />);
+  const desktop = view.container.querySelectorAll("textarea")[1] as HTMLTextAreaElement;
+  return { desktop, feedback };
+}
+
+it("hides the suggestion while something is typed and brings it back when the box is emptied", async () => {
+  const { desktop, feedback } = await mountWired();
+  expect(ghostText()).toContain(suggestion.text);
+  await typeInto(desktop, "a");
+  expect(ghostText()).toBeNull();
+  await typeInto(desktop, "");
+  expect(ghostText()).toContain(suggestion.text);
+  // Typed over twice: turned down once.
+  await typeInto(desktop, "b");
+  await typeInto(desktop, "");
+  expect(feedback).toEqual(["dismissed:sug-1"]);
+  // Still takeable after all that, and the take is still reported.
+  await key(desktop, { key: "Tab" });
+  expect(desktop.value).toBe(suggestion.text);
+  expect(feedback).toEqual(["dismissed:sug-1", "used:sug-1"]);
+});
+
+it("offers it again after it was taken and the text deleted", async () => {
+  const { desktop, feedback } = await mountWired();
+  await key(desktop, { key: "Tab" });
+  expect(desktop.value).toBe(suggestion.text);
+  expect(ghostText()).toBeNull();
+  await typeInto(desktop, "");
+  expect(ghostText()).toContain(suggestion.text);
+  await key(desktop, { key: "Tab" });
+  expect(desktop.value).toBe(suggestion.text);
+  expect(feedback).toEqual(["used:sug-1"]);
 });
