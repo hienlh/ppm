@@ -406,6 +406,15 @@ async fn run() -> storage::Result<()> {
         }
     }
     let _ = jira::db::reset_zombie_results(&db);
+    // Once, before the pollers, the backup scheduler and the first request: what accounts deleted earlier left behind (ppm/184).
+    match storage::db_path(&home) {
+        Ok(path) => {
+            if let Err(e) = accounts::orphans::sweep_orphans_at_start(&db, &path) {
+                log_error!("accounts", "Leftover rows of deleted accounts not removed: {e}");
+            }
+        }
+        Err(e) => log_error!("accounts", "Leftover rows of deleted accounts not removed: {e}"),
+    }
     let db_anchor = std::sync::Arc::new(std::sync::Mutex::new(db.detach()));
     let db_path = storage::db_path(&home)?;
     let user_home = platform::user_home_dir().ok_or("HOME required")?;

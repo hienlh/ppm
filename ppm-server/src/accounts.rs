@@ -14,6 +14,7 @@ pub(crate) use claude_usage::{fetch_for_token as claude_usage_for_token, latest 
 pub(crate) mod codex_accounts;
 pub(crate) mod codex_usage_cache;
 mod codex_daily_guard;
+pub(crate) mod orphans;
 pub(crate) mod oauth;
 pub(crate) mod store;
 pub(crate) mod retry;
@@ -259,7 +260,11 @@ pub(crate) fn bind(
     if account["status"] == "disabled" {
         return Err(api::bad("That account is switched off."));
     }
-    db.execute("INSERT OR REPLACE INTO managed_session_accounts(session,provider,account) VALUES (COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1),?2,?3)",rusqlite::params![session,provider,id])?;
+    // One statement that checks the account again as it writes: a delete between the read above and this write must not leave
+    // a binding behind (ppm/184).
+    if !orphans::bind_if_account_exists(db, session, provider, id)? {
+        return Err(api::bad("That account no longer exists."));
+    }
     Ok(())
 }
 

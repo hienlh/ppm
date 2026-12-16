@@ -906,10 +906,7 @@ async fn persist_antigravity_session(
             )?;
         }
         if let Some(aid) = acct_id {
-            let _ = db.execute(
-                "INSERT OR REPLACE INTO managed_session_accounts(session,provider,account) VALUES(?1,'antigravity',?2)",
-                rusqlite::params![new_id, aid],
-            );
+            let _ = crate::accounts::orphans::bind_if_account_exists(db, &new_id, "antigravity", &aid);
         }
         Ok(())
     })

@@ -232,15 +232,20 @@ pub(super) async fn delete(State(s): State<Server>, Path(id): Path<String>) -> a
     api::db(s, move |db| {
         if let Some(a) = store::account(db, "codex", &id)? {
             let dir = home.join("codex-accounts").join(&id);
-            if FsPath::new(&id).file_name().and_then(|v| v.to_str()) == Some(id.as_str())
-                && a["home"].as_str() == dir.to_str()
-            {
+            let own_home = FsPath::new(&id).file_name().and_then(|v| v.to_str()) == Some(id.as_str())
+                && a["home"].as_str() == dir.to_str();
+            // The account, its chats' bindings and its stored readings go together or not at all (ppm/184); its sign-in
+            // folder only once that has happened, or a failed delete would keep an account whose login is gone.
+            let tx = db.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM managed_accounts WHERE provider='codex' AND id=?",
+                [&id],
+            )?;
+            super::orphans::forget_account(&tx, "codex", &id)?;
+            tx.commit()?;
+            if own_home {
                 let _ = std::fs::remove_dir_all(dir);
             }
-            db.execute(
-                "DELETE FROM managed_accounts WHERE provider='codex' AND id=?",
-                [id],
-            )?;
         }
         Ok(api::ok(json!({"removed":true})))
     })
