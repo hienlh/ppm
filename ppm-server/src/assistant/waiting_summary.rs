@@ -4,11 +4,11 @@ use serde_json::{json, Map, Value};
 pub(crate) fn summarize(cards: &[Value]) -> Value {
     let mut projects = std::collections::BTreeMap::<String, (usize, usize, usize)>::new();
     for card in cards {
+        if card["status"].as_str().is_some_and(|status| status != "open") { continue; }
         // Empty is the unassigned bucket, not a synthetic project name that might collide.
         let project = card["projectName"].as_str().unwrap_or("").to_owned();
         let counts = projects.entry(project).or_default();
-        if card["status"] != "open" && card["replyRequests"].as_array().is_some_and(|rs|rs.iter().any(|r|r["state"]!="closed")) { counts.2 += 1; }
-        else if super::cards::is_report_kind(card["kind"].as_str().unwrap_or("")) {
+        if super::cards::is_report_kind(card["kind"].as_str().unwrap_or("")) {
             counts.1 += 1;
         } else {
             counts.0 += 1;

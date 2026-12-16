@@ -220,7 +220,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
         {current && win ? <>
           <WaitingDetailBar position={index + 1} total={rows.length} onPrev={() => go(-1)} onNext={() => go(1)} onBack={() => setShowCard(false)}
             onOpenChat={() => openCardManagerChat(current)} openChatDisabled={!current.sessionId} busy={dismissing}
-            onDismiss={() => void dismiss(current)} dismissable={current.status === "open" && DISMISSABLE_CARD_KINDS.includes(current.kind)} />
+            onDismiss={() => void dismiss(current)} dismissable={current.status !== "open" || DISMISSABLE_CARD_KINDS.includes(current.kind)} />
           <div className="min-h-0 flex-1" key={current.id} data-waiting-detail={current.id}>
             <CardReplyHostContext.Provider value={host}><CardWindowContext.Provider value={win}>
               {current.status === "open" && isDecisionCard(current) ? <WaitingDecisionCard card={current} /> : <AssistantCard card={current} onCard={changed} />}

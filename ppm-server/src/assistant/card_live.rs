@@ -44,6 +44,17 @@ impl Live {
 }
 
 impl Cards for Live {
+    fn dismiss_closed(&self, id: &str) -> BoxFut<Transition> {
+        let (s,id)=(self.s.clone(),id.to_owned());
+        Box::pin(async move {
+            let moved=api::db(s.clone(),move |db| Ok(card_store::dismiss_closed(db,&id,now_ms())?)).await;
+            let Ok(moved)=moved else { return Transition {ok:false,card:None} };
+            if let (true,Some(card))=(moved.ok,&moved.card) {
+                card_store::announce(&s,card,false,"changed").await;
+            }
+            Transition {ok:moved.ok,card:moved.card}
+        })
+    }
     fn get(&self, id: &str) -> BoxFut<Option<Value>> {
         let (s, id) = (self.s.clone(), id.to_owned());
         Box::pin(async move { api::db(s, move |db| Ok(card_store::read(db, &id)?)).await.ok().flatten() })

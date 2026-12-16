@@ -112,6 +112,8 @@ pub struct Transition {
 
 pub trait Cards: Send + Sync {
     fn get(&self, id: &str) -> BoxFut<Option<Value>>;
+    /// Clear follow-up requests on an already closed card without rewriting its decision history.
+    fn dismiss_closed(&self, id: &str) -> BoxFut<Transition>;
     /// Moves an open card to `to`; the second caller gets `ok: false` and the card as it is.
     fn transition(&self, id: &str, to: &'static str, answer: Option<Value>) -> BoxFut<Transition>;
     /// Puts a card this caller just answered back to open (only from `answered`).
@@ -307,7 +309,7 @@ pub fn answers_by_id_error(questions: &[Value], raw: &Value, require_all: bool) 
 async fn open_card<C: Cards>(cards: &C, id: &str) -> Result<Value, Fail> {
     let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
     if card["status"] != "open" {
-        return Err(Fail { status: 409, error: "already_answered".into(), card: Some(card), question: None });
+        return Err(Fail { status: 409, error: "already_answered".into(), question: withdrawal(&card).map(|_| "This card was withdrawn by its manager.".into()), card: Some(card) });
     }
     Ok(card)
 }
@@ -425,8 +427,14 @@ pub async fn dismiss_card<C: Cards, E: Env>(id: &str, cards: &C, env: &E) -> Res
 }
 
 pub async fn dismiss_card_as<C: Cards, E: Env>(id: &str, body: &Value, actor: Actor, cards: &C, env: &E) -> Result<Changed, Fail> {
-    let card = open_card(cards, id).await?;
+    let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
     stale_press(&card, body)?;
+    if card["status"] != "open" {
+        return match cards.dismiss_closed(id).await {
+            Transition { ok:true, card:Some(card) } => Ok(Changed { card, stale:false }),
+            moved => Err(Fail {status:409,error:"This card changed meanwhile; try again.".into(),card:moved.card,question:None}),
+        };
+    }
     let sign_in = super::mcp_sign_in_notice::is_notice(&card);
     if !DISMISSABLE_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or("")) && !sign_in {
         return Err(fail(400, "This card cannot be dismissed"));
@@ -837,6 +845,10 @@ mod tests {
     }
 
     impl Cards for Rig {
+        fn dismiss_closed(&self, id: &str) -> BoxFut<Transition> {
+            let moved = super::super::card_store::dismiss_closed(&mut self.db.lock().unwrap(), id, self.now()).unwrap();
+            Box::pin(async move { Transition {ok:moved.ok,card:moved.card} })
+        }
         fn get(&self, id: &str) -> BoxFut<Option<Value>> {
             let (db, id) = (self.db.clone(), id.to_owned());
             Box::pin(async move { read(&db.lock().unwrap(), &id).unwrap() })
@@ -1307,7 +1319,14 @@ mod tests {
         assert_eq!((err.status, err.error.as_str()), (409, "already_answered"));
         assert_eq!(err.card.as_ref().unwrap()["status"], "answered");
     }
-    scenario!(card_actions_trace_dismiss_restore, "dismiss-restore");
+    #[tokio::test]
+    async fn card_actions_trace_dismiss_restore() {
+        let got=replay(include_str!("../../../tests/contracts/card-actions-traces/dismiss-restore.json")).await;
+        let mut want:Value=serde_json::from_str(include_str!("../../../tests/contracts/card-actions-traces/dismiss-restore.golden.json")).unwrap();
+        // Clearing an already dismissed card is now idempotent; preserve the original TS trace.
+        want[11]["result"]=want[10]["result"].clone();
+        same(&got,&want,"dismiss-restore");
+    }
 
     #[test]
     fn a_stored_voice_path_is_a_recording_in_an_uploads_folder() {

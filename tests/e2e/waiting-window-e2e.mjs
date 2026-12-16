@@ -678,6 +678,28 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   }
 
 
+  // ppm/350: text reply -> result -> manager withdrawal leaves Waiting without migration.
+  sql("DELETE FROM assistant_cards");
+  const now = Date.now();
+  const stuckId = "842e9c38-0000-4000-8000-000000000350";
+  const textAnswer = JSON.stringify({by:"user",channel:"ppm",note:"You replied in PPM"});
+  sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,payload_json,status,created_at,updated_at,answer_json,outbound)
+    VALUES('${stuckId}','needs_decision','${esc(projects.alpha)}','${esc(managers.alpha)}','Withdraw after text result',
+    '${esc(JSON.stringify({options:[{id:"a",label:"First"},{id:"b",label:"Second"}]}))}','open',${now},${now},'${esc(textAnswer)}','sent');
+    INSERT INTO assistant_card_replies(id,card_id,session_id,origin_json,reply,state,created_at,updated_at,due_at)
+    VALUES('stuck-reply','${stuckId}','${esc(managers.alpha)}','{"channel":"ppm"}','One more question','pending',${now},${now},${now});`);
+  await pg.goto(base + "/waiting"); await win.waitFor();
+  await win.locator(`[data-waiting-item="${stuckId}"]`).waitFor();
+  sql(`UPDATE assistant_card_replies SET state='result',result='Manager finished',unread=1 WHERE id='stuck-reply'`);
+  const withdrawnAnswer=JSON.stringify({by:"manager",channel:"chat",at:now,note:"Withdrawn: Finished",withdrawn:{reason:"Finished",sessionId:managers.alpha}});
+  sql(`UPDATE assistant_cards SET status='dismissed',answer_json='${esc(withdrawnAnswer)}' WHERE id='${stuckId}'`);
+  await pg.goto(base + "/waiting"); await win.waitFor(); await win.locator("[data-waiting-empty]").waitFor();
+  assert.equal(await win.locator(`[data-waiting-item="${stuckId}"]`).count(),0);
+  assert.ok(!(await win.innerText()).includes("already answered elsewhere"));
+  assert.equal((await call("POST",`/api/assistant/cards/${stuckId}/dismiss`,{}))[0],200);
+  assert.equal(sql("SELECT state FROM assistant_card_replies WHERE id='stuck-reply'"),"closed");
+  assert.equal(sql(`SELECT json_extract(answer_json,'$.withdrawn.reason') FROM assistant_cards WHERE id='${stuckId}'`),"Finished");
+
   // ---- empty
   sql("DELETE FROM assistant_cards");
   await pg.goto(base + "/waiting");

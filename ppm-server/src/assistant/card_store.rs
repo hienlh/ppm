@@ -139,6 +139,17 @@ pub(crate) fn cas_in(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &
     Ok(Moved { ok: true, card: after, waiting_moved: is_waiting(&before) })
 }
 
+/// A user's Dismiss also clears a closed card's requests, preserving its real answer/withdrawal.
+pub fn dismiss_closed(db: &mut Connection, id: &str, now: i64) -> rusqlite::Result<Moved> {
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(card)=read(&tx,id)? else { return Ok(Moved {ok:false,card:None,waiting_moved:false}) };
+    if card["status"]=="open" { return Ok(Moved {ok:false,card:Some(card),waiting_moved:false}); }
+    super::card_reply_requests::close_all(&tx,id,now)?;
+    let card=read(&tx,id)?;
+    tx.commit()?;
+    Ok(Moved {ok:true,card,waiting_moved:false})
+}
+
 /// Puts a card this caller just answered back to open: what the answer had to do (forward the user's words) did not
 /// happen, so the card still waits. Only from `answered`. An open card keeps a note only to say why it waits again.
 pub fn reopen(db: &mut Connection, id: &str, note: Option<&str>, now: i64) -> rusqlite::Result<Moved> {

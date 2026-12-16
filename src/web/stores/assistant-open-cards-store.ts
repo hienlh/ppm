@@ -44,7 +44,7 @@ let departures = 0;
 /** Whether a card is one the waiting counts include: a decision, or a report not seen yet. */
 export const hasReplyRequest = (card: AssistantCard): boolean => !!card.replyRequests?.some(r => r.state !== "closed");
 export function isWaitingCard(card: AssistantCard): boolean {
-  return hasReplyRequest(card) || (card.status === "open" && SHOWN_WAITING_CARD_KINDS.includes(card.kind));
+  return card.status === "open" && SHOWN_WAITING_CARD_KINDS.includes(card.kind);
 }
 
 /** A done or failed report rather than a decision. */
@@ -54,9 +54,9 @@ export function isReportCard(card: AssistantCard): boolean {
 
 /** How many of the waiting cards are decisions and how many are reports. */
 export function waitingSplit(cards: readonly AssistantCard[]): { decisions: number; reports: number; replies?: number } {
-  const replies = cards.filter(c => c.status !== "open" && hasReplyRequest(c)).length;
-  const reports = cards.filter(c => c.status === "open" && isReportCard(c)).length;
-  return { decisions: cards.length - reports - replies, reports, ...(replies ? { replies } : {}) };
+  const waiting = cards.filter(isWaitingCard);
+  const reports = waiting.filter(isReportCard).length;
+  return { decisions: waiting.length - reports, reports };
 }
 
 const byAge = (a: AssistantCard, b: AssistantCard) => a.createdAt - b.createdAt;

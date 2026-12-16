@@ -101,3 +101,26 @@ test("answered card shows its result and closes only the reply, without an appro
     expect(requests.some(url => url.includes("/ok"))).toBe(false);
   } finally { await view.unmount(); }
 });
+
+
+test("withdrawn card keeps Dismiss enabled and clears with one press", async () => {
+  const calls: string[] = [];
+  const card = { id:"withdrawn",kind:"needs_decision",status:"dismissed",title:"Finished",payload:{options:[{id:"a",label:"First"}]},createdAt:1,okOffered:true,
+    answer:{by:"manager",withdrawn:{reason:"Finished"},note:"Withdrawn: Finished"},
+    replyRequests:[{id:"r",state:"result",reply:"One more question",result:"Done",unread:true,createdAt:2,updatedAt:3}]
+  } as unknown as Card;
+  installGlobal("fetch",async(input:string|URL|Request)=>{
+    calls.push(String(input));
+    return new Response(JSON.stringify({ok:true,data:{card:{...card,replyRequests:card.replyRequests?.map(r=>({...r,state:"closed",unread:false}))}}}),{headers:{"Content-Type":"application/json"}});
+  });
+  let changed:Card|undefined;
+  const view=await mount(<CardWindowContext.Provider value={{reply:null}}><DecisionCard card={card} onCard={c=>{changed=c;}} /></CardWindowContext.Provider>);
+  try {
+    const dismiss=[...view.container.querySelectorAll("button")].find(b=>b.textContent?.trim()==="Dismiss")!;
+    expect(dismiss.disabled).toBe(false);
+    await act(async()=>{dismiss.click();await new Promise(r=>setTimeout(r,10));});
+    expect(calls).toEqual(["/api/assistant/cards/withdrawn/dismiss"]);
+    expect(changed?.replyRequests?.[0].state).toBe("closed");
+    expect(view.container.textContent).not.toContain("already answered elsewhere");
+  } finally { await view.unmount(); }
+});

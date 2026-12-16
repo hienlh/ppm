@@ -11,16 +11,20 @@ const card = (state: "pending" | "result" | "closed"): AssistantCard => ({
 } as unknown as AssistantCard);
 
 describe("Durable replies in Waiting", () => {
-  it("keeps pending and result cards, closes only the request and never reopens approval", () => {
-    for (const state of ["pending", "result"] as const) {
-      const c = card(state);
-      expect(applyOpenCard([], c)).toEqual([c]);
-      expect(waitingView([c], null, "replies")).toEqual([c]);
-      expect(waitingView([c], null, "decisions")).toEqual([]);
-      expect(waitingSplit([c])).toEqual({ decisions: 0, reports: 0, replies: 1 });
-      expect(c.status).toBe("answered");
+  it("closed cards leave Waiting for every reply state; history does not reopen decisions", () => {
+    for (const status of ["answered", "dismissed", "resolved"] as const) {
+      for (const state of ["pending", "result", "blocked", "closed"] as const) {
+        const c = { ...card(state as "pending"), status } as AssistantCard;
+        expect(applyOpenCard([c], c)).toEqual([]);
+        expect(waitingView([c], null, null)).toEqual([]);
+        expect(waitingSplit([c])).toEqual({ decisions: 0, reports: 0 });
+      }
     }
-    expect(applyOpenCard([card("result")], card("closed"))).toEqual([]);
+    const report = { ...card("result"), status: "open", kind: "done" } as AssistantCard;
+    expect(waitingSplit([report])).toEqual({ decisions: 0, reports: 1 });
+    expect(applyOpenCard([], report)).toEqual([report]);
+    const decision = { ...card("closed"), status: "open" } as AssistantCard;
+    expect(applyOpenCard([], decision)).toEqual([decision]);
   });
   it("provides a readable tool card in running, done and failed states", () => {
     expect(ppmToolHasOwnLine("report_reply")).toBe(true);

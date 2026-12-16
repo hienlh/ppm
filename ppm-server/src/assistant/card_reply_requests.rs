@@ -2,7 +2,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-pub const ACTIVE_SQL: &str = "EXISTS(SELECT 1 FROM assistant_card_replies rr WHERE rr.card_id=c.id AND rr.state!='closed')";
 pub fn manager_context(db: &Connection, project: &str) -> rusqlite::Result<String> {
     let mut q = db.prepare(
         "SELECT r.card_id,r.id,r.state,r.reply FROM assistant_card_replies r JOIN assistant_cards c ON c.id=r.card_id

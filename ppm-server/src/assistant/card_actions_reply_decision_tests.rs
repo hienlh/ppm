@@ -231,10 +231,7 @@ async fn decision_reply_close_or_dismiss_ends_request_and_options() {
                 .await
                 .is_err());
                 assert_eq!(rig.forwards.lock().unwrap().calls.len(), 1);
-                assert_eq!(
-                    dismiss_card("c", &rig, &rig).await.err().unwrap().error,
-                    "already_answered"
-                );
+                assert!(dismiss_card("c", &rig, &rig).await.is_ok());
             }
         }
     }
@@ -343,4 +340,51 @@ async fn withdrawal_bulk_dismiss_and_restore_preserve_open_reply() {
             "pending"
         );
     }
+}
+
+#[tokio::test]
+async fn withdrawn_reply_matrix_leaves_waiting_and_dismiss_clears_history_requests() {
+    for outcome in ["pending", "progress", "result", "blocked", "closed"] {
+        let rig=decision();
+        reply(&rig,"ppm").await;
+        if outcome=="closed" { requests::close_all(&rig.db.lock().unwrap(),"c",1001).unwrap(); }
+        else if outcome!="pending" { requests::answer(&rig.db.lock().unwrap(),"c","r","Manager update",outcome,None,1001).unwrap(); }
+        let withdrawal=json!({"by":"manager","channel":"chat","at":1002,"withdrawn":{"reason":"Finished"}});
+        assert!(rig.transition("c","dismissed",Some(withdrawal.clone())).await.ok);
+        {
+            let db=rig.db.lock().unwrap();
+            assert!(crate::assistant::report_cleanup::list_waiting(&db,1003,false).unwrap().is_empty());
+            let c=crate::assistant::card_store::read(&db,"c").unwrap().unwrap();
+            let summary=crate::assistant::waiting_summary::summarize(&[c]);
+            assert_eq!(summary["total"],0);
+        }
+        let failure=choose_card_option("c",&json!({"optionId":"a"}),Actor::default(),&rig,&rig,&rig).await.err().unwrap();
+        assert!(failure.question.unwrap().contains("withdrawn"));
+        assert_eq!(phone_press(&rig,"dismiss").await,"Dismissed.");
+        assert_closed(&rig);
+        assert_eq!(rig.get("c").await.unwrap()["answer"]["withdrawn"],withdrawal["withdrawn"]);
+        assert!(dismiss_card("c",&rig,&rig).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn closed_decisions_and_reports_can_be_cleared_without_overwriting_answers() {
+    for (status,kind,answer) in [
+        ("answered","needs_decision",json!({"by":"user","channel":"telegram","choice":{"id":"a"}})),
+        ("dismissed","needs_decision",json!({"by":"user","channel":"ppm"})),
+        ("answered","done",json!({"by":"user","channel":"telegram","ok":true})),
+    ] {
+        let rig=decision();reply(&rig,"ppm").await;
+        requests::answer(&rig.db.lock().unwrap(),"c","r","Done","result",None,1001).unwrap();
+        rig.db.lock().unwrap().execute("UPDATE assistant_cards SET status=?1,kind=?2,answer_json=?3 WHERE id='c'",rusqlite::params![status,kind,answer.to_string()]).unwrap();
+        assert!(crate::assistant::report_cleanup::list_waiting(&rig.db.lock().unwrap(),1002,false).unwrap().is_empty());
+        let cleared=dismiss_card("c",&rig,&rig).await.unwrap().card;
+        assert_closed(&rig);assert_eq!(cleared["status"],status);assert_eq!(cleared["answer"],answer);
+    }
+    let rig=decision();reply(&rig,"ppm").await;
+    requests::answer(&rig.db.lock().unwrap(),"c","r","Read this","result",None,1001).unwrap();
+    rig.db.lock().unwrap().execute("UPDATE assistant_cards SET kind='done' WHERE id='c'",[]).unwrap();
+    let cards=crate::assistant::report_cleanup::list_waiting(&rig.db.lock().unwrap(),1002,false).unwrap();
+    assert_eq!(cards.len(),1);assert_eq!(crate::assistant::waiting_summary::summarize(&cards)["reports"],1);
+    dismiss_card("c",&rig,&rig).await.unwrap();assert_closed(&rig);
 }

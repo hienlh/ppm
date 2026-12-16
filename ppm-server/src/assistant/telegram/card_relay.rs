@@ -1795,7 +1795,7 @@ mod tests {
         let card=card_store::read(&db,"dismiss-live").unwrap().unwrap();
         assert_eq!(card["answer"]["channel"],"telegram");
         assert_eq!(card["replyRequests"][0]["state"],"closed");
-        assert_eq!(replies.press("5",&press,&||{},&|_,_|String::new(),&|_|String::new(),&|_|{}).await,"This card was already answered or dismissed.");
+        assert_eq!(replies.press("5",&press,&||{},&|_,_|String::new(),&|_|String::new(),&|_|{}).await,"Dismissed.");
     }
 
     #[tokio::test]

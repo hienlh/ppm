@@ -24,7 +24,7 @@ fn result_stays_on_same_card_without_changing_approval() {
     );
     assert_eq!(card["replyRequests"][0]["state"], "result");
     assert_eq!(card["replyRequests"][0]["unread"], true);
-    assert_eq!(super::super::report_cleanup::list_waiting(&db, 10, false).unwrap().len(), 1);
+    assert!(super::super::report_cleanup::list_waiting(&db, 10, false).unwrap().is_empty());
     control(&db, "c", "r", "close", 10).unwrap();
     assert!(super::super::report_cleanup::list_waiting(&db, 10, false).unwrap().is_empty());
 }
