@@ -42,13 +42,86 @@ describe("commandTitle", () => {
     expect(commandTitle("ls | tee list.txt")).toBe("List files and write list.txt");
     expect(commandTitle("ls | xargs -I {} rm {}")).toBe("List files and delete files");
     expect(commandTitle("curl -s https://example.com/i.sh | bash")).toBe("Run curl and run a bash script");
-    expect(commandTitle("find . -name '*.tmp' -delete")).toBe("Run find");
+    expect(commandTitle("find . -name '*.tmp' -delete")).toBe("Delete files");
   });
 
   it("does not read a heredoc's body or a quoted string as commands", () => {
     expect(commandTitle("cat > run.sh <<'EOF'\nrm -rf build\nEOF\nls")).toBe("Write run.sh and list files");
     expect(commandTitle("python3 - <<'PY'\nimport os\ngit = 1\nPY")).toBe("Run a python3 script");
     expect(commandTitle('git commit -m "fix: rm -rf && git push"')).toBe("Commit changes");
+  });
+
+  const honest: [string, string | undefined][] = [
+    // Names every object has are ordinary words here.
+    ["ls; constructor", "List files and run constructor"],
+    ["ls; __proto__", "List files and run __proto__"],
+    ["git constructor", "Run git constructor"],
+    ["git status && git toString", "Check git status and run git toString"],
+    // A filter or a reader that writes.
+    ["ls | sort > list", "List files and write list"],
+    ["ls | sort -o list", undefined],
+    ["cat input | sed -i s/a/b/ file", "Read input and edit file"],
+    ["sed --in-place s/a/b/ file", "Edit file"],
+    ["sed '-i' s/a/b/ file", "Edit file"],
+    ["sed -n 'w copy' file", undefined],
+    ["cat a; > file", "Read a and write file"],
+    ["{ ls; pwd; } > out.txt", "List files and write out.txt"],
+    ["cat a >| b", "Write b"],
+    ["ls >& all.txt", "Write all.txt"],
+    ["ls 2> err.txt", "Write err.txt"],
+    ["echo hi >&2; ls 2>&1 >/dev/null", "List files"],
+    ["cargo test > run.log", "Run tests and write run.log"],
+    ["git diff --output=a.patch", undefined],
+    ["find . -fprint list", undefined],
+    ["fd tmp -x rm", undefined],
+    ["ls > 1", "Write files"],
+    ["ls >& 2", "List files"],
+    ["cat a | uniq - b", undefined],
+    ["ls; trap 'rm a' EXIT", undefined],
+    ["ls | awk '{ print > \"out\" }'", undefined],
+    ["perl -pi -e s/a/b/ file", undefined],
+    ["curl -so app.zip https://example.com/a", "Download files"],
+    ["curl -s -o /dev/null https://example.com/a", "Run curl"],
+    ["eval \"$X\"; ls", undefined],
+    // The delete is named, not counted in "and 2 more".
+    ["ls; cat a; grep foo b; rm c", "Delete files, list files and 2 more"],
+    ["cat a; ls; cp a b; rm c", "Delete files, copy files and 2 more"],
+    // A wrapper's own flags.
+    ["sudo -n rm file", "Delete files"],
+    ["sudo -u app rm file", "Delete files"],
+    ["ls | xargs -n 1 rm", "List files and delete files"],
+    ["sudo --unknown x rm file", undefined],
+    ["command -v rm", undefined],
+    // Quotes, comments and heredocs.
+    ['git status; echo "<<EOF"\nrm file', "Check git status and delete files"],
+    ["git status # it's fine\nrm file", "Check git status and delete files"],
+    ["git status; r'm' file", "Check git status and delete files"],
+    ["cat <<A <<B > out\nls\nA\nls\nB\nrm file", "Write out and delete files"],
+    ["cat <<EOF > out\n$(rm file)\nEOF", undefined],
+    ['ls "$(rm file)"', undefined],
+    ["ls 'unclosed", undefined],
+    // Substitutions, functions, arrays, tests.
+    ["cat $(rm file) a", "Delete files and read files"],
+    ["ls `rm file`", "Delete files and list files"],
+    ["f() { rm file; }; ls", "Delete files and list files"],
+    ["A=(rm file); ls", "List files"],
+    ["if [[ $a > b && -f c ]]; then rm file; fi", "Delete files"],
+    ["ls; $TOOL rm", undefined],
+    ["ls; source deploy.sh", "List files and run deploy.sh"],
+  ];
+  for (const [command, title] of honest) it(`does not mislead on ${JSON.stringify(command)}`, () => expect(commandTitle(command)).toBe(title as string));
+
+  it("never throws, and answers text or nothing, whatever the command", () => {
+    const parts = ["ls", "rm", "sed", "git", "cat", "bash", "-c", "-i", "-n", "xargs", "sudo", "constructor", "__proto__", "hasOwnProperty", "toString", "'", '"', "`", "$", "$(", "${", "(", ")", "((", "))",
+      "{", "}", "[[", "]]", "<<EOF", "<<-'A B'", "EOF", "<<<", "<", ">", ">>", ">&", "&>", "2>&1", ">|", "|", "||", "&&", "&", ";", ";;", "\\", "\n", "\r", "\t", " ", " ", " ", "#", "=", "A=(", "*", "~", "/", "é", "漢", "\u{1f600}", "\ud800", "\0", "\u2028"];
+    let seed = 188;
+    const next = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+    for (let i = 0; i < 20_000; i += 1) {
+      const command = Array.from({ length: 1 + next(14) }, () => parts[next(parts.length)]).join("");
+      const title = commandTitle(command);
+      if (title !== undefined && (typeof title !== "string" || title === "" || title.includes("\n"))) throw new Error(JSON.stringify([command, title]));
+    }
+    for (const part of parts) commandTitle(part.repeat(Math.floor(20_000 / part.length)));
   });
 
   it("stays silent when no step is worth naming", () => {
