@@ -2,10 +2,12 @@
 //! `vieneu` engine in V5, so until then only the tests reach this module.
 #![allow(dead_code)]
 
+pub(crate) mod audio;
 pub(crate) mod codec;
 pub(crate) mod model;
 pub(crate) mod npy;
 pub(crate) mod runtime;
+pub(crate) mod text;
 
 #[cfg(test)]
 mod spike;
