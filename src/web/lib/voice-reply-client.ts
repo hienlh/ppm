@@ -9,6 +9,30 @@ import type { VoiceReplyEntry } from "../../shared/voice-reply-events";
 
 export interface TtsVoiceView { sid: number; name: string; gender: "female" | "male" }
 
+/** One speech model the host can install (ppm/177): Supertonic 3, VieNeu-TTS v3 Turbo fp32 and int8. */
+export interface TtsModelView {
+  id: string;
+  name: string;
+  langs: string[];
+  voices: TtsVoiceView[];
+  defaultVoice: number;
+  sampleRate: number;
+  license: {
+    id: string; name: string; url: string;
+    /** How the license is agreed to: OpenRAIL-M lists its use restrictions, Apache/MIT their NOTICE and caveats. */
+    kind: "openRail" | "apache2" | "mit";
+    notice: string;
+    caveats: string[];
+    restrictions: string[];
+  };
+  installed: boolean;
+  downloadBytes: number;
+  /** What the model asks of the computer, one line. */
+  cpuNote: string;
+  /** False for a model this CPU cannot run (VieNeu int8 without VNNI): Install is refused, and it never reads. */
+  int8Supported: boolean;
+}
+
 export interface TtsStatusView {
   supported: boolean;
   installed: boolean;
@@ -16,18 +40,23 @@ export interface TtsStatusView {
   downloadBytes: number;
   license: { id: string; name: string; url: string };
   licenseAccepted: { model: string; license: string; at: string } | null;
-  job: { phase: string; receivedBytes: number; totalBytes: number; done: boolean; error: string | null } | null;
+  job: { modelId: string; phase: string; receivedBytes: number; totalBytes: number; done: boolean; error: string | null } | null;
   missingTool: string | null;
   voices: TtsVoiceView[];
   restrictions: string[];
   /** Without ffmpeg a reply is a WAV: PPM plays it, Telegram gets no voice note. */
   ffmpeg: boolean;
   settings: VoiceReplyConfig;
+  /** Every model, installed or not. Absent from a server before ppm/177. */
+  models?: TtsModelView[];
+  /** The model and voice replies read with before any language is known; null when none can. */
+  reads?: { model: string; sid: number } | null;
 }
 
 export const fetchTtsStatus = () => api.get<TtsStatusView>("/api/speech/tts/status");
-export const installTts = (acceptLicense: boolean) => api.post<TtsStatusView>("/api/speech/tts/install", { acceptLicense });
-export const uninstallTts = () => api.post<TtsStatusView>("/api/speech/tts/uninstall", {});
+export const installTts = (model: string, acceptLicense: boolean) => api.post<TtsStatusView>("/api/speech/tts/install", { model, acceptLicense });
+/** Removes one model and whatever only it uses (the last one takes the whole engine with it). */
+export const uninstallTts = (model: string) => api.post<TtsStatusView>("/api/speech/tts/uninstall", { model });
 export const putVoiceReplySettings = (patch: VoiceReplyPatch) => api.put<VoiceReplyConfig>("/api/speech/voice-reply-settings", patch);
 export const fetchVoiceReplies = (sessionId: string) =>
   api.get<Record<string, VoiceReplyEntry>>(`/api/speech/voice-replies?session=${encodeURIComponent(sessionId)}`);
@@ -99,7 +128,7 @@ export function voiceEngineChanged(): void {
 }
 
 /** "Listen": the fixed sentence read in this voice, as a blob URL the caller revokes. */
-export async function previewVoice(opts: { sid: number; speed: number; quality: string; lang: string }): Promise<string> {
+export async function previewVoice(opts: { model?: string; sid: number; speed: number; quality: string; lang: string }): Promise<string> {
   const token = getAuthToken();
   const res = await fetch("/api/speech/tts/preview", {
     method: "POST",

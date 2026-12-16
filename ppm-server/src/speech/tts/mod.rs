@@ -47,7 +47,7 @@ pub(crate) fn ffmpeg_available() -> bool {
 }
 
 fn status_view(home: &Path, slot: &install::JobSlot, settings: Value) -> Value {
-    let mut view = install::status(home, slot, crate::speech::catalog::current_platform(), crate::speech::catalog::current_arch(), &settings);
+    let mut view = install::status(home, slot, crate::speech::catalog::current_platform(), crate::speech::catalog::current_arch(), &settings, catalog::vnni_supported());
     view["ffmpeg"] = json!(ffmpeg_available());
     view["settings"] = settings;
     view
@@ -166,7 +166,7 @@ async fn post_preview(State(s): State<Server>, body: Bytes) -> Response {
     // The model and voice replies read with before any language is known.
     let home = s.home.clone();
     let installed = tokio::task::spawn_blocking(move || install::installed_models(&home)).await.unwrap_or_default();
-    let Some(reads) = choice::default_reads(&chosen, &installed) else { return not_installed() };
+    let Some(reads) = choice::default_reads(&chosen, &installed, catalog::vnni_supported()) else { return not_installed() };
     let needs = reads.model.needs_mb;
     if tokio::task::spawn_blocking(move || memory_too_low(needs)).await.unwrap_or(false) {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "The machine is out of memory; Listen can wait");
