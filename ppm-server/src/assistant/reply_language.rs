@@ -247,12 +247,6 @@ fn save(home: &Path, language: ReplyLanguage) {
     }
 }
 
-/// The language last learned for the PPM folder `home`, or `None`.
-pub(crate) fn current(home: &Path) -> Option<ReplyLanguage> {
-    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    held.entry(home.to_owned()).or_insert_with(|| load(home)).language
-}
-
 /// Learns from a message the user may have written to a manager chat or the Assistant, and returns the language now
 /// held. Never fails: a turn is never refused over this.
 pub(crate) fn observe(home: &Path, origin: &str, message: &str) -> Option<ReplyLanguage> {
@@ -412,7 +406,7 @@ mod tests {
     fn the_language_ppm_keeps() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        assert_eq!(current(home), None);
+        assert_eq!(load(home).language, None);
         assert_eq!(observe(home, "ws", VI), Some(ReplyLanguage::Vietnamese));
         assert_eq!(observe(home, "session", &user_words("OK", true, None)), Some(ReplyLanguage::Vietnamese));
         assert_eq!(observe(home, "session", &user_words(EN_DRAFT, false, None)), Some(ReplyLanguage::Vietnamese));
