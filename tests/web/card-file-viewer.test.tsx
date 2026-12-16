@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { installDom, installGlobal, mount, uninstallDom } from "./helpers/react-dom";
 installDom();
+const { act } = await import("react");
 const { CardFileTab } = await import("../../src/web/components/card-file/card-file-tab");
 const { offersOpen, cardFileView } = await import("../../src/web/lib/card-file-view");
 const { openCardFile } = await import("../../src/web/components/assistant/cards/open-card-file");
@@ -45,6 +46,62 @@ test("Markdown is rendered from the route's bytes", async () => {
   try {
     await new Promise(r => setTimeout(r, 60));
     expect(view.container.querySelector("[data-card-file-viewer-body] h1")?.textContent).toBe("Heading");
+  } finally { await view.unmount(); }
+});
+
+const HOSTILE = [
+  "# Notes",
+  "An absolute path in plain text: D:/work/notes.txt and /etc/passwd and C:\\Users\\me\\secret.txt.",
+  "Inline code paths: `D:/work/code.ts` and `src/web/app.tsx:12`.",
+  "An explicit file link: [open the file](src/web/app.tsx) and [absolute](D:/work/notes.txt) and [with line](src/web/app.tsx:12).",
+  "Raw HTML: <script>fetch('/api/fs/read?path=/etc/passwd')</script> <iframe src=\"https://evil.example\"></iframe> <b>bold</b> <img src=x onerror=\"alert(1)\">",
+  "<svg onload=\"alert(1)\"><circle r=\"4\"/></svg>",
+  "Links: [js](javascript:alert(1)) [data](data:text/html,x) [web](https://example.com/page)",
+  "A picture: ![pic](D:/work/pic.png) ![remote](https://example.com/x.png)",
+].join("\n\n");
+
+test("hostile Markdown in an attachment is inert: no file lookup, no editor tab, no HTML, no live javascript: link", async () => {
+  const asked = serve(meta("notes.md"), HOSTILE);
+  const editorTabs = () => Object.values(usePanelStore.getState().panels).flatMap(p => p.tabs).filter(t => t.type === "editor").length;
+  const before = editorTabs();
+  const view = await mount(<CardFileTab metadata={{ fileId: ID }} />);
+  try {
+    await new Promise(r => setTimeout(r, 150));
+    const body = view.container.querySelector<HTMLElement>("[data-card-file-viewer-body]")!;
+    expect(body).not.toBeNull();
+    // the text is there as text
+    expect(body.textContent).toContain("D:/work/notes.txt");
+    expect(body.textContent).toContain("src/web/app.tsx:12");
+    // nothing was parsed as HTML
+    for (const tag of ["script", "iframe", "svg", "circle", "b", "img"]) expect(body.querySelector(tag)).toBeNull();
+    // the only live link is the web one, in a new tab; javascript:, data:, file paths and the absolute path are plain text
+    const links = [...body.querySelectorAll("a")];
+    expect(links.map(a => a.getAttribute("href"))).toEqual(["https://example.com/page"]);
+    expect(links[0]!.getAttribute("target")).toBe("_blank");
+    expect(links[0]!.getAttribute("rel")).toContain("noopener");
+    expect(body.innerHTML.toLowerCase()).not.toContain("javascript:");
+    // a picture is only named, never loaded
+    expect(body.querySelectorAll("[data-card-file-image]").length).toBe(2);
+    // pressing on every link-like thing and on the code spans changes nothing
+    for (const el of body.querySelectorAll<HTMLElement>("a, code, span")) await act(async () => { el.click(); });
+    await new Promise(r => setTimeout(r, 100));
+    expect(asked.some(a => a.includes("/api/fs/"))).toBe(false);
+    expect(asked.every(a => a.includes("/api/card-files/"))).toBe(true);
+    expect(editorTabs()).toBe(before);
+    expect(body.querySelector("[data-card-file-markdown]")).not.toBeNull();
+  } finally { await view.unmount(); }
+});
+
+test("an SVG attachment is shown as text, not drawn", async () => {
+  const svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"><script>alert(2)</script><circle r=\"4\"/></svg>";
+  const asked = serve(meta("logo.svg"), svg);
+  const view = await mount(<CardFileTab metadata={{ fileId: ID }} />);
+  try {
+    await new Promise(r => setTimeout(r, 60));
+    const body = view.container.querySelector<HTMLElement>("[data-card-file-viewer-body]")!;
+    expect(body.querySelector("[data-card-file-text]")?.textContent).toBe(svg);
+    for (const tag of ["svg", "script", "circle", "img"]) expect(body.querySelector(tag)).toBeNull();
+    expect(asked.some(a => a.includes("/api/fs/"))).toBe(false);
   } finally { await view.unmount(); }
 });
 

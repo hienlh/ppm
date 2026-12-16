@@ -1,7 +1,8 @@
 /**
  * A card's file, read-only: the tab "Open" on a report card's file opens. It reads one registered
  * copy by id (`/api/card-files/<id>/info` and the bytes route) and shows it the way its kind allows:
- * a picture, a video, Markdown (rendered with the chat's no-HTML renderer), or other text as it is.
+ * a picture, a video, Markdown (drawn inert by `card-file-markdown.tsx`: no path lookups, no editor
+ * navigation, no HTML), or other text as it is.
  * A PDF opens in the browser's own viewer in a new tab, and what cannot be shown here (a workbook,
  * a document, anything large or binary) is Download only. Nothing here can change the file.
  */
@@ -10,7 +11,7 @@ import { Download, ExternalLink, Loader2 } from "@/lib/icons";
 import { api } from "@/lib/api-client";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
-import { MarkdownRenderer } from "@/components/shared/markdown-renderer";
+import { CardFileMarkdown } from "./card-file-markdown";
 import { cardFileUrl } from "@/components/assistant/cards/card-file-url";
 import { cardFileView, isViewableInPpm } from "@/lib/card-file-view";
 import { formatFileSize, type CardFile } from "../../../shared/card-files";
@@ -62,7 +63,7 @@ export function CardFileTab({ metadata }: { metadata?: Record<string, unknown> }
       <div className="min-h-0 flex-1 overflow-auto p-4" data-card-file-viewer-body="">
         {view.mode === "image" && <img src={cardFileUrl(file.id)} alt={file.name} className="mx-auto max-h-full max-w-full object-contain" />}
         {view.mode === "video" && <video src={cardFileUrl(file.id)} controls className="mx-auto max-h-full max-w-full" />}
-        {view.mode === "markdown" && text !== null && <div className="card-markdown mx-auto max-w-[80ch] break-words text-sm text-text"><MarkdownRenderer content={text} card /></div>}
+        {view.mode === "markdown" && text !== null && <div className="card-markdown mx-auto max-w-[80ch] break-words text-sm text-text"><CardFileMarkdown content={text} /></div>}
         {view.mode === "code" && text !== null && <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-text" data-card-file-text="">{text}</pre>}
         {!isViewableInPpm(view.mode) && <p className="py-10 text-center text-sm text-text-secondary">{view.tooLarge ? "This file is too large to read here." : "This kind of file cannot be shown here."} Download it to open it.</p>}
         {view.mode === "pdf" && <p className="py-10 text-center text-sm text-text-secondary">A PDF opens in your browser's own viewer.</p>}
