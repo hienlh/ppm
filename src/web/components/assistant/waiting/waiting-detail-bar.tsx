@@ -3,16 +3,20 @@ import { cn } from "@/lib/utils";
 import { ICON_CONTROL_SIZE, TEXT_BUTTON } from "@/lib/control-size";
 
 const ICON_BUTTON = cn(ICON_CONTROL_SIZE, "inline-flex shrink-0 items-center justify-center rounded-full text-text-secondary transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text disabled:opacity-35 disabled:can-hover:hover:bg-transparent [&_svg]:size-4");
-const GHOST = cn(TEXT_BUTTON, "inline-flex shrink-0 items-center whitespace-nowrap text-text-secondary transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text disabled:opacity-35");
+// Below `md` Open chat and Dismiss are icons only, so they take the small icon button's size (22px), not a text button's.
+const GHOST = cn(TEXT_BUTTON, "inline-flex shrink-0 items-center whitespace-nowrap max-md:h-[22px] max-md:min-w-[22px] max-md:justify-center max-md:px-0 text-text-secondary transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text disabled:opacity-35");
 
 /**
  * The strip over the open request: Back (a phone only), "2 of 7" with up and down, then Open chat
  * and Dismiss on the right. On a phone Open chat and Dismiss are icons (their names stay for screen
- * readers). Dismiss is left out for a card that cannot be dismissed (an approval, a question).
+ * readers). Dismiss is always there; for a card the server will not let the user dismiss (an
+ * approval, a question, a rules change) it is off, with the reason as its tooltip.
  */
-export function WaitingDetailBar({ position, total, onPrev, onNext, onBack, onOpenChat, openChatDisabled, onDismiss, busy }: {
+export function WaitingDetailBar({ position, total, onPrev, onNext, onBack, onOpenChat, openChatDisabled, onDismiss, dismissable, busy }: {
   position: number; total: number; onPrev: () => void; onNext: () => void; onBack: () => void;
-  onOpenChat: () => void; openChatDisabled: boolean; onDismiss?: () => void; busy: boolean;
+  onOpenChat: () => void; openChatDisabled: boolean; onDismiss: () => void;
+  /** False for a kind the server does not let the user dismiss (approval, question, rules change): shown, but off. */
+  dismissable: boolean; busy: boolean;
 }) {
   return (
     <div className="flex shrink-0 items-center gap-0.5 border-b border-border-soft px-3 py-2" data-waiting-bar="">
@@ -24,11 +28,10 @@ export function WaitingDetailBar({ position, total, onPrev, onNext, onBack, onOp
       <button type="button" className={GHOST} onClick={onOpenChat} disabled={openChatDisabled} aria-label="Open chat" title="Open manager chat">
         <ExternalLink className="size-3.5" /><span className="max-md:hidden">Open chat</span>
       </button>
-      {onDismiss && (
-        <button type="button" className={GHOST} onClick={onDismiss} disabled={busy} aria-label="Dismiss" title="Dismiss this request">
-          <X className="size-3.5" /><span className="max-md:hidden">Dismiss</span>
-        </button>
-      )}
+      <button type="button" className={GHOST} onClick={onDismiss} disabled={busy || !dismissable} aria-label="Dismiss"
+        title={dismissable ? "Dismiss this request" : "This request is answered, not dismissed"}>
+        <X className="size-3.5" /><span className="max-md:hidden">Dismiss</span>
+      </button>
     </div>
   );
 }

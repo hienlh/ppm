@@ -13,7 +13,7 @@ import { applyOpenCardResult, isReportCard, useOpenCardsStore } from "@/stores/a
 import { resyncAssistantWaiting } from "@/stores/assistant-waiting-store";
 import { restoreAssistantCard } from "@/lib/assistant-cards-api";
 import { cardWithdrawal, type AssistantCard } from "../../../../shared/assistant-cards";
-import { undoHeldAnswer, useHeldAnswers } from "./waiting-held-answers";
+import { UNDO_WINDOW_MS, undoHeldAnswer, useHeldAnswers } from "./waiting-held-answers";
 
 /** What to say about a card that stopped waiting after the user dealt with it; null to say nothing. */
 export function departureText(card: AssistantCard): { text: string; canUndo: boolean } | null {
@@ -42,12 +42,23 @@ export function useInboxAnnouncements({ viewed, show, onRestore }: {
   // An answer that went out after its five seconds was said when it was given.
   const said = useRef(new Set<string>());
 
+  const sent = useHeldAnswers(s => s.sent);
+  const sentSeen = useRef(useHeldAnswers.getState().sent?.nonce ?? 0);
+  // Once it really went out the toast says so (only if nothing newer replaced it meanwhile).
+  useEffect(() => {
+    if (!sent || sent.nonce === sentSeen.current) return;
+    sentSeen.current = sent.nonce;
+    // Never over the toast of a newer answer that still has its Undo.
+    if (useHeldAnswers.getState().ids.length === 0) show(sent.text);
+  }, [sent, show]);
+
   useEffect(() => {
     if (!held || held.nonce === heldSeen.current) return;
     heldSeen.current = held.nonce;
     said.current.add(held.card.id);
-    show(held.text, () => {
+    show(`${held.text} · sending in ${UNDO_WINDOW_MS / 1000} s`, () => {
       const back = undoHeldAnswer(held.card.id);
+      said.current.delete(held.card.id);
       if (back) onRestore(back); else show("Already sent");
     });
   }, [held, show, onRestore]);

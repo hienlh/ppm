@@ -743,3 +743,10 @@ html, body {
 :root[data-console-host-frame] [data-window-kind="remote-desktop"] {
   z-index: 38 !important;
 }
+
+/* "Waiting on you": every control a keyboard can reach shows a ring from the ring token. It is an inset
+   outline, so no scroll box or rounded clip cuts it off, and it does not touch the box-shadows buttons carry. */
+[data-waiting-window] :is(button, a, textarea, input, [role="tab"]):focus-visible {
+  outline: 2px solid var(--color-ring);
+  outline-offset: -2px;
+}

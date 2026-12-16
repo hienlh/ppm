@@ -4,6 +4,7 @@
 // Usage: PORT=<odd> PLAYWRIGHT_MODULE=<index.mjs> CHROME=<chrome.exe> PPM_RS_BINARY=<exe> PPM_RS_WEB=<dist/web> node waiting-window-e2e.mjs <out dir>
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -54,14 +55,25 @@ for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending
 
 const esc = (s) => s.replaceAll("'", "''");
 const MIN = 60_000;
-const files = [{ id: "a".repeat(32), name: "help-centre-answers-full.md", size: 53248, kind: "other", mime: "text/markdown", sha256: "a".repeat(64) },
-  { id: "b".repeat(32), name: "help-centre-answers-clean.md", size: 12288, kind: "other", mime: "text/markdown", sha256: "b".repeat(64) }];
+// A card file is two files in <home>/card-files: <id>.bin (the bytes) and <id>.json (the record the server reads).
+const FILE_TEXT = "# Help-centre answers\n\nFictional sample content for the download check.\n";
+const stage = (id, name) => {
+  const dir = join(rsHome, "card-files"); mkdirSync(dir, { recursive: true });
+  const bytes = Buffer.from(FILE_TEXT), sha256 = createHash("sha256").update(bytes).digest("hex");
+  const meta = { id, name, size: bytes.length, kind: "other", mime: "text/markdown", sha256 };
+  writeFileSync(join(dir, `${id}.bin`), bytes);
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify({ ...meta, projectPath: projects.studio, createdAt: new Date().toISOString() }));
+  return meta;
+};
+const files = [stage("a".repeat(32), "help-centre-answers-full.md"), stage("b".repeat(32), "help-centre-answers-clean.md")];
 // id order is the order they are drawn in: urgent, then the decisions oldest first, then the reports.
 const KINDS = [
   { n: 1, kind: "urgent", project: "alpha", age: 5, title: "Merge ppm/298 into main?", body: "The branch is ready.\n\n- 3 files changed\n- Merges into `main`", pay: { options: [{ id: "merge", label: "Merge now", description: "Merge and start the release check." }, { id: "wait", label: "Wait for review", description: "Keep the branch open." }], rev: 1, expiresAt: () => Date.now() + 20 * MIN }, tag: "decision" },
   { n: 2, kind: "needs_decision", project: "beta", age: 240, title: "Which provider should we use for ID checks, given that both support the checks we need and only one has clear audit records?", body: "Both providers work:\n\n- **Harbor ID** — simple\n- **Cedar Verify** — configurable", pay: { options: [{ id: "harbor", label: "Harbor ID" }, { id: "cedar", label: "Cedar Verify" }], rev: 1 }, tag: "decision" },
   { n: 4, kind: "approval", project: "alpha", age: 180, title: "Install development build 8eb504d?", body: "", pay: { deciding: { kind: "command", title: "Install development build", facts: [{ label: "Build", value: "8eb504d" }], text: "ppm install --build 8eb504d", complete: true } }, tag: "approval" },
   { n: 5, kind: "question", project: "studio", age: 120, title: "Which cover direction should we use?", body: "", pay: { questions: [{ id: "cover", header: "Cover", question: "Pick one, or describe what you would change.", options: [{ label: "Direction A" }, { label: "Direction B" }], allowsFreeText: true }] }, tag: "question" },
+  { n: 9, kind: "question", project: "studio", age: 110, title: "Which platforms should the first release support?", body: "", pay: { questions: [{ id: "platforms", header: "Platforms", question: "Pick every platform the first release should support.", multiSelect: true, allowsFreeText: true, options: [{ label: "iOS", description: "iPhone and iPad" }, { label: "Android" }, { label: "Web", description: "Works in any browser" }, { label: "Desktop" }] }] }, tag: "question-multi" },
+  { n: 10, kind: "question", project: "studio", age: 100, title: "Which launch week works best for the announcement?", body: "", pay: { questions: [{ id: "week", header: "Timing", question: "Pick the week.", options: [{ label: "Week 1", description: "Right after the release check" }, { label: "Week 2" }, { label: "Week 3", description: "After the holiday" }, { label: "Week 4" }], allowsFreeText: true }] }, tag: "question" },
   { n: 3, kind: "needs_decision", project: "alpha", age: 75, title: "Should the preview open in dark mode by default?", body: "Only the default changes.", pay: { does: "Tells the manager to go ahead.", rev: 1 }, tag: "decision" },
   { n: 6, kind: "rules_change", project: "beta", age: 60, title: "Add a rule: keep release notes short", body: "Applies to all future work in beta.", pay: { rulesHash: "scratch", rulesComplete: true, changes: [{ op: "add", line: "Summarise user-visible changes first." }] }, tag: "rules" },
   { n: 7, kind: "done", project: "studio", age: 30, title: "Help-centre answers drafted: 37 of 39 ready", body: "- **20 answers** came straight from the product.\n\nThe full and the clean versions are attached.", pay: { files }, tag: "report-files" },
@@ -81,7 +93,8 @@ const waitFor = async (what, fn, ms = 45000) => {
   assert.fail("Timed out: " + what);
 };
 const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 0.6, `${what}: ${actual} != ${expected}`);
-const ORDER = [1, 2, 4, 5, 3, 6, 7, 8];
+const ORDER = [1, 2, 4, 5, 9, 10, 3, 6, 7, 8];
+const TOTAL = ORDER.length;
 
 browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
 const errors = [];
@@ -100,18 +113,44 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await pg.goto(base + "/waiting");
   const win = pg.locator("[data-waiting-window]:visible");
   await win.waitFor({ timeout: 45000 });
-  await waitFor("eight rows", async () => (await win.locator("[data-waiting-item]").count()) === 8);
+  await waitFor("all rows", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
   await waitFor("requested theme", async () => pg.locator("html").evaluate((e, t) => e.classList.contains("dark") === (t === "dark"), theme));
   const clearToasts = async () => { await pg.waitForTimeout(1200); for (const close of await pg.locator("[data-sonner-toast] [data-close-button]").all()) await close.click(); await pg.waitForTimeout(300); };
   await clearToasts();
   const shot = (suffix) => (phone ? pg : win).screenshot({ path: join(out, `${name}-${suffix}.png`) });
   const h = (loc) => loc.evaluate((e) => e.getBoundingClientRect().height);
+  // WCAG contrast of an element's text against what is really behind it (every translucent layer composited).
+  const contrast = (loc) => loc.evaluate((el) => {
+    const parse = (c) => {
+      let m = c.match(/^rgba?\(([^)]+)\)/);
+      if (m) { const p = m[1].split(/[ ,/]+/).filter(Boolean).map(Number); return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1]; }
+      m = c.match(/^color\(srgb ([^)]+)\)/);
+      if (m) { const p = m[1].split(/[ /]+/).filter(Boolean).map(Number); return [p[0] * 255, p[1] * 255, p[2] * 255, p.length > 3 ? p[3] : 1]; }
+      return null;
+    };
+    const over = (top, bottom) => [0, 1, 2].map((i) => top[i] * top[3] + bottom[i] * (1 - top[3])).concat(1);
+    const layers = [];
+    for (let e = el; e; e = e.parentElement) {
+      const bg = parse(getComputedStyle(e).backgroundColor);
+      if (bg && bg[3] > 0) { layers.push(bg); if (bg[3] >= 1) break; }
+    }
+    const solid = getComputedStyle(document.documentElement).getPropertyValue("--bg-solid").trim().replace("#", "");
+    let base = layers.length && layers[layers.length - 1][3] >= 1 ? layers.pop() : [0, 2, 4].map((i) => parseInt(solid.slice(i, i + 2), 16)).concat(1);
+    while (layers.length) base = over(layers.pop(), base);
+    const fg = parse(getComputedStyle(el).color);
+    if (!fg || base.some((v) => Number.isNaN(v))) return null;
+    const text = over(fg, base);
+    const lum = (c) => { const [r, g, b] = c.slice(0, 3).map((v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+    const [hi, lo] = [lum(text), lum(base)].sort((a, b) => b - a);
+    return (hi + 0.05) / (lo + 0.05);
+  });
+  const audit = async (loc, what) => { const c = await contrast(loc); assert.ok(c !== null && c >= 4.5, `${what}: contrast ${c === null ? "unreadable" : c.toFixed(2)} is under 4.5:1 (${name})`); };
 
   // ---- list: groups, order, header, filters, row anatomy
   assert.deepEqual(await win.locator("[data-waiting-group] h3").allInnerTexts().then((a) => a.map((t) => t.replace(/\d+$/, "").trim().toLowerCase())), ["urgent", "needs your answer", "to read"]);
   assert.deepEqual(await win.locator("[data-waiting-item]").evaluateAll((els) => els.map((e) => e.getAttribute("data-waiting-item"))), ORDER.map(idOf));
-  assert.equal(await win.locator("[data-waiting-summary]").innerText(), "6 need an answer · 2 to read");
-  assert.equal(await win.getByRole("tablist", { name: "Kind filters" }).innerText().then((t) => t.replace(/\s+/g, "")), "All8Needsanswer6Reports2");
+  assert.equal(await win.locator("[data-waiting-summary]").innerText(), `${TOTAL - 2} need an answer · 2 to read`);
+  assert.equal(await win.getByRole("tablist", { name: "Kind filters" }).innerText().then((t) => t.replace(/\s+/g, "")), `All${TOTAL}Needsanswer${TOTAL - 2}Reports2`);
   for (const tab of await win.getByRole("tab").all()) near(await h(tab), phone ? 26 : 28, "segment height");
   for (const chip of await win.getByRole("navigation", { name: "Project filters" }).getByRole("button").all()) near(await h(chip), phone ? 26 : 28, "project chip height");
   assert.equal(await win.locator("[data-waiting-count], [data-waiting-decisions], [data-waiting-reports]").count(), 0, "the pair of count icons is gone");
@@ -119,7 +158,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.ok(await win.locator("[data-waiting-item]").first().locator("[data-waiting-time]").evaluate((e) => getComputedStyle(e).fontWeight >= 600), "due time is bold red");
   const longTitle = win.locator(`[data-waiting-item="${idOf(2)}"] > span > span`).first();
   assert.ok((await h(longTitle)) > 24 && (await h(longTitle)) < 45, "a long title wraps to two lines, not one and not cut");
-  assert.ok(await win.locator("[data-waiting-item][data-unread]").count() >= 7, "unread dots before anything is opened");
+  assert.ok(await win.locator("[data-waiting-item][data-unread]").count() >= TOTAL - 1, "unread dots before anything is opened");
   assert.equal(await win.locator("[data-waiting-hint]").evaluate((e) => getComputedStyle(e).display === "none"), phone, "keyboard hints only on a desktop");
   await shot("list");
   if (!phone) assert.equal(await win.locator("[data-waiting-item][aria-current='true']").getAttribute("data-waiting-item"), idOf(1), "first request is open on a desktop");
@@ -132,23 +171,35 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
 
   // ---- one detail per kind
   for (const k of KINDS) {
+    // scroll the request that is open to its bottom first: the next one must still open at its top
+    await detail.locator("[data-waiting-scroll]").evaluate((e) => { e.scrollTop = e.scrollHeight; }).catch(() => {});
     await openRow(k.n);
+    assert.equal(await detail.locator("[data-waiting-scroll]").evaluate((e) => e.scrollTop), 0, "opens at the top");
+    assert.ok(await detail.locator("[data-card-title]").evaluate((t) => { const s = t.closest("[data-waiting-scroll]").getBoundingClientRect(); return t.getBoundingClientRect().top >= s.top - 0.5; }), "the title is not cut off at the top");
+    assert.equal(await win.getByRole("button", { name: "Open chat", exact: true }).count(), 1, "exactly one Open chat in the window");
+    assert.equal(await win.locator("[data-waiting-bar]").getByRole("button", { name: "Open chat", exact: true }).count(), 1, "and it is the top bar's");
+    assert.equal(await detail.getByRole("button", { name: /Open chat/ }).count(), 0, "none under the reply area");
     assert.equal(await detail.locator("[data-card-title]").count(), 1, "title written once");
     assert.equal(await detail.locator("[data-card-title]").evaluate((e) => getComputedStyle(e).fontSize), "18px");
     assert.match(await detail.locator("[data-waiting-from]").innerText(), new RegExp(`^From the ${k.project} manager · `));
-    assert.match(await win.locator("[data-waiting-position]").innerText(), new RegExp(`^${ORDER.indexOf(k.n) + 1} of 8$`));
+    assert.match(await win.locator("[data-waiting-position]").innerText(), new RegExp(`^${ORDER.indexOf(k.n) + 1} of ${TOTAL}$`));
     for (const icon of await win.locator("[data-waiting-bar] button svg").locator("xpath=..").all()) if (await icon.isVisible()) assert.ok((await h(icon)) <= 28, "bar buttons are small");
     near(await h(win.getByRole("button", { name: "Previous request" })), phone ? 22 : 24, "prev height");
-    near(await h(win.locator("[data-waiting-bar]").getByRole("button", { name: "Open chat" })), phone ? 26 : 28, "Open chat height");
-    if (k.kind !== "approval" && k.kind !== "question" && k.kind !== "rules_change") {
-      near(await h(win.locator("[data-waiting-bar]").getByRole("button", { name: "Dismiss" })), phone ? 26 : 28, "Dismiss height");
-      assert.equal(await win.locator("[data-waiting-bar]").getByRole("button", { name: "Dismiss" }).innerText().then((t) => t.trim() !== ""), !phone, "Dismiss has a label on a desktop and is an icon on a phone");
-    } else assert.equal(await win.locator("[data-waiting-bar]").getByRole("button", { name: "Dismiss" }).count(), 0, "not dismissable");
+    // icon-only on a phone, so the small icon button's 22px; a 28px text button on a desktop
+    near(await h(win.locator("[data-waiting-bar]").getByRole("button", { name: "Open chat" })), phone ? 22 : 28, "Open chat height");
+    // Dismiss is in the top bar for every kind: a text button on a desktop, an icon with a name on a phone;
+    // the server only lets decisions and reports be dismissed, so for the others it is shown but off
+    const dismiss = win.locator("[data-waiting-bar]").getByRole("button", { name: "Dismiss", exact: true });
+    assert.equal(await dismiss.count(), 1, "Dismiss is shown");
+    assert.equal(await dismiss.isVisible(), true);
+    near(await h(dismiss), phone ? 22 : 28, "Dismiss height");
+    assert.equal(await dismiss.innerText().then((t) => t.trim() !== ""), !phone, "Dismiss has a label on a desktop and is an icon on a phone");
+    assert.equal(await dismiss.isDisabled(), ["approval", "question", "rules_change"].includes(k.kind), "Dismiss is on exactly where the server allows it");
     assert.equal(await win.getByRole("button", { name: "Back to the list" }).isVisible(), phone);
     if (k.tag === "decision") {
       const tiles = detail.locator("[data-question-option]");
       assert.ok((await tiles.count()) >= 1);
-      for (const t of await tiles.all()) assert.ok((await h(t)) >= (phone ? 52 : 48) - 0.5, "tile is large");
+      for (const t of await tiles.all()) assert.ok((await h(t)) >= 32, "tile is as tall as its words, and no shorter than a text button");
       assert.equal(await detail.locator("[data-decision-reply]").getAttribute("placeholder"), "Or answer in your own words…");
       assert.equal(await detail.locator("[data-decision-attach]").count(), 1);
       assert.equal(await detail.locator("[data-decision-send]").count(), 1);
@@ -156,8 +207,19 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
       assert.equal(await detail.locator("[data-decision-send]").isDisabled(), true, "send waits for words");
     }
     if (k.tag === "approval") for (const label of ["Allow", "Deny"]) near(await h(detail.getByRole("button", { name: label, exact: true })), phone ? 26 : 28, label);
-    if (k.tag === "question") assert.ok(await detail.locator("[data-card-question-form]").count());
-    if (k.tag === "rules") for (const label of ["Approve rule", "Ask for changes", "Revert"]) near(await h(detail.getByRole("button", { name: label, exact: true })), phone ? 26 : 28, label);
+    if (k.tag.startsWith("question")) {
+      // the new pinned reply area, not the chat's old form
+      assert.ok(await detail.locator("[data-card-question-form]").count());
+      assert.doesNotMatch(await detail.innerText(), /Skip|Submit|AI has a question|press O to type|Enter submit|options ·/);
+      const tiles = detail.locator("[data-question-option]");
+      assert.equal(await tiles.count(), k.pay.questions[0].options.length);
+      for (const t of await tiles.all()) assert.ok((await h(t)) >= 32, "tile is as tall as its words, and no shorter than a text button");
+      assert.equal(await detail.locator("[data-decision-reply]").getAttribute("placeholder"), "Or answer in your own words…");
+      assert.equal(await detail.locator("[data-decision-attach]").count(), 0, "a question's answer is words: no paperclip");
+      assert.equal(await detail.locator("[data-waiting-question-send]").count(), k.tag === "question-multi" ? 1 : 0, "one send only where choices are ticked first");
+      if (k.tag === "question-multi") near(await h(detail.locator("[data-waiting-question-send]")), phone ? 26 : 28, "Send answer height");
+    }
+    if (k.tag === "rules") for (const label of ["Approve rule", "Ask for changes", "Reject change"]) near(await h(detail.getByRole("button", { name: label, exact: true })), phone ? 26 : 28, label);
     if (k.tag.startsWith("report")) {
       near(await h(detail.getByRole("button", { name: /^Mark as read/ })), phone ? 26 : 28, "Mark as read");
       assert.equal(await detail.locator("textarea").count(), 0, "the reply field appears only after Reply");
@@ -167,13 +229,38 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
       assert.equal(await detail.locator("[data-card-file-window]").count(), 0, "the unclear window icon is gone");
       for (const f of await detail.locator("[data-card-file]").all()) {
         near(await h(f.locator("[data-card-file-open]")), phone ? 26 : 28, "Open height");
-        near(await h(f.locator("[data-card-file-download]")), phone ? 26 : 28, "Download height");
+        near(await h(f.locator("[data-card-file-download]")), phone ? 22 : 28, "Download height (an icon on a phone)");
         assert.equal(await f.locator("[data-card-file-open]").innerText(), "Open");
       }
+      // Download hands over the file's exact bytes
+      const first = detail.locator("[data-card-file]").first();
+      const download = pg.waitForEvent("download", { timeout: 15000 });
+      await first.locator("[data-card-file-download]").click();
+      const saved = await download;
+      assert.equal(saved.suggestedFilename(), "help-centre-answers-full.md");
+      const { readFile } = await import("node:fs/promises");
+      assert.equal(await readFile(await saved.path(), "utf8"), FILE_TEXT, "Download gives the file's bytes");
     }
+    // text contrast (4.5:1): the kind label and every enabled primary button
+    await audit(detail.locator("[data-card-kind-label]").first(), `${k.tag} kind label`);
+    for (const name of { approval: ["Allow"], rules: ["Approve rule"], report: ["Mark as read"], "report-files": ["Mark as read"] }[k.tag] ?? []) await audit(detail.getByRole("button", { name: new RegExp(`^${name}`) }), `${name} button`);
     assert.equal(await win.evaluate((e) => e.scrollWidth <= e.clientWidth + 1, null).catch(() => true), true);
     assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no horizontal scroll");
     await shot(k.tag + "-" + k.n);
+    if (k.tag === "report-files") {
+      // Open finds the file (it opens an editor tab over the inbox, so come back to the inbox afterwards)
+      const opened = pg.waitForResponse((r) => r.url().includes(`/api/card-files/${files[0].id}/open`) && r.request().method() === "POST");
+      await detail.locator("[data-card-file]").first().locator("[data-card-file-open]").click();
+      const openResponse = await opened;
+      assert.equal(openResponse.status(), 200, "Open finds the file");
+      assert.match((await openResponse.json()).data.filePath, /help-centre-answers-full\.md$/);
+      assert.equal(await pg.locator("[data-sonner-toast]", { hasText: /no longer kept|could not be opened/ }).count(), 0, "Open shows no error");
+      await pg.waitForTimeout(800);
+      await pg.goto(base + "/waiting");
+      await win.waitFor({ timeout: 45000 });
+      await waitFor("all rows again", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
+      await clearToasts();
+    }
   }
 
   // ---- rules: Ask for changes opens the reply field and focuses it
@@ -190,17 +277,20 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await detail.getByRole("button", { name: "Cancel", exact: true }).click();
   await detail.getByRole("button", { name: /^Mark as read/ }).click();
   await waitFor("marked as read toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Marked as read"));
-  assert.equal(await win.locator("[data-waiting-item]").count(), 7);
+  assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL - 1);
   await shot("toast-read");
-  await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).click();
-  await waitFor("Undo restores the report", async () => (await win.locator("[data-waiting-item]").count()) === 8);
+  const undo = pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" });
+  near(await h(undo), phone ? 26 : 28, "Undo is a text button");
+  await audit(undo, "Undo");
+  await undo.click();
+  await waitFor("Undo restores the report", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
 
   // ---- dismiss a report from the bar: the same, with Undo
   await openRow(7);
   await win.locator("[data-waiting-bar]").getByRole("button", { name: "Dismiss" }).click();
   await waitFor("report dismissed toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Marked as read"));
   await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).click();
-  await waitFor("Undo restores the report", async () => (await win.locator("[data-waiting-item]").count()) === 8);
+  await waitFor("Undo restores the report", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
 
   // ---- answer: tile → moves to the next request, toast with Undo, nothing sent yet; Undo takes it back; then let it go out
   await openRow(1);
@@ -209,13 +299,13 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   const early = []; pg.on("request", (r) => { if (r.url().includes("/choose")) early.push(r.url()); });
   if (phone) await detail.locator('[data-question-option="0"]').click(); else await pg.keyboard.press("1");
   await waitFor("answered toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “Merge now”"));
-  assert.equal(await win.locator("[data-waiting-item]").count(), 7, "the answered request leaves the list at once");
+  assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL - 1, "the answered request leaves the list at once");
   assert.equal(await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail"), idOf(2), "the next request is open");
   assert.equal(early.length, 0, "nothing is sent during the undo window");
   await shot("answered-toast");
   await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).click();
   await waitFor("Undo reopens the request", async () => (await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail")) === idOf(1));
-  assert.equal(await win.locator("[data-waiting-item]").count(), 8);
+  assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL);
   await pg.waitForTimeout(5600);
   assert.equal(early.length, 0, "an undone answer is never sent");
   const sent = pg.waitForResponse((r) => r.url().includes("/choose") && r.request().method() === "POST", { timeout: 15000 });
@@ -244,7 +334,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.equal(await win.locator("[data-waiting-item]").count(), 0);
   await shot("filtered-empty");
   await win.getByRole("button", { name: "Show everything" }).first().click();
-  await waitFor("everything back", async () => (await win.locator("[data-waiting-item]").count()) === 7);
+  await waitFor("everything back", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL - 1);
 
   // ---- dismiss a decision: said, and no Undo is offered because the server cannot restore it
   await openRow(3);
@@ -253,6 +343,51 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "no false Undo for a decision");
   assert.equal(await win.locator(`[data-waiting-item="${idOf(3)}"]`).count(), 0);
 
+  // ---- a question's single choice is held like a decision's: toast + Undo, nothing sent during the undo window
+  const answers = []; pg.on("request", (r) => { if (r.url().includes("/answer") && r.method() === "POST") answers.push(r.postDataJSON()); });
+  await openRow(10);
+  await detail.locator('[data-question-option="0"]').click();
+  await waitFor("question toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “Week 1”"));
+  assert.match(await pg.locator("[data-waiting-toast]").innerText(), /sending in 5 s/);
+  assert.equal(await win.locator(`[data-waiting-item="${idOf(10)}"]`).count(), 0, "the answered question leaves the list at once");
+  assert.equal(answers.length, 0, "nothing is sent during the undo window");
+  await shot("question-answered-toast");
+  await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).click();
+  await waitFor("Undo reopens the question", async () => (await win.locator(`[data-waiting-item="${idOf(10)}"]`).count()) === 1);
+  await pg.waitForTimeout(5600);
+  assert.equal(answers.length, 0, "an undone question answer is never sent");
+
+  // ---- multi-select: ticks show as checks with a count; Send answer holds, then sends every ticked option once, by question id
+  await openRow(9);
+  const send = detail.locator("[data-waiting-question-send]");
+  assert.equal(await send.isDisabled(), true, "nothing to send yet");
+  assert.equal(await detail.locator("[data-waiting-question-count]").innerText(), "0 selected");
+  await detail.locator('[data-question-option="0"]').click();
+  await detail.locator('[data-question-option="2"]').click();
+  await detail.locator('[data-question-option="3"]').click();
+  await detail.locator('[data-question-option="3"]').click();
+  assert.deepEqual(await detail.locator("[data-question-option]").evaluateAll((els) => els.map((e) => e.getAttribute("aria-pressed"))), ["true", "false", "true", "false"], "tiles toggle");
+  assert.deepEqual(await detail.locator("[data-tile-check]").evaluateAll((els) => els.map((e) => e.getAttribute("data-tile-check"))), ["on", "off", "on", "off"], "ticked tiles show a check");
+  assert.equal(await detail.locator("[data-waiting-question-count]").innerText(), "2 selected");
+  assert.equal(answers.length, 0, "ticking sends nothing");
+  assert.equal(await send.isDisabled(), false);
+  await shot("question-multi-ticked");
+  await audit(send, "Send answer button");
+  await send.click();
+  await waitFor("multi toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “iOS, Web”"));
+  assert.equal(answers.length, 0, "held, not sent yet");
+  await waitFor("answer sent", async () => answers.length === 1);
+  assert.deepEqual(answers[0].answersById, { platforms: ["iOS", "Web"] });
+
+  // ---- keyboard focus is visible on every kind of control (a ring from the ring token)
+  await openRow(2);
+  const ring = () => pg.evaluate(() => { const s = getComputedStyle(document.activeElement); return { label: document.activeElement.getAttribute("aria-label") || document.activeElement.textContent.trim().slice(0, 24), ring: (s.outlineStyle !== "none" && parseFloat(s.outlineWidth) >= 2) || (s.boxShadow !== "none" && /rgb|color\(/.test(s.boxShadow)) }; });
+  await win.getByRole("button", { name: "Next request" }).focus();
+  const seen = [];
+  for (let i = 0; i < 4; i++) { await pg.keyboard.press("Tab"); seen.push(await ring()); }
+  for (const r of seen) assert.equal(r.ring, true, `focus ring on "${r.label}" (${name})`);
+  assert.ok(seen.some((r) => r.label === "Open chat"), "Tab reaches Open chat");
+  await shot("keyboard-focus");
   // ---- empty
   sql("DELETE FROM assistant_cards");
   await pg.goto(base + "/waiting");

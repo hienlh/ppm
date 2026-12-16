@@ -52,7 +52,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
   const readyReply = answer?.kind === "reply" && answerIsReady(card, answer) ? answer : null;
   return (
     <div className="@container/set flex h-full min-h-0 flex-col bg-bg" data-decision-card={card.id} data-assistant-card={card.kind} data-card-status={card.status}>
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 md:px-6 md:pt-[18px]">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 md:px-6 md:pt-[18px]" data-waiting-scroll="">
         <div className="space-y-2.5">
           {win?.head}
           {card.body && <CardText text={card.body} fold={false} projectName={card.projectName} className="max-w-[68ch] text-text-secondary" />}

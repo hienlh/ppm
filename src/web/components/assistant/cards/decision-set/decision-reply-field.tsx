@@ -51,7 +51,7 @@ async function readPicture(file: File): Promise<ReplyImage | string> {
   return { id: randomId(), name: file.name || "pasted image", data, mediaType: scaled.file.type };
 }
 
-export function DecisionReplyField({ value, onChange, tone, focused, onFocus, inputRef, onKeyDown, placeholder, disabled, voiceTarget, onSendNow, onSend, sendDisabled }: {
+export function DecisionReplyField({ value, onChange, tone, focused, onFocus, inputRef, onKeyDown, placeholder, disabled, voiceTarget, onSendNow, onSend, sendDisabled, attach = true }: {
   value: ReplyValue;
   onChange: (next: ReplyValue) => void;
   tone: QuestionTone;
@@ -68,6 +68,8 @@ export function DecisionReplyField({ value, onChange, tone, focused, onFocus, in
   /** With it, a send button ends the row (the waiting inbox, where the words are sent from the field itself). */
   onSend?: () => void;
   sendDisabled?: boolean;
+  /** False where the answer cannot carry pictures (a question's answer is words): no paperclip. */
+  attach?: boolean;
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -114,7 +116,7 @@ export function DecisionReplyField({ value, onChange, tone, focused, onFocus, in
             // Edited words keep their recording: reading and correcting the transcript is the review.
             onChange={(e) => onChange({ ...value, text: e.target.value })}
             onFocus={onFocus}
-            onPaste={onPaste}
+            onPaste={attach ? onPaste : undefined}
             onKeyDown={onKeyDown}
             placeholder={placeholder}
             aria-label="Your own answer, sent to the manager chat word for word"
@@ -123,17 +125,19 @@ export function DecisionReplyField({ value, onChange, tone, focused, onFocus, in
             data-decision-reply=""
           />
           {mic}
-          <button
-            type="button"
-            onClick={() => fileInput.current?.click()}
-            disabled={disabled || value.images.length >= MAX_REPLY_IMAGES}
-            aria-label="Attach a picture"
-            title="Attach a picture (or paste one)"
-            className={SET_ICON_BUTTON}
-            data-decision-attach=""
-          >
-            <Paperclip />
-          </button>
+          {attach && (
+            <button
+              type="button"
+              onClick={() => fileInput.current?.click()}
+              disabled={disabled || value.images.length >= MAX_REPLY_IMAGES}
+              aria-label="Attach a picture"
+              title="Attach a picture (or paste one)"
+              className={SET_ICON_BUTTON}
+              data-decision-attach=""
+            >
+              <Paperclip />
+            </button>
+          )}
           {onSend && (
             <button
               type="button"

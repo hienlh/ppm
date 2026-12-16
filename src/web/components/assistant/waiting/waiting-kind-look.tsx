@@ -37,6 +37,21 @@ export const TONE_TILE: Record<KindTone, string> = {
   neutral: "bg-surface-hover text-text-2",
 };
 
+/**
+ * The kind's label as a pill: the tint behind it as in `TONE_TILE`, but the text is the tone mixed
+ * with the theme's own text colour, so it stays above 4.5:1 on the tint in light and dark alike
+ * (the plain tone colours are icon-strength: 2.7–3.7:1 in light mode). Tokens only.
+ */
+export const TONE_PILL: Record<KindTone, string> = {
+  accent: "bg-accent-wash text-[color-mix(in_srgb,var(--accent)_55%,var(--text))]",
+  warning: "bg-warning/15 text-warning-ink",
+  error: "bg-error/15 text-error-ink",
+  success: "bg-success/15 text-[color-mix(in_srgb,var(--success)_55%,var(--text))]",
+  info: "bg-info/15 text-[color-mix(in_srgb,var(--info)_55%,var(--text))]",
+  violet: "bg-accent-2/15 text-[color-mix(in_srgb,var(--accent-2)_55%,var(--text))]",
+  neutral: "bg-surface-hover text-text-2",
+};
+
 export function KindTile({ look, className }: { look: KindLook; className?: string }) {
   return <span aria-hidden="true" className={cn("grid size-7 shrink-0 place-items-center rounded-lg [&_svg]:size-[15px]", TONE_TILE[look.tone], className)}><look.Icon /></span>;
 }

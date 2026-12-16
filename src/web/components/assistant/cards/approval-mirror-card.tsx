@@ -24,6 +24,9 @@ import { openCardManagerChat, useCardAction } from "./use-card-action";
 import { useContext, useMemo } from "react";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
 import { CardVoiceCapture } from "./card-voice-reply-parts";
+import { useCardWindow } from "./card-window-context";
+import { WaitingQuestionForm } from "../waiting/waiting-question-form";
+import { holdQuestionAnswer } from "../waiting/waiting-held-answers";
 import { ApprovalActionsStickyContext, CappedBlock } from "@/components/chat/approval-card-long-content";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
@@ -101,6 +104,7 @@ function Deadline({ card }: { card: AssistantCard }) {
 
 export function ApprovalMirrorCard({ card, onCard }: Props) {
   const { busy, error, run } = useCardAction(onCard);
+  const windowCard = useCardWindow();
   const d = card.payload.deciding;
   const complete = d?.complete === true;
   // A database change or a vault unlock takes a password typed into PPM: there is nothing to press here.
@@ -134,7 +138,8 @@ export function ApprovalMirrorCard({ card, onCard }: Props) {
           </CardButton>
         </>
       )}
-      secondary={<OpenChat card={card} />}
+      // The inbox's top bar has the one Open chat.
+      secondary={windowCard ? undefined : <OpenChat card={card} />}
     >
       <p className="text-[13px] text-text-secondary"><Asker card={card} /> wants to use <b className="font-semibold text-text-primary">{d?.title ?? card.title}</b>:</p>
       {d && d.facts.length > 0 && (
@@ -193,15 +198,29 @@ export function QuestionMirrorCard({ card, onCard }: Props) {
   // Where the card's own row (Open chat) sticks to the slot's bottom, the form's Submit row stays in
   // the flow rather than stick under it; anywhere else the form's row is the one that sticks.
   const shellSticks = useContext(CardStickyActionsContext);
+  const windowCard = useCardWindow();
+  // In the inbox the question is answered in the pinned reply area (tiles + own words) and Open chat
+  // is the top bar's; the old form (its own header, Skip and Submit) stays for every other surface.
+  const inInbox = windowCard !== null && answerHere;
 
   return (
     <CardShell
       card={card}
       look={{ label: many ? `${questions.length} questions` : "Needs your answer", Icon: CircleHelp, tone: "need" }}
       error={error}
-      secondary={<OpenChat card={card} />}
+      secondary={windowCard ? undefined : <OpenChat card={card} />}
+      actions={inInbox ? <WaitingQuestionForm questions={asked} busy={busy} voiceTarget={voiceTarget} onSubmit={answersById => { if (!busy) holdQuestionAnswer(card, answersById); }} /> : undefined}
     >
-      {answerHere ? (
+      {inInbox ? (
+        <div className="space-y-3" data-card-question-form="">
+          {questions.map((q, i) => (
+            <section key={q.id} data-card-question={q.id}>
+              {(q.header || many) && <p className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-text-secondary">{many && <span className="tabular-nums">{i + 1}/{questions.length}</span>}{q.header && <span className="min-w-0 truncate">{escapeHiddenCharacters(q.header)}</span>}</p>}
+              <p className="font-medium leading-relaxed text-text-primary">{escapeHiddenCharacters(q.question)}</p>
+            </section>
+          ))}
+        </div>
+      ) : answerHere ? (
         <div data-card-question-form="">
           <ApprovalActionsStickyContext.Provider value={!shellSticks}>
             <QuestionCard

@@ -170,7 +170,7 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
             </CardButton>
           )}
           <CardButton variant="danger" disabled={busy || !hash} onClick={() => decide("revert")}>
-            <Undo2 className="size-3.5" />Revert
+            <Undo2 className="size-3.5" />{windowCard ? "Reject change" : "Revert"}
           </CardButton>
         </>
       )}
@@ -206,7 +206,7 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
             : `The card shows part of the change. ${screenLabel(card)} to see it whole and decide.`}
         </p>
       )}
-      <p className="text-xs text-text-subtle">The rules in force stay as they are until you choose.</p>
+      <p className="text-xs text-text-secondary">The rules in force stay as they are until you choose.</p>
     </CardShell>
   );
 }

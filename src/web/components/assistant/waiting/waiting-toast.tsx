@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle } from "@/lib/icons";
+import { cn } from "@/lib/utils";
+import { TEXT_BUTTON } from "@/lib/control-size";
 
 export interface InboxToast { id: number; text: string; undo?: () => void }
 
@@ -27,7 +29,7 @@ export function WaitingToast({ toast, onUndone }: { toast: InboxToast | null; on
       <div className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-border bg-panel-2 py-1 pl-3 pr-1 text-xs shadow-lg">
         <CheckCircle className="size-3.5 shrink-0 text-success" />
         <span className="min-w-0 truncate">{toast.text}</span>
-        {toast.undo && <button type="button" onClick={() => { toast.undo?.(); onUndone(); }} className="inline-flex h-6 items-center rounded-full bg-accent-wash px-2.5 text-[11.5px] font-semibold text-primary max-md:h-[22px]">Undo</button>}
+        {toast.undo && <button type="button" onClick={() => { toast.undo?.(); onUndone(); }} className={cn(TEXT_BUTTON, "inline-flex items-center bg-accent-wash font-semibold text-[color-mix(in_srgb,var(--accent)_55%,var(--text))]")}>Undo</button>}
       </div>
     </div>
   );

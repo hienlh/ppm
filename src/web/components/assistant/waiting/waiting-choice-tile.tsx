@@ -1,14 +1,15 @@
 import type { ReactNode } from "react";
-import { ArrowRight } from "@/lib/icons";
+import { ArrowRight, Check } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 
 /**
- * One answer as a large tile: its number (the key that picks it), the choice in bold, what it does
- * under it, and an arrow. A tile is as tall as its words need, never under 48px, so it is easy to
- * hit with a thumb; it is not one of the app's text buttons (28px) and does not pretend to be.
+ * One answer as a tile: its number (the key that picks it), the choice in bold, what it does under
+ * it, and at the end an arrow (pressing it answers) or, when several can be ticked (`multi`), a
+ * check box that fills with a tick. Its height is its words': no fixed minimum, which would be a new
+ * touch minimum the app does not have. It is not one of the 28px text buttons either.
  */
-export function WaitingChoiceTile({ index, label, description, selected, disabled, onSelect, children }: {
-  index: number; label: ReactNode; description?: ReactNode; selected: boolean; disabled?: boolean; onSelect: () => void; children?: ReactNode;
+export function WaitingChoiceTile({ index, label, description, selected, disabled, multi = false, onSelect, children }: {
+  index: number; label: ReactNode; description?: ReactNode; selected: boolean; disabled?: boolean; multi?: boolean; onSelect: () => void; children?: ReactNode;
 }) {
   return (
     <button
@@ -18,7 +19,7 @@ export function WaitingChoiceTile({ index, label, description, selected, disable
       aria-pressed={selected}
       data-question-option={index}
       className={cn(
-        "group flex min-h-12 w-full items-center gap-2.5 rounded-xl border py-2 pl-2.5 pr-3 text-left transition-[background-color,border-color,transform] active:scale-[0.98] disabled:opacity-60 max-md:min-h-[52px]",
+        "group flex w-full items-center gap-2.5 rounded-xl border py-2.5 pl-2.5 pr-3 text-left transition-[background-color,border-color,transform] active:scale-[0.98] disabled:opacity-60",
         selected ? "border-accent-wash-border bg-accent-wash" : "border-border bg-panel-2 can-hover:hover:border-accent-wash-border can-hover:hover:bg-accent-wash",
       )}
     >
@@ -28,7 +29,9 @@ export function WaitingChoiceTile({ index, label, description, selected, disable
         {description && <span className="break-words text-[11.5px] leading-4 text-text-secondary">{description}</span>}
         {children}
       </span>
-      <ArrowRight className="size-3.5 shrink-0 text-text-secondary transition-[transform,color] can-hover:group-hover:translate-x-0.5 can-hover:group-hover:text-primary" />
+      {multi
+        ? <span aria-hidden data-tile-check={selected ? "on" : "off"} className={cn("grid size-[18px] shrink-0 place-items-center rounded-[5px] border", selected ? "border-primary bg-primary text-primary-foreground" : "border-border bg-panel")}>{selected && <Check className="size-3" />}</span>
+        : <ArrowRight className="size-3.5 shrink-0 text-text-secondary transition-[transform,color] can-hover:group-hover:translate-x-0.5 can-hover:group-hover:text-primary" />}
     </button>
   );
 }

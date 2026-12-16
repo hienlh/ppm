@@ -1,6 +1,7 @@
 import { Download, File, FileText, Image, Play, Table } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
+import { cn } from "@/lib/utils";
 import { formatFileSize, type CardFile } from "../../../../shared/card-files";
 import { cardFileView } from "@/lib/card-file-view";
 import { cardFileUrl } from "./card-file-url";
@@ -51,7 +52,8 @@ function CardFileRow({ file }: { file: CardFile }) {
             {file.kind === "video" && <Play className="size-3.5" />}Open
           </Button>
         )}
-        <Button asChild variant="outline" size="sm" className={TEXT_BUTTON}>
+        {/* Below `md` Download is an icon (its name stays for screen readers): the small icon button's 22px. */}
+        <Button asChild variant="outline" size="sm" className={cn(TEXT_BUTTON, "max-md:h-[22px] max-md:min-w-[22px] max-md:justify-center max-md:px-0")}>
           <a href={cardFileUrl(file.id, { download: true })} download={file.name} aria-label={`Download ${file.name}`} data-card-file-download>
             <Download className="size-3.5" /><span className="max-md:sr-only">Download</span>
           </a>

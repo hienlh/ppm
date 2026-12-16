@@ -14,8 +14,8 @@ export function CardWindowShell({ card, children, actions, secondary, error }: {
   card: AssistantCard; look?: CardLook; children?: ReactNode; actions?: ReactNode; secondary?: ReactNode; error?: string | null;
 }) {
   const context = useCardWindow();
-  return <article className="flex h-full min-h-0 flex-col bg-bg" data-assistant-card={card.kind} data-card-status={card.status}>
-    <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 md:px-6 md:pt-[18px]">
+  return <article className="@container/set flex h-full min-h-0 flex-col bg-bg" data-assistant-card={card.kind} data-card-status={card.status}>
+    <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 md:px-6 md:pt-[18px]" data-waiting-scroll="">
       <div className="space-y-2.5">
         {context?.head}
         {children}
@@ -26,7 +26,7 @@ export function CardWindowShell({ card, children, actions, secondary, error }: {
     </div>
     <div className="relative shrink-0 border-t border-border-soft bg-panel px-3 py-3 md:px-6" data-card-actions="" data-sticky="">
       {context?.toast}
-      <div className="space-y-2">
+      <div className="max-h-[55dvh] space-y-2 overflow-y-auto">
         {error && <p className="text-xs text-error-ink" role="alert">{error}</p>}
         {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         {secondary && <div className="flex flex-wrap items-center gap-2">{secondary}</div>}

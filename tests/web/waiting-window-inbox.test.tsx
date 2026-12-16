@@ -97,6 +97,71 @@ test("E marks a report read; typing in a field does not trigger keys", async () 
   } finally { await view.unmount(); }
 });
 
+test("a question is answered in the pinned area (tiles, own words), with one Open chat and a Dismiss that is off", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const multi = make("b-multi", "question", "Pick the platforms", 90, { sessionId: "manager", payload: { questions: [{ id: "p", header: "Platforms", question: "Which platforms?", multiSelect: true, allowsFreeText: true, options: [{ label: "iOS" }, { label: "Android" }, { label: "Web" }] }] } });
+  const two = make("b-two", "question", "Two questions", 80, { sessionId: "manager", payload: { questions: [{ id: "a", question: "First?", allowsFreeText: false, options: [{ label: "Yes" }, { label: "No" }] }, { id: "b", question: "Second?", allowsFreeText: true, options: [{ label: "Red" }, { label: "Blue" }] }] } });
+  const one = make("b-one", "question", "Which cover?", 70, { sessionId: "manager", payload: { questions: [{ id: "c", question: "Which cover?", allowsFreeText: true, options: [{ label: "A" }, { label: "B" }] }] } });
+  const list = [multi, two, one];
+  installGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+    if (String(url).includes("/answer")) bodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(JSON.stringify({ ok: true, data: { cards: list, card: { ...one, status: "answered", answer: { by: "user", channel: "ppm", at: Date.now() } } } }), { headers: { "Content-Type": "application/json" } });
+  });
+  useOpenCardsStore.setState({ cards: list, error: null, departed: null });
+  const view = await mount(<WaitingWindow metadata={{ waitingCard: "b-multi", waitingRequest: 7 }} />);
+  const detail = () => view.container.querySelector("[data-waiting-detail]")!;
+  const click = async (el: Element | undefined | null) => { await act(async () => { (el as HTMLElement).click(); await new Promise(r => setTimeout(r, 10)); }); };
+  const flush = async () => { await act(async () => { flushHeldAnswers(); await new Promise(r => setTimeout(r, 20)); }); };
+  try {
+    // the old form is gone: no Skip, no Submit, no keys line, no "AI has a question"
+    expect(detail().textContent).not.toMatch(/Skip|Submit|AI has a question|press O to type|Enter submit/);
+    expect(view.container.querySelectorAll("[data-question-option]").length).toBe(3);
+    expect(view.container.querySelector("[data-decision-reply]")?.getAttribute("placeholder")).toBe("Or answer in your own words…");
+    // one Open chat in the window, in the top bar; Dismiss is there too, off for a question
+    const named = (label: string) => [...view.container.querySelectorAll("[data-waiting-window] button")].filter(b => b.getAttribute("aria-label") === label || b.textContent?.trim() === label);
+    expect(named("Open chat").length).toBe(1);
+    expect(view.container.querySelector("[data-waiting-bar]")?.contains(named("Open chat")[0]!)).toBe(true);
+    expect((named("Dismiss")[0] as HTMLButtonElement).disabled).toBe(true);
+    // multi-select: tiles toggle, nothing is sent, then one send
+    const send = () => view.container.querySelector<HTMLButtonElement>("[data-waiting-question-send]")!;
+    expect(send().disabled).toBe(true);
+    await click(view.container.querySelector("[data-question-option='0']"));
+    await click(view.container.querySelector("[data-question-option='2']"));
+    expect(bodies).toEqual([]);
+    expect(view.container.querySelector("[data-question-option='0']")?.getAttribute("aria-pressed")).toBe("true");
+    await click(view.container.querySelector("[data-question-option='0']"));
+    await click(view.container.querySelector("[data-question-option='1']"));
+    expect(view.container.querySelector("[data-waiting-question-count]")?.textContent).toBe("2 selected");
+    expect(view.container.querySelectorAll("[data-tile-check='on']").length).toBe(2);
+    await click(send());
+    // held for the undo window like a decision: nothing sent yet, the toast says so; leaving sends it
+    expect(bodies).toEqual([]);
+    expect(view.container.querySelector("[data-waiting-toast]")?.textContent).toContain("Answered “Web, Android” · sending in 5 s");
+    await flush();
+    expect(bodies[0]).toMatchObject({ answersById: { p: ["Web", "Android"] } });
+    // two questions: the first tile moves to the second, one send at the end
+    bodies.length = 0;
+    await act(async () => { useOpenCardsStore.setState({ cards: [two, one] }); });
+    await click(view.container.querySelector("[data-waiting-item='b-two']"));
+    await click(view.container.querySelector("[data-question-option='1']"));
+    expect(view.container.querySelector("[data-waiting-active-question]")?.textContent).toBe("Second?");
+    expect(bodies).toEqual([]);
+    await click(view.container.querySelector("[data-question-option='0']"));
+    await click(send());
+    await flush();
+    expect(bodies[0]).toMatchObject({ answersById: { a: ["No"], b: ["Red"] } });
+    // one single-choice question: the press answers
+    bodies.length = 0;
+    await act(async () => { useOpenCardsStore.setState({ cards: [one] }); });
+    await click(view.container.querySelector("[data-waiting-item='b-one']"));
+    expect(view.container.querySelector("[data-waiting-question-send]")).toBeNull();
+    await click(view.container.querySelector("[data-question-option='1']"));
+    expect(bodies).toEqual([]);
+    await flush();
+    expect(bodies[0]).toMatchObject({ answersById: { c: ["B"] } });
+  } finally { await view.unmount(); }
+});
+
 test("the project chip and the Reports segment narrow the list; nothing left shows the empty state", async () => {
   const { view } = await open();
   try {

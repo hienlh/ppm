@@ -1,6 +1,6 @@
 import { isDecisionCard } from "@/lib/decision-set/decision-set-model";
 import { WaitingDecisionCard } from "../cards/decision-set/waiting-decision-card";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { CheckCircle2, ListChecks } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { TEXT_BUTTON } from "@/lib/control-size";
@@ -26,11 +26,24 @@ import { useInboxAnnouncements } from "./use-inbox-announcements";
 import { flushHeldAnswers, useHeldAnswers } from "./waiting-held-answers";
 import { isUnreadCard, markCardSeen, useSeenCards } from "./waiting-seen-cards";
 
+// The keyboard focus ring of every control in the window is a rule in `globals.css` (`[data-waiting-window] …:focus-visible`).
+const WINDOW_CLASS = cn(
+  "flex h-full min-h-0 flex-col bg-bg outline-none",
+  // Dark: text on the accent is the theme's background colour (white is 3.2:1). Light: primary fills are
+  // a touch darker than the accent, which takes white text from 4.5:1 to above 5.
+  "[.dark_&]:[--accent-fg:var(--bg-solid)] [--waiting-primary:color-mix(in_srgb,var(--accent)_90%,var(--text))] [&_.bg-primary]:bg-[var(--waiting-primary)]",
+);
+
 /**
  * "Waiting on you": every request that needs the user, as one inbox. The list (left) groups them as
  * Urgent / Needs your answer / To read; the detail (right) is the request itself with its answers
  * pinned under it. Answering, dismissing or marking read moves to the next request on its own and says
  * so in a toast. On a phone the list and the detail are screens of their own.
+ *
+ * In a dark theme white text on the accent is about 3.2:1, so inside this window text on a primary
+ * button takes the theme's own background colour instead (`--accent-fg`, the token behind
+ * `text-primary-foreground`), which is
+ * above 6:1 on every built-in accent; light themes keep white.
  */
 export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown> }) {
   const all = useOpenCards();
@@ -73,6 +86,13 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   lastIndex.current = Math.max(index, 0);
   const current = rows[index];
   useEffect(() => setReply(null), [current?.id]);
+  // A request opens at its top: the title is never cut off by what a previous one (or a focus) scrolled.
+  useLayoutEffect(() => {
+    const top = () => section.current?.querySelectorAll<HTMLElement>("[data-waiting-detail] [data-waiting-scroll]").forEach(el => { el.scrollTop = 0; });
+    top();
+    const frame = requestAnimationFrame(top);
+    return () => cancelAnimationFrame(frame);
+  }, [current?.id]);
   const reading = Boolean(current) && (showCard || !mobile);
   useEffect(() => { if (current && reading) { viewed.current.add(current.id); markCardSeen(current.id); } }, [current?.id, reading]);
   // After an answer the tile that had the focus is gone; keep the keys working for the next request.
@@ -126,7 +146,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
     reply: reply === current.id ? <CardReplyBar target={cardReplyTarget(current)} onClose={closeReply} onCard={changed} compact /> : null,
     onBack: () => setShowCard(false),
   } : null;
-  return <section ref={section} tabIndex={-1} className="flex h-full min-h-0 flex-col bg-bg outline-none" data-waiting-window="" onKeyDown={onKeyDown}
+  return <section ref={section} tabIndex={-1} className={WINDOW_CLASS} data-waiting-window="" onKeyDown={onKeyDown}
     onFocusCapture={() => { hadFocus.current = true; }} onBlurCapture={e => { if (e.relatedTarget && !section.current?.contains(e.relatedTarget as Node)) hadFocus.current = false; }}>
     <header className="flex shrink-0 items-center gap-2.5 border-b border-border-soft px-4 py-2.5">
       <span aria-hidden className="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-wash text-primary"><ListChecks className="size-[15px]" /></span>
@@ -141,7 +161,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
         {current && win ? <>
           <WaitingDetailBar position={index + 1} total={rows.length} onPrev={() => go(-1)} onNext={() => go(1)} onBack={() => setShowCard(false)}
             onOpenChat={() => openCardManagerChat(current)} openChatDisabled={!current.sessionId} busy={dismissing}
-            onDismiss={current.status === "open" && DISMISSABLE_CARD_KINDS.includes(current.kind) ? () => void dismiss(current) : undefined} />
+            onDismiss={() => void dismiss(current)} dismissable={current.status === "open" && DISMISSABLE_CARD_KINDS.includes(current.kind)} />
           <div className="min-h-0 flex-1" key={current.id} data-waiting-detail={current.id}>
             <CardReplyHostContext.Provider value={host}><CardWindowContext.Provider value={win}>
               {current.status === "open" && isDecisionCard(current) ? <WaitingDecisionCard card={current} /> : <AssistantCard card={current} onCard={changed} />}

@@ -2,7 +2,7 @@ import { cn } from "@/lib/utils";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { escapeHiddenCharacters } from "../../../../shared/reveal-hidden-characters";
 import { cardTime } from "../cards/card-shell";
-import { kindLook, TONE_TILE } from "./waiting-kind-look";
+import { kindLook, TONE_PILL } from "./waiting-kind-look";
 import { waitedLabel } from "./waiting-inbox-model";
 
 /** Who the request is from, as one line. */
@@ -22,7 +22,7 @@ export function WaitingDetailHead({ card, now = Date.now() }: { card: AssistantC
   return (
     <header className="space-y-1" data-waiting-head="">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className={cn("inline-flex h-[22px] items-center gap-1.5 rounded-full px-2 text-[11.5px] font-semibold [&_svg]:size-[13px]", TONE_TILE[look.tone])} data-card-kind-label=""><look.Icon />{look.label}</span>
+        <span className={cn("inline-flex h-[22px] items-center gap-1.5 rounded-full px-2 text-[11.5px] font-semibold [&_svg]:size-[13px]", TONE_PILL[look.tone])} data-card-kind-label=""><look.Icon />{look.label}</span>
         {card.projectName && <span className="inline-flex h-[22px] max-w-full items-center truncate rounded-full border border-border-soft px-2 text-[11.5px] font-medium text-text-secondary">{card.projectName}</span>}
         <span className="ml-auto text-[11.5px] text-text-secondary max-md:ml-0 max-md:w-full" data-waiting-waited="">{waitedLabel(card, now)}</span>
       </div>
