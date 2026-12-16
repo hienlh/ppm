@@ -5,6 +5,7 @@ use std::collections::HashMap;
 pub(crate) fn routes() -> Router<Server> {
     use axum::routing::post;
     Router::new().route("/api/assistant/cards",get(list)).route("/api/assistant/cards/open",get(open))
+        .route("/api/assistant/cards/mcp-sign-in",get(mcp_sign_in))
         .route("/api/assistant/cards/{id}/rules-change",get(rules_change))
         .route("/api/assistant/cards/{id}/answer",post(answer))
         .route("/api/assistant/cards/{id}/ok",post(ok_route))
@@ -170,6 +171,16 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
 type Filters=HashMap<String,String>;
 async fn list(State(s):State<Server>, Query(q):Query<Filters>)->Reply{query(s,q,false).await}
 async fn open(State(s):State<Server>, Query(q):Query<Filters>)->Reply{query(s,q,true).await}
+
+/// The open MCP sign-in notices (oldest first, ppm/259). They wait on nobody, so `/cards/open` leaves them out; a chat's
+/// sign-in bar reads them to show a server a call of that chat was refused for, even one the user hid from the bar.
+async fn mcp_sign_in(State(s):State<Server>)->Reply{
+    api::db(s,|db|{
+        let mut cards=card_store::list_open(db,&[super::mcp_sign_in_card::MCP_SIGN_IN_NOTICE_KIND])?;
+        cards.retain(super::mcp_sign_in_card::is_mcp_sign_in_card);
+        Ok(api::ok(json!({"cards":cards})))
+    }).await
+}
 
 async fn query(s:Server,q:Filters,open:bool)->Reply{
     let number=|v:&str| if v.trim().is_empty(){Some(0.)}else{v.trim().parse::<f64>().ok()};

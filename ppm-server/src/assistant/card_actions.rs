@@ -275,7 +275,7 @@ fn answer_in_ppm_error(why: &str) -> &'static str {
         "db_execute" | "vault" => "Answer this in the chat in PPM: it needs a password typed there.",
         "design" => "Answer this in the design in PPM: a Design chat is answered where its canvas is.",
         "review_in_ppm" => "Allow this in the chat in PPM, where the whole script is shown; it can be denied there too.",
-        _ => "Sign in from the chat in PPM.",
+        _ => "Sign in from the chat in PPM, or skip the card.",
     }
 }
 
@@ -427,16 +427,20 @@ pub async fn answer_card<C: Cards, E: Env, H: Chats>(id: &str, body: &Value, car
     }
 }
 
-/// Kinds the user may dismiss.
-const DISMISSABLE_CARD_KINDS: [&str; 5] = ["needs_decision", "urgent", "done", "failed", "budget"];
-
-/// The user dismissing a report or a decision they will not answer.
+/// The user dismissing a report, a decision they will not answer, or an MCP sign-in card.
 pub async fn dismiss_card<C: Cards, E: Env>(id: &str, cards: &C, env: &E) -> Result<Changed, Fail> {
     let card = open_card(cards, id).await?;
-    if !DISMISSABLE_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or("")) {
+    if !super::mcp_sign_in_card::card_dismissable(&card) {
         return Err(fail(400, "This card cannot be dismissed"));
     }
-    match cards.transition(id, "dismissed", Some(json!({"by":"user","channel":"ppm","at":env.now()}))).await {
+    let mut answer = json!({"by":"user","channel":"ppm","at":env.now()});
+    // A sign-in card holds no chat up: skipping it leaves its chats going on without the server.
+    if super::mcp_sign_in_card::is_mcp_sign_in_card(&card) {
+        if let Some(server) = card["payload"]["mcpServer"].as_str().filter(|s| !s.is_empty()) {
+            answer["note"] = json!(format!("Skipped: the chats go on without {server}"));
+        }
+    }
+    match cards.transition(id, "dismissed", Some(answer)).await {
         Transition { ok: true, card: Some(card) } => Ok(Changed { card, stale: false }),
         moved => Err(Fail { status: 409, error: "already_answered".into(), card: moved.card, question: None }),
     }
@@ -1135,6 +1139,36 @@ mod tests {
     scenario!(card_actions_trace_answer, "answer-cards");
     scenario!(card_actions_trace_press, "press-cards");
     scenario!(card_actions_trace_reply, "reply-cards");
+
+    /// TS `mcp-sign-in-notice.test.ts` "dismissing a notice" (ppm/259).
+    #[tokio::test]
+    async fn an_mcp_sign_in_card_is_skipped_with_a_note_and_an_ordinary_approval_still_refused() {
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(5)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: Vec::new() })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let cards = [
+            ("00000000-0000-4000-8000-000000000001", "failed", json!({"mcpServer": "vanta", "mcpChats": [{"sessionId": "c1", "projectName": "Nxsys"}]})),
+            ("00000000-0000-4000-8000-000000000002", "approval", json!({"requestId": "mcp-sign-in:D:/nxsys:vanta", "answerInPpm": "mcp_sign_in", "mcpServer": "vanta"})),
+            ("00000000-0000-4000-8000-000000000003", "approval", json!({"requestId": "r1", "deciding": {"complete": true}})),
+        ];
+        for (id, kind, payload) in &cards {
+            rig.db.lock().unwrap().execute(
+                "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, created_at, updated_at) VALUES(?1, ?2, 'D:/nxsys', 'c1', 't', '', 'open', ?3, 1, 1)",
+                rusqlite::params![id, kind, payload.to_string()],
+            ).unwrap();
+        }
+        for (id, _, _) in &cards[..2] {
+            let done = dismiss_card(id, &rig, &rig).await.unwrap_or_else(|_| panic!("{id} must be dismissed"));
+            assert_eq!(done.card["status"], "dismissed");
+            assert_eq!(done.card["answer"], json!({"by": "user", "channel": "ppm", "at": 5, "note": "Skipped: the chats go on without vanta"}));
+        }
+        let Err(refused) = dismiss_card(cards[2].0, &rig, &rig).await else { panic!("an ordinary approval is not dismissed") };
+        assert_eq!((refused.status, refused.error.as_str()), (400, "This card cannot be dismissed"));
+    }
 
     #[tokio::test]
     async fn answer_card_distinguishes_busy_and_failed_from_definitive_stale() {

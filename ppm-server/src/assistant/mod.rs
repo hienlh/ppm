@@ -106,6 +106,8 @@ pub(crate) mod sessions;
 pub(crate) mod managers;
 pub(crate) mod manager_signals;
 pub(crate) mod waiting_cards;
+pub(crate) mod mcp_sign_in_card;
+pub(crate) mod mcp_sign_in_sweep;
 pub(crate) use managers::{
     announce_if_manager, announce_managers_for, current_or_retired_project as manager_project_key,
     forget_session_in_db as forget_manager_session_in_db,

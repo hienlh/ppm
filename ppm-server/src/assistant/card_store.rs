@@ -89,6 +89,28 @@ fn cards_where(db: &Connection, clause: &str, args: impl rusqlite::Params) -> ru
     Ok(rows)
 }
 
+/// The open cards of `kinds`, oldest first (TS `listOpenCardRows`).
+pub fn list_open(db: &Connection, kinds: &[&str]) -> rusqlite::Result<Vec<Value>> {
+    let kinds = serde_json::to_string(kinds).unwrap_or_default();
+    cards_where(db, "c.status='open' AND c.kind IN (SELECT value FROM json_each(?1)) ORDER BY c.created_at,c.rowid", [kinds])
+}
+
+/// The open MCP sign-in cards, notices and legacy approvals, oldest first (ppm/259).
+pub fn list_open_mcp_sign_in(db: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let mut cards = list_open(db, &[super::mcp_sign_in_card::MCP_SIGN_IN_NOTICE_KIND, "approval"])?;
+    cards.retain(super::mcp_sign_in_card::is_mcp_sign_in_card);
+    Ok(cards)
+}
+
+/// The open sign-in notices of `server`, oldest first (TS `findOpenCardsBy("failed", "mcpServer", server)`).
+pub fn open_mcp_sign_in_notices(db: &Connection, server: &str) -> rusqlite::Result<Vec<Value>> {
+    cards_where(
+        db,
+        "c.status='open' AND c.kind=?1 AND json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.mcpServer')=?2 ORDER BY c.created_at,c.rowid",
+        params![super::mcp_sign_in_card::MCP_SIGN_IN_NOTICE_KIND, server],
+    )
+}
+
 /// Every kind a card can be (TS `ASSISTANT_CARD_KINDS`).
 pub const ASSISTANT_CARD_KINDS: [&str; 11] =
     ["needs_decision", "urgent", "approval", "question", "done", "failed", "digest", "rules_note", "rules_change", "budget", "lesson"];

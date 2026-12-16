@@ -39,6 +39,7 @@ import { useScrollEdgeFades } from "@/hooks/use-scroll-edge-fades";
 import { ActivityChip } from "./activity-chip";
 import { AgentSessionProvider, normalizeProviderId } from "./agent-session-context";
 import { McpSignInBar } from "@/components/mcp-auth/mcp-sign-in-bar";
+import { useMcpSignInNoticesFor } from "@/stores/mcp-sign-in-notices-store";
 import { ManagerChatWaitingCards } from "@/components/assistant/manager-chat-waiting-cards";
 import { DeferredApprovalsBar } from "./deferred-approvals-bar";
 import { SessionChangesChip } from "./session-changes-chip";
@@ -670,6 +671,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   const [findSignal, setFindSignal] = useState(0);
   useEscapeStopsTurn(chatRootRef, isStreaming, cancelStreaming);
   sendPermissionModeRef.current = sendPermissionMode;
+  // Servers a call of this chat was refused for: its sign-in bar names them even when hidden there.
+  const mcpSignInNotices = useMcpSignInNoticesFor(assistant ? null : sessionId);
 
   // The chat's stored mode replaces whatever this tab carries, so the chip shows the mode the
   // chat really runs in and the next send repeats it rather than overwriting it. The metadata
@@ -1738,7 +1741,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
       <NextStepBox box={shownNextStep} onReply={sendNextStepReply} />
 
       {/* MCP servers this session cannot use until someone signs in (a project-scoped flow) */}
-      {!assistant && <McpSignInBar key={sessionId ?? "draft"} needsAuth={mcpNeedsAuth} projectName={projectName || undefined} />}
+      {!assistant && <McpSignInBar key={sessionId ?? "draft"} needsAuth={mcpNeedsAuth} notices={mcpSignInNotices} projectName={projectName || undefined} />}
 
       {/* The footer: one context row — what runs beside this chat (agents and linked sessions),
           what it changed, its schedules, the connection when it has trouble; usage, History and ··· on the right — then the composer.

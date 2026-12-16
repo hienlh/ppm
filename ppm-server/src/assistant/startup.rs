@@ -195,6 +195,11 @@ impl CardOps for LiveCards {
         .flatten()
     }
 
+    fn open_mcp_sign_in_card(&self, server: &str) -> Option<Value> {
+        let db = open(&self.s).ok()?;
+        card_store::open_mcp_sign_in_notices(&db, server).ok()?.into_iter().next()
+    }
+
     fn create(&self, card: NewCard) {
         let Ok(db) = open(&self.s) else { return };
         let mut payload = card.payload;
@@ -255,6 +260,66 @@ impl CardOps for LiveCards {
     fn scrub(&self, value: Value, session_id: &str) -> Value {
         self.s.vault.scrubber.scrub_in(&value, Some(session_id))
     }
+}
+
+/// A server signed in to from any screen: every notice about that sign-in, and any legacy card asking for it, is settled
+/// (TS `mcpOAuthFlows.onAuthorized` in `assistant-cards-startup.ts`).
+fn resolve_signed_in_cards(cards: &LiveCards, server: &str) {
+    let rows = match open(&cards.s).and_then(|db| card_store::list_open_mcp_sign_in(&db).map_err(|e| e.to_string())) {
+        Ok(rows) => rows,
+        Err(e) => return log_warn!("assistant-cards", "could not settle the sign-in cards of {server}: {e}"),
+    };
+    for row in rows.iter().filter(|r| r["payload"]["mcpServer"] == server) {
+        cards.resolve(row["id"].as_str().unwrap_or(""), json!({"by": "user", "channel": "ppm", "at": now_ms(), "note": format!("Signed in to {server}")}));
+    }
+}
+
+/// The MCP sign-in sweep against the live cards and configuration (TS `liveDeps` in `mcp-sign-in-card-sweep-schedule.ts`).
+fn sign_in_sweep_deps(s: &Server, cards: Arc<LiveCards>) -> super::mcp_sign_in_sweep::SweepDeps {
+    let (a, b, c, d, e) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
+    let (close_cards, keep_cards) = (cards.clone(), cards);
+    super::mcp_sign_in_sweep::SweepDeps {
+        open_sign_in_cards: Box::new(move || open(&a).ok().and_then(|db| card_store::list_open_mcp_sign_in(&db).ok()).unwrap_or_default()),
+        current: Box::new(move |id| open(&b).ok().and_then(|db| card_store::read(&db, id).ok().flatten())),
+        project_path_of: Box::new(move |chat, card| project_path_of(&c, chat, card)),
+        servers_in: Box::new(move |path| {
+            let s = d.clone();
+            Box::pin(async move { crate::basic::mcp_auth::server_states_in(&s, &path).await })
+        }),
+        memory_low: Box::new(move || sign_in_probe_memory_low(&e)),
+        close: Box::new(move |id, note| close_cards.resolve(id, json!({"by": "ppm", "channel": "ppm", "at": now_ms(), "note": note}))),
+        keep_chats: Box::new(move |id, chats| keep_cards.patch_payload(id, serde_json::Map::from_iter([("mcpChats".to_owned(), json!(chats))]), "changed")),
+    }
+}
+
+/// A chat's folder: the one it was recorded with while PPM still lists that project, else (a card made before chats were
+/// recorded) the project the card was filed under, else the project of that name. None once PPM lists none of them: a
+/// project that was removed configures nothing.
+fn project_path_of(s: &Server, chat: &Value, card: &Value) -> Option<String> {
+    use crate::chat::remembered_approvals::project_key as key;
+    let db = open(s).ok()?;
+    let mut q = db.prepare("SELECT name,path FROM projects").ok()?;
+    let projects: Vec<(String, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
+    if let Some(path) = chat["projectPath"].as_str() {
+        let k = key(path);
+        return projects.iter().find(|(_, p)| key(p) == k).map(|(_, p)| p.clone());
+    }
+    if let Some(filed) = card["projectKey"].as_str().filter(|_| chat["sessionId"] == card["sessionId"]) {
+        let k = key(filed);
+        if let Some((_, p)) = projects.iter().find(|(_, p)| key(p) == k) {
+            return Some(p.clone());
+        }
+    }
+    let name = chat["projectName"].as_str()?;
+    projects.iter().find(|(n, _)| n == name).map(|(_, p)| p.clone())
+}
+
+/// Free commit under the user's block threshold (Settings → AI Provider): no probe starts then.
+fn sign_in_probe_memory_low(s: &Server) -> bool {
+    let Some(commit) = crate::metrics::read_system_commit() else { return false };
+    let ai = open(s).ok().and_then(|db| db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get::<_, String>(0)).ok());
+    let settings = crate::memory_guard::config::memory_guard_from_raw(ai.map(Value::String).as_ref());
+    crate::metrics::commit_exhausted(Some(&commit)) || crate::memory_guard::config::below_free_gb(commit.free_mb, settings.block_free_gb)
 }
 
 fn main_session(s: &Server) -> Option<String> {
@@ -824,6 +889,22 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
             }
         })
     };
+    // The MCP sign-in cards (ppm/259): settled by a sign-in finished in PPM, and checked against the configuration.
+    let sign_in_cards = Arc::new(LiveCards { s: s.clone(), told: told.clone() });
+    let signed_in = {
+        let cards = sign_in_cards.clone();
+        let mut done = crate::basic::mcp_auth::authorized_events();
+        tokio::spawn(async move {
+            loop {
+                match done.recv().await {
+                    Ok(server) => resolve_signed_in_cards(&cards, &server),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+    let sign_in_sweep = super::mcp_sign_in_sweep::start(Arc::new(sign_in_sweep_deps(&s, sign_in_cards.clone())));
     let (mp, cm, oc, sh, ex, rs) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
     let overdue_test_ms = std::env::var("PPM_APPROVAL_OVERDUE_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&ms| ms > 0);
     let signals = ManagerSignals::new(SignalDeps {
@@ -894,6 +975,15 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                 Ok(_) => {}
                 Err(e) => log_warn!("assistant-cards", "could not prune old cards: {e}"),
             }
+            // Sign-in cards an older PPM filed as approvals: signing in never waits on the user, so they close.
+            let tell = |card: Value, moved: bool| {
+                let _ = sign_in_cards.told.send((card, moved, "changed"));
+            };
+            match super::mcp_sign_in_sweep::close_legacy_mcp_sign_in_cards(&mut db, now, tell) {
+                Ok(n) if n > 0 => log_info!("assistant-cards", "{n} MCP sign-in card(s) closed: signing in no longer waits on the user"),
+                Ok(_) => {}
+                Err(e) => log_warn!("assistant-cards", "could not close the old MCP sign-in cards: {e}"),
+            }
             match card_store::sweep_gone_request_cards(&mut db, now, |sid| s.chats.live_card_state(sid)) {
                 Ok(swept) if !swept.is_empty() => {
                     log_info!("assistant-cards", "{} approval or question card(s) no longer waiting after a restart", swept.len());
@@ -922,7 +1012,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         }
     });
 
-    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure]) });
+    let started = Arc::new(Started { queue, watch, digest, start: Some(start), save_listener: Mutex::new(Some(subscription)), card_news: Mutex::new(Some(card_news)), mirror: Mutex::new(vec![mirror, announcer, task_closure, signed_in, sign_in_sweep]) });
     *STARTED.lock().unwrap() = Some(started.clone());
     Some(started)
 }

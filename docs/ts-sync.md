@@ -88,6 +88,17 @@ So TS clashes such as local 84-86 under main's 87-88, or the feed moving to 91 o
 | ppm/253 | 90b6a92a5 | `report_to_assistant` takes `draft_link`, the permalink of the thread, PR or ticket a draft replies into; the card's To line opens it (PPM and Telegram), else an https URL written in `draft_to` | — | 1e | ported (`p89-253`): `assistant/card_draft_link.rs` (`safe_https_url` on the `url` crate's WHATWG parse, `draft_to_parts`), the report tool, the card lookup, the Telegram To line; `src/shared/card-draft-link.ts` and `card-draft.tsx` as TS has them |
 | chore | b3e94580d, ef56681af, f7ec69f7e, 2d3f5821f | changelog, tests | — | — | skipped |
 
+## Open groups, wave 3 (main `7b6a99815..457f8685c`, 8 commits without merges)
+
+One branch per group, each from `main` `ac3a32d5`. J, P and the gaps shared with TS (the follow-ups and the last section below) stay open and are taken after this wave.
+
+| Group | Main commits | What it is | Missing in ppm-rs | Batch | Status |
+|---|---|---|---|---|---|
+| A | 24a3d38a6, 5e4c2dbcd | ppm/259: an MCP sign-in is a dismissible notice, never an approval. Made only when a chat calls a tool of a server that needs a sign-in (or a connected server's call comes back unauthorized and the chat's CLI then reports `needs-auth`); one per server with every chat it stands for; never sent to Telegram; closed by a sign-in in PPM, by the configuration sweep (server gone from the chats' projects, or working again), or by Skip. Older sign-in approvals close at start | server + web | w3 | ported (`feat/p89-w3a`): `chat/mcp_blocked_calls.rs` (refused / suspect, hooked in `Turn::emit_with`, the CLI check through `reconnect_mcp_server`), `assistant/mcp_sign_in_card.rs` (the shared rules), `waiting_cards::raise_mcp_sign_in` (the notice), `assistant/mcp_sign_in_sweep.rs` (sweep, its schedule, the legacy close), `startup.rs` (sign-in hook, sweep, legacy close), `GET /api/assistant/cards/mcp-sign-in`, `card_actions::dismiss_card` (Skip note), `card_outbound` (stays in PPM); the web and `src/shared` files by three-way apply. The init-time "lost its sign-in" card is gone. ppm-rs never settled sign-in cards on a finished sign-in before; it does now, as TS always did |
+| B | 994bc0213 | ppm/260: the manager answers in the user's language (detected from their messages, changed after two in a row), reminded in its context entry | server | w3 | open (next, this chat) |
+| C | fa32fa352; the protocol `.ts` part of c2c0f5417 | Console Host passkey on the web | web | w3 | chat 5ea7e5b3; the native parts of c2c0f5417 and 31f2cb6aa are N/A |
+| D | 4dfceb625, 215c2720c | ppm/258: upgrade of an npm-installed PPM | mostly N/A (`npm_install_for` pins the prefix) | w3 | chat 5ea7e5b3, with ppm/125 |
+
 ## Deliberate differences from TS
 
 A sync must keep these; a three-way merge of `ts-web` can bring the TS value back when TS edits the same line.

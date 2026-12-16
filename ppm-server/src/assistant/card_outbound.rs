@@ -137,6 +137,10 @@ impl CardOutbound {
         if truthy(&card["payload"]["queued"]) {
             return;
         }
+        // An MCP sign-in notice stays in PPM: signing in never waits on the user, so nothing rings for it.
+        if super::mcp_sign_in_card::is_mcp_sign_in_card(card) {
+            return;
+        }
         let id = card["id"].as_str().unwrap_or("");
         let now = self.deps.clock().now();
         let Some(sink) = self.ready_sink() else { return self.deps.set_outbound(id, "skipped", now) };
@@ -580,4 +584,22 @@ mod card_outbound_trace {
     scenario!(card_outbound_trace_gate, "gate");
     scenario!(card_outbound_trace_no_catch_up, "no-catch-up");
     scenario!(card_outbound_trace_held_desk, "held-desk");
+
+    /// TS `card-outbound.test.ts` "an MCP sign-in notice" (ppm/259): it stays in PPM, a report of the same kind goes out.
+    #[test]
+    fn an_mcp_sign_in_notice_stays_in_ppm() {
+        let got = replay(
+            r#"{"start": 1000000, "steps": [
+              {"op": "attach"},
+              {"op": "card", "label": "notice", "kind": "failed", "payload": {"mcpServer": "vanta", "mcpChats": [{"sessionId": "chat-1", "projectName": "api"}]}},
+              {"op": "event", "card": "notice", "change": "created"},
+              {"op": "card", "label": "report", "kind": "failed"},
+              {"op": "event", "card": "report", "change": "created"}
+            ]}"#,
+        );
+        assert_eq!(got[2]["calls"], json!([]));
+        assert_eq!(got[4]["calls"], json!([{"outbound": "report", "to": "sent", "at": 1000000}, {"send": ["report"]}]));
+        assert_ne!(got[4]["outbound"]["notice"], "sent");
+        assert_eq!(got[4]["outbound"]["report"], "sent");
+    }
 }

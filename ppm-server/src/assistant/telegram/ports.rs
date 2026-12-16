@@ -199,7 +199,10 @@ pub enum Lifecycle {
     /// script schedule, read whole and allowed only in PPM; the chat does not wait on it), whose `title` is the server's
     /// own headline, never the request itself.
     PpmOnlyCardShown { session_id: String, request_id: String, kind: &'static str, title: Option<String> },
-    /// MCP servers that were connected in this chat now need a sign-in (`mcp_sign_in_needed`).
+    /// The chat called a tool of these MCP servers and was refused for want of a sign-in (`mcp_sign_in_needed`, ppm/259):
+    /// the server reported `needs-auth`, or the call came back unauthorized and the CLI confirmed it. A server that is only
+    /// configured, and never called, is not told: it is the chat's sign-in bar's to show. Told once per server per chat
+    /// while PPM runs.
     McpSignInNeeded { session_id: String, servers: Vec<String> },
     /// `by`: who answered (`telegram`, `assistant`, `ws`…); `answers`: a question card's answers, in question order.
     ApprovalResolved { session_id: String, request_id: String, approved: bool, reason: String, by: Option<String>, answers: Option<Value> },

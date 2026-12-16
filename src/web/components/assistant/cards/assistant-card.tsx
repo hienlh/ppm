@@ -8,8 +8,12 @@ import { RetireCard } from "./retire-card";
 import { DailyLessonsCard } from "./daily-lessons-card";
 import { BudgetCard, OutcomeCard } from "./outcome-card";
 import { RulesChangeCard, RulesNoteCard } from "./rules-cards";
+import { McpSignInNoticeCard } from "./mcp-sign-in-notice-card";
+import { isMcpSignInCard } from "../../../../shared/mcp-sign-in-card";
 
 export function AssistantCard({ card, onCard }: { card: Card; onCard?: (card: Card) => void }) {
+  // An MCP sign-in notice, or one an older PPM filed as an approval: it only tells.
+  if (isMcpSignInCard(card)) return <McpSignInNoticeCard card={card} onCard={onCard} />;
   switch (card.kind) {
     case "needs_decision":
     case "urgent":
