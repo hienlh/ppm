@@ -233,7 +233,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
           <div className="min-h-0 flex-1" key={current.id} data-waiting-detail={current.id}>
             <CardReplyHostContext.Provider value={host}><CardWindowContext.Provider value={win}>
               {linkId && current.status !== "open" && <p className="px-4 py-2 text-sm text-text-secondary" data-finished-card="">Finished request</p>}
-              {current.status === "open" && isDecisionCard(current) ? <WaitingDecisionCard card={current} /> : <fieldset disabled={Boolean(linkId && current.status !== "open")}><AssistantCard card={current} onCard={changed} /></fieldset>}
+              {current.status === "open" && isDecisionCard(current) ? <WaitingDecisionCard card={current} /> : <AssistantCard card={current} onCard={changed} />}
             </CardWindowContext.Provider></CardReplyHostContext.Provider>
           </div></>
           : <div className="relative flex flex-1 flex-col items-center justify-center gap-1.5 p-8 text-center" data-waiting-empty="">

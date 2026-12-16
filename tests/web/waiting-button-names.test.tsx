@@ -120,6 +120,6 @@ test("a closed deep link shows that card rather than a different live decision",
     await new Promise(resolve=>setTimeout(resolve,20));
     expect(view.container.querySelector("[data-waiting-detail]")?.getAttribute("data-waiting-detail")).toBe(closed.id);
     expect(view.container.querySelector("[data-finished-card]")).not.toBeNull();
-    expect(view.container.querySelector("[data-waiting-detail] fieldset")?.hasAttribute("disabled")).toBe(true);
+    expect(view.container.querySelector("[data-waiting-detail] fieldset")).toBeNull();
   } finally {await view.unmount();}
 });

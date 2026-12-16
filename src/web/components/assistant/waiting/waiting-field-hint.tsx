@@ -17,7 +17,7 @@ export function enterToSend(send: () => void, hasWords: boolean) {
 /** The hint itself: inside a `group/field`, shown on a desktop while the field has the focus, never on a phone. */
 export function FieldHintLine() {
   return (
-    <p className="mt-1 hidden text-[11px] text-text-secondary md:group-focus-within/field:block" data-waiting-field-hint="">
+    <p className="mt-1 hidden text-[11px] text-text-secondary md:block md:invisible md:group-focus-within/field:visible" data-waiting-field-hint="">
       Enter send · Shift+Enter new line · Esc back
     </p>
   );

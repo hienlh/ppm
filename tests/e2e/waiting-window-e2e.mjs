@@ -707,6 +707,22 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.equal(sql("SELECT state FROM assistant_card_replies WHERE id='stuck-reply'"),"closed");
   assert.equal(sql(`SELECT json_extract(answer_json,'$.withdrawn.reason') FROM assistant_cards WHERE id='${stuckId}'`),"Finished");
 
+  // A finished report stays out of Waiting but its direct link still accepts a follow-up.
+  const closedReportId = "00000000-0000-4000-8000-000000000359";
+  sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,payload_json,status,created_at,updated_at)
+    VALUES('${closedReportId}','done','${esc(projects.alpha)}','${esc(managers.alpha)}','Finished report follow-up','{}','answered',${now},${now});`);
+  await pg.goto(base + "/waiting?card=" + closedReportId);
+  const closedDetail = win.locator(`[data-waiting-detail="${closedReportId}"]`);
+  await closedDetail.waitFor(); await win.locator("[data-finished-card]").waitFor();
+  const replyButton = closedDetail.getByRole("button", {name:/^Reply/});
+  assert.ok(await replyButton.isEnabled()); await replyButton.click();
+  await closedDetail.locator("[data-decision-reply]").fill("One more question on this finished report");
+  const forcedReply = pg.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith(`/cards/${closedReportId}/reply`));
+  await closedDetail.getByRole("button", {name:"Send reply",exact:true}).click();
+  const forcedResponse = await forcedReply;
+  assert.equal(forcedResponse.request().postDataJSON().force,true);
+  assert.equal(forcedResponse.status(),200);
+
   // ---- empty
   sql("DELETE FROM assistant_cards");
   await pg.goto(base + "/waiting");

@@ -113,7 +113,18 @@ try {
     await field().fill("a mở ra thấy offline ko có dữ liệu");
     answerOnServer(answeredReport); // answered already on the server; this screen still shows it waiting
     const first = pg.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/reply") && r.request().postDataJSON().force === true, { timeout: 20000 });
-    await detail.getByRole("button", { name: "Send reply" }).click();
+    const sendButton = detail.getByRole("button", { name: "Send reply" });
+    const beforeBlur = await sendButton.boundingBox();
+    await sendButton.evaluate(button => {
+      window.__replyPointerTargets = [];
+      for (const type of ["pointerdown", "pointerup"]) document.addEventListener(type, event => {
+        window.__replyPointerTargets.push({ type, same: event.target === button, y: button.getBoundingClientRect().y });
+      }, { once: true, capture: true });
+    });
+    await sendButton.click();
+    const pointerTargets = await pg.evaluate(() => window.__replyPointerTargets);
+    assert.deepEqual(pointerTargets.map(({type,same}) => ({type,same})), [{type:"pointerdown",same:true},{type:"pointerup",same:true}], name + ": send press stays on one button");
+    for (const point of pointerTargets) near(point.y, beforeBlur.y, name + ": blur does not move Send reply");
     const firstResponse = await first;
     const firstBody = firstResponse.request().postDataJSON();
     assert.equal(firstBody.text, "a mở ra thấy offline ko có dữ liệu");
