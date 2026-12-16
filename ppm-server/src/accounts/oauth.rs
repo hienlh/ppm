@@ -128,9 +128,13 @@ pub(super) async fn profile(token: &str) -> Result<http::Reply, String> {
     .await
 }
 async fn grant(body: Value) -> Result<http::Reply, api::Failure> {
+    #[cfg(test)]
+    let endpoint = TEST_GRANT_URL.try_with(Clone::clone).unwrap_or_else(|_| "https://api.anthropic.com/v1/oauth/token".into());
+    #[cfg(not(test))]
+    let endpoint = "https://api.anthropic.com/v1/oauth/token";
     http::send(
         "POST",
-        "https://api.anthropic.com/v1/oauth/token",
+        &endpoint,
         &[("Content-Type", "application/json")],
         Some(http::Body::Text(&body.to_string())),
         15,
@@ -139,6 +143,9 @@ async fn grant(body: Value) -> Result<http::Reply, api::Failure> {
     .await
     .map_err(api::bad)
 }
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_GRANT_URL: String; }
 async fn complete(
     s: Server,
     code: &str,
