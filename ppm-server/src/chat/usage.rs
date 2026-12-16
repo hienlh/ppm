@@ -146,7 +146,9 @@ async fn read(
     let forced = q.get("refresh").is_some_and(|v| !v.is_empty());
     let chosen = api::db(s.clone(), move |db| claude_account(db, &route_project, session.as_deref(), asked.as_deref())).await?;
     let mut result = match chosen {
-        Some(id) => {
+        // Managed accounts exist and a turn could run on none of them: the next turn is refused, so nothing is answered.
+        Chosen::NoneUsable => json!({}),
+        Chosen::Account(id) => {
             if forced {
                 // The same OAuth usage read the poller stores, for the one account this answer is about.
                 #[cfg(test)]
@@ -160,7 +162,7 @@ async fn read(
             })
             .await?
         }
-        None => {
+        Chosen::Unmanaged => {
             // No managed Claude account: the CLI's own login is the only one there is.
             if forced {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(10), refresh(&s)).await;
@@ -187,23 +189,30 @@ async fn read(
 /// The managed Claude account a usage answer is about, as TS's `readUsageSnapshot` picks it: the chat's
 /// binding when it has one (a session's binding is authoritative, a client-supplied id never overrides it),
 /// the tab's `?accountId` when there is no session, otherwise the account that ran last. A binding to an account
-/// that is gone, switched off or needing a new sign-in counts as none. `None` when no
-/// managed Claude account exists.
+/// that is gone, switched off or needing a new sign-in counts as none, and so does that kind of account as the one
+/// that ran last: a session's answer only ever names an account its next turn could use (`NoneUsable` when there is
+/// none). `Unmanaged` when no managed Claude account exists.
 ///
 /// Unlike TS, a session counts only when it is a chat of the route's own project: another project's
 /// session (or an id that names no chat) is treated as no session, so its account, label and quota are
 /// never answered and `?refresh=1` never reads them (docs/deviations.md). The binding is looked up under
 /// the session's own id, as `getSessionAccount` does, never through a Codex thread id.
+enum Chosen {
+    Account(String),
+    NoneUsable,
+    Unmanaged,
+}
+
 fn claude_account(
     db: &rusqlite::Connection,
     project: &str,
     session: Option<&str>,
     asked: Option<&str>,
-) -> Result<Option<String>, api::Failure> {
+) -> Result<Chosen, api::Failure> {
     use rusqlite::OptionalExtension;
     let rows = crate::accounts::store::all(db, "claude")?;
     if rows.is_empty() {
-        return Ok(None);
+        return Ok(Chosen::Unmanaged);
     }
     let session = match session {
         Some(id) => db
@@ -230,16 +239,22 @@ fn claude_account(
     // binding, through `session_login`'s own test: the dialog must show the account that turn will run on, not a
     // frozen reading of one that is gone (ppm/184). A tab's own `?accountId` is not a binding and stays as asked.
     let named = if session.is_some() { named.filter(|id| crate::accounts::binding_usable(&rows, id)) } else { named };
-    Ok(named.or_else(|| {
-        // TS keeps the last pick in memory; the stored stand-in is the account whose turn ran last.
-        let mut last: Option<&Value> = None;
-        for a in &rows {
-            if last.is_none_or(|l| a["lastUsedAt"].as_i64().unwrap_or(0) > l["lastUsedAt"].as_i64().unwrap_or(0)) {
-                last = Some(a);
-            }
+    if let Some(id) = named {
+        return Ok(Chosen::Account(id));
+    }
+    // TS keeps the last pick in memory; the stored stand-in is the account whose turn ran last. For a session it is
+    // the last of the accounts its next turn could pick (`session_login` never picks the others).
+    let mut last: Option<&Value> = None;
+    for a in &rows {
+        let id = a["id"].as_str().unwrap_or("");
+        if session.is_some() && !crate::accounts::binding_usable(&rows, id) {
+            continue;
         }
-        last.and_then(|a| a["id"].as_str()).map(str::to_owned)
-    }))
+        if last.is_none_or(|l| a["lastUsedAt"].as_i64().unwrap_or(0) > l["lastUsedAt"].as_i64().unwrap_or(0)) {
+            last = Some(a);
+        }
+    }
+    Ok(last.and_then(|a| a["id"].as_str()).map_or(Chosen::NoneUsable, |id| Chosen::Account(id.to_owned())))
 }
 
 /// TS's `getCachedUsage` + `readUsageSnapshot` shape for one account's stored reading: the buckets with
@@ -390,9 +405,10 @@ mod tests {
         // U to D, which must sign in again. `session_login` drops all three at the next turn, so the dialog answers the
         // account that ran last, with its own label and reading, never the dead account's frozen one.
         let (c, d) = ("cccccccc-0000-4000-8000-000000000003", "dddddddd-0000-4000-8000-000000000004");
-        let mut reauth = account(d, Some("Delta"), 50, "active");
+        // The dropped accounts C and D ran MORE recently than the usable A: they must not come back as the fallback.
+        let mut reauth = account(d, Some("Delta"), 500, "active");
         reauth["reauthRequired"] = json!(true);
-        seed(&s, vec![account(A, Some("Alpha"), 200, "active"), account(c, Some("Gamma"), 60, "disabled"), reauth],
+        seed(&s, vec![account(A, Some("Alpha"), 20, "active"), account(c, Some("Gamma"), 600, "disabled"), reauth],
             vec![(A, usage(0.10, 0.20)), (B, usage(0.80, 0.16)), (c, usage(0.30, 0.30)), (d, usage(0.40, 0.40))],
             vec![("S", B), ("T", c), ("U", d)]).await;
         for session in ["S", "T", "U"] {
@@ -401,9 +417,24 @@ mod tests {
             assert_eq!(answer["activeAccountLabel"], "Alpha");
             assert_eq!(answer["fiveHour"], 0.10);
         }
-        // Only the account that is read is refreshed.
-        get(&s, "&session=S&refresh=1").await;
-        assert_eq!(*s.usage.refreshed.lock().unwrap(), vec![A.to_string()]);
+        // Only the account that is read is refreshed, never a dropped one.
+        get(&s, "&session=T&refresh=1").await;
+        get(&s, "&session=U&refresh=1").await;
+        assert_eq!(*s.usage.refreshed.lock().unwrap(), vec![A.to_string(), A.to_string()]);
+        // A tab's own choice is not a binding: it is answered as asked.
+        assert_eq!(get(&s, &format!("&accountId={c}")).await["activeAccountId"], c);
+    }
+
+    #[tokio::test]
+    async fn a_session_with_no_usable_account_is_answered_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        // Accounts exist but none could run a turn: the answer is empty (not the CLI login's cache) and nothing is read.
+        seed(&s, vec![account(A, Some("Alpha"), 20, "disabled"), account(B, None, 10, "disabled")],
+            vec![(A, usage(0.10, 0.20))], vec![("S", B)]).await;
+        assert_eq!(get(&s, "&session=S").await, json!({}));
+        assert_eq!(get(&s, "&session=S&refresh=1").await, json!({}));
+        assert!(s.usage.refreshed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

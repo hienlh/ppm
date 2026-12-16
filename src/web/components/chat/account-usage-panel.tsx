@@ -64,9 +64,10 @@ export function AccountUsageDialog({ open, ...panel }: AccountUsagePanelProps & 
 }
 
 /**
- * A reading from before a window's reset says nothing about the new window ("80%" next to "Resets now"), so once a row's
- * reset time has passed, or when it comes while the panel is open, the limits are read again, once per reset time: a
- * reading that still names the old time is shown as it is, not asked for in a loop.
+ * A reading from before a window's reset says nothing about the new window ("80%" next to "Resets now"), so the limits
+ * are read again once for each reset time that has passed, now or while the panel is open. After every check the next
+ * reset still ahead is waited for, whether or not this one asked, so a window that follows is never skipped; a reading
+ * that still names the old time is not asked for again, and the wait ends with the panel.
  */
 function useRefreshAfterReset(rows: LimitRow[], onRefresh?: () => void) {
   const asked = useRef(new Set<string>());
@@ -75,17 +76,16 @@ function useRefreshAfterReset(rows: LimitRow[], onRefresh?: () => void) {
   const signature = rows.map((r) => r.key + "@" + r.resetsAt).join("|");
   useEffect(() => {
     if (!refresh.current) return;
-    const ask = () => {
-      const fresh = passedResets(rows).filter((k) => !asked.current.has(k));
-      if (fresh.length === 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      const now = Date.now();
+      const fresh = passedResets(rows, now).filter((k) => !asked.current.has(k));
       for (const k of fresh) asked.current.add(k);
-      refresh.current?.();
-      return true;
+      if (fresh.length > 0) refresh.current?.();
+      const wait = msUntilNextReset(rows, now);
+      if (wait != null) timer = setTimeout(check, Math.min(wait + 1000, 2_000_000_000));
     };
-    if (ask()) return;
-    const wait = msUntilNextReset(rows);
-    if (wait == null) return;
-    const timer = setTimeout(ask, Math.min(wait + 1000, 2_000_000_000));
+    check();
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `signature` stands for `rows`
   }, [signature]);
