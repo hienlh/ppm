@@ -543,10 +543,10 @@ fn find_system_processes(name: &str) -> Vec<ProcessInfo> {
         let script = format!(
             "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{name}*' }} | ForEach-Object {{ \"$($_.ProcessId)`t$($_.CommandLine)\" }}"
         );
-        let Ok(out) = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-        else {
+        let mut ps = Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        crate::hidden_spawn::hide(&mut ps);
+        let Ok(out) = ps.output() else {
             return Vec::new();
         };
         let text = String::from_utf8_lossy(&out.stdout);

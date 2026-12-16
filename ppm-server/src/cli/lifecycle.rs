@@ -995,7 +995,10 @@ fn find_pids_by_name(name: &str) -> Vec<u32> {
     let script = format!(
         "Get-CimInstance Win32_Process -Filter \"Name='{name}.exe'\" | ForEach-Object {{ $_.ProcessId }}"
     );
-    match Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output() {
+    let mut ps = Command::new("powershell.exe");
+    ps.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    crate::hidden_spawn::hide(&mut ps);
+    match ps.output() {
         Ok(out) => String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|l| l.trim().parse::<u32>().ok())

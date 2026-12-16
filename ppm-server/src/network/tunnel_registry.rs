@@ -454,13 +454,14 @@ pub fn kill_process_tree(root_pid: u32) {
     {
         use std::process::{Command, Stdio};
         let mut ok = false;
-        if let Ok(mut child) = Command::new("taskkill")
+        let mut taskkill = Command::new("taskkill");
+        taskkill
             .args(["/PID", &root_pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        crate::hidden_spawn::hide(&mut taskkill);
+        if let Ok(mut child) = taskkill.spawn() {
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 match child.try_wait() {

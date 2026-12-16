@@ -930,6 +930,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn a_build_is_swapped_into_the_install_with_its_marker_and_the_release_recorded() {
         let m = machine("0.28.0-beta.1");
         let mut fake = Fake::new();
@@ -958,6 +959,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn dependencies_are_installed_only_when_the_checkout_has_none() {
         let m = machine("0.28.0");
         fs::remove_dir(m.checkout.join("node_modules")).unwrap();
@@ -1009,6 +1011,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn a_ts_checkout_or_a_dirty_one_is_refused_before_building() {
         let m = machine("0.28.0");
         let mut fake = Fake::new();
@@ -1021,6 +1024,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn a_failed_build_installs_nothing_and_records_nothing() {
         let m = machine("0.28.0");
         let mut fake = Fake::new();
@@ -1032,6 +1036,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn a_failed_swap_puts_back_every_file_and_then_the_record() {
         let m = machine("0.28.0");
         // A swap that fails: the laid-out package's web/index.html is empty, which the swap refuses after app/ moved.
@@ -1097,6 +1102,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn a_later_dev_build_keeps_the_first_release_and_says_when_its_schema_is_behind() {
         let m = machine("0.28.0");
         install(&m, &mut Fake::new()).unwrap();
@@ -1109,6 +1115,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn a_different_sdk_pin_is_noted() {
         let m = machine("0.28.0");
         fs::write(
@@ -1130,6 +1137,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn rollback_reinstalls_the_recorded_release_with_force_and_names_the_schema_it_left_behind() {
         let m = machine("0.28.0");
         install(&m, &mut Fake::new()).unwrap();
@@ -1150,6 +1158,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn rollback_that_leaves_the_dev_build_in_place_fails_and_keeps_the_record() {
         let m = machine("0.28.0");
         install(&m, &mut Fake::new()).unwrap();
@@ -1167,6 +1176,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn rollback_on_a_release_is_refused_with_a_hint_and_an_explicit_version_is_checked() {
         let m = machine("0.28.0");
         let mut fake = Fake::new();
@@ -1183,6 +1193,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn a_lock_held_with_no_pid_written_yet_still_refuses_and_is_never_deleted() {
         // The race the first lock lost: a command that has just created the lock file but not yet written its pid.
         // Read as "left by a dead process", it was deleted and taken, so two commands ran at once.
@@ -1265,6 +1276,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // the dev channel is unsupported on Windows (`npm_install_for` answers None)
     fn a_release_upgrade_leaves_the_dev_channel() {
         let m = machine("0.28.0");
         install(&m, &mut Fake::new()).unwrap();
