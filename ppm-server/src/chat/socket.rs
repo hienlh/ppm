@@ -2212,10 +2212,11 @@ fn transcript_mark(path: &std::path::Path) -> Option<Option<u64>> {
     }
 }
 
-/// Removes what a refused attempt appended to the transcript after `mark` (`transcript_mark`), once the CLI that wrote
-/// it has exited. Refuses, leaving the file as it is, when the file is shorter than the mark (something rewrote it) or
-/// the tail holds an assistant message that is not an API error record (the attempt produced output after all).
-/// Answers how many bytes went.
+/// Removes what a refused attempt appended to the transcript after `mark` (`transcript_mark`). Only ever called once
+/// the CLI that wrote it was seen to exit (`rewind_after_exit`). Fails closed, leaving the file as it is, when anything
+/// about the tail is not what a refusal leaves: the file is shorter than the mark (something rewrote it), the mark is
+/// not on a record boundary, a line is not a whole JSON record (a partial write, or not the CLI's), or a record is an
+/// assistant message that is not an API error (the attempt produced output after all). Answers how many bytes went.
 fn rewind_refused_attempt(path: &std::path::Path, mark: Option<u64>) -> io::Result<u64> {
     let start = mark.unwrap_or(0);
     let bytes = match std::fs::read(path) {
@@ -2227,9 +2228,15 @@ fn rewind_refused_attempt(path: &std::path::Path, mark: Option<u64>) -> io::Resu
     if len < start {
         return Err(io::Error::other(format!("transcript is shorter ({len} bytes) than before the attempt ({start})")));
     }
+    if start > 0 && bytes[start as usize - 1] != b'\n' {
+        return Err(io::Error::other(format!("the mark ({start}) is not on a record boundary")));
+    }
     let tail = &bytes[start as usize..];
     for line in tail.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
-        let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
+        let record = match serde_json::from_slice::<Value>(line) {
+            Ok(record) if record.is_object() => record,
+            _ => return Err(io::Error::other("a line after the mark is not a whole JSON record")),
+        };
         if record["type"] == "assistant" && record["isApiErrorMessage"] != true && record["error"].is_null() {
             return Err(io::Error::other("the refused attempt wrote an answer; transcript left as it is"));
         }
@@ -2239,6 +2246,16 @@ fn rewind_refused_attempt(path: &std::path::Path, mark: Option<u64>) -> io::Resu
         Some(n) => std::fs::OpenOptions::new().write(true).open(path)?.set_len(n)?,
     }
     Ok(len - start)
+}
+
+/// Rewinds a refused attempt (`rewind_refused_attempt`) only when its CLI was seen to exit (`cli_gone`): a CLI still
+/// alive could append an answer after the tail was read, and the truncation would erase it. Not seen to exit, the
+/// transcript is kept and the retry may repeat the prompt, the lesser harm.
+async fn rewind_after_exit(cli_gone: bool, path: PathBuf, mark: Option<u64>) -> io::Result<u64> {
+    if !cli_gone {
+        return Err(io::Error::other("its CLI was not seen to exit"));
+    }
+    tokio::task::spawn_blocking(move || rewind_refused_attempt(&path, mark)).await.map_err(io::Error::other)?
 }
 
 /// What a CLI restarted for a retry is sent (TS `buildRetryMsg`).
@@ -6764,15 +6781,13 @@ impl Turn {
                         // The refused attempt left its prompt (and the API's error record) in the transcript, and the
                         // prompt is about to be sent again: without this the model reads it once per refusing account
                         // (ppm/339). Rewound rather than forked: it needs no CLI flag, works on a chat's first turn
-                        // (no earlier message to fork from) and leaves no dead branch for history views to show. As with
-                        // the image strip, the CLI is gone before the file it appends to is touched.
-                        let _ = conn.cancel().await;
-                        if host_options.is_some(){crate::claude_host::wait_for_close(&self.id).await;}
+                        // (no earlier message to fork from) and leaves no dead branch for history views to show. The file
+                        // is touched only once the CLI that appends to it was seen to exit (`rewind_after_exit`).
+                        let cli_gone=conn.cancel_confirmed(&self.id).await;
                         let shown=path.display().to_string();
-                        match tokio::task::spawn_blocking(move||rewind_refused_attempt(&path,mark)).await {
-                            Ok(Ok(bytes))=>log_info!("chat","session={} refused attempt rewound from {shown} ({bytes} bytes) before the retry",self.id),
-                            Ok(Err(e))=>log_warn!("chat","session={} refused attempt not rewound ({e}): the retry may repeat the prompt",self.id),
-                            Err(e)=>log_warn!("chat","session={} refused attempt not rewound ({e})",self.id),
+                        match rewind_after_exit(cli_gone,path,mark).await {
+                            Ok(bytes)=>log_info!("chat","session={} refused attempt rewound from {shown} ({bytes} bytes) before the retry",self.id),
+                            Err(e)=>log_warn!("chat","session={} refused attempt not rewound ({e}): transcript kept, the retry may repeat the prompt",self.id),
                         }
                     } else {
                         drop(conn);

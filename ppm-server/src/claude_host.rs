@@ -79,21 +79,33 @@ const STOP_SIGTERM_MS: u64 = 100;
 /// running), which [`STOP_SIGTERM_MS`] now sends at 100 ms.
 const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_millis(CANCEL_GRACE_MS + 1000);
 
-/// Sessions whose CLI was sent `query.close` and has not been seen to exit yet: true once the close is answered.
-static CLOSING: std::sync::LazyLock<Mutex<HashMap<String, watch::Receiver<bool>>>> = std::sync::LazyLock::new(Default::default);
+/// Sessions whose CLI was sent `query.close` and has not been seen to exit yet: `Some(exited)` once the close is
+/// answered, `exited` saying whether the host saw the CLI exit (`close_exited`).
+static CLOSING: std::sync::LazyLock<Mutex<HashMap<String, watch::Receiver<Option<bool>>>>> = std::sync::LazyLock::new(Default::default);
+
+/// How each session's last answered close ended, until `wait_for_confirmed_close` reads it: a fast close is answered
+/// and gone from [`CLOSING`] before its caller gets to wait on it.
+static CLOSED: std::sync::LazyLock<Mutex<HashMap<String, bool>>> = std::sync::LazyLock::new(Default::default);
+
+/// Whether `query.close`'s answer says the CLI exited. An error, or `exited: false` (the host stopped waiting a second
+/// after its kill, `queries.ts` `close`), does not: that CLI may still be writing its transcript.
+fn close_exited<E>(answer: &Result<Value, E>) -> bool {
+    matches!(answer, Ok(v) if v["exited"] == true)
+}
 
 /// Sends `query.close` without waiting for it, and lets the session's next open wait for it instead: a CLI left to
 /// exit on SIGTERM writes the end of its transcript (TS's next query never kills the previous CLI), where the
 /// no-overlap rule would SIGKILL it the moment the next message opens the session again.
 fn close_in_background(host: SdkHost, session: String, q: String, args: Value, forget: bool) {
-    let (done, rx) = watch::channel(false);
+    let (done, rx) = watch::channel(None::<bool>);
     CLOSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(session.clone(), rx.clone());
     let spawn = async move {
-        let _ = host.request("query.close", args).await;
+        let exited = close_exited(&host.request("query.close", args).await);
         if forget {
             host.forget_query(&q);
         }
-        let _ = done.send(true);
+        CLOSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(session.clone(), exited);
+        let _ = done.send(Some(exited));
         let mut closing = CLOSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if closing.get(&session).is_some_and(|r| r.same_channel(&rx)) {
             closing.remove(&session);
@@ -108,8 +120,30 @@ fn close_in_background(host: SdkHost, session: String, q: String, args: Value, f
 pub(crate) async fn wait_for_close(session: &str) {
     let rx = CLOSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(session).cloned();
     if let Some(mut rx) = rx {
-        let _ = tokio::time::timeout(CLOSING_WAIT, rx.wait_for(|done| *done)).await;
+        let _ = tokio::time::timeout(CLOSING_WAIT, rx.wait_for(Option::is_some)).await;
     }
+}
+
+/// Waits (at most [`CLOSING_WAIT`]) for the close just sent for `session` and answers whether its CLI was seen to
+/// exit. False when the host answered with an error or `exited: false`, when no answer came in time, or when no close
+/// was sent: a caller about to rewrite that CLI's transcript must then leave it alone.
+pub(crate) async fn wait_for_confirmed_close(session: &str) -> bool {
+    confirmed_close_within(session, CLOSING_WAIT).await
+}
+
+async fn confirmed_close_within(session: &str, limit: std::time::Duration) -> bool {
+    let rx = CLOSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(session).cloned();
+    let Some(mut rx) = rx else {
+        return CLOSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(session).unwrap_or(false);
+    };
+    let answered = match tokio::time::timeout(limit, rx.wait_for(Option::is_some)).await {
+        Ok(Ok(outcome)) => *outcome,
+        _ => None,
+    };
+    if answered.is_some() {
+        CLOSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(session);
+    }
+    answered.unwrap_or(false)
 }
 
 /// What `query.open` is sent.
@@ -613,6 +647,60 @@ async fn write_frame(out: &tokio::sync::Mutex<Option<DuplexStream>>, frame: &Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A close for `session` as `close_in_background` registers it, answered by the test through the sender.
+    fn pending_close(session: &str) -> watch::Sender<Option<bool>> {
+        let (done, rx) = watch::channel(None);
+        CLOSING.lock().unwrap().insert(session.to_owned(), rx);
+        done
+    }
+
+    /// The close's answer as the spawned task gives it: recorded in `CLOSED`, sent, then dropped from `CLOSING`.
+    fn answer_close(session: &str, done: &watch::Sender<Option<bool>>, exited: bool) {
+        CLOSED.lock().unwrap().insert(session.to_owned(), exited);
+        let _ = done.send(Some(exited));
+        CLOSING.lock().unwrap().remove(session);
+    }
+
+    #[test]
+    fn only_an_answer_saying_exited_confirms_a_close() {
+        assert!(close_exited::<()>(&Ok(json!({"exited": true, "code": 0, "signal": null}))));
+        // The host gave up a second after its kill: the CLI may still be alive.
+        assert!(!close_exited::<()>(&Ok(json!({"exited": false, "code": null, "signal": null}))));
+        assert!(!close_exited::<()>(&Ok(json!({}))));
+        assert!(!close_exited(&Err::<Value, _>("host gone")));
+    }
+
+    #[tokio::test]
+    async fn a_close_not_answered_in_time_is_not_confirmed() {
+        let session = "ppm339-delayed-close";
+        let done = pending_close(session);
+        assert!(!confirmed_close_within(session, std::time::Duration::from_millis(50)).await, "no answer yet: not confirmed");
+        // Answered later, within the wait: confirmed.
+        let late = tokio::spawn({
+            let session = session.to_owned();
+            async move { confirmed_close_within(&session, std::time::Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        answer_close(session, &done, true);
+        assert!(late.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_close_is_not_confirmed_and_a_fast_one_is_read_once() {
+        let failed = "ppm339-failed-close";
+        let done = pending_close(failed);
+        answer_close(failed, &done, false);
+        assert!(!confirmed_close_within(failed, std::time::Duration::from_secs(1)).await, "exited: false is not an exit");
+        // Answered before anyone waited: the outcome is read from CLOSED, once.
+        let fast = "ppm339-fast-close";
+        let done = pending_close(fast);
+        answer_close(fast, &done, true);
+        assert!(confirmed_close_within(fast, std::time::Duration::from_secs(1)).await);
+        assert!(!confirmed_close_within(fast, std::time::Duration::from_secs(1)).await, "no close was sent since");
+        // No close at all is not an exit either.
+        assert!(!confirmed_close_within("ppm339-never-closed", std::time::Duration::from_millis(10)).await);
+    }
 
     #[test]
     fn hooks_keep_rust_s_callback_names_matchers_and_timeouts() {

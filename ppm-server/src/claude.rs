@@ -692,6 +692,38 @@ impl Connection {
         }
     }
 
+    /// `cancel`, answering whether the CLI was seen to exit: before its transcript is rewritten, it must be. A CLI of our
+    /// own counts once `wait` or `kill` (which waits) returned. Through the SDK host the exit is the host's to report,
+    /// so the session's close is asked (`claude_host::wait_for_confirmed_close`).
+    pub(crate) async fn cancel_confirmed(self, session: &str) -> bool {
+        match self.proc {
+            Proc::Host(link) => {
+                if link.close().await.is_err() {
+                    return false;
+                }
+                crate::claude_host::wait_for_confirmed_close(session).await
+            }
+            #[cfg(windows)]
+            Proc::Cli { mut child, mut tree } => {
+                tree.terminate();
+                match tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await {
+                    Ok(Ok(_)) => true,
+                    _ => child.kill().await.is_ok(),
+                }
+            }
+            #[cfg(not(windows))]
+            Proc::Cli { mut child } => {
+                if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
+                    let _ = crate::platform::terminate_pid(pid);
+                }
+                match tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await {
+                    Ok(Ok(_)) => true,
+                    _ => child.kill().await.is_ok(),
+                }
+            }
+        }
+    }
+
     pub async fn finish(self) -> io::Result<()> {
         match self.proc {
             Proc::Host(link) => {

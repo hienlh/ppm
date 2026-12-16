@@ -139,6 +139,22 @@ fn a_refused_attempt_is_rewound_to_its_mark_and_never_past_an_answer() {
     std::fs::write(&path, "{}\n").unwrap();
     assert!(rewind_refused_attempt(&path, mark).is_err());
 
+    // A tail line that is not a whole JSON record (a write cut short, or not the CLI's) fails closed.
+    for tail in [
+        format!("{refused}not json at all\n"),
+        format!("{refused}{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"te"),
+        format!("{refused}42\n"),
+    ] {
+        std::fs::write(&path, format!("{before}{tail}")).unwrap();
+        assert!(rewind_refused_attempt(&path, mark).is_err(), "{tail:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{before}{tail}"), "the file is kept: {tail:?}");
+    }
+
+    // A mark inside a record (not just after a newline) is not one this attempt left: kept.
+    std::fs::write(&path, format!("{before}{refused}")).unwrap();
+    assert!(rewind_refused_attempt(&path, Some(before.len() as u64 - 3)).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{before}{refused}"));
+
     // A first turn's transcript did not exist before the attempt: the refused attempt's file goes.
     let fresh = tmp.path().join("fresh.jsonl");
     assert_eq!(transcript_mark(&fresh), Some(None));
@@ -146,4 +162,26 @@ fn a_refused_attempt_is_rewound_to_its_mark_and_never_past_an_answer() {
     rewind_refused_attempt(&fresh, None).unwrap();
     assert!(!fresh.exists());
     assert_eq!(rewind_refused_attempt(&fresh, None).unwrap(), 0, "nothing to rewind is not an error");
+}
+
+/// A CLI whose exit was not confirmed (a close that timed out, failed, or answered `exited: false`) may still append an
+/// answer: its transcript is never rewound, even when everything after the mark looks like a refusal.
+#[tokio::test]
+async fn a_refused_attempt_is_not_rewound_unless_its_cli_was_seen_to_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t.jsonl");
+    let before = "{\"type\":\"user\",\"message\":{\"content\":\"earlier\"}}\n";
+    let refused = "{\"type\":\"user\",\"message\":{\"content\":\"the brief\"}}\n{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\"}\n";
+    std::fs::write(&path, format!("{before}{refused}")).unwrap();
+    let mark = Some(before.len() as u64);
+    assert!(rewind_after_exit(false, path.clone(), mark).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{before}{refused}"), "not seen to exit: kept");
+    assert_eq!(rewind_after_exit(true, path.clone(), mark).await.unwrap(), refused.len() as u64);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // A first turn's file is not removed either while its CLI may be alive.
+    let fresh = tmp.path().join("fresh.jsonl");
+    std::fs::write(&fresh, refused).unwrap();
+    assert!(rewind_after_exit(false, fresh.clone(), None).await.is_err());
+    assert!(fresh.exists());
 }
