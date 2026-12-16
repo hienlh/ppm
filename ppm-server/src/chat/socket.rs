@@ -4899,6 +4899,15 @@ fn trace_origin(msg: &Value) -> &'static str {
         _ => "session",
     }
 }
+/// The origin the reply language reads a message by (TS passes `prepareSend` the message's `TraceOrigin`): a session
+/// schedule's prompt is `schedule`, as the lifecycle names it, everything else as the trace does.
+fn reply_language_origin(msg: &Value) -> &'static str {
+    if msg["_traceOrigin"].is_null() && msg["origin"].as_str() == Some("schedule") && msg["_fromUserSocket"] != true {
+        "schedule"
+    } else {
+        trace_origin(msg)
+    }
+}
 impl Turn {
     /// The trace's view of a message reaching the provider; true when it opened a run.
     fn trace_message(&self, msg: &Value) -> bool {
@@ -4946,6 +4955,7 @@ impl Turn {
                     .then(|| msg["_wakeContext"].as_str())
                     .flatten(),
                 ui_summary: msg.get("uiSummary"),
+                origin: reply_language_origin(msg),
             },
         )
         .await;
