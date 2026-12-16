@@ -14,15 +14,18 @@ import type { SessionTurn } from "@/lib/session-turns";
 import { turnReviewLabel } from "@/lib/turn-review";
 import { RotateCcw } from "@/lib/icons";
 import { ActionButton, MessageActionBar } from "./message-action-bar";
+import { BookmarkTurnButton, type BookmarkTurnButtonProps } from "./bookmark-turn-button";
 import { ListenButton, type ListenTarget } from "./message-listen-button";
 import { TurnChangePill, changeTotals } from "./turn-change-pill";
 import { TurnChangeTray } from "./turn-change-tray";
 import { TurnChangeSheet } from "./turn-change-sheet";
 
-export function TurnChangeRollup({ timestamp, content, changes, turn, onJumpToEdit, onReply, listen }: {
+export function TurnChangeRollup({ timestamp, content, changes, turn, onJumpToEdit, onReply, listen, bookmark }: {
   onReply?: () => void;
   /** The answer Listen reads aloud; no button without it. */
   listen?: ListenTarget;
+  /** Bookmark this turn from the answer's action bar; absent when the turn cannot be bookmarked. */
+  bookmark?: BookmarkTurnButtonProps;
   timestamp: string;
   content: string;
   changes?: TurnFileChange[];
@@ -52,6 +55,7 @@ export function TurnChangeRollup({ timestamp, content, changes, turn, onJumpToEd
     >
       {onReply && <ActionButton icon={<RotateCcw className="size-3.5" />} label="Reply" title="Reply to this message" onClick={onReply} standardSize />}
       {listen && <ListenButton target={listen} />}
+      {bookmark && <BookmarkTurnButton {...bookmark} />}
       {changes && changes.length > 0 && (
         <TurnChangePill
           ref={pillRef}
