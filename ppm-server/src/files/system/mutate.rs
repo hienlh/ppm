@@ -48,7 +48,8 @@ fn collision(e: Failure, dst: &FsPath) -> Failure {
     }
 }
 fn run_command(command: &mut Command, timeout: Duration) -> Result<(), String> {
-    let mut child = command
+    // The Windows trash command is `powershell.exe`, and `git init` a console program too.
+    let mut child = crate::platform::hide_console(command)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

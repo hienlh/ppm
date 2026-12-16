@@ -742,13 +742,13 @@ struct CmdOut {
 
 fn run_sync(cmd: &[String]) -> Option<CmdOut> {
     let (prog, rest) = cmd.split_first()?;
-    let out = Command::new(prog)
+    let mut command = Command::new(prog);
+    command
         .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
+        .stderr(Stdio::piped());
+    let out = crate::platform::hide_console(&mut command).output().ok()?;
     Some(CmdOut {
         exit_code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -758,24 +758,25 @@ fn run_sync(cmd: &[String]) -> Option<CmdOut> {
 
 fn run_quiet(cmd: &[String]) {
     if let Some((prog, rest)) = cmd.split_first() {
-        let _ = Command::new(prog)
+        let mut command = Command::new(prog);
+        command
             .args(rest)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        let _ = crate::platform::hide_console(&mut command).status();
     }
 }
 
 fn probe(cmd: &[String]) -> Option<(i32, String)> {
     let (prog, rest) = cmd.split_first()?;
-    let out = Command::new(prog)
+    let mut command = Command::new(prog);
+    command
         .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    let out = crate::platform::hide_console(&mut command).output().ok()?;
     Some((
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
