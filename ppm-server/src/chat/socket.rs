@@ -6398,7 +6398,6 @@ impl Turn {
             trace.observe(&json!({"type":"status_update","phase":"refreshing","message":format!("Checking token for {label}..."),"accountLabel":label}));
             trace.observe(&json!({"type":"account_info","accountId":account_id,"accountLabel":label}));
         }
-        self.emit(json!({"type":"status_update","phase":"ready","message":""}));
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         // `ai.claude_sdk_host`: the CLI is a query on the SDK host, started with TS's options (`buildQueryOptions`).
         let host_options=if super::sdk_host::enabled(){
