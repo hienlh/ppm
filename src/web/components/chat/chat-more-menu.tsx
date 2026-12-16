@@ -28,6 +28,8 @@ export interface ChatMoreMenuProps {
   /** How many accounts the provider has, once known. */
   accountCount?: number | null;
   onSwitchAccount?: () => void;
+  /** Opens Account and usage: every limit with its reset, and what has been using them up. */
+  onViewUsage?: () => void;
   providerId?: string;
   onOpenAISettings: () => void;
   team?: { unread: number; onOpen: () => void } | null;
@@ -54,7 +56,7 @@ export interface ChatMoreMenuProps {
 }
 
 export function ChatMoreMenu({
-  who, fiveHourPct = null, weekPct = null, fiveHourResetsAt = null, weekResetsAt = null, sessionCostUsd, accountCount, onSwitchAccount, providerId,
+  who, fiveHourPct = null, weekPct = null, fiveHourResetsAt = null, weekResetsAt = null, sessionCostUsd, accountCount, onSwitchAccount, onViewUsage, providerId,
   onOpenAISettings, team, agent, onTurnIntoAgent, isConnected, onReload, session, bookmarks, onExportMarkdown, onLearnFromTurn, onFind,
 }: ChatMoreMenuProps) {
   const [moreOpen, setMoreOpen] = useState(false);
@@ -66,7 +68,14 @@ export function ChatMoreMenu({
       {showsUsage && (
         <>
           <div className="px-2 pb-2.5 pt-2 max-md:px-4">
-            <div className="mb-2 truncate text-[11px] text-text-3">{who ?? "Usage"}</div>
+            <div className="mb-2 flex items-center gap-2">
+              <div className="min-w-0 flex-1 truncate text-[11px] text-text-3">{who ?? "Usage"}</div>
+              {onViewUsage && (
+                <button type="button" onClick={onViewUsage} data-view-usage="" className="flex shrink-0 items-center gap-0.5 text-[11px] text-primary hover:underline">
+                  View usage<ChevronRight className="!size-3" />
+                </button>
+              )}
+            </div>
             <UsageMeter label="5 hours" pct={fiveHourPct} resetsAt={fiveHourResetsAt} />
             <UsageMeter label="Week" pct={weekPct} resetsAt={weekResetsAt} />
             {sessionCostUsd != null && (

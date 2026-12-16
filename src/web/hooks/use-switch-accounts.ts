@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api-client";
 import { useAccountsData } from "@/components/settings/accounts/use-accounts-data";
+import type { AccountInfo, AccountUsageEntry } from "@/lib/api-settings";
 import type { CodexAccount, Usage as CodexUsage } from "@/components/settings/accounts/use-codex-accounts";
 import { claudeSwitchAccount, codexSwitchAccount, type SwitchAccount } from "@/lib/chat-account-switch";
 import { codexPlanLabel } from "../../shared/codex-plan-label";
@@ -20,6 +21,9 @@ export interface SwitchAccountsData {
   reload: () => void;
   /** Codex records by id, for signing one in again. */
   codexAccounts: Map<string, CodexAccount>;
+  /** Claude's records and usage readings by id, for the Account and usage popover (email, plan, every limit). */
+  claudeInfo: Map<string, AccountInfo>;
+  claudeUsage: Map<string, AccountUsageEntry>;
 }
 
 /** "ChatGPT Plus" reads as "Plus" on a card that already says which provider it is. */
@@ -60,6 +64,8 @@ export function useSwitchAccounts(providerId: string | undefined, enabled: boole
   }, [isCodex, codex, claude.accounts, claude.usages]);
 
   const codexAccounts = useMemo(() => new Map((codex?.accounts ?? []).map((a) => [a.id, a])), [codex]);
+  const claudeInfo = useMemo(() => new Map(claude.accounts.map((a) => [a.id, a])), [claude.accounts]);
+  const claudeUsage = useMemo(() => new Map(claude.usages.map((u) => [u.accountId, u])), [claude.usages]);
   const reload = useCallback(() => { if (isCodex) void loadCodex(); else void claude.reload(); }, [isCodex, loadCodex, claude.reload]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return {
@@ -67,5 +73,7 @@ export function useSwitchAccounts(providerId: string | undefined, enabled: boole
     loading: isCodex ? codex === null : claude.initialLoading,
     reload,
     codexAccounts,
+    claudeInfo,
+    claudeUsage,
   };
 }
