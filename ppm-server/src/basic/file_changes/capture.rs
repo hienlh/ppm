@@ -23,7 +23,7 @@ pub(crate) enum Source { Bytes(Vec<u8>), Absent, TooLarge }
 ///   other hooks' allow.
 /// - `capture-write`: the file-write capture, in every mode.
 /// - `heavy-gate`: Bypass's heavy-command gate; answers `{}` outside Bypass, where the permission hook holds the command.
-/// - `approve-write`: the permission hook; answers `{}` in Bypass.
+/// - `approve-write`: the permission hook; explicitly allows tools in Bypass, but leaves questions to `can_use_tool`.
 /// - `hard-limit`: Bypass's one check (`hardLimitHook`), installed last; answers `{}` outside Bypass and while "Always-ask
 ///   limits also in Bypass" is off.
 ///

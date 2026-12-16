@@ -14,6 +14,9 @@ def recv():
     return json.loads(sys.stdin.readline())
 
 init = recv()
+callbacks = [callback for hook in init["request"]["hooks"]["PreToolUse"]
+             for callback in hook["hookCallbackIds"]]
+assert all(name in callbacks for name in ("machine-guard", "approve-write", "hard-limit")), callbacks
 send({"type": "control_response", "response": {
     "subtype": "success", "request_id": init["request_id"], "response": {}}})
 user = recv()
