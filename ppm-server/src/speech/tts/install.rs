@@ -189,7 +189,8 @@ pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str, se
         .collect();
     json!({
         "supported": lib.is_some(),
-        "installed": lib.is_some() && installed.contains(&shown),
+        // Whether a reply can be read at all: an installed model this CPU cannot run (int8 without VNNI) does not count.
+        "installed": lib.is_some() && reads.is_some(),
         "modelId": shown.id,
         "downloadBytes": download_bytes(home, shown, platform, arch),
         "license": license_view(shown),
@@ -881,6 +882,36 @@ mod tests {
         let opts = InstallOptions { which: Some(|_| false), platform: Some("linux"), ..Default::default() };
         assert_eq!(start(dir.path(), &slot, catalog::MODEL_ID, true, opts).unwrap_err().message(), "Installing needs bzip2 on this host (for example: sudo apt install bzip2)");
         assert_eq!(*slot.lock().unwrap(), None);
+    }
+
+    /// A home with the library and VieNeu int8's components (files of the pinned sizes, sparse) listed as installed.
+    fn home_with_int8_only(dir: &Path) -> PathBuf {
+        let home = dir.join("home");
+        let lib_name = catalog::library_name(crate::speech::catalog::current_platform());
+        std::fs::create_dir_all(catalog::lib_dir(&home)).unwrap();
+        std::fs::write(catalog::lib_dir(&home).join(lib_name), b"x").unwrap();
+        for c in catalog::VIENEU_TURBO_INT8.components.iter().filter(|c| **c != catalog::SHERPA_LIB) {
+            for f in catalog::component_files(c).unwrap() {
+                let path = catalog::component_dir(&home, c).join(&f.name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::File::create(&path).unwrap().set_len(f.bytes).unwrap();
+            }
+        }
+        std::fs::write(catalog::manifest_file(&home), r#"{"models":["vieneu-v3-turbo-int8"]}"#).unwrap();
+        home
+    }
+
+    #[test]
+    fn int8_alone_on_a_cpu_without_vnni_is_installed_for_remove_but_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_int8_only(dir.path());
+        assert_eq!(installed_models(&home), vec![&catalog::VIENEU_TURBO_INT8]);
+        let settings = json!({"model": catalog::VIENEU_INT8_MODEL_ID, "sid": 4});
+        let st = status(&home, &JobSlot::default(), "linux", "x64", &settings, false);
+        assert_eq!((st["installed"].clone(), st["reads"].clone()), (json!(false), Value::Null), "nothing reads, so the top level says not installed");
+        assert_eq!((st["models"][2]["installed"].clone(), st["models"][2]["int8Supported"].clone()), (json!(true), json!(false)), "the card still offers Remove");
+        let st = status(&home, &JobSlot::default(), "linux", "x64", &settings, true);
+        assert_eq!((st["installed"].clone(), st["reads"].clone()), (json!(true), json!({"model": catalog::VIENEU_INT8_MODEL_ID, "sid": 4})));
     }
 
     #[test]

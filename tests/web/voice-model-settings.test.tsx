@@ -44,6 +44,21 @@ function status(over: Record<string, unknown>) {
   };
 }
 
+type Status = ReturnType<typeof status>;
+type Model = ReturnType<typeof model>;
+
+/**
+ * The server's `default_reads`: the chosen model in the chosen voice when installed and runnable, else Supertonic 3 in
+ * its default voice when installed, else nothing.
+ */
+function readsFor(st: Status): { model: string; sid: number } | null {
+  const usable = ((st as { models?: Model[] }).models ?? []).filter((m) => m.installed && m.int8Supported);
+  const settings = st.settings as { model?: string; sid: number };
+  const chosen = usable.find((m) => m.id === (settings.model ?? "supertonic-3"));
+  if (chosen) return { model: chosen.id, sid: settings.sid };
+  return usable.some((m) => m.id === "supertonic-3") ? { model: "supertonic-3", sid: 0 } : null;
+}
+
 /** A server answering with `current` and recording every write. */
 function server(initial: ReturnType<typeof status>) {
   let current = initial;
@@ -54,9 +69,8 @@ function server(initial: ReturnType<typeof status>) {
     if (init?.method && init.method !== "GET") writes.push({ path: url.pathname, body });
     if (url.pathname === "/api/speech/voice-reply-settings") {
       current = { ...current, settings: { ...current.settings, ...body } };
-      // As the server: every model here is installed and runnable, so the chosen one reads.
-      const chosen = current.settings as { model?: string; sid: number };
-      current = { ...current, reads: { model: chosen.model ?? "supertonic-3", sid: chosen.sid } };
+      const reads = readsFor(current);
+      current = { ...current, reads, installed: reads !== null };
       return envelope(current.settings);
     }
     if (url.pathname.startsWith("/api/speech/tts/")) return envelope(current);
@@ -167,6 +181,53 @@ describe("the model cards", () => {
 });
 
 describe("Reads with", () => {
+  it("asks which model reads when the only one installed is not the chosen one, and nothing reads yet", async () => {
+    // A fresh install: the row names no model (Supertonic 3), and only VieNeu fp32 was installed.
+    const srv = server(status({
+      installed: false,
+      settings: { when: "voice", engine: "host", sid: 0, speed: 1, quality: "high" },
+      models: [SUPERTONIC, model("vieneu-v3-turbo", "VieNeu-TTS v3 Turbo", { installed: true }), model("vieneu-v3-turbo-int8", "VieNeu-TTS v3 Turbo (int8)")],
+      reads: null,
+    }));
+    const view = await mount(<VoiceReplySettings />);
+    try {
+      await settle();
+      const picker = select(view.container, "Model");
+      expect(picker).not.toBeNull();
+      expect([...picker.options].map((o) => o.value)).toEqual(["", "vieneu-v3-turbo"]);
+      expect(view.container.textContent).toContain("Choose the model replies read with. Supertonic 3 is not installed.");
+      expect(view.container.textContent).toContain("Until you choose which installed model reads (below)");
+      await choose(picker, "vieneu-v3-turbo");
+      expect(srv.writes).toEqual([{ path: "/api/speech/voice-reply-settings", body: { model: "vieneu-v3-turbo", sid: 4 } }]);
+      expect(view.container.textContent).toContain("VieNeu-TTS v3 Turbo · Hải Đăng");
+      expect(view.container.textContent).not.toContain("Choose a model");
+      expect(select(view.container, "Voice").value).toBe("4");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("Listen asks for the model and the voice that read, not the chosen voice on another model", async () => {
+    // VieNeu, chosen in voice 4, was removed: Supertonic 3 reads in its own voice 0. Voice 4 is valid on Supertonic
+    // too (F5), so a request mixing the two would be read, in the wrong voice.
+    const srv = server(status({
+      settings: { when: "voice", engine: "host", model: "vieneu-v3-turbo", sid: 4, speed: 1, quality: "high" },
+      models: [{ ...SUPERTONIC, installed: true }, model("vieneu-v3-turbo", "VieNeu-TTS v3 Turbo")],
+      reads: { model: "supertonic-3", sid: 0 },
+    }));
+    const view = await mount(<VoiceReplySettings />);
+    try {
+      await settle();
+      expect(view.container.textContent).toContain("Supertonic 3 · F1 (VieNeu-TTS v3 Turbo is not installed)");
+      await act(async () => { button(view.container, "Listen")!.click(); });
+      await settle();
+      const asked = srv.writes.find((w) => w.path === "/api/speech/tts/preview")?.body as { model?: string; sid?: number };
+      expect({ model: asked?.model, sid: asked?.sid }).toEqual({ model: "supertonic-3", sid: 0 });
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("picks among the models that can read here, and the voice and quality rows follow it", async () => {
     const srv = server(status({
       settings: { when: "voice", engine: "host", model: "vieneu-v3-turbo", sid: 11, speed: 1, quality: "high" },
