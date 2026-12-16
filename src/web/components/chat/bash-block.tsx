@@ -148,7 +148,7 @@ export function BashBlock({ toolName, command, description, background, output, 
             >
               {open ? text : preview.shown}
             </pre>
-            {preview.more > 0 && (
+            {(preview.more > 0 || open) && (
               <div className="mt-1.5 flex items-center justify-between gap-2 font-sans text-[11px] text-text-3">
                 <button
                   type="button"

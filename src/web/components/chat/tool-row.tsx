@@ -145,7 +145,7 @@ export function ToolRow({ toolName, summary, request, output, streaming, status,
           </pre>
           {(expandable || outputOpen || unwrapped != null) && (
             <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-text-subtle">
-              {expandable ? (
+              {expandable || outputOpen ? (
                 <button
                   type="button"
                   onClick={() => setOutputOpen((o) => !o)}
