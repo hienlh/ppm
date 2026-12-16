@@ -2,10 +2,13 @@ import { usePanelStore } from "@/stores/panel-store";
 import { patchTabMetadata } from "@/lib/patch-tab-metadata";
 import { isWindowPanelId, windowIdFromPanelId } from "@/stores/panel-utils";
 import { useWindowStore } from "@/components/floating-window/window-store";
+import { markWaitingSeen } from "@/stores/waiting-unseen-store";
 import type { WaitingTarget } from "./window-model";
 
 /** A single project-independent tab; native tab-host windows provide docking/resizing. */
 export function openWaitingWindow(target: WaitingTarget = {}): string {
+  // However it is reached (the chip, a row in the stream, a link), opening the window clears the dot.
+  markWaitingSeen();
   const store = usePanelStore.getState();
   const existing = store.getPanelForTab("waiting");
   const metadata = { waitingProject: target.project ?? null, waitingKind: target.kind ?? null, waitingCard: target.card ?? null, waitingRequest: Date.now() };

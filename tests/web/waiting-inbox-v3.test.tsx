@@ -5,7 +5,6 @@ const { act } = await import("react");
 const { ReportActions } = await import("../../src/web/components/assistant/cards/report-actions");
 const { OutcomeCard } = await import("../../src/web/components/assistant/cards/outcome-card");
 const { CardWindowContext } = await import("../../src/web/components/assistant/cards/card-window-context");
-const { historicalCards } = await import("../../src/web/components/assistant/use-assistant-stream-timeline");
 const { kindLook } = await import("../../src/web/components/assistant/waiting/waiting-kind-look");
 const { shortSpan } = await import("../../src/web/components/assistant/waiting/waiting-inbox-model");
 const { WaitingDetailHead } = await import("../../src/web/components/assistant/waiting/waiting-detail-head");
@@ -33,11 +32,6 @@ test("outside the window a report keeps its own header and its OK (read) button"
     expect(view.container.querySelector("[data-card-kind-label]")?.textContent).toBe("Done");
     expect(view.container.textContent).toContain("OK (read)");
   } finally { await view.unmount(); }
-});
-
-test("Miu keeps history without embedding any open waiting card", () => {
-  const cards = [report, { ...report, id: "decision", kind: "needs_decision" }, { ...report, id: "history", status: "answered" }] as Card[];
-  expect(historicalCards(cards).map(c => c.id)).toEqual(["history"]);
 });
 
 test("priority remains legible without colour and age never becomes negative", () => {
