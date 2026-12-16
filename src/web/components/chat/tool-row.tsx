@@ -80,6 +80,9 @@ export function ToolRow({ toolName, summary, request, output, streaming, status,
   const maxChars = phone ? PREVIEW_CHARS.phone : PREVIEW_CHARS.desktop;
   const cutByChars = preview != null && preview.shown.length > maxChars;
   const expandable = preview != null && (preview.more > 0 || cutByChars);
+  // An open row keeps its Show less while a narrower window would fold it, so a window grown after opening
+  // cannot strand it open; an output no width folds has nothing to hide.
+  const foldable = expandable || (preview != null && outputOpen && (preview.total > PREVIEW_LINES.phone || text.length > PREVIEW_CHARS.phone));
   const shownText = preview == null ? "" : cutByChars ? `${preview.shown.slice(0, maxChars)}…` : preview.shown;
 
   const openInTab = () => openOutputInTab(label ? `${label.tool} output` : `${toolName} output`, text, projectName);
@@ -145,7 +148,7 @@ export function ToolRow({ toolName, summary, request, output, streaming, status,
           </pre>
           {(expandable || outputOpen || unwrapped != null) && (
             <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-text-subtle">
-              {expandable || outputOpen ? (
+              {foldable ? (
                 <button
                   type="button"
                   onClick={() => setOutputOpen((o) => !o)}

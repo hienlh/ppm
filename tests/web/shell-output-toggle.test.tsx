@@ -15,6 +15,7 @@ afterAll(() => uninstallDom());
 
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
 const { useSettingsStore } = await import("../../src/web/stores/settings-store");
+const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
 
 const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n");
 const bash = { type: "tool_use", tool: "Bash", toolUseId: "b1", input: { command: "seq 20" } } as never;
@@ -30,6 +31,7 @@ const setWidth = async (w: number) => {
 let view: Mounted | null = null;
 beforeEach(() => {
   useSettingsStore.setState({ compactToolRows: true });
+  useChatViewMode.setState({ mode: "normal" });
   Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
 });
 afterEach(async () => {
@@ -111,5 +113,37 @@ describe("the compact row's toggle", () => {
       expect(label()).toBe("Show less");
       await click(toggle());
     }
+  });
+});
+
+describe("verbose mode opens every block, and a short output still has nothing to fold", () => {
+  beforeEach(() => useChatViewMode.setState({ mode: "verbose" }));
+
+  it("the terminal block shows 1-2 lines with no toggle", async () => {
+    for (const n of [1, 2]) {
+      view = await mount(<ToolCard tool={bash} result={answer("b1", lines(n))} completed />);
+      expect(shownLines()).toBe(n);
+      expect(toggle()).toBeNull();
+      await view.unmount();
+      view = null;
+    }
+  });
+
+  it("the compact row shows 1-2 lines with no toggle", async () => {
+    for (const n of [1, 2]) {
+      view = await mount(<ToolCard tool={mcp} result={answer("m1", lines(n))} completed />);
+      expect(shownLines()).toBe(n);
+      expect(toggle()).toBeNull();
+      await view.unmount();
+      view = null;
+    }
+  });
+
+  it("an output a phone would fold keeps its Show less when opened", async () => {
+    view = await mount(<ToolCard tool={bash} result={answer("b1", lines(7))} completed />);
+    expect(label()).toBe("Show less");
+    await view.unmount();
+    view = await mount(<ToolCard tool={mcp} result={answer("m1", lines(4))} completed />);
+    expect(label()).toBe("Show less");
   });
 });
