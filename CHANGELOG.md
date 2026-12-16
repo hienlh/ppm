@@ -12,6 +12,21 @@
 - An AI can make an existing chat an agent; you are told on the team-change note.
 - Telegram: a free message gives the Assistant the cards the bot just sent, so "that card" is understood.
 - Remote Desktop types text on a Linux X11 host, including Return and Tab.
+- Waiting on you opens as its own window: a compact inbox where reports can be answered.
+- Done and failed reports can be dismissed in bulk, and reports left unseen for 3 days (a setting) leave the waiting counts.
+- Cards say what each button does, ask before an irreversible choice, offer Cancel, and update in place; fewer urgent cards.
+- Tasks waiting on you are flagged and their manager is reminded, with a switch for the daily reminder.
+- The Assistant can propose global and project manager rules on approval cards, and suggests rules for standing instructions.
+- A held rules change gets Approve and Revert buttons, on Telegram too.
+- Chats a manager opens get the project's `.ppm/child.md` rules.
+- Machine guard (Settings → AI Provider): stops a chat from building ppm-server natively or opening PPM's live database.
+- Every project chat is told which PPM features it can use (switch in Settings → Tools).
+- The Assistant can change a chat's model and effort, and check or switch a chat's account (switching asks on a card).
+- Codex chats take audio and video attachments (Codex CLI 0.177.4).
+- Codex asks its questions with a question card in every permission mode, and the Assistant can read Codex chats.
+- Remote Desktop on Windows reaches UAC prompts and the lock screen through Console Host; the Assistant can list and remove its passkeys after a card.
+- The Assistant reads PowerShell commands with PowerShell's own parser before running one unasked.
+- The composer shows when a Claude chat's prompt cache has gone cold; a cold chat may move to another account.
 
 ### Fixed
 - Org chart lists each manager's newest and in-use chats first, and hides "0 agents · 0 chats".
@@ -19,6 +34,18 @@
 - A task's page refreshes when its schedules change; a milestone's wake-up is listed once.
 - A PPM server started by hand refuses a database a running PPM already holds.
 - Clearer log lines when a review-address connector fails or a named tunnel restarts.
+- An account that hits its spend limit is held until its reset and shown on its card, and the retry no longer sends your message more than once.
+- Codex: an account out of credits is held and the chat moves to an allowed account; a stale stop notice clears.
+- Usage refreshes after an import and per account, recovers from a failed sign-in, and says why a read was skipped.
+- A Claude chat that cannot start within 60 seconds stops with a clear error and keeps its queued messages; account holds show in the chat.
+- Waiting counts agree everywhere: decisions and unseen reports are counted apart in the status bar, the Assistant and Telegram.
+- A chat keeps its identity when its provider moves it to a new session.
+- Answered cards, the restart reason and the build are kept across a restart.
+- Telegram: a busy database no longer loses a card's copy, and an updated card's buttons keep working.
+- Antigravity sign-in keeps its token in the account's own folder.
+- Windows: PPM's Chrome starts, supervisor helpers open no console window, orphaned quick tunnels are cleaned up, and the CLI no longer calls a free port taken.
+- Windows: clearer passkey errors and simpler Console Host enrolment in the Remote Desktop viewer.
+- macOS: PPM's Chrome no longer asks for the keychain and is closed when no longer used.
 
 ## 0.28.0-beta.2
 
