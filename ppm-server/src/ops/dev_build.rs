@@ -924,6 +924,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn install(m: &Machine, fake: &mut Fake) -> Result<InstalledDevBuild, String> {
         let mut said = |_: &str| {};
         install_from_local(&m.checkout, &mut env(m, fake, &mut said))
@@ -1127,6 +1128,7 @@ mod tests {
         assert!(done.notes.iter().any(|n| n.contains("pins @anthropic-ai/claude-agent-sdk 0.3.400")), "{:?}", done.notes);
     }
 
+    #[cfg(unix)]
     fn reinstall_as(m: &Machine, version: &'static str) -> Box<dyn FnMut()> {
         let pkg = m.pkg_dir.clone();
         Box::new(move || {
