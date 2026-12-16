@@ -77,6 +77,8 @@ export function VoiceReplySettings() {
       noteVoiceReplySettings(settings);
       // Auto-listen or the engine changed: Listen and the composer read again how to read aloud.
       if (patch.enabled !== undefined || patch.engine !== undefined) voiceEngineChanged();
+      // Which model and voice read ("Reads with") is the server's answer: ask it again.
+      if (patch.model !== undefined || patch.sid !== undefined) await reload();
     } catch (e) {
       toast.error("Could not save the voice reply settings", { description: e instanceof Error ? e.message : String(e) });
     } finally {

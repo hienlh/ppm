@@ -54,6 +54,9 @@ function server(initial: ReturnType<typeof status>) {
     if (init?.method && init.method !== "GET") writes.push({ path: url.pathname, body });
     if (url.pathname === "/api/speech/voice-reply-settings") {
       current = { ...current, settings: { ...current.settings, ...body } };
+      // As the server: every model here is installed and runnable, so the chosen one reads.
+      const chosen = current.settings as { model?: string; sid: number };
+      current = { ...current, reads: { model: chosen.model ?? "supertonic-3", sid: chosen.sid } };
       return envelope(current.settings);
     }
     if (url.pathname.startsWith("/api/speech/tts/")) return envelope(current);
@@ -187,8 +190,13 @@ describe("Reads with", () => {
       // fp32 → int8 keeps the voice (the two share theirs); → Supertonic takes its default.
       await choose(picker, "vieneu-v3-turbo-int8");
       expect(srv.writes.at(-1)).toEqual({ path: "/api/speech/voice-reply-settings", body: { model: "vieneu-v3-turbo-int8", sid: 11 } });
+      // "Reads with" is the server's answer, asked again after the save.
+      expect(view.container.textContent).toContain("VieNeu-TTS v3 Turbo (int8) · Phạm Tuyên");
+      expect(view.container.textContent).not.toContain("is not installed");
       await choose(select(view.container, "Model"), "supertonic-3");
       expect(srv.writes.at(-1)).toEqual({ path: "/api/speech/voice-reply-settings", body: { model: "supertonic-3", sid: 0 } });
+      expect(view.container.textContent).toContain("Supertonic 3 · F1");
+      expect(select(view.container, "Quality")).not.toBeNull();
     } finally {
       await view.unmount();
     }
