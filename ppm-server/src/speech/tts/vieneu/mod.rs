@@ -1,10 +1,12 @@
-//! VieNeu-TTS v3 Turbo in Rust (ppm/177, plan 261216 §2). Nothing reads with it yet: `__tts_synth__` gets the
-//! `vieneu` engine in V5, so until then only the tests reach this module.
+//! VieNeu-TTS v3 Turbo in Rust (ppm/177, plan 261216 §2), read by `__tts_synth__` through [`engine`]. Some helpers
+//! (the whole-utterance trim, the text stages on their own) are reached only by the tests that hold them to the
+//! reference.
 #![allow(dead_code)]
 
 pub(crate) mod audio;
 pub(crate) mod babble;
 pub(crate) mod codec;
+pub(crate) mod engine;
 pub(crate) mod model;
 pub(crate) mod npy;
 pub(crate) mod runtime;

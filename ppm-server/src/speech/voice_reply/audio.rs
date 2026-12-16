@@ -158,19 +158,12 @@ impl Reading {
     pub(crate) async fn read(&mut self, input: &SynthInput<'_>) -> Result<(), String> {
         let mut pause = self.rate.map(|rate| vec![0u8; (f64::from(rate) * PIECE_GAP_SEC) as usize * 2]);
         let wav = catalog::tmp_dir(&self.home).join(format!("{}-{}.wav", self.id, self.wavs.len()));
-        let req = synth::Request {
-            lib_dir: catalog::component_dir(&self.home, catalog::SHERPA_LIB),
-            model_dir: catalog::model_files_dir(&self.home, self.model),
-            text: input.text.to_owned(),
-            lang: input.lang.to_owned(),
-            sid: input.sid as i32,
-            speed: input.speed as f32,
-            steps: input.steps,
-            num_threads: 4,
-            out_path: wav.clone(),
-            stream: self.on_chunk.is_some(),
-            max_chunk_chars: None,
-        };
+        let home = self.home.clone();
+        let req = synth::Request::for_model(
+            self.model,
+            &|id| catalog::component_dir(&home, id),
+            synth::Reading { text: input.text, lang: input.lang, sid: input.sid as u32, speed: input.speed as f32, steps: input.steps, out_path: wav.clone(), stream: self.on_chunk.is_some() },
+        );
         let on_chunk: Option<runner::OnChunk> = self.on_chunk.clone().map(|f| {
             Box::new(move |pcm: Vec<u8>, rate: u32| {
                 let mut send = f.lock().unwrap_or_else(|p| p.into_inner());
@@ -182,7 +175,7 @@ impl Reading {
         });
         self.wavs.push(wav.clone());
         let timeout = Some(synth_timeout(input.text.chars().count()) * self.model.timeout_factor);
-        match runner::run(&req, runner::RunOptions { command: self.opts.synth_command.clone(), on_chunk, timeout, ..Default::default() }).await {
+        match runner::run(&req, runner::RunOptions { command: self.opts.synth_command.clone(), on_chunk, timeout, memory_max_mb: runner::memory_max_mb(self.model) }).await {
             synth::Response::Done { duration_sec, synth_ms, .. } => {
                 if self.duration_sec > 0.0 {
                     self.duration_sec += PIECE_GAP_SEC;
