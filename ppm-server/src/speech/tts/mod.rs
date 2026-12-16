@@ -13,6 +13,7 @@ pub(crate) mod runner;
 pub(crate) mod settings;
 pub(crate) mod synth;
 pub(crate) mod txn;
+pub(crate) mod vieneu;
 
 use super::err_resp;
 use crate::{api, Server};
