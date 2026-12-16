@@ -100,7 +100,7 @@ export interface ConsoleHostState {
   passkeyId: string | null;
   /** Lock the machine (like Win+L), when the service offers it. */
   lock: () => void;
-  /** A relay enrolment code asked for from this (direct) session. */
+  /** An enrolment code for the requested door, issued by this authenticated session. */
   relayCode: RelayCodeState;
   requestRelayCode: () => void;
   /** On the relay: the scan the service asked for before it gives the code. Call from a real tap. */
@@ -284,8 +284,8 @@ export function useConsoleHostConnection(
         relayCodeChallenge.current = null;
         if (relayCodeTimer.current) clearTimeout(relayCodeTimer.current);
         // Only the code this session asked for: one arriving unasked is not shown.
-        setRelayCode((c) => ((c.status === "asking" || c.status === "scanning") && msg.path === "relay"
-          ? { status: "ready", code: msg.code, expiresAt: msg.expiresAt } : c));
+        setRelayCode((c) => ((c.status === "asking" || c.status === "scanning") && (msg.path === "relay" || msg.path === "direct")
+          ? { status: "ready", code: msg.code, path: msg.path, expiresAt: msg.expiresAt } : c));
         return;
       case "enroll-code-challenge": {
         // The relay gives a code only after a fresh scan: show the button that starts it (WebAuthn
@@ -531,7 +531,7 @@ export function useConsoleHostConnection(
       relayCodeBusy.current = true;
       setRelayCode({ status: "asking" });
       relayCodeAsking.current = true;
-      send({ t: "enroll-code-request" });
+      send({ t: "enroll-code-request", path: opts.path });
       relayCodeTimer.current = setTimeout(() => {
         relayCodeAsking.current = false;
         relayCodeBusy.current = false;
