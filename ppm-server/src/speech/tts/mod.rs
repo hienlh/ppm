@@ -3,13 +3,17 @@
 //! Settings → Voice's routes (status, Install, Remove, Listen), and Listen on a chat's answers (`/voice-replies*`, made
 //! by [`crate::speech::voice_reply`]), followed piece by piece while it is read (`/voice-replies/stream/{id}`).
 pub(crate) mod catalog;
+pub(crate) mod choice;
 pub(crate) mod ffi;
 pub(crate) mod install;
 pub(crate) mod layout;
+pub(crate) mod lease;
 pub(crate) mod pauses;
 pub(crate) mod runner;
 pub(crate) mod settings;
 pub(crate) mod synth;
+pub(crate) mod txn;
+pub(crate) mod vieneu;
 
 use super::err_resp;
 use crate::{api, Server};
@@ -22,9 +26,6 @@ use axum::Router;
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// Free memory a reading needs: the model and ONNX Runtime hold ~450 MB while it runs.
-const SYNTH_NEEDS_MB: i64 = 600;
-
 /// The sentence Listen reads, per language; any other language hears the English one.
 fn preview_text(lang: &str) -> Option<&'static str> {
     match lang {
@@ -34,10 +35,11 @@ fn preview_text(lang: &str) -> Option<&'static str> {
     }
 }
 
-/// Too little memory for a speech process: a reading would push the host into swap or the OOM killer.
-pub(crate) fn memory_too_low() -> bool {
+/// Too little memory for a speech process of a model needing `needs_mb` (Supertonic 3: 600, its model and ONNX Runtime
+/// hold ~450 MB while it runs): a reading would push the host into swap or the OOM killer.
+pub(crate) fn memory_too_low(needs_mb: i64) -> bool {
     let commit = crate::metrics::read_system_commit();
-    crate::metrics::commit_exhausted(commit.as_ref()) || commit.is_some_and(|c| c.free_mb < SYNTH_NEEDS_MB)
+    crate::metrics::commit_exhausted(commit.as_ref()) || commit.is_some_and(|c| c.free_mb < needs_mb)
 }
 
 pub(crate) fn ffmpeg_available() -> bool {
@@ -45,9 +47,7 @@ pub(crate) fn ffmpeg_available() -> bool {
 }
 
 fn status_view(home: &Path, slot: &install::JobSlot, settings: Value) -> Value {
-    let mut view = install::status(home, slot, crate::speech::catalog::current_platform(), crate::speech::catalog::current_arch());
-    view["voices"] = json!(catalog::VOICES);
-    view["restrictions"] = json!(catalog::RESTRICTIONS);
+    let mut view = install::status(home, slot, crate::speech::catalog::current_platform(), crate::speech::catalog::current_arch(), &settings, catalog::vnni_supported());
     view["ffmpeg"] = json!(ffmpeg_available());
     view["settings"] = settings;
     view
@@ -82,11 +82,34 @@ async fn post_install(State(s): State<Server>, body: Bytes) -> Response {
     }
 }
 
-async fn post_uninstall(State(s): State<Server>) -> Response {
-    match install::uninstall(&s.home, &s.speech.tts_job) {
-        Ok(()) => current_status(&s).await,
-        Err(e) => err_resp(StatusCode::CONFLICT, e),
+/// What `POST /api/speech/tts/uninstall` removes. Exactly `{}` (what clients from before ppm/177 send: everything, only
+/// while Supertonic 3 is all that is installed), `{ "model": <a catalog id> }` or `{ "all": true }`; anything else
+/// (bad JSON, an array, `null`s, `false`, an unknown id, both keys) is refused, never read as "everything".
+fn removal_of(body: &[u8]) -> Result<install::Removal, String> {
+    let bad = || "expected {}, {\"model\": <id>} or {\"all\": true}".to_string();
+    let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(body) else { return Err(bad()) };
+    match (o.len(), o.get("model"), o.get("all")) {
+        (0, _, _) => Ok(install::Removal::Unnamed),
+        (1, _, Some(Value::Bool(true))) => Ok(install::Removal::All),
+        (1, Some(Value::String(id)), _) => catalog::model(id).map(install::Removal::Model).ok_or_else(|| format!("unknown voice model: {id}")),
+        _ => Err(bad()),
     }
+}
+
+async fn post_uninstall(State(s): State<Server>, body: Bytes) -> Response {
+    let what = match removal_of(&body) {
+        Ok(w) => w,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    match install::uninstall(&s.home, &s.speech.tts_job, what) {
+        Ok(()) => current_status(&s).await,
+        Err(e) => err_resp(StatusCode::CONFLICT, e.message()),
+    }
+}
+
+/// The 409 Listen and the preview answer when no model is installed, with the reason a client can branch on.
+fn not_installed() -> Response {
+    (StatusCode::CONFLICT, axum::Json(json!({"ok": false, "error": "Voice replies are not installed on this host", "reason": "not_installed"}))).into_response()
 }
 
 async fn get_settings(State(s): State<Server>) -> Response {
@@ -125,14 +148,11 @@ async fn put_settings(State(s): State<Server>, body: Bytes) -> Response {
 async fn post_preview(State(s): State<Server>, body: Bytes) -> Response {
     let body = body_object(&body);
     if !install::installed(&s.home) {
-        return err_resp(StatusCode::CONFLICT, "Voice replies are not installed on this host");
+        return not_installed();
     }
     // One Listen at a time, behind no queue of others: each is a ~450 MB process for up to 90 s.
     if runner::busy() {
         return err_resp(StatusCode::CONFLICT, "A voice is already being read on this host; try again in a moment");
-    }
-    if tokio::task::spawn_blocking(memory_too_low).await.unwrap_or(false) {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "The machine is out of memory; Listen can wait");
     }
     let stored = match read_settings(&s).await {
         Ok(v) => v,
@@ -143,27 +163,32 @@ async fn post_preview(State(s): State<Server>, body: Bytes) -> Response {
         merged[k] = v.clone();
     }
     let chosen = settings::normalize(&merged);
-    let lang = body["lang"].as_str().filter(|l| catalog::is_spoken_language(l) && preview_text(l).is_some()).unwrap_or("en");
+    // The model and voice replies read with before any language is known.
+    let home = s.home.clone();
+    let installed = tokio::task::spawn_blocking(move || install::installed_models(&home)).await.unwrap_or_default();
+    let Some(reads) = choice::default_reads(&chosen, &installed, catalog::vnni_supported()) else { return not_installed() };
+    let needs = reads.model.needs_mb;
+    if tokio::task::spawn_blocking(move || memory_too_low(needs)).await.unwrap_or(false) {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "The machine is out of memory; Listen can wait");
+    }
+    let lang = body["lang"].as_str().filter(|l| reads.model.speaks(l) && preview_text(l).is_some()).unwrap_or("en");
+    let _lease = lease::take(reads.model.components);
     let tmp = catalog::tmp_dir(&s.home);
     if let Err(e) = std::fs::create_dir_all(&tmp) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     let out = tmp.join(format!("preview-{}.wav", &uuid::Uuid::new_v4().simple().to_string()[..8]));
-    let req = synth::Request {
-        lib_dir: catalog::lib_dir(&s.home),
-        model_dir: catalog::model_dir(&s.home),
-        text: preview_text(lang).unwrap().into(),
-        lang: lang.into(),
-        sid: chosen["sid"].as_i64().unwrap_or(0) as i32,
-        speed: chosen["speed"].as_f64().unwrap_or(1.0) as f32,
-        steps: settings::steps(&chosen),
-        num_threads: 4,
-        out_path: out.clone(),
-        stream: false,
-        max_chunk_chars: None,
-    };
-    let res = runner::run(&req, Default::default()).await;
+    let req = synth::Request::for_model(
+        reads.model,
+        &|id| catalog::component_dir(&s.home, id),
+        synth::Reading { text: preview_text(lang).unwrap(), lang, sid: reads.sid as u32, speed: chosen["speed"].as_f64().unwrap_or(1.0) as f32, steps: settings::steps(&chosen), out_path: out.clone(), stream: false },
+    );
+    let timeout = Some(runner::SYNTH_TIMEOUT * reads.model.timeout_factor);
+    let memory = Some(runner::MemoryGate::of(reads.model, None));
+    let res = runner::run(&req, runner::RunOptions { timeout, memory_max_mb: runner::memory_max_mb(reads.model), memory, ..Default::default() }).await;
     let wav = match res.error() {
+        // Memory ran short while it waited for the queue: the same answer as the check above.
+        Some(runner::OUT_OF_MEMORY) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, "The machine is out of memory; Listen can wait"),
         Some(e) => Err(e.to_owned()),
         None => std::fs::read(&out).map_err(|e| e.to_string()),
     };
@@ -212,8 +237,10 @@ async fn post_speak(State(s): State<Server>, body: Bytes) -> Response {
         return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "This answer is too long to read aloud");
     }
     let turn_id = body["turnId"].as_str().filter(|t| turn_id_ok(t)).map(str::to_owned);
+    // The one refusal known before the answer's language is: nothing installed. Every later one (a language no
+    // installed model reads) ends the stream with `{ error, status: 422, reason, lang }`.
     if !install::installed(&s.home) {
-        return err_resp(StatusCode::CONFLICT, "Voice replies are not installed on this host");
+        return not_installed();
     }
     // Keyed by the whole answer, as the chat works its key out; only the part that is read is cut.
     let keys = events::keys_of(&text, None, turn_id.as_deref());
@@ -296,6 +323,71 @@ mod tests {
         let gone = get_stream(UrlPath("00000000-0000-0000-0000-000000000000".into())).await;
         assert_eq!(gone.status(), StatusCode::OK);
         assert_eq!(text(gone).await, "{\"error\":\"This reply is no longer being read\",\"status\":404}\n");
+    }
+
+    #[tokio::test]
+    async fn listen_with_nothing_installed_is_refused_before_any_stream_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        let mut events = s.events.subscribe();
+        let body = Bytes::from(json!({"session": uuid::Uuid::new_v4().to_string(), "text": "Version 2 shipped."}).to_string());
+        let r = post_speak(State(s.clone()), body).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let v: Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!((v["reason"].as_str(), v["error"].as_str()), (Some("not_installed"), Some("Voice replies are not installed on this host")));
+        assert!(events.try_recv().is_err(), "no stream was started");
+    }
+
+    #[tokio::test]
+    async fn uninstall_takes_a_model_or_all_and_never_reads_an_unknown_model_as_everything() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        install::fake_install(&s.home);
+        std::fs::write(catalog::license_file(&s.home), br#"{"supertonic-3":{"at":"x"}}"#).unwrap();
+        std::fs::write(catalog::manifest_file(&s.home), br#"{"models":["supertonic-3"]}"#).unwrap();
+        // Every file under the voice folder with its bytes: a refused body must change none of them.
+        fn snapshot(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+            let mut out = Vec::new();
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    out.extend(snapshot(&p).into_iter().map(|(n, b)| (format!("{}/{n}", p.file_name().unwrap().to_string_lossy()), b)));
+                } else {
+                    out.push((p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap()));
+                }
+            }
+            out.sort();
+            out
+        }
+        let before = snapshot(&catalog::tts_dir(&s.home));
+        for body in [
+            &br#"{"model":"nope"}"#[..],
+            br#"{"model":7}"#,
+            br#"{"model":null}"#,
+            br#"{"all":false}"#,
+            br#"{"all":"true"}"#,
+            br#"{"all":true,"model":"nope"}"#,
+            br#"{"all":true,"model":"supertonic-3"}"#,
+            br#"{"other":1}"#,
+            br#"[]"#,
+            br#"null"#,
+            br#"{cut"#,
+            b"",
+        ] {
+            let r = post_uninstall(State(s.clone()), Bytes::from_static(body)).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(body));
+            assert_eq!(snapshot(&catalog::tts_dir(&s.home)), before, "{} removed nothing", String::from_utf8_lossy(body));
+        }
+        // The body older web and Android clients send, with Supertonic all there is: everything goes, as before.
+        assert_eq!(post_uninstall(State(s.clone()), Bytes::from_static(b"{}")).await.status(), StatusCode::OK);
+        assert!(!install::installed(&s.home));
+        install::fake_install(&s.home);
+        assert_eq!(post_uninstall(State(s.clone()), Bytes::from_static(br#"{"model":"supertonic-3"}"#)).await.status(), StatusCode::OK);
+        assert!(!catalog::tts_dir(&s.home).exists());
+        install::fake_install(&s.home);
+        assert_eq!(post_uninstall(State(s.clone()), Bytes::from_static(br#"{"all":true}"#)).await.status(), StatusCode::OK);
+        assert!(!catalog::tts_dir(&s.home).exists());
     }
 
     #[tokio::test]

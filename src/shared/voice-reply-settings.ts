@@ -20,7 +20,12 @@ export interface VoiceReplyConfig {
   enabled?: boolean;
   when: VoiceReplyWhen;
   engine: VoiceReplyEngine;
-  /** A preset voice of the model; 0 is Supertonic's F1, the default chosen for the Assistant. */
+  /**
+   * ppm-rs (ppm/177): the installed model replies read with; absent = Supertonic 3. The server
+   * leaves it out of the row while it is Supertonic, so TS reads the same row unchanged.
+   */
+  model?: string;
+  /** A preset voice of `model`; 0 is Supertonic's F1, the default chosen for the Assistant. */
   sid: number;
   /** 0.8–1.3; larger is faster. */
   speed: number;
@@ -50,6 +55,8 @@ export function normalizeVoiceReplyConfig(raw: unknown, voices = 10): VoiceReply
     quality: v.quality === "fast" ? "fast" : "high",
   };
   if (typeof v.enabled === "boolean") config.enabled = v.enabled;
+  // The server checks the id against its catalog (and `sid` against that model's voices).
+  if (typeof v.model === "string" && v.model !== "supertonic-3") config.model = v.model;
   return config;
 }
 

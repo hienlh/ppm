@@ -589,6 +589,8 @@ async fn run() -> storage::Result<()> {
     );
     assistant::provenance::start((*root).clone());
     speech::voice_chat_learning::start((*root).clone());
+    // Before anything reads which voice models are installed: an install a crash cut is finished or undone.
+    speech::tts::install::recover_at_start(&root.home);
     speech::voice_reply::follower::start((*root).clone());
     assistant::card_followup::start((*root).clone());
     // Next-message suggestions listen to every chat through the lifecycle bus (TS `startNextMessageSuggestions`).

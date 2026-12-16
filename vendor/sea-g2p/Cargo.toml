@@ -1,0 +1,25 @@
+[package]
+name = "sea-g2p-rs"
+version = "0.11.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "sea_g2p_rs"
+# PPM-PATCH: rlib only (upstream also builds a cdylib for the Python wheel).
+crate-type = ["rlib"]
+
+[features]
+# PPM-PATCH: no default features and no PyO3. `python` stays declared only so upstream's `#[cfg(feature = "python")]`
+# blocks are known to the compiler; never enable it, the dependency it needs is gone.
+default = []
+python = []
+capi = []
+
+[dependencies]
+regex = "1.10"
+fancy-regex = "0.13"
+once_cell = "1.19"
+memmap2 = "0.9"
+rayon = "1.10"
+unicode-normalization = "0.1"

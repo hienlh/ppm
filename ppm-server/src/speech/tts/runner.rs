@@ -32,6 +32,37 @@ pub(crate) struct RunOptions {
     pub command: Option<Vec<OsString>>,
     pub timeout: Option<Duration>,
     pub on_chunk: Option<OnChunk>,
+    /// The scope's `MemoryMax`, in MB ([`memory_max_mb`]); `None` runs it with no limit, as Supertonic always ran.
+    pub memory_max_mb: Option<i64>,
+    /// The free memory the process needs, checked right before it is spawned; `None` spawns without asking.
+    pub memory: Option<MemoryGate>,
+}
+
+/// What a job answers when [`MemoryGate`] keeps its process from starting.
+pub(crate) const OUT_OF_MEMORY: &str = "the machine is out of memory";
+
+/// The free memory a speech process needs, asked once the job's turn in the queue has come and nothing else stands
+/// between the check and the spawn: memory can run out while a job waits for the queue, while an install downloads,
+/// or between two pieces of a reply, and `MemoryMax` (only there with a scope) caps a process without making room for
+/// it. The callers' earlier checks stay; this one is the last.
+#[derive(Clone, Copy)]
+pub(crate) struct MemoryGate {
+    pub needs_mb: i64,
+    /// True when too little is free: [`super::memory_too_low`] (its 2048 MB floor included) unless a test says otherwise.
+    pub too_low: fn(i64) -> bool,
+}
+
+impl MemoryGate {
+    pub(crate) fn of(model: &super::catalog::ModelSpec, too_low: Option<fn(i64) -> bool>) -> Self {
+        MemoryGate { needs_mb: model.needs_mb, too_low: too_low.unwrap_or(super::memory_too_low) }
+    }
+}
+
+/// The limits a model's speech process runs under: none for Supertonic (its command line is what it always was); for
+/// the heavier engines, half again the free memory it needs as `MemoryMax`, and `CPUWeight=50` so a chat's build keeps
+/// the CPU first.
+pub(crate) fn memory_max_mb(model: &super::catalog::ModelSpec) -> Option<i64> {
+    (model.engine != super::catalog::Engine::Supertonic).then(|| model.needs_mb * 3 / 2)
 }
 
 static QUEUE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -68,6 +99,12 @@ impl Drop for Running {
 pub(crate) async fn run(req: &Request, opts: RunOptions) -> Response {
     let _running = Running::start();
     let _turn = QUEUE.lock().await;
+    if let Some(gate) = opts.memory {
+        if tokio::task::spawn_blocking(move || (gate.too_low)(gate.needs_mb)).await.unwrap_or(false) {
+            plog!(Warn, "tts", "", "speech process not started: the machine is out of memory (it needs {} MB free)", gate.needs_mb);
+            return Response::failed(OUT_OF_MEMORY);
+        }
+    }
     run_once(req, opts).await
 }
 
@@ -102,10 +139,14 @@ async fn scope_available() -> bool {
 
 /// `<exe> __tts_synth__`, inside a transient user scope under `app.slice` when `scoped` (`systemd-run --scope` execs
 /// the command in its own process, so the pid, pipes, environment and cwd are the speech process's).
-pub(crate) fn synth_command(exe: OsString, scoped: bool) -> Vec<OsString> {
+pub(crate) fn synth_command(exe: OsString, scoped: bool, memory_max_mb: Option<i64>) -> Vec<OsString> {
     let mut cmd: Vec<OsString> = Vec::new();
     if scoped {
-        cmd.extend(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--"].map(OsString::from));
+        cmd.extend(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice"].map(OsString::from));
+        if let Some(mb) = memory_max_mb {
+            cmd.extend(["-p".into(), format!("MemoryMax={mb}M").into(), "-p".into(), "CPUWeight=50".into()]);
+        }
+        cmd.push("--".into());
     }
     cmd.push(exe);
     cmd.push(SENTINEL.into());
@@ -147,7 +188,7 @@ async fn run_once(req: &Request, mut opts: RunOptions) -> Response {
     let command = match opts.command.take() {
         Some(c) => c,
         None => match std::env::current_exe() {
-            Ok(exe) => synth_command(exe.into_os_string(), scope_available().await),
+            Ok(exe) => synth_command(exe.into_os_string(), scope_available().await, opts.memory_max_mb),
             Err(e) => return Response::failed(format!("the speech process could not start: {e}")),
         },
     };
@@ -252,6 +293,8 @@ mod tests {
             out_path: dir.join("out.wav"),
             stream: true,
             max_chunk_chars: None,
+            engine: Default::default(),
+            vieneu: None,
         }
     }
 
@@ -298,6 +341,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_is_asked_once_the_queue_is_ours_and_too_little_starts_no_process() {
+        use std::sync::atomic::{AtomicI64, AtomicUsize};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static NEEDS: AtomicI64 = AtomicI64::new(0);
+        fn too_little(needs: i64) -> bool {
+            NEEDS.store(needs, Ordering::SeqCst);
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        let _serial = super::TEST_SERIAL.lock().await;
+        ASKED.store(0, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let cmd = script(dir.path(), &format!("touch '{}'\necho '{{\"ok\":true,\"durationSec\":0.5,\"sampleRate\":44100,\"loadMs\":1,\"synthMs\":2}}'", ran.display()));
+        // Another job holds the queue: memory may run out while this one waits, so it is not asked yet.
+        let held = hold_queue().unwrap();
+        let req = request(dir.path());
+        let job = tokio::spawn(async move { run(&req, RunOptions { command: Some(cmd), memory: Some(MemoryGate { needs_mb: 1_700, too_low: too_little }), ..Default::default() }).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0, "not asked while waiting for the queue");
+        drop(held);
+        let res = job.await.unwrap();
+        assert_eq!(res.error(), Some(OUT_OF_MEMORY));
+        assert_eq!((ASKED.load(Ordering::SeqCst), NEEDS.load(Ordering::SeqCst)), (1, 1_700), "asked once, for what the model needs");
+        assert!(!ran.exists(), "no process was started");
+        assert!(!busy(), "the refused job holds nothing");
+    }
+
+    #[tokio::test]
     async fn a_process_killed_mid_reply_fails_at_once_with_how_it_died() {
         let _serial = super::TEST_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
@@ -331,10 +403,21 @@ mod tests {
 
     #[test]
     fn the_speech_process_runs_in_a_scope_of_its_own_only_when_one_is_available() {
-        assert_eq!(synth_command("/bin/ppm".into(), false), ["/bin/ppm", "__tts_synth__"].map(OsString::from));
+        assert_eq!(synth_command("/bin/ppm".into(), false, Some(2550)), ["/bin/ppm", "__tts_synth__"].map(OsString::from));
         assert_eq!(
-            synth_command("/bin/ppm".into(), true),
+            synth_command("/bin/ppm".into(), true, None),
             ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--", "/bin/ppm", "__tts_synth__"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn a_heavier_engine_runs_under_a_memory_cap_and_a_lower_cpu_weight_and_supertonic_as_before() {
+        use crate::speech::tts::catalog::{SUPERTONIC, VIENEU_TURBO, VIENEU_TURBO_INT8};
+        assert_eq!((memory_max_mb(&SUPERTONIC), memory_max_mb(&VIENEU_TURBO), memory_max_mb(&VIENEU_TURBO_INT8)), (None, Some(2550), Some(1650)));
+        assert_eq!(
+            synth_command("/bin/ppm".into(), true, memory_max_mb(&VIENEU_TURBO)),
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "-p", "MemoryMax=2550M", "-p", "CPUWeight=50", "--", "/bin/ppm", "__tts_synth__"]
+                .map(OsString::from)
         );
     }
 
