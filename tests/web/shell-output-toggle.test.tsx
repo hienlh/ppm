@@ -22,7 +22,11 @@ const bash = { type: "tool_use", tool: "Bash", toolUseId: "b1", input: { command
 const mcp = { type: "tool_use", tool: "mcp__slack__conversations_replies", toolUseId: "m1", input: {} } as never;
 const answer = (id: string, output: string) => ({ type: "tool_result", toolUseId: id, output }) as never;
 
+// Stores and the window are process-wide under `bun test tests/web`: every value this file changes goes back to what
+// it found, or the files that run after it (verbose mode opens every block) fail with nothing pointing here.
 const realWidth = window.innerWidth;
+const realCompactRows = useSettingsStore.getState().compactToolRows;
+const realViewMode = useChatViewMode.getState().mode;
 const setWidth = async (w: number) => {
   Object.defineProperty(window, "innerWidth", { value: w, configurable: true });
   await act(async () => { window.dispatchEvent(new Event("resize")); });
@@ -38,6 +42,8 @@ afterEach(async () => {
   await view?.unmount();
   view = null;
   Object.defineProperty(window, "innerWidth", { value: realWidth, configurable: true });
+  useSettingsStore.setState({ compactToolRows: realCompactRows });
+  useChatViewMode.setState({ mode: realViewMode });
 });
 
 const toggle = () => document.querySelector("[data-tool-output] button[aria-expanded]") as HTMLButtonElement | null;

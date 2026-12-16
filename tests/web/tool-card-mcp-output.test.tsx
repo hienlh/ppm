@@ -5,7 +5,7 @@
  * (`tool_result_output` in `ppm-server/src/basic/jsonl_parse.rs`); this is the card that text has to draw, inside the
  * same boundary the chat puts around every message (`message-rows.tsx`).
  */
-import { afterAll, afterEach, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { click, installDom, mount, uninstallDom, type Mounted } from "./helpers/react-dom";
 
 installDom();
@@ -17,7 +17,11 @@ const { RenderErrorBoundary } = await import("../../src/web/components/shared/ma
 const BLOCKS = [{ type: "text", text: "MsgID,UserID\n1,U1" }, { type: "text", text: "two" }];
 const MCP_OUTPUT = JSON.stringify(BLOCKS);
 
+const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
+
 let view: Mounted | null = null;
+// Verbose mode opens every block; a file that ran before this one must not decide that for us.
+beforeEach(() => useChatViewMode.setState({ mode: "normal" }));
 afterEach(async () => { await view?.unmount(); view = null; });
 
 /** The card in the message boundary, opened the way a person opens it. */

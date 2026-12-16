@@ -12,6 +12,7 @@ afterAll(() => uninstallDom());
 const lib = await import("../../src/web/lib/tool-row");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
 const { useSettingsStore } = await import("../../src/web/stores/settings-store");
+const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
 
 const tool = { type: "tool_use", tool: "mcp__slack__conversations_replies", toolUseId: "t1", input: { channel_id: "C1" } } as never;
 const result = (output: string) => ({ type: "tool_result", toolUseId: "t1", output }) as never;
@@ -34,7 +35,11 @@ describe("textBlocksOf", () => {
 
 describe("a tool row's output size", () => {
   let view: Mounted | null = null;
-  beforeEach(() => useSettingsStore.setState({ compactToolRows: true }));
+  // Verbose mode opens every block; a file that ran before this one must not decide that for us.
+  beforeEach(() => {
+    useSettingsStore.setState({ compactToolRows: true });
+    useChatViewMode.setState({ mode: "normal" });
+  });
   afterEach(async () => { await view?.unmount(); view = null; });
 
   const pre = () => document.querySelector("[data-tool-output] pre") as HTMLElement;
