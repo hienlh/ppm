@@ -62,7 +62,7 @@ pub(super) fn device_error(error: Option<&str>) -> String {
 fn session_project(db: &rusqlite::Connection, session: &str) -> Result<Option<Listed>, Failure> {
     let name: Option<String> = db
         .query_row(
-            "SELECT s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id = s.id WHERE (s.id = ?1 OR c.thread_id = ?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
+            "SELECT s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id = s.id LEFT JOIN antigravity_sessions a ON a.id = s.id WHERE (s.id = ?1 OR c.thread_id = ?1 OR a.acp_id = ?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
             [session],
             |r| r.get(0),
         )
@@ -197,6 +197,27 @@ mod tests {
         ] {
             assert!(parse_tab_open_result(&bad).is_none(), "{bad}");
         }
+    }
+
+    /// ppm/186: an Antigravity chat's token names its ACP id, and its project is the chat's, not "none".
+    #[test]
+    fn the_project_of_an_antigravity_chat_is_found_by_its_acp_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha','/work/alpha',0)", []).unwrap();
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('ppm-id-1','alpha','Chat','2026-12-16T00:00:00.000Z')", []).unwrap();
+        db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES('ppm-id-1','acp-id-1')", []).unwrap();
+        for named in ["ppm-id-1", "acp-id-1"] {
+            let project = session_project(&db, named).unwrap().unwrap_or_else(|| panic!("{named} has no project"));
+            assert_eq!((project.name.as_str(), project.path.as_str()), ("alpha", "/work/alpha"));
+        }
+        assert!(session_project(&db, "acp-id-2").unwrap().is_none(), "an unknown id is still no chat");
+        // An internal chat belongs to no project, whichever id names it.
+        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('ppm-int','alpha','Int','2026-12-16T00:00:00.000Z')", []).unwrap();
+        db.execute("INSERT INTO internal_chats(id,folder) VALUES('ppm-int','/tmp/internal')", []).unwrap();
+        db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES('ppm-int','acp-int')", []).unwrap();
+        assert!(session_project(&db, "acp-int").unwrap().is_none());
     }
 
     #[test]
