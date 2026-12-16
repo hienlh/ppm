@@ -18,7 +18,7 @@ import { AssistantStatusPill } from "@/components/assistant/assistant-status-pil
 import { DOCK_PANEL_ID } from "@/stores/panel-utils";
 import { cn } from "@/lib/utils";
 
-/** Fixed status bar at the bottom of the editor area (hidden on mobile) */
+/** Status bar along the bottom of everything right of the sidebar, under the Assistant's side panel too (hidden on mobile) */
 export const StatusBar = memo(function StatusBar() {
   const items = useExtensionStore((s) => s.statusBarItems);
 
@@ -32,7 +32,7 @@ export const StatusBar = memo(function StatusBar() {
 
   return (
     // `@container`: items compact on the bar's own width, which the sidebar decides, not the viewport.
-    <div className="@container hidden md:flex items-center justify-between gap-3 h-[26px] px-3.5 bg-panel border-t border-border-soft text-[11px] font-mono text-text-3 select-none shrink-0">
+    <div data-status-bar="" className="@container hidden md:flex items-center justify-between gap-3 h-[26px] px-3.5 bg-panel border-t border-border-soft text-[11px] font-mono text-text-3 select-none shrink-0">
       {/* The side that gives way: the branch name ellipsizes, then the group clips — never paints over the right. */}
       <div className="flex items-center gap-3 min-w-0 overflow-hidden">
         {/* Git: branch · ahead/behind · synced (design status bar). */}

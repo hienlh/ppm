@@ -436,36 +436,47 @@ export function App() {
           {/* Desktop unified nav rail (wordmark + project switcher + section rail + panel) */}
           {!isMobileViewport && <Sidebar />}
 
-          {/* Content area — keep-alive per project. `relative` is the positioning context
-              the floating window layer measures and clamps its windows against. Only the
-              vertical axis is clipped: a window dragged left hangs over the sidebar instead
-              of being cut off at its edge, which read as the window sliding under it. The
-              row above still clips at the viewport, and `min-w-0` keeps the flex sizing the
-              old `overflow-hidden` gave. */}
-          <div className="relative flex-1 min-w-0 flex flex-col overflow-x-visible overflow-y-clip">
-            {[...mountedProjects].map((projectName) => (
-              <div
-                key={projectName}
-                className={cn(
-                  "flex-1 overflow-hidden pb-12 md:pb-0",
-                  activeProjectName !== projectName && "hidden",
-                )}
-              >
-                <PanelLayout projectName={projectName} />
+          {/* Everything right of the sidebar: the working row, then the status bar under all of
+              it. The bar is a sibling of the row rather than a child of the content area, so it
+              also runs under the Assistant's side panel instead of stopping where that begins.
+              No overflow is set here: a window hanging off the left must still draw over the
+              sidebar, and the outer row clips at the viewport. */}
+          <div className="flex-1 min-w-0 flex flex-col">
+            <div className="flex flex-1 min-h-0">
+              {/* Content area — keep-alive per project. `relative` is the positioning context
+                  the floating window layer measures and clamps its windows against. Only the
+                  vertical axis is clipped: a window dragged left hangs over the sidebar instead
+                  of being cut off at its edge, which read as the window sliding under it. The
+                  row above still clips at the viewport, and `min-w-0` keeps the flex sizing the
+                  old `overflow-hidden` gave. */}
+              <div className="relative flex-1 min-w-0 flex flex-col overflow-x-visible overflow-y-clip">
+                {[...mountedProjects].map((projectName) => (
+                  <div
+                    key={projectName}
+                    className={cn(
+                      "flex-1 overflow-hidden pb-12 md:pb-0",
+                      activeProjectName !== projectName && "hidden",
+                    )}
+                  >
+                    <PanelLayout projectName={projectName} />
+                  </div>
+                ))}
+                {/* TabPool renders all tab components persistently and portals them into panel slots.
+                    Placed after PanelLayout so slot refs are registered before portals render. */}
+                <TabPool />
+                {/* Floating windows — desktop only, self-gated; covers the working area, which
+                    ends above the status bar. */}
+                <WindowLayer />
+                <RulesChangeViewerHost />
               </div>
-            ))}
-            {/* TabPool renders all tab components persistently and portals them into panel slots.
-                Placed after PanelLayout so slot refs are registered before portals render. */}
-            <TabPool />
-            {/* Desktop status bar — spans the working area only (not under the sidebar).
+              {/* The PPM Assistant's side panel: beside the working area, never over it (desktop only).
+                  It must stay the content area's next sibling: it measures that element. */}
+              {!minimalMode && <AssistantSideDock />}
+            </div>
+            {/* Desktop status bar — full width of everything right of the sidebar.
                 Self-gated to desktop via `hidden md:flex`. */}
             {!minimalMode && <StatusBar />}
-            {/* Floating windows — desktop only, self-gated; covers the working area. */}
-            <WindowLayer />
-      <RulesChangeViewerHost />
           </div>
-          {/* The PPM Assistant's side panel: beside the working area, never over it (desktop only). */}
-          {!minimalMode && <AssistantSideDock />}
         </div>
 
         {/* Mobile bottom nav */}
