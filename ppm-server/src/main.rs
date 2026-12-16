@@ -620,6 +620,18 @@ async fn run() -> storage::Result<()> {
     if serve_opts.is_some() || std::env::var_os("PPM_DB_BACKUP_ENABLE").is_some() {
         tokio::spawn(database::backup::schedule(db_path.clone()));
     }
+    // Once, before the pollers read anything: what accounts deleted earlier left behind (ppm/184).
+    {
+        let swept = (*root).clone();
+        let swept_path = db_path.clone();
+        tokio::spawn(async move {
+            match api::db(swept, move |db| Ok::<_, api::Failure>(accounts::orphans::sweep_orphans_at_start(db, &swept_path))).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => log_error!("accounts", "Leftover rows of deleted accounts not removed: {e}"),
+                Err(e) => log_error!("accounts", "Leftover rows of deleted accounts not removed: {}", e.1),
+            }
+        });
+    }
     spawn_usage_pollers(&root);
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(overnight::night::serve((*root).clone()));

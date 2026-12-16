@@ -406,7 +406,11 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     let id_clean = id.clone();
     let removed_home = api::db(s, move |db| {
         let row = get_account(db, &id)?;
-        db.execute("DELETE FROM antigravity_accounts WHERE id=?", [&id])?;
+        // The account and its chats' bindings go together or not at all (ppm/184).
+        let tx = db.unchecked_transaction()?;
+        tx.execute("DELETE FROM antigravity_accounts WHERE id=?", [&id])?;
+        crate::accounts::orphans::forget_account(&tx, "antigravity", &id)?;
+        tx.commit()?;
         let mut managed_to_delete = None;
         if let Some(row) = row {
             if let Some(h) = row["home"].as_str().filter(|h| !h.is_empty()) {
