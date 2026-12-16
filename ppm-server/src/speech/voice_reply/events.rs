@@ -15,6 +15,9 @@ pub(crate) struct Entry {
     pub lang: String,
     pub sid: i64,
     pub created_at: String,
+    /// The model it was read with (ppm/177), left out for Supertonic 3 so an entry stays what it was before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// JS `\s`: what a regex `\s` matches, which is not Rust's `char::is_whitespace` (U+0085 is not one, U+FEFF is).
@@ -97,13 +100,16 @@ pub(crate) fn emit(ready: Ready) {
     let _ = BUS.send(ready);
 }
 
-/// Auto-listen is on and a Telegram voice note was answered, but the PPM voice is not installed on this computer, so
-/// there is no voice note to send: the bridge says so in the chat, once (ppm/156; TS installs nothing and says nothing).
+/// Auto-listen is on and a Telegram voice note was answered, but there is no voice note to send: the PPM voice is not
+/// installed on this computer (ppm/156; TS installs nothing and says nothing), or no installed model reads the answer's
+/// language (ppm/177). The bridge says so in the chat, once per chat (and per language).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NoVoice {
     pub session_id: String,
-    /// "vi" or "en": the answer's language, which the note is written in.
+    /// "vi" or "en": the language the note is written in.
     pub lang: &'static str,
+    /// The answer's language when no installed model reads it; `None` when nothing is installed.
+    pub unreadable: Option<String>,
 }
 
 static NO_VOICE_BUS: std::sync::LazyLock<tokio::sync::broadcast::Sender<NoVoice>> = std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(16).0);
@@ -155,7 +161,7 @@ mod tests {
     #[test]
     fn browsers_get_the_event_without_its_anchor() {
         let ready = Ready {
-            entry: Entry { path: "/h/uploads/abcd1234-voice-reply.ogg".into(), duration_sec: 3.5, lang: "vi".into(), sid: 2, created_at: "2026-12-12T00:00:00.000Z".into() },
+            entry: Entry { path: "/h/uploads/abcd1234-voice-reply.ogg".into(), duration_sec: 3.5, lang: "vi".into(), sid: 2, created_at: "2026-12-12T00:00:00.000Z".into(), model: None },
             session_id: "s1".into(),
             keys: vec!["text:1".into()],
             source: "telegram",

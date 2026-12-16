@@ -4,7 +4,7 @@
 //!
 //! The file is named `<8 hex>-voice-reply.{ogg,wav}` directly inside `uploads/`, so it passes `is_stored_voice_path`
 //! and plays through the same route and player as a voice message.
-use crate::speech::tts::{catalog, runner, synth};
+use crate::speech::tts::{catalog, catalog::ModelSpec, lease, runner, synth};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -97,6 +97,10 @@ fn join_wavs(pieces: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     let mut rate = 0;
     for (n, bytes) in pieces.iter().enumerate() {
         let (r, data) = wav_pcm(bytes)?;
+        // One reply is one model, so every piece has its rate; pieces of two rates would play at the wrong speed.
+        if n > 0 && r != rate {
+            return Err(format!("the pieces of one reply have different sample rates ({rate} and {r})"));
+        }
         if n > 0 {
             pcm.resize(pcm.len() + (f64::from(r) * PIECE_GAP_SEC) as usize * 2, 0);
         }
@@ -111,9 +115,12 @@ fn join_wavs(pieces: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// One reply read aloud in one or more pieces, each streamed as it is read, then stored as one file.
+/// One reply read aloud in one or more pieces, each streamed as it is read, then stored as one file. One model reads
+/// every piece, so the pieces share a sample rate; it stays leased until the reading is finished or dropped.
 pub(crate) struct Reading {
     home: PathBuf,
+    model: &'static ModelSpec,
+    _lease: lease::Lease,
     opts: AudioOptions,
     id: String,
     wavs: Vec<PathBuf>,
@@ -125,14 +132,17 @@ pub(crate) struct Reading {
 
 impl Reading {
     /// `Err` (and a log line) when the machine is too short of memory to read.
-    pub(crate) async fn start(home: &Path, opts: AudioOptions, on_chunk: Option<runner::OnChunk>) -> Result<Self, String> {
-        if !opts.skip_memory_check && tokio::task::spawn_blocking(crate::speech::tts::memory_too_low).await.unwrap_or(false) {
+    pub(crate) async fn start(home: &Path, model: &'static ModelSpec, opts: AudioOptions, on_chunk: Option<runner::OnChunk>) -> Result<Self, String> {
+        let needs = model.needs_mb;
+        if !opts.skip_memory_check && tokio::task::spawn_blocking(move || crate::speech::tts::memory_too_low(needs)).await.unwrap_or(false) {
             plog!(Warn, "voice-reply", "", "voice reply skipped: the machine is out of memory");
             return Err("the machine is out of memory".into());
         }
         std::fs::create_dir_all(catalog::tmp_dir(home)).map_err(|e| e.to_string())?;
         Ok(Reading {
             home: home.to_owned(),
+            model,
+            _lease: lease::take(model.components),
             opts,
             id: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
             wavs: Vec::new(),
@@ -149,8 +159,8 @@ impl Reading {
         let mut pause = self.rate.map(|rate| vec![0u8; (f64::from(rate) * PIECE_GAP_SEC) as usize * 2]);
         let wav = catalog::tmp_dir(&self.home).join(format!("{}-{}.wav", self.id, self.wavs.len()));
         let req = synth::Request {
-            lib_dir: catalog::lib_dir(&self.home),
-            model_dir: catalog::model_dir(&self.home),
+            lib_dir: catalog::component_dir(&self.home, catalog::SHERPA_LIB),
+            model_dir: catalog::model_files_dir(&self.home, self.model),
             text: input.text.to_owned(),
             lang: input.lang.to_owned(),
             sid: input.sid as i32,
@@ -171,7 +181,7 @@ impl Reading {
             }) as runner::OnChunk
         });
         self.wavs.push(wav.clone());
-        let timeout = Some(synth_timeout(input.text.chars().count()));
+        let timeout = Some(synth_timeout(input.text.chars().count()) * self.model.timeout_factor);
         match runner::run(&req, runner::RunOptions { command: self.opts.synth_command.clone(), on_chunk, timeout, ..Default::default() }).await {
             synth::Response::Done { duration_sec, synth_ms, .. } => {
                 if self.duration_sec > 0.0 {
@@ -252,8 +262,8 @@ impl Drop for Reading {
 /// Reads `input` aloud with the installed model and stores the result in `uploads/`. `Err` (and a log line) when it
 /// cannot: low memory, the speech process failed.
 /// `on_chunk` gets each piece as soon as it is read (16-bit PCM): the reply starts playing before it is all made.
-pub(crate) async fn synthesize(home: &Path, input: &SynthInput<'_>, opts: AudioOptions, on_chunk: Option<runner::OnChunk>) -> Result<Audio, String> {
-    let mut reading = Reading::start(home, opts, on_chunk).await?;
+pub(crate) async fn synthesize(home: &Path, model: &'static ModelSpec, input: &SynthInput<'_>, opts: AudioOptions, on_chunk: Option<runner::OnChunk>) -> Result<Audio, String> {
+    let mut reading = Reading::start(home, model, opts, on_chunk).await?;
     reading.read(input).await?;
     reading.finish().await
 }
@@ -287,6 +297,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(joined[4..8].try_into().unwrap()) as usize, joined.len() - 8);
         assert!(pcm[20..820].iter().all(|b| *b == 0));
         assert!(join_wavs(&[b"RIFF".to_vec()]).is_err(), "no WAV, no file");
+        assert_eq!(join_wavs(&[wav16(&[0.5; 4], 44_100), wav16(&[0.5; 4], 48_000)]), Err("the pieces of one reply have different sample rates (44100 and 48000)".into()));
     }
 
     #[tokio::test]
@@ -311,7 +322,7 @@ mod tests {
         let opts = || AudioOptions { synth_command: Some(vec![script.clone().into_os_string()]), ffmpeg: Some(None), skip_memory_check: true };
         let pcm_len = |audio: &Audio| wav_pcm(&std::fs::read(&audio.path).unwrap()).unwrap().1.len();
 
-        let mut reading = Reading::start(&home, opts(), None).await.unwrap();
+        let mut reading = Reading::start(&home, &catalog::SUPERTONIC, opts(), None).await.unwrap();
         reading.read(&input()).await.unwrap();
         reading.read(&input()).await.unwrap();
         let both = reading.finish().await.unwrap();
@@ -319,7 +330,7 @@ mod tests {
         assert_eq!(pcm_len(&both), (100 + 400 + 100) * 2, "both pieces and the pause, in one file");
         assert!(std::fs::read_dir(catalog::tmp_dir(&home)).unwrap().next().is_none(), "no WAV is left in tmp");
 
-        let mut reading = Reading::start(&home, opts(), None).await.unwrap();
+        let mut reading = Reading::start(&home, &catalog::SUPERTONIC, opts(), None).await.unwrap();
         reading.read(&input()).await.unwrap();
         std::fs::write(&fail_next, "").unwrap();
         assert_eq!(reading.read(&input()).await, Err("died".into()));
@@ -345,7 +356,7 @@ mod tests {
             ffmpeg: Some(None),
             skip_memory_check: true,
         };
-        let audio = synthesize(&home, &input(), opts, None).await.unwrap();
+        let audio = synthesize(&home, &catalog::SUPERTONIC, &input(), opts, None).await.unwrap();
         assert_eq!((audio.mime, audio.duration_sec, audio.synth_ms), ("audio/wav", 1.25, 7));
         assert!(audio.path.starts_with(crate::assistant::telegram::documents::uploads_dir(&home)));
         assert!(crate::assistant::card_actions::is_stored_voice_path(&audio.path.to_string_lossy()), "{}", audio.path.display());
@@ -366,13 +377,13 @@ mod tests {
             ffmpeg: Some(Some(ffmpeg.to_string_lossy().into_owned())),
             skip_memory_check: true,
         };
-        let audio = synthesize(&home, &input(), opts, None).await.unwrap();
+        let audio = synthesize(&home, &catalog::SUPERTONIC, &input(), opts, None).await.unwrap();
         assert_eq!(audio.mime, "audio/ogg");
         assert!(audio.path.to_string_lossy().ends_with("-voice-reply.ogg"));
         assert_eq!(std::fs::read(&audio.path).unwrap(), b"OggS");
 
         let failed = AudioOptions { synth_command: Some(fake_synth(dir.path(), r#"{"ok":false,"error":"no model"}"#)), ffmpeg: Some(None), skip_memory_check: true };
-        assert_eq!(synthesize(&home, &input(), failed, None).await, Err("no model".into()));
+        assert_eq!(synthesize(&home, &catalog::SUPERTONIC, &input(), failed, None).await, Err("no model".into()));
         let stored = std::fs::read_dir(crate::assistant::telegram::documents::uploads_dir(&home)).unwrap().count();
         assert_eq!(stored, 1, "only the first reply is stored");
     }

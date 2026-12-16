@@ -290,15 +290,23 @@ pub(crate) struct SpokenText {
     pub via: &'static str,
 }
 
-/// The language to read in when only the text is known: the user's, else a guess from the letters.
-fn language_for(text: &str, hint: Option<&str>) -> Option<String> {
-    if let Some(h) = hint.filter(|h| crate::speech::tts::catalog::is_spoken_language(h)) {
-        return Some(h.to_owned());
+/// A language code as Haiku and the voice-message hint give them (`vi`, `ja`, `fil`).
+fn is_lang_code(lang: &str) -> bool {
+    (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// The language to read in when only the text is known: the user's, else a guess from the letters. Only detected here,
+/// never checked against what a voice can read: that is decided once, for the whole reply, by
+/// [`crate::speech::tts::choice::resolve`], so a language one installed model cannot read still reaches another that
+/// can (ppm/177).
+fn language_for(text: &str, hint: Option<&str>) -> String {
+    if let Some(h) = hint.filter(|h| is_lang_code(h)) {
+        return h.to_owned();
     }
     if looks_vietnamese(text) {
-        return Some("vi".into());
+        return "vi".into();
     }
-    hint.is_none().then(|| "en".to_owned())
+    "en".into()
 }
 
 /// A long answer's opening, up to about this many characters cut at a sentence, is made speakable and read on its own
@@ -329,7 +337,8 @@ fn split_lead(text: &str, max_chars: usize) -> Option<(String, String)> {
     (!lead.is_empty() && !rest.is_empty()).then_some((lead, rest))
 }
 
-/// What to read for `answer`, or `None` when there is nothing to say or only in a language the voice cannot read.
+/// What to read for `answer`, or `None` when there is nothing to say. The language is detected, not judged
+/// ([`language_for`]).
 /// `scrub` takes vault values (and anything secret-shaped) out.
 pub(crate) fn plan(answer: &str, hint_lang: Option<&str>, scrub: &(dyn Fn(&str) -> String + Sync)) -> Option<Plan> {
     let stripped = strip_for_speech(&scrub(answer));
@@ -337,7 +346,7 @@ pub(crate) fn plan(answer: &str, hint_lang: Option<&str>, scrub: &(dyn Fn(&str) 
         return None;
     }
     if readable_as_is(&stripped) {
-        let lang = language_for(&stripped, hint_lang).filter(|l| crate::speech::tts::catalog::is_spoken_language(l))?;
+        let lang = language_for(&stripped, hint_lang);
         return Some(Plan::Ready(SpokenText { lang, text: NEWLINES_FLAT.replace_all(&stripped, " ").into_owned(), via: "direct" }));
     }
     // What is read: the stripped answer, cut at a sentence once it passes the cap.
@@ -368,17 +377,11 @@ where
     };
     match answer {
         HaikuAnswer::Skip => None,
-        HaikuAnswer::Spoken { lang, spoken } => {
-            if !crate::speech::tts::catalog::is_spoken_language(&lang) {
-                plog!(Info, "voice-reply", "", "voice reply skipped: the answer is in {lang}, which the voice cannot read");
-                return None;
-            }
-            Some(SpokenText { lang, text: scrub(&spoken), via: "haiku" })
-        }
+        HaikuAnswer::Spoken { lang, spoken } => Some(SpokenText { lang, text: scrub(&spoken), via: "haiku" }),
         HaikuAnswer::Error(e) => {
             plog!(Warn, "voice-reply", "", "spoken version not written ({e}); reading the answer as it is instead");
             let lead = leading_sentences(stripped, READ_MAX_CHARS);
-            let lang = language_for(&lead, hint_lang).filter(|l| crate::speech::tts::catalog::is_spoken_language(l))?;
+            let lang = language_for(&lead, hint_lang);
             (!lead.is_empty()).then_some(SpokenText { lang, text: lead, via: "fallback" })
         }
     }
@@ -480,7 +483,9 @@ mod tests {
     async fn a_short_answer_is_read_directly_and_a_long_one_whole_through_haiku_or_as_it_is() {
         let direct = build_spoken_text("Dạ, em\nxong rồi ạ.", None, &scrub, never).await.unwrap();
         assert_eq!(direct, SpokenText { lang: "vi".into(), text: "Dạ, em xong rồi ạ.".into(), via: "direct" });
-        assert_eq!(build_spoken_text("Done.", Some("zh"), &scrub, never).await, None, "a language the voice cannot read");
+        // A language no voice may read is still detected: which model reads it, if any, is decided after.
+        assert_eq!(build_spoken_text("Done.", Some("zh"), &scrub, never).await.map(|t| t.lang), Some("zh".into()));
+        assert_eq!(build_spoken_text("Done.", Some("Chinese!"), &scrub, never).await.map(|t| t.lang), Some("en".into()), "a hint that is no code is ignored");
         assert_eq!(build_spoken_text("```\ncode only\n```", None, &scrub, never).await, None);
 
         let long = "The release 0.26 went out and the password hunter2 was rotated.";
@@ -497,6 +502,8 @@ mod tests {
 
         let skipped = build_spoken_text(long, None, &scrub, |_, _| async { Ok(r#"{"skip":true}"#.to_owned()) }).await;
         assert_eq!(skipped, None);
+        let japanese = build_spoken_text(long, None, &scrub, |_, _| async { Ok(r#"{"lang":"ja","spoken":"新しい版が出ました。"}"#.to_owned()) }).await;
+        assert_eq!(japanese.map(|t| t.lang), Some("ja".into()), "Haiku's language is kept, readable or not");
         let fallback = build_spoken_text(long, None, &scrub, |_, _| async { Err("no account".to_owned()) }).await.unwrap();
         assert_eq!(fallback, SpokenText { lang: "en".into(), text: "The release 0.26 went out and the password [secret] was rotated.".into(), via: "fallback" });
 

@@ -18,8 +18,8 @@
  *   "Tap to listen" instead of staying silent.
  */
 import {
-  VOICE_REPLY_READY_EVENT, VOICE_REPLY_STARTED_EVENT,
-  type VoiceReplyEntry, type VoiceReplyReadyEvent, type VoiceReplyStartedEvent, type VoiceReplyStreamLine,
+  VOICE_REPLY_READY_EVENT, VOICE_REPLY_SKIPPED_EVENT, VOICE_REPLY_STARTED_EVENT, streamErrorMessage,
+  type VoiceReplyEntry, type VoiceReplyReadyEvent, type VoiceReplySkippedEvent, type VoiceReplyStartedEvent, type VoiceReplyStreamLine,
 } from "../../shared/voice-reply-events";
 import { getAuthToken } from "./api-client";
 import { fetchVoiceReplies, noteAutoListenOn, takeAutoplay } from "./voice-reply-client";
@@ -155,6 +155,12 @@ function ensureListening(): void {
     addVoiceReplies(d.sessionId, d.keys, { path: d.path, durationSec: d.durationSec, lang: d.lang, sid: d.sid, createdAt: d.createdAt });
     const tk = textKeyOf(d.keys);
     if (tk) streams.delete(answerId(d.sessionId, tk));
+  });
+  // Nobody pressed anything, so nothing is shown: Auto-listen just made no reply for this answer.
+  window.addEventListener(VOICE_REPLY_SKIPPED_EVENT, (e: Event) => {
+    const d = (e as CustomEvent<VoiceReplySkippedEvent>).detail;
+    const why = [d?.reason ?? "?", d?.lang].filter(Boolean).join(", ");
+    console.info(`[voice-reply] no reply for this answer (${why})`);
   });
   window.addEventListener(VOICE_REPLY_STARTED_EVENT, (e: Event) => {
     const d = (e as CustomEvent<VoiceReplyStartedEvent>).detail;
@@ -324,7 +330,9 @@ export function playStream(id: string, sessionId: string, streamId: string, onEr
           addVoiceReplies(sessionId, line.keys, line.done);
           streams.delete(id);
         } else {
-          throw new Error(line.error);
+          // A language no installed voice reads ends the stream with its reason, also when this Listen joined
+          // Auto-listen's reading; it never falls back to the browser's voice.
+          throw new Error(streamErrorMessage(line));
         }
       };
       for (;;) {

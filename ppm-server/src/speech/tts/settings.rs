@@ -2,6 +2,9 @@
 //! are read aloud, after which messages, in which voice, how fast and at which quality. Everything read from the row goes
 //! through [`normalize`], because the row is user data a CLI, an older build or a hand edit may have left in any shape.
 //!
+//! `model` (ppm/177) names the installed model replies read with; it is left out of the row while it is Supertonic 3,
+//! so a row from before it, and what TS answers, stay the same. `sid` is a voice of that model.
+//!
 //! `engine` is ppm-rs's own (`docs/ts-sync.md` → Deliberate differences): `browser`, the default, has the page read an
 //! answer with the browser's own voice, so the host makes a reply only for a turn opened from Telegram (a voice note
 //! needs a file); `host` is TS's behaviour, the PPM voice for every reply.
@@ -11,8 +14,6 @@ use serde_json::{json, Map, Value};
 const KEY: &str = "voice_reply";
 pub(crate) const SPEED_MIN: f64 = 0.8;
 pub(crate) const SPEED_MAX: f64 = 1.3;
-/// Voices the model has (Supertonic 3's ten presets).
-const VOICES: i64 = 10;
 
 /// Whether the PPM voice on this host reads replies for chats in PPM too, not only for Telegram.
 pub(crate) fn host_reads_every_reply(config: &Value) -> bool {
@@ -33,12 +34,13 @@ fn js_round(x: f64) -> f64 {
 pub(crate) fn normalize(raw: &Value) -> Value {
     let empty = Map::new();
     let v = raw.as_object().unwrap_or(&empty);
+    let model = v.get("model").and_then(Value::as_str).and_then(super::catalog::model).unwrap_or(super::catalog::MODELS[0]);
     let sid = v
         .get("sid")
         .and_then(Value::as_f64)
-        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < VOICES as f64)
+        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < model.voice_count() as f64)
         .map(|n| n as i64)
-        .unwrap_or(0);
+        .unwrap_or(i64::from(model.default_voice));
     let speed = v
         .get("speed")
         .and_then(Value::as_f64)
@@ -55,6 +57,9 @@ pub(crate) fn normalize(raw: &Value) -> Value {
     if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
         out["enabled"] = json!(enabled);
     }
+    if model.id != super::catalog::MODELS[0].id {
+        out["model"] = json!(model.id);
+    }
     out
 }
 
@@ -68,7 +73,7 @@ pub(crate) fn patch_of(body: &Value) -> Map<String, Value> {
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         patch.insert("enabled".into(), json!(enabled));
     }
-    for key in ["when", "engine", "sid", "speed", "quality"] {
+    for key in ["when", "engine", "model", "sid", "speed", "quality"] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             patch.insert(key.into(), v.clone());
         }
@@ -106,6 +111,10 @@ mod tests {
         assert_eq!(normalize(&json!({"speed": 1.005}))["speed"], 1.0);
         assert_eq!(steps(&json!({"quality": "fast"})), 5);
         assert_eq!(steps(&json!({})), 8);
+        // Supertonic 3 is never written as `model`, and a model the catalog does not know reads as it.
+        assert_eq!(normalize(&json!({"model": "supertonic-3", "sid": 9})), json!({"when": "voice", "engine": "browser", "sid": 9, "speed": 1.0, "quality": "high"}));
+        assert_eq!(normalize(&json!({"model": "vieneu-v9", "sid": 24})), json!({"when": "voice", "engine": "browser", "sid": 0, "speed": 1.0, "quality": "high"}));
+        assert_eq!(patch_of(&json!({"model": "supertonic-3"})).get("model"), Some(&json!("supertonic-3")));
     }
 
     #[test]

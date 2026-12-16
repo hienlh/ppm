@@ -30,6 +30,10 @@ pub(crate) struct Made {
 pub(crate) enum Outcome {
     Made(Made),
     Failed { status: u16, message: String },
+    /// No installed model reads the answer (ppm/177): `reason` is `language` (with the answer's `lang`) or
+    /// `not_installed`. Whoever opened the stream, every follower is told the same, so Listen joining Auto-listen's
+    /// reading learns why.
+    Refused { status: u16, message: String, reason: &'static str, lang: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +51,7 @@ impl Event {
             Event::Chunk { pcm, sample_rate } => json!({"pcm": base64::engine::general_purpose::STANDARD.encode(pcm.as_slice()), "sr": sample_rate}),
             Event::End(Outcome::Made(m)) => json!({"done": m.entry, "keys": m.keys}),
             Event::End(Outcome::Failed { status, message }) => json!({"error": message, "status": status}),
+            Event::End(Outcome::Refused { status, message, reason, lang }) => json!({"error": message, "status": status, "reason": reason, "lang": lang}),
         }
         .to_string()
     }
@@ -184,7 +189,7 @@ mod tests {
     use super::*;
 
     fn entry() -> Entry {
-        Entry { path: "/h/uploads/abcd1234-voice-reply.ogg".into(), duration_sec: 1.5, lang: "en".into(), sid: 0, created_at: "2026-12-12T00:00:00.000Z".into() }
+        Entry { path: "/h/uploads/abcd1234-voice-reply.ogg".into(), duration_sec: 1.5, lang: "en".into(), sid: 0, created_at: "2026-12-12T00:00:00.000Z".into(), model: None }
     }
 
     async fn drain(mut rx: mpsc::UnboundedReceiver<Event>) -> Vec<String> {
