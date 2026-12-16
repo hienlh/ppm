@@ -207,11 +207,101 @@ pub(crate) fn component_complete(id: &str, dir: &Path) -> bool {
     match id {
         SHERPA_LIB => library_installed(dir),
         MODEL_ID => supertonic_installed(dir),
+        VIENEU_COMMON_ID | VIENEU_FP32_ID | VIENEU_INT8_ID | MOSS_CODEC_ID => component_files(id).is_some_and(|f| files_complete(&f, dir)),
         // Components of the models the tests make up: complete once they hold `ok`.
         #[cfg(test)]
         other if other.starts_with("test-") => dir.join("ok").exists(),
         _ => false,
     }
+}
+
+/// One file of a component that downloads file by file (ppm/177): a URL pinned to a commit, its SHA-256 and size, and
+/// its name inside the component's folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileAsset {
+    pub name: String,
+    pub url: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+const VIENEU_REPO: &str = "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/b5daee790bf7f94da74232259b4d8388dd2b80a7";
+const VIENEU_GITHUB: &str = "https://raw.githubusercontent.com/pnnbao97/VieNeu-TTS/e5013a1cadc2c754e292edc89bc7da0abfb42c96";
+const MOSS_REPO: &str = "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae";
+
+/// `(base, path in the repository, sha256, bytes)`; the file keeps the path's last part as its name.
+type Pinned = (&'static str, &'static str, &'static str, u64);
+
+/// VieNeu-TTS v3 Turbo's license files, tokenizer and voices (tag v3.8.7). The fp32 and int8 graphs differ only in
+/// `config.json`'s `max_position_embeddings` (2048 and 1024), so each variant keeps its own `config.json`.
+const VIENEU_COMMON: &[Pinned] = &[
+    (VIENEU_REPO, "LICENSE", "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4", 11_357),
+    (VIENEU_REPO, "NOTICE", "4c0d69be0767f7b813293d99c429798086fee427eb9bc90cba70bbb65d1e02d3", 171),
+    (VIENEU_REPO, "onnx_update/tokenizer.json", "6cc6bcbe380b8c37bd9f2514e37c5dfa3e00e122c6e3125dae5c4afe48e39158", 22_320),
+    (VIENEU_GITHUB, "src/vieneu/assets/voices_v3_turbo.json", "16c4fb501f6ce07a3a39f6a85cc745c76879c163f1470b7ef579ffac2cef8832", 180_331),
+];
+
+const VIENEU_FP32: &[Pinned] = &[
+    (VIENEU_REPO, "onnx_update/config.json", "17d89d414ee302a82db7b330bf57b4cdf8541569392119c81f552178cafcb79b", 2_152),
+    (VIENEU_REPO, "onnx_update/vieneu_prefill.onnx", "27f8b064f6b57b5448e95d095f1959588c005d614678045c2b97ecccf3b7a0f7", 324_499),
+    (VIENEU_REPO, "onnx_update/vieneu_decode_step.onnx", "bedc379cea61ea5d616312750d95ad3924e055856662d19187a889a5edc24ceb", 306_134),
+    (VIENEU_REPO, "onnx_update/vieneu_acoustic_cached.onnx", "f631e3387c788c3d8b9a5ac5df94952af5bc4c4d1049ff8a751e76a246fff2d4", 7_207_223),
+    (VIENEU_REPO, "onnx_update/vieneu_backbone_shared.data", "c7c072193db33d0542457e2612c7272c44c4279d1cafaf0aa4c379964911db2f", 415_319_040),
+    (VIENEU_REPO, "onnx_update/vieneu_v3_heads.npz", "fb22484baa424bbb775133a6e5f0d00d6299b2b256fbe3312a864b85b9aed01e", 52_219_622),
+];
+
+const VIENEU_INT8: &[Pinned] = &[
+    (VIENEU_REPO, "onnx_int8/config.json", "a9f8d9c4b4736448ab355d1a98cfe48f5e39aecf2916c37b0806c228612e9a2d", 2_152),
+    (VIENEU_REPO, "onnx_int8/vieneu_prefill.onnx", "c6a80dabf67c820de798f8deb7d4e0f37d81b5d76e33fbe20ab5a67f2d371f4e", 1_090_823),
+    (VIENEU_REPO, "onnx_int8/vieneu_decode_step.onnx", "2c5b30bd8ccb751c58d651f44c074df10c4113efd08719adaa8e3dec6a6ce2ca", 1_062_040),
+    (VIENEU_REPO, "onnx_int8/vieneu_acoustic_cached.onnx", "f631e3387c788c3d8b9a5ac5df94952af5bc4c4d1049ff8a751e76a246fff2d4", 7_207_223),
+    (VIENEU_REPO, "onnx_int8/vieneu_backbone_shared.data", "bb683925f7c8d826fadca4f8a0252ae4d5fc5b7837c14f6857e18f4c6666588d", 103_891_968),
+    (VIENEU_REPO, "onnx_int8/vieneu_v3_heads.npz", "fb22484baa424bbb775133a6e5f0d00d6299b2b256fbe3312a864b85b9aed01e", 52_219_622),
+];
+
+/// The MOSS codec's streaming decoder only: production never encodes or decodes whole.
+const MOSS_CODEC: &[Pinned] = &[
+    (MOSS_REPO, "moss_audio_tokenizer_decode_step.onnx", "9527c86a29e1837edec1f74db57d5eeaadb3a715af3382703566460afed25855", 351_400),
+    (MOSS_REPO, "moss_audio_tokenizer_decode_shared.data", "e69d52e0f4e84ca27850557ee54face46632d3a5a16c89bd246c7c408466dcad", 44_198_912),
+    (MOSS_REPO, "codec_browser_onnx_meta.json", "3e291c883bb7d11ff2fe8e964e3e495519760358859f35c951254c7741592731", 17_036),
+];
+
+pub(crate) const VIENEU_COMMON_ID: &str = "vieneu-common";
+pub(crate) const VIENEU_FP32_ID: &str = "vieneu-fp32";
+pub(crate) const VIENEU_INT8_ID: &str = "vieneu-int8";
+pub(crate) const MOSS_CODEC_ID: &str = "moss-codec";
+
+/// Every component the catalog knows, whether or not a model uses it yet: what an install transaction may touch.
+pub(crate) const COMPONENT_IDS: &[&str] = &[SHERPA_LIB, MODEL_ID, VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID];
+
+fn pinned_files(id: &str) -> Option<&'static [Pinned]> {
+    match id {
+        VIENEU_COMMON_ID => Some(VIENEU_COMMON),
+        VIENEU_FP32_ID => Some(VIENEU_FP32),
+        VIENEU_INT8_ID => Some(VIENEU_INT8),
+        MOSS_CODEC_ID => Some(MOSS_CODEC),
+        _ => None,
+    }
+}
+
+/// What a component that downloads file by file fetches (`None` for an archive component).
+pub(crate) fn component_files(id: &str) -> Option<Vec<FileAsset>> {
+    pinned_files(id).map(|files| {
+        files
+            .iter()
+            .map(|(base, path, sha256, bytes)| FileAsset {
+                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                url: format!("{base}/{path}"),
+                sha256: (*sha256).to_owned(),
+                bytes: *bytes,
+            })
+            .collect()
+    })
+}
+
+/// Whether `dir` holds every file of a file-by-file component at its pinned size.
+fn files_complete(files: &[FileAsset], dir: &Path) -> bool {
+    files.iter().all(|f| std::fs::metadata(dir.join(&f.name)).is_ok_and(|m| m.is_file() && m.len() == f.bytes))
 }
 
 /// What a component downloads on this platform.
@@ -279,6 +369,55 @@ pub(crate) fn supertonic_installed(model_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_file_component_is_pinned_to_a_commit_with_a_hash_and_a_size() {
+        let commit = |url: &str| url.split('/').any(|part| part.len() == 40 && part.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        for id in [VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID] {
+            let files = component_files(id).unwrap();
+            assert!(!files.is_empty(), "{id}");
+            let mut names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), files.len(), "{id}: two files with one name");
+            for f in &files {
+                assert!(f.url.starts_with("https://"), "{}", f.url);
+                assert!(commit(&f.url), "not pinned to a commit: {}", f.url);
+                assert!(!f.url.split('/').any(|p| p == "main" || p == "master" || p == "latest"), "a moving ref: {}", f.url);
+                assert!(f.sha256.len() == 64 && f.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "{}", f.url);
+                assert!(f.bytes > 0, "{}", f.url);
+                assert!(!f.name.is_empty() && !f.name.contains(['/', '\\']) && f.name != "." && f.name != "..", "{}", f.name);
+            }
+        }
+        // Production never encodes or decodes whole, and does not clone voices.
+        let every: Vec<String> = [VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID].iter().flat_map(|id| component_files(id).unwrap()).map(|f| f.name).collect();
+        assert!(every.iter().all(|n| !n.contains("encode") && !n.contains("decode_full") && !n.contains("speaker_encoder") && !n.contains("denoiser")), "{every:?}");
+        assert!(component_files(SHERPA_LIB).is_none() && component_files(MODEL_ID).is_none());
+    }
+
+    #[test]
+    fn every_component_a_model_uses_is_one_the_catalog_knows() {
+        for m in MODELS {
+            for c in m.components {
+                assert!(COMPONENT_IDS.contains(c), "{}: {c}", m.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_component_is_complete_only_with_every_file_at_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = component_files(MOSS_CODEC_ID).unwrap();
+        assert!(!component_complete(MOSS_CODEC_ID, dir.path()));
+        for f in &files {
+            let file = std::fs::File::create(dir.path().join(&f.name)).unwrap();
+            file.set_len(f.bytes).unwrap();
+        }
+        assert!(component_complete(MOSS_CODEC_ID, dir.path()));
+        std::fs::File::options().write(true).open(dir.path().join(&files[2].name)).unwrap().set_len(files[2].bytes - 1).unwrap();
+        assert!(!component_complete(MOSS_CODEC_ID, dir.path()), "a cut file");
+        assert_eq!(component_dir(Path::new("/h"), MOSS_CODEC_ID), Path::new("/h/tts/components/moss-codec"));
+    }
 
     #[test]
     fn every_published_platform_has_its_pinned_archive_and_others_none() {

@@ -8,7 +8,7 @@
 //! Each model's license is agreed to per model: an install without `acceptLicense` is refused before anything downloads,
 //! and the agreement is written only once the install succeeded. Remove deletes one model (and only the components no
 //! other installed model uses), or everything when asked by name or when Supertonic 3 is all there is.
-use super::catalog::{self, Asset, ModelSpec};
+use super::catalog::{self, Asset, FileAsset, ModelSpec};
 use super::runner::{self, RunOptions};
 use super::synth::Request;
 use super::txn;
@@ -53,6 +53,8 @@ pub(crate) struct InstallOptions {
     pub platform: Option<&'static str>,
     pub lib_asset: Option<Asset>,
     pub model_asset: Option<Asset>,
+    /// Files of a file-by-file component, by component id, in place of the catalog's (tests).
+    pub files: Vec<(&'static str, Vec<FileAsset>)>,
     pub synth_command: Option<Vec<OsString>>,
     pub which: Option<fn(&str) -> bool>,
     pub faults: txn::Faults,
@@ -186,10 +188,11 @@ pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str, se
     })
 }
 
-/// What an install transaction may touch: every catalog component's folder and the two metadata files.
-fn txn_scope(home: &Path) -> txn::Scope {
-    let ids: Vec<&str> = catalog::MODELS.iter().flat_map(|m| m.components.iter().copied()).collect();
-    let dirs: Vec<PathBuf> = ids.iter().map(|id| catalog::component_dir(home, id)).collect();
+/// What an install transaction may touch: every catalog component's folder and the two metadata files (and, for a
+/// model the tests make up, its own components; a catalog model's are all in [`catalog::COMPONENT_IDS`]).
+fn txn_scope(home: &Path, model: Option<&ModelSpec>) -> txn::Scope {
+    let ids = catalog::COMPONENT_IDS.iter().chain(model.map_or(&[][..], |m| m.components));
+    let dirs: Vec<PathBuf> = ids.map(|id| catalog::component_dir(home, id)).collect();
     txn::Scope::new(&catalog::tts_dir(home), &dirs, &[catalog::license_file(home), catalog::manifest_file(home)])
 }
 
@@ -200,7 +203,7 @@ fn safe(home: &Path, path: &Path) -> Result<PathBuf, String> {
 }
 
 fn recover(home: &Path) -> Result<Option<&'static str>, String> {
-    txn::recover(&catalog::tts_dir(home), &catalog::txn_file(home), &txn_scope(home))
+    txn::recover(&catalog::tts_dir(home), &catalog::txn_file(home), &txn_scope(home, None))
 }
 
 /// At server start: finishes or undoes an install a crash interrupted ([`txn::recover`]).
@@ -294,12 +297,41 @@ async fn fetch_and_unpack(home: &Path, asset: &Asset, staging: &Path, slot: &Job
     result
 }
 
-/// A component this install downloads: its id, where it goes, what to fetch and which folder of the archive is kept.
+/// Where a component comes from: an archive (and which of its folders is kept), or files fetched one by one.
+enum Source {
+    Archive { asset: Asset, keep: Option<&'static str> },
+    Files(Vec<FileAsset>),
+}
+
+/// A component this install downloads: its id, where it goes and what to fetch.
 struct Missing {
     id: &'static str,
     target: PathBuf,
-    asset: Asset,
-    keep: Option<&'static str>,
+    source: Source,
+}
+
+/// Fetches each file into `stage` (made afresh), checking its SHA-256 and size; progress counts the files together.
+async fn fetch_files(home: &Path, files: &[FileAsset], stage: &Path, slot: &JobSlot) -> Result<(), String> {
+    safe(home, stage)?;
+    let _ = std::fs::remove_dir_all(stage);
+    std::fs::create_dir_all(stage).map_err(|e| e.to_string())?;
+    let total: u64 = files.iter().map(|f| f.bytes).sum();
+    set_job(slot, |j| {
+        j.received_bytes = 0;
+        j.total_bytes = total;
+    });
+    let mut done = 0u64;
+    for f in files {
+        let dest = stage.join(&f.name);
+        let progress = slot.clone();
+        crate::speech::install::download_verified(&f.url, &dest, &f.sha256, move |received, _| set_job(&progress, |j| j.received_bytes = done + received)).await?;
+        let got = std::fs::metadata(&dest).map_err(|e| e.to_string())?.len();
+        if got != f.bytes {
+            return Err(format!("{} is {got} bytes, expected {}", f.name, f.bytes));
+        }
+        done += f.bytes;
+    }
+    Ok(())
 }
 
 fn staged(target: &Path) -> PathBuf {
@@ -352,11 +384,16 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
             if let Some(parent) = m.target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let root = fetch_and_unpack(home, &m.asset, &unpack, slot, tar).await?;
-            let _ = std::fs::remove_dir_all(&stage);
-            let kept = m.keep.map_or_else(|| root.clone(), |k| root.join(k));
             let missing_from_download = || if m.id == catalog::SHERPA_LIB { "the sherpa-onnx library is missing from the download".to_string() } else { "the model files are missing from the download".to_string() };
-            std::fs::rename(&kept, &stage).map_err(|_| missing_from_download())?;
+            match &m.source {
+                Source::Archive { asset, keep } => {
+                    let root = fetch_and_unpack(home, asset, &unpack, slot, tar).await?;
+                    let _ = std::fs::remove_dir_all(&stage);
+                    let kept = keep.map_or_else(|| root.clone(), |k| root.join(k));
+                    std::fs::rename(&kept, &stage).map_err(|_| missing_from_download())?;
+                }
+                Source::Files(files) => fetch_files(home, files, &stage, slot).await?,
+            }
             if !catalog::component_complete(m.id, &stage) {
                 return Err(missing_from_download());
             }
@@ -365,6 +402,10 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
         // a model it cannot read, fails here and changes nothing.
         set_job(slot, |j| j.phase = "verify");
         safe(home, &catalog::tmp_dir(home))?;
+        // The probe reads the components already installed from where they are: checked like the new ones.
+        for id in model.components {
+            safe(home, &catalog::component_dir(home, id))?;
+        }
         std::fs::create_dir_all(catalog::tmp_dir(home)).map_err(|e| e.to_string())?;
         let probe = catalog::tmp_dir(home).join(format!("verify-{}.wav", &uuid::Uuid::new_v4().simple().to_string()[..8]));
         let dir_of = |id: &str| match missing.iter().find(|m| m.id == id) {
@@ -380,7 +421,7 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
         let ids: Vec<&'static str> = missing.iter().map(|m| m.id).collect();
         let writes = metadata_after_install(home, model, acceptance);
         // A component a reply is reading is never swapped (only missing ones are installed, so this is a guard).
-        super::lease::unless_leased(&ids, || txn::commit(&catalog::tts_dir(home), &catalog::txn_file(home), &txn_scope(home), &swaps, &writes, &opts.faults))
+        super::lease::unless_leased(&ids, || txn::commit(&catalog::tts_dir(home), &catalog::txn_file(home), &txn_scope(home, Some(model)), &swaps, &writes, &opts.faults))
             .map_err(|c| format!("{c} is being read aloud with; try again in a moment"))?
     }
     .await;
@@ -395,14 +436,21 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
 /// Starts installing `model_id` in the background and returns at once; the UI polls [`status`]. Refused when the model
 /// is unknown or its license was not accepted, when the platform has no library or lacks bzip2, or while a job runs.
 pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license: bool, opts: InstallOptions) -> Result<Job, Refused> {
-    // Held from the check until the job is in place, so two installs asked for at once cannot both start.
-    let mut held = slot.lock().unwrap();
-    if held.as_ref().is_some_and(|j| !j.done) {
+    if slot.lock().unwrap().as_ref().is_some_and(|j| !j.done) {
         return Err(Refused::Other("An install is already running".into()));
     }
     let Some(model) = catalog::model(model_id) else {
         return Err(Refused::Other(format!("unknown voice model: {model_id}")));
     };
+    start_model(home, slot, model, accept_license, opts)
+}
+
+fn start_model(home: &Path, slot: &JobSlot, model: &'static ModelSpec, accept_license: bool, opts: InstallOptions) -> Result<Job, Refused> {
+    // Held from the check until the job is in place, so two installs asked for at once cannot both start.
+    let mut held = slot.lock().unwrap();
+    if held.as_ref().is_some_and(|j| !j.done) {
+        return Err(Refused::Other("An install is already running".into()));
+    }
     if !accept_license {
         return Err(Refused::License(format!("The voice model's license ({}) has to be accepted before it is downloaded", model.license.name)));
     }
@@ -421,18 +469,26 @@ pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license:
         if catalog::component_complete(id, &target) {
             continue;
         }
-        let pinned = catalog::component_asset(id, platform, arch);
-        let asset = match id {
-            catalog::SHERPA_LIB => opts.lib_asset.clone(),
-            catalog::MODEL_ID => opts.model_asset.clone(),
-            _ => None,
-        }
-        .or(pinned);
-        let Some(asset) = asset else { return Err(Refused::Other(format!("nothing to download for {id} on {platform}/{arch}"))) };
-        missing.push(Missing { id, target, asset, keep: catalog::component_keep(id) });
+        let files = opts.files.iter().find(|(c, _)| *c == id).map(|(_, f)| f.clone()).or_else(|| catalog::component_files(id));
+        let source = if let Some(files) = files {
+            Source::Files(files)
+        } else {
+            let pinned = catalog::component_asset(id, platform, arch);
+            let asset = match id {
+                catalog::SHERPA_LIB => opts.lib_asset.clone(),
+                catalog::MODEL_ID => opts.model_asset.clone(),
+                _ => None,
+            }
+            .or(pinned);
+            let Some(asset) = asset else { return Err(Refused::Other(format!("nothing to download for {id} on {platform}/{arch}"))) };
+            Source::Archive { asset, keep: catalog::component_keep(id) }
+        };
+        missing.push(Missing { id, target, source });
     }
-    // Before the folder is made or anything downloads: every place this install will write, stage, unpack or probe.
-    for p in missing.iter().map(|m| &m.target).chain([&catalog::tmp_dir(home)]) {
+    // Before the folder is made or anything downloads: every place this install will write, stage, unpack or probe,
+    // the components already installed included (the probe reads them).
+    let every: Vec<PathBuf> = model.components.iter().map(|id| catalog::component_dir(home, id)).collect();
+    for p in every.iter().chain([&catalog::tmp_dir(home)]) {
         safe(home, p).map_err(Refused::Other)?;
     }
     std::fs::create_dir_all(catalog::tts_dir(home)).map_err(|e| Refused::Other(e.to_string()))?;
@@ -442,7 +498,13 @@ pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license:
     let job = Job { model_id: model.id.into(), phase: "library", received_bytes: 0, total_bytes: 0, done: false, error: None };
     *held = Some(job.clone());
     drop(held);
-    let files: Vec<&str> = missing.iter().map(|m| m.asset.file.as_str()).collect();
+    let files: Vec<&str> = missing
+        .iter()
+        .flat_map(|m| match &m.source {
+            Source::Archive { asset, .. } => vec![asset.file.as_str()],
+            Source::Files(files) => files.iter().map(|f| f.name.as_str()).collect(),
+        })
+        .collect();
     plog!(Info, "tts", "", "voice reply install started: {} (downloads: {})", model.id, if files.is_empty() { "none".to_owned() } else { files.join(", ") });
     let (home, slot) = (home.to_path_buf(), slot.clone());
     let tar = tar_command(platform, std::env::var("SystemRoot").ok().as_deref());
@@ -878,11 +940,23 @@ mod tests {
         // The same for the folder the archives and the probe go in.
         std::fs::remove_file(catalog::models_dir(&home)).unwrap();
         std::os::unix::fs::symlink(&outside, catalog::tmp_dir(&home)).unwrap();
-        let refused = start(&home, &slot, catalog::MODEL_ID, true, opts_with(lib, model, dir.path(), txn::Faults::default())).unwrap_err();
+        let refused = start(&home, &slot, catalog::MODEL_ID, true, opts_with(lib.clone(), model.clone(), dir.path(), txn::Faults::default())).unwrap_err();
         assert!(refused.message().contains("symbolic link"), "{}", refused.message());
         assert_eq!(snapshot(&outside), before);
-        // And a removal through it.
+        // A component already installed is read by the probe from where it is: through a link, that is refused too.
         std::fs::remove_file(catalog::tmp_dir(&home)).unwrap();
+        let complete = dir.path().join("outside-complete");
+        std::fs::create_dir_all(complete.join(&name)).unwrap();
+        for f in catalog::SUPERTONIC_FILES {
+            std::fs::write(complete.join(&name).join(f), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink(&complete, catalog::models_dir(&home)).unwrap();
+        assert!(catalog::component_complete(catalog::MODEL_ID, &catalog::model_dir(&home)), "Supertonic counts as there, only the library is missing");
+        let refused = start(&home, &slot, catalog::MODEL_ID, true, opts_with(lib.clone(), model.clone(), dir.path(), txn::Faults::default())).unwrap_err();
+        assert!(refused.message().contains("symbolic link"), "{}", refused.message());
+        assert!(slot.lock().unwrap().is_none() && !catalog::lib_dir(&home).exists());
+        std::fs::remove_file(catalog::models_dir(&home)).unwrap();
+        // And a removal through it.
         std::os::unix::fs::symlink(&outside, catalog::models_dir(&home)).unwrap();
         assert!(uninstall(&home, &JobSlot::default(), Removal::All).is_ok(), "removing everything unlinks `models`, never follows it");
         assert_eq!(snapshot(&outside), before);
@@ -963,6 +1037,45 @@ mod tests {
         // Supertonic is all that is left, so `{}` removes everything again.
         uninstall_in(&home, &slot, Removal::Unnamed, models).unwrap();
         assert!(!catalog::tts_dir(&home).exists());
+    }
+
+    static FILES_MODEL: ModelSpec = test_model("test-files-model", &[catalog::SHERPA_LIB, "test-files"]);
+
+    #[tokio::test]
+    async fn a_file_by_file_component_is_fetched_checked_and_swapped_in_and_a_bad_file_installs_nothing() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (lib, model) = setup(dir.path()).await;
+        let (ok, data) = (b"ok".to_vec(), vec![7u8; 5000]);
+        let base = serve(HashMap::from([("/r/ok".into(), ok.clone()), ("/r/sub/data.bin".into(), data.clone())])).await;
+        let file = |path: &str, bytes: &[u8], sha: Option<&str>| FileAsset {
+            name: path.rsplit('/').next().unwrap().into(),
+            url: format!("{base}/r/{path}"),
+            sha256: sha.map_or_else(|| format!("{:x}", Sha256::digest(bytes)), str::to_owned),
+            bytes: bytes.len() as u64,
+        };
+        // A file whose hash does not match: nothing is installed, nothing is left staged.
+        let mut opts = opts_with(lib.clone(), model.clone(), dir.path(), txn::Faults::default());
+        opts.files = vec![("test-files", vec![file("ok", &ok, None), file("sub/data.bin", &data, Some(&"0".repeat(64)))])];
+        let slot = JobSlot::default();
+        start_model(&home, &slot, &FILES_MODEL, true, opts).unwrap();
+        let job = finished(&slot).await;
+        assert!(job.error.is_some(), "{job:?}");
+        let target = catalog::component_dir(&home, "test-files");
+        assert!(!target.exists() && !PathBuf::from(format!("{}.new", target.display())).exists());
+        assert!(!catalog::manifest_file(&home).exists());
+        // The right files: fetched into the stage, checked, swapped in with the library, and recorded.
+        let mut opts = opts_with(lib, model, dir.path(), txn::Faults::default());
+        opts.files = vec![("test-files", vec![file("ok", &ok, None), file("sub/data.bin", &data, None)])];
+        let slot = JobSlot::default();
+        start_model(&home, &slot, &FILES_MODEL, true, opts).unwrap();
+        let job = finished(&slot).await;
+        assert!(job.error.is_none(), "{job:?}");
+        assert_eq!(std::fs::read(target.join("data.bin")).unwrap(), data);
+        assert_eq!(std::fs::read(target.join("ok")).unwrap(), ok);
+        assert!(installed_in(&home, &[&FILES_MODEL]).contains(&&FILES_MODEL));
+        assert!(!PathBuf::from(format!("{}.new", target.display())).exists() && !catalog::txn_file(&home).exists());
     }
 
     #[cfg(unix)]
