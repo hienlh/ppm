@@ -11,10 +11,12 @@ import { lateResults, liveMessageIds } from "@/lib/chat-run";
 import { LateResultsContext, OutcomeUnknownContext } from "./late-results-context";
 import type { ReplyReference } from "../../../shared/chat-reply";
 import { decodeMessageBlocks } from "../../../shared/chat-message-blocks";
+import { isRealPromptMessage, promptTextOf } from "../../../shared/user-prompt-kind";
 import type { ChatMessage } from "../../../types/chat";
 import type { VersionGroup } from "../../../types/api";
 import type { BashPartialEntry } from "../../hooks/use-chat";
 import type { TurnFileChange } from "@/lib/aggregate-turn-file-changes";
+import { knownTurnId } from "@/lib/resolve-turn-id";
 import type { SessionTurn } from "@/lib/session-turns";
 import { RenderErrorBoundary } from "@/components/shared/markdown-error-boundary";
 import { resolveReplyMessage } from "./message-reply-reference";
@@ -104,6 +106,82 @@ export function opensVoiceAnswer(rows: readonly ChatMessage[], idx: number): boo
   return !!user && user.role === "user" && !!decodeMessageBlocks(user.content).voiceHints;
 }
 
+/** What the user prompted (null when not a real prompt), cached per message object. */
+const turnPrompts = new WeakMap<ChatMessage, string | null>();
+export function turnPromptOf(msg: ChatMessage): string | null {
+  if (msg.role !== "user") return null;
+  if (turnPrompts.has(msg)) return turnPrompts.get(msg)!;
+  const prompt = isRealPromptMessage(msg) ? promptTextOf(msg.content) : null;
+  turnPrompts.set(msg, prompt);
+  return prompt;
+}
+
+/**
+ * Maps the row index of each turn's last assistant message to the user prompt that opened the
+ * turn (or `null` when that prompt is absent from `rows`, e.g. a history slice opening mid-turn
+ * on an assistant message that still carries a `turnId`).
+ *
+ * One entry per turn, so a turn with several assistant blocks — even across a compaction divider,
+ * system notice, non-prompt user record, or steered Codex message of the same turn — shows one
+ * Bookmark button on its last assistant message.
+ */
+export function turnBookmarkOwners(rows: readonly ChatMessage[]): Map<number, ChatMessage | null> {
+  interface Slot {
+    owner: ChatMessage | null;
+    turnId: string | undefined;
+    lastAssistantIdx: number;
+  }
+  const slots: Slot[] = [];
+  let current: Slot | null = null;
+  for (let i = 0; i < rows.length; i++) {
+    const msg = rows[i]!;
+    const msgTurnId = knownTurnId(msg);
+    if (turnPromptOf(msg) !== null) {
+      // A steered Codex message reads as a prompt but carries the same turnId as the
+      // opening prompt it joined — keep it in that turn so there is still one button.
+      if (current && msgTurnId && current.turnId && msgTurnId === current.turnId) {
+        continue;
+      }
+      current = { owner: msg, turnId: msgTurnId, lastAssistantIdx: -1 };
+      slots.push(current);
+      continue;
+    }
+    if (msg.role === "assistant" && !msg.synthetic) {
+      // An assistant message whose stamped turnId disagrees with the open slot (e.g. a
+      // history slice missing its prompt, or a different turn after an unanswered prompt)
+      // starts a promptless slot of its own so it never borrows another turn's prompt.
+      if (msgTurnId && (!current || (current.turnId && msgTurnId !== current.turnId))) {
+        current = { owner: null, turnId: msgTurnId, lastAssistantIdx: i };
+        slots.push(current);
+        continue;
+      }
+      if (current) {
+        if (!current.turnId && msgTurnId) current.turnId = msgTurnId;
+        current.lastAssistantIdx = i;
+      }
+    }
+  }
+  const out = new Map<number, ChatMessage | null>();
+  for (const slot of slots) {
+    if (slot.lastAssistantIdx >= 0) out.set(slot.lastAssistantIdx, slot.owner);
+  }
+  return out;
+}
+
+/** Fallback bookmark label text when a turn's user prompt is absent from `rows`: visible text
+ *  from this turn's assistant run (matching `msg.turnId` so another turn's text is never mixed in). */
+function fallbackAnswerBookmarkText(rows: readonly ChatMessage[], idx: number): string {
+  const turnId = rows[idx]!.turnId;
+  const parts: string[] = [];
+  for (let j = idx; j >= 0 && rows[j]!.role === "assistant"; j--) {
+    const cur = rows[j]!;
+    if (turnId && cur.turnId && cur.turnId !== turnId) break;
+    const t = assistantMessageText(cur);
+    if (t) parts.unshift(t);
+  }
+  return parts.join("\n\n");
+}
+
 export function MessageRows({
   rows, userOrdinals, userOrdinalOffset, versionMap, editingMsgId, turnChanges, rollupTurns, isStreaming,
   projectName, sessionId, providerId, historyPredecessorId, onReply, onJumpToReply, onJumpToEdit,
@@ -116,6 +194,7 @@ export function MessageRows({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const late = useMemo(() => found, [lateKey]);
   const live = liveMessageIds(rows, isStreaming);
+  const bookmarkOwners = turnBookmarkOwners(rows);
   return (
     <LateResultsContext.Provider value={late}>
       {rows.map((msg, globalIdx) => {
@@ -159,6 +238,11 @@ export function MessageRows({
           && !!msg.events?.length && msg.events.every((e) => e.type === "tool_result");
         if (silent) return extrasNode ? <Fragment key={msg.id}>{extrasNode}</Fragment> : null;
         const pageTurn = msg.turnId ? pageTurns?.get(msg.turnId) : undefined;
+        const showTurnBookmark = isLastAssistantInTurn && bookmarkOwners.has(globalIdx);
+        const turnBookmarkOwner = showTurnBookmark ? bookmarkOwners.get(globalIdx) ?? undefined : undefined;
+        const turnBookmarkText = showTurnBookmark
+          ? (turnBookmarkOwner ? turnPromptOf(turnBookmarkOwner) : null) || fallbackAnswerBookmarkText(rows, globalIdx)
+          : undefined;
         const row = (
           <div
             key={msg.id}
@@ -189,6 +273,9 @@ export function MessageRows({
                 turnCopyText={turnCopyText}
                 turnChanges={isLastAssistantInTurn ? turnChanges?.get(globalIdx) : undefined}
                 turn={isLastAssistantInTurn ? rollupTurns?.get(globalIdx) : undefined}
+                showTurnBookmark={showTurnBookmark}
+                turnBookmarkOwner={turnBookmarkOwner}
+                turnBookmarkText={turnBookmarkText}
                 onJumpToEdit={onJumpToEdit}
                 projectName={projectName}
                 onFork={msg.role === "user" ? onFork : undefined}
