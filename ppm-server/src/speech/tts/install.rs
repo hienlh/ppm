@@ -60,6 +60,8 @@ pub(crate) struct InstallOptions {
     pub faults: txn::Faults,
     /// The probe's free-memory check ([`runner::MemoryGate`]); the real one when `None`.
     pub memory_low: Option<fn(i64) -> bool>,
+    /// Whether this CPU has VNNI ([`catalog::vnni_supported`] when `None`).
+    pub vnni: Option<bool>,
 }
 
 fn on_path(program: &str) -> bool {
@@ -153,13 +155,18 @@ fn license_view(m: &ModelSpec) -> Value {
     json!({"id": m.license.id, "name": m.license.name, "url": m.license.url})
 }
 
+/// Why `model` is not installed on this CPU, if it is not ([`ModelSpec::needs_vnni`]).
+fn cpu_refusal(model: &'static ModelSpec, vnni: bool) -> Option<String> {
+    (model.needs_vnni && !vnni).then(|| format!("{} needs a CPU with AVX-VNNI or AVX-512 VNNI, which this computer does not have; install {} instead", model.name, catalog::for_cpu(model, false).name))
+}
+
 /// TS `getTtsStatus`. Its fields describe one model: the one replies read with before any language is known
 /// ([`super::choice::default_reads`]), or the chosen one when none is installed. `models` lists every model and `reads`
-/// says which reads (ppm/177).
-pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str, settings: &Value) -> Value {
+/// says which reads (ppm/177). `vnni`: whether this CPU has it ([`catalog::vnni_supported`]).
+pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str, settings: &Value, vnni: bool) -> Value {
     let lib = catalog::lib_asset_for(platform, arch);
     let installed = installed_models(home);
-    let reads = super::choice::default_reads(settings, &installed);
+    let reads = super::choice::default_reads(settings, &installed, vnni);
     let shown = reads.map_or_else(|| super::choice::chosen_model(settings), |r| r.model);
     let models: Vec<Value> = catalog::MODELS
         .iter()
@@ -171,9 +178,12 @@ pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str, se
                 "voices": m.voices,
                 "defaultVoice": m.default_voice,
                 "sampleRate": m.sample_rate,
-                "license": {"id": m.license.id, "name": m.license.name, "url": m.license.url, "kind": m.license.kind},
+                "license": {"id": m.license.id, "name": m.license.name, "url": m.license.url, "kind": m.license.kind, "notice": m.license.notice, "caveats": m.license.caveats, "restrictions": m.license.restrictions},
                 "installed": lib.is_some() && installed.contains(m),
                 "downloadBytes": download_bytes(home, m, platform, arch),
+                "cpuNote": m.cpu_note,
+                // False only for a model this CPU cannot run: Install is refused and it is never read with.
+                "int8Supported": !m.needs_vnni || vnni,
             })
         })
         .collect();
@@ -475,6 +485,9 @@ fn start_model(home: &Path, slot: &JobSlot, model: &'static ModelSpec, accept_li
     if held.as_ref().is_some_and(|j| !j.done) {
         return Err(Refused::Other("An install is already running".into()));
     }
+    if let Some(why) = cpu_refusal(model, opts.vnni.unwrap_or_else(catalog::vnni_supported)) {
+        return Err(Refused::Other(why));
+    }
     if !accept_license {
         return Err(Refused::License(format!("The voice model's license ({}) has to be accepted before it is downloaded", model.license.name)));
     }
@@ -763,7 +776,7 @@ mod tests {
         let manifest: Value = serde_json::from_str(&std::fs::read_to_string(catalog::manifest_file(&home)).unwrap()).unwrap();
         assert_eq!(manifest, json!({"models": ["supertonic-3"]}));
         assert!(!catalog::txn_file(&home).exists(), "the journal is gone once the install is in");
-        let st = status(&home, &slot, "linux", "x64", &json!({}));
+        let st = status(&home, &slot, "linux", "x64", &json!({}), true);
         assert_eq!((st["installed"].clone(), st["downloadBytes"].clone()), (json!(true), json!(0)));
         assert_eq!(st["licenseAccepted"]["license"], "openrail-m-2022-08-18", "the status shows the agreement in its old shape");
         assert_eq!(st["reads"], json!({"model": "supertonic-3", "sid": 0}));
@@ -780,7 +793,7 @@ mod tests {
         // `{}` from an older client, with Supertonic all there is: everything goes, as before.
         uninstall(&home, &slot, Removal::Unnamed).unwrap();
         assert!(!catalog::tts_dir(&home).exists());
-        assert_eq!(status(&home, &slot, "linux", "x64", &json!({}))["job"], Value::Null);
+        assert_eq!(status(&home, &slot, "linux", "x64", &json!({}), true)["job"], Value::Null);
     }
 
     #[tokio::test]
@@ -806,7 +819,7 @@ mod tests {
         assert!(left.is_empty(), "no staging folder is left: {left:?}");
         assert!(!catalog::license_file(&home).exists(), "a failed install leaves no agreement");
         assert!(!catalog::manifest_file(&home).exists());
-        assert_eq!(status(&home, &slot, "linux", "x64", &json!({}))["installed"], false);
+        assert_eq!(status(&home, &slot, "linux", "x64", &json!({}), true)["installed"], false);
     }
 
     #[tokio::test]
@@ -839,7 +852,7 @@ mod tests {
         let left: Vec<String> = std::fs::read_dir(catalog::models_dir(&home)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(left.is_empty(), "no staging folder is left: {left:?}");
         assert!(!catalog::license_file(&home).exists() && !catalog::manifest_file(&home).exists(), "no agreement, no manifest");
-        assert_eq!(status(&home, &slot, "linux", "x64", &json!({}))["installed"], false);
+        assert_eq!(status(&home, &slot, "linux", "x64", &json!({}), true)["installed"], false);
     }
 
     #[tokio::test]
@@ -871,6 +884,24 @@ mod tests {
     }
 
     #[test]
+    fn on_a_cpu_without_vnni_int8_is_marked_and_its_install_refused_before_the_license_or_any_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = JobSlot::default();
+        let st = status(dir.path(), &slot, "linux", "x64", &json!({}), false);
+        let flags: Vec<bool> = st["models"].as_array().unwrap().iter().map(|m| m["int8Supported"].as_bool().unwrap()).collect();
+        assert_eq!(flags, [true, true, false]);
+        let opts = InstallOptions { vnni: Some(false), which: Some(|_| true), platform: Some("linux"), ..Default::default() };
+        for accept in [true, false] {
+            let refused = start(dir.path(), &slot, catalog::VIENEU_INT8_MODEL_ID, accept, opts.clone()).unwrap_err();
+            assert_eq!(refused.message(), "VieNeu-TTS v3 Turbo (int8) needs a CPU with AVX-VNNI or AVX-512 VNNI, which this computer does not have; install VieNeu-TTS v3 Turbo instead");
+        }
+        assert_eq!(*slot.lock().unwrap(), None, "no job");
+        assert!(!catalog::tts_dir(dir.path()).exists(), "nothing written");
+        // fp32 is not held back by the same CPU: it gets as far as the license check.
+        assert!(matches!(start(dir.path(), &slot, catalog::VIENEU_ID, false, opts).unwrap_err(), Refused::License(_)));
+    }
+
+    #[test]
     fn windows_unpacks_with_its_own_tar_and_others_with_the_one_on_path() {
         assert_eq!(tar_command("linux", None), PathBuf::from("tar"));
         let dir = tempfile::tempdir().unwrap();
@@ -883,7 +914,7 @@ mod tests {
     async fn status_names_what_a_fresh_install_downloads_and_an_install_refuses_a_second_one() {
         let dir = tempfile::tempdir().unwrap();
         let slot = JobSlot::default();
-        let st = status(dir.path(), &slot, "linux", "x64", &json!({}));
+        let st = status(dir.path(), &slot, "linux", "x64", &json!({}), true);
         assert_eq!(st["supported"], true);
         assert_eq!(st["downloadBytes"], 10_072_252 + 128_774_318u64);
         assert_eq!(st["licenseAccepted"], Value::Null);
@@ -899,7 +930,13 @@ mod tests {
         assert!(st["models"][1]["downloadBytes"].as_u64().unwrap() > 500_000_000);
         assert_eq!(st["voices"], json!(catalog::VOICES));
         assert_eq!(st["restrictions"], json!(catalog::RESTRICTIONS));
-        assert_eq!(status(dir.path(), &slot, "freebsd", "x64", &json!({}))["supported"], false);
+        assert_eq!(status(dir.path(), &slot, "freebsd", "x64", &json!({}), true)["supported"], false);
+        // Each model says what it asks of the computer, and VieNeu's card carries its NOTICE and caveats.
+        assert!(st["models"].as_array().unwrap().iter().all(|m| !m["cpuNote"].as_str().unwrap().is_empty() && m["int8Supported"] == true));
+        assert_eq!(st["models"][1]["license"]["notice"], catalog::VIENEU_TURBO.license.notice);
+        assert_eq!(st["models"][1]["license"]["caveats"].as_array().unwrap().len(), 2);
+        assert_eq!((st["models"][0]["license"]["notice"].as_str(), st["models"][0]["license"]["caveats"].clone()), (Some(""), json!([])));
+        assert_eq!((st["models"][0]["license"]["restrictions"].clone(), st["models"][1]["license"]["restrictions"].clone()), (json!(catalog::RESTRICTIONS), json!([])));
         *slot.lock().unwrap() = Some(Job { model_id: "supertonic-3".into(), phase: "model", received_bytes: 1, total_bytes: 2, done: false, error: None });
         assert_eq!(start(dir.path(), &slot, catalog::MODEL_ID, true, InstallOptions::default()).unwrap_err().message(), "An install is already running");
         assert_eq!(uninstall(dir.path(), &slot, Removal::All).unwrap_err().message(), "An install is running");
@@ -1042,7 +1079,7 @@ mod tests {
         }
         std::fs::write(catalog::license_file(home), r#"{"model":"supertonic-3","license":"openrail-m-2022-08-18","at":"2026-12-01T00:00:00.000Z"}"#).unwrap();
         assert_eq!(installed_models(home), vec![&catalog::SUPERTONIC]);
-        let st = status(home, &JobSlot::default(), "linux", "x64", &json!({"sid": 4}));
+        let st = status(home, &JobSlot::default(), "linux", "x64", &json!({"sid": 4}), true);
         assert_eq!(st["installed"], true);
         assert_eq!(st["licenseAccepted"]["at"], "2026-12-01T00:00:00.000Z");
         assert_eq!(st["reads"], json!({"model": "supertonic-3", "sid": 4}));

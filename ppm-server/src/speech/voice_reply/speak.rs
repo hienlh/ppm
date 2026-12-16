@@ -216,7 +216,7 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
     // One model and one voice for the whole reply, chosen now that the opening's language is known.
     let home = s.home.clone();
     let installed = tokio::task::spawn_blocking(move || install::installed_models(&home)).await.unwrap_or_default();
-    let reads = choice::resolve(&settings, &installed, &spoken.lang).map_err(Failed::Refused)?;
+    let reads = choice::resolve(&settings, &installed, &spoken.lang, crate::speech::tts::catalog::vnni_supported()).map_err(Failed::Refused)?;
     let sid = reads.sid;
     let mut reading = audio::Reading::start(&s.home, reads.model, audio_opts, Some(on_chunk)).await.map_err(Failed::NotRead)?;
     // Leased from here on; a Remove that ran between the lookup and the lease is caught here.

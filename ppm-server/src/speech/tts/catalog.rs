@@ -134,6 +134,10 @@ pub(crate) struct License {
     /// The use restrictions shown before the download (OpenRAIL-M only).
     #[serde(skip)]
     pub restrictions: &'static [&'static str],
+    /// The NOTICE an Apache-2.0 work asks to be kept with it, shown before the download (empty for none).
+    pub notice: &'static str,
+    /// What to know before agreeing, beyond the license's own terms (Apache/MIT models).
+    pub caveats: &'static [&'static str],
 }
 
 /// Which code reads a model: sherpa-onnx's Supertonic (Supertonic 3, and KorvaTTS later) or ppm-rs's own VieNeu.
@@ -162,6 +166,11 @@ pub(crate) struct ModelSpec {
     pub needs_mb: i64,
     /// How many times [`crate::speech::voice_reply::audio::synth_timeout`] a piece may take.
     pub timeout_factor: u32,
+    /// Reads only on a CPU with AVX-VNNI or AVX-512 VNNI ([`vnni_supported`]): VieNeu's int8 graphs, measured only
+    /// there. Elsewhere it is neither installed nor read with ([`for_cpu`]).
+    pub needs_vnni: bool,
+    /// One line for Settings on what the model asks of the computer.
+    pub cpu_note: &'static str,
 }
 
 impl ModelSpec {
@@ -181,10 +190,12 @@ pub(crate) const SUPERTONIC: ModelSpec = ModelSpec {
     voices: &VOICES,
     default_voice: 0,
     sample_rate: 44_100,
-    license: License { id: LICENSE_ID, name: LICENSE_NAME, url: LICENSE_URL, kind: LicenseKind::OpenRail, restrictions: &RESTRICTIONS },
+    license: License { id: LICENSE_ID, name: LICENSE_NAME, url: LICENSE_URL, kind: LicenseKind::OpenRail, restrictions: &RESTRICTIONS, notice: "", caveats: &[] },
     components: &[SHERPA_LIB, MODEL_ID],
     needs_mb: 600,
     timeout_factor: 1,
+    needs_vnni: false,
+    cpu_note: "Runs on any CPU; needs about 0.6 GB of free memory while reading.",
 };
 
 /// VieNeu-TTS v3 Turbo's preset voices, in the order of `voices_v3_turbo.json` (v3.8.7): a voice's sid is its place there,
@@ -217,7 +228,15 @@ pub(crate) const VIENEU_VOICES: [Voice; 25] = [
     Voice { sid: 24, name: "Quốc Tuấn", gender: "male" },
 ];
 
-const APACHE2: License = License { id: "apache-2.0", name: "Apache License 2.0", url: "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/blob/b5daee790bf7f94da74232259b4d8388dd2b80a7/LICENSE", kind: LicenseKind::Apache2, restrictions: &[] };
+const APACHE2: License = License { id: "apache-2.0", name: "Apache License 2.0", url: "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/blob/b5daee790bf7f94da74232259b4d8388dd2b80a7/LICENSE", kind: LicenseKind::Apache2, restrictions: &[], notice: VIENEU_NOTICE, caveats: &VIENEU_CAVEATS };
+
+/// `NOTICE` of the pinned VieNeu-TTS revision, word for word (the file `vieneu-common` installs).
+const VIENEU_NOTICE: &str = "VieNeu-TTS\nCopyright 2025-2026 Pham Nguyen Ngoc Bao\n\nThis product includes software and models developed by\nPham Nguyen Ngoc Bao (https://github.com/pnnbao97/VieNeu-TTS).\n";
+
+const VIENEU_CAVEATS: [&str; 2] = [
+    "Reads Vietnamese and English only; an answer in another language is read by Supertonic 3 when it is installed.",
+    "English words, acronyms and code names inside a Vietnamese sentence may be mispronounced.",
+];
 
 pub(crate) const VIENEU_ID: &str = "vieneu-v3-turbo";
 pub(crate) const VIENEU_INT8_MODEL_ID: &str = "vieneu-v3-turbo-int8";
@@ -235,6 +254,8 @@ pub(crate) const VIENEU_TURBO: ModelSpec = ModelSpec {
     components: &[SHERPA_LIB, VIENEU_COMMON_ID, VIENEU_FP32_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID],
     needs_mb: 1_700,
     timeout_factor: 3,
+    needs_vnni: false,
+    cpu_note: "Runs on any 64-bit CPU; needs about 1.7 GB of free memory while reading.",
 };
 
 pub(crate) const VIENEU_TURBO_INT8: ModelSpec = ModelSpec {
@@ -242,8 +263,29 @@ pub(crate) const VIENEU_TURBO_INT8: ModelSpec = ModelSpec {
     name: "VieNeu-TTS v3 Turbo (int8)",
     components: &[SHERPA_LIB, VIENEU_COMMON_ID, VIENEU_INT8_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID],
     needs_mb: 1_100,
+    needs_vnni: true,
+    cpu_note: "Faster and lighter, but needs a CPU with AVX-VNNI or AVX-512 VNNI; about 1.1 GB of free memory while reading.",
     ..VIENEU_TURBO
 };
+
+/// Whether this CPU runs VieNeu's int8 graphs ([`ModelSpec::needs_vnni`]): AVX-512 VNNI or AVX-VNNI on x86-64; never
+/// elsewhere until measured there.
+pub(crate) fn vnni_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512vnni") || std::arch::is_x86_feature_detected!("avxvnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// The model that reads in place of `model` on a CPU with or without VNNI: VieNeu int8 becomes VieNeu fp32 (same
+/// voices, so the chosen voice stays) where it cannot run; every other model is itself.
+pub(crate) fn for_cpu(model: &'static ModelSpec, vnni: bool) -> &'static ModelSpec {
+    if model.needs_vnni && !vnni { &VIENEU_TURBO } else { model }
+}
 
 /// Every model, Supertonic 3 first.
 pub(crate) const MODELS: &[&ModelSpec] = &[&SUPERTONIC, &VIENEU_TURBO, &VIENEU_TURBO_INT8];
@@ -541,4 +583,23 @@ mod tests {
         std::fs::write(dir.path().join("voice.bin"), b"x").unwrap();
         assert!(supertonic_installed(dir.path()));
     }
+
+    #[test]
+    fn vieneus_notice_is_the_pinned_file_word_for_word() {
+        use sha2::Digest;
+        let pinned = VIENEU_COMMON.iter().find(|f| f.1 == "NOTICE").unwrap();
+        assert_eq!(VIENEU_NOTICE.len() as u64, pinned.3);
+        let sha: String = sha2::Sha256::digest(VIENEU_NOTICE.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(sha, pinned.2);
+    }
+
+    #[test]
+    fn only_int8_needs_vnni_and_it_reads_as_fp32_without() {
+        assert_eq!(MODELS.iter().filter(|m| m.needs_vnni).map(|m| m.id).collect::<Vec<_>>(), [VIENEU_INT8_MODEL_ID]);
+        assert_eq!(for_cpu(&VIENEU_TURBO_INT8, false).id, VIENEU_ID);
+        assert_eq!(for_cpu(&VIENEU_TURBO_INT8, true).id, VIENEU_INT8_MODEL_ID);
+        assert_eq!(for_cpu(&SUPERTONIC, false).id, MODEL_ID);
+        assert_eq!(VIENEU_TURBO_INT8.voices, VIENEU_TURBO.voices, "fp32 keeps the chosen voice");
+    }
+
 }

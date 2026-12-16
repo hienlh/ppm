@@ -2,9 +2,11 @@
  * Settings → Voice, reading answers aloud: Auto-listen (the answer to a voice message read aloud by
  * itself) and after which messages; who reads — the browser's own voice (the default: nothing to
  * install, a voice per language this device picks) or the PPM voice on this computer; the speed,
- * shared by both. Then the PPM voice itself: installing it (the model's license is shown and has
- * to be agreed to before anything downloads), its voice and quality, "Listen" to hear it, and
- * Remove. Telegram voice notes always come from the PPM voice, so the pane says when they cannot.
+ * shared by both. Then the PPM voice itself: which installed model reads and in which voice
+ * ("Reads with"), its quality (Supertonic only), "Listen" to hear it, and one card per model to
+ * install it (its license is shown and has to be agreed to before anything downloads) or remove
+ * it (`voice-model-card.tsx`). Telegram voice notes always come from the PPM voice, so the pane
+ * says when they cannot.
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
@@ -15,22 +17,24 @@ import { SwitchRow } from "./settings-rows";
 import { ConfirmDialog } from "./assistant/assistant-settings-dialog";
 import {
   fetchTtsStatus, installTts, noteVoiceReplySettings, previewVoice, putVoiceReplySettings, uninstallTts, voiceEngineChanged,
-  type TtsStatusView,
+  type TtsModelView, type TtsStatusView,
 } from "@/lib/voice-reply-client";
+import { VoiceModelCard } from "./voice-model-card";
 import type { VoiceReplyEngine, VoiceReplyPatch } from "../../../shared/voice-reply-settings";
 import { BrowserVoiceRows } from "./browser-voice-settings";
 import { browserSpeechSupported } from "@/lib/browser-voice";
 
 const SPEEDS = [0.8, 0.9, 1, 1.1, 1.2, 1.3];
-const mb = (bytes: number) => `${Math.round(bytes / 1_000_000)} MB`;
+const SUPERTONIC = "supertonic-3";
+/** fp32 and int8 VieNeu share their voices, so moving between them keeps the voice. */
+const sameVoices = (a: TtsModelView, b: TtsModelView) =>
+  a.voices.length === b.voices.length && a.voices.every((v, i) => v.name === b.voices[i]?.name);
 
 export function VoiceReplySettings() {
   const [status, setStatus] = useState<TtsStatusView | null>(null);
   const [busy, setBusy] = useState(false);
-  const [agreeing, setAgreeing] = useState(false);
-  const [agreed, setAgreed] = useState(false);
   const [listening, setListening] = useState(false);
-  const [confirmingRemove, setConfirmingRemove] = useState(false);
+  const [removing, setRemoving] = useState<TtsModelView | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
   const sampleUrl = useRef<string | null>(null);
 
@@ -54,13 +58,14 @@ export function VoiceReplySettings() {
     const t = setInterval(() => { void reload(); }, 1000);
     return () => clearInterval(t);
   }, [running, reload]);
-  // An install that finished brings Listen to every answer already on screen.
-  const installed = status?.installed === true;
-  const wasInstalled = useRef(installed);
+  // An install that finished brings Listen to every answer already on screen (and a model added or
+  // gone can change which one reads).
+  const installedKey = `${status?.installed === true}:${(status?.models ?? []).filter((m) => m.installed).map((m) => m.id).join(",")}`;
+  const wasInstalled = useRef(installedKey);
   useEffect(() => {
-    if (installed !== wasInstalled.current) voiceEngineChanged();
-    wasInstalled.current = installed;
-  }, [installed]);
+    if (installedKey !== wasInstalled.current) voiceEngineChanged();
+    wasInstalled.current = installedKey;
+  }, [installedKey]);
 
   if (!status) return null;
 
@@ -79,23 +84,26 @@ export function VoiceReplySettings() {
     }
   };
 
-  const install = async () => {
+  const install = async (model: TtsModelView): Promise<boolean> => {
     setBusy(true);
     try {
-      setStatus(await installTts(true));
-      setAgreeing(false);
+      setStatus(await installTts(model.id, true));
+      return true;
     } catch (e) {
       toast.error("Could not start the install", { description: e instanceof Error ? e.message : String(e) });
+      return false;
     } finally {
       setBusy(false);
     }
   };
 
   const remove = async () => {
-    setConfirmingRemove(false);
+    const model = removing;
+    setRemoving(null);
+    if (!model) return;
     setBusy(true);
     try {
-      setStatus(await uninstallTts());
+      setStatus(await uninstallTts(model.id));
       voiceEngineChanged();
     } catch (e) {
       toast.error("Could not remove it", { description: e instanceof Error ? e.message : String(e) });
@@ -107,7 +115,7 @@ export function VoiceReplySettings() {
   const listen = async () => {
     setListening(true);
     try {
-      const url = await previewVoice({ ...status.settings, lang: navigator.language?.toLowerCase().startsWith("vi") ? "vi" : "en" });
+      const url = await previewVoice({ ...status.settings, ...(shown ? { model: shown.id } : {}), lang: navigator.language?.toLowerCase().startsWith("vi") ? "vi" : "en" });
       stopSample();
       const a = new Audio(url);
       audio.current = a;
@@ -126,6 +134,25 @@ export function VoiceReplySettings() {
   const engine: VoiceReplyEngine = s.engine === "host" ? "host" : "browser";
   // What actually reads in a chat (`listenMode`): the PPM voice only once it is installed.
   const hostReads = engine === "host" && status.installed;
+  const models = status.models ?? [];
+  const chosenId = s.model ?? SUPERTONIC;
+  const chosen = models.find((m) => m.id === chosenId);
+  // The models that can read here: installed, and runnable on this CPU.
+  const usable = models.filter((m) => m.installed && m.int8Supported);
+  const reads = status.reads ? models.find((m) => m.id === status.reads?.model) : undefined;
+  const readsVoice = reads?.voices.find((v) => v.sid === status.reads?.sid);
+  // The model the voice and quality rows are about: the chosen one where it can read, else the one reading.
+  const shown = usable.find((m) => m.id === chosenId) ?? reads;
+  const installedCount = models.filter((m) => m.installed).length;
+  const pick = (id: string) => {
+    const next = models.find((m) => m.id === id);
+    if (!next || next.id === shown?.id) return;
+    void save({ model: next.id, sid: shown && sameVoices(shown, next) ? s.sid : next.defaultVoice });
+  };
+  // Why the chosen model is not the one reading, if it is not.
+  const notReading = chosen && reads && chosen.id !== reads.id
+    ? ` (${chosen.name} ${chosen.installed ? "cannot run on this computer" : "is not installed"})`
+    : "";
   return (
     <section>
       <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-text-3">Read aloud</div>
@@ -163,8 +190,8 @@ export function VoiceReplySettings() {
             <EngineChoice
               label="PPM voice on this computer"
               note={status.installed
-                ? "Supertonic 3, read on the PPM host. The same voice on every device."
-                : status.supported ? "Supertonic 3, read on the PPM host. Install it below first." : "Not available for this host's platform."}
+                ? `${reads?.name ?? "Supertonic 3"}, read on the PPM host. The same voice on every device.`
+                : status.supported ? "Read on the PPM host. Install a voice model below first." : "Not available for this host's platform."}
               active={engine === "host"}
               disabled={busy || !status.supported}
               onSelect={() => void save({ engine: "host" })}
@@ -182,7 +209,10 @@ export function VoiceReplySettings() {
           )}
         </div>
         {!hostReads && browser && <BrowserVoiceRows speed={s.speed} />}
-        <Row label="Speed">
+        <Row
+          label="Speed"
+          note={hostReads && shown && shown.id !== SUPERTONIC ? `${shown.name} reads at its own pace: speed applies to Supertonic 3 and the browser voice.` : undefined}
+        >
           <Select
             value={String(s.speed)}
             label="Speed"
@@ -204,57 +234,25 @@ export function VoiceReplySettings() {
       <div className="divide-y divide-border-soft overflow-hidden rounded-xl border border-border bg-panel">
         {!status.supported && <Row label="Not available">This host's platform has no build of the speech engine.</Row>}
 
-        {status.supported && !status.installed && (
-          <div className="space-y-2 px-4 py-3">
-            <p className="text-sm">Voice engine</p>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              sherpa-onnx with the Supertonic 3 voice model: 31 languages, runs on the CPU. Download {mb(status.downloadBytes)}.
-            </p>
-            {running && job ? (
-              <p className="flex items-center gap-2 text-xs text-text-2">
-                <Loader2 className="size-3.5 animate-spin" />
-                {job.phase === "verify" ? "Checking it runs…" : `Downloading the ${job.phase}… ${job.totalBytes ? Math.round((job.receivedBytes / job.totalBytes) * 100) : 0}%`}
-              </p>
-            ) : agreeing ? (
-              <div className="space-y-2 rounded-lg border border-border-soft bg-surface p-3">
-                <p className="text-xs leading-relaxed">
-                  The voice model is licensed under the{" "}
-                  <a href={status.license.url} target="_blank" rel="noopener noreferrer" className="underline">{status.license.name}</a>{" "}
-                  license. You may use it, also commercially, as long as you do not use it to:
-                </p>
-                <ul className="list-disc space-y-0.5 pl-5 text-xs text-text-2">
-                  {status.restrictions.map((r) => <li key={r}>{r}</li>)}
-                </ul>
-                <label className="flex items-center gap-2 text-xs">
-                  <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
-                  I agree to the model's license
-                </label>
-                <div className="flex gap-2">
-                  <Button className={TEXT_BUTTON} disabled={!agreed || busy} onClick={() => void install()}>Install</Button>
-                  <Button variant="ghost" className={TEXT_BUTTON} onClick={() => setAgreeing(false)}>Cancel</Button>
-                </div>
-              </div>
-            ) : status.missingTool ? (
-              <p className="text-xs text-warning">
-                Installing needs <code>{status.missingTool}</code> on this host first, for example: <code>sudo apt install {status.missingTool}</code>
-              </p>
-            ) : (
-              <Button variant="outline" className={TEXT_BUTTON} onClick={() => { setAgreed(false); setAgreeing(true); }}>Install…</Button>
-            )}
-            {job?.error && <p className="text-xs text-destructive">Install failed: {job.error}</p>}
-          </div>
-        )}
-
-        {status.installed && (
+        {status.supported && status.installed && shown && (
           <>
+            <Row label="Reads with" note={`${reads?.name ?? shown.name} · ${readsVoice?.name ?? ""}${notReading}`}>
+              <Select
+                value={shown.id}
+                label="Model"
+                disabled={busy || usable.length < 2}
+                options={usable.map((m) => [m.id, m.name])}
+                onChange={pick}
+              />
+            </Row>
             <Row label="Voice">
               <div className="flex items-center gap-2">
                 <Select
-                  value={String(s.sid)}
+                  value={String(shown.id === chosenId ? s.sid : status.reads?.sid ?? shown.defaultVoice)}
                   label="Voice"
                   disabled={busy}
-                  options={status.voices.map((v) => [String(v.sid), `${v.name} · ${v.gender === "female" ? "female" : "male"}`])}
-                  onChange={(sid) => void save({ sid: Number(sid) })}
+                  options={shown.voices.map((v) => [String(v.sid), `${v.name} · ${v.gender === "female" ? "female" : "male"}`])}
+                  onChange={(sid) => void save(shown.id === chosenId ? { sid: Number(sid) } : { model: shown.id, sid: Number(sid) })}
                 />
                 <Button variant="outline" className={TEXT_BUTTON} disabled={listening} onClick={() => void listen()}>
                   {listening ? <Loader2 className="size-3.5 animate-spin" /> : null}
@@ -262,31 +260,43 @@ export function VoiceReplySettings() {
                 </Button>
               </div>
             </Row>
-            <Row label="Quality" note="Fast is ready in about half the time, but its speech is noticeably rougher and some words come out wrong.">
-              <Select
-                value={s.quality}
-                label="Quality"
-                disabled={busy}
-                options={[["high", "High"], ["fast", "Fast"]]}
-                onChange={(quality) => void save({ quality: quality as "high" | "fast" })}
-              />
-            </Row>
-            <Row label="Engine" note={`Supertonic 3 · ${status.license.name}`}>
-              <Button variant="ghost" className={TEXT_BUTTON} disabled={busy} onClick={() => setConfirmingRemove(true)}>Remove</Button>
-            </Row>
+            {shown.id === SUPERTONIC && (
+              <Row label="Quality" note="Fast is ready in about half the time, but its speech is noticeably rougher and some words come out wrong.">
+                <Select
+                  value={s.quality}
+                  label="Quality"
+                  disabled={busy}
+                  options={[["high", "High"], ["fast", "Fast"]]}
+                  onChange={(quality) => void save({ quality: quality as "high" | "fast" })}
+                />
+              </Row>
+            )}
           </>
         )}
+        {status.supported && models.map((m) => (
+          <VoiceModelCard
+            key={m.id}
+            model={m}
+            job={job}
+            missingTool={status.missingTool}
+            busy={busy}
+            onInstall={install}
+            onRemove={setRemoving}
+          />
+        ))}
       </div>
       <ConfirmDialog
-        open={confirmingRemove}
-        title="Remove the voice engine?"
+        open={!!removing}
+        title={`Remove ${removing?.name ?? "the voice model"}?`}
         confirmLabel="Remove"
         destructive
         buttonClassName={TEXT_BUTTON}
         onConfirm={() => void remove()}
-        onClose={() => setConfirmingRemove(false)}
+        onClose={() => setRemoving(null)}
       >
-        The speech engine and its voice model are deleted from this host. Voice replies already made stay playable.
+        {installedCount > 1
+          ? "The model and the files only it uses are deleted from this host. Voice replies already made stay playable."
+          : "The speech engine and its voice model are deleted from this host. Voice replies already made stay playable."}
       </ConfirmDialog>
     </section>
   );
