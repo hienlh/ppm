@@ -93,6 +93,7 @@ mod tests {
             lang: "en".into(),
             sid: 0,
             created_at: "2026-12-12T00:00:00.000Z".into(),
+            model: None,
         }
     }
 

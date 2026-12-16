@@ -116,8 +116,117 @@ pub(crate) const SUPERTONIC_LANGS: [&str; 31] = [
     "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi",
 ];
 
-pub(crate) fn is_spoken_language(lang: &str) -> bool {
-    SUPERTONIC_LANGS.contains(&lang)
+/// How a model's license is shown before its download (Apache 2.0 and MIT come with the models that use them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LicenseKind {
+    OpenRail,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct License {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub url: &'static str,
+    pub kind: LicenseKind,
+    /// The use restrictions shown before the download (OpenRAIL-M only).
+    #[serde(skip)]
+    pub restrictions: &'static [&'static str],
+}
+
+/// One voice model a user can install (ppm/177: several can sit side by side). Supertonic 3 is first and is what an
+/// install that names no model gets, as every install did before.
+#[derive(Debug)]
+pub(crate) struct ModelSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub langs: &'static [&'static str],
+    pub voices: &'static [Voice],
+    /// The voice a reply falls back to when this model reads in place of the chosen one.
+    pub default_voice: u32,
+    pub sample_rate: u32,
+    pub license: License,
+    /// The parts it needs, shared parts included ([`component_dir`]).
+    pub components: &'static [&'static str],
+    /// Free memory one reading needs.
+    pub needs_mb: i64,
+    /// How many times [`crate::speech::voice_reply::audio::synth_timeout`] a piece may take.
+    pub timeout_factor: u32,
+}
+
+impl ModelSpec {
+    pub(crate) fn speaks(&self, lang: &str) -> bool {
+        self.langs.contains(&lang)
+    }
+    pub(crate) fn voice_count(&self) -> i64 {
+        self.voices.len() as i64
+    }
+}
+
+pub(crate) const SUPERTONIC: ModelSpec = ModelSpec {
+    id: MODEL_ID,
+    name: "Supertonic 3",
+    langs: &SUPERTONIC_LANGS,
+    voices: &VOICES,
+    default_voice: 0,
+    sample_rate: 44_100,
+    license: License { id: LICENSE_ID, name: LICENSE_NAME, url: LICENSE_URL, kind: LicenseKind::OpenRail, restrictions: &RESTRICTIONS },
+    components: &[SHERPA_LIB, MODEL_ID],
+    needs_mb: 600,
+    timeout_factor: 1,
+};
+
+/// Every model, Supertonic 3 first.
+pub(crate) const MODELS: &[&ModelSpec] = &[&SUPERTONIC];
+
+pub(crate) fn model(id: &str) -> Option<&'static ModelSpec> {
+    MODELS.iter().copied().find(|m| m.id == id)
+}
+
+/// The sherpa-onnx library (and the ONNX Runtime beside it), which every model loads.
+pub(crate) const SHERPA_LIB: &str = "sherpa-lib";
+
+/// Where a component lives. The library and Supertonic keep the folders they had before ppm/177, so an install made
+/// then still reads; any later component goes under `tts/components/<id>`.
+pub(crate) fn component_dir(home: &Path, id: &str) -> PathBuf {
+    match id {
+        SHERPA_LIB => lib_dir(home),
+        MODEL_ID => model_dir(home),
+        other => tts_dir(home).join("components").join(other),
+    }
+}
+
+/// The folder a Supertonic-engine model's files are in: its one component besides the library.
+pub(crate) fn model_files_dir(home: &Path, m: &ModelSpec) -> PathBuf {
+    component_dir(home, m.components.iter().find(|c| **c != SHERPA_LIB).copied().unwrap_or(MODEL_ID))
+}
+
+/// Whether `dir` holds a whole copy of component `id`.
+pub(crate) fn component_complete(id: &str, dir: &Path) -> bool {
+    match id {
+        SHERPA_LIB => library_installed(dir),
+        MODEL_ID => supertonic_installed(dir),
+        // Components of the models the tests make up: complete once they hold `ok`.
+        #[cfg(test)]
+        other if other.starts_with("test-") => dir.join("ok").exists(),
+        _ => false,
+    }
+}
+
+/// What a component downloads on this platform.
+pub(crate) fn component_asset(id: &str, platform: &str, arch: &str) -> Option<Asset> {
+    match id {
+        SHERPA_LIB => lib_asset_for(platform, arch),
+        MODEL_ID => Some(model_asset()),
+        _ => None,
+    }
+}
+
+/// The folder of a component's archive root that is kept (`None`: the root itself). The library archive's `lib/` holds
+/// the libraries; nothing else in it is kept.
+pub(crate) fn component_keep(id: &str) -> Option<&'static str> {
+    (id == SHERPA_LIB).then_some("lib")
 }
 
 /// The C API library's file name on this platform.
@@ -149,6 +258,15 @@ pub(crate) fn tmp_dir(home: &Path) -> PathBuf {
 pub(crate) fn license_file(home: &Path) -> PathBuf {
     tts_dir(home).join("license-accepted.json")
 }
+/// The models the user installed, by id (ppm/177). Absent on an install made before it: then a model counts as
+/// installed when its files are all there.
+pub(crate) fn manifest_file(home: &Path) -> PathBuf {
+    tts_dir(home).join("installed.json")
+}
+/// The journal of an install being swapped in, so a crash part-way is finished or undone at the next start.
+pub(crate) fn txn_file(home: &Path) -> PathBuf {
+    tts_dir(home).join("install-txn.json")
+}
 
 pub(crate) fn library_installed(lib_dir: &Path) -> bool {
     lib_dir.join(library_name(crate::speech::catalog::current_platform())).exists()
@@ -177,6 +295,24 @@ mod tests {
         assert_eq!(lib_asset_for("freebsd", "x64"), None);
         assert_eq!(lib_asset_for("linux", "ia32"), None);
         assert!(model_asset().url.starts_with("https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"));
+    }
+
+    #[test]
+    fn supertonic_is_the_first_model_and_its_components_have_their_old_folders() {
+        assert_eq!(MODELS[0].id, "supertonic-3");
+        assert_eq!(model("supertonic-3").unwrap().voice_count(), 10);
+        assert!(model("nope").is_none());
+        assert!(SUPERTONIC.speaks("vi") && SUPERTONIC.speaks("ja") && !SUPERTONIC.speaks("zh"));
+        let home = Path::new("/h");
+        assert_eq!(component_dir(home, SHERPA_LIB), Path::new("/h/tts/lib"));
+        assert_eq!(component_dir(home, MODEL_ID), Path::new("/h/tts/models/supertonic-3"));
+        assert_eq!(component_dir(home, "moss-codec"), Path::new("/h/tts/components/moss-codec"));
+        for m in MODELS {
+            assert!(m.components.iter().all(|c| component_asset(c, "linux", "x64").is_some()), "{}", m.id);
+        }
+        assert_eq!((component_keep(SHERPA_LIB), component_keep(MODEL_ID)), (Some("lib"), None));
+        assert_eq!(component_asset(MODEL_ID, "linux", "x64").unwrap(), model_asset());
+        assert!(component_asset(SHERPA_LIB, "freebsd", "x64").is_none());
     }
 
     #[test]

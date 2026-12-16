@@ -8,6 +8,7 @@ use super::audio::{self, AudioOptions, SynthInput};
 use super::events::{self, Entry, Ready};
 use super::stream::{self, Made, Outcome, Sink};
 use super::{index, lang_memo, spoken};
+use crate::speech::tts::{catalog, choice, install};
 use crate::{api, Server};
 use serde_json::json;
 use std::sync::Arc;
@@ -16,6 +17,8 @@ use std::sync::Arc;
 pub(crate) const MAX_ANSWER_CHARS: usize = 12_000;
 
 pub(crate) const STARTED_EVENT: &str = "voice-reply:started";
+/// Auto-listen made no reply because no installed model reads the answer (ppm/177): `{ sessionId, keys, reason, lang }`.
+pub(crate) const SKIPPED_EVENT: &str = "voice-reply:skipped";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Job {
@@ -30,8 +33,10 @@ pub(crate) struct Job {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Failed {
-    /// No sentence the voice can read (all code, or a language it does not speak).
+    /// No sentence to read (all code, or Haiku found nothing to say).
     NothingToRead,
+    /// No installed model reads the answer's language, or none is installed ([`choice::resolve`]).
+    Refused(choice::Refused),
     /// Low memory, or the speech process failed.
     NotRead(String),
 }
@@ -72,10 +77,22 @@ pub(crate) async fn existing(s: &Server, session_id: &str, keys: &[String]) -> O
 /// What a follower is told when a reading fails. Listen says why; a reply made by itself has nobody to tell (TS returns
 /// `null` from its reading and the stream says the generic line).
 fn failure(job: &Job, failed: Failed) -> Outcome {
+    // Whoever opened the stream: a Listen that joins Auto-listen's reading is told why, as one that started it is.
+    if let Failed::Refused(r) = &failed {
+        return match r.reason {
+            choice::Reason::Language => Outcome::Refused {
+                status: 422,
+                message: format!("No installed voice reads this answer's language ({})", r.lang),
+                reason: r.reason.as_str(),
+                lang: r.lang.clone(),
+            },
+            choice::Reason::NotInstalled => Outcome::Refused { status: 409, message: "Voice replies are not installed on this host".into(), reason: r.reason.as_str(), lang: r.lang.clone() },
+        };
+    }
     let (status, message) = match failed {
         Failed::NothingToRead if job.requested => (422, "There is nothing in this answer the voice can read"),
         Failed::NotRead(_) if job.requested => (503, "The answer could not be read aloud (the machine is short of memory, or the speech process failed)"),
-        _ => (503, "The answer could not be read aloud"),
+        Failed::Refused(_) | Failed::NothingToRead | Failed::NotRead(_) => (503, "The answer could not be read aloud"),
     };
     Outcome::Failed { status, message: message.into() }
 }
@@ -89,7 +106,12 @@ pub(crate) fn start(s: &Server, job: Job, seams: Seams) -> (Arc<stream::Stream>,
     let (stream, is_new) = stream::start(&job.session_id, &text_key, move |sink| async move {
         match read_aloud(&server, &reading, seams, sink).await {
             Ok(entry) => Outcome::Made(Made { entry, keys: reading.keys.clone() }),
-            Err(failed) => failure(&reading, failed),
+            Err(failed) => {
+                if let Failed::Refused(r) = &failed {
+                    tell_refused(&server, &reading, r);
+                }
+                failure(&reading, failed)
+            }
         }
     });
     if is_new {
@@ -100,6 +122,20 @@ pub(crate) fn start(s: &Server, job: Job, seams: Seams) -> (Arc<stream::Stream>,
         let _ = s.events.send(started.to_string());
     }
     (stream, is_new)
+}
+
+/// A reply no installed model reads: Auto-listen tells browsers (`voice-reply:skipped`; nobody pressed anything, so
+/// nothing is shown) and, for a turn opened from Telegram, the bridge (one note per chat and language).
+fn tell_refused(s: &Server, job: &Job, r: &choice::Refused) {
+    if !job.requested {
+        let skipped = json!({"type": SKIPPED_EVENT, "sessionId": job.session_id, "keys": job.keys, "reason": r.reason.as_str(), "lang": r.lang});
+        let _ = s.events.send(skipped.to_string());
+    }
+    if job.source == "telegram" {
+        let note = if spoken::looks_vietnamese(&job.answer) { "vi" } else { "en" };
+        let unreadable = (r.reason == choice::Reason::Language).then(|| r.lang.clone());
+        events::emit_no_voice(events::NoVoice { session_id: job.session_id.clone(), lang: note, unreadable });
+    }
 }
 
 /// The later pieces' Haiku calls, running beside the opening's; cancelled when the reading ends before them.
@@ -163,7 +199,7 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
             })
             .collect(),
     );
-    let (sid, speed, steps) = (settings["sid"].as_i64().unwrap_or(0), settings["speed"].as_f64().unwrap_or(1.0), crate::speech::tts::settings::steps(&settings));
+    let (speed, steps) = (settings["speed"].as_f64().unwrap_or(1.0), crate::speech::tts::settings::steps(&settings));
     let first_audio_ms = Arc::new(std::sync::OnceLock::<u128>::new());
     let first = first_audio_ms.clone();
     let on_chunk: crate::speech::tts::runner::OnChunk = Box::new(move |pcm, sample_rate| {
@@ -177,7 +213,17 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
     };
     let spoken = spoken.ok_or(Failed::NothingToRead)?;
     let built_ms = started.elapsed().as_millis();
-    let mut reading = audio::Reading::start(&s.home, audio_opts, Some(on_chunk)).await.map_err(Failed::NotRead)?;
+    // One model and one voice for the whole reply, chosen now that the opening's language is known.
+    let home = s.home.clone();
+    let installed = tokio::task::spawn_blocking(move || install::installed_models(&home)).await.unwrap_or_default();
+    let reads = choice::resolve(&settings, &installed, &spoken.lang).map_err(Failed::Refused)?;
+    let sid = reads.sid;
+    let mut reading = audio::Reading::start(&s.home, reads.model, audio_opts, Some(on_chunk)).await.map_err(Failed::NotRead)?;
+    // Leased from here on; a Remove that ran between the lookup and the lease is caught here.
+    let home = s.home.clone();
+    if !tokio::task::spawn_blocking(move || install::installed_models(&home)).await.unwrap_or_default().contains(&reads.model) {
+        return Err(Failed::NotRead(format!("{} was removed", reads.model.id)));
+    }
     reading.read(&SynthInput { text: &spoken.text, lang: &spoken.lang, sid, speed, steps }).await.map_err(Failed::NotRead)?;
     for piece in later.0.iter_mut() {
         // In the opening's language: one reply is one voice. A piece Haiku says has nothing to read (skip, or a
@@ -185,8 +231,8 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
         // the reply where the listener is: what was heard stays the reply, and nothing after the hole is read (`read`
         // logs why); so does a call that died (`Err`).
         let more = match piece.await {
-            Ok(Some(more)) => more,
-            Ok(None) => continue,
+            Ok(Some(more)) if reads.model.speaks(&more.lang) => more,
+            Ok(_) => continue,
             Err(_) => break,
         };
         if reading.read(&SynthInput { text: &more.text, lang: &spoken.lang, sid, speed, steps }).await.is_err() {
@@ -201,6 +247,7 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
         lang: spoken.lang.clone(),
         sid,
         created_at: now_iso(),
+        model: (reads.model.id != catalog::MODEL_ID).then(|| reads.model.id.to_owned()),
     };
     let (home, sid, keys, stored) = (s.home.clone(), job.session_id.clone(), job.keys.clone(), entry.clone());
     match tokio::task::spawn_blocking(move || index::record(&home, &sid, &keys, &stored)).await {
@@ -253,6 +300,7 @@ mod tests {
             lang: "en".into(),
             sid: 0,
             created_at: "2026-12-12T00:00:00.000Z".into(),
+            model: None,
         };
         index::record(&s.home, &session, &keys[1..], &stored).unwrap();
         // Neither the model nor the speech process may be asked: both fail loudly if they are.
@@ -298,6 +346,7 @@ mod tests {
         let _serial = crate::speech::tts::runner::TEST_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path().join("home"));
+        install::fake_install(&s.home);
         let (log, wav) = (dir.path().join("said.log"), dir.path().join("piece.wav"));
         std::fs::write(&wav, crate::speech::tts::pauses::wav16(&[0.5; 10], 1000)).unwrap();
         // A speech process that notes each request, streams one piece of sound, and fails on "FAILSYNTH".
@@ -372,6 +421,81 @@ mod tests {
         let Outcome::Made(made) = outcome else { panic!("{outcome:?}") };
         assert_eq!(made.entry.duration_sec, 1.0, "the opening the listener heard is the reply");
         assert_eq!(chunks, [vec![7u8, 0, 7, 0]], "no pause for a piece that never sounded");
+    }
+
+    fn chinese_seams() -> Seams {
+        Seams {
+            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true },
+            ask: Some(Arc::new(|_, _| Ok(r#"{"lang":"zh","spoken":"第2版今天发布了。"}"#.into()))),
+        }
+    }
+
+    const REFUSED_LINE: &str = r#"{"error":"No installed voice reads this answer's language (zh)","lang":"zh","reason":"language","status":422}"#;
+
+    async fn lines(stream: &stream::Stream) -> Vec<String> {
+        let mut rx = stream::follow(&stream.id);
+        let mut out = Vec::new();
+        while let Some(e) = rx.recv().await {
+            out.push(e.line());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn listen_on_an_answer_no_installed_voice_reads_ends_its_stream_with_the_reason_and_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        install::fake_install(&s.home);
+        let answer = "Version 2 shipped today.";
+        let job = Job { session_id: uuid::Uuid::new_v4().to_string(), answer: answer.into(), keys: events::keys_of(answer, None, None), source: "ws", anchor: None, requested: true };
+        let (stream, _) = start(&s, job, chinese_seams());
+        assert!(matches!(stream.wait().await, Outcome::Refused { status: 422, reason: "language", .. }));
+        let got: Vec<serde_json::Value> = lines(&stream).await.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(got, vec![serde_json::from_str::<serde_json::Value>(REFUSED_LINE).unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn listen_joining_auto_listens_refused_reading_hears_the_same_reason_and_telegram_and_browsers_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        install::fake_install(&s.home);
+        let mut browsers = s.events.subscribe();
+        let mut bridge = events::subscribe_no_voice();
+        let session = uuid::Uuid::new_v4().to_string();
+        let answer = "Version 2 shipped today.";
+        let keys = events::keys_of(answer, None, None);
+        // Auto-listen reads it first (from a Telegram voice note); Listen pressed meanwhile follows the same stream.
+        let auto = Job { session_id: session.clone(), answer: answer.into(), keys: keys.clone(), source: "telegram", anchor: None, requested: false };
+        let (auto_stream, new) = start(&s, auto, chinese_seams());
+        assert!(new);
+        let listen = Job { session_id: session.clone(), answer: answer.into(), keys: keys.clone(), source: "ws", anchor: None, requested: true };
+        let (joined, new) = start(&s, listen, Seams::default());
+        assert!(!new && joined.id == auto_stream.id, "one stream per answer");
+        let outcome = joined.wait().await;
+        assert!(matches!(&outcome, Outcome::Refused { status: 422, reason: "language", lang, .. } if lang == "zh"), "not the 503 Auto-listen alone used to get: {outcome:?}");
+        let last = lines(&joined).await.pop().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&last).unwrap(), serde_json::from_str::<serde_json::Value>(REFUSED_LINE).unwrap());
+        let mut skipped = None;
+        while let Ok(e) = browsers.try_recv() {
+            let v: serde_json::Value = serde_json::from_str(&e).unwrap();
+            if v["type"] == SKIPPED_EVENT {
+                skipped = Some(v);
+            }
+        }
+        let skipped = skipped.expect("voice-reply:skipped was sent");
+        assert_eq!((skipped["reason"].as_str(), skipped["lang"].as_str(), skipped["sessionId"].as_str()), (Some("language"), Some("zh"), Some(session.as_str())));
+        let note = std::iter::from_fn(|| bridge.try_recv().ok()).find(|n| n.session_id == session).expect("the bridge is told");
+        assert_eq!((note.session_id.as_str(), note.unreadable.as_deref(), note.lang), (session.as_str(), Some("zh"), "en"));
+    }
+
+    #[tokio::test]
+    async fn a_reading_with_nothing_installed_says_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        let answer = "Version 2 shipped today.";
+        let job = Job { session_id: uuid::Uuid::new_v4().to_string(), answer: answer.into(), keys: events::keys_of(answer, None, None), source: "ws", anchor: None, requested: true };
+        let (stream, _) = start(&s, job, chinese_seams());
+        assert!(matches!(stream.wait().await, Outcome::Refused { status: 409, reason: "not_installed", .. }));
     }
 
     #[test]

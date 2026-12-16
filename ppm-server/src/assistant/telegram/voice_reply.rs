@@ -72,6 +72,15 @@ pub(crate) fn deliver(e: &Ready, queue: &SendQueue, backend: &dyn Backend, read_
     chats.len()
 }
 
+/// The note for an answer in `unreadable`, which no installed voice model reads (ppm/177).
+pub(crate) fn unreadable_note(lang: &str, unreadable: &str) -> String {
+    if lang == "vi" {
+        format!("🔇 Trả lời bằng giọng nói đang bật, nhưng không giọng đọc nào đã cài trên máy chạy PPM đọc được ngôn ngữ của câu trả lời ({unreadable}), nên không có tin nhắn thoại.")
+    } else {
+        format!("🔇 Voice replies are on, but no voice installed on the computer running PPM reads this answer's language ({unreadable}), so there is no voice note.")
+    }
+}
+
 pub(crate) fn no_voice_note(lang: &str) -> &'static str {
     if lang == "vi" {
         "🔇 Trả lời bằng giọng nói đang bật, nhưng máy chạy PPM chưa cài giọng đọc nên không có tin nhắn thoại. Cài trong PPM: Settings → Voice Input → PPM voice on this computer."
@@ -81,14 +90,23 @@ pub(crate) fn no_voice_note(lang: &str) -> &'static str {
 }
 
 /// Tells each chat bound to the session, once per chat while the server runs, that its voice note has no voice reply
-/// because the PPM voice is not installed (the browser voice reads aloud only in a PPM tab). The number of chats told.
+/// because the PPM voice is not installed (the browser voice reads aloud only in a PPM tab), or once per chat and
+/// language that no installed voice reads the answer's language. The number of chats told.
 pub(crate) fn deliver_no_voice(e: &NoVoice, queue: &SendQueue, backend: &dyn Backend, told: &std::sync::Mutex<std::collections::HashSet<String>>) -> usize {
     let mut n = 0;
     for chat in backend.chats_for(&e.session_id) {
-        if !told.lock().unwrap_or_else(|p| p.into_inner()).insert(chat.clone()) {
+        let once = match &e.unreadable {
+            None => chat.clone(),
+            Some(l) => format!("{chat}\u{0}{l}"),
+        };
+        if !told.lock().unwrap_or_else(|p| p.into_inner()).insert(once) {
             continue;
         }
-        let (chat_id, text) = (chat.clone(), no_voice_note(e.lang));
+        let text = match &e.unreadable {
+            None => no_voice_note(e.lang).to_owned(),
+            Some(l) => unreadable_note(e.lang, l),
+        };
+        let chat_id = chat.clone();
         queue.enqueue(
             &chat,
             Task {
@@ -96,10 +114,10 @@ pub(crate) fn deliver_no_voice(e: &NoVoice, queue: &SendQueue, backend: &dyn Bac
                 final_: false,
                 label: "voice reply note".into(),
                 run: Arc::new(move |client: Arc<Client>| {
-                    let chat_id = chat_id.clone();
+                    let (chat_id, text) = (chat_id.clone(), text.clone());
                     Box::pin(async move {
                         let opts = SendOptions { reply_markup: None, reply_to: None, silent: true };
-                        match client.send_message(&chat_id, text, &opts).await {
+                        match client.send_message(&chat_id, &text, &opts).await {
                             Err(f) if f.maybe_sent => Outcome::Failed("may already have arrived; not sent again".into()),
                             res => outcome_of(&res.map(|_| ()), 1),
                         }
@@ -158,7 +176,7 @@ mod tests {
 
     fn ready(source: &'static str, telegram_ready: bool, anchor: Option<String>) -> Ready {
         Ready {
-            entry: Entry { path: "/h/uploads/abcd1234-voice-reply.ogg".into(), duration_sec: 2.4, lang: "vi".into(), sid: 0, created_at: "x".into() },
+            entry: Entry { path: "/h/uploads/abcd1234-voice-reply.ogg".into(), duration_sec: 2.4, lang: "vi".into(), sid: 0, created_at: "x".into(), model: None },
             session_id: "vr-s".into(),
             keys: vec![],
             source,
@@ -216,13 +234,30 @@ mod tests {
     async fn with_no_ppm_voice_each_chat_is_told_once_in_the_answers_language() {
         let (fake, queue, backend) = setup();
         let told = std::sync::Mutex::new(std::collections::HashSet::new());
-        let e = NoVoice { session_id: "vr-s".into(), lang: "vi" };
+        let e = NoVoice { session_id: "vr-s".into(), lang: "vi", unreadable: None };
         assert_eq!(deliver_no_voice(&e, &queue, &backend, &told), 1);
         assert_eq!(deliver_no_voice(&e, &queue, &backend, &told), 0);
         queue.when_idle().await;
         let sent = fake.sent("sendMessage");
         assert_eq!(sent.len(), 1);
         assert!(sent[0]["text"].as_str().unwrap().contains("chưa cài giọng đọc"), "{}", sent[0]);
+        assert!(fake.sent("sendVoice").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_no_installed_voice_reads_is_noted_once_per_chat_and_language() {
+        let (fake, queue, backend) = setup();
+        let told = std::sync::Mutex::new(std::collections::HashSet::new());
+        let ja = NoVoice { session_id: "vr-s".into(), lang: "en", unreadable: Some("ja".into()) };
+        assert_eq!(deliver_no_voice(&ja, &queue, &backend, &told), 1);
+        assert_eq!(deliver_no_voice(&ja, &queue, &backend, &told), 0, "once per language");
+        let zh = NoVoice { unreadable: Some("zh".into()), ..ja.clone() };
+        assert_eq!(deliver_no_voice(&zh, &queue, &backend, &told), 1);
+        // The "not installed" note is its own: a chat told about a language is still told about that.
+        assert_eq!(deliver_no_voice(&NoVoice { unreadable: None, ..ja }, &queue, &backend, &told), 1);
+        queue.when_idle().await;
+        let texts: Vec<String> = fake.sent("sendMessage").iter().map(|m| m["text"].as_str().unwrap().to_owned()).collect();
+        assert!(texts[0].contains("(ja)") && texts[1].contains("(zh)") && texts[2].contains("not installed"), "{texts:?}");
         assert!(fake.sent("sendVoice").is_empty());
     }
 }

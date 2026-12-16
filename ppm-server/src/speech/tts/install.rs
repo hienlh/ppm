@@ -1,14 +1,17 @@
-//! Installs the voice reply engine (TS `tts-install.service.ts`): the sherpa-onnx library for this platform, then one
-//! model, each downloaded onto a `.part` file and kept only if its SHA-256 matches
-//! ([`download_verified`](crate::speech::install::download_verified)), unpacked into a staging folder beside its target,
-//! and swapped in whole. Nothing replaces a working install until the new files have read one word aloud.
+//! Installs a voice model (TS `tts-install.service.ts`; several models since ppm/177): every component it still lacks
+//! (the sherpa-onnx library for this platform, the model's own files), each downloaded onto a `.part` file and kept only
+//! if its SHA-256 matches ([`download_verified`](crate::speech::install::download_verified)) and unpacked into a staging
+//! folder beside its target. Nothing replaces a working install until the staged files have read one word aloud; then
+//! the folders, the license agreement and `installed.json` go in as one step that is undone whole on any failure
+//! ([`super::txn`]).
 //!
-//! The model is licensed under OpenRAIL-M, whose use restrictions must bind the person using it (section 4(a)), so an
-//! install without `acceptLicense` is refused before anything downloads, and the agreement is written to
-//! `license-accepted.json`.
-use super::catalog::{self, Asset};
+//! Each model's license is agreed to per model: an install without `acceptLicense` is refused before anything downloads,
+//! and the agreement is written only once the install succeeded. Remove deletes one model (and only the components no
+//! other installed model uses), or everything when asked by name or when Supertonic 3 is all there is.
+use super::catalog::{self, Asset, ModelSpec};
 use super::runner::{self, RunOptions};
 use super::synth::Request;
+use super::txn;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -52,6 +55,7 @@ pub(crate) struct InstallOptions {
     pub model_asset: Option<Asset>,
     pub synth_command: Option<Vec<OsString>>,
     pub which: Option<fn(&str) -> bool>,
+    pub faults: txn::Faults,
 }
 
 fn on_path(program: &str) -> bool {
@@ -80,36 +84,113 @@ pub(crate) fn tar_command(platform: &str, system_root: Option<&str>) -> PathBuf 
     PathBuf::from("tar")
 }
 
-fn read_acceptance(home: &Path) -> Value {
-    std::fs::read_to_string(catalog::license_file(home))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(|v| v["license"].is_string())
-        .unwrap_or(Value::Null)
+/// The agreements kept per model id, each `{ model, license, at }`. A file written before ppm/177 holds one agreement
+/// at its top level: it was Supertonic 3's.
+fn read_acceptances(home: &Path) -> serde_json::Map<String, Value> {
+    let raw = std::fs::read_to_string(catalog::license_file(home)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+    if raw["license"].is_string() {
+        let mut one = serde_json::Map::new();
+        one.insert(catalog::MODEL_ID.into(), raw);
+        return one;
+    }
+    raw.as_object().map(|m| m.iter().filter(|(_, v)| v["license"].is_string()).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
 
+fn acceptance_of(home: &Path, id: &str) -> Value {
+    read_acceptances(home).remove(id).unwrap_or(Value::Null)
+}
+
+/// The model ids `installed.json` lists, or `None` on an install made before it existed.
+fn read_manifest(home: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(catalog::manifest_file(home)).ok()?;
+    let v = serde_json::from_str::<Value>(&text).ok()?;
+    Some(v["models"].as_array()?.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect())
+}
+
+fn components_complete(home: &Path, model: &ModelSpec) -> bool {
+    model.components.iter().all(|c| catalog::component_complete(c, &catalog::component_dir(home, c)))
+}
+
+/// The models that can read now: listed in `installed.json` (or, on an install from before it, simply present) with
+/// every component in place.
+pub(crate) fn installed_models(home: &Path) -> Vec<&'static ModelSpec> {
+    installed_in(home, catalog::MODELS)
+}
+
+fn installed_in(home: &Path, models: &[&'static ModelSpec]) -> Vec<&'static ModelSpec> {
+    let listed = read_manifest(home);
+    models
+        .iter()
+        .copied()
+        .filter(|m| listed.as_ref().is_none_or(|l| l.iter().any(|id| id == m.id)))
+        .filter(|m| components_complete(home, m))
+        .collect()
+}
+
+/// Whether any model can read on this host.
 pub(crate) fn installed(home: &Path) -> bool {
-    catalog::lib_asset_for(crate::speech::catalog::current_platform(), crate::speech::catalog::current_arch()).is_some()
-        && catalog::library_installed(&catalog::lib_dir(home))
-        && catalog::supertonic_installed(&catalog::model_dir(home))
+    catalog::lib_asset_for(crate::speech::catalog::current_platform(), crate::speech::catalog::current_arch()).is_some() && !installed_models(home).is_empty()
 }
 
-/// TS `getTtsStatus`.
-pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str) -> Value {
+/// What installing `model` would still download here.
+fn download_bytes(home: &Path, model: &ModelSpec, platform: &str, arch: &str) -> u64 {
+    model
+        .components
+        .iter()
+        .filter(|c| !catalog::component_complete(c, &catalog::component_dir(home, c)))
+        .filter_map(|c| catalog::component_asset(c, platform, arch).map(|a| a.bytes))
+        .sum()
+}
+
+fn license_view(m: &ModelSpec) -> Value {
+    json!({"id": m.license.id, "name": m.license.name, "url": m.license.url})
+}
+
+/// TS `getTtsStatus`. Its fields describe one model: the one replies read with before any language is known
+/// ([`super::choice::default_reads`]), or the chosen one when none is installed. `models` lists every model and `reads`
+/// says which reads (ppm/177).
+pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str, settings: &Value) -> Value {
     let lib = catalog::lib_asset_for(platform, arch);
-    let lib_in = catalog::library_installed(&catalog::lib_dir(home));
-    let model_in = catalog::supertonic_installed(&catalog::model_dir(home));
-    let download = lib.as_ref().filter(|_| !lib_in).map_or(0, |a| a.bytes) + if model_in { 0 } else { catalog::model_asset().bytes };
+    let installed = installed_models(home);
+    let reads = super::choice::default_reads(settings, &installed);
+    let shown = reads.map_or_else(|| super::choice::chosen_model(settings), |r| r.model);
+    let models: Vec<Value> = catalog::MODELS
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "name": m.name,
+                "langs": m.langs,
+                "voices": m.voices,
+                "defaultVoice": m.default_voice,
+                "sampleRate": m.sample_rate,
+                "license": {"id": m.license.id, "name": m.license.name, "url": m.license.url, "kind": m.license.kind},
+                "installed": lib.is_some() && installed.contains(m),
+                "downloadBytes": download_bytes(home, m, platform, arch),
+            })
+        })
+        .collect();
     json!({
         "supported": lib.is_some(),
-        "installed": lib.is_some() && lib_in && model_in,
-        "modelId": catalog::MODEL_ID,
-        "downloadBytes": download,
-        "license": {"id": catalog::LICENSE_ID, "name": catalog::LICENSE_NAME, "url": catalog::LICENSE_URL},
-        "licenseAccepted": read_acceptance(home),
+        "installed": lib.is_some() && installed.contains(&shown),
+        "modelId": shown.id,
+        "downloadBytes": download_bytes(home, shown, platform, arch),
+        "license": license_view(shown),
+        "licenseAccepted": acceptance_of(home, shown.id),
         "job": slot.lock().unwrap().clone(),
         "missingTool": missing_archive_tool(platform, on_path),
+        "voices": shown.voices,
+        "restrictions": shown.license.restrictions,
+        "models": models,
+        "reads": reads.map(|r| r.view()),
     })
+}
+
+/// At server start: finishes or undoes an install a crash interrupted ([`txn::recover`]).
+pub(crate) fn recover_at_start(home: &Path) {
+    if let Some(done) = txn::recover(&catalog::tts_dir(home), &catalog::txn_file(home)) {
+        plog!(Warn, "tts", "", "an interrupted voice model install was found at start: {done}");
+    }
 }
 
 async fn extract(tar: &Path, archive: &Path, dest: &Path) -> Result<(), String> {
@@ -130,23 +211,6 @@ async fn extract(tar: &Path, archive: &Path, dest: &Path) -> Result<(), String> 
         let stderr: String = String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect();
         return Err(format!("could not unpack {name} (tar exit {}): {stderr}", out.status.code().unwrap_or(-1)));
     }
-    Ok(())
-}
-
-/// Replaces `target` with `staged` whole; the old folder comes back if the rename fails.
-fn swap_in(staged: &Path, target: &Path) -> Result<(), String> {
-    let old = PathBuf::from(format!("{}.old", target.display()));
-    let _ = std::fs::remove_dir_all(&old);
-    if target.exists() {
-        std::fs::rename(target, &old).map_err(|e| e.to_string())?;
-    }
-    if let Err(e) = std::fs::rename(staged, target) {
-        if old.exists() {
-            let _ = std::fs::rename(&old, target);
-        }
-        return Err(e.to_string());
-    }
-    let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
 
@@ -193,115 +257,156 @@ async fn fetch_and_unpack(home: &Path, asset: &Asset, staging: &Path, slot: &Job
     result
 }
 
-async fn run_install(home: &Path, lib: &Asset, model: &Asset, slot: &JobSlot, opts: &InstallOptions, tar: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(catalog::models_dir(home)).map_err(|e| e.to_string())?;
-    let (lib_target, model_target) = (catalog::lib_dir(home), catalog::model_dir(home));
-    let lib_staging = PathBuf::from(format!("{}.new", lib_target.display()));
-    let model_staging = PathBuf::from(format!("{}.new", model_target.display()));
-    let unpack = |p: &Path| PathBuf::from(format!("{}-unpack", p.display()));
+/// A component this install downloads: its id, where it goes, what to fetch and which folder of the archive is kept.
+struct Missing {
+    id: &'static str,
+    target: PathBuf,
+    asset: Asset,
+    keep: Option<&'static str>,
+}
+
+fn staged(target: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.new", target.display()))
+}
+
+fn unpack_dir(target: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.new-unpack", target.display()))
+}
+
+/// The probe that reads one word with `model`, its components taken from `dir_of` (staged or installed).
+fn probe_request(model: &ModelSpec, dir_of: &dyn Fn(&str) -> PathBuf, out: PathBuf) -> Request {
+    let own = model.components.iter().find(|c| **c != catalog::SHERPA_LIB).copied().unwrap_or(catalog::MODEL_ID);
+    Request {
+        lib_dir: dir_of(catalog::SHERPA_LIB),
+        model_dir: dir_of(own),
+        text: "OK.".into(),
+        lang: "en".into(),
+        sid: 0,
+        speed: 1.0,
+        steps: 2,
+        num_threads: 2,
+        out_path: out,
+        stream: false,
+        max_chunk_chars: None,
+    }
+}
+
+/// `installed.json` and the license agreements after `model` is installed with `acceptance`.
+fn metadata_after_install(home: &Path, model: &ModelSpec, acceptance: Value) -> Vec<txn::FileWrite> {
+    let mut models: Vec<String> = installed_models(home).iter().map(|m| m.id.to_owned()).collect();
+    if !models.iter().any(|m| m == model.id) {
+        models.push(model.id.to_owned());
+    }
+    let mut accepted = read_acceptances(home);
+    accepted.insert(model.id.into(), acceptance);
+    vec![
+        txn::FileWrite { path: catalog::license_file(home), bytes: Value::Object(accepted).to_string().into_bytes() },
+        txn::FileWrite { path: catalog::manifest_file(home), bytes: json!({"models": models}).to_string().into_bytes() },
+    ]
+}
+
+async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing], acceptance: Value, slot: &JobSlot, opts: &InstallOptions, tar: &Path) -> Result<(), String> {
     let result = async {
-        let mut lib_dir = lib_target.clone();
-        if !catalog::library_installed(&lib_target) {
-            set_job(slot, |j| j.phase = "library");
-            let root = fetch_and_unpack(home, lib, &unpack(&lib_staging), slot, tar).await?;
-            // The archive's `lib/` holds the libraries; nothing else is kept.
-            let _ = std::fs::remove_dir_all(&lib_staging);
-            std::fs::rename(root.join("lib"), &lib_staging).map_err(|_| "the sherpa-onnx library is missing from the download".to_string())?;
-            if !catalog::library_installed(&lib_staging) {
-                return Err("the sherpa-onnx library is missing from the download".into());
+        for m in missing {
+            set_job(slot, |j| j.phase = if m.id == catalog::SHERPA_LIB { "library" } else { "model" });
+            let (stage, unpack) = (staged(&m.target), unpack_dir(&m.target));
+            if let Some(parent) = m.target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            lib_dir = lib_staging.clone();
-        }
-        let mut model_dir = model_target.clone();
-        if !catalog::supertonic_installed(&model_target) {
-            set_job(slot, |j| j.phase = "model");
-            let root = fetch_and_unpack(home, model, &unpack(&model_staging), slot, tar).await?;
-            let _ = std::fs::remove_dir_all(&model_staging);
-            std::fs::rename(&root, &model_staging).map_err(|e| e.to_string())?;
-            if !catalog::supertonic_installed(&model_staging) {
-                return Err("the model files are missing from the download".into());
+            let root = fetch_and_unpack(home, &m.asset, &unpack, slot, tar).await?;
+            let _ = std::fs::remove_dir_all(&stage);
+            let kept = m.keep.map_or_else(|| root.clone(), |k| root.join(k));
+            let missing_from_download = || if m.id == catalog::SHERPA_LIB { "the sherpa-onnx library is missing from the download".to_string() } else { "the model files are missing from the download".to_string() };
+            std::fs::rename(&kept, &stage).map_err(|_| missing_from_download())?;
+            if !catalog::component_complete(m.id, &stage) {
+                return Err(missing_from_download());
             }
-            model_dir = model_staging.clone();
         }
-        // Read one word before anything is swapped in: a library this host cannot load fails here.
+        // Read one word with the staged components before anything is swapped in: a library this host cannot load, or
+        // a model it cannot read, fails here and changes nothing.
         set_job(slot, |j| j.phase = "verify");
         std::fs::create_dir_all(catalog::tmp_dir(home)).map_err(|e| e.to_string())?;
         let probe = catalog::tmp_dir(home).join(format!("verify-{}.wav", &uuid::Uuid::new_v4().simple().to_string()[..8]));
-        let req = Request {
-            lib_dir: lib_dir.clone(),
-            model_dir: model_dir.clone(),
-            text: "OK.".into(),
-            lang: "en".into(),
-            sid: 0,
-            speed: 1.0,
-            steps: 2,
-            num_threads: 2,
-            out_path: probe.clone(),
-            stream: false,
-            max_chunk_chars: None,
+        let dir_of = |id: &str| match missing.iter().find(|m| m.id == id) {
+            Some(m) => staged(&m.target),
+            None => catalog::component_dir(home, id),
         };
-        let res = runner::run(&req, RunOptions { command: opts.synth_command.clone(), ..Default::default() }).await;
+        let res = runner::run(&probe_request(model, &dir_of, probe.clone()), RunOptions { command: opts.synth_command.clone(), ..Default::default() }).await;
         let _ = std::fs::remove_file(&probe);
         if let Some(e) = res.error() {
             return Err(format!("the downloaded engine does not run on this machine: {e}"));
         }
-        // Library first, then the model. Should the model's swap fail, the new library stays with the model already
-        // there: both come from the same pin (catalog.rs), so the pair still reads, and the next install tries again.
-        if lib_dir == lib_staging {
-            swap_in(&lib_staging, &lib_target)?;
-        }
-        if model_dir == model_staging {
-            swap_in(&model_staging, &model_target)?;
-        }
-        Ok(())
+        let swaps: Vec<txn::Swap> = missing.iter().map(|m| txn::Swap { staged: staged(&m.target), target: m.target.clone() }).collect();
+        let ids: Vec<&'static str> = missing.iter().map(|m| m.id).collect();
+        let writes = metadata_after_install(home, model, acceptance);
+        // A component a reply is reading is never swapped (only missing ones are installed, so this is a guard).
+        super::lease::unless_leased(&ids, || txn::commit(&catalog::tts_dir(home), &catalog::txn_file(home), &swaps, &writes, &opts.faults))
+            .map_err(|c| format!("{c} is being read aloud with; try again in a moment"))?
     }
     .await;
-    for d in [&lib_staging, &unpack(&lib_staging), &model_staging, &unpack(&model_staging)] {
-        let _ = std::fs::remove_dir_all(d);
+    for m in missing {
+        let _ = std::fs::remove_dir_all(staged(&m.target));
+        let _ = std::fs::remove_dir_all(unpack_dir(&m.target));
     }
     result
 }
 
-/// Starts an install in the background and returns at once; the UI polls [`status`]. Refused when the license was not
-/// accepted, when the platform has no library or lacks bzip2, or while a job runs.
+/// Starts installing `model_id` in the background and returns at once; the UI polls [`status`]. Refused when the model
+/// is unknown or its license was not accepted, when the platform has no library or lacks bzip2, or while a job runs.
 pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license: bool, opts: InstallOptions) -> Result<Job, Refused> {
     // Held from the check until the job is in place, so two installs asked for at once cannot both start.
     let mut held = slot.lock().unwrap();
     if held.as_ref().is_some_and(|j| !j.done) {
         return Err(Refused::Other("An install is already running".into()));
     }
-    if model_id != catalog::MODEL_ID {
+    let Some(model) = catalog::model(model_id) else {
         return Err(Refused::Other(format!("unknown voice model: {model_id}")));
-    }
+    };
     if !accept_license {
-        return Err(Refused::License(format!("The voice model's license ({}) has to be accepted before it is downloaded", catalog::LICENSE_NAME)));
+        return Err(Refused::License(format!("The voice model's license ({}) has to be accepted before it is downloaded", model.license.name)));
     }
     let platform = opts.platform.unwrap_or(crate::speech::catalog::current_platform());
     if let Some(missing) = missing_archive_tool(platform, opts.which.unwrap_or(on_path)) {
         return Err(Refused::Other(format!("Installing needs {missing} on this host (for example: sudo apt install {missing})")));
     }
-    let lib = match opts.lib_asset.clone().or_else(|| catalog::lib_asset_for(platform, crate::speech::catalog::current_arch())) {
-        Some(l) => l,
-        None => return Err(Refused::Other(format!("sherpa-onnx publishes no library for {platform}/{}", crate::speech::catalog::current_arch()))),
-    };
-    let model = opts.model_asset.clone().unwrap_or_else(catalog::model_asset);
+    let arch = crate::speech::catalog::current_arch();
+    if opts.lib_asset.is_none() && catalog::lib_asset_for(platform, arch).is_none() {
+        return Err(Refused::Other(format!("sherpa-onnx publishes no library for {platform}/{arch}")));
+    }
+    let mut missing = Vec::new();
+    for &id in model.components {
+        let target = catalog::component_dir(home, id);
+        if catalog::component_complete(id, &target) {
+            continue;
+        }
+        let pinned = catalog::component_asset(id, platform, arch);
+        let asset = match id {
+            catalog::SHERPA_LIB => opts.lib_asset.clone(),
+            catalog::MODEL_ID => opts.model_asset.clone(),
+            _ => None,
+        }
+        .or(pinned);
+        let Some(asset) = asset else { return Err(Refused::Other(format!("nothing to download for {id} on {platform}/{arch}"))) };
+        missing.push(Missing { id, target, asset, keep: catalog::component_keep(id) });
+    }
     std::fs::create_dir_all(catalog::tts_dir(home)).map_err(|e| Refused::Other(e.to_string()))?;
     let at = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    let acceptance = json!({"model": catalog::MODEL_ID, "license": catalog::LICENSE_ID, "at": at});
-    std::fs::write(catalog::license_file(home), acceptance.to_string()).map_err(|e| Refused::Other(e.to_string()))?;
-    let job = Job { model_id: model_id.into(), phase: "library", received_bytes: 0, total_bytes: 0, done: false, error: None };
+    // Written with the install, never before it: a failed install leaves no agreement behind.
+    let acceptance = json!({"model": model.id, "license": model.license.id, "at": at});
+    let job = Job { model_id: model.id.into(), phase: "library", received_bytes: 0, total_bytes: 0, done: false, error: None };
     *held = Some(job.clone());
     drop(held);
-    plog!(Info, "tts", "", "voice reply install started: {} with sherpa-onnx ({})", catalog::MODEL_ID, lib.file);
+    let files: Vec<&str> = missing.iter().map(|m| m.asset.file.as_str()).collect();
+    plog!(Info, "tts", "", "voice reply install started: {} (downloads: {})", model.id, if files.is_empty() { "none".to_owned() } else { files.join(", ") });
     let (home, slot) = (home.to_path_buf(), slot.clone());
     let tar = tar_command(platform, std::env::var("SystemRoot").ok().as_deref());
     tokio::spawn(async move {
         let started = std::time::Instant::now();
-        let result = run_install(&home, &lib, &model, &slot, &opts, &tar).await;
+        let result = run_install(&home, model, &missing, acceptance, &slot, &opts, &tar).await;
         let phase = slot.lock().unwrap().as_ref().map_or("", |j| j.phase);
         match &result {
-            Ok(()) => plog!(Info, "tts", "", "voice reply engine installed ({}) in {:.1} s", catalog::MODEL_ID, started.elapsed().as_secs_f64()),
-            Err(e) => plog!(Error, "tts", "", "voice reply install failed (phase={phase}): {e}"),
+            Ok(()) => plog!(Info, "tts", "", "voice reply engine installed ({}) in {:.1} s", model.id, started.elapsed().as_secs_f64()),
+            Err(e) => plog!(Error, "tts", "", "voice reply install failed ({}, phase={phase}): {e}", model.id),
         }
         set_job(&slot, |j| {
             j.error = result.err();
@@ -311,25 +416,107 @@ pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license:
     Ok(job)
 }
 
-/// Removes everything voice replies downloaded, the license agreement included.
-pub(crate) fn uninstall(home: &Path, slot: &JobSlot) -> Result<(), String> {
+/// What Remove was asked to remove.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Removal {
+    /// `{}`, as clients from before ppm/177 send: everything, but only while Supertonic 3 is all that is installed.
+    Unnamed,
+    /// `{ all: true }`.
+    All,
+    /// `{ model }`.
+    Model(&'static ModelSpec),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum RemoveRefused {
+    /// Something runs or reads: try again later (409).
+    Busy(String),
+    /// `{}` with more than Supertonic 3 installed (409).
+    Ambiguous,
+}
+
+impl RemoveRefused {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            RemoveRefused::Busy(m) => m,
+            RemoveRefused::Ambiguous => "Several voice models are installed; name the one to remove",
+        }
+    }
+}
+
+fn remove_dir(p: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Removes what `what` names: a model with the components only it uses and its license agreement, or everything voice
+/// replies downloaded. A model still being read aloud is never removed.
+pub(crate) fn uninstall(home: &Path, slot: &JobSlot, what: Removal) -> Result<(), RemoveRefused> {
+    uninstall_in(home, slot, what, catalog::MODELS)
+}
+
+fn uninstall_in(home: &Path, slot: &JobSlot, what: Removal, models: &[&'static ModelSpec]) -> Result<(), RemoveRefused> {
     // Both held until the files are gone: no install starts, and no reading loads the library, while they are removed.
     // A reading asked for meanwhile waits for the queue and then finds nothing installed.
     let mut held = slot.lock().unwrap();
     if held.as_ref().is_some_and(|j| !j.done) {
-        return Err("An install is running".into());
+        return Err(RemoveRefused::Busy("An install is running".into()));
     }
     let queue = runner::hold_queue();
     if runner::busy() || queue.is_none() {
-        return Err("A reply is being read aloud; try again in a moment".into());
+        return Err(RemoveRefused::Busy("A reply is being read aloud; try again in a moment".into()));
     }
-    match std::fs::remove_dir_all(catalog::tts_dir(home)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.to_string()),
+    let installed = installed_in(home, models);
+    let model = match what {
+        Removal::Unnamed if installed.iter().any(|m| m.id != catalog::MODEL_ID) => return Err(RemoveRefused::Ambiguous),
+        Removal::Unnamed | Removal::All => None,
+        Removal::Model(m) => Some(m).filter(|m| installed.iter().any(|i| i.id != m.id)),
+    };
+    let busy = |c: &str| RemoveRefused::Busy(format!("A reply is being read aloud with {c}; try again in a moment"));
+    match model {
+        // Everything, or the last model installed: the whole folder, agreements included.
+        None => {
+            let every: Vec<&'static str> = models.iter().flat_map(|m| m.components.iter().copied()).collect();
+            super::lease::unless_leased(&every, || remove_dir(&catalog::tts_dir(home))).map_err(busy)?.map_err(RemoveRefused::Busy)?
+        }
+        Some(model) => {
+            let others: Vec<&ModelSpec> = installed.iter().copied().filter(|m| m.id != model.id).collect();
+            let only_its: Vec<&'static str> = model.components.iter().copied().filter(|c| !others.iter().any(|o| o.components.contains(c))).collect();
+            // Only what this removal deletes must be free: a reply reading another model shares the library.
+            super::lease::unless_leased(&only_its, || -> Result<(), String> {
+                // Off the list first: from here on nothing counts it as installed, whatever the removal leaves.
+                let ids: Vec<&str> = others.iter().map(|m| m.id).collect();
+                txn::write_durable(&catalog::manifest_file(home), json!({"models": ids}).to_string().as_bytes()).map_err(|e| e.to_string())?;
+                let mut accepted = read_acceptances(home);
+                accepted.remove(model.id);
+                txn::write_durable(&catalog::license_file(home), Value::Object(accepted).to_string().as_bytes()).map_err(|e| e.to_string())?;
+                for c in &only_its {
+                    remove_dir(&catalog::component_dir(home, c))?;
+                }
+                Ok(())
+            })
+            .map_err(busy)?
+            .map_err(RemoveRefused::Busy)?
+        }
     }
     *held = None;
     Ok(())
+}
+
+/// For tests elsewhere: Supertonic 3 "installed" as files only (no library that loads), as an install made before
+/// ppm/177 left it.
+#[cfg(test)]
+pub(crate) fn fake_install(home: &Path) {
+    let lib_name = catalog::library_name(crate::speech::catalog::current_platform());
+    std::fs::create_dir_all(catalog::lib_dir(home)).unwrap();
+    std::fs::write(catalog::lib_dir(home).join(lib_name), b"x").unwrap();
+    std::fs::create_dir_all(catalog::model_dir(home)).unwrap();
+    for f in catalog::SUPERTONIC_FILES {
+        std::fs::write(catalog::model_dir(home).join(f), b"x").unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -430,21 +617,32 @@ mod tests {
         assert!(!catalog::tts_dir(&home).join("bin").exists() && !catalog::lib_dir(&home).join("bin").exists(), "only lib/ is kept");
         assert!(catalog::supertonic_installed(&catalog::model_dir(&home)));
         let names: Vec<String> = std::fs::read_dir(catalog::tts_dir(&home)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert!(names.iter().all(|n| ["lib", "models", "tmp", "license-accepted.json"].contains(&n.as_str())), "{names:?}");
+        assert!(names.iter().all(|n| ["lib", "models", "tmp", "license-accepted.json", "installed.json"].contains(&n.as_str())), "{names:?}");
         assert!(std::fs::read_dir(catalog::tmp_dir(&home)).unwrap().next().is_none(), "no archive or probe is left");
         let accepted: Value = serde_json::from_str(&std::fs::read_to_string(catalog::license_file(&home)).unwrap()).unwrap();
-        assert_eq!((accepted["model"].as_str(), accepted["license"].as_str()), (Some("supertonic-3"), Some("openrail-m-2022-08-18")));
-        let st = status(&home, &slot, "linux", "x64");
+        let ours = &accepted["supertonic-3"];
+        assert_eq!((ours["model"].as_str(), ours["license"].as_str()), (Some("supertonic-3"), Some("openrail-m-2022-08-18")));
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(catalog::manifest_file(&home)).unwrap()).unwrap();
+        assert_eq!(manifest, json!({"models": ["supertonic-3"]}));
+        assert!(!catalog::txn_file(&home).exists(), "the journal is gone once the install is in");
+        let st = status(&home, &slot, "linux", "x64", &json!({}));
         assert_eq!((st["installed"].clone(), st["downloadBytes"].clone()), (json!(true), json!(0)));
+        assert_eq!(st["licenseAccepted"]["license"], "openrail-m-2022-08-18", "the status shows the agreement in its old shape");
+        assert_eq!(st["reads"], json!({"model": "supertonic-3", "sid": 0}));
 
         // A reading holding the queue keeps the files: nothing is deleted under a library being loaded.
         let reading = runner::hold_queue().unwrap();
-        assert_eq!(uninstall(&home, &slot).unwrap_err(), "A reply is being read aloud; try again in a moment");
+        assert_eq!(uninstall(&home, &slot, Removal::Unnamed).unwrap_err().message(), "A reply is being read aloud; try again in a moment");
         assert!(catalog::library_installed(&catalog::lib_dir(&home)));
         drop(reading);
-        uninstall(&home, &slot).unwrap();
+        // A reply between two of its pieces holds no process, but its lease keeps the model.
+        let lease = super::super::lease::take(catalog::SUPERTONIC.components);
+        assert_eq!(uninstall(&home, &slot, Removal::Unnamed).unwrap_err().message(), "A reply is being read aloud with sherpa-lib; try again in a moment");
+        drop(lease);
+        // `{}` from an older client, with Supertonic all there is: everything goes, as before.
+        uninstall(&home, &slot, Removal::Unnamed).unwrap();
         assert!(!catalog::tts_dir(&home).exists());
-        assert_eq!(status(&home, &slot, "linux", "x64")["job"], Value::Null);
+        assert_eq!(status(&home, &slot, "linux", "x64", &json!({}))["job"], Value::Null);
     }
 
     #[tokio::test]
@@ -467,7 +665,9 @@ mod tests {
         assert!(!catalog::lib_dir(&home).exists() && !catalog::model_dir(&home).exists());
         let left: Vec<String> = std::fs::read_dir(catalog::models_dir(&home)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(left.is_empty(), "no staging folder is left: {left:?}");
-        assert_eq!(status(&home, &slot, "linux", "x64")["installed"], false);
+        assert!(!catalog::license_file(&home).exists(), "a failed install leaves no agreement");
+        assert!(!catalog::manifest_file(&home).exists());
+        assert_eq!(status(&home, &slot, "linux", "x64", &json!({}))["installed"], false);
     }
 
     #[tokio::test]
@@ -511,13 +711,151 @@ mod tests {
     async fn status_names_what_a_fresh_install_downloads_and_an_install_refuses_a_second_one() {
         let dir = tempfile::tempdir().unwrap();
         let slot = JobSlot::default();
-        let st = status(dir.path(), &slot, "linux", "x64");
+        let st = status(dir.path(), &slot, "linux", "x64", &json!({}));
         assert_eq!(st["supported"], true);
         assert_eq!(st["downloadBytes"], 10_072_252 + 128_774_318u64);
         assert_eq!(st["licenseAccepted"], Value::Null);
-        assert_eq!(status(dir.path(), &slot, "freebsd", "x64")["supported"], false);
+        assert_eq!((st["modelId"].as_str(), st["reads"].clone()), (Some("supertonic-3"), Value::Null));
+        assert_eq!(st["models"][0]["id"], "supertonic-3");
+        assert_eq!(st["models"][0]["license"]["kind"], "openRail");
+        assert_eq!(st["voices"], json!(catalog::VOICES));
+        assert_eq!(st["restrictions"], json!(catalog::RESTRICTIONS));
+        assert_eq!(status(dir.path(), &slot, "freebsd", "x64", &json!({}))["supported"], false);
         *slot.lock().unwrap() = Some(Job { model_id: "supertonic-3".into(), phase: "model", received_bytes: 1, total_bytes: 2, done: false, error: None });
         assert_eq!(start(dir.path(), &slot, catalog::MODEL_ID, true, InstallOptions::default()).unwrap_err().message(), "An install is already running");
-        assert_eq!(uninstall(dir.path(), &slot).unwrap_err(), "An install is running");
+        assert_eq!(uninstall(dir.path(), &slot, Removal::All).unwrap_err().message(), "An install is running");
+        assert_eq!(start(dir.path(), &JobSlot::default(), "nope", true, InstallOptions::default()).unwrap_err().message(), "unknown voice model: nope");
+    }
+
+    fn opts_with(lib: Asset, model: Asset, dir: &Path, faults: txn::Faults) -> InstallOptions {
+        InstallOptions {
+            lib_asset: Some(lib),
+            model_asset: Some(model),
+            synth_command: Some(synth(dir, r#"{"ok":true,"durationSec":0.4,"sampleRate":44100,"loadMs":1,"synthMs":1}"#)),
+            which: Some(|_| true),
+            faults,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_metadata_write_installs_nothing_and_records_no_agreement() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (lib, model) = setup(dir.path()).await;
+        let slot = JobSlot::default();
+        start(&home, &slot, catalog::MODEL_ID, true, opts_with(lib, model, dir.path(), txn::Faults { fail: Some("write:1".into()), ..Default::default() })).unwrap();
+        let job = finished(&slot).await;
+        assert!(job.error.unwrap().contains("write:1"));
+        assert!(!catalog::lib_dir(&home).exists() && !catalog::model_dir(&home).exists(), "both new folders are taken out again");
+        assert!(!catalog::license_file(&home).exists() && !catalog::manifest_file(&home).exists() && !catalog::txn_file(&home).exists());
+        assert!(installed_models(&home).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_install_cut_after_its_last_rename_is_undone_at_the_next_start() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (lib, model) = setup(dir.path()).await;
+        let slot = JobSlot::default();
+        start(&home, &slot, catalog::MODEL_ID, true, opts_with(lib, model, dir.path(), txn::Faults { crash: Some("after-renames".into()), ..Default::default() })).unwrap();
+        finished(&slot).await;
+        assert!(catalog::model_dir(&home).exists(), "the process 'died' with the new folders in place");
+        recover_at_start(&home);
+        assert!(!catalog::lib_dir(&home).exists() && !catalog::model_dir(&home).exists());
+        assert!(!catalog::txn_file(&home).exists() && !catalog::license_file(&home).exists());
+    }
+
+    #[test]
+    fn an_install_from_before_ppm177_reads_as_supertonic_with_its_agreement() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let lib_name = catalog::library_name(crate::speech::catalog::current_platform());
+        std::fs::create_dir_all(catalog::lib_dir(home)).unwrap();
+        std::fs::write(catalog::lib_dir(home).join(lib_name), b"x").unwrap();
+        std::fs::create_dir_all(catalog::model_dir(home)).unwrap();
+        for f in catalog::SUPERTONIC_FILES {
+            std::fs::write(catalog::model_dir(home).join(f), b"x").unwrap();
+        }
+        std::fs::write(catalog::license_file(home), r#"{"model":"supertonic-3","license":"openrail-m-2022-08-18","at":"2026-12-01T00:00:00.000Z"}"#).unwrap();
+        assert_eq!(installed_models(home), vec![&catalog::SUPERTONIC]);
+        let st = status(home, &JobSlot::default(), "linux", "x64", &json!({"sid": 4}));
+        assert_eq!(st["installed"], true);
+        assert_eq!(st["licenseAccepted"]["at"], "2026-12-01T00:00:00.000Z");
+        assert_eq!(st["reads"], json!({"model": "supertonic-3", "sid": 4}));
+        // Once `installed.json` exists, a model it does not list is not installed, whatever files are there.
+        std::fs::write(catalog::manifest_file(home), r#"{"models":[]}"#).unwrap();
+        assert!(installed_models(home).is_empty());
+    }
+
+    static SHARED_A: ModelSpec = test_model("test-model-a", &[catalog::SHERPA_LIB, "test-shared", "test-own-a"]);
+    static SHARED_B: ModelSpec = test_model("test-model-b", &[catalog::SHERPA_LIB, "test-shared", "test-own-b"]);
+
+    const fn test_model(id: &'static str, components: &'static [&'static str]) -> ModelSpec {
+        ModelSpec { id, components, ..super::super::choice::tests::VI_EN_FIELDS }
+    }
+
+    /// A home with the library, Supertonic, and the two made-up models above installed.
+    fn home_with_three(dir: &Path) -> PathBuf {
+        let home = dir.join("home");
+        let lib_name = catalog::library_name(crate::speech::catalog::current_platform());
+        std::fs::create_dir_all(catalog::lib_dir(&home)).unwrap();
+        std::fs::write(catalog::lib_dir(&home).join(lib_name), b"x").unwrap();
+        std::fs::create_dir_all(catalog::model_dir(&home)).unwrap();
+        for f in catalog::SUPERTONIC_FILES {
+            std::fs::write(catalog::model_dir(&home).join(f), b"x").unwrap();
+        }
+        for c in ["test-shared", "test-own-a", "test-own-b"] {
+            std::fs::create_dir_all(catalog::component_dir(&home, c)).unwrap();
+            std::fs::write(catalog::component_dir(&home, c).join("ok"), b"").unwrap();
+        }
+        std::fs::write(catalog::manifest_file(&home), r#"{"models":["supertonic-3","test-model-a","test-model-b"]}"#).unwrap();
+        std::fs::write(catalog::license_file(&home), r#"{"supertonic-3":{"model":"supertonic-3","license":"x","at":"t"},"test-model-a":{"model":"test-model-a","license":"y","at":"t"}}"#).unwrap();
+        home
+    }
+
+    #[tokio::test]
+    async fn removing_one_model_keeps_what_another_model_still_uses_and_an_unnamed_remove_is_refused() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_three(dir.path());
+        let models: &[&'static ModelSpec] = &[&catalog::SUPERTONIC, &SHARED_A, &SHARED_B];
+        let slot = JobSlot::default();
+        assert_eq!(installed_in(&home, models).len(), 3);
+        // `{}` from an older client cannot mean "everything" any more: nothing is removed.
+        assert_eq!(uninstall_in(&home, &slot, Removal::Unnamed, models), Err(RemoveRefused::Ambiguous));
+        assert_eq!(installed_in(&home, models).len(), 3);
+        // A reply reading model A between two pieces keeps A's own component.
+        let reading = super::super::lease::take(SHARED_A.components);
+        assert!(matches!(uninstall_in(&home, &slot, Removal::Model(&SHARED_A), models), Err(RemoveRefused::Busy(_))));
+        // B can go meanwhile: what only B uses is free, the shared parts stay.
+        uninstall_in(&home, &slot, Removal::Model(&SHARED_B), models).unwrap();
+        drop(reading);
+        assert!(!catalog::component_dir(&home, "test-own-b").exists());
+        assert!(catalog::component_dir(&home, "test-shared").join("ok").exists() && catalog::lib_dir(&home).exists());
+        assert_eq!(installed_in(&home, models), vec![&catalog::SUPERTONIC, &SHARED_A]);
+        uninstall_in(&home, &slot, Removal::Model(&SHARED_A), models).unwrap();
+        assert!(!catalog::component_dir(&home, "test-shared").exists() && !catalog::component_dir(&home, "test-own-a").exists());
+        let accepted = read_acceptances(&home);
+        assert!(accepted.contains_key("supertonic-3") && !accepted.contains_key("test-model-a"), "{accepted:?}");
+        // Supertonic is all that is left, so `{}` removes everything again.
+        uninstall_in(&home, &slot, Removal::Unnamed, models).unwrap();
+        assert!(!catalog::tts_dir(&home).exists());
+    }
+
+    #[tokio::test]
+    async fn remove_all_takes_everything_and_removing_the_last_model_removes_the_folder() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let models: &[&'static ModelSpec] = &[&catalog::SUPERTONIC, &SHARED_A, &SHARED_B];
+        let home = home_with_three(dir.path());
+        uninstall_in(&home, &JobSlot::default(), Removal::All, models).unwrap();
+        assert!(!catalog::tts_dir(&home).exists());
+        let home = home_with_three(&dir.path().join("again"));
+        std::fs::write(catalog::manifest_file(&home), r#"{"models":["test-model-a"]}"#).unwrap();
+        uninstall_in(&home, &JobSlot::default(), Removal::Model(&SHARED_A), models).unwrap();
+        assert!(!catalog::tts_dir(&home).exists(), "the last model takes the library and agreements with it");
     }
 }
