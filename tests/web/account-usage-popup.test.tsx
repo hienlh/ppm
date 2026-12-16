@@ -231,6 +231,36 @@ describe("a reading from before a reset (ppm/184)", () => {
     expect(refreshed).toBe(1);
   });
 
+  it("waits for every reset in turn, each asked for once, though the answer never changes", async () => {
+    serve(() => answer());
+    let refreshed = 0;
+    // The 5-hour reset is already behind; the weekly one comes 1.3 s from now. The rows never change, as when the server
+    // keeps answering the old reading.
+    const rows = view_.limitRows({
+      session: bucket(0.8, "2026-12-15T19:30:00Z"),
+      weekly: bucket(0.16, new Date(Date.now() + 1300).toISOString()),
+    });
+    view = await mount(<AccountUsagePanel account="a" plan={null} rows={rows} manage={null} onRefresh={() => { refreshed++; }} onClose={() => {}} />);
+    expect(refreshed).toBe(1);
+    await view.rerender(<AccountUsagePanel account="a" plan={null} rows={rows.map((r) => ({ ...r }))} manage={null} onRefresh={() => { refreshed++; }} onClose={() => {}} />);
+    expect(refreshed).toBe(1);
+    await act(async () => { await new Promise((r) => setTimeout(r, 2500)); });
+    expect(refreshed).toBe(2);
+    await act(async () => { await new Promise((r) => setTimeout(r, 1500)); });
+    expect(refreshed).toBe(2);
+  });
+
+  it("stops waiting when the panel closes", async () => {
+    serve(() => answer());
+    let refreshed = 0;
+    const soon = view_.limitRows({ session: bucket(0.8, new Date(Date.now() + 40).toISOString()) });
+    view = await mount(<AccountUsagePanel account="a" plan={null} rows={soon} manage={null} onRefresh={() => { refreshed++; }} onClose={() => {}} />);
+    await view.unmount();
+    view = null;
+    await act(async () => { await new Promise((r) => setTimeout(r, 1300)); });
+    expect(refreshed).toBe(0);
+  });
+
   it("shows what each contributing row counted under its title", async () => {
     serve(() => answer());
     view = await mount(<AccountUsagePanel account="a" plan={null} rows={[]} manage={null} contributing={{ accountId: "x" }} onClose={() => {}} />);
