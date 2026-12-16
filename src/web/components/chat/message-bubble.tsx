@@ -29,7 +29,22 @@ export function assistantMessageText(msg: ChatMessage): string {
     : msg.content;
 }
 
-export const MessageBubble = memo(function MessageBubble({ message, isStreaming, voiceAnswer, isLastAssistantInTurn, turnCopyText, turnChanges, turn, onJumpToEdit, projectName, onFork, onEdit, isEditing, onDismiss, prevMsgId, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled, bashPartialOutput, onReply, replyTarget, onJumpToReply, replyAvailable, listenVoicePath }: {
+/** Turn identity for bookmarking from an assistant message: prefer the opening prompt (which
+ *  carries `clientId` on live turns), falling back to the assistant message's own fields. */
+function turnBookmarkMessage(
+  owner: ChatMessage | undefined,
+  assistant: ChatMessage,
+): Pick<ChatMessage, "turnId" | "turnN" | "clientId" | "sdkUuid"> {
+  if (!owner) return assistant;
+  return {
+    turnId: owner.turnId ?? assistant.turnId,
+    turnN: owner.turnN ?? assistant.turnN,
+    clientId: owner.clientId,
+    sdkUuid: owner.sdkUuid ?? assistant.sdkUuid,
+  };
+}
+
+export const MessageBubble = memo(function MessageBubble({ message, isStreaming, voiceAnswer, isLastAssistantInTurn, turnCopyText, turnChanges, turn, showTurnBookmark, turnBookmarkOwner, turnBookmarkText, onJumpToEdit, projectName, onFork, onEdit, isEditing, onDismiss, prevMsgId, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled, bashPartialOutput, onReply, replyTarget, onJumpToReply, replyAvailable, listenVoicePath }: {
   onReply?: (message: ChatMessage) => void;
   /** Assistant only: the recording of the voice message this answer replies to, for Listen. */
   listenVoicePath?: string;
@@ -45,6 +60,12 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
   turnChanges?: TurnFileChange[];
   /** The turn this message closes: what the change tray's "Revert turn" puts back. */
   turn?: SessionTurn;
+  /** Assistant only: true on the last assistant message of a turn that can be bookmarked. */
+  showTurnBookmark?: boolean;
+  /** Assistant only: the user prompt that opened this turn, when loaded in the list. */
+  turnBookmarkOwner?: ChatMessage;
+  /** Opening prompt text for the turn's bookmark label (assistant button, and steered user messages). */
+  turnBookmarkText?: string;
   onJumpToEdit?: (editRef: string) => void;
   onFork?: (content: string, messageId: string | undefined) => void;
   onEdit?: (content: string, messageId: string | undefined, ownMsgId?: string) => void;
@@ -70,6 +91,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
         messageId={message.id}
         prompt={prompt}
         turn={prompt ? message : undefined}
+        bookmarkText={turnBookmarkText}
         timestamp={message.timestamp}
         projectName={projectName}
         onReply={onReply && createReplyReference(message, sessionId ?? "", providerId ?? "") ? () => onReply(message) : undefined}
@@ -142,6 +164,13 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
           listen={sessionId ? {
             sessionId, projectName, text: turnCopyText ?? assistantMessageText(message),
             ...(message.turnId ? { turnId: message.turnId } : {}), ...(listenVoicePath ? { voicePath: listenVoicePath } : {}),
+          } : undefined}
+          bookmark={showTurnBookmark && turnBookmarkText && projectName && sessionId && (providerId === "claude" || providerId === "codex") ? {
+            message: turnBookmarkMessage(turnBookmarkOwner, message),
+            text: turnBookmarkText,
+            projectName,
+            sessionId,
+            providerId,
           } : undefined}
         />
       )}
