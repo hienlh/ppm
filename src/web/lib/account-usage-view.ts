@@ -59,12 +59,6 @@ export function resetLine(resetsAt: string | null, now = Date.now()): string | n
   return `Resets ${when}${countdown ? ` · ${countdown}` : ""}`;
 }
 
-/** Below 70% the bar is the accent colour, from 70% orange, and full only at 100%. */
-export function limitTone(pct: number): "normal" | "high" | "full" {
-  if (pct >= 100) return "full";
-  return pct >= 70 ? "high" : "normal";
-}
-
 const CLAUDE_ORG_PLANS: Record<string, string> = {
   claude_team: "Claude Team",
   claude_enterprise: "Claude Enterprise",

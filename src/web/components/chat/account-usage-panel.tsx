@@ -1,21 +1,23 @@
 /**
  * "Account and usage" (ppm/180), what the usage banner's View usage and the ··· menu's usage block open, after Claude
  * Code's own popover: the account and its plan, one row per limit (share used, when it resets and how far away that is, a
- * bar that turns orange when high), the provider's usage page, and for Claude what has been using the limits up on this
- * machine. A popover on a desktop, a bottom sheet below `md` (the footer's `FooterPopover`).
+ * bar coloured as the footer's ring is), the provider's usage page, and for Claude what has been using the limits up on
+ * this machine. A dialog of its own centred on the window on a desktop (Esc, ×, or a press outside closes it), a
+ * bottom sheet below `md`; the body scrolls when the window is too short for it.
  */
 import { useEffect, useState } from "react";
 import { ExternalLink, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
-import { limitTone, resetLine, type LimitRow } from "@/lib/account-usage-view";
+import { useIsMobile } from "@/hooks/use-is-mobile";
+import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { resetLine, type LimitRow } from "@/lib/account-usage-view";
 import {
   causeRows, fetchUsageContributing, mcpRows, rangeNote,
   type ContributingRange, type UsageContributing,
 } from "@/lib/usage-contributing";
 import { FooterPopoverHeader } from "./footer-popover";
-
-const BAR = { normal: "bg-primary", high: "bg-warning", full: "bg-error" } as const;
-const PCT = { normal: "text-text-2", high: "text-warning", full: "text-error" } as const;
+import { UsageTrack, usagePctClass } from "./usage-meters";
 
 export interface AccountUsagePanelProps {
   /** The account's email, or its name when PPM has no email for it. */
@@ -29,11 +31,41 @@ export interface AccountUsagePanelProps {
   onClose: () => void;
 }
 
+const TITLE = "Account and usage";
+
+/** The panel in its own dialog: centred on the window on a desktop, a bottom sheet on a phone. */
+export function AccountUsageDialog({ open, ...panel }: AccountUsagePanelProps & { open: boolean }) {
+  const isMobile = useIsMobile();
+  if (isMobile) {
+    return (
+      <BottomSheet open={open} onClose={panel.onClose} className="flex max-h-[85%] flex-col">
+        <div role="dialog" aria-label={TITLE} className="flex min-h-0 flex-1 flex-col text-sm" data-account-usage-dialog="">
+          <AccountUsagePanel {...panel} />
+        </div>
+      </BottomSheet>
+    );
+  }
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next) panel.onClose(); }}>
+      <DialogContent
+        showCloseButton={false}
+        aria-describedby={undefined}
+        data-account-usage-dialog=""
+        // The footer popovers' surface, at a dialog's width; capped to the window so the body scrolls instead.
+        className="popover-solid flex max-h-[min(85vh,720px)] flex-col gap-0 overflow-hidden rounded-xl border-border p-0 text-xs text-text shadow-[var(--shadow-float)] sm:max-w-[480px]"
+      >
+        <DialogTitle className="sr-only">{TITLE}</DialogTitle>
+        <AccountUsagePanel {...panel} />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function AccountUsagePanel({ account, plan, rows, manage, contributing, onClose }: AccountUsagePanelProps) {
   return (
     <>
       <FooterPopoverHeader>
-        <b className="flex-1 text-[13px] font-semibold max-md:text-sm">Account and usage</b>
+        <b aria-hidden="true" className="flex-1 text-[13px] font-semibold max-md:text-sm">{TITLE}</b>
         <button
           type="button"
           onClick={onClose}
@@ -43,8 +75,8 @@ export function AccountUsagePanel({ account, plan, rows, manage, contributing, o
           <X className="size-3.5" />
         </button>
       </FooterPopoverHeader>
-      <div className="min-h-0 overflow-y-auto px-3 py-2.5 max-md:flex-1 max-md:px-4" data-account-usage="">
-        <div className="pb-2.5">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3 max-md:py-2.5" data-account-usage="">
+        <div className="pb-2">
           <div className="truncate text-[13px] font-medium text-text-primary max-md:text-sm" data-account-usage-account="">
             {account ?? "Default account"}
           </div>
@@ -71,23 +103,17 @@ export function AccountUsagePanel({ account, plan, rows, manage, contributing, o
   );
 }
 
+/** The footer ring's colours and thresholds (`usageTone`), so a figure reads the same in both places. */
 function LimitRowView({ row }: { row: LimitRow }) {
-  const tone = limitTone(row.pct);
   const reset = resetLine(row.resetsAt);
   return (
-    <div className="py-2" data-limit-row={row.key}>
+    <div className="py-1.5" data-limit-row={row.key}>
       <div className="flex items-baseline justify-between gap-2">
         <span className="font-medium text-text-primary">{row.title}</span>
-        <span className={cn("font-semibold tabular-nums", PCT[tone])}>{row.pct}%</span>
+        <span data-limit-pct="" className={cn("font-semibold tabular-nums", usagePctClass(row.pct))}>{row.pct}%</span>
       </div>
       {reset && <div className="mt-0.5 text-[11px] text-text-3" data-limit-reset="">{reset}</div>}
-      <span className="mt-1.5 block h-1.5 overflow-hidden rounded-full bg-surface-hover">
-        <i
-          data-limit-bar={tone}
-          className={cn("block h-full rounded-full transition-[width] duration-300 ease-out motion-reduce:transition-none", BAR[tone])}
-          style={{ width: `${Math.min(100, Math.max(0, row.pct))}%` }}
-        />
-      </span>
+      <UsageTrack pct={row.pct} className="mt-1.5 h-1.5" />
     </div>
   );
 }
