@@ -50,9 +50,12 @@ import { FOOTER_CLUSTER, FOOTER_GHOST } from "./footer-chip";
 import { UsageWindow } from "./usage-meters";
 import { AntigravityUsagePanel } from "./antigravity-usage-panel";
 import { isAssistantProject } from "../../../shared/assistant-project";
+import { AccountUsagePanel } from "./account-usage-panel";
+import { claudePlanLine, limitRows, manageUsageLink, type AccountBuckets } from "@/lib/account-usage-view";
+import type { LimitBucket } from "../../../types/chat";
 import { ContextMeterFace, ContextMeterPanel } from "./context-meter";
 
-type Panel = "history" | "more" | "config" | "team" | "usage" | "context" | null;
+type Panel = "history" | "more" | "config" | "team" | "usage" | "account" | "context" | null;
 
 interface TeamActivityState {
   hasTeams: boolean;
@@ -81,7 +84,7 @@ export interface ChatFooterToolsProps {
   pickedAccountId?: string | null;
   /** Route this chat onto another account. */
   onSelectAccount?: (accountId: string, label: string | null) => Promise<string | null>;
-  /** Bumped by the usage-limit banner's View usage: opens the usage menu as the ring does. */
+  /** Bumped by the usage-limit banner's View usage: opens Account and usage (Antigravity: its usage panel). */
   openUsageSignal?: number;
   /** ··· → Find in chat: opens the transcript's find bar. */
   onFind?: () => void;
@@ -145,14 +148,11 @@ export function ChatFooterTools({
   const isAntigravity = providerId === "antigravity";
   const hasAccounts = isClaude || isCodex;
   const providerName = isCodex ? "Codex" : "Claude";
-  const switcher = useSwitchAccounts(isCodex ? "codex" : "claude", hasAccounts && panel === "more");
+  const switcher = useSwitchAccounts(isCodex ? "codex" : "claude", hasAccounts && (panel === "more" || panel === "account"));
 
   useEffect(() => {
     if (!openUsageSignal) return;
-    setMoreFrom("ring");
-    setMoreView("main");
-    setReturned(false);
-    setPanel(isAntigravity ? "usage" : "more");
+    setPanel(isAntigravity ? "usage" : "account");
   }, [openUsageSignal, isAntigravity]);
 
   const toggle = (next: Exclude<Panel, null>) => {
@@ -203,6 +203,21 @@ export function ChatFooterTools({
     const reset = formatResetCountdown(resetsAt);
     return `${label} ${pct}%${reset ? ` (resets ${reset})` : ""}`;
   };
+  // Account and usage: this chat's account, every limit it has, and (Claude) what has been using them up.
+  const claudeInfo = isClaude && currentId ? switcher.claudeInfo.get(currentId) : undefined;
+  const claudeEntry = isClaude && currentId ? switcher.claudeUsage.get(currentId) : undefined;
+  const asBucket = (pct: number | null, resetsAt: string | null, windowHours: number): LimitBucket | undefined =>
+    pct == null ? undefined : { utilization: pct / 100, resetsAt: resetsAt ?? "", resetsInMinutes: null, resetsInHours: null, windowHours };
+  const buckets: AccountBuckets = usageMatches
+    ? {
+      session: usageInfo.session ?? claudeEntry?.usage.session, weekly: usageInfo.weekly ?? claudeEntry?.usage.weekly,
+      weeklyScoped: usageInfo.weeklyScoped ?? claudeEntry?.usage.weeklyScoped, fiveHour: usageInfo.fiveHour, sevenDay: usageInfo.sevenDay,
+    }
+    : claudeEntry?.usage ?? { session: asBucket(listed?.fiveHourPct ?? null, listed?.fiveHourResetsAt ?? null, 5), weekly: asBucket(listed?.weekPct ?? null, listed?.weekResetsAt ?? null, 168) };
+  const accountName = claudeInfo?.email ?? claudeInfo?.profileData?.account?.email ?? accountLabel;
+  const planLine = isClaude
+    ? claudePlanLine(claudeInfo?.profileData) ?? (plan ? "Claude " + plan : null)
+    : plan ? "ChatGPT " + plan : null;
   const ringTitle = [
     accountLabel,
     agyRing?.group,
@@ -306,6 +321,7 @@ export function ChatFooterTools({
           <div className={cn("flex min-h-0 flex-col", returned && "footer-from-left")} data-more-main="">
             <ChatMoreMenu
               who={hasAccounts ? who : undefined}
+              onViewUsage={hasAccounts ? () => setPanel("account") : undefined}
               fiveHourPct={fiveHourPct}
               weekPct={weekPct}
               fiveHourResetsAt={fiveHourResetsAt}
@@ -352,6 +368,19 @@ export function ChatFooterTools({
             onReload={onRefreshUsage}
             onSelectAccount={onSelectAccount}
             selectedAccountId={currentId}
+          />
+        )}
+      </FooterPopover>
+
+      <FooterPopover open={panel === "account" && hasAccounts} onClose={close} align="right" label="Account and usage" anchorRef={clusterRef} className="w-[min(100%,380px)]">
+        {hasAccounts && (
+          <AccountUsagePanel
+            account={accountName}
+            plan={planLine}
+            rows={limitRows(buckets)}
+            manage={manageUsageLink(providerId)}
+            contributing={isClaude ? { accountId: currentId } : null}
+            onClose={close}
           />
         )}
       </FooterPopover>

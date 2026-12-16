@@ -38,6 +38,7 @@ pub mod theme_import;
 pub mod turns;
 mod turns_codex;
 pub mod turn_usage;
+pub mod usage_contributing;
 
 pub fn routes() -> axum::Router<crate::Server> {
     axum::Router::new()
@@ -53,6 +54,7 @@ pub fn routes() -> axum::Router<crate::Server> {
         .merge(file_changes::routes())
         .merge(approvals::routes())
         .merge(turn_usage::routes())
+        .merge(usage_contributing::routes())
         .merge(appearance::routes())
         .merge(settings_access::routes())
         .merge(settings_ai::routes())
