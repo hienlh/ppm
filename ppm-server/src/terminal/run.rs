@@ -485,6 +485,8 @@ pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Comma
     unsafe {
         cmd.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
     }
+    // A console program the server starts for a chat's Run: no console window on Windows.
+    crate::hidden_spawn::hide(cmd.as_std_mut());
     let child = cmd.spawn();
     drop(cmd);
     let mut child = match child {

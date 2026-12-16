@@ -957,6 +957,8 @@ pub async fn read_host_clipboard() -> Option<String> {
             cmd.env(k, v);
         }
     }
+    // `powershell.exe` on Windows: no console window flashing on every clipboard sync.
+    crate::hidden_spawn::hide(cmd.as_std_mut());
     let out = tokio::time::timeout(CLIPBOARD_TIMEOUT, cmd.output())
         .await
         .ok()?
@@ -999,6 +1001,7 @@ async fn write_clipboard_with_tool(
             cmd.env(k, v);
         }
     }
+    crate::hidden_spawn::hide(cmd.as_std_mut());
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };

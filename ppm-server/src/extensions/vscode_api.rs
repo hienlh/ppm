@@ -583,7 +583,9 @@ fn terminate(pid: Option<u32>) {
     }
     #[cfg(not(unix))]
     if let Some(pid) = pid {
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
+        let mut taskkill = std::process::Command::new("taskkill");
+        taskkill.args(["/PID", &pid.to_string(), "/F"]);
+        let _ = crate::hidden_spawn::hide(&mut taskkill).output();
     }
 }
 

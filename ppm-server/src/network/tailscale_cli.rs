@@ -60,13 +60,9 @@ pub async fn run_command_timeout(argv: &[String], timeout_ms: u64) -> RunResult 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // `tailscale.exe` and `powershell.exe` are console programs: without this flag each call
+    // `tailscale.exe` and `powershell.exe` are console programs: without the flag each call
     // flashes a black console window on the user's desktop.
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::hidden_spawn::hide(cmd.as_std_mut());
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
