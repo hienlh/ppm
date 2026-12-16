@@ -1,7 +1,7 @@
 //! Durable result delivery. A claimed Telegram send is never replayed after an uncertain crash.
 use super::{
-    card_followup::{CardFollowupDelivery, SINK},
-    card_followup_tracker::{FollowupResult, Origin},
+    card_followup::{CardFollowupDelivery, CardFollowupSink, SINK},
+    card_followup_tracker::{FollowupResult, NewCard, Origin},
     card_reply_requests as store, card_store,
 };
 use crate::Server;
@@ -38,6 +38,9 @@ pub async fn tick(s: &Server) {
     let now = jiff::Timestamp::now().as_millisecond();
     let _ = crate::api::db(s.clone(), move |db| Ok(expire(db, now)?)).await;
     let Some(sink) = SINK.lock().unwrap().clone() else { return };
+    tick_with_sink(s, sink.as_ref(), now).await;
+}
+pub(crate) async fn tick_with_sink(s: &Server, sink: &dyn CardFollowupSink, now: i64) {
     let events = crate::api::db(s.clone(), move |db| {
         let mut query = db.prepare(
             "SELECT o.id,o.reply_id,r.card_id,o.kind,o.revision FROM assistant_reply_outbox o
@@ -60,8 +63,22 @@ pub async fn tick(s: &Server) {
     .unwrap_or_default();
     for (event, reply, card_id, kind, revision) in events {
         let (rid, cid) = (reply.clone(), card_id.clone());
-        let Ok((Some(request), Some(card))) =
-            crate::api::db(s.clone(), move |db| Ok((store::get(db, &cid, &rid)?, card_store::read(db, &cid)?))).await
+        let Ok((Some(request), Some(card), new_cards)) = crate::api::db(s.clone(), move |db| {
+            let request = store::get(db, &cid, &rid)?;
+            let linked = request.as_ref().and_then(|r| r["resultCard"].as_str());
+            let new_cards = match linked {
+                Some(id) => card_store::read(db, id)?
+                    .map(|card| NewCard {
+                        id: id.to_owned(),
+                        title: card["title"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .into_iter()
+                    .collect(),
+                None => Vec::new(),
+            };
+            Ok((request, card_store::read(db, &cid)?, new_cards))
+        })
+        .await
         else {
             continue;
         };
@@ -86,7 +103,7 @@ pub async fn tick(s: &Server) {
                 stopped: request["outcome"] == "stopped",
                 error: None,
                 overflow: false,
-                new_cards: Vec::new(),
+                new_cards,
                 replied_at: request["createdAt"].as_i64().unwrap_or(0),
                 reply: None,
             };

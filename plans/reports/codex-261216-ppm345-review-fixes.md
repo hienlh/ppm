@@ -15,18 +15,25 @@ Branch `feat/ppm345-card-reply-result`, following `bcc24ea0e`. No rebase, merge 
 
 N2 documented: if the manager remains busy until thirty minutes, PPM skips its wake and escalates once to the user. N1 remains an idempotent INSERT OR IGNORE in the existing schema-open path; it now imports closed history only.
 
+## Phone follow-up review
+
+- N-S1: outbox restores the linked result card's ID/title from durable storage. PPM-origin card answers finish the event without a fallback send. Telegram keeps the existing threaded-card/pointer behavior. A regression reopens storage, pumps twice, and verifies no extra messages or remaining events for PPM (with and without refs) and threaded Telegram replies.
+- Short acknowledgements: case-insensitive, word-boundary starters `ok`, `on it`, `let me`, `em đang`, `đang làm` stay pending with no result notification. Tests preserve `Được anh.` and `Xong rồi anh, đã merge.` as results.
+- Old Windows build from 082545701 was stopped by its exact owned process group 81719, exit -15, before these changes. No old exe was delivered.
+- Follow-up validation passed: 223 tests, clippy with the two baseline allowances, and plain build. Four changed Rust files have matching SHA256 on Mac and Windows.
+
 ## Validation
 
-- Focused Rust: 125 card + 41 report + 13 Telegram + 8 Waiting + 6 policy = 193 passed.
-- provider_lint: 28 passed. Total 221, zero failed.
+- Focused Rust: 126 card + 41 report + 14 Telegram + 8 Waiting + 6 policy = 195 passed.
+- provider_lint: 28 passed. Total 223, zero failed.
 - Original clippy --all-targets: fails on baseline socket.rs:3179 (invisible_characters) and cli/lifecycle.rs:2304,2486 (never_loop). Both files match base 64d304936. Failure log preserved.
-- Clippy --all-targets with only `-A clippy::invisible_characters -A clippy::never_loop`: exit 0, warnings remain. After Mac reconnect, reran from cache to collect a definite exit status.
+- Clippy --all-targets with only `-A clippy::invisible_characters -A clippy::never_loop`: exit 0, warnings remain. Repeated after the phone follow-up changes; exit 0 collected.
 - Plain cargo build -p ppm-server: exit 0 on Mac.
-- Rust format check and diff whitespace check passed. All 44 source/test hashes matched the Mac snapshot.
+- Rust format check and diff whitespace check passed. Initial 44 source/test hashes matched the Mac snapshot; four follow-up Rust files were synced and formatted on Mac, then copied back before testing.
 - Web build passed on Mac. Frontend unchanged since the initial 18 tests / 132 assertions and TypeScript check passed.
 - No heavy Windows jobs or live database reads. No merge or install.
 
-Logs: `D:/ppm-wt/ppm345-build/validation/ppm345-review-*.log`.
+Logs: `D:/ppm-wt/ppm345-build/validation/ppm345-phone-*.log (latest), plus preserved ppm345-review-*.log`.
 Mac worktree `/Users/hienlh/ppm-wt-ppm345`, own target `/Users/hienlh/ppm345-target`; jobs=4, RUST_MIN_STACK=16777216, one cargo slot, disk floor 5 GiB.
 
 ## Artifacts

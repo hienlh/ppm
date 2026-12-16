@@ -159,6 +159,11 @@ pub fn capture(s: &Server, result: &FollowupResult) -> bool {
 fn acknowledgement(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
     [
+        "ok",
+        "on it",
+        "let me",
+        "em đang",
+        "đang làm",
         "i'll ",
         "i will ",
         "will look",
@@ -170,5 +175,9 @@ fn acknowledgement(text: &str) -> bool {
         "sẽ làm",
     ]
     .iter()
-    .any(|s| lower.starts_with(s))
+    .any(|s| {
+        lower
+            .strip_prefix(s)
+            .is_some_and(|rest| s.ends_with(' ') || rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+    })
 }

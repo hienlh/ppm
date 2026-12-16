@@ -74,6 +74,29 @@ async fn legacy_blocked_and_failed_rounds_do_not_poison_new_reply_capture() {
 }
 
 #[tokio::test]
+async fn short_acknowledgements_keep_reminders_without_result_notifications() {
+    for text in [
+        "Ok anh, em làm ngay",
+        "On it",
+        "LET ME check",
+        "EM ĐANG kiểm tra",
+        "ĐANG LÀM",
+        "ok.",
+    ] {
+        let (_temp, s) = setup();
+        assert!(capture(&s, &result(text)));
+        assert_eq!(read(&s)["state"], "pending");
+        assert_eq!(read(&s)["result"], text);
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        assert!(!super::super::card_reply_reminders::due(&db, i64::MAX / 2).unwrap().is_empty());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM assistant_reply_outbox", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+#[tokio::test]
 async fn short_real_answers_complete_without_reminders() {
     for text in ["Done, merged.", "Xong rồi anh, đã merge.", "Được anh."] {
         let (_temp, s) = setup();

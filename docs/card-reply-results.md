@@ -11,7 +11,7 @@ A free-form reply to a manager card creates a durable request, keyed by card ID 
 
 Waiting on you includes a **Waiting for result** filter and a separate count. It shows the user's request, manager's result and Mark read / Ask again / Close request controls. A new reply is a new request; an older result never closes a newer one.
 
-The existing turn tracker supplies automatic answers when correlation is unambiguous. Multiple pending delivered requests retain the manager text as progress and require an explicit result. A single newly created card is linked automatically for a sole pending request. Short answers are valid results. A restart does not replay the user's instruction. Pending IDs and bounded JSON-quoted reply excerpts are included in the current manager's context, and a manager can return a result later with `report_reply`.
+The existing turn tracker supplies automatic answers when correlation is unambiguous. Multiple pending delivered requests retain the manager text as progress and require an explicit result. A single newly created card is linked automatically for a sole pending request. Short real answers (including “Được anh.”) are valid results; acknowledgements starting with “Ok”, “On it”, “Let me”, “Em đang” or “Đang làm” remain progress, case-insensitively. A restart does not replay the user's instruction. Pending IDs and bounded JSON-quoted reply excerpts are included in the current manager's context, and a manager can return a result later with `report_reply`.
 
 ## Tools and protection
 
@@ -36,6 +36,8 @@ Ask again refuses completed results and requests status; it never forwards the o
 Result and escalation events are persisted before notification. Events expire after a hard 24-hour age limit (including quiet hours or a disabled bridge); the card result itself never expires with the notification. PPM-origin stops stay on the card, while Telegram-origin stops receive one notice. Each event/destination has a durable claim. Existing Telegram access, title-only detail, quiet-hours and presence/sound rules still apply. PPM-origin results wait through quiet hours; Telegram-origin replies retain the existing thirty-minute loud window and later silence rules. Replies link back to the same card's Waiting view.
 
 An uncertain Telegram send is not automatically retried: the Bot API cannot provide transactional exactly-once delivery. A crash between claim and acknowledgement may leave Telegram delivery uncertain; the result remains available on the card. The design favors no duplicate sends over blindly replaying uncertain delivery. Known transient failures still use the existing bounded send queue. Neither delivery nor reading grants approval.
+
+A linked new card is the whole answer: the durable outbox restores its ID and title instead of sending an extra result under the old card. PPM-origin replies send no extra message; Telegram-origin replies send only the existing pointer when the new card was not delivered under that user's reply.
 
 ## Persistence
 

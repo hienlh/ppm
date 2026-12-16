@@ -283,7 +283,7 @@ impl CardFollowups {
 
 impl CardFollowupSink for CardFollowups {
     fn send_durable(&self,s:&Server,event:&str,d:CardFollowupDelivery)->bool {
-        if d.result.stopped && d.result.origin==Origin::Ppm {return true}
+        if d.result.origin==Origin::Ppm && (d.result.stopped || !d.result.new_cards.is_empty()) {return true}
         let mut targets=self.targets(&d);
         if targets.is_empty() && d.result.origin==Origin::Ppm && !(self.deps.quiet)() && self.deps.refs.refs(&d.result.card_id).is_empty() {
             targets=self.deps.fallback_chats.as_ref().map(|chats|chats().into_iter()
@@ -431,6 +431,25 @@ mod tests {
         r.sink.send_durable(&s,"r:result:1",delivery(Origin::Ppm,"Revised"));
         r.sink.sink_queue().when_idle().await;
         assert!(r.fake.sent("sendMessage").is_empty());
+    }
+    #[tokio::test]
+    async fn durable_linked_card_survives_reopen_without_extra_phone_messages() {
+        for (origin, copies) in [(Origin::Ppm, vec![]), (Origin::Ppm, vec![("5",70)]), (telegram("5",Some(7)), vec![("5",70)])] {
+            let (_temp,s)=durable_server();let mut r=rig(copies,Detail::Full,LINK);
+            r.sink.deps.fallback_chats=Some(Arc::new(||vec!["5".into()]));
+            r.threaded.lock().unwrap().push(("new-card".into(),"5".into()));
+            let db=crate::storage::open_known(&s.home,Some(s.db_id)).unwrap();
+            db.execute("INSERT INTO assistant_cards(id,kind,title,body,payload_json,status,created_at,updated_at) VALUES('new-card','done','Revised draft','','{}','open',1,1)",[]).unwrap();
+            db.execute("UPDATE assistant_card_replies SET origin_json=? WHERE id='r'",[origin.to_value().to_string()]).unwrap();
+            crate::assistant::card_reply_requests::answer(&db,"c1","r","Result: Revised draft","result",Some("new-card"),2).unwrap();
+            drop(db);
+            // Read the result card from durable storage, not an in-memory tracker delivery.
+            for _ in 0..2 {crate::assistant::card_reply_outbox::tick_with_sink(&s,&r.sink,3).await;}
+            r.sink.sink_queue().when_idle().await;
+            assert!(r.fake.sent("sendMessage").is_empty());
+            let db=crate::storage::open_known(&s.home,Some(s.db_id)).unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM assistant_reply_outbox WHERE dispatched=0",[],|row|row.get::<_,i64>(0)).unwrap(),0);
+        }
     }
     #[tokio::test]
     async fn durable_ppm_stop_never_falls_back_to_reachable_chats() {
