@@ -83,7 +83,7 @@ pub trait Actions: Send + Sync {
     fn ok(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<Sent, Fail>>;
     fn choose(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<Sent, Fail>>;
     fn reply(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<Sent, Fail>>;
-    fn dismiss(&self, _id: &str) -> BoxFut<Result<(), Fail>> {
+    fn dismiss(&self, _id: &str, _body: Value, _actor: Actor) -> BoxFut<Result<(), Fail>> {
         Box::pin(async { Err(Fail {status:400,error:"Dismiss unavailable".into(),card:None,question:None}) })
     }
     fn decide_rules(&self, _project: &str, _action: &str, _hash: &str) -> BoxFut<Result<(), String>> {
@@ -395,8 +395,9 @@ impl CardReplies {
         say: &(dyn Fn(Say) + Sync),
     ) -> String {
         match press.op.as_str() {
-            "dismiss" => match self.actions.dismiss(&press.card_id).await {
+            "dismiss" => match self.actions.dismiss(&press.card_id, json!({"rev":press.rev}), Self::actor(chat, None, None)).await {
                 Ok(()) => { drop_group(); "Dismissed.".into() }
+                Err(f) if f.error == "already_answered" => "This card was already answered or dismissed.".into(),
                 Err(f) => units_prefix(f.question.as_deref().unwrap_or(&f.error), TOAST_MAX_UNITS),
             },
             "ok" | "choose" => {

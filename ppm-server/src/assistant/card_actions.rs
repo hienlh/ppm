@@ -421,12 +421,17 @@ const DISMISSABLE_CARD_KINDS: [&str; 5] = ["needs_decision", "urgent", "done", "
 
 /// The user dismissing a report or a decision they will not answer.
 pub async fn dismiss_card<C: Cards, E: Env>(id: &str, cards: &C, env: &E) -> Result<Changed, Fail> {
+    dismiss_card_as(id, &json!({}), Actor { channel: "ppm".into(), ..Actor::default() }, cards, env).await
+}
+
+pub async fn dismiss_card_as<C: Cards, E: Env>(id: &str, body: &Value, actor: Actor, cards: &C, env: &E) -> Result<Changed, Fail> {
     let card = open_card(cards, id).await?;
+    stale_press(&card, body)?;
     let sign_in = super::mcp_sign_in_notice::is_notice(&card);
     if !DISMISSABLE_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or("")) && !sign_in {
         return Err(fail(400, "This card cannot be dismissed"));
     }
-    let mut answer = json!({"by":"user","channel":"ppm","at":env.now()});
+    let mut answer = json!({"by":"user","channel":actor.channel,"at":env.now()});
     // A sign-in card holds no chat up: skipping it leaves its chats going on without the server.
     if let Some(server) = card["payload"]["mcpServer"].as_str().filter(|_| sign_in) {
         answer["note"] = json!(format!("Skipped: the chats go on without {server}"));

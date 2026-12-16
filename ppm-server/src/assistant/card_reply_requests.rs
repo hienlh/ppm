@@ -149,7 +149,7 @@ pub fn control(db: &Connection, card: &str, reply: &str, action: &str, now: i64)
         if changed {
             let decision: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM assistant_cards WHERE id=? AND status='open' AND kind IN ('needs_decision','urgent'))", [card], |r| r.get(0))?;
             if decision {
-                super::card_store::cas_in(&tx, card, "open", "dismissed", Some(&json!({"by":"user","at":now,"note":"Closed reply request"})), now)?;
+                super::card_store::cas_in(&tx, card, "open", "dismissed", Some(&json!({"by":"user","channel":"ppm","at":now,"note":"Closed reply request"})), now)?;
             }
         }
         tx.commit()?;

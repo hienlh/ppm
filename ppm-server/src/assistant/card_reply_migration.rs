@@ -4,7 +4,7 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 
 pub fn repair_text_answers(db: &Connection, now: i64) -> rusqlite::Result<usize> {
-    let tx = db.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let candidates: Vec<(String, String, String, String)> = tx.prepare(
         "SELECT c.id,c.answer_json,c.project_key,s.project FROM assistant_cards c
          JOIN manager_chats m ON m.project_key=c.project_key AND m.session_id=c.session_id
@@ -16,7 +16,9 @@ pub fn repair_text_answers(db: &Connection, now: i64) -> rusqlite::Result<usize>
         .collect::<rusqlite::Result<_>>()?;
     let mut repaired = 0;
     for (id, raw, project_key, session_project) in candidates {
-        if super::card_live::project_for_key(&tx, &project_key)?.is_none_or(|(name,_)| name != session_project) {
+        if super::card_live::project_for_key(&tx, &project_key)?
+            .is_none_or(|(name, _)| name != session_project)
+        {
             continue;
         }
         let Ok(answer) = serde_json::from_str::<Value>(&raw) else {
@@ -55,7 +57,7 @@ pub fn repair_text_answers(db: &Connection, now: i64) -> rusqlite::Result<usize>
                 history.insert(key.into(), value.clone());
             }
         }
-        repaired += tx.execute("UPDATE assistant_cards SET status='open',answer_json=?2,updated_at=?3,outbound='pending' WHERE id=?1 AND status='answered' AND answer_json=?4",
+        repaired += tx.execute("UPDATE assistant_cards SET status='open',answer_json=?2,updated_at=?3 WHERE id=?1 AND status='answered' AND answer_json=?4",
             params![id, Value::Object(history).to_string(), now, raw])?;
     }
     tx.commit()?;

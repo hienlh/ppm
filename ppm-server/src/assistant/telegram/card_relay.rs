@@ -679,7 +679,7 @@ impl Relay {
         // Reading a report decides nothing: reuse the report read route, never the decision OK route.
         if detail == Detail::Full && card["status"] == "open" && matches!(card["kind"].as_str(), Some("needs_decision" | "urgent")) {
             others.push(json!({"text":"Dismiss","callback_data":codes.mint(chat, &group, Action::Card(CardPress {
-                card_id:id.into(), op:"dismiss".into(), ..CardPress::default()
+                card_id:id.into(), op:"dismiss".into(), rev:Some(card["payload"]["rev"].as_i64().unwrap_or(0)), ..CardPress::default()
             }))}));
         }
         if card["status"] == "open" && matches!(card["kind"].as_str(), Some("done" | "failed")) {
@@ -1617,11 +1617,11 @@ impl Deps for LiveDeps {
 pub struct LiveActions(pub Server);
 
 impl Actions for LiveActions {
-    fn dismiss(&self, id: &str) -> BoxFut<Result<(), Fail>> {
+    fn dismiss(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<(), Fail>> {
         let (s,id)=(self.0.clone(),id.to_owned());
         Box::pin(async move {
             let live=Live::open(s).await;
-            card_actions::dismiss_card(&id,&live,&live).await.map(|_| ())
+            card_actions::dismiss_card_as(&id,&body,actor,&live,&live).await.map(|_| ())
         })
     }
     fn find(&self, chat: &str, message_id: i64) -> BoxFut<Option<Value>> {
@@ -1776,6 +1776,26 @@ mod tests {
 
     fn decision(id: &str) -> Value {
         json!({"id":id,"kind":"needs_decision","projectName":"ppm","title":"Ship it?","body":"ready","payload":{},"status":"open","okOffered":true,"answer":null})
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_dismiss_checks_revision_and_records_telegram_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let db = open(&server).unwrap();
+        db.execute("INSERT INTO assistant_cards(id,kind,title,status,payload_json,created_at,updated_at) VALUES('dismiss-live','needs_decision','Choose','open',json_object('rev',2),10,10)", []).unwrap();
+        crate::assistant::card_reply_requests::create(&db,"dismiss-live","reply","manager",&json!({"channel":"telegram"}),"Why?",10).unwrap();
+        let replies = super::super::card_replies::CardReplies::new(Box::new(LiveActions(server)));
+        let mut press = CardPress {card_id:"dismiss-live".into(),op:"dismiss".into(),rev:Some(1),..CardPress::default()};
+        let old = replies.press("5",&press,&||{},&|_,_|String::new(),&|_|String::new(),&|_|{}).await;
+        assert_eq!(old,card_actions::CARD_CHANGED);
+        assert_eq!(card_store::read(&db,"dismiss-live").unwrap().unwrap()["status"],"open");
+        press.rev=Some(2);
+        assert_eq!(replies.press("5",&press,&||{},&|_,_|String::new(),&|_|String::new(),&|_|{}).await,"Dismissed.");
+        let card=card_store::read(&db,"dismiss-live").unwrap().unwrap();
+        assert_eq!(card["answer"]["channel"],"telegram");
+        assert_eq!(card["replyRequests"][0]["state"],"closed");
+        assert_eq!(replies.press("5",&press,&||{},&|_,_|String::new(),&|_|String::new(),&|_|{}).await,"This card was already answered or dismissed.");
     }
 
     #[tokio::test]

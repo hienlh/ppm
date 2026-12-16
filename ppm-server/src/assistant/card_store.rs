@@ -130,7 +130,9 @@ pub(crate) fn cas_in(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &
     if changed == 0 {
         return Ok(Moved { ok: false, card: read(&tx, id)?, waiting_moved: false });
     }
-    if to == "dismissed" {
+    if to == "dismissed" && stored["by"] == "user"
+        && matches!(stored["channel"].as_str(), Some("ppm" | "telegram"))
+        && stored.get("bulk").is_none() && stored.get("withdrawn").is_none() {
         super::card_reply_requests::close_all(tx, id, now)?;
     }
     let after = read(&tx, id)?;
@@ -182,7 +184,7 @@ pub fn amend_answer(db: &Connection, id: &str, patch: &Value, now: i64) -> rusql
     let changed = tx.execute("UPDATE assistant_cards SET answer_json=?,updated_at=? WHERE id=? AND status='answered'", params![answer.to_string(), now, id])? > 0;
     // Only a successfully forwarded button press ends its follow-up obligations. A failed forward
     // reopens the decision and must retain its requests.
-    if changed && patch.get("delivery").is_some() && (answer["ok"] == true || answer["choice"].is_object()) {
+    if changed && patch["delivery"] == "delivered" && (answer["ok"] == true || answer["choice"].is_object()) {
         super::card_reply_requests::close_all(&tx, id, now)?;
     }
     tx.commit()?;

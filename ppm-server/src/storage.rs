@@ -996,6 +996,36 @@ mod tests {
         assert!(!dir.path().join("ppm-rs.db-wal").exists());
     }
 
+    #[test]
+    fn version_8_repairs_text_cards_but_version_9_skips_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = jiff::Timestamp::now().as_millisecond();
+        {
+            let db = open_known(dir.path(), None).unwrap();
+            db.execute_batch("INSERT INTO projects(name,path,sort_order) VALUES('repair','/repair',0);
+                INSERT INTO chat_sessions(id,project,title,created) VALUES('manager','repair','Manager','2026-12-16');
+                INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+                VALUES('/repair','/repair','manager','codex','user',1);").unwrap();
+            db.execute("INSERT INTO assistant_cards(id,kind,project_key,session_id,title,status,answer_json,created_at,updated_at,outbound)
+                VALUES('repair','needs_decision','/repair','manager','Choose','answered',?1,?2,?2,'sent')",
+                rusqlite::params![serde_json::json!({"by":"user","note":"You replied in PPM"}).to_string(),now]).unwrap();
+            crate::assistant::card_reply_requests::create(&db,"repair","reply","manager",&serde_json::json!({"channel":"ppm"}),"Why?",now).unwrap();
+            db.execute_batch("PRAGMA user_version=8").unwrap();
+        }
+        {
+            let db=open_known(dir.path(),None).unwrap();
+            let card=crate::assistant::card_store::read(&db,"repair").unwrap().unwrap();
+            assert_eq!(card["status"],"open");
+            assert_eq!(card["outbound"],"sent");
+            assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),9);
+            // A newly seeded eligible marker at v9 must not cause the migration to run again.
+            db.execute("UPDATE assistant_cards SET status='answered',answer_json=?1 WHERE id='repair'",
+                [serde_json::json!({"by":"user","note":"You replied in PPM"}).to_string()]).unwrap();
+        }
+        let db=open_known(dir.path(),None).unwrap();
+        assert_eq!(crate::assistant::card_store::read(&db,"repair").unwrap().unwrap()["status"],"answered");
+    }
+
     /// A version-6 database (before the waiting-task reminders) gets `task_wait_nudges` on its next open, and keeps
     /// its tasks: the copy of a real older database is built by opening a current one and taking the table away.
     #[test]

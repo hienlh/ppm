@@ -25,16 +25,21 @@ impl Actions for Phone {
         let (r, id) = (self.0.clone(), id.to_owned());
         Box::pin(async move { reply_to_card(&id, &body, actor, &r, &r, &r).await })
     }
-    fn dismiss(&self, id: &str) -> BoxFut<Result<(), Fail>> {
+    fn dismiss(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<(), Fail>> {
         let (r, id) = (self.0.clone(), id.to_owned());
-        Box::pin(async move { dismiss_card(&id, &r, &r).await.map(|_| ()) })
+        Box::pin(async move { dismiss_card_as(&id, &body, actor, &r, &r).await.map(|_| ()) })
     }
 }
 async fn phone_press(rig: &Rig, op: &str) -> String {
     CardReplies::new(Box::new(Phone(rig.clone())))
         .press(
             "42",
-            &CardPress { card_id: "c".into(), op: op.into(), option_id: Some("a".into()), ..CardPress::default() },
+            &CardPress {
+                card_id: "c".into(),
+                op: op.into(),
+                option_id: Some("a".into()),
+                ..CardPress::default()
+            },
             &|| {},
             &|_, _| String::new(),
             &|_| String::new(),
@@ -55,22 +60,55 @@ fn decision() -> Rig {
         db: Arc::new(Mutex::new(db)),
         now: Arc::new(AtomicI64::new(1000)),
         zone: None,
-        chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: vec![] })),
+        chats: Arc::new(Mutex::new(ChatsState {
+            available: true,
+            outcomes: VecDeque::new(),
+            calls: vec![],
+        })),
         forwards: Arc::new(Mutex::new(ForwardState::default())),
     }
 }
 async fn reply(rig: &Rig, channel: &str) {
     let actor = actor_of(&json!({"channel":channel,"telegramChatId":"42"}));
-    let sent = reply_to_card("c", &json!({"text":"Why this option?"}), actor, rig, rig, rig).await.unwrap();
+    let sent = reply_to_card(
+        "c",
+        &json!({"text":"Why this option?"}),
+        actor,
+        rig,
+        rig,
+        rig,
+    )
+    .await
+    .unwrap();
     assert_eq!(sent.card["status"], "open");
     assert!(sent.card["answer"]["approved"].is_null());
     // The production Forward registers this before delivery; Rig only records delivery calls.
-    requests::create(&rig.db.lock().unwrap(), "c", "r", "mgr-1", &json!({"channel":channel}), "Why this option?", 1000).unwrap();
+    requests::create(
+        &rig.db.lock().unwrap(),
+        "c",
+        "r",
+        "mgr-1",
+        &json!({"channel":channel}),
+        "Why this option?",
+        1000,
+    )
+    .unwrap();
 }
 fn assert_closed(rig: &Rig) {
     let db = rig.db.lock().unwrap();
-    assert_eq!(requests::get(&db, "c", "r").unwrap().unwrap()["state"], "closed");
-    assert_eq!(db.query_row("SELECT count(*) FROM assistant_reply_outbox WHERE dispatched=0", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(
+        requests::get(&db, "c", "r").unwrap().unwrap()["state"],
+        "closed"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM assistant_reply_outbox WHERE dispatched=0",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -80,23 +118,76 @@ async fn decision_reply_then_result_or_pending_then_choice_on_both_surfaces() {
             let rig = decision();
             reply(&rig, channel).await;
             if result {
-                requests::answer(&rig.db.lock().unwrap(), "c", "r", "Pick First", "result", None, 1001).unwrap();
+                requests::answer(
+                    &rig.db.lock().unwrap(),
+                    "c",
+                    "r",
+                    "Pick First",
+                    "result",
+                    None,
+                    1001,
+                )
+                .unwrap();
             }
             let card = rig.get("c").await.unwrap();
-            let phone = format_manager_card(CardView { card: &card, ok_offered: true, file_link_base: None }, Detail::Full);
-            assert_eq!(phone.buttons.iter().filter(|b| matches!(b.op, Op::Choose)).count(), 2);
+            let phone = format_manager_card(
+                CardView {
+                    card: &card,
+                    ok_offered: true,
+                    file_link_base: None,
+                },
+                Detail::Full,
+            );
+            assert_eq!(
+                phone
+                    .buttons
+                    .iter()
+                    .filter(|b| matches!(b.op, Op::Choose))
+                    .count(),
+                2
+            );
             if channel == "telegram" {
                 assert!(phone_press(&rig, "choose").await.contains("First"));
             } else {
-                choose_card_option("c", &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.unwrap();
+                choose_card_option(
+                    "c",
+                    &json!({"optionId":"a"}),
+                    Actor::default(),
+                    &rig,
+                    &rig,
+                    &rig,
+                )
+                .await
+                .unwrap();
             }
             assert_eq!(rig.get("c").await.unwrap()["answer"]["choice"]["id"], "a");
             assert_closed(&rig);
-            assert_eq!(rig.forwards.lock().unwrap().calls.last().unwrap()["text"], "I choose: First");
-            assert!(choose_card_option("c", &json!({"optionId":"b"}), Actor::default(), &rig, &rig, &rig).await.is_err());
+            assert_eq!(
+                rig.forwards.lock().unwrap().calls.last().unwrap()["text"],
+                "I choose: First"
+            );
+            assert!(choose_card_option(
+                "c",
+                &json!({"optionId":"b"}),
+                Actor::default(),
+                &rig,
+                &rig,
+                &rig
+            )
+            .await
+            .is_err());
             assert_eq!(rig.get("c").await.unwrap()["status"], "answered");
-            assert!(!phone_press(&rig,"choose").await.contains("Sent to"));
-            requests::answer(&rig.db.lock().unwrap(), "c", "r", "Late result", "result", None, 1002).unwrap();
+            assert!(!phone_press(&rig, "choose").await.contains("Sent to"));
+            requests::answer(
+                &rig.db.lock().unwrap(),
+                "c",
+                "r",
+                "Late result",
+                "result",
+                None,
+                1002,
+            )
+            .unwrap();
             assert_closed(&rig);
         }
     }
@@ -109,7 +200,16 @@ async fn decision_reply_close_or_dismiss_ends_request_and_options() {
                 let rig = decision();
                 reply(&rig, channel).await;
                 if outcome != "pending" {
-                    requests::answer(&rig.db.lock().unwrap(), "c", "r", "Looking into this", outcome, None, 1001).unwrap();
+                    requests::answer(
+                        &rig.db.lock().unwrap(),
+                        "c",
+                        "r",
+                        "Looking into this",
+                        outcome,
+                        None,
+                        1001,
+                    )
+                    .unwrap();
                 }
                 if close {
                     requests::control(&rig.db.lock().unwrap(), "c", "r", "close", 1001).unwrap();
@@ -120,9 +220,21 @@ async fn decision_reply_close_or_dismiss_ends_request_and_options() {
                 }
                 assert_eq!(rig.get("c").await.unwrap()["status"], "dismissed");
                 assert_closed(&rig);
-                assert!(choose_card_option("c", &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.is_err());
+                assert!(choose_card_option(
+                    "c",
+                    &json!({"optionId":"a"}),
+                    Actor::default(),
+                    &rig,
+                    &rig,
+                    &rig
+                )
+                .await
+                .is_err());
                 assert_eq!(rig.forwards.lock().unwrap().calls.len(), 1);
-                assert_eq!(dismiss_card("c", &rig, &rig).await.err().unwrap().error, "already_answered");
+                assert_eq!(
+                    dismiss_card("c", &rig, &rig).await.err().unwrap().error,
+                    "already_answered"
+                );
             }
         }
     }
@@ -131,12 +243,104 @@ async fn decision_reply_close_or_dismiss_ends_request_and_options() {
 async fn decision_reply_failed_choice_keeps_request_and_ok_remains_available() {
     let rig = decision();
     reply(&rig, "ppm").await;
-    rig.forwards.lock().unwrap().results.push_back(json!({"ok":false,"error":"offline"}));
-    assert!(choose_card_option("c", &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.is_err());
+    rig.forwards
+        .lock()
+        .unwrap()
+        .results
+        .push_back(json!({"ok":false,"error":"offline"}));
+    assert!(choose_card_option(
+        "c",
+        &json!({"optionId":"a"}),
+        Actor::default(),
+        &rig,
+        &rig,
+        &rig
+    )
+    .await
+    .is_err());
     assert_eq!(rig.get("c").await.unwrap()["status"], "open");
-    assert_eq!(requests::get(&rig.db.lock().unwrap(), "c", "r").unwrap().unwrap()["state"], "pending");
-    rig.db.lock().unwrap().execute("UPDATE assistant_cards SET payload_json='{}' WHERE id='c'", []).unwrap();
-    assert!(ok_card("c", &json!({}), Actor::default(), &rig, &rig, &rig).await.is_ok());
+    assert_eq!(
+        requests::get(&rig.db.lock().unwrap(), "c", "r")
+            .unwrap()
+            .unwrap()["state"],
+        "pending"
+    );
+    rig.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE assistant_cards SET payload_json='{}' WHERE id='c'",
+            [],
+        )
+        .unwrap();
+    assert!(ok_card("c", &json!({}), Actor::default(), &rig, &rig, &rig)
+        .await
+        .is_ok());
     assert_closed(&rig);
-    assert!(ok_card("c", &json!({}), Actor::default(), &rig, &rig, &rig).await.is_err());
+    assert!(ok_card("c", &json!({}), Actor::default(), &rig, &rig, &rig)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn queued_choice_closes_reply_only_after_delivery() {
+    let rig = decision();
+    reply(&rig, "ppm").await;
+    rig.forwards.lock().unwrap().results.push_back(json!({"ok":true,"to":"manager","projectName":"p","sessionId":"mgr-1","delivered":"queued","clientMessageId":"queued-choice"}));
+    choose_card_option(
+        "c",
+        &json!({"optionId":"a"}),
+        Actor::default(),
+        &rig,
+        &rig,
+        &rig,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rig.get("c").await.unwrap()["answer"]["delivery"], "pending");
+    assert_eq!(
+        requests::get(&rig.db.lock().unwrap(), "c", "r")
+            .unwrap()
+            .unwrap()["state"],
+        "pending"
+    );
+    rig.amend_answer("c", json!({"delivery":"delivered"})).await;
+    assert_closed(&rig);
+}
+
+#[tokio::test]
+async fn withdrawal_bulk_dismiss_and_restore_preserve_open_reply() {
+    for answer in [
+        json!({"by":"manager","channel":"ppm","withdrawn":{"reason":"replace"}}),
+        json!({"by":"user","channel":"ppm","bulk":{"batch":"b","olderThanDays":1}}),
+    ] {
+        let rig = decision();
+        reply(&rig, "ppm").await;
+        let mut db = rig.db.lock().unwrap();
+        assert!(
+            crate::assistant::card_store::cas(
+                &mut db,
+                "c",
+                "open",
+                "dismissed",
+                Some(&answer),
+                1001
+            )
+            .unwrap()
+            .ok
+        );
+        assert_eq!(
+            requests::get(&db, "c", "r").unwrap().unwrap()["state"],
+            "pending"
+        );
+        assert!(
+            crate::assistant::card_store::restore(&mut db, "c", 1002)
+                .unwrap()
+                .ok
+        );
+        assert_eq!(
+            requests::get(&db, "c", "r").unwrap().unwrap()["state"],
+            "pending"
+        );
+    }
 }
