@@ -62,7 +62,7 @@ pub static REFUSED_SETTINGS: &[Refused] = &[
     Refused { key:"remote_desktop.passkey_remove", category:"remote-access", label:"Remove Remote Desktop passkey",
         reason:"Always requires an approval card, including Full mode. This protection cannot be changed. Use remote_desktop_passkey_remove; synced removal revokes every copy on every device.",
         is_set:None, use_instead:Some("remote_desktop_passkey_remove") },
-    refused("remote_desktop.owner_binding", "remote-access", "Console Host PPM owner binding", "Administrator-only provisioning. No automatic adoption. The owner retrieves /api/console-host/owner-public-key while authenticated and an elevated administrator runs its provisioningCommand. Re-provision after PPM password changes."),
+    refused("remote_desktop.owner_binding", "remote-desktop", "Console Host PPM owner binding", "Administrator-only provisioning. No automatic adoption. The owner retrieves /api/console-host/owner-public-key while authenticated and an elevated administrator runs its provisioningCommand. Re-provision after PPM password changes."),
     refused("auth.password", "general", "General → PPM's password", "Only the user sets PPM's password, in Settings → General."),
     secret("auth.token", "general", "General → Access token", auth_token),
     refused("port", "general", "General → Port", "It takes effect only after a restart and can cut the address the user reaches PPM at. The user changes it in Settings or with `ppm config set port`."),

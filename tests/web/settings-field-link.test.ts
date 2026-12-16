@@ -50,6 +50,7 @@ const PANE_ONLY: Record<string, string> = {
   "ai.providers.cli_command": "a provider's command line is part of its whole form, not one field",
   "ai.mcp_servers": "chats' MCP servers are a list with its own dialog",
   vault: "the whole Vault pane is the user's",
+  "remote_desktop.owner_binding": "an elevated administrator provisions it with a command; the Remote Desktop pane's Console Host section explains it, and no control shows or changes it",
 };
 
 function filesUnder(dir: string): string[] {
