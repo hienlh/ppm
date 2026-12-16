@@ -37,8 +37,8 @@ async function openCard(output: unknown) {
 it("opens an MCP tool's block array, sent as text, without tripping the message's boundary", async () => {
   const shown = await openCard(MCP_OUTPUT);
   expect(shown.querySelector('[data-testid="boundary-fallback"]')).toBeNull();
-  // The last block is the result; the input comes first.
-  expect([...shown.querySelectorAll("pre")].at(-1)?.textContent).toBe(MCP_OUTPUT);
+  // The last block is the result; the input comes first. The row draws the blocks' text (ppm/175), not their JSON.
+  expect([...shown.querySelectorAll("pre")].at(-1)?.textContent).toBe("MsgID,UserID\n1,U1\n\ntwo");
 });
 
 it("the array itself, as 6b2b97cf sent it, is what tripped it", async () => {

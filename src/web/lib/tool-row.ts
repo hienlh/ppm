@@ -33,6 +33,30 @@ export function mcpLabel(name: McpName): { server: string; tool: string } {
 /** Lines shown before "N more lines": four on a desktop, three on a phone. */
 export const PREVIEW_LINES = { desktop: 4, phone: 3 } as const;
 
+/**
+ * Characters shown before the output folds, whatever the line count: an MCP answer can be one line of
+ * several thousand characters (a JSON string, a CSV cell), which `PREVIEW_LINES` alone never cut.
+ */
+export const PREVIEW_CHARS = { desktop: 600, phone: 400 } as const;
+
+/**
+ * An MCP tool answers `[{"type":"text","text":"…"}, …]`. When every block is text, the blocks' text
+ * joined by a blank line (real line breaks, not `\\n`); null for anything else (images, other JSON, plain text).
+ */
+export function textBlocksOf(output: string): string | null {
+  const t = output.trimStart();
+  if (!t.startsWith("[")) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(t); } catch { return null; }
+  if (!Array.isArray(parsed) || parsed.length === 0) return null;
+  const texts: string[] = [];
+  for (const b of parsed) {
+    if (!b || typeof b !== "object" || (b as { type?: unknown }).type !== "text" || typeof (b as { text?: unknown }).text !== "string") return null;
+    texts.push((b as { text: string }).text);
+  }
+  return texts.join("\n\n");
+}
+
 /** The Bash terminal block shows more before folding: a command's output is read top to bottom. */
 export const TERMINAL_PREVIEW_LINES = { desktop: 8, phone: 6 } as const;
 
