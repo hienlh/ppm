@@ -8691,6 +8691,7 @@ impl Turn {
         // The machine guard needs Codex's commands brought to PPM in Bypass too; when only the guard brings them, a
         // command it lets through is accepted at once, as Bypass would have run it.
         let codex_guard_on = crate::machine_guard::settings_now(&self.server).any_on();
+        let codex_guard_only = codex_guard_on && !codex_limits_in_bypass && active_mode=="bypassPermissions" && self.project!="__assistant__";
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass||codex_guard_on){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
@@ -9283,9 +9284,7 @@ impl Turn {
                                         continue;
                                     }
                                 }
-                                if !is_assistant && active_mode == "bypassPermissions" && !codex_limits_in_bypass {
-                                    // A provider may still send a command/MCP approval in unchecked Bypass.
-                                    // PPM-owned DB/vault cards are enforced inside their endpoints, not here.
+                                if codex_guard_only && !matches!(answer, CodexApprovalAnswer::Mcp(_)) {
                                     rpc.send(&json!({"id":f["id"],"result":answer.result(true)})).await?;
                                     continue;
                                 }
