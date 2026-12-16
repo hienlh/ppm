@@ -1,8 +1,8 @@
 //! VieNeu-TTS v3 Turbo's language model, as `vieneu/_v3_turbo_engine/onnx_runtime_lite.py` (vieneu 3.8.7) runs it:
 //! the prompt's embeddings and speaker anchor, `prefill`, then per frame 16 `acoustic_cached` steps and one
-//! `decode_step`. Sampling here is greedy with the repetition penalty (what the golden fixture is made with); the full
-//! sampler comes with the engine (plan 261216 §2.3, V4).
+//! `decode_step`, each code chosen by [`sample`] (plan 261216 §2.3).
 use super::npy;
+use super::sampling::{argmax, sample, Rng, Sampling};
 use ort::session::{Session, SessionInputValue};
 use ort::value::{DynValue, Tensor};
 use serde_json::Value;
@@ -221,7 +221,7 @@ impl History {
         History { window, channels: (0..n_vq).map(|_| (VecDeque::new(), HashMap::new())).collect() }
     }
 
-    fn add(&mut self, ch: usize, code: usize) {
+    pub(crate) fn add(&mut self, ch: usize, code: usize) {
         let (order, seen) = &mut self.channels[ch];
         *seen.entry(code).or_default() += 1;
         order.push_back(code);
@@ -236,31 +236,9 @@ impl History {
         }
     }
 
-    fn seen(&self, ch: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn seen(&self, ch: usize) -> impl Iterator<Item = usize> + '_ {
         self.channels[ch].1.keys().copied()
     }
-}
-
-/// The penalized argmax (`_sample` at temperature 0): a logit of a code seen in the window is divided by `penalty`
-/// when positive and multiplied when negative; ties go to the lowest code, as `argmax` does.
-pub(crate) fn greedy(logits: &mut [f32], seen: impl Iterator<Item = usize>, penalty: f32) -> usize {
-    if penalty != 1.0 {
-        for i in seen {
-            let x = logits[i];
-            logits[i] = if x < 0.0 { x * penalty } else { x / penalty };
-        }
-    }
-    argmax(logits)
-}
-
-fn argmax(v: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -329,8 +307,22 @@ impl Lm {
         &g.h
     }
 
-    /// One frame's 16 codes and whether the model ended the speech there (`_acoustic_frame`).
-    pub(crate) fn acoustic_frame(&mut self, g: &Generation, history: &mut History, penalty: f32) -> Result<(Vec<usize>, bool), String> {
+    /// One frame's 16 codes and whether the model ended the speech there (`_acoustic_frame`). With no history the
+    /// penalty has nothing to act on, as in the reference when the penalty is 1.
+    pub(crate) fn acoustic_frame(&mut self, g: &Generation, mut history: Option<&mut History>, sampling: &Sampling, rng: &mut Rng) -> Result<(Vec<usize>, bool), String> {
+        self.acoustic_with(g, |ch, logits| match history.as_deref_mut() {
+            Some(history) => {
+                let code = sample(logits, history.seen(ch), sampling, rng);
+                history.add(ch, code);
+                code
+            }
+            None => sample(logits, std::iter::empty(), sampling, rng),
+        })
+    }
+
+    /// The acoustic pass with `choose` picking each channel's code from its raw logits; the code it returns is the one
+    /// fed to the next channel. The parity test feeds the reference's codes back here to compare every choice.
+    pub(crate) fn acoustic_with(&mut self, g: &Generation, mut choose: impl FnMut(usize, &mut Vec<f32>) -> usize) -> Result<(Vec<usize>, bool), String> {
         let (cfg, h) = (&self.cfg, self.cfg.hidden);
         let mut tok = g.h.clone();
         tok.extend_from_slice(self.heads.text_row(cfg.sgs, h));
@@ -360,9 +352,7 @@ impl Lm {
                 past = out.split_off(1);
             }
             let mut logits: Vec<f32> = (0..self.heads.audio_vocab).map(|c| dot(&vec, self.heads.audio_row(ch, c, h))).collect();
-            let code = greedy(&mut logits, history.seen(ch), penalty);
-            history.add(ch, code);
-            codes.push(code);
+            codes.push(choose(ch, &mut logits));
         }
         let text_logits: Vec<f32> = (0..self.heads.text_vocab).map(|t| dot(&slot0, self.heads.text_row(t, h))).collect();
         Ok((codes, argmax(&text_logits) == cfg.eos_speech))
@@ -386,6 +376,33 @@ impl Lm {
         g.h = floats(&out[0])?.1[..cfg.hidden].to_vec();
         g.frame += 1;
         Ok(())
+    }
+
+    /// `infer`'s `_gen_once`: prefill over the prompt, then frames until the model ends the speech or `max_frames` are
+    /// made, each handed to `each` as it comes (the stream reads them there). The frame that ends the speech is kept.
+    pub(crate) fn generate(
+        &mut self,
+        embeds: Vec<f32>,
+        anchor: Option<Vec<f32>>,
+        max_frames: usize,
+        sampling: &Sampling,
+        rng: &mut Rng,
+        mut each: impl FnMut(&[usize]) -> Result<(), String>,
+    ) -> Result<Vec<Vec<usize>>, String> {
+        sampling.validate()?;
+        let mut g = self.start(embeds, anchor)?;
+        let mut history = sampling.penalises().then(|| History::new(self.cfg.n_vq, sampling.window));
+        let mut frames = Vec::new();
+        for _ in 0..max_frames {
+            let (codes, eos) = self.acoustic_frame(&g, history.as_mut(), sampling, rng)?;
+            each(&codes)?;
+            frames.push(codes);
+            if eos {
+                break;
+            }
+            self.advance(&mut g, frames.last().expect("just pushed"))?;
+        }
+        Ok(frames)
     }
 }
 
@@ -448,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn the_penalty_works_on_the_last_64_frames_and_greedy_takes_the_first_best() {
+    fn the_penalty_window_keeps_the_last_frames_only() {
         let mut hist = History::new(1, 2);
         for code in [1, 1, 2] {
             hist.add(0, code);
@@ -460,11 +477,11 @@ mod tests {
         let mut seen: Vec<usize> = hist.seen(0).collect();
         seen.sort();
         assert_eq!(seen, vec![2, 3], "code 1 left the window");
-        let mut logits = vec![1.0, 1.1, -0.5, 0.9];
-        assert_eq!(greedy(&mut logits, [1usize, 2].into_iter(), 1.2), 0, "1.1 / 1.2 drops under 1.0");
-        assert!((logits[2] + 0.6).abs() < 1e-6, "a negative logit is multiplied");
-        assert_eq!(greedy(&mut [2.0, 2.0, 1.0], std::iter::empty(), 1.2), 0, "a tie goes to the lowest code");
-        assert_eq!(greedy(&mut [1.0, 1.1], [1usize].into_iter(), 1.0), 1, "no penalty at 1.0");
+        let mut hist = History::new(1, 64);
+        (0..64).for_each(|c| hist.add(0, c));
+        hist.add(0, 64);
+        assert_eq!(hist.seen(0).count(), 64, "64 frames of a channel, no more");
+        assert!(!hist.seen(0).any(|c| c == 0));
     }
 
     #[test]

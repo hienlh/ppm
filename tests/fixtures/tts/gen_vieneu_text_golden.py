@@ -173,9 +173,31 @@ for a, b, p in [("speech", "tone", 0.5), ("silent", "speech", 0.3), ("tone", "to
 joined = cu.join_audio_chunks([SIGNALS["speech"], SIGNALS["tone"], SIGNALS["silent"]], SR, silence_ps=[0.5, 0.3])
 audio["join"] = {"chunks": ["speech", "tone", "silent"], "silence": [0.5, 0.3], "len": int(joined.size)}
 
+# The babble guard on tone bursts both sides build alike: 100 ms of silence, then n bursts of `on` ms, `off` ms apart.
+def bursts(n, on, off):
+    parts = [np.zeros(800, np.float32)]
+    for _ in range(n):
+        parts.append((0.4 * np.sin(2 * np.pi * 220 * np.arange(on * 8) / 8000)).astype(np.float32))
+        parts.append(np.zeros(off * 8, np.float32))
+    return np.concatenate(parts)
+
+
+BABBLE_CASES = [
+    (1, 120, 200, "ɗˌyə6c.", 13, 8), (2, 120, 200, "ɗˌyə6c.", 13, 8), (1, 120, 200, "ɗˌyə6c.", 13, 12),
+    (3, 100, 150, "vˈəŋ ˈaː6.", 18, 10), (2, 100, 30, "vˈəŋ ˈaː6.", 18, 10), (1, 20, 200, "ɗˌyə6c.", 13, 6),
+    (4, 100, 150, "mˈo6t hˈaːj bˈaː bˈoɜn.", 40, 30), (2, 100, 150, "<|emotion_1|>.", 13, 12),
+    (0, 100, 150, "ɗˌyə6c.", 13, 5), (3, 80, 100, "tʃˈaː2w ˈaɲ.", 15, 14), (2, 60, 70, "kwˈaːɜ.", 13, 9),
+]
+babble = []
+for n, on, off, ph, cap, frames in BABBLE_CASES:
+    wav = bursts(n, on, off)
+    v = cu.babble_suspect(wav, 8000, ph, cap, frames)
+    babble.append({"n": n, "on": on, "off": off, "phonemes": ph, "cap": cap, "frames": frames,
+                   "bursts": int(cu.count_speech_bursts(wav, 8000)), "verdict": [bool(v[0]), int(v[1]), int(v[2]), int(v[3])]})
+
 result = {
     "generator": {"vieneu": version("vieneu"), "sea-g2p": version("sea-g2p"), "numpy": np.__version__},
-    "gap_silence": cu.V3_GAP_SILENCE, "cases": cases, "pack": pack, "syllables": syllables, "audio": audio,
+    "gap_silence": cu.V3_GAP_SILENCE, "cases": cases, "pack": pack, "syllables": syllables, "audio": audio, "babble": babble,
 }
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(result, f, ensure_ascii=False, indent=1)

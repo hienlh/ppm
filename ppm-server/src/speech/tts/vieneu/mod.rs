@@ -3,14 +3,16 @@
 #![allow(dead_code)]
 
 pub(crate) mod audio;
+pub(crate) mod babble;
 pub(crate) mod codec;
 pub(crate) mod model;
 pub(crate) mod npy;
 pub(crate) mod runtime;
+pub(crate) mod sampling;
 pub(crate) mod text;
 
 #[cfg(test)]
-mod spike;
+mod parity;
 
 /// Phonemes to token ids, as the reference's `tokenizer.encode(phonemes, add_special_tokens=False).ids`.
 pub(crate) struct PhoneTokenizer(tokenizers::Tokenizer);

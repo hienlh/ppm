@@ -509,17 +509,21 @@ pub(crate) fn syllable_count(phonemes: &str) -> usize {
     total
 }
 
+/// `is_cue_only`: phonemes holding an emotion cue and no letter at all.
+pub(crate) fn is_cue_only(phonemes: &str) -> bool {
+    phonemes.contains("<|emotion_") && !FRAME_MARKUP.replace_all(phonemes, "").chars().any(char::is_alphabetic)
+}
+
 /// `max_expected_frames`: the most frames a chunk with these phonemes reasonably takes, 24 + 2 per phoneme character,
 /// and for one to four syllables 13 + 5 per extra syllable.
 pub(crate) fn max_expected_frames(phonemes: &str) -> usize {
     let stripped = FRAME_MARKUP.replace_all(phonemes, "");
     let eff_len = char_len(&stripped);
     let cap = 24 + 2 * eff_len;
-    let has_cue = phonemes.contains("<|emotion_");
-    if has_cue && !stripped.chars().any(char::is_alphabetic) {
+    if is_cue_only(phonemes) {
         return cap.min(13);
     }
-    if !has_cue {
+    if !phonemes.contains("<|emotion_") {
         let syl = syllable_count(phonemes).max(1);
         if syl <= 4 && eff_len <= 24 * syl {
             return cap.min(13 + 5 * (syl - 1));
