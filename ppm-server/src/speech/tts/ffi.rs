@@ -118,9 +118,13 @@ unsafe extern "C" fn on_progress(samples: *const c_float, n: i32, _p: c_float, a
 }
 
 impl Supertonic {
-    /// Loads `lib_dir`'s C API library and creates a Supertonic TTS from `model_dir`. Errs when the library cannot be
-    /// loaded or the model cannot be created (a wrong path, a struct the library read differently).
-    pub(crate) fn open(lib_dir: &Path, model_dir: &Path, num_threads: i32, silence_scale: f32) -> Result<Self, String> {
+    /// Loads `lib_dir`'s C API library and creates a Supertonic TTS from `model_dir`'s seven `files`, named in
+    /// [`SUPERTONIC_FILES`](super::catalog::SUPERTONIC_FILES) order. Errs when the library cannot be loaded or the model
+    /// cannot be created (a wrong path, a struct the library read differently).
+    pub(crate) fn open(lib_dir: &Path, model_dir: &Path, files: &[&str], num_threads: i32, silence_scale: f32) -> Result<Self, String> {
+        if files.len() != super::catalog::SUPERTONIC_FILES.len() {
+            return Err(format!("a Supertonic model has 7 files, not {}", files.len()));
+        }
         let lib = Library::open(&lib_dir.join(super::catalog::library_name(crate::speech::catalog::current_platform())))?;
         // SAFETY: each symbol is the C API function of that name, whose signature is the one in c-api.h v2.0.3.
         let (create, destroy, sample_rate, num_speakers, generate, destroy_audio) = unsafe {
@@ -133,7 +137,7 @@ impl Supertonic {
                 std::mem::transmute::<*mut c_void, DestroyAudioFn>(lib.symbol("SherpaOnnxDestroyOfflineTtsGeneratedAudio")?),
             )
         };
-        let paths: Vec<CString> = super::catalog::SUPERTONIC_FILES
+        let paths: Vec<CString> = files
             .iter()
             .map(|f| c_string(&model_dir.join(f).to_string_lossy()))
             .collect::<Result<_, _>>()?;
@@ -208,7 +212,7 @@ mod tests {
     #[test]
     fn a_folder_with_no_library_is_an_error_naming_it() {
         let dir = tempfile::tempdir().unwrap();
-        let err = super::Supertonic::open(dir.path(), dir.path(), 1, 0.2).err().unwrap();
+        let err = super::Supertonic::open(dir.path(), dir.path(), &super::super::catalog::SUPERTONIC_FILES, 1, 0.2).err().unwrap();
         assert!(err.starts_with("could not load ") && err.contains("sherpa-onnx-c-api"), "{err}");
     }
 }

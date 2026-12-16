@@ -128,6 +128,7 @@ pub(crate) mod tests {
         sample_rate: 48_000,
         license: License { id: "apache-2.0", name: "Apache 2.0", url: "https://example.invalid", kind: LicenseKind::OpenRail, restrictions: &[], notice: "", caveats: &[] },
         components: &[],
+        files: &super::super::catalog::SUPERTONIC_FILES,
         needs_mb: 1_000,
         timeout_factor: 3,
         needs_vnni: false,

@@ -9,10 +9,12 @@ import type { VoiceReplyEntry } from "../../shared/voice-reply-events";
 
 export interface TtsVoiceView { sid: number; name: string; gender: "female" | "male" }
 
-/** One speech model the host can install (ppm/177): Supertonic 3, VieNeu-TTS v3 Turbo fp32 and int8. */
+/** One speech model the host can install (ppm/177): Supertonic 3, VieNeu-TTS v3 Turbo fp32 and int8, KorvaTTS. */
 export interface TtsModelView {
   id: string;
   name: string;
+  /** Which code reads it: speed and quality apply to the Supertonic engine's models (Supertonic 3, KorvaTTS) only. */
+  engine: "supertonic" | "vieneu";
   langs: string[];
   voices: TtsVoiceView[];
   defaultVoice: number;

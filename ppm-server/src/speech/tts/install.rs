@@ -174,6 +174,8 @@ pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str, se
             json!({
                 "id": m.id,
                 "name": m.name,
+                // Speed and quality apply to the Supertonic engine's models only.
+                "engine": m.engine,
                 "langs": m.langs,
                 "voices": m.voices,
                 "defaultVoice": m.default_voice,
@@ -409,6 +411,11 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
                     std::fs::rename(&kept, &stage).map_err(|_| missing_from_download())?;
                 }
                 Source::Files(files) => fetch_files(home, files, &stage, slot).await?,
+            }
+            // KorvaTTS ships two files in Supertonic 3's formats: converted here, so the probe reads what will be
+            // swapped in.
+            if m.id == catalog::KORVA_ONNX_ID {
+                super::korva::convert(&stage)?;
             }
             if !catalog::component_complete(m.id, &stage) {
                 return Err(missing_from_download());
@@ -920,7 +927,7 @@ mod tests {
         let slot = JobSlot::default();
         let st = status(dir.path(), &slot, "linux", "x64", &json!({}), false);
         let flags: Vec<bool> = st["models"].as_array().unwrap().iter().map(|m| m["int8Supported"].as_bool().unwrap()).collect();
-        assert_eq!(flags, [true, true, false]);
+        assert_eq!(flags, [true, true, false, true]);
         let opts = InstallOptions { vnni: Some(false), which: Some(|_| true), platform: Some("linux"), ..Default::default() };
         for accept in [true, false] {
             let refused = start(dir.path(), &slot, catalog::VIENEU_INT8_MODEL_ID, accept, opts.clone()).unwrap_err();
@@ -966,6 +973,15 @@ mod tests {
         assert!(st["models"].as_array().unwrap().iter().all(|m| !m["cpuNote"].as_str().unwrap().is_empty() && m["int8Supported"] == true));
         assert_eq!(st["models"][1]["license"]["notice"], catalog::VIENEU_TURBO.license.notice);
         assert_eq!(st["models"][1]["license"]["caveats"].as_array().unwrap().len(), 2);
+        // KorvaTTS: read by the Supertonic engine, downloads the library and its own files (~400 MB), Apache-2.0 with no
+        // NOTICE of its own and its caveats.
+        let korva = &st["models"][3];
+        assert_eq!((korva["id"].as_str(), korva["engine"].as_str(), st["models"][1]["engine"].as_str()), (Some(catalog::KORVA_ID), Some("supertonic"), Some("vieneu")));
+        assert_eq!(korva["downloadBytes"], 10_072_252 + files(catalog::KORVA_ONNX_ID));
+        assert!((390_000_000..410_000_000).contains(&files(catalog::KORVA_ONNX_ID)), "{}", files(catalog::KORVA_ONNX_ID));
+        assert_eq!((korva["license"]["kind"].as_str(), korva["license"]["notice"].as_str()), (Some("apache2"), Some("")));
+        assert_eq!(korva["license"]["caveats"].as_array().unwrap().len(), 3);
+        assert_eq!(korva["voices"].as_array().unwrap().len(), 10);
         assert_eq!((st["models"][0]["license"]["notice"].as_str(), st["models"][0]["license"]["caveats"].clone()), (Some(""), json!([])));
         assert_eq!((st["models"][0]["license"]["restrictions"].clone(), st["models"][1]["license"]["restrictions"].clone()), (json!(catalog::RESTRICTIONS), json!([])));
         *slot.lock().unwrap() = Some(Job { model_id: "supertonic-3".into(), phase: "model", received_bytes: 1, total_bytes: 2, done: false, error: None });
