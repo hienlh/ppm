@@ -407,3 +407,41 @@ mod tests {
 fn usage_known(u: &Value) -> bool {
     u["session"]["utilization"].as_f64().is_some() || u["weekly"]["utilization"].as_f64().is_some()
 }
+
+/// Explain a failed pick without claiming that a usage-read cooldown blocks chat.
+pub(super) fn unavailable_reason(db: &rusqlite::Connection) -> Result<String, api::Failure> {
+    let now = chrono::Utc::now().timestamp();
+    let rows: Vec<_> = store::all(db, "claude")?.into_iter()
+        .filter(|a| a["status"] != "disabled" && a["reauthRequired"] != true).collect();
+    let cooldown_enabled = settings_store::get(db, "account_cooldown_enabled")? == Some(json!(true));
+    let mut earliest: Option<i64> = None;
+    for a in &rows {
+        let id = a["id"].as_str().unwrap_or("");
+        let limit = settings_store::get(db, &format!("claude_limit_until/{id}"))?.and_then(|v| v.as_i64()).unwrap_or(0);
+        let cooldown = if cooldown_enabled && a["status"] == "cooldown" { a["cooldownUntil"].as_i64().unwrap_or(0) } else { 0 };
+        let until = limit.max(cooldown);
+        if until <= now { return Ok("No account is available; check account status and sign-in in Settings.".into()); }
+        earliest = Some(earliest.map_or(until, |old| old.min(until)));
+    }
+    Ok(match earliest.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
+        Some(at) => format!("All available accounts are held until {}", at.format("%Y-%m-%d %H:%M UTC")),
+        None => "No account is available; enable an account and check sign-in in Settings.".into(),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn account_status_wait_reason_names_earliest_real_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = crate::test_server(dir.path());
+    let db = s._db_anchor.lock().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    for (id, delay) in [("held-a", 3600), ("held-b", 7200)] {
+        store::save(&db, &s.home, "claude", &json!({"id":id,"status":"active"}), &json!({})).unwrap();
+        settings_store::put(&db, &format!("claude_limit_until/{id}"), &json!(now+delay)).unwrap();
+    }
+    let at = chrono::DateTime::from_timestamp(now+3600,0).unwrap().format("%Y-%m-%d %H:%M UTC").to_string();
+    assert_eq!(unavailable_reason(&db).unwrap(), format!("All available accounts are held until {at}"));
+    settings_store::put(&db, "claude_limit_until/held-a", &json!(now-1)).unwrap();
+    assert!(!unavailable_reason(&db).unwrap().contains("held until"));
+}

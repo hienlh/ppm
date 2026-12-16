@@ -5868,8 +5868,11 @@ impl Turn {
             self.preview.lock().unwrap().done_gate.ran();
         }
         let mut s = self.state.lock().unwrap();
+        if matches!(event["type"].as_str(), Some("text" | "thinking" | "tool_use")) && event["parentToolUseId"].is_null() {
+            s["accountStatus"] = Value::Null;
+        }
         match event["type"].as_str() {
-            Some("status_update") => s["accountStatus"] = event.clone(),
+            Some("status_update") => s["accountStatus"] = if event["phase"] == "ready" { Value::Null } else { event.clone() },
             Some("turn_started") => {
                 plog!(Info, "chat", &self.id, "session={} turn started turn={} delivery={}", self.id, event["turnId"].as_str().unwrap_or("?"), event["clientMessageId"].as_str().unwrap_or("-"));
                 self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned)
@@ -6359,11 +6362,18 @@ impl Turn {
         let status_id=self.id.clone();
         let before=api::db(self.server.clone(),move|db|crate::accounts::session_status::read(db,&status_id,"claude")).await.map_err(|e|io::Error::other(e.1))?;
         self.emit(json!({"type":"status_update","phase":"routing","message":"Checking account availability..."}));
-        let mut account=match crate::accounts::session_login_for(self.server.clone(),self.id.clone(),"claude",Some(effective_model.as_str())).await{
+        let selection_started=std::time::Instant::now();
+        let selection=crate::accounts::session_login_for(self.server.clone(),self.id.clone(),"claude",Some(effective_model.as_str())).await;
+        log_info!("accounts","session={} account selection completed in {}ms success={}",self.id,selection_started.elapsed().as_millis(),selection.is_ok());
+        let mut account=match selection {
             Ok(account)=>account,
-            Err(e) if crate::accounts::usage_caps::is_refusal(&e)=>{let session=self.id.clone();return self.refuse_capped(e.1,session).await;}
-            Err(e)=>return Err(io::Error::other(e.1)),
+            Err(e)=>{
+                self.emit(account_wait_status(&e.1));
+                if crate::accounts::usage_caps::is_refusal(&e) {let session=self.id.clone();return self.refuse_capped(e.1,session).await;}
+                return Err(io::Error::other(e.1));
+            }
         };
+        self.emit(json!({"type":"status_update","phase":"ready","message":""}));
         if let Some((selected,_))=&account {
             let old=&before["account"];
             let block=if !old["capState"]["blocked"].is_null(){&old["capState"]["blocked"]}else if crate::accounts::usage_caps::is_fable_model(Some(&effective_model)){&old["capState"]["fableBlocked"]}else{&Value::Null};
@@ -6388,6 +6398,7 @@ impl Turn {
             trace.observe(&json!({"type":"status_update","phase":"refreshing","message":format!("Checking token for {label}..."),"accountLabel":label}));
             trace.observe(&json!({"type":"account_info","accountId":account_id,"accountLabel":label}));
         }
+        self.emit(json!({"type":"status_update","phase":"ready","message":""}));
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         // `ai.claude_sdk_host`: the CLI is a query on the SDK host, started with TS's options (`buildQueryOptions`).
         let host_options=if super::sdk_host::enabled(){
@@ -15731,4 +15742,16 @@ mod worktree_fingerprint_tests {
         // A worktree flag at the very end has no value to take along.
         assert_eq!(fingerprint_args(&["--resume", "id", "--worktree"], "5", "5"), vec!["--resume".to_owned(), "id".to_owned()]);
     }
+}
+
+fn account_wait_status(reason: &str) -> Value {
+    json!({"type":"status_update","phase":"waiting","message":format!("Waiting for an account: {reason}")})
+}
+
+#[cfg(test)]
+#[test]
+fn account_status_wait_preserves_reason_and_reset() {
+    let event = account_wait_status("all held until 14:00");
+    assert_eq!(event["phase"], "waiting");
+    assert_eq!(event["message"], "Waiting for an account: all held until 14:00");
 }

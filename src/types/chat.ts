@@ -512,7 +512,7 @@ export type ChatEvent =
   | { type: "done"; sessionId: string; resultSubtype?: ResultSubtype; numTurns?: number; contextWindowPct?: number; costUsd?: number; lastMessageUuid?: string; usage?: import("../shared/turn-usage").TurnUsage }
   | { type: "account_info"; accountId: string; accountLabel: string }
   | { type: "account_retry"; reason: string; accountId?: string; accountLabel?: string }
-  | { type: "status_update"; phase: "routing" | "refreshing" | "switching" | "retrying" | "media"; message: string; accountLabel?: string }
+  | { type: "status_update"; phase: "routing" | "refreshing" | "switching" | "retrying" | "media" | "ready" | "waiting"; message: string; accountLabel?: string }
   | { type: "system"; subtype: string }
   /** A provider asks for a turn it starts itself, with this as the user's message (Antigravity, after a background task). */
   | { type: "provider_continue"; content: string }

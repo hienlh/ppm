@@ -550,7 +550,8 @@ pub(crate) async fn session_login_for(
                     let now = chrono::Utc::now().timestamp_millis();
                     let (capped, every) = api::db(s.clone(), move |db| usage_caps::claude_capped(db, now, fable)).await?;
                     if capped.is_empty() {
-                        return Err(api::bad("No account is available."));
+                        let reason = api::db(s.clone(), |db| claude_accounts::unavailable_reason(db)).await?;
+                        return Err(api::bad(reason));
                     }
                     return Err(usage_caps::refusal_of("Claude", &capped, now, every));
                 }

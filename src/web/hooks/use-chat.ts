@@ -1,3 +1,4 @@
+import { accountStatusMessage } from "../../shared/account-status-message";
 import { useState, useCallback, useRef, useEffect, useMemo, startTransition } from "react";
 import { autoListenReady, noteMessageSent } from "@/lib/voice-reply-client";
 import { primeVoiceReplyAudio } from "@/lib/voice-reply-store";
@@ -716,6 +717,8 @@ export function useChat(
     const ev = data as any;
     const evType = ev?.type;
     if (!evType) return;
+    const accountMessage = accountStatusMessage(ev);
+    if (accountMessage !== undefined) setStatusMessage(accountMessage);
 
     // Idempotent upsert for id-bearing events. When the same session is open in
     // two tabs, a reconnecting/second tab receives a turn_events replay whose
@@ -767,8 +770,7 @@ export function useChat(
       }
 
       case "status_update": {
-        const label = ev.accountLabel ? ` (${ev.accountLabel})` : "";
-        setStatusMessage(`${ev.message}${label}`);
+        // Handled above together with CLI progress and explicit completion.
         break;
       }
 
