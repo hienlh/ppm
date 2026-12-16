@@ -53,13 +53,38 @@ const SECRET_HOME: &[&str] = &[
     ".config/google-chrome", ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge", ".config/vivaldi",
     ".mozilla", ".var/app", "snap", ".cache/ms-playwright",
 ];
-/// Folder names that hold a browser's stored pages and logins wherever they are (Playwright's temporary profiles live
-/// in `/tmp/playwright_*`).
+/// Folder names that hold a browser's stored pages and logins wherever they are, and file names that only a browser
+/// profile has (a Playwright profile in `/tmp/playwright_*`, a Chrome's `Login Data`, a Firefox's `key4.db`).
+const BROWSER_STORE_NAMES: &[&str] = &[
+    "Local Storage", "Session Storage", "IndexedDB", "Cookies", "cookies.sqlite", "webappsstore.sqlite", "Login Data",
+    "Login Data For Account", "Web Data", "Local State", "key3.db", "key4.db", "logins.json",
+];
+/// Names a browser profile's own folder is given by the tools that make one in a scratch place (lower case): Playwright,
+/// Puppeteer, Selenium, and the folders Chrome and Firefox make themselves. Review round 5: a profile whose name has no
+/// `playwright_` in it (`/tmp/chrome-x`, `/tmp/puppeteer_dev_chrome_profile-x`, a Firefox `storage/default/http+++…`) is as
+/// readable as any other file in `/tmp`, so its folder is known by this too.
+const BROWSER_PROFILE_PREFIXES: &[&str] = &[
+    "playwright_", "playwright-", "ms-playwright", "puppeteer", "selenium", "scoped_dir", ".org.chromium.", ".com.google.chrome",
+    ".com.microsoft.edge", "rust_mozprofile", "mozprofile", "chrome-profile", "chrome_profile", "chromium-profile", "chromium_profile",
+    "firefox-profile", "firefox_profile", "http+++", "https+++",
+];
+/// Files a browser's user-data folder holds at its top, or in its `Default` profile: any folder with one of them is a profile
+/// whatever it is called.
+const BROWSER_PROFILE_MARKERS: &[&str] = &[
+    "Local State", "Default/Local Storage", "Default/Cookies", "Default/Network/Cookies", "Default/Login Data", "Default/Preferences",
+    "Local Storage", "prefs.js", "cookies.sqlite", "times.json", "compatibility.ini",
+];
 fn browser_store(real: &Path) -> bool {
     real.components().any(|c| {
         let c = c.as_os_str().to_string_lossy();
-        c.starts_with("playwright_") || c.starts_with("ms-playwright") || matches!(c.as_ref(), "Local Storage" | "Session Storage" | "IndexedDB" | "Cookies" | "cookies.sqlite" | "webappsstore.sqlite")
-    })
+        let lower = c.to_lowercase();
+        BROWSER_STORE_NAMES.contains(&c.as_ref()) || BROWSER_PROFILE_PREFIXES.iter().any(|p| lower.starts_with(p))
+    }) || holds_browser_profile(real)
+}
+/// `real` is, or is inside, a folder that holds a browser profile (looked for on disk at each folder above it, but never at
+/// `/` or the shared root itself: a path of two parts or fewer).
+fn holds_browser_profile(real: &Path) -> bool {
+    real.ancestors().take_while(|d| d.components().count() > 2).any(|d| BROWSER_PROFILE_MARKERS.iter().any(|m| d.join(m).exists()))
 }
 /// The file tools that read: their paths go through [`Scope::read`].
 const READ_TOOLS: &[&str] = &["Read", "Grep", "Glob", "LS", "NotebookRead"];
@@ -1251,6 +1276,12 @@ mod tests {
             ("Read", json!({"file_path": format!("{home}/.mozilla/firefox/x.default/webappsstore.sqlite")})),
             ("Read", json!({"file_path": format!("{home}/.config/chromium/Default/Cookies")})),
             ("Read", json!({"file_path": "/tmp/scratch-profile/Default/Cookies"})),
+            // Round 5: profiles in /tmp whose names have no `playwright_` in them.
+            ("Read", json!({"file_path": "/tmp/puppeteer_dev_chrome_profile-x/Default/Preferences"})),
+            ("Read", json!({"file_path": "/tmp/chrome-profile-x/Default/Login Data"})),
+            ("Read", json!({"file_path": "/tmp/.org.chromium.Chromium.abc123/Default/History"})),
+            ("Read", json!({"file_path": "/tmp/p/storage/default/http+++localhost+3210/ls/data.sqlite"})),
+            ("Grep", json!({"pattern": "ppm-auth-token", "path": "/tmp/selenium-x"})),
             ("Read", json!({"file_path": format!("{home}/.npmrc")})),
             ("Read", json!({"file_path": format!("{home}/.claude.json")})),
             ("Read", json!({"file_path": format!("{home}/.cache/p162/test.log")})),
@@ -1283,6 +1314,27 @@ mod tests {
         }
         for c in [format!("cat {token}"), "cat /proc/1/environ".into(), "tr '\\0' ' ' < /proc/self/environ".into(), format!("ls {home}/.ssh")] {
             assert!(sh(&f, &c).is_some(), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_holds_a_browser_profile_is_fenced_whatever_it_is_called() {
+        use serde_json::json;
+        let f = fx();
+        let dir = tempfile::Builder::new().prefix("zz-notes").tempdir_in("/tmp").unwrap();
+        let file = dir.path().join("a/b.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        assert_eq!(tool(&f, "Read", json!({"file_path": path})), None, "a plain scratch folder is readable");
+        assert_eq!(sh(&f, &format!("cat {path}")), None);
+        // Chrome's user-data folder has a `Local State` at its top; a Firefox profile a `prefs.js`.
+        for marker in ["Local State", "prefs.js"] {
+            std::fs::write(dir.path().join(marker), "{}").unwrap();
+            assert!(tool(&f, "Read", json!({"file_path": path})).is_some(), "{marker}");
+            assert!(tool(&f, "Grep", json!({"pattern": "x", "path": dir.path().to_string_lossy()})).is_some(), "{marker}");
+            assert!(sh(&f, &format!("cat {path}")).is_some(), "{marker}");
+            std::fs::remove_file(dir.path().join(marker)).unwrap();
         }
     }
 
