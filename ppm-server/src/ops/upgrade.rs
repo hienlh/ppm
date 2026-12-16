@@ -699,7 +699,26 @@ pub(crate) fn npm_install_for(exe: &Path, package: &str, platform: &str) -> Opti
     npm_install_for_os(exe, package, platform, cfg!(windows))
 }
 
+/// The `ppm` launcher `npm install -g` writes into its prefix (`BIN_NAME` in scripts/npm-packages.ts).
+fn npm_launcher(prefix: &Path) -> PathBuf {
+    prefix.join("bin").join("ppm")
+}
+
 fn npm_install_for_os(exe: &Path, package: &str, platform: &str, windows: bool) -> Option<NpmInstall> {
+    npm_install_for_with(exe, package, platform, windows, |p| p.exists())
+}
+
+/// `npm_install_for`, with the OS and the file check passed in. On Unix a prefix is npm's only when the `ppm` launcher
+/// sits in it (`<prefix>/bin/ppm`; TS `npmPrefixOf`, ppm/258): a project dependency, a yarn global folder or a pnpm
+/// store has the same `lib/node_modules/<package>` shape, and installing with npm there would write launchers into a
+/// folder npm does not own. Such a copy is refused like any other place PPM cannot update itself.
+fn npm_install_for_with(
+    exe: &Path,
+    package: &str,
+    platform: &str,
+    windows: bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<NpmInstall> {
     let platform_package = format!("{package}-{platform}");
     let pkg_dir = exe.parent()?;
     if !pkg_dir.ends_with(&platform_package) {
@@ -717,7 +736,8 @@ fn npm_install_for_os(exe: &Path, package: &str, platform: &str, windows: bool) 
     if holder.ends_with(package) {
         let global = up(holder, Path::new(package).components().count())?;
         if !windows && global.ends_with("lib/node_modules") {
-            return Some(NpmInstall::Npm { prefix: up(&global, 2)? });
+            let prefix = up(&global, 2)?;
+            return exists(&npm_launcher(&prefix)).then_some(NpmInstall::Npm { prefix });
         }
         // Windows npm: `<prefix>\node_modules`, and only a prefix holding npm's `ppm.cmd` launcher is a global one.
         let prefix = up(&global, 1)?;
@@ -778,7 +798,10 @@ async fn upgrade_npm_install_within(
     cmd.process_group(0);
     let child = cmd
         .spawn()
-        .map_err(|e| format!("Install failed: could not run {}: {e}", program.display()))?;
+        .map_err(|e| {
+            log_warn!("upgrade", "Upgrade install via {} could not start {}: {e}", install.method(), program.display());
+            format!("Install failed: could not run {}: {e}", program.display())
+        })?;
     #[cfg(unix)]
     let group = child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32));
     let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
@@ -805,11 +828,18 @@ async fn upgrade_npm_install_within(
     };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr = stderr.trim();
-        // The end of npm's output names the error; its start is progress and warnings.
-        let tail: String = stderr.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
         let code = out.status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string());
-        return Err(format!("Install failed (exit {code}): {tail}"));
+        // The log gets the whole output (the screen only its end) and the command that ran, so a failure on a
+        // machine nobody can look at is still readable afterwards (TS ppm/258).
+        log_warn!(
+            "upgrade",
+            "Upgrade install via {} failed (exit {code}): {} {}\n{}",
+            install.method(),
+            program.display(),
+            args.join(" "),
+            stderr.trim_end()
+        );
+        return Err(describe_install_failure(&code, &stderr, install, &spec));
     }
     match installed_platform_version(exe) {
         Some(found) if found == version => {
@@ -828,6 +858,35 @@ async fn upgrade_npm_install_within(
             found.map_or_else(|| "missing".to_owned(), |v| format!("still v{v}"))
         )),
     }
+}
+
+/// What the person is told when the install fails (TS `describeInstallFailure`): the end of the package manager's
+/// output (warnings come first and push the error out of the head), and for a permission refusal what to run instead.
+fn describe_install_failure(code: &str, stderr: &str, install: &NpmInstall, spec: &str) -> String {
+    let stderr_trimmed = stderr.trim();
+    // The end of npm's output names the error; its start is progress and warnings.
+    let tail: String = stderr_trimmed.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+    let denied = ["EACCES", "EPERM"].iter().any(|w| {
+        stderr.match_indices(w).any(|(i, _)| {
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            !word(stderr[..i].chars().next_back()) && !word(stderr[i + w.len()..].chars().next())
+        })
+    });
+    let hint = if denied {
+        let place = match install {
+            NpmInstall::Npm { prefix } => prefix,
+            NpmInstall::Bun { root } => root,
+        };
+        format!(
+            " — PPM cannot write to {}. Upgrade by hand with `{}`, as the user (or with the rights) that first \
+             installed PPM, then restart it.",
+            place.display(),
+            install.shown(spec)
+        )
+    } else {
+        String::new()
+    };
+    format!("Install failed (exit {code}): {tail}{hint}")
 }
 
 /// The package updates come from, or none while the name is not the project's (`NPM_PACKAGE_OWNED`).
@@ -2160,6 +2219,8 @@ mod tests {
     #[test]
     fn a_global_npm_or_bun_install_is_recognised_by_where_its_binary_sits() {
         let p = "@hienlh/ppm";
+        // `npm install -g` leaves its `ppm` launcher in `<prefix>/bin`; here every one exists.
+        let npm_install_for = |exe: &Path, package: &str, platform: &str| npm_install_for_with(exe, package, platform, false, |_| true);
         let npm = Path::new("/usr/local/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-x64/ppm");
         assert_eq!(npm_install_for(npm, p, "linux-x64"), Some(NpmInstall::Npm { prefix: "/usr/local".into() }));
         let nvm = Path::new("/home/u/.nvm/versions/node/v22.1.0/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-darwin-arm64/ppm");
@@ -2218,6 +2279,59 @@ mod tests {
         assert_eq!(npm_install_for_os(&bun, "@hienlh/ppm", "win32-x64", true), Some(NpmInstall::Bun { root: bun_root }));
     }
 
+    /// ppm/258: a prefix is npm's only when its `ppm` launcher is there. A yarn global folder, a pnpm store or a
+    /// project dependency has the same `lib/node_modules/<package>` shape but no `<prefix>/bin/ppm` from npm.
+    #[cfg(unix)]
+    #[test]
+    fn a_prefix_is_npms_only_when_the_ppm_launcher_sits_in_it() {
+        let exe = Path::new("/home/u/.config/yarn/global/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-x64/ppm");
+        let launcher = Path::new("/home/u/.config/yarn/global/bin/ppm");
+        assert_eq!(npm_launcher(Path::new("/home/u/.config/yarn/global")), launcher);
+        assert_eq!(npm_install_for_with(exe, NPM_PACKAGE, "linux-x64", false, |p| p == launcher), Some(NpmInstall::Npm { prefix: "/home/u/.config/yarn/global".into() }));
+        assert_eq!(npm_install_for_with(exe, NPM_PACKAGE, "linux-x64", false, |p| p != launcher), None);
+        // A refused one is told it is a package manager's install PPM cannot update itself.
+        assert!(upgrade_refusal(Some(exe), NPM_PACKAGE, "0.28.1").starts_with("This PPM was installed by a package manager"));
+        // Bun's global folder has no npm prefix and needs no launcher.
+        let bun = Path::new("/home/u/.bun/install/global/node_modules/@hienlh/ppm-linux-x64/ppm");
+        assert_eq!(npm_install_for_with(bun, NPM_PACKAGE, "linux-x64", false, |_| false), Some(NpmInstall::Bun { root: "/home/u/.bun".into() }));
+        // On disk: no launcher, no install; with it, one.
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("prefix");
+        let exe = prefix.join("lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-linux-x64/ppm");
+        assert_eq!(npm_install_for(&exe, NPM_PACKAGE, "linux-x64"), None);
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::write(prefix.join("bin/ppm"), "").unwrap();
+        assert_eq!(npm_install_for(&exe, NPM_PACKAGE, "linux-x64"), Some(NpmInstall::Npm { prefix }));
+    }
+
+    /// ppm/258: the person sees the end of the output, and a permission refusal says what to run instead.
+    #[test]
+    fn an_install_failure_shows_the_tail_and_for_a_refusal_the_command() {
+        // A prefix of our own with no npm in it, so the command shown does not depend on this machine's npm.
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().to_string_lossy().into_owned();
+        let npm = NpmInstall::Npm { prefix: dir.path().into() };
+        let spec = "@hienlh/ppm@0.28.1";
+        let noisy = format!("{}npm error code E404", "npm warn deprecated something\n".repeat(40));
+        let said = describe_install_failure("1", &noisy, &npm, spec);
+        assert!(said.starts_with("Install failed (exit 1): ") && said.ends_with("npm error code E404"), "{said}");
+        assert_eq!(said.chars().count(), "Install failed (exit 1): ".len() + 300);
+        let denied = describe_install_failure("243", "npm error code EACCES\nnpm error syscall mkdir", &npm, spec);
+        assert!(denied.starts_with("Install failed (exit 243): npm error code EACCES"), "{denied}");
+        assert!(
+            denied.ends_with(&format!(
+                " — PPM cannot write to {place}. Upgrade by hand with `npm install -g --prefix {place} --no-audit \
+                 --no-fund @hienlh/ppm@0.28.1`, as the user (or with the rights) that first installed PPM, then restart it."
+            )),
+            "{denied}"
+        );
+        assert!(describe_install_failure("1", "operation not permitted: EPERM", &npm, spec).contains("PPM cannot write to"));
+        // Only the whole word counts.
+        assert!(!describe_install_failure("1", "EACCESS_DENIED_BY_PROXY", &npm, spec).contains("PPM cannot write"));
+        let bun = NpmInstall::Bun { root: "/home/u/.bun".into() };
+        assert!(describe_install_failure("1", "EACCES", &bun, spec).contains("PPM cannot write to /home/u/.bun. Upgrade by hand with `BUN_INSTALL=/home/u/.bun bun install -g --no-cache @hienlh/ppm@0.28.1`"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_install_command_stays_on_the_same_install() {
@@ -2255,6 +2369,7 @@ mod tests {
         fs::write(pkg.join("package.json"), r#"{"name":"@hienlh/ppm-linux-x64","version":"0.28.0"}"#).unwrap();
         fs::write(pkg.join("ppm"), "").unwrap();
         fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::write(prefix.join("bin/ppm"), "").unwrap();
         let npm = prefix.join("bin/npm");
         let manifest = pkg.join("package.json");
         crate::test_fakes::write_fake(&npm, &format!(
