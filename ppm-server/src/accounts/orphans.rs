@@ -149,14 +149,12 @@ fn delete_orphans(db: &Connection) -> rusqlite::Result<Forgotten> {
 
 /// Run `work` inside a write transaction taken up front (`BEGIN IMMEDIATE`): all of it or none.
 fn in_write_transaction<T>(db: &Connection, work: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    match work() {
-        Ok(v) => db.execute_batch("COMMIT").map(|()| v),
-        Err(e) => {
-            let _ = db.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+    // The guard rolls back on every early return, a failed COMMIT included: a connection left inside its transaction
+    // would keep the write lock for as long as it lives (the server holds this one for its whole life).
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let v = work()?;
+    tx.commit()?;
+    Ok(v)
 }
 
 /// Remove them, all or none.
@@ -447,9 +445,37 @@ mod tests {
         // The next start: a snapshot that holds both, then the removal.
         let gone = sweep_orphans_at_start(&db, &path).unwrap();
         assert_eq!(gone.bindings, 2);
-        let newest = snapshots_in(tmp.path()).into_iter().max_by_key(|p| std::fs::metadata(p).unwrap().len()).unwrap();
-        let shot = Connection::open_with_flags(&newest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        assert_eq!(count(&shot, "SELECT COUNT(*) FROM managed_session_accounts WHERE account IN ('dead','dead2')"), 2);
+        // Snapshot names have one-second resolution and read_dir has no order, so do not pick "the newest": some snapshot
+        // must hold both rows (the first one, taken before the late write, holds only one of them).
+        let holds_both = snapshots_in(tmp.path()).iter().any(|p| {
+            let shot = Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            count(&shot, "SELECT COUNT(*) FROM managed_session_accounts WHERE account IN ('dead','dead2')") == 2
+        });
+        assert!(holds_both, "the second start's snapshot must hold the late row too");
+    }
+
+    /// A COMMIT that fails (a deferred foreign key checked only there) must not leave the connection inside its
+    /// transaction holding the write lock.
+    #[test]
+    fn a_commit_that_fails_rolls_back_and_frees_the_write_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, path) = file_db(tmp.path());
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+             INSERT INTO parent VALUES (1); INSERT INTO child VALUES (1,1);",
+        )
+        .unwrap();
+        let failed = in_write_transaction(&db, || {
+            db.execute("INSERT INTO child VALUES (3, 98)", []).map(|_| ())
+        });
+        assert!(failed.is_err(), "COMMIT must fail on the dangling reference");
+        assert!(db.is_autocommit(), "the connection must not be left inside its transaction");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM child WHERE id=3"), 0, "the failed write is rolled back");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM child WHERE id=1"), 1, "earlier data stays");
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("PRAGMA busy_timeout=0; BEGIN IMMEDIATE; COMMIT").expect("another connection can take the write lock");
     }
 
     #[test]
