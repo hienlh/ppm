@@ -180,7 +180,8 @@ pub(super) async fn index_base(
         .get("path")
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad("Missing: path"))?;
-    if file.starts_with(['-', '/']) || file.bytes().any(|b| b.is_ascii_control()) {
+    // A leading `-` is a file name; the `--` before `file` below keeps it from being an option.
+    if file.starts_with('/') || file.bytes().any(|b| b.is_ascii_control()) {
         return Err(bad(format!("Invalid file path: \"{file}\"")));
     }
     let mut normalized = Vec::new();

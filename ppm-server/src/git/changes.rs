@@ -217,3 +217,167 @@ pub(super) fn routes() -> Router<Server> {
         .route("/api/project/{name}/git/changes", get(review))
         .route("/api/project/{name}/git/changes/file", get(review))
 }
+
+/// A file whose name starts with `-` is an ordinary file. One of them used to make the whole
+/// Source Control list answer 400 `Invalid file path: "-.png"`, because the name was refused
+/// before git ever saw it. Git is still never allowed to read the name as an option: every call
+/// puts it after `--` and under `--literal-pathspecs`, which these cases check with a name
+/// (`--output=x`) that would otherwise write a file.
+#[cfg(test)]
+mod dash_named_files {
+    use super::*;
+    use axum::http::Uri;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+
+    fn run_git(repo: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            // A global signing or hook config on the machine running the suite must not decide this test.
+            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repository with a committed `-tracked`, then: `-tracked` edited, `--staged` staged,
+    /// `-.png` and `--output=x` untracked.
+    fn setup() -> (tempfile::TempDir, Server, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("-tracked"), "one\n").unwrap();
+        run_git(&repo, &["add", "--", "-tracked"]);
+        run_git(&repo, &["commit", "-qm", "base"]);
+        std::fs::write(repo.join("-tracked"), "two\n").unwrap();
+        std::fs::write(repo.join("--staged"), "s\n").unwrap();
+        run_git(&repo, &["add", "--", "--staged"]);
+        std::fs::write(repo.join("-.png"), PNG).unwrap();
+        std::fs::write(repo.join("--output=x"), "hello\n").unwrap();
+        let server = crate::test_server(&home);
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute(
+                "INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)",
+                [repo.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        (dir, server, repo)
+    }
+
+    /// `api::ok` wraps the answer as `{"ok":true,"data":…}`; the tests read the data.
+    fn data(reply: axum::Json<Value>) -> Value {
+        assert_eq!(reply.0["ok"], true, "{}", reply.0);
+        reply.0["data"].clone()
+    }
+
+    fn q(pairs: &[(&str, &str)]) -> Params {
+        pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+    }
+    fn at(path: &str) -> OriginalUri {
+        OriginalUri(Uri::try_from(path).unwrap())
+    }
+
+    #[tokio::test]
+    async fn source_control_lists_files_named_with_a_leading_dash() {
+        let (_dir, s, repo) = setup();
+        let list = review(
+            State(s.clone()),
+            Path("demo".into()),
+            Query(q(&[])),
+            at("/api/project/demo/git/changes"),
+        )
+        .await
+        .map(data)
+        .unwrap();
+        let files = list["files"].as_array().unwrap();
+        let row = |name: &str| {
+            files.iter().find(|f| f["path"] == name).unwrap_or_else(|| panic!("no row for {name}"))
+        };
+        assert_eq!(row("-tracked")["unstaged"]["added"], 1);
+        assert_eq!(row("-tracked")["unstaged"]["removed"], 1);
+        assert_eq!(row("--staged")["staged"]["added"], 1);
+        assert_eq!(row("--output=x")["unstaged"]["added"], 1);
+        assert_eq!(row("-.png")["unstaged"]["whole"], "binary");
+        // `--output=x` read as an option would have written a file called `x`.
+        assert!(!repo.join("x").exists());
+
+        for name in ["-tracked", "--output=x", "-.png"] {
+            let one = review(
+                State(s.clone()),
+                Path("demo".into()),
+                Query(q(&[("path", name)])),
+                at("/api/project/demo/git/changes/file"),
+            )
+            .await
+            .map(data)
+            .unwrap();
+            assert_eq!(one["path"], name);
+        }
+        let detail = review(
+            State(s),
+            Path("demo".into()),
+            Query(q(&[("path", "--output=x")])),
+            at("/api/project/demo/git/changes/file"),
+        )
+        .await
+        .map(data)
+        .unwrap();
+        assert_eq!(detail["unstaged"]["hunks"][0]["lines"][0]["text"], "hello");
+        assert!(!repo.join("x").exists());
+    }
+
+    #[tokio::test]
+    async fn hunks_blame_diff_and_the_editor_baseline_take_a_leading_dash() {
+        let (_dir, s, repo) = setup();
+        let p = |name: &str| q(&[("path", name)]);
+        let hunks = super::super::hunks::list(State(s.clone()), Path("demo".into()), Query(p("--output=x")))
+            .await
+            .map(data)
+            .unwrap();
+        assert_eq!(hunks["hunks"][0]["lines"][0]["text"], "hello");
+
+        let base = super::super::blob::index_base(State(s.clone()), Path("demo".into()), Query(p("-tracked")))
+            .await
+            .map(data)
+            .unwrap();
+        assert_eq!((base["state"].as_str(), base["content"].as_str()), (Some("ok"), Some("one\n")));
+        let base = super::super::blob::index_base(State(s.clone()), Path("demo".into()), Query(p("-.png")))
+            .await
+            .map(data)
+            .unwrap();
+        assert_eq!(base, json!({"state":"none","reason":"untracked"}));
+
+        let blame = super::super::blame::blame(State(s.clone()), Path("demo".into()), Query(p("-tracked"))).await;
+        assert!(blame.is_ok(), "{:?}", blame.err().map(|e| e.1));
+
+        let f = |name: &str| q(&[("file", name)]);
+        let diff = super::super::blob::file_diff(State(s.clone()), Path("demo".into()), Query(f("--output=x")))
+            .await
+            .map(data)
+            .unwrap();
+        assert!(diff["diff"].as_str().unwrap().contains("+hello"));
+        let full = super::super::blob::full(State(s.clone()), Path("demo".into()), Query(f("-tracked")))
+            .await
+            .map(data)
+            .unwrap();
+        assert_eq!((full["original"].as_str(), full["modified"].as_str()), (Some("one\n"), Some("two\n")));
+        assert!(!repo.join("x").exists());
+    }
+
+    #[test]
+    fn a_path_still_may_not_be_absolute_hold_a_control_character_or_leave_the_repository() {
+        use super::super::hunks::check_path;
+        for ok in ["-.png", "--output=x", "-", "a/-b", "./-x"] {
+            assert!(check_path(ok).is_ok(), "{ok}");
+        }
+        for refused in ["", "/etc/passwd", "a\nb", "a\0b", "../x", "a/../../x", "-/../../x"] {
+            assert!(check_path(refused).is_err(), "{refused:?}");
+        }
+    }
+}
