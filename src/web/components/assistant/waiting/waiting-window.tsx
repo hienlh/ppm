@@ -140,7 +140,12 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
     if (action.type === "move") go(action.by);
     else if (action.type === "choose") detail?.querySelector<HTMLElement>(`[data-question-option="${action.index}"]`)?.click();
     else if (action.type === "read") detail?.querySelector<HTMLElement>("[data-waiting-act='read']")?.click();
-    else {
+    else if (action.type === "act") {
+      // The same buttons a pointer presses, so every check they make (a confirm before something that cannot be undone,
+      // a card that went stale) still happens; a button the card does not have, or that is off, does nothing.
+      const button = section.current?.querySelector<HTMLButtonElement>(`[data-waiting-act='${action.act}']`);
+      if (button && !button.disabled) button.click();
+    } else {
       // Reply: a report's button opens its field; a decision already has its own field, which takes the focus.
       const button = detail?.querySelector<HTMLElement>("[data-waiting-act='reply']");
       if (button) button.click(); else detail?.querySelector<HTMLElement>("[data-decision-reply]")?.focus();

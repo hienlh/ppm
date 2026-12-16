@@ -24,7 +24,7 @@ const FIELDS: Array<{ name: string; card: Card; open: (c: HTMLElement) => Promis
   { name: "decision", card: decision, open: async () => {}, field: "[data-decision-reply]", sent: (_u, held) => held().includes("Reply sent") },
   { name: "question", card: question, open: async () => {}, field: "[data-decision-reply]", sent: (_u, held) => held().includes("Answered “my words”") },
   { name: "report reply", card: report, open: async c => { await act(async () => { c.querySelector<HTMLElement>("[data-waiting-act='reply']")!.click(); }); }, field: "[data-decision-reply]", sent: urls => urls.some(u => u.includes("/reply")) },
-  { name: "rules ask for changes", card: rules, open: async c => { await act(async () => { [...c.querySelectorAll("button")].find(b => b.textContent === "Ask for changes")!.click(); }); }, field: "[data-card-reply-bar] textarea", sent: urls => urls.some(u => u.includes("/reply")) },
+  { name: "rules ask for changes", card: rules, open: async c => { await act(async () => { c.querySelector<HTMLElement>("[data-waiting-act='changes']")!.click(); }); }, field: "[data-card-reply-bar] textarea", sent: urls => urls.some(u => u.includes("/reply")) },
 ];
 
 for (const kind of FIELDS) {

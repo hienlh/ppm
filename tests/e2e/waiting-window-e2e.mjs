@@ -206,7 +206,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
       near(await h(detail.locator("[data-decision-send]")), phone ? 22 : 24, "send button height");
       assert.equal(await detail.locator("[data-decision-send]").isDisabled(), true, "send waits for words");
     }
-    if (k.tag === "approval") for (const label of ["Allow", "Deny"]) near(await h(detail.getByRole("button", { name: label, exact: true })), phone ? 26 : 28, label);
+    if (k.tag === "approval") for (const label of ["Allow", "Deny"]) near(await h(detail.getByRole("button", { name: new RegExp(`^${label}`) })), phone ? 26 : 28, label);
     if (k.tag.startsWith("question")) {
       // the new pinned reply area, not the chat's old form
       assert.ok(await detail.locator("[data-card-question-form]").count());
@@ -219,7 +219,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
       assert.equal(await detail.locator("[data-waiting-question-send]").count(), k.tag === "question-multi" ? 1 : 0, "one send only where choices are ticked first");
       if (k.tag === "question-multi") near(await h(detail.locator("[data-waiting-question-send]")), phone ? 26 : 28, "Send answer height");
     }
-    if (k.tag === "rules") for (const label of ["Approve rule", "Ask for changes", "Reject change"]) near(await h(detail.getByRole("button", { name: label, exact: true })), phone ? 26 : 28, label);
+    if (k.tag === "rules") for (const label of ["Approve rule", "Ask for changes", "Reject change"]) near(await h(detail.getByRole("button", { name: new RegExp(`^${label}`) })), phone ? 26 : 28, label);
     if (k.tag.startsWith("report")) {
       near(await h(detail.getByRole("button", { name: /^Mark as read/ })), phone ? 26 : 28, "Mark as read");
       assert.equal(await detail.locator("textarea").count(), 0, "the reply field appears only after Reply");
@@ -243,7 +243,22 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     }
     // text contrast (4.5:1): the kind label and every enabled primary button
     await audit(detail.locator("[data-card-kind-label]").first(), `${k.tag} kind label`);
-    for (const name of { approval: ["Allow"], rules: ["Approve rule"], report: ["Mark as read"], "report-files": ["Mark as read"] }[k.tag] ?? []) await audit(detail.getByRole("button", { name: new RegExp(`^${name}`) }), `${name} button`);
+    for (const label of { approval: ["Allow"], rules: ["Approve rule"], report: ["Mark as read"], "report-files": ["Mark as read"] }[k.tag] ?? []) {
+      const primary = detail.getByRole("button", { name: new RegExp(`^${label}`) });
+      await audit(primary, `${label} button`);
+      // the key cap inside a filled button reads as well as the button's own label (an outline in the label's colour, on the fill)
+      if (!phone) await audit(primary.locator("kbd"), `${label} key chip`);
+    }
+    // every action has its key cap beside its label on a desktop, none on a phone: approve/allow A, decline/deny/reject D, ask for changes C, read E, reply R
+    const CAPS = { approval: ["A", "D"], rules: ["A", "C", "D"], report: ["E", "R"], "report-files": ["E", "R"] }[k.tag];
+    if (CAPS) {
+      const caps = detail.locator("[data-waiting-act] kbd");
+      assert.equal(await caps.count(), CAPS.length, `${k.tag}: one key cap per action`);
+      assert.deepEqual(await caps.evaluateAll((els) => els.map((e) => e.textContent)), CAPS);
+      for (const cap of await caps.all()) assert.equal(await cap.isVisible(), !phone, `${k.tag}: key caps show on a desktop only`);
+    }
+    for (const cap of await win.locator("[data-waiting-bar] kbd").all()) assert.equal(await cap.isVisible(), !phone, "bar key caps: desktop only");
+    assert.deepEqual(await win.locator("[data-waiting-bar] kbd").evaluateAll((els) => els.map((e) => e.textContent)), ["O", "X"], "Open chat is O, Dismiss is X");
     assert.equal(await win.evaluate((e) => e.scrollWidth <= e.clientWidth + 1, null).catch(() => true), true);
     assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no horizontal scroll");
     await shot(k.tag + "-" + k.n);
@@ -265,7 +280,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
 
   // ---- rules: Ask for changes opens the reply field and focuses it
   await openRow(6);
-  await detail.getByRole("button", { name: "Ask for changes", exact: true }).click();
+  await detail.getByRole("button", { name: /^Ask for changes/ }).click();
   await waitFor("reply field focused", async () => pg.evaluate(() => document.activeElement?.tagName === "TEXTAREA"));
   await shot("rules-ask-for-changes");
 
@@ -389,15 +404,34 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.ok(seen.some((r) => r.label === "Open chat"), "Tab reaches Open chat");
   await shot("keyboard-focus");
 
+  const toastText = async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => ""));
+  // ---- action keys press the same buttons a pointer does (A approve, D decline, C changes, X dismiss), never while typing
+  await openRow(4);
+  let sentKey = pg.waitForRequest((r) => r.url().endsWith("/answer") && r.method() === "POST", { timeout: 15000 });
+  await pg.keyboard.press("a");
+  assert.equal((await sentKey).postDataJSON().decision, "allow", "A allows the approval");
+  await openRow(6);
+  await pg.keyboard.press("c");
+  assert.equal(await pg.evaluate(() => document.activeElement?.tagName), "TEXTAREA", "C opens the reply field");
+  await pg.keyboard.type("a d x c");
+  assert.equal(await detail.locator("[data-card-reply-bar] textarea").inputValue(), "a d x c", "letters type into a field");
+  await pg.keyboard.press("Escape");
+  sentKey = pg.waitForRequest((r) => r.url().includes("/rules/decision") && r.method() === "POST", { timeout: 15000 });
+  await pg.keyboard.press("d");
+  assert.equal((await sentKey).postDataJSON().action, "revert", "D rejects the rules change");
+  await openRow(7);
+  await pg.keyboard.press("x");
+  await waitFor("X dismissed the report", async () => (await toastText()).includes("Marked as read"));
+  await shot("action-keys-done");
+
   // ---- every reply field: Enter sends, Shift+Enter is a new line, an empty Enter does nothing, Esc leaves the field and keeps the draft,
   //      the keys work again afterwards, and a key hint shows beside the field on a desktop (never on a phone)
-  const toastText = async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => ""));
   const replyRequests = []; pg.on("request", (r) => { if (r.url().includes("/reply") && r.method() === "POST") replyRequests.push(r.postDataJSON()); });
   const FIELD_KINDS = [
     { name: "decision", n: 2, open: async () => {}, field: "[data-decision-reply]", sent: async (before) => { await waitFor("decision reply held", async () => (await toastText()).includes("Reply sent")); } },
     { name: "question", n: 5, open: async () => {}, field: "[data-decision-reply]", sent: async () => { await waitFor("question answer held", async () => (await toastText()).includes("Answered “hello world”")); } },
     { name: "report reply", n: 8, open: async () => { await detail.getByRole("button", { name: /^Reply/ }).click(); }, field: "[data-decision-reply]", sent: async (before) => { await waitFor("report reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
-    { name: "rules ask for changes", n: 6, open: async () => { await detail.getByRole("button", { name: "Ask for changes", exact: true }).click(); }, field: "[data-card-reply-bar] textarea", sent: async (before) => { await waitFor("rules reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
+    { name: "rules ask for changes", n: 6, open: async () => { await detail.getByRole("button", { name: /^Ask for changes/ }).click(); }, field: "[data-card-reply-bar] textarea", sent: async (before) => { await waitFor("rules reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
   ];
   for (const f of FIELD_KINDS) {
     await openRow(f.n);
@@ -440,6 +474,8 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     await f.sent(before);
   }
   await shot("reply-keys-done");
+
+
   // ---- empty
   sql("DELETE FROM assistant_cards");
   await pg.goto(base + "/waiting");

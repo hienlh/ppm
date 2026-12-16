@@ -129,11 +129,11 @@ export function ApprovalMirrorCard({ card, onCard }: Props) {
       actions={queued ? undefined : (
         <>
           {complete && (
-            <CardButton variant="primary" disabled={busy} onClick={() => void run(() => answerAssistantCard(card.id, { decision: "allow" }))}>
+            <CardButton act="approve" keyHint="A" variant="primary" disabled={busy} onClick={() => void run(() => answerAssistantCard(card.id, { decision: "allow" }))}>
               <Check className="size-3.5" />Allow
             </CardButton>
           )}
-          <CardButton variant="danger" disabled={busy} onClick={() => void run(() => answerAssistantCard(card.id, { decision: "deny" }))}>
+          <CardButton act="decline" keyHint="D" variant="danger" disabled={busy} onClick={() => void run(() => answerAssistantCard(card.id, { decision: "deny" }))}>
             <X className="size-3.5" />Deny
           </CardButton>
         </>

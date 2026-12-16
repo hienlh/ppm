@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
-  groupWaitingRows, orderedWaitingRows, rowTime, shortSpan, typeCounts, waitedLabel, waitingGroupOf, waitingShortcut, waitingSummary, isExtraKind,
+  groupWaitingRows, orderedWaitingRows, rowTime, shortSpan, typeCounts, waitedLabel, waitingGroupOf, waitingShortcut, waitingSummary, isExtraKind, ACT_KEYS,
 } from "../../src/web/components/assistant/waiting/waiting-inbox-model";
 import { waitingView } from "../../src/web/components/assistant/waiting/window-model";
 import { departureText } from "../../src/web/components/assistant/waiting/use-inbox-announcements";
@@ -104,7 +104,20 @@ describe("keyboard", () => {
     expect(press("e", {}, { ...ctx, isReport: true })).toEqual({ type: "read" });
     expect(press("r")).toEqual({ type: "reply" });
   });
+  it("one letter per button: A approve, D decline, C ask for changes, X dismiss, O open chat", () => {
+    expect(press("a")).toEqual({ type: "act", act: "approve" });
+    expect(press("D")).toEqual({ type: "act", act: "decline" });
+    expect(press("c")).toEqual({ type: "act", act: "changes" });
+    expect(press("x")).toEqual({ type: "act", act: "dismiss" });
+    expect(press("o")).toEqual({ type: "act", act: "chat" });
+  });
+  it("the letters never clash with moving, reading, replying, a digit or Esc", () => {
+    const taken = ["arrowup", "arrowdown", "j", "k", "e", "r", "escape", "enter", ..."123456789".split("")];
+    for (const letter of Object.keys(ACT_KEYS)) expect(taken).not.toContain(letter);
+    expect(new Set(Object.values(ACT_KEYS)).size).toBe(Object.keys(ACT_KEYS).length);
+  });
   it("nothing fires while typing, with a modifier held, or with nothing open", () => {
+    for (const key of ["a", "d", "c", "x", "o"]) { expect(press(key, { inField: true })).toBeNull(); expect(press(key, { metaKey: true })).toBeNull(); expect(press(key, {}, { ...ctx, hasCurrent: false })).toBeNull(); }
     for (const key of ["j", "1", "e", "r", "ArrowDown"]) expect(press(key, { inField: true })).toBeNull();
     for (const mod of ["ctrlKey", "metaKey", "altKey"]) expect(press("r", { [mod]: true })).toBeNull();
     expect(press("j", {}, { ...ctx, hasCurrent: false })).toBeNull();

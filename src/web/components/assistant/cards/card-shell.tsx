@@ -15,6 +15,7 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useCardWindow } from "./card-window-context";
 import { CardWindowShell } from "./card-window-shell";
+import { Kbd } from "../waiting/waiting-kbd";
 import { ChevronDown } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
@@ -83,10 +84,12 @@ export function cardStatusLine(card: AssistantCard): string | null {
   }
 }
 
-export function CardButton({ children, onClick, variant = "default", disabled, secondary, title, act }: {
+export function CardButton({ children, onClick, variant = "default", disabled, secondary, title, act, keyHint }: {
   children: ReactNode; onClick: () => void; variant?: "primary" | "default" | "danger" | "ghost"; disabled?: boolean;
-  /** What the button does, for the inbox's keys (`data-waiting-act`): "read", "reply". */
+  /** What the button does, for the inbox's keys (`data-waiting-act`): "read", "reply", "approve", "decline", "changes". */
   act?: string;
+  /** The key that presses it in the inbox, drawn as a key cap on a desktop (the window's `waitingShortcut` owns the mapping). */
+  keyHint?: string;
   /** A tooltip with the long form of a short label ("Open chat" → "Open manager chat"). */
   title?: string;
   /** A lesser action (Open manager chat, Dismiss): quieter, and one of two per row on a phone. */
@@ -114,6 +117,7 @@ export function CardButton({ children, onClick, variant = "default", disabled, s
       )}
     >
       {children}
+      {keyHint && windowCard && <Kbd onPrimary={variant === "primary"} className="max-md:hidden">{keyHint}</Kbd>}
     </button>
   );
 }

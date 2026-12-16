@@ -9,6 +9,8 @@ import { WAITING_FILTERS, type WaitingKind } from "./window-model";
 import { isExtraKind, TYPE_FILTERS, type WaitingGroup } from "./waiting-inbox-model";
 
 const CHIP = `${TEXT_CONTROL_HEIGHT} inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors`;
+/** The keys the inbox answers to, as the foot of the list shows them (the mapping is `waitingShortcut`'s). */
+const HINTS: ReadonlyArray<readonly [string[], string]> = [[["↑", "↓"], "move"], [["1", "9"], "answer"], [["A"], "approve"], [["D"], "deny"], [["E"], "read"], [["R"], "reply"], [["C"], "changes"], [["X"], "dismiss"], [["O"], "chat"]];
 const COUNT = "text-[10.5px] font-medium tabular-nums text-text-secondary";
 
 /**
@@ -70,8 +72,8 @@ export function WaitingListPane({ loaded, error, groups, total, project, kind, p
           </div>
         )}
       </div>
-      <p className="hidden shrink-0 items-center gap-1 border-t border-border-soft px-3.5 py-2 text-[11px] text-text-secondary md:flex" data-waiting-hint="">
-        <Kbd>↑</Kbd><Kbd>↓</Kbd> move<span className="mx-1">·</span><Kbd>1</Kbd>–<Kbd>9</Kbd> answer<span className="mx-1">·</span><Kbd>E</Kbd> read<span className="mx-1">·</span><Kbd>R</Kbd> reply
+      <p className="hidden shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 border-t border-border-soft px-3.5 py-2 text-[11px] text-text-secondary md:flex" data-waiting-hint="">
+        {HINTS.map(([keys, label]) => <span key={label} className="inline-flex items-center gap-1 whitespace-nowrap">{keys.map((k, i) => <span key={k} className="inline-flex items-center gap-1">{i > 0 && keys[0] === "1" && "–"}<Kbd>{k}</Kbd></span>)}{label}</span>)}
       </p>
     </aside>
   );

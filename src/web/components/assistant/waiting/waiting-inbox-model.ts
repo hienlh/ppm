@@ -83,11 +83,18 @@ export const waitedLabel = (card: AssistantCard, now = Date.now()): string => {
   return t.due ? (t.text === "overdue" ? "Overdue" : `Due in ${t.text.slice(4)}`) : t.text === "now" ? "Just now" : `Waiting ${t.text}`;
 };
 
+/** A button the keys press, named by its `data-waiting-act`: approve/Allow, decline/Deny/Reject, changes, dismiss, chat. */
+export type KeyedAct = "approve" | "decline" | "changes" | "dismiss" | "chat";
+
 export type ShortcutAction =
   | { type: "move"; by: 1 | -1 }
   | { type: "choose"; index: number }
   | { type: "read" }
-  | { type: "reply" };
+  | { type: "reply" }
+  | { type: "act"; act: KeyedAct };
+
+/** One letter per button, none of them ↑↓ j k, E, R, a digit or Esc: A approve/allow, D decline, C ask for changes, X dismiss, O open chat. */
+export const ACT_KEYS: Record<string, KeyedAct> = { a: "approve", d: "decline", c: "changes", x: "dismiss", o: "chat" };
 
 export interface ShortcutKey { key: string; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; inField: boolean }
 export interface ShortcutContext { hasCurrent: boolean; isReport: boolean; choices: number }
@@ -104,5 +111,6 @@ export function waitingShortcut(e: ShortcutKey, ctx: ShortcutContext): ShortcutA
   if (/^[1-9]$/.test(key)) return Number(key) <= ctx.choices ? { type: "choose", index: Number(key) - 1 } : null;
   if (key === "e") return ctx.isReport ? { type: "read" } : null;
   if (key === "r") return { type: "reply" };
+  if (Object.hasOwn(ACT_KEYS, key)) return { type: "act", act: ACT_KEYS[key]! };
   return null;
 }

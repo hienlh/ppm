@@ -155,7 +155,7 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
       actions={(
         <>
           {canApprove || review.loading ? (
-            <CardButton variant="primary" disabled={busy || !hash || !canApprove} onClick={() => decide("approve")}>
+            <CardButton act="approve" keyHint="A" variant="primary" disabled={busy || !hash || !canApprove} onClick={() => decide("approve")}>
               {review.loading ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}{windowCard ? "Approve rule" : "Approve change"}
             </CardButton>
           ) : (
@@ -165,11 +165,11 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
           )}
           {/* In the inbox the change can also be sent back: the words go to the card's chat and the rules stay as they are. */}
           {windowCard && (
-            <CardButton disabled={!card.sessionId} onClick={() => replyTo(card)}>
+            <CardButton act="changes" keyHint="C" disabled={!card.sessionId} onClick={() => replyTo(card)}>
               <MessageCircle className="size-3.5" />Ask for changes
             </CardButton>
           )}
-          <CardButton variant="danger" disabled={busy || !hash} onClick={() => decide("revert")}>
+          <CardButton act="decline" keyHint="D" variant="danger" disabled={busy || !hash} onClick={() => decide("revert")}>
             <Undo2 className="size-3.5" />{windowCard ? "Reject change" : "Revert"}
           </CardButton>
         </>

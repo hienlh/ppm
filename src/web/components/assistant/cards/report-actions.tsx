@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Reply } from "@/lib/icons";
-import { Kbd } from "../waiting/waiting-kbd";
 import { FieldWithHint, enterToSend } from "../waiting/waiting-field-hint";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { applyAssistantCard } from "@/stores/assistant-cards-store";
@@ -47,12 +46,12 @@ export function ReportActions({ card, onCard = applyAssistantCard }: { card: Ass
     {reply && (windowCard ? <FieldWithHint>{field}</FieldWithHint> : field)}    {error && <p role="alert" className="text-xs text-error-ink">{error}</p>}
     {confirmation && <p role="alert" className="text-xs text-warning-ink">{confirmation}</p>}
     <div className="flex items-center gap-2 [&>button]:!w-auto">
-      <CardButton act="read" variant="primary" disabled={busy} onClick={() => void read()}>
-        {windowCard && <Check className="size-3.5" />}{windowCard ? "Mark as read" : "OK (read)"}{windowCard && <Kbd className="border-white/30 bg-white/15 text-inherit max-md:hidden">E</Kbd>}
+      <CardButton act="read" keyHint="E" variant="primary" disabled={busy} onClick={() => void read()}>
+        {windowCard && <Check className="size-3.5" />}{windowCard ? "Mark as read" : "OK (read)"}
       </CardButton>
       {reply
         ? <><CardButton act="send" disabled={busy || (!value.text.trim() && !value.images.length)} onClick={() => void send(value, !!confirmation)}>{confirmation ? "Send anyway" : "Send reply"}</CardButton><CardButton variant="ghost" disabled={busy} onClick={() => setReply(false)}>Cancel</CardButton></>
-        : <CardButton act="reply" disabled={busy || !card.sessionId} onClick={() => setReply(true)}>{windowCard && <Reply className="size-3.5" />}Reply{windowCard && <Kbd className="max-md:hidden">R</Kbd>}</CardButton>}
+        : <CardButton act="reply" keyHint="R" disabled={busy || !card.sessionId} onClick={() => setReply(true)}>{windowCard && <Reply className="size-3.5" />}Reply</CardButton>}
     </div>
   </div>;
 }
