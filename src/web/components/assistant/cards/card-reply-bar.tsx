@@ -70,6 +70,7 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
     const spoken = voice.draft ? voice.reply() : null;
     if (voice.draft ? !spoken : !text.trim()) return;
     setBusy(true); setError(null);
+    let retryForced = false;
     try {
       const result = await replyToAssistantCard(target.cardId, spoken?.text ?? text, force, [], spoken ? { voice: spoken.voice } : {});
       props.onCard?.(result.card);
@@ -77,11 +78,14 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
       close();
     } catch (e) {
       const refusal = cardRefusal(e);
-      if (refusal.error === "confirm" && refusal.question) setQuestion(refusal.question);
+      // A report that was answered meanwhile is replied to as a matter of course: sent again forced, with no question.
+      if (refusal.error === "confirm" && target.report && !force && refusal.card && refusal.card.status !== "open") retryForced = true;
+      else if (refusal.error === "confirm" && refusal.question) setQuestion(refusal.question);
       else setError(refusal.error);
     } finally {
       setBusy(false);
     }
+    if (retryForced) await send(true);
   }
   sendRef.current = send;
   /** Send or Enter: with a voice waiting, the composer's rules decide (now, when ready, or not). */

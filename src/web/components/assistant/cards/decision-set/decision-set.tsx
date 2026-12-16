@@ -61,6 +61,7 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
   const picks = useDecisionSetStore((s) => s.picks);
   const notices = useDecisionSetStore((s) => s.notices);
   const confirms = useDecisionSetStore((s) => s.confirms);
+  const forces = useDecisionSetStore((s) => s.forces);
   const sending = useDecisionSetStore((s) => s.sending);
   const [folded, setFolded] = useState(false);
   const [reviewing, setReviewing] = useState(false);
@@ -268,7 +269,7 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
               notice={dismissError ?? notices[card.id]}
               // "Send anyway" sends the pick; with none left there is nothing to confirm.
               confirm={pick ? confirms[card.id] : undefined}
-              onConfirm={() => pick && void set.sendOne(card, pick.answer, true)}
+              onConfirm={() => pick && void set.sendOne(card, pick.answer, forces[card.id] ? "force" : true)}
               onCancelConfirm={() => setConfirm(card.id, null)}
               onSendNow={(next) => void set.sendOne(card, next)}
             />

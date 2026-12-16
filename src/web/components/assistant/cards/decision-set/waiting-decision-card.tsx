@@ -18,6 +18,7 @@ export function WaitingDecisionCard({ card }: { card: AssistantCard }) {
   const picks = useDecisionSetStore(s => s.picks);
   const notices = useDecisionSetStore(s => s.notices);
   const confirms = useDecisionSetStore(s => s.confirms);
+  const forces = useDecisionSetStore(s => s.forces);
   const sending = useDecisionSetStore(s => s.sending);
   const replyRef = useRef<HTMLTextAreaElement>(null);
   const pick = currentPick(card, picks);
@@ -33,7 +34,7 @@ export function WaitingDecisionCard({ card }: { card: AssistantCard }) {
     onReplyChange={next => pickAnswer(card, next)}
     onSendReply={answer => holdAnswer(card, answer)}
     onSendNow={answer => void set.sendOne(card, answer)}
-    onConfirm={() => { if (pick) void set.sendOne(card, pick.answer, true); }}
+    onConfirm={() => { if (pick) void set.sendOne(card, pick.answer, forces[card.id] ? "force" : true); }}
     onCancelConfirm={() => setConfirm(card.id, null)}
   />;
 }

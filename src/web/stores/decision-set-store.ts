@@ -19,13 +19,15 @@ interface DecisionSetState {
   notices: Record<string, string>;
   /** The server's "send anyway?" for one card, until answered. */
   confirms: Record<string, string>;
+  /** Cards whose "send anyway?" is about a card that no longer waits: Send anyway then forces the words through. */
+  forces: Record<string, true>;
   /** The tabs' order: waiting ids, and those being sent from here. */
   order: string[];
   /** Cards being sent from here right now, as they were when sent. */
   sending: Record<string, AssistantCard>;
 }
 
-const initial = (): DecisionSetState => ({ picks: {}, notices: {}, confirms: {}, order: [], sending: {} });
+const initial = (): DecisionSetState => ({ picks: {}, notices: {}, confirms: {}, forces: {}, order: [], sending: {} });
 
 export const useDecisionSetStore = create<DecisionSetState>(() => initial());
 
@@ -41,6 +43,7 @@ export function pickAnswer(card: AssistantCard, answer: DecisionAnswer | null): 
     picks: answer ? { ...s.picks, [card.id]: { answer, version: cardVersion(card) } } : without(s.picks, card.id),
     notices: without(s.notices, card.id),
     confirms: without(s.confirms, card.id),
+    forces: without(s.forces, card.id),
   }));
 }
 
@@ -62,8 +65,12 @@ export function setNotice(id: string, notice: string | null): void {
   useDecisionSetStore.setState((s) => ({ notices: notice ? { ...s.notices, [id]: notice } : without(s.notices, id) }));
 }
 
-export function setConfirm(id: string, question: string | null): void {
-  useDecisionSetStore.setState((s) => ({ confirms: question ? { ...s.confirms, [id]: question } : without(s.confirms, id) }));
+/** `force`: the question is about a card that no longer waits, so Send anyway sends the words regardless. */
+export function setConfirm(id: string, question: string | null, force = false): void {
+  useDecisionSetStore.setState((s) => ({
+    confirms: question ? { ...s.confirms, [id]: question } : without(s.confirms, id),
+    forces: question && force ? { ...s.forces, [id]: true } : without(s.forces, id),
+  }));
 }
 
 export function setSending(card: AssistantCard, on: boolean): void {
@@ -74,7 +81,7 @@ export function setSending(card: AssistantCard, on: boolean): void {
 export function forgetCard(id: string): void {
   useDecisionSetStore.setState((s) => {
     if (!(id in s.picks) && !(id in s.confirms) && !(id in s.notices)) return s;
-    return { picks: without(s.picks, id), confirms: without(s.confirms, id), notices: without(s.notices, id) };
+    return { picks: without(s.picks, id), confirms: without(s.confirms, id), forces: without(s.forces, id), notices: without(s.notices, id) };
   });
 }
 

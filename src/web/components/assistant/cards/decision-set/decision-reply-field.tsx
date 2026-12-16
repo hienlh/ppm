@@ -14,6 +14,7 @@ import { useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNo
 import { ArrowUp, Paperclip, X } from "@/lib/icons";
 import { cn, randomId } from "@/lib/utils";
 import { downscaleImage } from "@/lib/image-resize";
+import { convertToWebImage, conversionKind } from "@/lib/image-convert";
 import { MAX_REPLY_IMAGES, type ReplyImage } from "@/lib/decision-set/decision-set-model";
 import { INLINE_IMAGE_LIMITS } from "@/lib/image-resize-limits";
 import { QuestionOtherRow, questionInputClass, type QuestionTone } from "@/components/chat/question-form-parts";
@@ -38,8 +39,14 @@ function toBase64(file: Blob): Promise<string> {
   });
 }
 
-/** A picture ready to send, or why it cannot be. */
-async function readPicture(file: File): Promise<ReplyImage | string> {
+/** A picture ready to send, or why it cannot be. A TIFF (a Mac screenshot) is turned into a PNG first; a HEIC (an iPhone photo) is said so. */
+async function readPicture(picked: File): Promise<ReplyImage | string> {
+  let file = picked;
+  if (conversionKind(picked)) {
+    const converted = await convertToWebImage(picked);
+    if ("message" in converted) return converted.message;
+    file = converted.file;
+  }
   if (!file.type.startsWith("image/")) return `${file.name} is not a picture.`;
   const scaled = await downscaleImage(file);
   // Unmeasured, it could be larger than the server takes: the composer sends such a file by path,
@@ -94,7 +101,7 @@ export function DecisionReplyField({ value, onChange, tone, focused, onFocus, in
   }
 
   function onPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
-    const files = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
+    const files = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/") || conversionKind(f));
     if (!files.length) return;
     e.preventDefault();
     void add(files);
@@ -154,7 +161,8 @@ export function DecisionReplyField({ value, onChange, tone, focused, onFocus, in
           <input
             ref={fileInput}
             type="file"
-            accept="image/png,image/jpeg,image/gif,image/webp"
+            // HEIC is left out on purpose: iOS Safari hands a JPEG to a picker that does not list it.
+            accept="image/png,image/jpeg,image/gif,image/webp,image/tiff,.tif,.tiff"
             multiple
             hidden
             onChange={(e) => { const files = [...(e.target.files ?? [])]; e.target.value = ""; void add(files); }}

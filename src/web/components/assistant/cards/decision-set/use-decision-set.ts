@@ -53,7 +53,7 @@ export function landOutcome(card: AssistantCard, answer: DecisionAnswer, outcome
       if (outcome.card) takeCard(outcome.card);
       return { tone: "elsewhere", text: `“${card.title}”: ${outcome.message}` };
     case "confirm":
-      setConfirm(card.id, outcome.question);
+      setConfirm(card.id, outcome.question, outcome.force === true);
       return null;
     case "changed":
     case "failed":
@@ -146,7 +146,8 @@ export function useDecisionSet(scope: (card: AssistantCard) => boolean) {
 
   const land = landOutcome;
 
-  const sendOne = useCallback(async (card: AssistantCard, answer: DecisionAnswer, confirmAge = false) => {
+  /** `confirm`: `true` confirms the card's age, `"force"` sends the words to a card that no longer waits. */
+  const sendOne = useCallback(async (card: AssistantCard, answer: DecisionAnswer, confirm: boolean | "force" = false) => {
     // One send per card at a time: a second press while the first is out does nothing.
     if (useDecisionSetStore.getState().sending[card.id]) return;
     // Held on this card's tab, so what the server says about it (a question, a failure) is read
@@ -155,7 +156,7 @@ export function useDecisionSet(scope: (card: AssistantCard) => boolean) {
     const next = nextWaiting(card.id);
     setSending(card, true);
     setConfirm(card.id, null);
-    const outcome = await sendDecision(card, answer, decisionSendApi, { confirmAge });
+    const outcome = await sendDecision(card, answer, decisionSendApi, { confirmAge: confirm === true, force: confirm === "force" });
     const said = land(card, answer, outcome);
     if (said) {
       // The card left: the next one that waits opens, with a word about the one just sent.

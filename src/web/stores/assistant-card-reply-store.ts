@@ -4,7 +4,7 @@
  * never sticks: the next message after a reply goes to the Assistant again.
  */
 import { create } from "zustand";
-import type { AssistantCard } from "../../shared/assistant-cards";
+import { REPORT_CARD_KINDS, cardWithdrawal, type AssistantCard } from "../../shared/assistant-cards";
 
 export interface CardReplyTarget {
   cardId: string;
@@ -13,12 +13,15 @@ export interface CardReplyTarget {
   /** The chat the card came from: a spoken reply's tidy-up reads it (`useCardVoiceReply`). */
   sessionId?: string | null;
   providerId?: string;
+  /** A done or failed report that its manager did not withdraw: a reply to it after an earlier answer is normal, so it is never asked about. */
+  report?: true;
 }
 
 /** The reply target for a card. */
 export const cardReplyTarget = (card: AssistantCard): CardReplyTarget => ({
   cardId: card.id, projectName: card.projectName, title: card.title, sessionId: card.sessionId,
   ...(card.payload.chat ? { providerId: card.payload.chat.providerId } : {}),
+  ...(REPORT_CARD_KINDS.includes(card.kind) && !cardWithdrawal(card) ? { report: true as const } : {}),
 });
 
 interface CardReplyState {

@@ -12,6 +12,7 @@ import { useSettingsStore } from "@/stores/settings-store";
 import { api } from "@/lib/api-client";
 import { discardChatUpload, uploadChatFile } from "@/lib/chat-upload-client";
 import { downscaleImage } from "@/lib/image-resize";
+import { convertToWebImage, conversionKind } from "@/lib/image-convert";
 import { INLINE_IMAGE_LIMITS } from "@/lib/image-resize-limits";
 import { cn, randomId } from "@/lib/utils";
 import { autoListenReady, voiceEngineInstalled } from "@/lib/voice-reply-client";
@@ -782,7 +783,15 @@ export const MessageInput = memo(function MessageInput({
   /** Process files — always uploads to server. Path resolution only happens via @ picker. */
   const processFiles = useCallback(
     async (files: File[]) => {
-      for (const original of files) {
+      for (const picked of files) {
+        // A TIFF (a Mac screenshot) becomes a PNG before anything else sees it. A HEIC (an iPhone photo), or a TIFF that cannot be
+        // converted, is said so and left out: the message still goes.
+        let original = picked;
+        if (conversionKind(picked)) {
+          const converted = await convertToWebImage(picked);
+          if ("message" in converted) { toast.error(converted.message); continue; }
+          original = converted.file;
+        }
         const id = randomId();
         const isImg = isImageFile(original);
 
