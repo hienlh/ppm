@@ -65,6 +65,8 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
 
   // A card whose answer is held is hidden at once, so the inbox has already moved on to the next one.
   const waiting = useMemo(() => (all ?? []).filter(c => !heldIds.includes(c.id)), [all, heldIds]);
+  // Nothing waits at all: on a phone "You're all caught up" is the screen, not an empty list.
+  const empty = all !== null && !waiting.length;
   const rows = useMemo(() => orderedWaitingRows(waitingView(waiting, project, kind)), [waiting, project, kind]);
   let index = rows.findIndex(c => c.id === selected);
   if (index < 0) index = Math.min(lastIndex.current, rows.length - 1);
@@ -118,7 +120,6 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
     }
   }
 
-  const empty = all !== null && !waiting.length;
   const win = current ? {
     head: <WaitingDetailHead card={current} now={now} />,
     toast: <WaitingToast toast={toast} onUndone={hide} />,
@@ -133,10 +134,10 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
     </header>
     <div className="flex min-h-0 flex-1">
       <WaitingListPane loaded={all !== null} error={loadError} groups={groupWaitingRows(rows)} total={rows.length} project={project} kind={kind} projects={projects}
-        projectCounts={projectCounts} typeCounts={typeCounts} currentId={reading ? current?.id : undefined} unread={unread} now={now} hidden={showCard && !!current}
+        projectCounts={projectCounts} typeCounts={typeCounts} currentId={reading ? current?.id : undefined} unread={unread} now={now} hidden={(showCard && !!current) || empty}
         onType={k => narrow(() => setKind(kind === k ? null : k))} onProject={p => narrow(() => setProject(p))} onKind={k => narrow(() => setKind(k))}
         onSelect={select} onReset={resetFilters} onRetry={resyncOpenCards} />
-      <main className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-bg", (!showCard || !current) && "max-md:hidden")}>
+      <main className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-bg", (!showCard || !current) && !empty && "max-md:hidden")}>
         {current && win ? <>
           <WaitingDetailBar position={index + 1} total={rows.length} onPrev={() => go(-1)} onNext={() => go(1)} onBack={() => setShowCard(false)}
             onOpenChat={() => openCardManagerChat(current)} openChatDisabled={!current.sessionId} busy={dismissing}

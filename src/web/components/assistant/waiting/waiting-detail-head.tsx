@@ -5,9 +5,8 @@ import { cardTime } from "../cards/card-shell";
 import { kindLook, TONE_TILE } from "./waiting-kind-look";
 import { waitedLabel } from "./waiting-inbox-model";
 
-/** Who the request is from, as one line: the server's own provenance wording when the card has it. */
+/** Who the request is from, as one line. */
 export function fromLine(card: AssistantCard): string {
-  if (card.provenance) return card.provenance;
   const when = cardTime(card.createdAt);
   if (card.payload.chat) return `From chat “${escapeHiddenCharacters(card.payload.chat.title)}” in ${card.projectName ?? "PPM"} · ${when}`;
   return card.projectName ? `From the ${card.projectName} manager · ${when}` : `From PPM · ${when}`;
@@ -29,6 +28,8 @@ export function WaitingDetailHead({ card, now = Date.now() }: { card: AssistantC
       </div>
       <h2 className="break-words pt-2 text-lg font-semibold leading-[26px] tracking-[-0.01em] text-text [text-wrap:balance]" data-card-title="">{card.title}</h2>
       <p className="text-xs text-text-secondary" data-waiting-from="">{fromLine(card)}</p>
+      {/* The server's own words about whose text this is (a manager AI's, or PPM's): never dropped. */}
+      {card.provenance && <p className="text-[11px] italic text-text-secondary" data-card-provenance="">{card.provenance}</p>}
     </header>
   );
 }

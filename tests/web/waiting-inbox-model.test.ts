@@ -115,8 +115,8 @@ describe("keyboard", () => {
 describe("what the toast says after a request left", () => {
   const left = (kind: AssistantCard["kind"], status: AssistantCard["status"], answer: Partial<NonNullable<AssistantCard["answer"]>>) =>
     card("x", kind, "a", 1, { status, answer: { by: "user", channel: "ppm", at: 1, ...answer } as AssistantCard["answer"] });
-  it("dismissing and marking read can be undone, answering cannot", () => {
-    expect(departureText(left("needs_decision", "dismissed", {}))).toEqual({ text: "Dismissed", canUndo: true });
+  it("marking a report read can be undone; dismissing a decision and answering cannot (the server only restores reports)", () => {
+    expect(departureText(left("needs_decision", "dismissed", {}))).toEqual({ text: "Dismissed", canUndo: false });
     expect(departureText(left("done", "dismissed", {}))).toEqual({ text: "Marked as read", canUndo: true });
     expect(departureText(left("needs_decision", "answered", { choice: { id: "m", label: "Merge now" } }))).toEqual({ text: "Answered “Merge now”", canUndo: false });
     expect(departureText(left("approval", "answered", { approved: false }))).toEqual({ text: "Denied “Title x”", canUndo: false });

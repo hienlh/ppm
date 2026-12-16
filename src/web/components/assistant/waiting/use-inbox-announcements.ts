@@ -1,8 +1,9 @@
 /**
  * What the inbox says in its toast after something happened to a request the user was looking at:
  *   - an answer waiting out its five seconds: "Answered “Merge now”" with an Undo that takes it back;
- *   - a request dismissed or marked read: Undo brings it back (the server can, a dismissal is not final);
- *   - one answered, allowed, denied or approved: said, with no Undo, because that has been sent.
+ *   - a report marked read: Undo brings it back (the server restores a report the user dismissed);
+ *   - a decision dismissed, or one answered, allowed, denied or approved: said, with no Undo, because
+ *     the server cannot take those back.
  * Nothing is said for what the card's author took back (`announceWithdrawal` does that) or for a card
  * the user never opened here.
  */
@@ -18,7 +19,8 @@ import { undoHeldAnswer, useHeldAnswers } from "./waiting-held-answers";
 export function departureText(card: AssistantCard): { text: string; canUndo: boolean } | null {
   // A bulk "Dismiss all reports" has its own toast and Undo for the whole batch.
   if (card.answer?.by !== "user" || card.answer.bulk || cardWithdrawal(card)) return null;
-  if (card.status === "dismissed") return { text: isReportCard(card) ? "Marked as read" : "Dismissed", canUndo: true };
+  // The server brings back a report the user dismissed (and what its author withdrew), never a dismissed decision.
+  if (card.status === "dismissed") return isReportCard(card) ? { text: "Marked as read", canUndo: true } : { text: "Dismissed", canUndo: false };
   if (card.status !== "answered" && card.status !== "resolved") return null;
   const where = card.answer.channel === "telegram" ? " on Telegram" : "";
   if (card.kind === "approval") return { text: `${card.answer.approved ? "Allowed" : "Denied"} “${card.title}”${where}`, canUndo: false };

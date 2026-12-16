@@ -2,13 +2,13 @@ import { Download, File, FileText, Image, Play, Table } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { formatFileSize, type CardFile } from "../../../../shared/card-files";
-import { cardFileOpenLabel, cardFileView } from "@/lib/card-file-view";
+import { cardFileView } from "@/lib/card-file-view";
 import { cardFileUrl } from "./card-file-url";
 import { openCardFile } from "./open-card-file";
 
 /**
  * The files a manager put on a report card (`payload.files`): one row each with its name, size,
- * its view button and Download. The view button (Read, Play, View, Open) opens the file in an
+ * its view button and Download. The view button (always "Open") opens the file in an
  * ordinary editor tab (`openCardFile`, the same tab a Telegram card's link opens): the file itself
  * while it is still there, else PPM's copy. (A third icon button used to open it in a floating
  * window; it was dropped as unclear: `openCardFile` still takes `inWindow` for a `/card-file/<id>`
@@ -38,7 +38,6 @@ function CardFileRow({ file }: { file: CardFile }) {
   const view = cardFileView(file);
   const Icon = view.mode === "sheet" ? Table : view.mode === "markdown" || view.mode === "code" || view.mode === "document" ? FileText : KIND_ICON[file.kind];
   const thumbnail = file.kind === "image" && file.size <= THUMBNAIL_BYTES;
-  const openLabel = cardFileOpenLabel(view.mode);
   return (
     <li className="overflow-hidden rounded-xl border border-border-soft bg-panel-2" data-card-file={file.kind}>
       <div className="flex min-w-0 items-center gap-2.5 py-2 pl-2.5 pr-2">
@@ -49,7 +48,7 @@ function CardFileRow({ file }: { file: CardFile }) {
         </div>
         {view.mode !== "none" && (
           <Button variant="outline" size="sm" className={TEXT_BUTTON} onClick={() => open()} data-card-file-open>
-            {file.kind === "video" && <Play className="size-3.5" />}{openLabel}
+            {file.kind === "video" && <Play className="size-3.5" />}Open
           </Button>
         )}
         <Button asChild variant="outline" size="sm" className={TEXT_BUTTON}>
