@@ -24,6 +24,7 @@ pub(super) async fn list(State(s): State<Server>) -> api::Reply {
                 .into();
             a["sameAccountAs"] = json!(identities.iter().filter(|other| other["id"] != a["id"] && super::claude_usage::same_identity(a, other)).map(|other| json!({"id":other["id"],"label":other["label"]})).collect::<Vec<_>>());
             a["usageCooldownSeconds"] = json!(super::claude_usage::cooling_down(&id).map(|d| d.as_secs()));
+            a["usageCooldownSource"] = json!(super::claude_usage::cooldown_source(&id));
             a["usageEarlyRetryAvailable"] = json!(super::usage_reset_retry::available(db, &id, chrono::Utc::now().timestamp_millis())?.is_some());
             // A refusal that holds the account (`retry::park`): chats skip it until then, and the card says why.
             let held = settings_store::get(db, &format!("claude_limit_until/{id}"))?

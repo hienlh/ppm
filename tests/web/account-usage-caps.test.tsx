@@ -71,12 +71,21 @@ describe("account card", () => {
   it("explains usage rate limits and offers the elapsed-reset retry", async () => {
     const { AccountCard } = await import("../../src/web/components/settings/accounts/account-card");
     const view = await mount(<AccountCard entry={{accountId:"early",accountLabel:"Alex",accountStatus:"active",isOAuth:true,usage:{}} as never}
-      accountInfo={{usageCooldownSeconds:3600,usageEarlyRetryAvailable:true} as never} isActive={false} />);
+      accountInfo={{usageCooldownSeconds:3600,usageCooldownSource:"usage_endpoint",usageEarlyRetryAvailable:true} as never} isActive={false} />);
     expect(view.container.textContent).toContain("Usage reads are rate-limited; this does not mean chat quota is exhausted.");
     expect(view.container.textContent).toContain("Reset time passed: Refresh can try once now.");
     expect(view.container.textContent).not.toContain("Retry in 60 min");
     await view.unmount();
   });
+  it("does not dismiss a message-probe 429 as unrelated to quota", async () => {
+    const { AccountCard } = await import("../../src/web/components/settings/accounts/account-card");
+    const view = await mount(<AccountCard entry={{accountId:"probe",accountLabel:"Alex",accountStatus:"active",isOAuth:true,usage:{}} as never}
+      accountInfo={{usageCooldownSeconds:3600,usageCooldownSource:"message_probe"} as never} isActive={false} />);
+    expect(view.container.textContent).toContain("this may be the account’s real usage limit");
+    expect(view.container.textContent).not.toContain("this does not mean chat quota is exhausted");
+    await view.unmount();
+  });
+
   it("shows the chip, the held-back line and the caps row", async () => {
     const state = { blocked: block(), fableBlocked: null };
     const { container, unmount } = await mount(

@@ -122,6 +122,7 @@ async fn a_429_with_no_headers_cools_the_token_down_and_any_other_answer_is_an_e
     let e = fetch_account_at(&base, token, token).await.unwrap_err();
     assert_eq!(e.1, "Usage via message 429 — cooldown 120s");
     assert!(cooling_down(token).is_some());
+    assert_eq!(cooldown_source(token), Some("message_probe"));
     cooldowns().remove(token);
     server.abort();
 
@@ -283,6 +284,7 @@ async fn usage_stale_reset_allows_one_manual_retry_not_background_polling() {
         assert_eq!(seen.lock().unwrap().len(),1);
     }).await;
     assert!(read_error(id).unwrap()["message"].as_str().unwrap().contains("Last shown usage may be stale"));
+    assert_eq!(cooldown_source(id), Some("usage_endpoint"));
     cooldowns().remove(id);
     server.abort();
 }

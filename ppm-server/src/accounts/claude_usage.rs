@@ -238,8 +238,8 @@ fn valid_id(id: &str) -> bool {
 /// TS `MIN_COOLDOWN_MS`: a 429 keeps the usage API unasked for at least this long.
 const MIN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 /// Usage-API cooldown deadlines keyed by PPM account id, never by credentials or labels.
-fn cooldowns() -> std::sync::MutexGuard<'static, HashMap<String, std::time::Instant>> {
-    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+fn cooldowns() -> std::sync::MutexGuard<'static, HashMap<String, (std::time::Instant, &'static str)>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::time::Instant, &'static str)>>> = std::sync::OnceLock::new();
     MAP.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 /// TS `coolDown`: `retry-after` seconds (60 when absent), never under a minute. A value with no leading digits is
@@ -251,13 +251,17 @@ fn cool_down(account_id: &str, retry_after: &str, what: &str) -> String {
         return format!("{what} 429 — cooldown NaNs");
     };
     let wait = std::time::Duration::from_secs(seconds).max(MIN_COOLDOWN);
-    if !account_id.is_empty() { cooldowns().insert(account_id.to_owned(), std::time::Instant::now() + wait); }
+    if !account_id.is_empty() { cooldowns().insert(account_id.to_owned(), (std::time::Instant::now() + wait, if what == "Usage API" { "usage_endpoint" } else { "message_probe" })); }
     format!("{what} 429 — cooldown {}s", wait.as_secs())
 }
 /// TS `shouldSkipClaudeAccount`'s last check: the token is still cooling down after a 429.
 pub(crate) fn cooling_down(account_id: &str) -> Option<std::time::Duration> {
-    let until = *cooldowns().get(account_id)?;
+    let (until, _) = *cooldowns().get(account_id)?;
     until.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())
+}
+pub(crate) fn cooldown_source(account_id: &str) -> Option<&'static str> {
+    let (until, source) = *cooldowns().get(account_id)?;
+    (until > std::time::Instant::now()).then_some(source)
 }
 /// Why an account's last usage read failed, by account id, until a read succeeds. Kept in memory only: the card shows
 /// it in place of empty bars, and a restart reads again within one sweep.

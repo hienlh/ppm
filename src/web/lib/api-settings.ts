@@ -49,6 +49,7 @@ export interface AccountInfo {
   sameAccountAs?: { id: string; label: string | null }[];
   usageCooldownSeconds?: number | null;
   usageEarlyRetryAvailable?: boolean;
+  usageCooldownSource?: "usage_endpoint" | "message_probe" | null;
   /** Unix seconds until which chats skip this account (a usage or spend limit refused it), when still ahead. */
   limitUntil?: number | null;
   /** Why the account is on hold, as the refusal named it. */
