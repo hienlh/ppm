@@ -67,14 +67,9 @@ pub(crate) fn static_mode(mode: &str) -> &'static str {
     }
 }
 
-/// The mode a Claude CLI is put in for a chat's `mode`: a design chat in Bypass runs as Smart (its policy is the Smart
-/// one, as when the CLI is spawned).
-pub(crate) fn cli_mode(design: bool, mode: &str) -> &'static str {
-    if design && mode == "bypassPermissions" {
-        "acceptEdits"
-    } else {
-        static_mode(mode)
-    }
+/// Design instructions do not downgrade the permission mode the user selected.
+pub(crate) fn cli_mode(_design: bool, mode: &str) -> &'static str {
+    static_mode(mode)
 }
 
 /// `targetMode`: the mode a chat's live subprocess runs in, or will once a pending stop is over.
@@ -309,7 +304,7 @@ mod tests {
     fn modes_are_static_and_an_unknown_one_asks() {
         assert_eq!(static_mode("bypassPermissions"), "bypassPermissions");
         assert_eq!(static_mode("whatever"), "default");
-        assert_eq!(cli_mode(true, "bypassPermissions"), "acceptEdits", "a design chat never runs in Bypass");
+        assert_eq!(cli_mode(true, "bypassPermissions"), "bypassPermissions");
         assert_eq!(cli_mode(false, "bypassPermissions"), "bypassPermissions");
         assert_eq!(cli_mode(true, "plan"), "plan");
     }

@@ -6297,7 +6297,7 @@ impl Turn {
             .filter(|e| crate::assistant::persona::EFFORT_LEVELS.contains(e))
             .map(str::to_owned);
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
-        let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
+        let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else { mode };
         self.state.lock().unwrap()["turnStop"]=Value::Null;
         let opened_run=self.trace_message(&msg);
         self.preview.lock().unwrap().model=Some(effective_model.clone());
@@ -6968,12 +6968,11 @@ impl Turn {
                             } else {
                                 json!({"behavior":"deny","message":"Denied by user"})
                             };
-                            let save_rule = (entry.hook && approved && v["_fromUserSocket"] == true && v["_recordRemember"] == true)
+                            let save_rule = (approved && v["_fromUserSocket"] == true && v["_recordRemember"] == true)
                                 .then(|| entry.rule.clone())
                                 .flatten();
                             let remember = (v["_recordRemember"] != false
                                 && !restricted
-                                && !design_policy
                                 && turn_origin != crate::assistant::full_mode::TurnOrigin::Internal
                                 && entry.tool != "AskUserQuestion")
                                 .then(|| {
@@ -7591,7 +7590,18 @@ impl Turn {
                                 }
                             }
                             let internal = turn_origin == crate::assistant::full_mode::TurnOrigin::Internal;
-                            if !restricted && !design_policy && !internal && tool_name != "AskUserQuestion" {
+                            let legacy_rule = if !restricted && !internal && tool_name != "AskUserQuestion" {
+                                if self.server.chat_approval_rules.saved_approval(
+                                    &self.server.home, &self.id, Some(&cwd_str), tool_name, &f["request"]["input"],
+                                ).is_some() {
+                                    conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
+                                    continue;
+                                }
+                                super::approval_rules::approval_rule_for(tool_name, &f["request"]["input"])
+                            } else {
+                                None
+                            };
+                            if !restricted && !internal && tool_name != "AskUserQuestion" {
                                 if let Some(matched) = super::remembered_approvals::rule_for(
                                     &self.server,
                                     tool_name,
@@ -7607,7 +7617,7 @@ impl Turn {
                                     continue;
                                 }
                             }
-                            let remember = if !restricted && !design_policy && !internal && tool_name != "AskUserQuestion" {
+                            let remember = if !restricted && !internal && tool_name != "AskUserQuestion" {
                                 super::remembered_approvals::offer_for(
                                     &self.server,
                                     tool_name,
@@ -7623,12 +7633,15 @@ impl Turn {
                                 hook: false,
                                 tool: tool_name.to_owned(),
                                 input: f["request"]["input"].clone(),
-                                rule: None,
+                                rule: legacy_rule.clone(),
                                 hard_limits: Vec::new(),
                                 limit_hook: false,
                             });
                             // A provider's own card carries no `origin` (TS strips it); only PPM's own cards say "ppm".
                             let mut ev = json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"]});
+                            if let Some(rule) = legacy_rule {
+                                ev["rule"] = json!({"label":rule.label,"project":!cwd_str.is_empty()});
+                            }
                             if tool_name == "AskUserQuestion" {
                                 ev["questions"] = json!(crate::assistant::telegram::questions::normalize_claude(&f["request"]["input"]));
                             }
@@ -7657,7 +7670,12 @@ impl Turn {
                                     continue;
                                 }
                                 limit_hits = Some(hits);
-                            } else if mode == "bypassPermissions" || tool_name == "AskUserQuestion" {
+                            } else if mode == "bypassPermissions" {
+                                // An empty hook result defers to the CLI's local/skill permission checks.
+                                // Explicitly honor Bypass here; machine and hard-limit hooks still run independently.
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
+                                continue;
+                            } else if tool_name == "AskUserQuestion" {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
@@ -7718,7 +7736,7 @@ impl Turn {
                             // A turn TS runs outside the chat socket gets none of what the socket adds: no saved or
                             // remembered rule, no Smart answer, no waiver. Its card waits, as TS's does.
                             let internal = turn_origin == crate::assistant::full_mode::TurnOrigin::Internal;
-                            let ruled = !restricted && !design_policy && !internal && fixed_limits.is_empty();
+                            let ruled = !restricted && !internal && fixed_limits.is_empty();
                             if ruled
                                 && self.server.chat_approval_rules.saved_approval(
                                     &self.server.home,
@@ -7797,7 +7815,7 @@ impl Turn {
                             // A kind of request the user chose to have approved without a card. A
                             // hard-limited request matches only a waiver of exactly its limits.
                             let asked = super::smart::asked_limits(smart.as_ref());
-                            let remembering = !restricted && !design_policy && !internal && tool_name != "AskUserQuestion";
+                            let remembering = !restricted && !internal && tool_name != "AskUserQuestion";
                             if remembering {
                                 if let Some(matched) = super::remembered_approvals::rule_for_limits(
                                     &self.server,
@@ -8673,7 +8691,6 @@ impl Turn {
         // The machine guard needs Codex's commands brought to PPM in Bypass too; when only the guard brings them, a
         // command it lets through is accepted at once, as Bypass would have run it.
         let codex_guard_on = crate::machine_guard::settings_now(&self.server).any_on();
-        let codex_guard_only = codex_guard_on && !codex_limits_in_bypass && active_mode=="bypassPermissions" && self.project!="__assistant__";
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass||codex_guard_on){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
@@ -9266,7 +9283,9 @@ impl Turn {
                                         continue;
                                     }
                                 }
-                                if codex_guard_only && !matches!(answer, CodexApprovalAnswer::Mcp(_)) {
+                                if !is_assistant && active_mode == "bypassPermissions" && !codex_limits_in_bypass {
+                                    // A provider may still send a command/MCP approval in unchecked Bypass.
+                                    // PPM-owned DB/vault cards are enforced inside their endpoints, not here.
                                     rpc.send(&json!({"id":f["id"],"result":answer.result(true)})).await?;
                                     continue;
                                 }
@@ -15263,8 +15282,15 @@ async fn a_failed_forced_decline_stops_claude_and_codex_but_antigravity_answers_
 }
 
 #[cfg(all(test, unix))]
+#[path = "approval_test_support.rs"]
+mod approval_test_support;
+#[cfg(all(test, unix))]
+#[path = "bypass_approval_tests.rs"]
+mod bypass_approval_tests;
+
+#[cfg(all(test, unix))]
 #[tokio::test]
-async fn design_policy_ignores_remembered_approvals_across_pre_tool_use_and_can_use_tool() {
+async fn design_policy_honors_remembered_approvals_across_pre_tool_use_and_can_use_tool() {
 
     let tmp = tempfile::tempdir().unwrap();
     let proj_dir = tmp.path().join("demo");
@@ -15353,7 +15379,7 @@ send({
 })
 r2 = recv()
 assert r2["response"]["request_id"] == "req-cut-ls", r2
-# 5. can_use_tool for unstored rememberable command `pwd` (must NOT record under design_policy)
+# 5. can_use_tool for an unstored rememberable command, which is saved after approval.
 send({
     "type": "control_request",
     "request_id": "req-cut-pwd",
@@ -15368,144 +15394,18 @@ assert r3["response"]["request_id"] == "req-cut-pwd", r3
 send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "ok"})
 "#);
 
-    async fn run_probe(
-        server: &Server,
-        proj_dir: &std::path::Path,
-        cli_path: &std::path::Path,
-        sid: &str,
-        mode: &str,
-    ) -> (Vec<Value>, Vec<Value>) {
-        let (events_tx, mut events_rx) = broadcast::channel(64);
-        let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"idle","pendingApproval":null})));
-        let cards: Arc<Mutex<Cards>> = Default::default();
-        let preview: Arc<Mutex<Preview>> = Default::default();
-        let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let (wakes_tx, wakes_rx) = mpsc::channel(4);
-        let (deleted_tx, deleted_rx) = tokio::sync::watch::channel(false);
-        let delete_scope = server.chats.begin_scope();
-        let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cards_watch = cards.clone();
-        let state_watch = state.clone();
-        let mut turn = Turn {
-            provider: Provider::Claude,
-            acp: None,
-            claude_warm: None,
-            cancel_origin: None,
-            last_error: None,
-            cards: cards.clone(),
-            acks: Default::default(),
-            preview: preview.clone(),
-            project: "demo".into(),
-            server: server.clone(),
-            id: sid.to_owned(),
-            cwd: proj_dir.to_path_buf(),
-            events: events_tx.clone(),
-            state: state.clone(),
-            deleted: deleted.clone(),
-            delete_scope: delete_scope.clone(),
-            started: false,
-            queue: Default::default(),
-            held_cards: Vec::new(),
-            trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
-                (*server.home).clone(),
-                sid.to_owned(),
-                "claude",
-                server.vault.scrubber.clone(),
-                Box::new(Vec::new),
-            ))),
-            bash_spy_tasks: Default::default(),
-        };
-        server.chats.0.lock().unwrap().insert(
-            format!("demo/{sid}"),
-            Handle {
-                server: server.weak.clone(),
-                project_path: proj_dir.to_path_buf(),
-                project: "demo".into(),
-                provider: Provider::Claude,
-                wakes: wakes_tx,
-                deleted_signal: deleted_tx,
-                acks: turn.acks.clone(),
-                ack_timeout: std::time::Duration::from_secs(10),
-                cards,
-                tab_results: broadcast::channel(1).0,
-                preview,
-                commands: cmd_tx.clone(),
-                events: events_tx,
-                state,
-                deleted,
-                delete_scope,
-            },
-        );
-        let mut inbox = CommandInbox::new(cmd_rx, wakes_rx, deleted_rx, turn.acks.clone());
-        let cli = cli_path.as_os_str().to_os_string();
-        let mode_s = mode.to_owned();
-        let exec = tokio::spawn(async move {
-            turn.execute_with_cli(
-                json!({
-                    "type": "message",
-                    "content": "probe",
-                    "permissionMode": mode_s,
-                    "clientMessageId": uuid::Uuid::new_v4().to_string(),
-                    "_fromUserSocket": true,
-                }),
-                false,
-                &mut inbox,
-                cli,
-            )
-            .await
-        });
+    use approval_test_support::run_probe;
 
-        let mut approval_cards = Vec::new();
-        let mut auto_approved = Vec::new();
-        loop {
-            let ev = tokio::time::timeout(std::time::Duration::from_secs(15), events_rx.recv())
-                .await
-                .expect("event timeout")
-                .expect("event recv");
-            match ev["type"].as_str() {
-                Some("approval_request") => {
-                    let req_id = ev["requestId"].as_str().unwrap().to_owned();
-                    approval_cards.push(ev);
-                    let ClaimOutcome::Claimed { token, .. } =
-                        cards_watch.lock().unwrap().claim(&state_watch.lock().unwrap(), &req_id)
-                    else {
-                        panic!("expected claimable card for {req_id}");
-                    };
-                    cmd_tx
-                        .send(json!({
-                            "type": "approval_response",
-                            "requestId": req_id,
-                            "_claimToken": token,
-                            "approved": true,
-                            "_fromUserSocket": true,
-                            "_answerBy": "ws",
-                            "_allowRemember": true,
-                            "_recordRemember": true,
-                        }))
-                        .await
-                        .unwrap();
-                }
-                Some("auto_approved") => auto_approved.push(ev),
-                Some("done") => break,
-                _ => {}
-            }
-        }
-        exec.await.unwrap().expect("execute_with_cli");
-        (approval_cards, auto_approved)
-    }
-
-    // 1. Design chat in acceptEdits (design_policy == true): BOTH PreToolUse and can_use_tool
-    // MUST require fresh cards, omit remember/rule offers, and record nothing.
-    let (design_cards, design_auto) = run_probe(&server, &proj_dir, &cli_path, &design_sid, "acceptEdits").await;
-    assert!(design_auto.is_empty(), "design_policy must never auto_approve: {design_auto:?}");
+    // Design Smart keeps its file scope, but explicit remembered approvals apply to both callback paths.
+    let (design_cards, design_auto) = run_probe(&server, &proj_dir, &cli_path, &design_sid, "acceptEdits", "probe").await;
+    assert_eq!(design_auto.len(), 2, "both callbacks honor the stored make rule");
     let design_ids: Vec<&str> = design_cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
-    assert_eq!(design_ids, vec!["req-hook-ls", "req-cut-ls", "req-cut-pwd"]);
+    assert_eq!(design_ids, vec!["req-cut-pwd"]);
     for card in &design_cards {
-        assert!(card.get("remember").is_none(), "design_policy must not offer remember: {card}");
-        assert!(card.get("rule").is_none(), "design_policy must not offer legacy rule: {card}");
+        assert!(card.get("remember").is_some(), "design offers remember: {card}");
+        assert!(card.get("rule").is_some(), "design offers chat/project scope: {card}");
     }
-    // Wait briefly for any async RememberAnswer writer tasks to drain (should be zero writes).
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // The actor waits for recording before taking the next tool call.
     {
         let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
         let (rule_count, use_count): (i64, i64) = db
@@ -15518,14 +15418,14 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
         let tally_count: i64 = db
             .query_row("SELECT COUNT(*) FROM approval_pattern_tallies", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(rule_count, 1, "design_policy must not record new remembered rules");
-        assert_eq!(use_count, 0, "design_policy must not match/touch stored remembered rules");
-        assert_eq!(tally_count, 0, "design_policy must not tally approvals");
+        assert_eq!(rule_count, 2, "design records the newly remembered pwd rule");
+        assert_eq!(use_count, 2, "design matches the make rule on both callbacks");
+        assert_eq!(tally_count, 1, "design records the actual human approval");
     }
 
     // 2. Control check — ordinary chat in default mode (design_policy == false): the SAME stored
     // `make` rule DOES match PreToolUse and auto-approves without a card.
-    let (ord_cards, ord_auto) = run_probe(&server, &proj_dir, &cli_path, &ord_sid, "default").await;
+    let (ord_cards, ord_auto) = run_probe(&server, &proj_dir, &cli_path, &ord_sid, "default", "probe").await;
     assert!(ord_cards.is_empty(), "ordinary chat should auto-approve matching make rule: {ord_cards:?}");
     assert_eq!(ord_auto.len(), 1, "ordinary chat must emit auto_approved for PreToolUse make");
     assert_eq!(ord_auto[0]["requestId"], json!("req-hook-ls"));
@@ -15533,7 +15433,7 @@ send({"type": "result", "subtype": "success", "session_id": sid, "is_error": Fal
     let use_count: i64 = db
         .query_row("SELECT use_count FROM approval_rules WHERE id=?1", [rule_id], |r| r.get(0))
         .unwrap();
-    assert_eq!(use_count, 1, "ordinary chat must touch matching stored rule once");
+    assert_eq!(use_count, 3, "ordinary chat also touches the stored rule once");
 }
 
 #[cfg(test)]
