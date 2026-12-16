@@ -81,20 +81,24 @@ async fn post_install(State(s): State<Server>, body: Bytes) -> Response {
     }
 }
 
-/// `POST /api/speech/tts/uninstall { model? , all? }`: `{ model }` removes that model, `{ all: true }` everything, and
-/// `{}` (what clients from before ppm/177 send) everything only while Supertonic 3 is all that is installed.
+/// What `POST /api/speech/tts/uninstall` removes. Exactly `{}` (what clients from before ppm/177 send: everything, only
+/// while Supertonic 3 is all that is installed), `{ "model": <a catalog id> }` or `{ "all": true }`; anything else
+/// (bad JSON, an array, `null`s, `false`, an unknown id, both keys) is refused, never read as "everything".
+fn removal_of(body: &[u8]) -> Result<install::Removal, String> {
+    let bad = || "expected {}, {\"model\": <id>} or {\"all\": true}".to_string();
+    let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(body) else { return Err(bad()) };
+    match (o.len(), o.get("model"), o.get("all")) {
+        (0, _, _) => Ok(install::Removal::Unnamed),
+        (1, _, Some(Value::Bool(true))) => Ok(install::Removal::All),
+        (1, Some(Value::String(id)), _) => catalog::model(id).map(install::Removal::Model).ok_or_else(|| format!("unknown voice model: {id}")),
+        _ => Err(bad()),
+    }
+}
+
 async fn post_uninstall(State(s): State<Server>, body: Bytes) -> Response {
-    let body = body_object(&body);
-    let what = if body["all"] == true {
-        install::Removal::All
-    } else if let Some(id) = body.get("model").filter(|v| !v.is_null()) {
-        match id.as_str().and_then(catalog::model) {
-            Some(m) => install::Removal::Model(m),
-            // Never read as "everything".
-            None => return err_resp(StatusCode::BAD_REQUEST, format!("unknown voice model: {}", id.as_str().unwrap_or("?"))),
-        }
-    } else {
-        install::Removal::Unnamed
+    let what = match removal_of(&body) {
+        Ok(w) => w,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
     match install::uninstall(&s.home, &s.speech.tts_job, what) {
         Ok(()) => current_status(&s).await,
@@ -343,11 +347,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path().join("home"));
         install::fake_install(&s.home);
-        let r = post_uninstall(State(s.clone()), Bytes::from_static(br#"{"model":"nope"}"#)).await;
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-        assert!(install::installed(&s.home), "nothing was removed");
-        let r = post_uninstall(State(s.clone()), Bytes::from_static(br#"{"model":7}"#)).await;
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        std::fs::write(catalog::license_file(&s.home), br#"{"supertonic-3":{"at":"x"}}"#).unwrap();
+        std::fs::write(catalog::manifest_file(&s.home), br#"{"models":["supertonic-3"]}"#).unwrap();
+        // Every file under the voice folder with its bytes: a refused body must change none of them.
+        fn snapshot(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+            let mut out = Vec::new();
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    out.extend(snapshot(&p).into_iter().map(|(n, b)| (format!("{}/{n}", p.file_name().unwrap().to_string_lossy()), b)));
+                } else {
+                    out.push((p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap()));
+                }
+            }
+            out.sort();
+            out
+        }
+        let before = snapshot(&catalog::tts_dir(&s.home));
+        for body in [
+            &br#"{"model":"nope"}"#[..],
+            br#"{"model":7}"#,
+            br#"{"model":null}"#,
+            br#"{"all":false}"#,
+            br#"{"all":"true"}"#,
+            br#"{"all":true,"model":"nope"}"#,
+            br#"{"all":true,"model":"supertonic-3"}"#,
+            br#"{"other":1}"#,
+            br#"[]"#,
+            br#"null"#,
+            br#"{cut"#,
+            b"",
+        ] {
+            let r = post_uninstall(State(s.clone()), Bytes::from_static(body)).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(body));
+            assert_eq!(snapshot(&catalog::tts_dir(&s.home)), before, "{} removed nothing", String::from_utf8_lossy(body));
+        }
         // The body older web and Android clients send, with Supertonic all there is: everything goes, as before.
         assert_eq!(post_uninstall(State(s.clone()), Bytes::from_static(b"{}")).await.status(), StatusCode::OK);
         assert!(!install::installed(&s.home));
