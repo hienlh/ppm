@@ -34,6 +34,28 @@ pub(crate) struct RunOptions {
     pub on_chunk: Option<OnChunk>,
     /// The scope's `MemoryMax`, in MB ([`memory_max_mb`]); `None` runs it with no limit, as Supertonic always ran.
     pub memory_max_mb: Option<i64>,
+    /// The free memory the process needs, checked right before it is spawned; `None` spawns without asking.
+    pub memory: Option<MemoryGate>,
+}
+
+/// What a job answers when [`MemoryGate`] keeps its process from starting.
+pub(crate) const OUT_OF_MEMORY: &str = "the machine is out of memory";
+
+/// The free memory a speech process needs, asked once the job's turn in the queue has come and nothing else stands
+/// between the check and the spawn: memory can run out while a job waits for the queue, while an install downloads,
+/// or between two pieces of a reply, and `MemoryMax` (only there with a scope) caps a process without making room for
+/// it. The callers' earlier checks stay; this one is the last.
+#[derive(Clone, Copy)]
+pub(crate) struct MemoryGate {
+    pub needs_mb: i64,
+    /// True when too little is free: [`super::memory_too_low`] (its 2048 MB floor included) unless a test says otherwise.
+    pub too_low: fn(i64) -> bool,
+}
+
+impl MemoryGate {
+    pub(crate) fn of(model: &super::catalog::ModelSpec, too_low: Option<fn(i64) -> bool>) -> Self {
+        MemoryGate { needs_mb: model.needs_mb, too_low: too_low.unwrap_or(super::memory_too_low) }
+    }
 }
 
 /// The limits a model's speech process runs under: none for Supertonic (its command line is what it always was); for
@@ -77,6 +99,12 @@ impl Drop for Running {
 pub(crate) async fn run(req: &Request, opts: RunOptions) -> Response {
     let _running = Running::start();
     let _turn = QUEUE.lock().await;
+    if let Some(gate) = opts.memory {
+        if tokio::task::spawn_blocking(move || (gate.too_low)(gate.needs_mb)).await.unwrap_or(false) {
+            plog!(Warn, "tts", "", "speech process not started: the machine is out of memory (it needs {} MB free)", gate.needs_mb);
+            return Response::failed(OUT_OF_MEMORY);
+        }
+    }
     run_once(req, opts).await
 }
 
@@ -310,6 +338,35 @@ mod tests {
         assert_eq!(*got.lock().unwrap(), vec![(vec![1u8, 0, 2, 0], 44_100)]);
         let env = std::fs::read_to_string(dir.path().join("fake-synth.sh.env")).unwrap();
         assert!(env.starts_with(&dir.path().join("lib").to_string_lossy().into_owned()), "{env}");
+    }
+
+    #[tokio::test]
+    async fn memory_is_asked_once_the_queue_is_ours_and_too_little_starts_no_process() {
+        use std::sync::atomic::{AtomicI64, AtomicUsize};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static NEEDS: AtomicI64 = AtomicI64::new(0);
+        fn too_little(needs: i64) -> bool {
+            NEEDS.store(needs, Ordering::SeqCst);
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        let _serial = super::TEST_SERIAL.lock().await;
+        ASKED.store(0, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let cmd = script(dir.path(), &format!("touch '{}'\necho '{{\"ok\":true,\"durationSec\":0.5,\"sampleRate\":44100,\"loadMs\":1,\"synthMs\":2}}'", ran.display()));
+        // Another job holds the queue: memory may run out while this one waits, so it is not asked yet.
+        let held = hold_queue().unwrap();
+        let req = request(dir.path());
+        let job = tokio::spawn(async move { run(&req, RunOptions { command: Some(cmd), memory: Some(MemoryGate { needs_mb: 1_700, too_low: too_little }), ..Default::default() }).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0, "not asked while waiting for the queue");
+        drop(held);
+        let res = job.await.unwrap();
+        assert_eq!(res.error(), Some(OUT_OF_MEMORY));
+        assert_eq!((ASKED.load(Ordering::SeqCst), NEEDS.load(Ordering::SeqCst)), (1, 1_700), "asked once, for what the model needs");
+        assert!(!ran.exists(), "no process was started");
+        assert!(!busy(), "the refused job holds nothing");
     }
 
     #[tokio::test]

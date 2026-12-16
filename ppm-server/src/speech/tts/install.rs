@@ -58,6 +58,8 @@ pub(crate) struct InstallOptions {
     pub synth_command: Option<Vec<OsString>>,
     pub which: Option<fn(&str) -> bool>,
     pub faults: txn::Faults,
+    /// The probe's free-memory check ([`runner::MemoryGate`]); the real one when `None`.
+    pub memory_low: Option<fn(i64) -> bool>,
 }
 
 fn on_path(program: &str) -> bool {
@@ -415,8 +417,21 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
             Some(m) => staged(&m.target),
             None => catalog::component_dir(home, id),
         };
-        let res = runner::run(&probe_request(model, &dir_of, probe.clone()), RunOptions { command: opts.synth_command.clone(), timeout: Some(runner::SYNTH_TIMEOUT * model.timeout_factor), memory_max_mb: runner::memory_max_mb(model), ..Default::default() }).await;
+        let res = runner::run(
+            &probe_request(model, &dir_of, probe.clone()),
+            RunOptions {
+                command: opts.synth_command.clone(),
+                timeout: Some(runner::SYNTH_TIMEOUT * model.timeout_factor),
+                memory_max_mb: runner::memory_max_mb(model),
+                memory: Some(runner::MemoryGate::of(model, opts.memory_low)),
+                ..Default::default()
+            },
+        )
+        .await;
         let _ = std::fs::remove_file(&probe);
+        if res.error() == Some(runner::OUT_OF_MEMORY) {
+            return Err("Too little memory is free to check the downloaded voice; nothing was installed. Try again when more is free".into());
+        }
         if let Some(e) = res.error() {
             return Err(format!("the downloaded engine does not run on this machine: {e}"));
         }
@@ -726,6 +741,7 @@ mod tests {
             model_asset: Some(model),
             synth_command: Some(synth(dir.path(), r#"{"ok":true,"durationSec":0.4,"sampleRate":44100,"loadMs":1,"synthMs":1}"#)),
             which: Some(|_| true),
+            memory_low: Some(|_| false),
             ..Default::default()
         };
         assert_eq!(start(&home, &slot, catalog::MODEL_ID, false, opts.clone()).unwrap_err().message(), "The voice model's license (BigScience OpenRAIL-M) has to be accepted before it is downloaded");
@@ -779,6 +795,7 @@ mod tests {
             model_asset: Some(model),
             synth_command: Some(synth(dir.path(), r#"{"ok":false,"error":"could not load libsherpa-onnx-c-api.so: GLIBC_2.38 not found"}"#)),
             which: Some(|_| true),
+            memory_low: Some(|_| false),
             ..Default::default()
         };
         start(&home, &slot, catalog::MODEL_ID, true, opts).unwrap();
@@ -789,6 +806,39 @@ mod tests {
         assert!(left.is_empty(), "no staging folder is left: {left:?}");
         assert!(!catalog::license_file(&home).exists(), "a failed install leaves no agreement");
         assert!(!catalog::manifest_file(&home).exists());
+        assert_eq!(status(&home, &slot, "linux", "x64", &json!({}))["installed"], false);
+    }
+
+    #[tokio::test]
+    async fn too_little_memory_for_the_probe_starts_no_process_and_installs_nothing() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (lib, model) = setup(dir.path()).await;
+        let slot = JobSlot::default();
+        let ran = dir.path().join("probe-ran");
+        let script = dir.path().join("probe.sh");
+        crate::test_fake_script::write_fake_script(
+            &script,
+            &format!("#!/bin/sh\ncat > /dev/null\ntouch '{}'\necho '{{\"ok\":true,\"durationSec\":0.4,\"sampleRate\":44100,\"loadMs\":1,\"synthMs\":1}}'\n", ran.display()),
+        );
+        let opts = InstallOptions {
+            lib_asset: Some(lib),
+            model_asset: Some(model),
+            synth_command: Some(vec![script.into_os_string()]),
+            which: Some(|_| true),
+            // Short only when asked for this model's own need: the model's figure reaches the check.
+            memory_low: Some(|needs| needs == catalog::SUPERTONIC.needs_mb),
+            ..Default::default()
+        };
+        start(&home, &slot, catalog::MODEL_ID, true, opts).unwrap();
+        let job = finished(&slot).await;
+        assert_eq!(job.error.as_deref(), Some("Too little memory is free to check the downloaded voice; nothing was installed. Try again when more is free"));
+        assert!(!ran.exists(), "the probe's process never started");
+        assert!(!catalog::lib_dir(&home).exists() && !catalog::model_dir(&home).exists(), "nothing was swapped in");
+        let left: Vec<String> = std::fs::read_dir(catalog::models_dir(&home)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(left.is_empty(), "no staging folder is left: {left:?}");
+        assert!(!catalog::license_file(&home).exists() && !catalog::manifest_file(&home).exists(), "no agreement, no manifest");
         assert_eq!(status(&home, &slot, "linux", "x64", &json!({}))["installed"], false);
     }
 
@@ -863,6 +913,7 @@ mod tests {
             synth_command: Some(synth(dir, r#"{"ok":true,"durationSec":0.4,"sampleRate":44100,"loadMs":1,"synthMs":1}"#)),
             which: Some(|_| true),
             faults,
+            memory_low: Some(|_| false),
             ..Default::default()
         }
     }
