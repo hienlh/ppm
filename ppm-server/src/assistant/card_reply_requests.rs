@@ -1,4 +1,4 @@
-//! Durable per-reply state. Never changes the card's decision, buttons or approval history.
+//! Durable per-reply state. Closing a request also dismisses its still-open decision, never approves it.
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -143,8 +143,19 @@ pub fn answer(
     Ok(true)
 }
 pub fn control(db: &Connection, card: &str, reply: &str, action: &str, now: i64) -> rusqlite::Result<bool> {
+    if action == "close" {
+        let tx = db.unchecked_transaction()?;
+        let changed = tx.execute("UPDATE assistant_card_replies SET state='closed',unread=0,updated_at=?3 WHERE card_id=?1 AND id=?2 AND state!='closed'", params![card,reply,now])? > 0;
+        if changed {
+            let decision: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM assistant_cards WHERE id=? AND status='open' AND kind IN ('needs_decision','urgent'))", [card], |r| r.get(0))?;
+            if decision {
+                super::card_store::cas_in(&tx, card, "open", "dismissed", Some(&json!({"by":"user","at":now,"note":"Closed reply request"})), now)?;
+            }
+        }
+        tx.commit()?;
+        return Ok(changed);
+    }
     let sql = match action {
-        "close" => "UPDATE assistant_card_replies SET state='closed',unread=0,updated_at=?3 WHERE card_id=?1 AND id=?2 AND state!='closed'",
         "read" => "UPDATE assistant_card_replies SET unread=0 WHERE card_id=?1 AND id=?2 AND unread=1",
         // Retry asks for status, never replays the user's original action; a new bounded budget.
         "retry" => "UPDATE assistant_card_replies SET state='pending',due_at=?3,manager_reminded=-1,user_notified=0,revision=revision+1,updated_at=?3 WHERE card_id=?1 AND id=?2 AND state NOT IN ('closed','result') AND (manager_reminded=1 OR user_notified=1 OR state='blocked')",
@@ -154,6 +165,13 @@ pub fn control(db: &Connection, card: &str, reply: &str, action: &str, now: i64)
         return db.execute(sql, params![card, reply]).map(|n| n > 0);
     }
     db.execute(sql, params![card, reply, now]).map(|n| n > 0)
+}
+
+/// Stop reminders and unsent notifications when a decision is chosen or dismissed.
+pub fn close_all(db: &Connection, card: &str, now: i64) -> rusqlite::Result<()> {
+    db.execute("UPDATE assistant_card_replies SET state='closed',unread=0,updated_at=?2 WHERE card_id=?1 AND state!='closed'", params![card,now])?;
+    db.execute("UPDATE assistant_reply_outbox SET dispatched=1 WHERE reply_id IN (SELECT id FROM assistant_card_replies WHERE card_id=?)", [card])?;
+    Ok(())
 }
 
 #[cfg(test)]

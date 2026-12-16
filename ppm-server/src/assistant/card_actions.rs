@@ -8,8 +8,8 @@
 //! - **A choice** works the same on a card that offers several: the button names one option by its id, the server looks
 //!   that option up on the stored card and forwards its id and label.
 //! - **A reply** goes word for word to the card's manager chat. A card that no longer waits, or is older than a day,
-//!   asks first. The card is marked answered before the words leave, so a second surface cannot forward too; if the
-//!   forward fails, the card is opened again and the error said.
+//!   asks first. A decision stays open: asking a question never chooses an option or approves its draft.
+//!   Replies on provider approval/question cards still supersede the provider request.
 //!
 //! The card store, the clock and the forward are injected, so a test replays the pinned TS scenarios against fakes.
 use super::card_images::{validate_reply_images, ValidImage};
@@ -573,6 +573,10 @@ async fn answer_by_press<C: Cards, E: Env, F: Forward>(
         return Err(Fail { status: 502, error: format!("Not sent: {error}"), card: current, question: None });
     }
     record_delivery(cards, env, id, &forwarded).await;
+    let mut answered = answered;
+    if let Some(requests) = cards.get(id).await.and_then(|c| c.get("replyRequests").cloned()) {
+        answered["replyRequests"] = requests;
+    }
     Ok(sent_of(answered, forwarded))
 }
 
@@ -759,10 +763,11 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
     if stale && !force && !confirm_age {
         return Err(confirm(card));
     }
-    // An open card is answered by the reply; one closed already is left as it was. A deferred card (allowed only in
-    // PPM) is not: the words still reach the chat, the card keeps waiting.
+    // Questions about a decision do not choose it. Keep its options/OK available on both surfaces;
+    // provider approval/question cards still supersede their outstanding provider request as before.
     let mut answered = false;
-    if card["status"] == "open" && card["payload"]["answerInPpm"] != "review_in_ppm" {
+    if card["status"] == "open" && card["payload"]["answerInPpm"] != "review_in_ppm"
+        && !OK_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or_default()) {
         let note = format!("You replied {}", actor.where_());
         let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":actor.channel,"at":now,"note":note,"delivery":"pending"}))).await;
         if moved.ok {
@@ -791,6 +796,7 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
 
 #[cfg(test)]
 mod tests {
+    mod reply_decision { include!("card_actions_reply_decision_tests.rs"); }
     use super::*;
     use crate::assistant::card_store::{amend_answer, cas, memory_db, read, reopen, restore};
     use rusqlite::{params, Connection};
@@ -1139,7 +1145,12 @@ mod tests {
     }
     scenario!(card_actions_trace_answer, "answer-cards");
     scenario!(card_actions_trace_press, "press-cards");
-    scenario!(card_actions_trace_reply, "reply-cards");
+    #[tokio::test]
+    async fn card_actions_trace_reply() {
+        let got = replay(include_str!("../../../tests/contracts/card-actions-traces/reply-cards.json")).await;
+        let want: Value = serde_json::from_str(include_str!("../../../tests/contracts/card-actions-traces/reply-cards.rust-v9.golden.json")).unwrap();
+        same(&got, &want, "reply-cards v9");
+    }
 
     /// A button that cannot be undone acts only on the second, confirming press, and a press drawn for an older
     /// version of the card (`report_update`) is refused rather than applied to words the user never saw.

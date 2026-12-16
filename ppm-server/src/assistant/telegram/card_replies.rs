@@ -35,7 +35,7 @@ const TOAST_MAX_UNITS: usize = 180;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardPress {
     pub card_id: String,
-    /// `ok`, `choose`, `send_anyway`, `approve`, or `revert`.
+    /// `ok`, `choose`, `dismiss`, `send_anyway`, `approve`, or `revert`.
     pub op: String,
     pub draft_sha256: Option<String>,
     pub option_id: Option<String>,
@@ -83,6 +83,9 @@ pub trait Actions: Send + Sync {
     fn ok(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<Sent, Fail>>;
     fn choose(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<Sent, Fail>>;
     fn reply(&self, id: &str, body: Value, actor: Actor) -> BoxFut<Result<Sent, Fail>>;
+    fn dismiss(&self, _id: &str) -> BoxFut<Result<(), Fail>> {
+        Box::pin(async { Err(Fail {status:400,error:"Dismiss unavailable".into(),card:None,question:None}) })
+    }
     fn decide_rules(&self, _project: &str, _action: &str, _hash: &str) -> BoxFut<Result<(), String>> {
         Box::pin(async { Err("rules decisions are not available".into()) })
     }
@@ -392,6 +395,10 @@ impl CardReplies {
         say: &(dyn Fn(Say) + Sync),
     ) -> String {
         match press.op.as_str() {
+            "dismiss" => match self.actions.dismiss(&press.card_id).await {
+                Ok(()) => { drop_group(); "Dismissed.".into() }
+                Err(f) => units_prefix(f.question.as_deref().unwrap_or(&f.error), TOAST_MAX_UNITS),
+            },
             "ok" | "choose" => {
                 // The card is checked again by the action (still open, still offering this choice): a code outlives
                 // nothing but the card's own state.

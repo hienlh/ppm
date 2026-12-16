@@ -130,6 +130,9 @@ pub(crate) fn cas_in(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &
     if changed == 0 {
         return Ok(Moved { ok: false, card: read(&tx, id)?, waiting_moved: false });
     }
+    if to == "dismissed" {
+        super::card_reply_requests::close_all(tx, id, now)?;
+    }
     let after = read(&tx, id)?;
     Ok(Moved { ok: true, card: after, waiting_moved: is_waiting(&before) })
 }
@@ -175,7 +178,15 @@ pub fn amend_answer(db: &Connection, id: &str, patch: &Value, now: i64) -> rusql
     if let (Some(into), Some(from)) = (answer.as_object_mut(), patch.as_object()) {
         into.extend(from.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    Ok(db.execute("UPDATE assistant_cards SET answer_json=?,updated_at=? WHERE id=? AND status='answered'", params![answer.to_string(), now, id])? > 0)
+    let tx = db.unchecked_transaction()?;
+    let changed = tx.execute("UPDATE assistant_cards SET answer_json=?,updated_at=? WHERE id=? AND status='answered'", params![answer.to_string(), now, id])? > 0;
+    // Only a successfully forwarded button press ends its follow-up obligations. A failed forward
+    // reopens the decision and must retain its requests.
+    if changed && patch.get("delivery").is_some() && (answer["ok"] == true || answer["choice"].is_object()) {
+        super::card_reply_requests::close_all(&tx, id, now)?;
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// Tells every PPM screen about a card: `assistant:card` with the card as it is now, then `assistant:waiting_changed`

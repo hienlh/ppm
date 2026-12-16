@@ -79,7 +79,10 @@ impl Cards for Live {
         let (s, id) = (self.s.clone(), id.to_owned());
         Box::pin(async move {
             let now = now_ms();
-            api::db(s, move |db| Ok(card_store::amend_answer(db, &id, &patch, now)?)).await.unwrap_or(false)
+            let card_id = id.clone();
+            let changed = api::db(s.clone(), move |db| Ok(card_store::amend_answer(db, &id, &patch, now)?)).await.unwrap_or(false);
+            if changed { super::card_reply_service::announce(&s, &card_id).await; }
+            changed
         })
     }
 

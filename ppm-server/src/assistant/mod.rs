@@ -106,6 +106,7 @@ pub(crate) mod user_devices;
 pub(crate) mod card_live;
 pub(crate) mod card_outbound;
 pub(crate) mod card_reply_requests;
+pub(crate) mod card_reply_migration;
 pub(crate) mod card_reply_service;
 pub(crate) mod card_reply_reminders;
 pub(crate) mod card_reply_outbox;

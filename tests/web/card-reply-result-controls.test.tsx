@@ -7,6 +7,25 @@ const { CardWindowContext } = await import("../../src/web/components/assistant/c
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
 afterAll(uninstallDom);
 
+test("text follow-up keeps choices enabled while pending and after its result; real choice disables them", async () => {
+  for (const state of ["pending", "result"] as const) {
+    for (const answered of [false, true]) {
+      const card = { id: "choice", kind: "needs_decision", status: answered ? "answered" : "open", title: "Choose", body: "",
+        payload: { options: [{ id: "a", label: "First" }, { id: "b", label: "Second" }] }, createdAt: 1,
+        projectName: "alpha", sessionId: "manager", okOffered: true,
+        answer: answered ? { by: "user", choice: { id: "a", label: "First" } } : undefined,
+        replyRequests: [{ id: "r", state, reply: "Why?", result: state === "result" ? "Pick First" : "", createdAt: 2, updatedAt: 3 }],
+      } as unknown as Card;
+      const view = await mount(<CardWindowContext.Provider value={{ reply: null }}><DecisionCard card={card} /></CardWindowContext.Provider>);
+      try {
+        const choices = Array.from(view.container.querySelectorAll("button")).filter(b => /First|Second/.test(b.textContent ?? ""));
+        expect(choices.length).toBe(2);
+        expect(choices.every(b => b.disabled === answered)).toBe(true);
+      } finally { await view.unmount(); }
+    }
+  }
+});
+
 test("a review-in-PPM card that remains open also displays its reply result", async () => {
   const { DecisionSetCard } = await import("../../src/web/components/assistant/cards/decision-set/decision-set-card");
   const card = { id: "review", kind: "needs_decision", status: "open", title: "Review", body: "", createdAt: 1, projectName: "alpha",
@@ -15,6 +34,32 @@ test("a review-in-PPM card that remains open also displays its reply result", as
   const view = await mount(<DecisionSetCard card={card} answer={undefined} onAnswer={noop} focusedRow={0} setFocusedRow={noop} replyRef={{ current: null }} onReplyKeyDown={noop} onOpenChat={noop} onDismiss={noop} busy={false} onConfirm={noop} />);
   try { expect(view.container.textContent).toContain("Checked result"); }
   finally { await view.unmount(); }
+});
+
+test("Dismiss accepts pending/progress/result follow-ups; only a real decision elsewhere shows the conflict", async () => {
+  for (const outcome of ["pending", "progress", "result", "real-answer-elsewhere"]) {
+    const card = { id: "dismiss-followup", kind: "needs_decision", status: "open", title: "Choose", body: "", payload: {},
+      createdAt: 1, projectName: "alpha", sessionId: "manager", okOffered: true,
+      replyRequests: [{ id: "r", state: outcome === "result" ? "result" : "pending", reply: "Why?", result: outcome, createdAt: 2, updatedAt: 3 }],
+    } as unknown as Card;
+    const urls: string[] = [];
+    installGlobal("fetch", async (input: string | URL | Request) => {
+      urls.push(String(input));
+      const conflict = outcome === "real-answer-elsewhere";
+      return new Response(JSON.stringify(conflict
+        ? { ok: false, error: "already_answered", card: { ...card, status: "answered", answer: { ok: true } } }
+        : { ok: true, data: { card: { ...card, status: "dismissed" } } }),
+        { status: conflict ? 409 : 200, headers: { "Content-Type": "application/json" } });
+    });
+    const view = await mount(<CardWindowContext.Provider value={{ reply: null }}><DecisionCard card={card} /></CardWindowContext.Provider>);
+    try {
+      const dismiss = Array.from(view.container.querySelectorAll("button")).find(b => b.textContent === "Dismiss");
+      expect(dismiss).toBeDefined(); expect(dismiss!.disabled).toBe(false);
+      await act(async () => { dismiss!.click(); await new Promise(resolve => setTimeout(resolve, 10)); });
+      expect(urls.some(url => url.endsWith("/dismiss"))).toBe(true);
+      expect(view.container.textContent!.includes("This card was already answered elsewhere.")).toBe(outcome === "real-answer-elsewhere");
+    } finally { await view.unmount(); }
+  }
 });
 
 test("Waiting chip remains visible when only reply results are waiting", async () => {

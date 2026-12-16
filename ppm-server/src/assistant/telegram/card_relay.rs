@@ -677,6 +677,11 @@ impl Relay {
             if b.op == Op::Choose { choices.push(json!([key])) } else { others.push(key) }
         }
         // Reading a report decides nothing: reuse the report read route, never the decision OK route.
+        if detail == Detail::Full && card["status"] == "open" && matches!(card["kind"].as_str(), Some("needs_decision" | "urgent")) {
+            others.push(json!({"text":"Dismiss","callback_data":codes.mint(chat, &group, Action::Card(CardPress {
+                card_id:id.into(), op:"dismiss".into(), ..CardPress::default()
+            }))}));
+        }
         if card["status"] == "open" && matches!(card["kind"].as_str(), Some("done" | "failed")) {
             others.push(json!({"text":"OK (read)","callback_data":codes.mint(chat, &group, Action::Report {
                 project: card["projectName"].as_str().map(str::to_owned), page: 0, dismiss: Some(id.to_owned()),
@@ -1612,6 +1617,13 @@ impl Deps for LiveDeps {
 pub struct LiveActions(pub Server);
 
 impl Actions for LiveActions {
+    fn dismiss(&self, id: &str) -> BoxFut<Result<(), Fail>> {
+        let (s,id)=(self.0.clone(),id.to_owned());
+        Box::pin(async move {
+            let live=Live::open(s).await;
+            card_actions::dismiss_card(&id,&live,&live).await.map(|_| ())
+        })
+    }
     fn find(&self, chat: &str, message_id: i64) -> BoxFut<Option<Value>> {
         let (s, chat) = (self.0.clone(), chat.to_owned());
         Box::pin(async move {
@@ -1767,6 +1779,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decision_dismiss_after_text_reply_is_chat_bound_and_keeps_choices() {
+        let r=rig(vec!["5"],Detail::Full);
+        let mut card=decision("text-reply");
+        card["replyRequests"]=json!([{"state":"pending","reply":"Why?"}]);
+        r.relay.send(&[card],None); r.relay.queue.when_idle().await;
+        let sent=r.fake.sent("sendMessage");
+        let buttons=sent[0]["reply_markup"]["inline_keyboard"].as_array().unwrap().iter().flat_map(|r|r.as_array().unwrap()).collect::<Vec<_>>();
+        assert!(buttons.iter().any(|b| b["text"]=="OK"));
+        let dismiss=buttons.iter().find(|b| b["text"]=="Dismiss").unwrap();
+        let code=dismiss["callback_data"].as_str().unwrap();
+        assert!(matches!(r.codes.peek(Some(code),"5"),super::super::buttons::Take::Ok{action:Action::Card(CardPress{op,..}),..} if op=="dismiss"));
+        assert!(!matches!(r.codes.peek(Some(code),"other"),super::super::buttons::Take::Ok{..}));
+    }
+
+    #[tokio::test]
     async fn report_read_button_is_chat_bound_and_uses_report_route_not_decision_ok() {
         for kind in ["done", "failed"] {
             let r = rig(vec!["5"], Detail::Full);
@@ -1838,9 +1865,10 @@ mod tests {
         r.relay.send(&[card.clone()], None);
         r.relay.queue.when_idle().await;
         let rows = r.fake.sent("sendMessage")[0]["reply_markup"]["inline_keyboard"].as_array().unwrap().clone();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0][0]["text"], "1. Yes");
         assert_eq!(rows[1][0]["text"], "2. No");
+        assert_eq!(rows[2][0]["text"], "Dismiss");
 
         let t = rig(vec!["5"], Detail::Title);
         t.relay.send(&[decision("c3")], None);

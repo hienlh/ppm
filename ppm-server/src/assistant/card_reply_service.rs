@@ -61,16 +61,21 @@ pub async fn control(s: Server, card: &str, reply: &str, action: &str) -> Result
     if !matches!(action, "close" | "retry" | "read") {
         return Err(api::bad("Use close, retry or read"));
     }
+    let closing = action == "close";
     let (id, rid, action) = (card.to_owned(), reply.to_owned(), action.to_owned());
     let out = api::db(s.clone(), move |db| {
         if store::get(db, &id, &rid)?.is_none() {
             return Err(api::bad("No such reply on this card"));
         }
-        store::control(db, &id, &rid, &action, jiff::Timestamp::now().as_millisecond())?;
-        Ok(json!({"card":card_store::read(db,&id)?}))
+        let changed = store::control(db, &id, &rid, &action, jiff::Timestamp::now().as_millisecond())?;
+        Ok(json!({"card":card_store::read(db,&id)?,"changed":changed}))
     })
     .await?;
-    announce(&s, card).await;
+    if closing && out["changed"] == true && out["card"]["status"] == "dismissed" {
+        card_store::announce(&s, &out["card"], true, "changed").await;
+    } else {
+        announce(&s, card).await;
+    }
     Ok(out)
 }
 /// Correlation is exact when only one live request belongs to this turn. Acknowledgements stay pending.
