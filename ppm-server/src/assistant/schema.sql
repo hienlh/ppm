@@ -151,10 +151,10 @@ CREATE TABLE IF NOT EXISTS assistant_reply_deliveries (
  PRIMARY KEY(event_id,chat_id)
 );
 
--- Keep legacy unanswered rounds visible, without waking managers about historical work.
+-- Preserve legacy unanswered history without creating new obligations or waking managers.
 INSERT OR IGNORE INTO assistant_card_replies(id,card_id,session_id,origin_json,reply,state,result,created_at,updated_at,due_at,manager_reminded,user_notified,delivery)
 SELECT coalesce(json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.id'),'legacy-'||c.id||'-'||r.key),c.id,c.session_id,'{"channel":"ppm"}',
- coalesce(json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.reply'),''),'blocked','This reply was not completed before durable tracking was enabled.',
+ coalesce(json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.reply'),''),'closed','This reply was not completed before durable tracking was enabled.',
  coalesce(json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.repliedAt'),c.updated_at),c.updated_at,c.updated_at,1,1,'unknown'
 FROM assistant_cards c,json_each(CASE WHEN json_valid(c.answer_json) THEN c.answer_json ELSE '{}' END,'$.followUps') r
 WHERE c.status!='open' AND c.session_id IS NOT NULL AND json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.state') IN ('waiting','unanswered','stopped');

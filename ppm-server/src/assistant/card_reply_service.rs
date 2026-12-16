@@ -97,17 +97,34 @@ pub fn capture(s: &Server, result: &FollowupResult) -> bool {
     }
     let active: i64 = db
         .query_row(
-            "SELECT count(*) FROM assistant_card_replies WHERE session_id=? AND state IN ('pending','blocked')",
+            "SELECT count(*) FROM assistant_card_replies WHERE session_id=? AND state='pending' AND delivery!='failed'",
             [&result.session_id],
             |r| r.get(0),
         )
         .unwrap_or(2);
+    let linked = if active == 1 && !result.stopped && result.new_cards.len() == 1 {
+        result.new_cards.first()
+    } else {
+        None
+    };
     let (body, outcome) = if result.stopped {
-        ("The manager's turn stopped before a result was returned.".to_owned(), "blocked")
+        ("The manager's turn stopped before a result was returned.".to_owned(), "stopped")
     } else if active > 1 {
         (
-            "The manager replied while several requests were pending. Waiting for a result linked to this request.".to_owned(),
+            format!(
+                "The manager replied while several requests were pending. Waiting for an explicit result link.\n\n{}",
+                text
+            ),
             "progress",
+        )
+    } else if let Some(card) = linked {
+        (
+            if text.trim().is_empty() {
+                format!("Result: {}", card.title)
+            } else {
+                text.clone()
+            },
+            "result",
         )
     } else if text.trim().is_empty() {
         ("The manager has not returned a result to this card yet.".to_owned(), "progress")
@@ -127,7 +144,7 @@ pub fn capture(s: &Server, result: &FollowupResult) -> bool {
         reply,
         &body,
         outcome,
-        None,
+        linked.map(|card| card.id.as_str()),
         jiff::Timestamp::now().as_millisecond(),
     )
     .is_ok()
@@ -141,18 +158,17 @@ pub fn capture(s: &Server, result: &FollowupResult) -> bool {
 }
 fn acknowledgement(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
-    lower.len() < 40
-        || [
-            "i'll ",
-            "i will ",
-            "will look",
-            "will check",
-            "để em",
-            "em sẽ",
-            "đang kiểm",
-            "sẽ kiểm",
-            "sẽ làm",
-        ]
-        .iter()
-        .any(|s| lower.starts_with(s))
+    [
+        "i'll ",
+        "i will ",
+        "will look",
+        "will check",
+        "để em",
+        "em sẽ",
+        "đang kiểm",
+        "sẽ kiểm",
+        "sẽ làm",
+    ]
+    .iter()
+    .any(|s| lower.starts_with(s))
 }

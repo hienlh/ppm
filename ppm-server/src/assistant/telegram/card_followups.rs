@@ -283,6 +283,7 @@ impl CardFollowups {
 
 impl CardFollowupSink for CardFollowups {
     fn send_durable(&self,s:&Server,event:&str,d:CardFollowupDelivery)->bool {
+        if d.result.stopped && d.result.origin==Origin::Ppm {return true}
         let mut targets=self.targets(&d);
         if targets.is_empty() && d.result.origin==Origin::Ppm && !(self.deps.quiet)() && self.deps.refs.refs(&d.result.card_id).is_empty() {
             targets=self.deps.fallback_chats.as_ref().map(|chats|chats().into_iter()
@@ -428,6 +429,15 @@ mod tests {
         let db=crate::storage::open_known(&s.home,Some(s.db_id)).unwrap();
         crate::assistant::card_reply_requests::control(&db,"c1","r","close",2).unwrap();
         r.sink.send_durable(&s,"r:result:1",delivery(Origin::Ppm,"Revised"));
+        r.sink.sink_queue().when_idle().await;
+        assert!(r.fake.sent("sendMessage").is_empty());
+    }
+    #[tokio::test]
+    async fn durable_ppm_stop_never_falls_back_to_reachable_chats() {
+        let (_temp,s)=durable_server();let mut r=rig(vec![],Detail::Full,LINK);
+        r.sink.deps.fallback_chats=Some(Arc::new(||vec!["5".into()]));
+        let mut stopped=delivery(Origin::Ppm,"");stopped.result.stopped=true;
+        assert!(r.sink.send_durable(&s,"r:result:1",stopped));
         r.sink.sink_queue().when_idle().await;
         assert!(r.fake.sent("sendMessage").is_empty());
     }

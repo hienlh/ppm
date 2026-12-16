@@ -27,9 +27,17 @@ pub fn finish(s: &Server, event: &str, chat: &str, message: Option<i64>) {
         );
     }
 }
+/// Notifications older than a day expire even while the bridge is disabled. Card results remain durable.
+pub fn expire(db: &Connection, now: i64) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE assistant_reply_outbox SET dispatched=1 WHERE dispatched=0 AND created_at<=?",
+        [now.saturating_sub(24 * 60 * 60_000)],
+    )
+}
 pub async fn tick(s: &Server) {
-    let Some(sink) = SINK.lock().unwrap().clone() else { return };
     let now = jiff::Timestamp::now().as_millisecond();
+    let _ = crate::api::db(s.clone(), move |db| Ok(expire(db, now)?)).await;
+    let Some(sink) = SINK.lock().unwrap().clone() else { return };
     let events = crate::api::db(s.clone(), move |db| {
         let mut query = db.prepare(
             "SELECT o.id,o.reply_id,r.card_id,o.kind,o.revision FROM assistant_reply_outbox o
@@ -75,7 +83,7 @@ pub async fn tick(s: &Server) {
                 origin: Origin::from_value(&request["origin"]).unwrap_or(Origin::Ppm),
                 session_id: request["sessionId"].as_str().unwrap_or_default().to_owned(),
                 text: text.clone(),
-                stopped: false,
+                stopped: request["outcome"] == "stopped",
                 error: None,
                 overflow: false,
                 new_cards: Vec::new(),
@@ -115,6 +123,27 @@ pub async fn tick(s: &Server) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn old_events_expire_even_without_a_bridge_and_never_reappear() {
+        let temp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(temp.path());
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        db.execute("INSERT INTO assistant_cards(id,kind,title,body,payload_json,status,created_at,updated_at) VALUES('c','done','Done','','{}','answered',0,0)",[]).unwrap();
+        store::create(&db, "c", "r", "manager", &json!({}), "Check", 0).unwrap();
+        store::enqueue(&db, "r", "result", 1, 0).unwrap();
+        assert_eq!(expire(&db, 86_399_999).unwrap(), 0);
+        // tick expires before asking for the bridge, including while no sink exists.
+        tick(&s).await;
+        assert_eq!(
+            db.query_row("SELECT dispatched FROM assistant_reply_outbox", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(db);
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        assert_eq!(expire(&db, i64::MAX / 2).unwrap(), 0);
+        assert_eq!(store::get(&db, "c", "r").unwrap().unwrap()["state"], "pending");
+    }
     #[test]
     fn two_pumps_and_restart_cannot_claim_the_same_destination_twice() {
         let temp = tempfile::tempdir().unwrap();

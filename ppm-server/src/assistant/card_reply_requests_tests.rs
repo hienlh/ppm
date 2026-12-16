@@ -101,7 +101,7 @@ fn retry_is_one_new_budget_and_same_result_can_finish_it() {
 fn legacy_unanswered_round_migrates_once_without_reminders() {
     let db = db();
     db.execute(
-        "UPDATE assistant_cards SET session_id='manager',answer_json=? WHERE id='c'",
+        "UPDATE assistant_cards SET project_key='/project',session_id='manager',answer_json=? WHERE id='c'",
         [r#"{"followUps":[{"id":"legacy","state":"unanswered","reply":"Look again"}]}"#],
     )
     .unwrap();
@@ -109,9 +109,46 @@ fn legacy_unanswered_round_migrates_once_without_reminders() {
     db.execute_batch(include_str!("schema.sql")).unwrap();
     assert_eq!(list(&db, "c").unwrap().len(), 2);
     let r = get(&db, "c", "legacy").unwrap().unwrap();
-    assert_eq!(r["state"], "blocked");
+    assert_eq!(r["state"], "closed");
     assert_eq!(r["managerReminded"], true);
     assert_eq!(r["userNotified"], true);
+    control(&db, "c", "r", "close", 1).unwrap();
+    assert!(super::super::report_cleanup::list_waiting(&db, 2, false).unwrap().is_empty());
+    assert!(manager_context(&db, "/project").unwrap().is_empty());
+}
+
+#[test]
+fn failed_delivery_has_no_automatic_reminders_or_escalations() {
+    let db = db();
+    delivery(&db, "r", false, 1).unwrap();
+    let row = get(&db, "c", "r").unwrap().unwrap();
+    assert_eq!(row["state"], "blocked");
+    assert_eq!(row["managerReminded"], true);
+    assert_eq!(row["userNotified"], true);
+    assert!(super::super::card_reply_reminders::due(&db, 10_000_000).unwrap().is_empty());
+}
+
+#[test]
+fn manager_context_matches_each_reply_id_to_escaped_words() {
+    let db = db();
+    db.execute("UPDATE assistant_cards SET project_key='/project' WHERE id='c'", [])
+        .unwrap();
+    create(&db, "c", "r2", "manager", &json!({}), "Second\nrequest", 1).unwrap();
+    let context = manager_context(&db, "/project").unwrap();
+    assert!(context.lines().any(|s| s.contains("reply_id=r ") && s.contains("Please check")));
+    assert!(context
+        .lines()
+        .any(|s| s.contains("reply_id=r2 ") && s.contains("Second\\nrequest")));
+}
+
+#[test]
+fn retry_cannot_reopen_result_or_invalidate_its_unsent_event() {
+    let db = db();
+    assert!(super::super::card_reply_reminders::claim(&db, "r", false, 600_000).unwrap());
+    answer(&db, "c", "r", "Done", "result", None, 600_001).unwrap();
+    assert!(!control(&db, "c", "r", "retry", 600_002).unwrap());
+    assert_eq!(get(&db, "c", "r").unwrap().unwrap()["state"], "result");
+    assert!(super::super::card_reply_outbox::current(&db, "r:result:1").unwrap());
 }
 
 #[test]
