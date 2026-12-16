@@ -14,6 +14,15 @@ static SERVER_ERROR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)api error:\s*5[0-9]{2}\b").unwrap());
 static AUTH_ERROR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)api error:\s*401\b").unwrap());
+/// An organisation's spend limit ("You've hit your org's monthly spend limit · ask your admin to raise it …"). The API
+/// sends it with the `rate_limit` code, but no retry on the same account can succeed until an admin raises the limit or
+/// it resets, so the account is held rather than retried at every turn.
+static SPEND_LIMIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bspend(?:ing)?\s+(?:limit|cap)\b").unwrap());
+/// A reset with its date ("resets Dec 17, 4pm"), which `RESET` alone cannot read.
+static DATED_RESET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)resets?\s+(?:on\s+)?(([A-Za-z]{3,9})\.?\s+([0-9]{1,2}),?\s+(?:at\s+)?([0-9]{1,2})(?::([0-9]{2}))?\s*(am|pm)?)").unwrap()
+});
 
 pub(crate) enum Failure {
     Auth,
@@ -137,6 +146,14 @@ pub(crate) fn classify(frame: &Value) -> Option<Failure> {
             .collect::<String>()
     };
     let lower = text.to_lowercase();
+    // Checked before the error code: a spend limit arrives as `rate_limit`, and retrying it is what sent the same
+    // prompt to every refusing account in turn. Only the CLI's own error records count: a reply that merely talks about
+    // a spend limit must not park the account it ran on.
+    let api_error = result || frame["isApiErrorMessage"] == true || frame["error"].as_str().is_some_and(|e| !e.is_empty());
+    if api_error && SPEND_LIMIT.is_match(&text) {
+        let (label, end) = parse_reset(&text).unwrap_or_else(|| ("later".to_owned(), None));
+        return Some(Failure::Limit(label, end));
+    }
     if result {
         if lower.contains("429")
             || lower.contains("rate limit")
@@ -226,6 +243,9 @@ static IMAGE_REJECTION: LazyLock<Regex> =
 static CLI_SIGN_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)not logged in|please run /login").unwrap());
 
 fn parse_reset(text: &str) -> Option<(String, Option<i64>)> {
+    if let Some(dated) = parse_dated_reset(text) {
+        return Some(dated);
+    }
     let c = RESET.captures(text)?;
     let mut h = c[2].parse::<u32>().ok()?;
     let m = c
@@ -252,6 +272,35 @@ fn parse_reset(text: &str) -> Option<(String, Option<i64>)> {
             }
         });
     Some((c[1].trim().into(), at.map(|v| v.timestamp())))
+}
+
+/// A reset that names its day ("resets Dec 17, 4pm"), read in the host's local time like `parse_reset`. A date already
+/// past this year is next year's.
+fn parse_dated_reset(text: &str) -> Option<(String, Option<i64>)> {
+    let c = DATED_RESET.captures(text)?;
+    let month = match c[2].get(..3)?.to_ascii_lowercase().as_str() {
+        "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5, "jun" => 6,
+        "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10, "nov" => 11, "dec" => 12,
+        _ => return None,
+    };
+    let day = c[3].parse::<u32>().ok()?;
+    let mut h = c[4].parse::<u32>().ok()?;
+    let m = c.get(5).and_then(|v| v.as_str().parse::<u32>().ok()).unwrap_or(0);
+    match c.get(6).map(|v| v.as_str().to_lowercase()).as_deref() {
+        Some("pm") if h < 12 => h += 12,
+        Some("am") if h == 12 => h = 0,
+        _ => {}
+    }
+    let now = Local::now();
+    let at = |year: i32| {
+        chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|d| d.and_hms_opt(h, m, 0))
+            .and_then(|t| Local.from_local_datetime(&t).earliest())
+    };
+    use chrono::Datelike;
+    let this_year = at(now.year())?;
+    let when = if this_year > now { Some(this_year) } else { at(now.year() + 1) };
+    Some((c[1].trim().into(), when.map(|v| v.timestamp())))
 }
 
 /// How many times each Claude account has been refused since it last succeeded, kept in memory as
@@ -288,8 +337,35 @@ pub(crate) async fn auth_failed(s:Server,id:String)->Result<(),api::Failure>{
     update_cooldown(s,id,Some(end),false).await
 }
 
-pub(crate) async fn park(s: Server, id: String, until: Option<i64>) -> Result<(), api::Failure> {
-    update_cooldown(s, id, until, true).await
+/// Holds an account until `until` (an hour when the refusal named no reset): no later turn starts on it or switches to
+/// it before then. `reason` is what the account card shows beside the hold.
+pub(crate) async fn park(s: Server, id: String, until: Option<i64>, reason: &str) -> Result<(), api::Failure> {
+    let (key, why) = (id.clone(), reason.to_owned());
+    update_cooldown(s.clone(), id, until, true).await?;
+    api::db(s, move |db| {
+        let until = crate::basic::settings_store::get(db, &format!("claude_limit_until/{key}"))?.and_then(|v| v.as_i64());
+        crate::basic::settings_store::put(db, &format!("claude_limit_reason/{key}"), &json!(why))?;
+        log_info!("accounts", "claude account {key} on hold until {}: {why}", until.map_or_else(|| "unknown".to_owned(), |t| t.to_string()));
+        Ok(())
+    })
+    .await
+}
+
+/// Why a refusal holds its account, for the account card.
+pub(crate) fn hold_reason(frame: &Value) -> &'static str {
+    let text = frame["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect::<String>();
+    let errors = frame["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    if SPEND_LIMIT.is_match(&text) || SPEND_LIMIT.is_match(&errors) {
+        "The organisation's spend limit is reached (an admin can raise it)"
+    } else {
+        "Usage limit reached"
+    }
 }
 
 async fn update_cooldown(
@@ -507,6 +583,36 @@ mod tests {
             Some(Failure::Limit(_, None))
         ));
         assert!(classify(&assistant("file size limit reached")).is_none());
+    }
+
+    /// The refusal the API sent on 15/12 (ppm/339), as the CLI's synthetic record carries it.
+    fn spend_refusal(reset: &str) -> Value {
+        api_error("rate_limit", "stop_sequence", &format!(
+            "You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage · your weekly limit resets {reset} (Asia/Ho_Chi_Minh)"
+        ))
+    }
+
+    #[test]
+    fn a_spend_limit_holds_the_account_until_its_reset_instead_of_a_rate_limit_retry() {
+        let before = Local::now();
+        let Some(Failure::Limit(label, Some(at))) = classify(&spend_refusal("Dec 17, 4pm")) else {
+            panic!("a spend limit is a hold, not a rate limit")
+        };
+        assert_eq!(label, "Dec 17, 4pm");
+        let reset = Local.timestamp_opt(at, 0).unwrap();
+        use chrono::Datelike;
+        assert_eq!((reset.month(), reset.day(), reset.hour(), reset.minute()), (12, 17, 16, 0));
+        assert!(reset > before && reset - before <= chrono::Duration::days(366));
+        // A time with no date is read as today's or tomorrow's.
+        let Some(Failure::Limit(_, Some(at))) = classify(&spend_refusal("9pm")) else { panic!("9pm") };
+        assert_eq!(Local.timestamp_opt(at, 0).unwrap().hour(), 21);
+        // No reset at all still holds (an hour, `update_cooldown`), never a per-turn retry.
+        assert!(matches!(classify(&api_error("rate_limit", "", "You've hit your org's monthly spend limit")), Some(Failure::Limit(_, None))));
+        assert_eq!(hold_reason(&spend_refusal("9pm")), "The organisation's spend limit is reached (an admin can raise it)");
+        assert_eq!(hold_reason(&assistant("You've hit your session limit · resets at 10:10am")), "Usage limit reached");
+        // A plain rate limit keeps its retry, and a reply that only talks about spend limits is not a refusal at all.
+        assert!(matches!(classify(&api_error("rate_limit", "", "Rate limited")), Some(Failure::Transient)));
+        assert!(classify(&assistant("The org spend limit explains the four copies.")).is_none());
     }
 
     fn api_error(code: &str, stop: &str, text: &str) -> Value {

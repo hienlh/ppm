@@ -48,6 +48,10 @@ export interface AccountInfo {
   hasRefreshToken: boolean;
   sameAccountAs?: { id: string; label: string | null }[];
   usageCooldownSeconds?: number | null;
+  /** Unix seconds until which chats skip this account (a usage or spend limit refused it), when still ahead. */
+  limitUntil?: number | null;
+  /** Why the account is on hold, as the refusal named it. */
+  limitReason?: string | null;
   /** When the current sign-in was made. Null for accounts added before PPM recorded it. */
   grantedAt: number | null;
   /** The OAuth server rejected this account's refresh token; only signing in again fixes it. */
