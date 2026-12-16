@@ -36,7 +36,7 @@ export function cardMenuItems(card: AssistantCard, host?: CardReplyHost): CardMe
       label: "Dismiss",
       destructive: true,
       run: () => {
-        dismissAssistantCard(card.id)
+        dismissAssistantCard(card.id, card.payload.rev ?? 0)
           .then((res) => applyAssistantCard(res.card))
           .catch((e) => toast.error(cardRefusal(e).error));
       },

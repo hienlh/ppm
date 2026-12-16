@@ -113,7 +113,7 @@ pub struct Transition {
 pub trait Cards: Send + Sync {
     fn get(&self, id: &str) -> BoxFut<Option<Value>>;
     /// Clear follow-up requests on an already closed card without rewriting its decision history.
-    fn dismiss_closed(&self, id: &str) -> BoxFut<Transition>;
+    fn dismiss_closed(&self, id: &str) -> BoxFut<Result<Transition, Fail>>;
     /// Moves an open card to `to`; the second caller gets `ok: false` and the card as it is.
     fn transition(&self, id: &str, to: &'static str, answer: Option<Value>) -> BoxFut<Transition>;
     /// Puts a card this caller just answered back to open (only from `answered`).
@@ -430,7 +430,7 @@ pub async fn dismiss_card_as<C: Cards, E: Env>(id: &str, body: &Value, actor: Ac
     let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
     stale_press(&card, body)?;
     if card["status"] != "open" {
-        return match cards.dismiss_closed(id).await {
+        return match cards.dismiss_closed(id).await? {
             Transition { ok:true, card:Some(card) } => Ok(Changed { card, stale:false }),
             moved => Err(Fail {status:409,error:"This card changed meanwhile; try again.".into(),card:moved.card,question:None}),
         };
@@ -845,9 +845,9 @@ mod tests {
     }
 
     impl Cards for Rig {
-        fn dismiss_closed(&self, id: &str) -> BoxFut<Transition> {
-            let moved = super::super::card_store::dismiss_closed(&mut self.db.lock().unwrap(), id, self.now()).unwrap();
-            Box::pin(async move { Transition {ok:moved.ok,card:moved.card} })
+        fn dismiss_closed(&self, id: &str) -> BoxFut<Result<Transition, Fail>> {
+            let (moved, _) = super::super::card_store::dismiss_closed(&mut self.db.lock().unwrap(), id, self.now()).unwrap();
+            Box::pin(async move { Ok(Transition {ok:moved.ok,card:moved.card}) })
         }
         fn get(&self, id: &str) -> BoxFut<Option<Value>> {
             let (db, id) = (self.db.clone(), id.to_owned());

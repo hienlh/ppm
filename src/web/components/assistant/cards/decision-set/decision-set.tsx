@@ -105,7 +105,7 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
     if (!card) return;
     setDismissError(null);
     try {
-      const res = await dismissAssistantCard(card.id);
+      const res = await dismissAssistantCard(card.id, card.payload.rev ?? 0);
       // Dismissed is answered: the card leaves the set, and the next one waiting opens.
       forgetCard(card.id);
       applyAssistantCard(res.card);

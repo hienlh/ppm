@@ -8,6 +8,7 @@ pub(crate) fn routes() -> Router<Server> {
         .route("/api/assistant/cards/mcp-sign-in",get(super::mcp_sign_in_notice::list_route))
         .route("/api/assistant/cards/dismiss-reports",post(dismiss_reports_route))
         .route("/api/assistant/cards/restore-reports",post(restore_reports_route))
+        .route("/api/assistant/cards/{id}",get(single_card))
         .route("/api/assistant/cards/{id}/rules-change",get(rules_change))
         .route("/api/assistant/cards/{id}/answer",post(answer))
         .route("/api/assistant/cards/{id}/ok",post(ok_route))
@@ -81,10 +82,16 @@ async fn answer(State(s):State<Server>,Path(id):Path<String>,raw:Bytes)->ActionR
     let live=card_live::Live::open(s.clone()).await;
     Ok(shown(&s,changed(card_actions::answer_card(&id,&body,&live,&live,&live).await)).await)
 }
-async fn dismiss(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
+async fn single_card(State(s):State<Server>,Path(id):Path<String>)->Reply {
+    card_id(&id)?;
+    let card=api::db(s,move|db| Ok(card_store::read(db,&id)?)).await?;
+    let Some(card)=card else {return Err(Failure(StatusCode::NOT_FOUND,"No such card".into()))};
+    Ok(api::ok(json!({"card":card})))
+}
+async fn dismiss(State(s):State<Server>,Path(id):Path<String>,raw:Bytes)->ActionReply{
     card_id(&id)?;
     let live=card_live::Live::open(s.clone()).await;
-    Ok(shown(&s,changed(card_actions::dismiss_card(&id,&live,&live).await)).await)
+    Ok(shown(&s,changed(card_actions::dismiss_card_as(&id,&if raw.is_empty(){json!({})}else{json_body(&raw)?},card_actions::Actor{channel:"ppm".into(),..Default::default()},&live,&live).await)).await)
 }
 async fn restore(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
     card_id(&id)?;

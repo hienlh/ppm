@@ -17,7 +17,7 @@ pub fn claim(db: &Connection, event: &str, chat: &str) -> rusqlite::Result<bool>
 }
 /// Recheck immediately before sending, including after queue delays or retries.
 pub fn current(db: &Connection, event: &str) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_reply_outbox o JOIN assistant_card_replies r ON r.id=o.reply_id WHERE o.id=? AND r.state!='closed' AND r.revision=o.revision AND (o.kind!='overdue' OR r.state!='result'))",[event],|r|r.get(0))
+    db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_reply_outbox o JOIN assistant_card_replies r ON r.id=o.reply_id WHERE o.id=? AND r.state!='closed' AND r.revision=o.revision AND (o.kind!='overdue' OR (r.state!='result' AND NOT EXISTS(SELECT 1 FROM assistant_cards c WHERE c.id=r.card_id AND c.status='dismissed' AND json_extract(c.answer_json,'$.withdrawn') IS NOT NULL))))",[event],|r|r.get(0))
 }
 pub fn finish(s: &Server, event: &str, chat: &str, message: Option<i64>) {
     if let Ok(db) = crate::storage::open_known(&s.home, Some(s.db_id)) {
@@ -90,7 +90,7 @@ pub(crate) async fn tick_with_sink(s: &Server, sink: &dyn CardFollowupSink, now:
         // A newer result supersedes an unsent notice; closing never resurrects reminders.
         let stale = request["state"] == "closed"
             || request["revision"].as_i64() != Some(revision)
-            || (kind == "overdue" && request["state"] == "result");
+            || (kind == "overdue" && (request["state"] == "result" || (card["status"] == "dismissed" && card_store::truthy(&card["answer"]["withdrawn"]))));
         let sent = if stale {
             true
         } else {

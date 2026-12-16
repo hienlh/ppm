@@ -396,7 +396,14 @@ impl CardReplies {
     ) -> String {
         match press.op.as_str() {
             "dismiss" => match self.actions.dismiss(&press.card_id, json!({"rev":press.rev}), Self::actor(chat, None, None)).await {
-                Ok(()) => { drop_group(); "Dismissed.".into() }
+                Ok(()) => {
+                    drop_group();
+                    match self.actions.get(&press.card_id).await {
+                        Some(card) if card["status"] == "answered" || card["status"] == "resolved" => "Already answered; follow-ups cleared.".into(),
+                        Some(card) if super::super::card_store::truthy(&card["answer"]["withdrawn"]) => "Withdrawn; follow-ups cleared.".into(),
+                        _ => "Dismissed.".into(),
+                    }
+                }
                 Err(f) if f.error == "already_answered" => "This card was already answered or dismissed.".into(),
                 Err(f) => units_prefix(f.question.as_deref().unwrap_or(&f.error), TOAST_MAX_UNITS),
             },

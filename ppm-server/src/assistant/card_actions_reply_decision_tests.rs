@@ -360,7 +360,7 @@ async fn withdrawn_reply_matrix_leaves_waiting_and_dismiss_clears_history_reques
         }
         let failure=choose_card_option("c",&json!({"optionId":"a"}),Actor::default(),&rig,&rig,&rig).await.err().unwrap();
         assert!(failure.question.unwrap().contains("withdrawn"));
-        assert_eq!(phone_press(&rig,"dismiss").await,"Dismissed.");
+        assert_eq!(phone_press(&rig,"dismiss").await,"Withdrawn; follow-ups cleared.");
         assert_closed(&rig);
         assert_eq!(rig.get("c").await.unwrap()["answer"]["withdrawn"],withdrawal["withdrawn"]);
         assert!(dismiss_card("c",&rig,&rig).await.is_ok());
@@ -378,6 +378,7 @@ async fn closed_decisions_and_reports_can_be_cleared_without_overwriting_answers
         requests::answer(&rig.db.lock().unwrap(),"c","r","Done","result",None,1001).unwrap();
         rig.db.lock().unwrap().execute("UPDATE assistant_cards SET status=?1,kind=?2,answer_json=?3 WHERE id='c'",rusqlite::params![status,kind,answer.to_string()]).unwrap();
         assert!(crate::assistant::report_cleanup::list_waiting(&rig.db.lock().unwrap(),1002,false).unwrap().is_empty());
+        if status=="answered" { assert_eq!(phone_press(&rig,"dismiss").await,"Already answered; follow-ups cleared."); }
         let cleared=dismiss_card("c",&rig,&rig).await.unwrap().card;
         assert_closed(&rig);assert_eq!(cleared["status"],status);assert_eq!(cleared["answer"],answer);
     }

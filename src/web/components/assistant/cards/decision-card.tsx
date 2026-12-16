@@ -66,7 +66,7 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
               <ExternalLink className="size-3.5" />Open chat
             </CardButton>
           )}
-          <CardButton variant="ghost" secondary disabled={busy} onClick={() => void run(() => dismissAssistantCard(card.id))}>
+          <CardButton variant="ghost" secondary disabled={busy} onClick={() => void run(() => dismissAssistantCard(card.id, card.payload.rev ?? 0))}>
             <X className="size-3.5" />Dismiss
           </CardButton>
         </>

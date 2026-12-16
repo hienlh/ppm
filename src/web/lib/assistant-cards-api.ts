@@ -36,8 +36,8 @@ export function answerAssistantCard(id: string, body: { decision?: "allow" | "de
   return api.post<{ card: AssistantCard; stale?: true }>(`/api/assistant/cards/${encodeURIComponent(id)}/answer`, { ...body, clientId: getChatClientId() });
 }
 
-export const dismissAssistantCard = (id: string) =>
-  api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/dismiss`);
+export const dismissAssistantCard = (id: string, rev = 0) =>
+  api.post<{ card: AssistantCard }>(`/api/assistant/cards/${encodeURIComponent(id)}/dismiss`, { rev });
 
 /** Brings back a card its author withdrew: it waits on the user again. */
 export const restoreAssistantCard = (id: string) =>
@@ -131,3 +131,5 @@ export function cardFromEvent(detail: unknown): AssistantCard | null {
   const c = card as AssistantCard;
   return typeof c.id === "string" && typeof c.kind === "string" && typeof c.createdAt === "number" ? c : null;
 }
+
+export const fetchAssistantCard = (id: string): Promise<{ card: AssistantCard }> => api.get(`/api/assistant/cards/${encodeURIComponent(id)}`);

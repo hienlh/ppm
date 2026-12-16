@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 pub fn due(db: &Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
     db.prepare(
-        "SELECT card_id,id FROM assistant_card_replies WHERE state IN ('pending','blocked') AND
+        "SELECT card_id,id FROM assistant_card_replies WHERE NOT EXISTS(SELECT 1 FROM assistant_cards c WHERE c.id=card_id AND c.status='dismissed' AND json_extract(c.answer_json,'$.withdrawn') IS NOT NULL) AND state IN ('pending','blocked') AND
         ((manager_reminded=-1 OR (manager_reminded=0 AND due_at<=?1-600000)) OR (user_notified=0 AND due_at<=?1-1800000))",
     )?
     .query_map([now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -35,7 +35,7 @@ pub fn claim(db: &Connection, id: &str, user: bool, now: i64) -> rusqlite::Resul
     let changed = tx.execute(
         &format!(
             "UPDATE assistant_card_replies SET {column}=1,unread=CASE WHEN ?3 THEN 1 ELSE unread END
-        WHERE id=?1 AND {eligible} AND state IN ('pending','blocked')"
+        WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM assistant_cards c WHERE c.id=card_id AND c.status='dismissed' AND json_extract(c.answer_json,'$.withdrawn') IS NOT NULL) AND {eligible} AND state IN ('pending','blocked')"
         ),
         params![id, now, user, delay],
     )? > 0;

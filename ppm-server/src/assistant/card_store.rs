@@ -135,19 +135,24 @@ pub(crate) fn cas_in(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &
         && stored.get("bulk").is_none() && stored.get("withdrawn").is_none() {
         super::card_reply_requests::close_all(tx, id, now)?;
     }
+    if to == "open" && truthy(&old["withdrawn"]) {
+        tx.execute("UPDATE assistant_reply_outbox SET dispatched=1 WHERE kind='overdue' AND reply_id IN (SELECT id FROM assistant_card_replies WHERE card_id=?)", [id])?;
+        tx.execute("UPDATE assistant_card_replies SET manager_reminded=0,user_notified=0,due_at=?2,revision=revision+1 WHERE card_id=?1 AND state IN ('pending','blocked')", params![id,now])?;
+    }
     let after = read(&tx, id)?;
     Ok(Moved { ok: true, card: after, waiting_moved: is_waiting(&before) })
 }
 
 /// A user's Dismiss also clears a closed card's requests, preserving its real answer/withdrawal.
-pub fn dismiss_closed(db: &mut Connection, id: &str, now: i64) -> rusqlite::Result<Moved> {
+pub fn dismiss_closed(db: &mut Connection, id: &str, now: i64) -> rusqlite::Result<(Moved, bool)> {
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(card)=read(&tx,id)? else { return Ok(Moved {ok:false,card:None,waiting_moved:false}) };
-    if card["status"]=="open" { return Ok(Moved {ok:false,card:Some(card),waiting_moved:false}); }
+    let Some(card)=read(&tx,id)? else { return Ok((Moved {ok:false,card:None,waiting_moved:false},false)) };
+    if card["status"]=="open" { return Ok((Moved {ok:false,card:Some(card),waiting_moved:false},false)); }
+    let changed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM assistant_card_replies WHERE card_id=?1 AND state!='closed') OR EXISTS(SELECT 1 FROM assistant_reply_outbox o JOIN assistant_card_replies r ON r.id=o.reply_id WHERE r.card_id=?1 AND o.dispatched=0)",[id],|r|r.get(0))?;
     super::card_reply_requests::close_all(&tx,id,now)?;
     let card=read(&tx,id)?;
     tx.commit()?;
-    Ok(Moved {ok:true,card,waiting_moved:false})
+    Ok((Moved {ok:true,card,waiting_moved:false},changed))
 }
 
 /// Puts a card this caller just answered back to open: what the answer had to do (forward the user's words) did not

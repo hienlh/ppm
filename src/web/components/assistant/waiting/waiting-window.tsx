@@ -9,7 +9,7 @@ import { applyAssistantCard } from "@/stores/assistant-cards-store";
 import { applyOpenCardResult, isReportCard, useOpenCards, resyncOpenCards, useOpenCardsStore } from "@/stores/assistant-open-cards-store";
 import { forgetCard } from "@/stores/decision-set-store";
 import { cardReplyTarget } from "@/stores/assistant-card-reply-store";
-import { dismissAssistantCard } from "@/lib/assistant-cards-api";
+import { dismissAssistantCard, fetchAssistantCard } from "@/lib/assistant-cards-api";
 import { DISMISSABLE_CARD_KINDS, type AssistantCard as Card } from "../../../../shared/assistant-cards";
 import { AssistantCard } from "../cards/assistant-card";
 import { CardReplyHostContext } from "../cards/card-reply-host";
@@ -57,8 +57,11 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   const [project, setProject] = useState<string | null>(null);
   const [kind, setKind] = useState<WaitingKind | null>(null);
   const [sort, setSort] = useState<WaitingSort>(readWaitingSort);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [showCard, setShowCard] = useState(false);
+  const [selected, setSelected] = useState<string | null>(() => typeof metadata?.waitingCard === "string" ? metadata.waitingCard : null);
+  const [linked, setLinked] = useState<Card | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [linkId, setLinkId] = useState<string | null>(() => typeof metadata?.waitingCard === "string" && !all?.some(card => card.id === metadata.waitingCard) ? metadata.waitingCard : null);
+  const [showCard, setShowCard] = useState(Boolean(metadata?.waitingCard));
   const [reply, setReply] = useState<string | null>(null);
   const [dismissing, setDismissing] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -73,8 +76,14 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
     setProject(typeof metadata?.waitingProject === "string" ? metadata.waitingProject : null);
     setKind(waitingKind(metadata?.waitingKind));
     setSelected(typeof metadata?.waitingCard === "string" ? metadata.waitingCard : null);
-    setShowCard(Boolean(metadata?.waitingCard));
+    const id = typeof metadata?.waitingCard === "string" ? metadata.waitingCard : null;
+    const missingId = id && !all?.some(card => card.id === id) ? id : null;
+    setLinkId(missingId); setLinked(null); setLinkError(null);
+    let cancelled = false;
+    if (missingId) fetchAssistantCard(missingId).then(({ card }) => { if (!cancelled) setLinked(card); }).catch(() => { if (!cancelled) setLinkError("This card could not be loaded."); });
+    setShowCard(Boolean(id));
     setReply(null); lastIndex.current = 0;
+    return () => { cancelled = true; };
   }, [metadata?.waitingRequest]);
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(t); }, []);
   // Leaving the inbox sends any answer still waiting out its five seconds: it is never lost.
@@ -87,9 +96,9 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   // The order shown is the order the keys and "2 of 7" walk, whatever the sort.
   const rows = useMemo(() => sortedWaitingRows(waitingView(waiting, project, kind), sort), [waiting, project, kind, sort]);
   let index = rows.findIndex(c => c.id === selected);
-  if (index < 0) index = Math.min(lastIndex.current, rows.length - 1);
+  if (index < 0 && !linkId) index = Math.min(lastIndex.current, rows.length - 1);
   lastIndex.current = Math.max(index, 0);
-  const current = rows[index];
+  const current = rows[index] ?? (linkId === selected ? linked ?? undefined : undefined);
   useEffect(() => setReply(null), [current?.id]);
   // A selection made with the keys belongs to one request: moving to another (or answering, or leaving) drops it.
   useEffect(() => { clearKeySelection(); return clearKeySelection; }, [current?.id]);
@@ -117,17 +126,17 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
     const seen = new Set(seenIds);
     return new Set(rows.filter(c => isUnreadCard(c, seen)).map(c => c.id));
   }, [rows, seenIds]);
-  const changed = useCallback((card: Card) => { applyAssistantCard(card); applyOpenCardResult(card); }, []);
+  const changed = useCallback((card: Card) => { setLinked(old => old?.id === card.id ? card : old); applyAssistantCard(card); applyOpenCardResult(card); }, []);
 
-  const select = useCallback((card: Card) => { clearKeySelection(); setSelected(card.id); setShowCard(true); setReply(null); }, []);
+  const select = useCallback((card: Card) => { clearKeySelection(); setLinkId(null); setLinked(null); setSelected(card.id); setShowCard(true); setReply(null); }, []);
   const go = (by: number) => { const next = rows[Math.min(rows.length - 1, Math.max(0, index + by))]; if (next && next.id !== current?.id) select(next); };
-  const resetFilters = () => { setProject(null); setKind(null); setSelected(null); lastIndex.current = 0; setReply(null); setShowCard(false); resyncOpenCards(); };
-  const narrow = (next: () => void) => { next(); setSelected(null); lastIndex.current = 0; setReply(null); setShowCard(false); };
+  const resetFilters = () => { setLinkId(null); setLinked(null); setProject(null); setKind(null); setSelected(null); lastIndex.current = 0; setReply(null); setShowCard(false); resyncOpenCards(); };
+  const narrow = (next: () => void) => { setLinkId(null); setLinked(null); next(); setSelected(null); lastIndex.current = 0; setReply(null); setShowCard(false); };
   useInboxAnnouncements({ viewed, show, onRestore: select });
 
   async function dismiss(card: Card) {
     setDismissing(true);
-    try { const result = await dismissAssistantCard(card.id); changed(result.card); forgetCard(card.id); }
+    try { const result = await dismissAssistantCard(card.id, card.payload.rev ?? 0); changed(result.card); forgetCard(card.id); }
     catch (error) { show(error instanceof Error ? error.message : "Could not dismiss this request"); }
     finally { setDismissing(false); }
   }
@@ -223,12 +232,13 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
             onDismiss={() => void dismiss(current)} dismissable={current.status !== "open" || DISMISSABLE_CARD_KINDS.includes(current.kind)} />
           <div className="min-h-0 flex-1" key={current.id} data-waiting-detail={current.id}>
             <CardReplyHostContext.Provider value={host}><CardWindowContext.Provider value={win}>
-              {current.status === "open" && isDecisionCard(current) ? <WaitingDecisionCard card={current} /> : <AssistantCard card={current} onCard={changed} />}
+              {linkId && current.status !== "open" && <p className="px-4 py-2 text-sm text-text-secondary" data-finished-card="">Finished request</p>}
+              {current.status === "open" && isDecisionCard(current) ? <WaitingDecisionCard card={current} /> : <fieldset disabled={Boolean(linkId && current.status !== "open")}><AssistantCard card={current} onCard={changed} /></fieldset>}
             </CardWindowContext.Provider></CardReplyHostContext.Provider>
           </div></>
           : <div className="relative flex flex-1 flex-col items-center justify-center gap-1.5 p-8 text-center" data-waiting-empty="">
             <span aria-hidden className="grid size-12 place-items-center rounded-[14px] bg-success/15 text-success"><CheckCircle2 className="size-6" /></span>
-            <h2 className="mt-2.5 text-[17px] font-semibold">{loadError ? "Could not load requests" : all === null ? "Loading…" : empty ? "You're all caught up" : "Nothing matches these filters"}</h2>
+            <h2 className="mt-2.5 text-[17px] font-semibold">{linkId ? linkError ?? "Loading card?" : loadError ? "Could not load requests" : all === null ? "Loading…" : empty ? "You're all caught up" : "Nothing matches these filters"}</h2>
             {!loadError && all !== null && <p className="text-[13px] text-text-secondary">{empty ? "New requests from your managers will show up here." : "Clear the filters to see what is waiting."}</p>}
             {!empty && all !== null && !loadError && (project !== null || kind !== null || isExtraKind(kind)) && <button type="button" className={`${TEXT_BUTTON} mt-2 inline-flex border border-border bg-panel-2`} onClick={resetFilters}>Show everything</button>}
             <div className="absolute inset-x-0 bottom-4 h-0"><WaitingToast toast={toast} onUndone={hide} /></div>

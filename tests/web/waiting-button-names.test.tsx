@@ -110,3 +110,16 @@ test("every button name the rules-matrix fixtures click on /waiting is rendered 
     }
   } finally { await view.unmount(); }
 });
+
+test("a closed deep link shows that card rather than a different live decision", async () => {
+  const closed=make("closed-link", "needs_decision", "Finished linked request", 10, {status:"dismissed",answer:{by:"manager",withdrawn:{reason:"Finished"}} as Card["answer"]});
+  installGlobal("fetch",async (url: string | URL | Request) => new Response(JSON.stringify({ok:true,data:String(url).endsWith("/closed-link") ? {card:closed} : {cards:all}}),{headers:{"Content-Type":"application/json"}}));
+  useOpenCardsStore.setState({cards:all,error:null,departed:null});
+  const view=await mount(<WaitingWindow metadata={{waitingCard:closed.id,waitingRequest:"closed-link-test"}} />);
+  try {
+    await new Promise(resolve=>setTimeout(resolve,20));
+    expect(view.container.querySelector("[data-waiting-detail]")?.getAttribute("data-waiting-detail")).toBe(closed.id);
+    expect(view.container.querySelector("[data-finished-card]")).not.toBeNull();
+    expect(view.container.querySelector("[data-waiting-detail] fieldset")?.hasAttribute("disabled")).toBe(true);
+  } finally {await view.unmount();}
+});

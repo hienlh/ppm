@@ -52,7 +52,7 @@ export function BudgetCard({ card, onCard }: Props) {
       look={{ label: "Assistant paused messaging", Icon: Pause, tone: "need" }}
       error={error}
       actions={(
-        <CardButton variant="ghost" disabled={busy} onClick={() => void run(() => dismissAssistantCard(card.id))}>
+        <CardButton variant="ghost" disabled={busy} onClick={() => void run(() => dismissAssistantCard(card.id, card.payload.rev ?? 0))}>
           <X className="size-3.5" />Dismiss
         </CardButton>
       )}

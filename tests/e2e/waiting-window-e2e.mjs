@@ -696,7 +696,14 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await pg.goto(base + "/waiting"); await win.waitFor(); await win.locator("[data-waiting-empty]").waitFor();
   assert.equal(await win.locator(`[data-waiting-item="${stuckId}"]`).count(),0);
   assert.ok(!(await win.innerText()).includes("already answered elsewhere"));
-  assert.equal((await call("POST",`/api/assistant/cards/${stuckId}/dismiss`,{}))[0],200);
+  assert.equal((await call("GET","/api/assistant/waiting"))[1].data.total,0);
+  assert.equal(await pg.locator("[data-waiting-chip][data-waiting-count]:not([data-waiting-count=\"0\"])").count(),0,"no nonzero Waiting badge remains");
+  await pg.goto(base + "/waiting?card=" + stuckId);
+  await win.locator(`[data-waiting-detail="${stuckId}"]`).waitFor();
+  await win.locator("[data-finished-card]").waitFor();
+  assert.ok((await win.innerText()).includes("Withdraw after text result"));
+  assert.equal((await call("POST",`/api/assistant/cards/${stuckId}/dismiss`,{rev:99}))[0],409);
+  assert.equal((await call("POST",`/api/assistant/cards/${stuckId}/dismiss`,{rev:0}))[0],200);
   assert.equal(sql("SELECT state FROM assistant_card_replies WHERE id='stuck-reply'"),"closed");
   assert.equal(sql(`SELECT json_extract(answer_json,'$.withdrawn.reason') FROM assistant_cards WHERE id='${stuckId}'`),"Finished");
 

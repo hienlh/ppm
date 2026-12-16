@@ -160,3 +160,30 @@ fn progress_preserves_queued_escalation_but_result_supersedes_it() {
     answer(&db, "c", "r", "Checked", "result", None, 1_800_002).unwrap();
     assert!(!super::super::card_reply_outbox::current(&db, "r:overdue:0").unwrap());
 }
+
+#[test]
+fn withdrawal_suspends_escalation_and_restore_rearms_it() {
+    let mut db=db();
+    db.execute("UPDATE assistant_cards SET status='dismissed',answer_json='{\"by\":\"manager\",\"withdrawn\":true}' WHERE id='c'",[]).unwrap();
+    let now=3_000_000;
+    assert!(super::super::card_reply_reminders::due(&db,now).unwrap().is_empty());
+    assert!(!super::super::card_reply_reminders::claim(&db,"r",false,now).unwrap());
+    assert!(!super::super::card_reply_reminders::claim(&db,"r",true,now).unwrap());
+    let revision:i64=db.query_row("SELECT revision FROM assistant_card_replies WHERE id='r'",[],|r|r.get(0)).unwrap();
+    enqueue(&db,"r","overdue",revision,now).unwrap();
+    let event:String=db.query_row("SELECT id FROM assistant_reply_outbox WHERE kind='overdue'",[],|r|r.get(0)).unwrap();
+    assert!(!super::super::card_reply_outbox::current(&db,&event).unwrap());
+    assert!(super::super::card_store::restore(&mut db,"c",now).unwrap().ok);
+    assert!(super::super::card_reply_reminders::due(&db,now).unwrap().is_empty());
+    assert_eq!(super::super::card_reply_reminders::due(&db,now+1_800_001).unwrap().len(),1);
+    assert!(super::super::card_reply_reminders::claim(&db,"r",true,now+1_800_001).unwrap());
+}
+
+#[test]
+fn clearing_closed_requests_reports_only_actual_changes() {
+    let mut db=db();
+    let (_,changed)=super::super::card_store::dismiss_closed(&mut db,"c",1).unwrap();
+    assert!(changed);
+    let (moved,changed)=super::super::card_store::dismiss_closed(&mut db,"c",2).unwrap();
+    assert!(moved.ok);assert!(!changed);
+}
