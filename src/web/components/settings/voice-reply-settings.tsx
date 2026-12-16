@@ -117,7 +117,7 @@ export function VoiceReplySettings() {
   const listen = async () => {
     setListening(true);
     try {
-      const url = await previewVoice({ ...status.settings, ...(shown ? { model: shown.id } : {}), lang: navigator.language?.toLowerCase().startsWith("vi") ? "vi" : "en" });
+      const url = await previewVoice({ ...status.settings, ...(status.reads ? { model: status.reads.model, sid: status.reads.sid } : {}), lang: navigator.language?.toLowerCase().startsWith("vi") ? "vi" : "en" });
       stopSample();
       const a = new Audio(url);
       audio.current = a;
@@ -147,14 +147,16 @@ export function VoiceReplySettings() {
   const shown = usable.find((m) => m.id === chosenId) ?? reads;
   const installedCount = models.filter((m) => m.installed).length;
   const pick = (id: string) => {
-    const next = models.find((m) => m.id === id);
+    const next = usable.find((m) => m.id === id);
     if (!next || next.id === shown?.id) return;
     void save({ model: next.id, sid: shown && sameVoices(shown, next) ? s.sid : next.defaultVoice });
   };
   // Why the chosen model is not the one reading, if it is not.
-  const notReading = chosen && reads && chosen.id !== reads.id
-    ? ` (${chosen.name} ${chosen.installed ? "cannot run on this computer" : "is not installed"})`
-    : "";
+  const whyNot = chosen && chosen.id !== reads?.id ? `${chosen.name} ${chosen.installed ? "cannot run on this computer" : "is not installed"}` : "";
+  const notReading = reads && whyNot ? ` (${whyNot})` : "";
+  // Models are installed but none reads (the chosen one is missing and Supertonic 3, the fallback, is not here):
+  // nothing is picked for the user, the picker asks.
+  const mustChoose = !status.reads && usable.length > 0;
   return (
     <section>
       <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-text-3">Read aloud</div>
@@ -201,7 +203,7 @@ export function VoiceReplySettings() {
           </div>
           {engine === "host" && !status.installed && (
             <p className="text-xs text-warning">
-              Until the PPM voice is installed, answers are read with {browser ? "the browser's voice" : "nothing: this browser has no voice"}.
+              {mustChoose ? "Until you choose which installed model reads (below)" : "Until the PPM voice is installed"}, answers are read with {browser ? "the browser's voice" : "nothing: this browser has no voice"}.
             </p>
           )}
           {engine === "browser" && !browser && (
@@ -236,6 +238,17 @@ export function VoiceReplySettings() {
       <div className="divide-y divide-border-soft overflow-hidden rounded-xl border border-border bg-panel">
         {!status.supported && <Row label="Not available">This host's platform has no build of the speech engine.</Row>}
 
+        {status.supported && mustChoose && (
+          <Row label="Reads with" note={`Choose the model replies read with.${whyNot ? ` ${whyNot}.` : ""}`}>
+            <Select
+              value=""
+              label="Model"
+              disabled={busy}
+              options={[["", "Choose a model…"], ...usable.map((m): [string, string] => [m.id, m.name])]}
+              onChange={pick}
+            />
+          </Row>
+        )}
         {status.supported && status.installed && shown && (
           <>
             <Row label="Reads with" note={`${reads?.name ?? shown.name} · ${readsVoice?.name ?? ""}${notReading}`}>
