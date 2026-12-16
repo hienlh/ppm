@@ -186,7 +186,8 @@ async fn read(
 
 /// The managed Claude account a usage answer is about, as TS's `readUsageSnapshot` picks it: the chat's
 /// binding when it has one (a session's binding is authoritative, a client-supplied id never overrides it),
-/// the tab's `?accountId` when there is no session, otherwise the account that ran last. `None` when no
+/// the tab's `?accountId` when there is no session, otherwise the account that ran last. A binding to an account
+/// that is gone, switched off or needing a new sign-in counts as none. `None` when no
 /// managed Claude account exists.
 ///
 /// Unlike TS, a session counts only when it is a chat of the route's own project: another project's
@@ -225,6 +226,10 @@ fn claude_account(
             .optional()?,
         None => asked.map(str::to_owned),
     };
+    // A binding the next turn would drop (the account was deleted, switched off or needs a new sign-in) answers as no
+    // binding, through `session_login`'s own test: the dialog must show the account that turn will run on, not a
+    // frozen reading of one that is gone (ppm/184). A tab's own `?accountId` is not a binding and stays as asked.
+    let named = if session.is_some() { named.filter(|id| crate::accounts::binding_usable(&rows, id)) } else { named };
     Ok(named.or_else(|| {
         // TS keeps the last pick in memory; the stored stand-in is the account whose turn ran last.
         let mut last: Option<&Value> = None;
@@ -341,8 +346,8 @@ mod tests {
     async fn claude_usage_reports_the_account_the_chat_runs_on() {
         let tmp = tempfile::tempdir().unwrap();
         let s = crate::test_server(tmp.path());
-        // A ran most recently, B is the one session S is bound to; a disabled binding still reports.
-        seed(&s, vec![account(A, Some("Alpha"), 200, "active"), account(B, None, 100, "disabled")],
+        // A ran most recently, B is the one session S is bound to.
+        seed(&s, vec![account(A, Some("Alpha"), 200, "active"), account(B, None, 100, "active")],
             vec![(A, usage(0.10, 0.20)), (B, usage(0.08, 0.42))], vec![("S", B)]).await;
 
         let bound = get(&s, "&session=S").await;
@@ -375,6 +380,30 @@ mod tests {
         assert_eq!(last["sevenDay"], 0.20);
         // An unbound session falls back the same way.
         assert_eq!(get(&s, "&session=unbound").await["activeAccountId"], A);
+    }
+
+    #[tokio::test]
+    async fn a_binding_the_next_turn_would_drop_is_not_answered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        // ppm/184: S is bound to B, which was deleted (its last reading is still stored); T to C, which is switched off;
+        // U to D, which must sign in again. `session_login` drops all three at the next turn, so the dialog answers the
+        // account that ran last, with its own label and reading, never the dead account's frozen one.
+        let (c, d) = ("cccccccc-0000-4000-8000-000000000003", "dddddddd-0000-4000-8000-000000000004");
+        let mut reauth = account(d, Some("Delta"), 50, "active");
+        reauth["reauthRequired"] = json!(true);
+        seed(&s, vec![account(A, Some("Alpha"), 200, "active"), account(c, Some("Gamma"), 60, "disabled"), reauth],
+            vec![(A, usage(0.10, 0.20)), (B, usage(0.80, 0.16)), (c, usage(0.30, 0.30)), (d, usage(0.40, 0.40))],
+            vec![("S", B), ("T", c), ("U", d)]).await;
+        for session in ["S", "T", "U"] {
+            let answer = get(&s, &format!("&session={session}")).await;
+            assert_eq!(answer["activeAccountId"], A, "{session}: {answer}");
+            assert_eq!(answer["activeAccountLabel"], "Alpha");
+            assert_eq!(answer["fiveHour"], 0.10);
+        }
+        // Only the account that is read is refreshed.
+        get(&s, "&session=S&refresh=1").await;
+        assert_eq!(*s.usage.refreshed.lock().unwrap(), vec![A.to_string()]);
     }
 
     #[tokio::test]
