@@ -395,6 +395,13 @@ pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Optio
     })
 }
 
+/// Whether a chat's stored binding still names an account a turn may run on: one that exists, is switched on and needs
+/// no new sign-in. `session_login` drops any other binding at the next turn; the usage answers read it too, so that
+/// what a chat shows is the account its next turn will use and not a frozen reading of one that is gone (ppm/184).
+pub(crate) fn binding_usable(rows: &[Value], id: &str) -> bool {
+    rows.iter().any(|a| a["id"] == id && a["status"] == "active" && a["reauthRequired"] != true)
+}
+
 pub(crate) async fn session_login(
     s: Server,
     session: String,
@@ -408,7 +415,7 @@ pub(crate) async fn session_login(
         if provider=="claude"{claude_accounts::clear_expired_cooldowns(db,&home,&counts)?;} // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         let id:Option<String>=db.query_row("SELECT account FROM managed_session_accounts WHERE provider=? AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?2),?2)",rusqlite::params![provider,key],|r|r.get(0)).optional()?;
         let rows=store::all(db,provider)?;
-        let mut bound=id.filter(|id|rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active" && a["reauthRequired"]!=true));
+        let mut bound=id.filter(|id|binding_usable(&rows,id));
         if provider=="claude"{ // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
             if let Some(id)=&bound{
                 let usage=claude_usage::latest(db,id)?;
