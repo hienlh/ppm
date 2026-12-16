@@ -93,8 +93,31 @@ fn old_of(p: &Path) -> PathBuf {
     suffixed(p, ".old")
 }
 
-fn tmp_of(p: &Path) -> PathBuf {
-    suffixed(p, ".tmp")
+/// A new temporary file beside `path`, named `<path>.<random>.tmp` and created exclusively: a symbolic link or file
+/// already at that name fails the call instead of being written through.
+fn create_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let tmp = suffixed(path, &format!(".{}.tmp", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+    let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    Ok((tmp, f))
+}
+
+/// Removes temporary files an earlier write beside `path` left (`<name>.….tmp`, the `<name>.tmp` of older builds
+/// included). A symbolic link among them is removed itself, never followed; a folder is left alone.
+fn remove_temps(path: &Path) -> Result<(), String> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Ok(()) };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not read {}: {e}", dir.display())),
+    };
+    for e in entries.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&prefix) && n.ends_with(".tmp") && e.file_type().is_ok_and(|t| !t.is_dir()) {
+            done_or_gone(std::fs::remove_file(e.path()), "remove", &e.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn sync_parent(path: &Path) {
@@ -107,13 +130,15 @@ fn sync_parent(path: &Path) {
 /// Writes `bytes` to `path` through a synced temporary file and a rename, so the file is either the old one or the new
 /// one whole.
 pub(crate) fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = tmp_of(path);
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    let (tmp, mut f) = create_temp(path)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| {
+        drop(f);
+        std::fs::rename(&tmp, path)
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
     sync_parent(path);
     Ok(())
 }
@@ -121,15 +146,13 @@ pub(crate) fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Copies `src` to `dst` the way [`write_durable`] writes: `dst` appears only once it is whole.
 fn copy_durable(src: &Path, dst: &Path, faults: &Faults, n: usize) -> Result<(), Stop> {
     let bytes = std::fs::read(src).map_err(io)?;
-    let tmp = tmp_of(dst);
-    {
-        let mut f = std::fs::File::create(&tmp).map_err(io)?;
-        let half = bytes.len() / 2;
-        f.write_all(&bytes[..half]).map_err(io)?;
-        point(faults, &format!("backup:{n}"))?;
-        f.write_all(&bytes[half..]).map_err(io)?;
-        f.sync_all().map_err(io)?;
-    }
+    let (tmp, mut f) = create_temp(dst).map_err(io)?;
+    let half = bytes.len() / 2;
+    f.write_all(&bytes[..half]).map_err(io)?;
+    point(faults, &format!("backup:{n}"))?;
+    f.write_all(&bytes[half..]).map_err(io)?;
+    f.sync_all().map_err(io)?;
+    drop(f);
     std::fs::rename(&tmp, dst).map_err(io)?;
     sync_parent(dst);
     Ok(())
@@ -171,8 +194,8 @@ fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
-/// `root/rel`, when no folder from `root` down to it, and none of the names this module puts beside it, is a symbolic
-/// link (one would take a rename or a removal somewhere else).
+/// `root/rel`, when no folder from `root` down to it, and none of the names an install puts beside it (`.old`, the staged
+/// `.new`, the unpacked `.new-unpack`), is a symbolic link: one would take a write, a rename or a removal somewhere else.
 fn resolved(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let mut p = root.to_path_buf();
     if is_link(&p) {
@@ -185,12 +208,18 @@ fn resolved(root: &Path, rel: &str) -> Result<PathBuf, String> {
             return Err(format!("{} is a symbolic link", p.display()));
         }
     }
-    for beside in [old_of(&p), suffixed(&p, ".new"), tmp_of(&p), tmp_of(&old_of(&p))] {
+    for beside in [old_of(&p), suffixed(&p, ".new"), suffixed(&p, ".new-unpack")] {
         if is_link(&beside) {
             return Err(format!("{} is a symbolic link", beside.display()));
         }
     }
     Ok(p)
+}
+
+/// `path`, when it is `root` or under it and nothing on the way is a symbolic link ([`resolved`]): checked before an
+/// install creates, downloads into, probes in or removes anything there.
+pub(crate) fn checked(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    resolved(root, &rel(root, path)?)
 }
 
 /// The journal as far as the scope allows it: one of the two phases, and only folders and files the catalog names.
@@ -231,7 +260,9 @@ pub(crate) fn commit(root: &Path, journal_path: &Path, scope: &Scope, swaps: &[S
         files: writes.iter().map(|w| Ok(Item { path: rel(root, &w.path)?, had_old: exists(&w.path) })).collect::<Result<_, String>>()?,
     };
     check(root, scope, &journal)?;
-    // A `.old` left from before would be taken for this step's old copy by an undo.
+    // A `.old` left from before would be taken for this step's old copy by an undo; a temporary file left from before is
+    // only removed (never written through).
+    remove_temps(journal_path)?;
     for item in &journal.dirs {
         let p = root.join(&item.path);
         done_or_gone(std::fs::remove_dir_all(old_of(&p)), "remove", &old_of(&p))?;
@@ -239,7 +270,7 @@ pub(crate) fn commit(root: &Path, journal_path: &Path, scope: &Scope, swaps: &[S
     for item in &journal.files {
         let p = root.join(&item.path);
         done_or_gone(std::fs::remove_file(old_of(&p)), "remove", &old_of(&p))?;
-        done_or_gone(std::fs::remove_file(tmp_of(&old_of(&p))), "remove", &tmp_of(&old_of(&p)))?;
+        remove_temps(&p)?;
     }
     save(journal_path, &journal).map_err(|e| e.to_string())?;
     let steps = (|| -> Result<(), Stop> {
@@ -304,8 +335,8 @@ fn undo(root: &Path, journal_path: &Path, j: &Journal, faults: &Faults, e: Strin
 fn roll_back(root: &Path, j: &Journal, faults: &Faults) -> Result<(), String> {
     for (n, item) in j.files.iter().enumerate() {
         let path = root.join(&item.path);
-        done_or_gone(std::fs::remove_file(tmp_of(&path)), "remove", &tmp_of(&path))?;
-        done_or_gone(std::fs::remove_file(tmp_of(&old_of(&path))), "remove", &tmp_of(&old_of(&path)))?;
+        // Covers the copy to `.old` too (`<name>.old.….tmp`).
+        remove_temps(&path)?;
         if item.had_old {
             // No `.old` means the old file was never overwritten (the writes come after every copy is whole), or it was
             // already put back.
@@ -532,14 +563,17 @@ mod tests {
         std::fs::write(f.root.join("meta-a.json"), &original).unwrap();
         f.commit(&swaps, &writes, crash("backup:0")).unwrap_err();
         assert!(!f.root.join("meta-a.json.old").exists(), "no `.old` until the copy is whole");
-        assert!(std::fs::read(f.root.join("meta-a.json.old.tmp")).unwrap().len() < original.len(), "the cut copy is only the temporary file");
+        let temps = || listing(&f.root).into_iter().filter(|p| p.ends_with(".tmp")).collect::<Vec<_>>();
+        let cut = temps();
+        assert!(cut.len() == 1 && cut[0].starts_with("meta-a.json.old."), "{cut:?}");
+        assert!(std::fs::read(f.root.join(&cut[0])).unwrap().len() < original.len(), "the cut copy is only the temporary file");
         assert_eq!(f.recover(), Ok(Some("rolled back")));
         assert_eq!(std::fs::read(f.root.join("meta-a.json")).unwrap(), original, "the original, byte for byte");
-        assert!(!f.root.join("meta-a.json.old.tmp").exists() && !f.journal.exists());
+        assert!(temps().is_empty() && !f.journal.exists());
         // And failing there (not dying) is undone at once, the same way.
         f.commit(&swaps, &writes, fail("backup:0")).unwrap_err();
         assert_eq!(std::fs::read(f.root.join("meta-a.json")).unwrap(), original);
-        assert!(!f.root.join("meta-a.json.old.tmp").exists() && !f.journal.exists());
+        assert!(temps().is_empty() && !f.journal.exists());
     }
 
     #[test]
@@ -643,6 +677,29 @@ mod tests {
         assert!(!f.journal.exists());
         assert_outside_untouched(&out);
         assert_eq!(read(&f.root.join("lib/f")).as_deref(), Some("L0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_files_left_as_symbolic_links_are_removed_never_written_through() {
+        let (f, swaps, writes) = fixture();
+        let out = outside(&f);
+        // The fixed names older builds wrote through, the journal's included: each points at a file outside.
+        for (name, target) in [("txn.json.tmp", "keep.json"), ("meta-a.json.tmp", "m/keep"), ("meta-a.json.old.tmp", "keep.json"), ("meta-b.json.x.tmp", "m/keep")] {
+            std::os::unix::fs::symlink(out.join(target), f.root.join(name)).unwrap();
+        }
+        f.commit(&swaps, &writes, Faults::default()).unwrap();
+        assert_outside_untouched(&out);
+        assert_installed(&f);
+        // A temporary name is new each time and created exclusively: one already there (a link) fails, never followed.
+        let p = f.root.join("meta-a.json");
+        let (tmp, _file) = create_temp(&p).unwrap();
+        assert!(tmp.file_name().unwrap().to_string_lossy().starts_with("meta-a.json.") && tmp.extension().unwrap() == "tmp");
+        drop(_file);
+        std::fs::remove_file(&tmp).unwrap();
+        std::os::unix::fs::symlink(out.join("keep.json"), &tmp).unwrap();
+        assert!(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).is_err(), "create_new refuses an existing link");
+        assert_outside_untouched(&out);
     }
 
     #[test]

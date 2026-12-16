@@ -193,6 +193,12 @@ fn txn_scope(home: &Path) -> txn::Scope {
     txn::Scope::new(&catalog::tts_dir(home), &dirs, &[catalog::license_file(home), catalog::manifest_file(home)])
 }
 
+/// `path` under the voice folder with no symbolic link on the way ([`txn::checked`]), before anything is created, downloaded,
+/// probed or removed there.
+fn safe(home: &Path, path: &Path) -> Result<PathBuf, String> {
+    txn::checked(&catalog::tts_dir(home), path).map_err(|e| format!("The voice folder cannot be used: {e}"))
+}
+
 fn recover(home: &Path) -> Result<Option<&'static str>, String> {
     txn::recover(&catalog::tts_dir(home), &catalog::txn_file(home), &txn_scope(home))
 }
@@ -253,7 +259,8 @@ fn set_job(slot: &JobSlot, f: impl FnOnce(&mut Job)) {
 /// Downloads `asset`, unpacks it into a fresh staging folder and returns the folder the archive's root became. Refuses
 /// an archive whose root is not the one pinned.
 async fn fetch_and_unpack(home: &Path, asset: &Asset, staging: &Path, slot: &JobSlot, tar: &Path) -> Result<PathBuf, String> {
-    let tmp = catalog::tmp_dir(home);
+    let tmp = safe(home, &catalog::tmp_dir(home))?;
+    safe(home, staging)?;
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let archive = tmp.join(&asset.file);
     let total = asset.bytes;
@@ -339,6 +346,8 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
     let result = async {
         for m in missing {
             set_job(slot, |j| j.phase = if m.id == catalog::SHERPA_LIB { "library" } else { "model" });
+            // Checked in `start` too; again here, as the download took a while.
+            safe(home, &m.target)?;
             let (stage, unpack) = (staged(&m.target), unpack_dir(&m.target));
             if let Some(parent) = m.target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -355,6 +364,7 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
         // Read one word with the staged components before anything is swapped in: a library this host cannot load, or
         // a model it cannot read, fails here and changes nothing.
         set_job(slot, |j| j.phase = "verify");
+        safe(home, &catalog::tmp_dir(home))?;
         std::fs::create_dir_all(catalog::tmp_dir(home)).map_err(|e| e.to_string())?;
         let probe = catalog::tmp_dir(home).join(format!("verify-{}.wav", &uuid::Uuid::new_v4().simple().to_string()[..8]));
         let dir_of = |id: &str| match missing.iter().find(|m| m.id == id) {
@@ -374,7 +384,8 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
             .map_err(|c| format!("{c} is being read aloud with; try again in a moment"))?
     }
     .await;
-    for m in missing {
+    // Only what is still checked: a link put on the way meanwhile would take the removal elsewhere.
+    for m in missing.iter().filter(|m| safe(home, &m.target).is_ok()) {
         let _ = std::fs::remove_dir_all(staged(&m.target));
         let _ = std::fs::remove_dir_all(unpack_dir(&m.target));
     }
@@ -419,6 +430,10 @@ pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license:
         .or(pinned);
         let Some(asset) = asset else { return Err(Refused::Other(format!("nothing to download for {id} on {platform}/{arch}"))) };
         missing.push(Missing { id, target, asset, keep: catalog::component_keep(id) });
+    }
+    // Before the folder is made or anything downloads: every place this install will write, stage, unpack or probe.
+    for p in missing.iter().map(|m| &m.target).chain([&catalog::tmp_dir(home)]) {
+        safe(home, p).map_err(Refused::Other)?;
     }
     std::fs::create_dir_all(catalog::tts_dir(home)).map_err(|e| Refused::Other(e.to_string()))?;
     let at = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -501,6 +516,7 @@ fn uninstall_in(home: &Path, slot: &JobSlot, what: Removal, models: &[&'static M
         return Err(RemoveRefused::Busy("A reply is being read aloud; try again in a moment".into()));
     }
     settle_interrupted(home).map_err(RemoveRefused::Busy)?;
+    safe(home, &catalog::tts_dir(home)).map_err(RemoveRefused::Busy)?;
     let installed = installed_in(home, models);
     let model = match what {
         Removal::Unnamed if installed.iter().any(|m| m.id != catalog::MODEL_ID) => return Err(RemoveRefused::Ambiguous),
@@ -517,6 +533,9 @@ fn uninstall_in(home: &Path, slot: &JobSlot, what: Removal, models: &[&'static M
         Some(model) => {
             let others: Vec<&ModelSpec> = installed.iter().copied().filter(|m| m.id != model.id).collect();
             let only_its: Vec<&'static str> = model.components.iter().copied().filter(|c| !others.iter().any(|o| o.components.contains(c))).collect();
+            for c in &only_its {
+                safe(home, &catalog::component_dir(home, c)).map_err(RemoveRefused::Busy)?;
+            }
             // Only what this removal deletes must be free: a reply reading another model shares the library.
             super::lease::unless_leased(&only_its, || -> Result<(), String> {
                 // Off the list first: from here on nothing counts it as installed, whatever the removal leaves.
@@ -825,6 +844,50 @@ mod tests {
         assert!(!catalog::tts_dir(&home).exists());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_install_through_a_symbolic_link_is_refused_before_it_creates_downloads_or_removes_anything() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let (lib, model) = setup(dir.path()).await;
+        let outside = dir.path().join("outside");
+        let name = catalog::model_dir(&home).file_name().unwrap().to_string_lossy().into_owned();
+        // What a staged and an unpacked model folder would be, had `models` been followed.
+        for d in [name.clone(), format!("{name}.new"), format!("{name}.new-unpack")] {
+            std::fs::create_dir_all(outside.join(&d)).unwrap();
+            std::fs::write(outside.join(&d).join("marker"), &d).unwrap();
+        }
+        let snapshot = |p: &Path| {
+            let mut v: Vec<(String, String)> = std::fs::read_dir(p).unwrap().map(|e| {
+                let e = e.unwrap().path();
+                (e.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(e.join("marker")).unwrap())
+            }).collect();
+            v.sort();
+            v
+        };
+        let before = snapshot(&outside);
+        std::fs::create_dir_all(catalog::tts_dir(&home)).unwrap();
+        std::os::unix::fs::symlink(&outside, catalog::models_dir(&home)).unwrap();
+        let slot = JobSlot::default();
+        let refused = start(&home, &slot, catalog::MODEL_ID, true, opts_with(lib.clone(), model.clone(), dir.path(), txn::Faults::default())).unwrap_err();
+        assert!(refused.message().contains("symbolic link"), "{}", refused.message());
+        assert!(slot.lock().unwrap().is_none(), "no install started");
+        assert_eq!(snapshot(&outside), before, "nothing outside was created, written or removed");
+        assert!(!catalog::lib_dir(&home).exists() && !catalog::tmp_dir(&home).exists(), "nothing was downloaded");
+        // The same for the folder the archives and the probe go in.
+        std::fs::remove_file(catalog::models_dir(&home)).unwrap();
+        std::os::unix::fs::symlink(&outside, catalog::tmp_dir(&home)).unwrap();
+        let refused = start(&home, &slot, catalog::MODEL_ID, true, opts_with(lib, model, dir.path(), txn::Faults::default())).unwrap_err();
+        assert!(refused.message().contains("symbolic link"), "{}", refused.message());
+        assert_eq!(snapshot(&outside), before);
+        // And a removal through it.
+        std::fs::remove_file(catalog::tmp_dir(&home)).unwrap();
+        std::os::unix::fs::symlink(&outside, catalog::models_dir(&home)).unwrap();
+        assert!(uninstall(&home, &JobSlot::default(), Removal::All).is_ok(), "removing everything unlinks `models`, never follows it");
+        assert_eq!(snapshot(&outside), before);
+    }
+
     #[test]
     fn an_install_from_before_ppm177_reads_as_supertonic_with_its_agreement() {
         let dir = tempfile::tempdir().unwrap();
@@ -900,6 +963,24 @@ mod tests {
         // Supertonic is all that is left, so `{}` removes everything again.
         uninstall_in(&home, &slot, Removal::Unnamed, models).unwrap();
         assert!(!catalog::tts_dir(&home).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removing_one_model_through_a_symbolic_link_is_refused_before_anything_changes() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_three(dir.path());
+        let models: &[&'static ModelSpec] = &[&catalog::SUPERTONIC, &SHARED_A, &SHARED_B];
+        let components = catalog::tts_dir(&home).join("components");
+        let outside = dir.path().join("outside-components");
+        std::fs::rename(&components, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &components).unwrap();
+        let manifest = std::fs::read(catalog::manifest_file(&home)).unwrap();
+        let refused = uninstall_in(&home, &JobSlot::default(), Removal::Model(&SHARED_B), models).unwrap_err();
+        assert!(refused.message().contains("symbolic link"), "{}", refused.message());
+        assert!(outside.join("test-own-b").join("ok").exists(), "B's folder outside is still there");
+        assert_eq!(std::fs::read(catalog::manifest_file(&home)).unwrap(), manifest, "the list is unchanged");
     }
 
     #[tokio::test]
