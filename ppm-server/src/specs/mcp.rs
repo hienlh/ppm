@@ -691,6 +691,48 @@ mod antigravity_vault_tests {
         assert!(!text.contains("turned off"), "{answered}");
     }
 
+    /// ppm/186: the token of a real Antigravity chat names its ACP id, a different id from the one PPM stores the chat
+    /// under. The session tools must still know the chat: its relations, and a send to a chat of its project.
+    #[tokio::test]
+    async fn an_antigravity_token_with_its_acp_id_reaches_the_session_tools() {
+        let (agy, acp, child) = ("aaaaaaaa-0000-4000-8000-000000000001", "acpacpac-0000-4000-8000-0000000000a1", "bbbbbbbb-0000-4000-8000-000000000002");
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let alpha = s.home.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha',?,0)", [alpha.to_string_lossy()]).unwrap();
+            for id in [agy, child] {
+                db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'alpha','Chat','2026-12-16T00:00:00.000Z')", [id]).unwrap();
+            }
+            db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES(?1,?2)", [agy, acp]).unwrap();
+            db.execute("INSERT INTO chat_spawns(child,parent) VALUES(?1,?2)", [child, agy]).unwrap();
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [r#"{"ppm_tools":{"send_to_session":true,"session_status":true}}"#],
+            )
+            .unwrap();
+        }
+        let (mut commands, _state) = s.chats.insert_test_handle(&s, "alpha", alpha.clone(), child, "idle");
+        s.sessions_tokens.insert_antigravity_test("tok-agy", "alpha", acp);
+        let app = Router::new().route("/api/sessions-mcp", post(sessions)).with_state(s.clone());
+        let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let text = |answer: &Value| -> Value {
+            assert_ne!(answer["result"]["isError"], true, "{answer}");
+            serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{answer}"))).unwrap()
+        };
+
+        let status = text(&post_mcp(&app, "tok-agy", call(1, "session_status", json!({}))).await);
+        assert_eq!(status["sessions"][0]["sessionId"], child, "{status}");
+        let sent = text(&post_mcp(&app, "tok-agy", call(2, "send_to_session", json!({"session_id": child, "message": "hello"}))).await);
+        assert_eq!(sent["delivered"], "started", "{sent}");
+        assert!(commands.try_recv().is_ok(), "the message reached the chat");
+        // The chat's own project is the token's; a name that is nobody's is still refused, and says so.
+        let nobody = post_mcp(&app, "tok-agy", call(3, "send_to_session", json!({"session_id": "zzzzzzzz-0000-4000-8000-00000000ffff", "message": "hello"}))).await;
+        assert_eq!(nobody["result"]["isError"], true, "{nobody}");
+    }
+
     #[test]
     fn the_antigravity_mark_ends_with_the_chats_access() {
         let dir = tempfile::tempdir().unwrap();
