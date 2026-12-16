@@ -11,15 +11,21 @@ const servers=[
   ["rust",Number(process.env.PPM_RS_PORT),process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
   ["ts",Number(process.env.PPM_RS_PORT)+2,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
 ];
-// The next-step box's two questions (ppm/155) and the learning ones (ppm/154: the run reviewer, the daily card,
-// auto-save, archiving unused lessons) only ppm-rs asks: left out of the feature-intros answers.
-const RUST_ONLY_INTROS=["next-step-box-2026-12","next-step-fallback-2026-12","learning-2026-12",
-  "learning-daily-card-2026-12","learning-auto-save-2026-12","learning-unused-archive-2026-12"];
+// The next-step box's two questions (ppm/155), the suggestions under a chat and "open for you" (ppm/152) and the learning
+// ones (ppm/154: the run reviewer, the daily card, auto-save, archiving unused lessons) only ppm-rs asks: left out of the
+// feature-intros answers.
+const RUST_ONLY_INTROS=["next-step-box-2026-12","next-step-fallback-2026-12","next-message-suggestions-2026-12","open-for-user-2026-12",
+  "learning-2026-12","learning-daily-card-2026-12","learning-auto-save-2026-12","learning-unused-archive-2026-12"];
 // Voice replies' intro text is ppm-rs's own (ppm/156: the browser voice reads with nothing to install, which the TS
-// text, "Once the voice engine is installed…", no longer says): its body is left out, everything else is compared.
-const OWN_TEXT_INTROS=["voice-replies-2026-12"];
-const norm=value=>JSON.parse(JSON.stringify(value,(key,v)=>key==="providers"&&Array.isArray(v)?"<providers>"
-    :OWN_TEXT_INTROS.includes(v?.id)&&typeof v.body==="string"?{...v,body:"<ppm-rs text>"}
+// text, "Once the voice engine is installed…", no longer says). Each side's body is still compared, against the text that
+// side is meant to serve: the body is replaced by one placeholder only when it is exactly that text, so any other wording
+// (a ppm-rs body that went back to the TS text, a TS body that changed) stays in the transcript and fails the comparison.
+const OWN_TEXT_INTROS={"voice-replies-2026-12":{
+  rust:"Every answer has a Listen button beside Reply that reads it aloud with your browser's or phone's own voice, with nothing to install (or with the PPM voice on this computer, if you install it in Settings → Voice). Turn this on to have the answer to each voice message read aloud by itself, in the tab you sent it from. Voice notes on the PPM Assistant's Telegram bot need the PPM voice. The written answer stays as it is.",
+  ts:"Once the voice engine is installed (Settings → Voice Input), every answer has a Listen button beside Reply that reads a short spoken version of it on this machine. Turn this on to have the answer to each voice message read aloud and played by itself, and sent as a voice note on the PPM Assistant's Telegram bot. The written answer stays as it is; each spoken version uses one short Claude Haiku call.",
+}};
+const norm=(value,side)=>JSON.parse(JSON.stringify(value,(key,v)=>key==="providers"&&Array.isArray(v)?"<providers>"
+    :OWN_TEXT_INTROS[v?.id]&&v.body===OWN_TEXT_INTROS[v.id][side]?{...v,body:"<own text>"}
     :RUST_ONLY_INTROS.includes(key)?undefined
     :Array.isArray(v)?v.filter(x=>!RUST_ONLY_INTROS.includes(x)&&!RUST_ONLY_INTROS.includes(x?.id)):v)
   .replace(/"(at|undoneAt)":\d+/g,'"$1":"T"')
@@ -35,7 +41,7 @@ async function scenario(label,port,token,home,file){
     let json=null;try{json=await response.json();}catch{}
     return [response.status,json];
   };
-  const rec=(name,value)=>log.push([name,norm(value)]);
+  const rec=(name,value)=>log.push([name,norm(value,label)]);
   const put=(body,raw)=>call("PUT","/api/assistant/settings",body,raw);
   const settings=async()=>(await call("GET","/api/assistant/settings"))[1].data.settings;
   const server=(name,extra={})=>({name,transport:"stdio",command:"run",...extra});

@@ -66,4 +66,8 @@ it("the line under a chat says what PPM suggested from it, or what it learned on
   const learned = { ledgerId: 1, itemId: "a", lesson: "Take the lock.", place: "memory" as const, canUndo: true };
   expect(sessionLessonsText({ suggested: 2, items: [], learned: [learned] })).toBe("PPM learned: Take the lock.");
   expect(sessionLessonsText({ suggested: 0, items: [], learned: [learned, { ...learned, ledgerId: 2 }] })).toBe("PPM learned: Take the lock. (+1 more)");
+  // A learned item with no text says so in words, never "undefined".
+  const noText = { ...learned, lesson: undefined } as never;
+  expect(sessionLessonsText({ suggested: 0, items: [], learned: [noText] })).toBe("PPM learned something");
+  expect(sessionLessonsText({ suggested: 0, items: [], learned: [{ ...learned, lesson: "  " }, learned] })).toBe("PPM learned something (+1 more)");
 });

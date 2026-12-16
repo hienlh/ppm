@@ -43,7 +43,7 @@ for(const p of ['/api/settings/theme','/api/settings/themes','/api/settings/keyb
 // (`docs/deviations.md`): TS never asks them.
 const noDates=([status,v])=>[status,JSON.parse(JSON.stringify(v,(key,val)=>["answeredAt","lastSkipAt"].includes(key)?typeof val:val))];
 // The next-step box's two questions (ppm/155) only ppm-rs asks; they and the switches a new install's answers write are left out too.
-const NOT_IN_TS=['voice-replies-2026-12','next-step-box-2026-12','next-step-fallback-2026-12','learning-2026-12',
+const NOT_IN_TS=['voice-replies-2026-12','next-step-box-2026-12','next-step-fallback-2026-12','next-message-suggestions-2026-12','open-for-user-2026-12','learning-2026-12',
   'learning-daily-card-2026-12','learning-auto-save-2026-12','learning-unused-archive-2026-12'];
 const noVoiceReplies=([status,v])=>[status,JSON.parse(JSON.stringify(v,(key,val)=>NOT_IN_TS.includes(key)?undefined:Array.isArray(val)?val.filter(x=>!NOT_IN_TS.includes(x)&&!NOT_IN_TS.includes(x?.id)):val))];
 const noNextStep=([status,v])=>[status,JSON.parse(JSON.stringify(v,(key,val)=>key==='next_step_fallback'?undefined:key==='ppm_tools'&&val&&typeof val==='object'&&!Array.isArray(val)?Object.fromEntries(Object.entries(val).filter(([t])=>t!=='next_step')):val))];

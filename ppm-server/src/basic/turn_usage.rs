@@ -61,8 +61,9 @@ pub(crate) fn record(
     // the turn's cost notice shows, is this turn's own part.
     let row = c.last_insert_rowid();
     let now = Totals { cost, input: input as f64, output: output as f64, cache_read: read as f64, cache_write: write as f64 };
-    let earlier: Vec<Totals> = session_totals(c, session, Some(row))?.into_iter().filter(|r| r.1).map(|r| r.2).collect();
-    let part = if holds_running_totals(Some(&model)) { turn_part(&earlier, now) } else { now };
+    // Only a Claude `result` reaches here (`chat/socket.rs`), so its rows are running totals whatever the model is called.
+    let earlier: Vec<Totals> = session_totals(c, session, Some(row))?.into_iter().map(|r| r.1).collect();
+    let part = turn_part(&earlier, now);
     let [input, output, read, write] = [part.input, part.output, part.cache_read, part.cache_write].map(|n| n.round() as i64);
     let cost = part.cost;
     let prefix = input + read + write;
@@ -131,54 +132,51 @@ pub(crate) fn turn_part(earlier: &[Totals], now: Totals) -> Totals {
 
 /// Every turn's part of a chat's totals, oldest first (`turn_part` of each row against the rows before it). The rows that
 /// come from a table go through `own_parts`, which also leaves the rows of other providers as they are.
-#[cfg(test)]
 pub(crate) fn turn_parts(rows: &[Totals]) -> Vec<Totals> {
     (0..rows.len()).map(|k| turn_part(&rows[..k], rows[k])).collect()
 }
 
-/// Only Claude's rows hold running totals (its `modelUsage` and `total_cost_usd` count the chat's whole life). The Codex
-/// rows imported from the TS server (model `gpt-…`) hold each turn's own figures, and a part taken from those would
-/// subtract one turn from another. The one place that tells the two apart.
-pub(crate) fn holds_running_totals(model: Option<&str>) -> bool {
-    model.is_some_and(|m| m.starts_with("claude"))
+/// Whether a chat's `turn_usage` rows hold running totals, decided by the chat's provider and never by a row's model name
+/// (a Claude chat can run any model; a Codex chat imported from the TS server holds `gpt-…` rows). Only Claude's
+/// `modelUsage` and `total_cost_usd` count the chat's whole life; every other provider's rows hold each turn's own figures,
+/// and a part taken from those would subtract one turn from another. A chat the database cannot place is not read as
+/// Claude's (`UNKNOWN_PROVIDER` rule of `basic::sessions`). The one place that tells the two apart.
+pub(crate) fn runs_totals(provider: Option<&str>) -> bool {
+    // provider-lint: allow(only Claude reports running totals; every other provider reports the turn's own)
+    provider == Some("claude")
 }
 
-/// Every row's own part, oldest first: a Claude row (`true`) is its totals read against the Claude rows before it
-/// (`turn_part`), any other row already is the turn's own.
-pub(crate) fn own_parts(rows: &[(bool, Totals)]) -> Vec<Totals> {
-    let mut earlier: Vec<Totals> = Vec::new();
-    rows.iter()
-        .map(|&(running, now)| {
-            if !running {
-                return now;
-            }
-            let part = turn_part(&earlier, now);
-            earlier.push(now);
-            part
-        })
-        .collect()
+/// `runs_totals` for the chat `session` names (its row id or its provider's own id).
+pub(crate) fn session_runs_totals(c: &Connection, session: &str) -> bool {
+    runs_totals(super::sessions::chat_provider(c, session))
 }
 
-/// `session`'s rows, oldest first: when each was recorded, whether it holds running totals, and what it holds; `before`
-/// leaves out that row and the ones after it.
-fn session_totals(c: &Connection, session: &str, before: Option<i64>) -> rusqlite::Result<Vec<(Option<String>, bool, Totals)>> {
+/// Every row's own part, oldest first: a chat of a provider that keeps running totals (`running`) has each row read against
+/// the rows before it (`turn_part`); any other chat's rows already are the turn's own.
+pub(crate) fn own_parts(running: bool, rows: &[Totals]) -> Vec<Totals> {
+    if running { turn_parts(rows) } else { rows.to_vec() }
+}
+
+/// `session`'s rows, oldest first: when each was recorded and what it holds; `before` leaves out that row and the ones
+/// after it.
+fn session_totals(c: &Connection, session: &str, before: Option<i64>) -> rusqlite::Result<Vec<(Option<String>, Totals)>> {
     let mut st = c.prepare_cached(
-        "SELECT recorded_at, model, coalesce(cost_usd, 0), input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+        "SELECT recorded_at, coalesce(cost_usd, 0), input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
          FROM turn_usage WHERE session_id=?1 AND (?2 IS NULL OR rowid<?2) ORDER BY rowid",
     )?;
     let rows = st.query_map(rusqlite::params![session, before], |r| {
         let n = |i: usize| r.get::<_, i64>(i).map(|n| n as f64);
-        let model: Option<String> = r.get(1)?;
-        Ok((r.get(0)?, holds_running_totals(model.as_deref()), Totals { cost: r.get(2)?, input: n(3)?, output: n(4)?, cache_read: n(5)?, cache_write: n(6)? }))
+        Ok((r.get(0)?, Totals { cost: r.get(1)?, input: n(2)?, output: n(3)?, cache_read: n(4)?, cache_write: n(5)? }))
     })?;
     rows.collect()
 }
 
-/// Every turn of `session`, oldest first, with the time it was recorded and its own figures.
-pub(crate) fn session_turn_parts(c: &Connection, session: &str) -> rusqlite::Result<Vec<(Option<String>, Totals)>> {
+/// Every turn of `session`, oldest first, with the time it was recorded and its own figures. `running` says whether the
+/// chat's provider keeps running totals (`runs_totals`).
+pub(crate) fn session_turn_parts(c: &Connection, session: &str, running: bool) -> rusqlite::Result<Vec<(Option<String>, Totals)>> {
     let rows = session_totals(c, session, None)?;
-    let flagged: Vec<(bool, Totals)> = rows.iter().map(|r| (r.1, r.2)).collect();
-    Ok(rows.into_iter().zip(own_parts(&flagged)).map(|((at, _, _), part)| (at, part)).collect())
+    let totals: Vec<Totals> = rows.iter().map(|r| r.1).collect();
+    Ok(rows.into_iter().zip(own_parts(running, &totals)).map(|((at, _), part)| (at, part)).collect())
 }
 
 /// The totals `session`'s turns had reached before the turn that ran from `started_ms` to `ended_ms` and reported
@@ -266,16 +264,16 @@ struct Row {
 
 /// The chat's rows, oldest first, each with its own turn's tokens and cost in place of the running totals: the one call
 /// into `own_parts`.
-fn turns_of(rows: Vec<Row>) -> Vec<Row> {
-    let totals: Vec<(bool, Totals)> = rows
+fn turns_of(rows: Vec<Row>, running: bool) -> Vec<Row> {
+    let totals: Vec<Totals> = rows
         .iter()
         .map(|r| {
             let [input, output, cache_read, cache_write] = r.tokens.map(|n| n as f64);
-            (holds_running_totals(Some(&r.model)), Totals { cost: r.cost, input, output, cache_read, cache_write })
+            Totals { cost: r.cost, input, output, cache_read, cache_write }
         })
         .collect();
     rows.into_iter()
-        .zip(own_parts(&totals))
+        .zip(own_parts(running, &totals))
         .map(|(mut r, p)| {
             r.tokens = [p.input, p.output, p.cache_read, p.cache_write].map(|n| n.round() as i64);
             r.cost = p.cost;
@@ -325,7 +323,7 @@ fn recent_turns(c: &Connection, session: &str, limit: i64) -> rusqlite::Result<V
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let turns = turns_of(rows);
+    let turns = turns_of(rows, session_runs_totals(c, session));
     // SQLite's `LIMIT -1` is no limit, and `LIMIT 0` none at all.
     let keep = if limit < 0 { turns.len() } else { (limit as usize).min(turns.len()) };
     Ok(turns.iter().rev().take(keep).map(turn_json).collect())
@@ -395,6 +393,14 @@ mod tests {
         }})
     }
 
+    /// A chat row for `id` (the provider is read from the chat, never from a row's model name); `codex` also gets its thread.
+    fn chat(db: &Connection, id: &str, provider: &str) {
+        db.execute("INSERT INTO chat_sessions(id, project, title, created) VALUES(?1, NULL, 't', '2026-12-01')", [id]).unwrap();
+        if provider == "codex" {
+            db.execute("INSERT INTO codex_sessions(id, thread_id) VALUES(?1, ?2)", [id, &format!("thread-{id}")]).unwrap();
+        }
+    }
+
     fn turns(db: &Connection, limit: i64) -> Vec<Value> {
         recent_turns(db, "s1", limit).unwrap()
     }
@@ -410,6 +416,7 @@ mod tests {
     fn each_row_is_its_own_turn_and_the_header_is_their_sum_across_a_restart() {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::storage::open(tmp.path()).unwrap();
+        chat(&db, "s1", "claude");
         // Totals before the first stored turn, as a chat older than the table has them.
         let mut total = ([1_588_000i64, 4_000_000, 2_300_000_000, 28_000_000], 780.0f64);
         let mut history = Vec::new(); // the totals after each turn
@@ -475,6 +482,7 @@ mod tests {
     fn the_first_turn_of_a_chat_is_all_its_own_and_a_repeated_total_adds_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::storage::open(tmp.path()).unwrap();
+        chat(&db, "s1", "claude");
         record(&db, "s1", &result([100, 50, 1_000, 200], 2.0), None, Extra::default()).unwrap();
         record(&db, "s1", &result([100, 50, 1_000, 200], 2.0), None, Extra::default()).unwrap();
         record(&db, "s1", &result([130, 90, 1_900, 200], 2.75), None, Extra::default()).unwrap();
@@ -513,17 +521,26 @@ mod tests {
     }
 
     /// Codex rows imported from the TS server hold each turn's own figures: they are shown as they are, whether the numbers
-    /// go up or down, while Claude rows of the same table are still read as running totals.
+    /// go up or down, while Claude rows of the same table are still read as running totals. The chat's provider decides, never
+    /// a row's model name: a Codex chat with a `claude-…` row is still its own figures, a Claude chat on a `gpt-…` model is
+    /// still running totals.
     #[test]
     fn a_codex_chats_rows_are_its_turns_own_figures_and_never_subtracted() {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::storage::open(tmp.path()).unwrap();
+        for (session, provider) in [("cx", "codex"), ("cx2", "codex"), ("cl", "claude"), ("cl2", "claude")] {
+            chat(&db, session, provider);
+        }
         for (session, model, input, cost) in [
             ("cx", "gpt-6.2-astra", 10, 0.10),
             ("cx", "gpt-6.2-astra", 12, 0.12),
             ("cx", "gpt-6.2-astra", 7, 0.07),
+            ("cx2", "claude-opus-5-5", 10, 0.10),
+            ("cx2", "claude-opus-5-5", 7, 0.07),
             ("cl", "claude-opus-5-5", 100, 1.0),
             ("cl", "claude-opus-5-5", 130, 1.5),
+            ("cl2", "gpt-6.2-astra", 100, 1.0),
+            ("cl2", "gpt-6.2-astra", 130, 1.5),
         ] {
             db.execute(
                 "INSERT INTO turn_usage(session_id, model, input_tokens, cost_usd) VALUES(?1, ?2, ?3, ?4)",
@@ -535,10 +552,18 @@ mod tests {
             recent_turns(&db, session, 30).unwrap().iter().rev().map(|t| (t["usage"]["inputTokens"].as_i64().unwrap(), t["usage"]["costUsd"].as_f64().unwrap())).collect()
         };
         assert_eq!(figures("cx"), vec![(10, 0.10), (12, 0.12), (7, 0.07)]);
-        let claude = figures("cl");
-        assert_eq!(claude[0].0, 100);
-        assert_eq!(claude[1].0, 30);
-        assert!(close(claude[1].1, 0.5));
-        assert_eq!(session_turn_parts(&db, "cx").unwrap().iter().map(|p| p.1.input as i64).collect::<Vec<_>>(), vec![10, 12, 7]);
+        assert_eq!(figures("cx2"), vec![(10, 0.10), (7, 0.07)], "a Codex chat's `claude-…` row is its own figures");
+        for claude in [figures("cl"), figures("cl2")] {
+            assert_eq!(claude[0].0, 100);
+            assert_eq!(claude[1].0, 30);
+            assert!(close(claude[1].1, 0.5));
+        }
+        assert!(!session_runs_totals(&db, "cx") && session_runs_totals(&db, "cl"));
+        // A chat the database cannot place is not read as Claude's.
+        assert!(!session_runs_totals(&db, "nobody"));
+        // A Codex chat is also found by its thread id.
+        assert!(!session_runs_totals(&db, "thread-cx"));
+        assert_eq!(session_turn_parts(&db, "cx", false).unwrap().iter().map(|p| p.1.input as i64).collect::<Vec<_>>(), vec![10, 12, 7]);
+        assert_eq!(session_turn_parts(&db, "cl", true).unwrap().iter().map(|p| p.1.input as i64).collect::<Vec<_>>(), vec![100, 30]);
     }
 }

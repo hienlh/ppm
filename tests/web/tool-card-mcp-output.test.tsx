@@ -46,6 +46,9 @@ it("the array itself, as 6b2b97cf sent it, is what tripped it", async () => {
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
     const shown = await openCard(BLOCKS);
+    // Guards the crash path itself: this card still throws on a raw array (`output.split`), and the boundary is what keeps
+    // that from replacing the whole answer. If the card is ever made to accept an array, delete this case with that change;
+    // while it fails, the server must keep sending the text form the first case draws (`tool_result_output`).
     expect(shown.querySelector('[data-testid="boundary-fallback"]')).not.toBeNull();
   } finally {
     quiet.mockRestore();
