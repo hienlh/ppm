@@ -1,12 +1,12 @@
-# ppm/341 stale usage reset investigation — paused
+# ppm/341 stale usage reset fix
 
-Branch: fix/ppm341-usage-stale-reset, created from 5ea400f50. Paused at manager/user request on 16 December 2026 until 14:00 UK. Investigation only: no implementation changes, no cargo or Windows build started, no database or credential access.
+Branch: fix/ppm341-usage-stale-reset. Source tip: 9cc5d00ecad243c28628adc120ce1b8704e09f96, based on release 49d988da8. Retains unchanged ppm/327 predecessor 8d746601e (rebased copy of 5ea400f50). No merge, push, install, database or credential access.
 
 ## 1. Frozen reset countdown
 
 Confirmed code defect in src/web/components/settings/accounts/account-usage-format.ts, formatResetTime: it prefers saved resetsInMinutes/resetsInHours over the absolute resetsAt. Those relative values are calculated by the Rust producer at the last successful sample and stored with the sample. An old relative value therefore stays unchanged across later renders, even after resetsAt has passed. This is not a three-minute clamp: it is a frozen relative snapshot.
 
-AccountBucketRow passes this formatter to AccountUsageBar, which displays the saved percentage with the reset label. Planned fix: prefer valid absolute resetsAt, update the displayed countdown as time passes, and show that the reset time has passed and a new reading is awaited. Retain the old percentage only as a clearly stale last-known value; do not assume that usage actually reset.
+AccountBucketRow passes this formatter to AccountUsageBar, which displays the saved percentage with the reset label. Implemented: prefer valid absolute resetsAt, update the displayed countdown as time passes, and show that the reset time has passed and a new reading is awaited. Retain the old percentage only as a clearly stale last-known value; do not assume that usage actually reset.
 
 No stored account data was opened, so Alex's exact stored resetsAt has not been independently checked.
 
@@ -24,16 +24,33 @@ Official API documentation confirms that 429 can cover rate limits or spend caps
 - https://platform.claude.com/docs/en/api/errors
 - https://platform.claude.com/docs/en/api/rate-limits
 
-Planned UI distinction: usage endpoint throttled / message probe throttled with quota unknown / specific limit confirmed by explicit response evidence. Never relabel an old 100% sample as confirmed current exhaustion.
+Implemented UI distinction: cooldown carries usage_endpoint or message_probe. Only endpoint throttling gets the quota-neutral explanation; a rejected message probe says it may be the account's real usage limit. Unknown source stays neutral. Never relabel an old 100% sample as confirmed current exhaustion.
 
 ## 3. One early manual retry after reset
 
-Current sample_with_min_age checks the per-account cooldown before reading stored usage, so Refresh cannot make an early attempt after an elapsed reset. refresh_usage uses the same path with a 30-second minimum sample age; background sample uses zero.
+Previously sample_with_min_age checked the per-account cooldown before reading stored usage, so Refresh could not make an early attempt after an elapsed reset. refresh_usage uses the same path with a 30-second minimum sample age; background sample uses zero.
 
-Planned fix: manual Refresh may consume one early attempt for a specific expired reset that is newer than the last successful sample. Serialize the eligibility check and consumption under the existing account sample lock; persist the consumed reset identity so repeated clicks or process restart cannot repeatedly bypass cooldown. Background polling must retain its backoff. If the early attempt returns 429, respect the new Retry-After and explain the result. A provider may still reject an early retry; passage of the saved reset is not proof that the endpoint is ready.
+Implemented: manual Refresh may consume one early attempt for a specific expired reset that is newer than the last successful sample. Serialize the eligibility check and consumption under the existing account sample lock; persist the consumed reset identity so repeated clicks or process restart cannot repeatedly bypass cooldown. Background polling must retain its backoff. If the early attempt returns 429, respect the new Retry-After and explain the result. A provider may still reject an early retry; passage of the saved reset is not proof that the endpoint is ready.
 
-Tests to add after resumption: absolute reset overrides stale relative value; elapsed reset is labelled awaiting a read; endpoint/probe 429 classification without assuming exhaustion; fresh headers on rejected probe remain usable; early manual retry once per expired reset, not for background/future resets/repeated clicks.
+## Validation
 
-## Validation and remaining work
+- 55 unique Rust tests passed: 27 focused usage/recovery/reset tests plus 28 provider_lint tests. One integration test ran under two filters and is counted once.
+- Clippy passed with existing baseline allowances for invisible_characters and never_loop (2m04s).
+- Plain cargo build -p ppm-server passed (6m12s).
+- Web tests: 20 passed, 0 failed, 80 assertions across usage-stale-reset, accounts-refresh-button and account-usage-caps.
+- Web build passed; archive created with COPYFILE_DISABLE=1.
+- Windows release-fast build from 9cc5d00ec passed (13m09s); both artifacts transferred with resumable SFTP and independently SHA256-verified on Windows.
 
-No tests or builds run for ppm/341. No implementation edits made. Report-only checkpoint. No merge, push or install. No scheduled automatic resume created; await manager authorization after the pause.
+Regressions cover absolute versus saved relative reset time, elapsed/future resets, persisted single manual retry across reopen, background polling remaining in cooldown, endpoint and message-probe source classification, and both card explanations. No real-browser entry test claimed.
+
+## Artifacts
+
+Built source: 9cc5d00ecad243c28628adc120ce1b8704e09f96. Both local hashes match the Mac outputs.
+
+- Exe: D:/ppm-wt/ppm341-artifact/ppm-server.exe (185082791 bytes).
+  SHA256: c2f13bb50d35cba61a1b313b439b5075010ce0197c1a270968b260ff915496ea
+- Web: D:/ppm-wt/ppm341-artifact/ppm341-web.tar.gz (28690842 bytes, dist/web).
+  SHA256: 6fa45b23545c1497e9ee6ebdd203e15848939293b838b7490f372f78d72c347e
+## Remaining
+
+Manager handles merge and install. Optional shared-clock and Assistant-status nits deferred. The exact provider-side reason for Alex's historical endpoint 429 cannot be recovered from the sanitized log alone.
