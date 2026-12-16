@@ -140,7 +140,10 @@ fn download_bytes(home: &Path, model: &ModelSpec, platform: &str, arch: &str) ->
         .components
         .iter()
         .filter(|c| !catalog::component_complete(c, &catalog::component_dir(home, c)))
-        .filter_map(|c| catalog::component_asset(c, platform, arch).map(|a| a.bytes))
+        .map(|c| match catalog::component_files(c) {
+            Some(files) => files.iter().map(|f| f.bytes).sum(),
+            None => catalog::component_asset(c, platform, arch).map_or(0, |a| a.bytes),
+        })
         .sum()
 }
 
@@ -353,20 +356,11 @@ fn unpack_dir(target: &Path) -> PathBuf {
 
 /// The probe that reads one word with `model`, its components taken from `dir_of` (staged or installed).
 fn probe_request(model: &ModelSpec, dir_of: &dyn Fn(&str) -> PathBuf, out: PathBuf) -> Request {
-    let own = model.components.iter().find(|c| **c != catalog::SHERPA_LIB).copied().unwrap_or(catalog::MODEL_ID);
-    Request {
-        lib_dir: dir_of(catalog::SHERPA_LIB),
-        model_dir: dir_of(own),
-        text: "OK.".into(),
-        lang: "en".into(),
-        sid: 0,
-        speed: 1.0,
-        steps: 2,
-        num_threads: 2,
-        out_path: out,
-        stream: false,
-        max_chunk_chars: None,
+    let mut req = Request::for_model(model, dir_of, super::synth::Reading { text: "OK.", lang: "en", sid: model.default_voice, speed: 1.0, steps: 2, out_path: out, stream: false });
+    if model.engine == catalog::Engine::Supertonic {
+        req.num_threads = 2;
     }
+    req
 }
 
 /// `installed.json` and the license agreements after `model` is installed with `acceptance`.
@@ -421,7 +415,7 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
             Some(m) => staged(&m.target),
             None => catalog::component_dir(home, id),
         };
-        let res = runner::run(&probe_request(model, &dir_of, probe.clone()), RunOptions { command: opts.synth_command.clone(), ..Default::default() }).await;
+        let res = runner::run(&probe_request(model, &dir_of, probe.clone()), RunOptions { command: opts.synth_command.clone(), timeout: Some(runner::SYNTH_TIMEOUT * model.timeout_factor), memory_max_mb: runner::memory_max_mb(model), ..Default::default() }).await;
         let _ = std::fs::remove_file(&probe);
         if let Some(e) = res.error() {
             return Err(format!("the downloaded engine does not run on this machine: {e}"));
@@ -846,6 +840,13 @@ mod tests {
         assert_eq!((st["modelId"].as_str(), st["reads"].clone()), (Some("supertonic-3"), Value::Null));
         assert_eq!(st["models"][0]["id"], "supertonic-3");
         assert_eq!(st["models"][0]["license"]["kind"], "openRail");
+        // A model fetched file by file counts its files too, not only the library (the status once said 10 MB for ~600 MB).
+        let files = |id: &str| catalog::component_files(id).unwrap().iter().map(|f| f.bytes).sum::<u64>();
+        let vieneu = 10_072_252 + files(catalog::VIENEU_COMMON_ID) + files(catalog::MOSS_CODEC_ID) + files(catalog::SEA_G2P_DICT_ID);
+        assert_eq!(st["models"][1]["id"], catalog::VIENEU_ID);
+        assert_eq!(st["models"][1]["downloadBytes"], vieneu + files(catalog::VIENEU_FP32_ID));
+        assert_eq!(st["models"][2]["downloadBytes"], vieneu + files(catalog::VIENEU_INT8_ID));
+        assert!(st["models"][1]["downloadBytes"].as_u64().unwrap() > 500_000_000);
         assert_eq!(st["voices"], json!(catalog::VOICES));
         assert_eq!(st["restrictions"], json!(catalog::RESTRICTIONS));
         assert_eq!(status(dir.path(), &slot, "freebsd", "x64", &json!({}))["supported"], false);

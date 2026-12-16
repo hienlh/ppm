@@ -32,6 +32,15 @@ pub(crate) struct RunOptions {
     pub command: Option<Vec<OsString>>,
     pub timeout: Option<Duration>,
     pub on_chunk: Option<OnChunk>,
+    /// The scope's `MemoryMax`, in MB ([`memory_max_mb`]); `None` runs it with no limit, as Supertonic always ran.
+    pub memory_max_mb: Option<i64>,
+}
+
+/// The limits a model's speech process runs under: none for Supertonic (its command line is what it always was); for
+/// the heavier engines, half again the free memory it needs as `MemoryMax`, and `CPUWeight=50` so a chat's build keeps
+/// the CPU first.
+pub(crate) fn memory_max_mb(model: &super::catalog::ModelSpec) -> Option<i64> {
+    (model.engine != super::catalog::Engine::Supertonic).then(|| model.needs_mb * 3 / 2)
 }
 
 static QUEUE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -102,10 +111,14 @@ async fn scope_available() -> bool {
 
 /// `<exe> __tts_synth__`, inside a transient user scope under `app.slice` when `scoped` (`systemd-run --scope` execs
 /// the command in its own process, so the pid, pipes, environment and cwd are the speech process's).
-pub(crate) fn synth_command(exe: OsString, scoped: bool) -> Vec<OsString> {
+pub(crate) fn synth_command(exe: OsString, scoped: bool, memory_max_mb: Option<i64>) -> Vec<OsString> {
     let mut cmd: Vec<OsString> = Vec::new();
     if scoped {
-        cmd.extend(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--"].map(OsString::from));
+        cmd.extend(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice"].map(OsString::from));
+        if let Some(mb) = memory_max_mb {
+            cmd.extend(["-p".into(), format!("MemoryMax={mb}M").into(), "-p".into(), "CPUWeight=50".into()]);
+        }
+        cmd.push("--".into());
     }
     cmd.push(exe);
     cmd.push(SENTINEL.into());
@@ -147,7 +160,7 @@ async fn run_once(req: &Request, mut opts: RunOptions) -> Response {
     let command = match opts.command.take() {
         Some(c) => c,
         None => match std::env::current_exe() {
-            Ok(exe) => synth_command(exe.into_os_string(), scope_available().await),
+            Ok(exe) => synth_command(exe.into_os_string(), scope_available().await, opts.memory_max_mb),
             Err(e) => return Response::failed(format!("the speech process could not start: {e}")),
         },
     };
@@ -252,6 +265,8 @@ mod tests {
             out_path: dir.join("out.wav"),
             stream: true,
             max_chunk_chars: None,
+            engine: Default::default(),
+            vieneu: None,
         }
     }
 
@@ -331,10 +346,21 @@ mod tests {
 
     #[test]
     fn the_speech_process_runs_in_a_scope_of_its_own_only_when_one_is_available() {
-        assert_eq!(synth_command("/bin/ppm".into(), false), ["/bin/ppm", "__tts_synth__"].map(OsString::from));
+        assert_eq!(synth_command("/bin/ppm".into(), false, Some(2550)), ["/bin/ppm", "__tts_synth__"].map(OsString::from));
         assert_eq!(
-            synth_command("/bin/ppm".into(), true),
+            synth_command("/bin/ppm".into(), true, None),
             ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "--", "/bin/ppm", "__tts_synth__"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn a_heavier_engine_runs_under_a_memory_cap_and_a_lower_cpu_weight_and_supertonic_as_before() {
+        use crate::speech::tts::catalog::{SUPERTONIC, VIENEU_TURBO, VIENEU_TURBO_INT8};
+        assert_eq!((memory_max_mb(&SUPERTONIC), memory_max_mb(&VIENEU_TURBO), memory_max_mb(&VIENEU_TURBO_INT8)), (None, Some(2550), Some(1650)));
+        assert_eq!(
+            synth_command("/bin/ppm".into(), true, memory_max_mb(&VIENEU_TURBO)),
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice", "-p", "MemoryMax=2550M", "-p", "CPUWeight=50", "--", "/bin/ppm", "__tts_synth__"]
+                .map(OsString::from)
         );
     }
 

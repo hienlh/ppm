@@ -236,7 +236,7 @@ Tham chiếu là `vieneu==3.8.7` + `sea-g2p 0.11.0` + `tokenizers 0.22.2` (venv 
   - `prefill` → `h` + KV cache 12 lớp.
   - Mỗi frame: `acoustic_cached` chạy 16 bước, mỗi kênh lấy mẫu một mã từ logits `hidden · audio_emb[ch]ᵀ`. `eos` = argmax(`slot0 · text_embᵀ`) == `eos_speech`.
   - Sau đó `decode_step` với `position = Tprompt + t`.
-- **Lấy mẫu (khớp `_sample`):** phạt lặp 1,2 theo cửa sổ trượt 64 frame mỗi kênh, rồi `temperature` 0,8 → top-k 25 → sắp xếp → softmax → top-p 0,95. RNG là `rand` (đã có), có `seed`. `temperature = 0` cho argmax.
+- **Lấy mẫu (khớp `_sample`):** phạt lặp 1,2 theo cửa sổ trượt 64 frame mỗi kênh, rồi `temperature` 0,8 → top-k 25 → sắp xếp → softmax → top-p 0,95. RNG là xoshiro256** tự viết (seed qua SplitMix64), không dùng crate `rand`: cùng `seed` cho cùng dãy số ngẫu nhiên trên mọi bản build. **Không** có nghĩa là cùng giọng đọc trên mọi bản ONNX Runtime: logits khác nhau ở chữ số cuối giữa hai bản ORT thì một lựa chọn sát nút có thể rẽ khác (§3 mục 3). `temperature = 0` cho argmax. Cửa sổ phạt `0` giữ mọi mã mãi mãi, như `window <= 0` của bản Python. (Đổi ở V4/V5 theo lưu ý của Codex.)
 - **Giới hạn và babble guard:** số frame = min(300, `max_expected_frames`). Babble guard (`babble_suspect`/`babble_prefer`, sinh lại tối đa `BABBLE_MAX_RETRIES` lần) chỉ áp cho mẩu chữ không stream (§2.4).
 
 ### 2.4 Codec MOSS stream và cách phát
@@ -248,8 +248,8 @@ Tham chiếu là `vieneu==3.8.7` + `sea-g2p 0.11.0` + `tokenizers 0.22.2` (venv 
 - **Lịch giải mã:** 4 frame đầu, rồi 6, 8, 25 tuỳ lượng âm thanh đã phát còn dư (`_target()`). Mỗi lần giải mã là một `ChunkLine` (`sr` 48000).
 - **Mẩu chữ trong một process:**
   - Văn bản của một mẩu (Haiku) được chia tiếp thành mẩu chữ ≤ 256 ký tự (`normalize_to_chunks_v3_with_gaps`).
-  - Mẩu chữ đầu stream từng frame. Các mẩu chữ sau sinh trọn (có babble guard), rồi `trim_and_fade` và gửi.
-  - Khoảng lặng giữa hai mẩu chữ theo `gaps_to_silence` (khớp `join_audio_chunks`), không dùng `pauses.rs`.
+  - Mẩu chữ đầu stream từng frame. Các mẩu chữ sau sinh trọn (có babble guard) rồi gửi.
+  - Khoảng lặng giữa hai mẩu chữ theo `gaps_to_silence` (khớp `join_audio_chunks`), không dùng `pauses.rs`: chỉ chèn số mẫu 0 còn thiếu (`pause_pad_samples`) trước mảnh đầu của mẩu sau, không cắt mép. Bản Python v3 Turbo (`infer`, `infer_stream`) không gọi `trim_and_fade`; hàm đó chỉ có ở v3 Nano, nên V5 không dùng nó (sửa ở V5).
   - WAV cuối process bằng đúng ghép các `ChunkLine` đã gửi; có test.
 
 ### 2.5 Thứ tự commit trong `feat/p177-vieneu`
@@ -277,8 +277,12 @@ Tham chiếu là `vieneu==3.8.7` + `sea-g2p 0.11.0` + `tokenizers 0.22.2` (venv 
 2. **Tokenizer:** âm vị → id khớp chính xác.
 3. **Mô hình** (`#[ignore]`, file tải theo catalog vào home scratch):
    - prompt embeds `atol 1e-4`; hidden sau prefill `atol 1e-3`;
-   - greedy fp32, 6 câu: 20 frame đầu trùng chính xác; cả câu ≥ 90 % frame trùng; độ dài lệch ≤ 2 frame. Không đòi khớp hoàn toàn vì ORT của Python khác ORT 1.28;
-   - int8: độ dài lệch ≤ 10 %, không NaN.
+   - **Tiêu chí đã đổi ở V4** (Codex duyệt e5716f1f). Bản cũ đòi greedy fp32 tự chạy có 20 frame đầu trùng và ≥ 90 % frame trùng; chính bản Python trượt tiêu chí đó khi so với chính nó giữa ORT 1.28.0 và 1.32 (rẽ ở frame 1, 23, 35 của ba câu, mọi chỗ rẽ là lựa chọn sát nút, chênh < 0,07 trên logit cao nhất ~6). Tiêu chí thay thế, với frame của bản tham chiếu nạp lại (teacher-forced) ở mọi frame:
+     - hidden trước mỗi frame, từng giá trị: fp32 ≤ 1e-3, int8 ≤ 2e-2;
+     - mỗi lựa chọn mã (16 kênh × mọi frame), dùng đúng bộ lấy mẫu production với `temperature 0`: chỉ được lệch khi sát nút (fp32 chênh ≤ 0,1, int8 ≤ 0,6) và ít (fp32 ≤ 5 ‰, int8 ≤ 150 ‰ trên 6 câu); logit NaN/vô cực là trượt;
+     - điểm kết thúc câu đúng frame cuối của bản tham chiếu;
+     - tự chạy: chỉ xét độ dài (fp32 ± 2 frame, int8 ± 10 %).
+   - fp32 so với cả ORT 1.28.0 lẫn 1.32; int8 so với 1.28.0 (bản PyPI gần nhất với 1.28.2 của sherpa), còn 1.32 chỉ báo số. Các ngưỡng đo từ độ lệch của chính bản Python giữa hai bản ORT (`tests/fixtures/tts/vieneu_forced_baseline.py`). Nguyên nhân độ lệch int8 chưa được chứng minh là chỉ do kernel.
 4. **Codec và cách phát:**
    - Một chuỗi mã cố định → wav khớp Python, max abs err ≤ 1e-3.
    - Giải mã stream theo lịch = giải mã cả mẩu theo cửa sổ 25.

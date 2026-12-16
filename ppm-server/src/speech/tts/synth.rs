@@ -12,6 +12,7 @@
 //! [`CHUNK_EDGE_SEC`], so pieces played back to back meet at a natural pause; the WAV is those same pieces.
 //!
 //! Nothing here may reach the config store or the database: the request arrives resolved.
+use super::catalog::{self, ModelSpec};
 use super::pauses::{pcm16, tighten_pauses, wav16, DEFAULT_PAUSES};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,92 @@ pub(crate) struct Request {
     /// Longest piece Supertonic reads in one pass (its `max_len`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_chunk_chars: Option<u32>,
+    /// Which code reads (ppm/177); left out for Supertonic, so its request is what it always was.
+    #[serde(default, skip_serializing_if = "Engine::is_supertonic")]
+    pub engine: Engine,
+    /// The VieNeu engine's files and voice ([`Engine::Vieneu`] only). Each component is named on its own, so the install
+    /// probe can point at staged folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vieneu: Option<VieneuFiles>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Engine {
+    #[default]
+    Supertonic,
+    Vieneu,
+}
+
+impl Engine {
+    fn is_supertonic(&self) -> bool {
+        *self == Engine::Supertonic
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VieneuFiles {
+    /// Tokenizer and voices (`vieneu-common`).
+    pub common_dir: PathBuf,
+    /// The fp32 or int8 graphs, config and heads.
+    pub graphs_dir: PathBuf,
+    pub codec_dir: PathBuf,
+    /// `sea_g2p.bin`.
+    pub dict_path: PathBuf,
+    /// A preset name in `voices_v3_turbo.json`.
+    pub voice: String,
+    /// Same seed, same speech on the same build of ONNX Runtime; none draws one from the system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+/// What a reading says beyond its model, folders aside.
+pub(crate) struct Reading<'a> {
+    pub text: &'a str,
+    pub lang: &'a str,
+    pub sid: u32,
+    pub speed: f32,
+    pub steps: i32,
+    pub out_path: PathBuf,
+    pub stream: bool,
+}
+
+impl Request {
+    /// The request that reads with `model`, its components' folders from `dir_of` (installed, or staged for the probe).
+    pub(crate) fn for_model(model: &ModelSpec, dir_of: &dyn Fn(&str) -> PathBuf, r: Reading<'_>) -> Request {
+        let own = |skip: &[&str]| model.components.iter().find(|c| !skip.contains(c)).copied();
+        let mut req = Request {
+            lib_dir: dir_of(catalog::SHERPA_LIB),
+            model_dir: dir_of(own(&[catalog::SHERPA_LIB]).unwrap_or(catalog::MODEL_ID)),
+            text: r.text.to_owned(),
+            lang: r.lang.to_owned(),
+            sid: r.sid as i32,
+            speed: r.speed,
+            steps: r.steps,
+            num_threads: 4,
+            out_path: r.out_path,
+            stream: r.stream,
+            max_chunk_chars: None,
+            engine: Engine::Supertonic,
+            vieneu: None,
+        };
+        if model.engine == catalog::Engine::Vieneu {
+            let graphs = own(&[catalog::SHERPA_LIB, catalog::VIENEU_COMMON_ID]).unwrap_or(catalog::VIENEU_FP32_ID);
+            req.engine = Engine::Vieneu;
+            req.model_dir = dir_of(graphs);
+            req.num_threads = super::vieneu::runtime::default_threads() as i32;
+            req.vieneu = Some(VieneuFiles {
+                common_dir: dir_of(catalog::VIENEU_COMMON_ID),
+                graphs_dir: dir_of(graphs),
+                codec_dir: dir_of(catalog::MOSS_CODEC_ID),
+                dict_path: dir_of(catalog::SEA_G2P_DICT_ID).join("sea_g2p.bin"),
+                voice: model.voices.get(r.sid as usize).unwrap_or(&model.voices[model.default_voice as usize]).name.to_owned(),
+                seed: None,
+            });
+        }
+        req
+    }
 }
 
 /// One piece of speech: 16-bit little-endian mono PCM in base64, at `sr` Hz, silences already trimmed.
@@ -134,6 +221,12 @@ fn print_line(line: &str) -> std::io::Result<()> {
 
 /// Reads `req` aloud with the library, writing the WAV and printing pieces through `print`.
 pub(crate) fn run(req: &Request, print: &mut dyn FnMut(&str) -> Result<(), String>) -> Response {
+    if req.engine == Engine::Vieneu {
+        return match &req.vieneu {
+            Some(files) => super::vieneu::engine::run(req, files, print),
+            None => Response::failed("a VieNeu request names no files"),
+        };
+    }
     let t0 = Instant::now();
     let tts = match super::ffi::Supertonic::open(&req.lib_dir, &req.model_dir, req.num_threads, SILENCE_SCALE) {
         Ok(t) => t,
@@ -246,6 +339,8 @@ mod tests {
             out_path: "/o.wav".into(),
             stream: false,
             max_chunk_chars: None,
+            engine: Engine::Supertonic,
+            vieneu: None,
         };
         assert_eq!(
             serde_json::to_value(&req).unwrap(),
@@ -268,6 +363,8 @@ mod tests {
             out_path: dir.path().join("o.wav"),
             stream: false,
             max_chunk_chars: None,
+            engine: Engine::Supertonic,
+            vieneu: None,
         };
         let res = run(&req, &mut |_| Ok(()));
         assert!(res.error().unwrap().starts_with("could not load "), "{res:?}");

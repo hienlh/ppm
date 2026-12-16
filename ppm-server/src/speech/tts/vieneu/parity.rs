@@ -24,7 +24,7 @@ use super::super::choice::tests::VI_EN_FIELDS;
 use super::super::install::{self, InstallOptions, JobSlot};
 use super::codec::Codec;
 use super::model::{build_rows, embed_rows, History, Lm, Voice};
-use super::sampling::{argmax, Rng, Sampling};
+use super::sampling::{sample, Rng, Sampling};
 use super::text::Frontend;
 use super::{npy, runtime, PhoneTokenizer};
 use serde_json::Value;
@@ -139,15 +139,25 @@ struct Forced {
     /// (frame, channel, ours, theirs, our margin of ours over theirs after the penalty): a margin near 0 is a near-tie.
     misses: Vec<(usize, usize, usize, usize, f32)>,
     eos_wrong: Vec<usize>,
+    /// Channels whose logits held a NaN or an infinity.
+    nonfinite: usize,
 }
 
 impl Forced {
     fn worst(&self) -> f32 {
-        self.misses.iter().map(|m| m.4).fold(0.0, f32::max)
+        self.misses.iter().map(|m| if m.4.is_nan() { f32::INFINITY } else { m.4 }).fold(0.0, f32::max)
     }
 
     fn line(&self) -> String {
-        format!("{}/{} choices differ, largest margin {:.2e}, EOS wrong at {:?} {:?}", self.misses.len(), self.choices, self.worst(), self.eos_wrong, &self.misses[..self.misses.len().min(6)])
+        format!(
+            "{}/{} choices differ, largest margin {:.2e}, EOS wrong at {:?}, {} non-finite {:?}",
+            self.misses.len(),
+            self.choices,
+            self.worst(),
+            self.eos_wrong,
+            self.nonfinite,
+            &self.misses[..self.misses.len().min(6)]
+        )
     }
 }
 
@@ -155,19 +165,21 @@ fn forced(lm: &mut Lm, embeds: &[f32], anchor: &[f32], ref_frames: &[Vec<usize>]
     let h = lm.cfg.hidden;
     let mut g = lm.start(embeds.to_vec(), Some(anchor.to_vec())).unwrap();
     let mut history = History::new(lm.cfg.n_vq, Sampling::GREEDY.window);
-    let mut out = Forced { hidden_err: 0.0, choices: ref_frames.len() * lm.cfg.n_vq, misses: Vec::new(), eos_wrong: Vec::new() };
+    let mut out = Forced { hidden_err: 0.0, choices: ref_frames.len() * lm.cfg.n_vq, misses: Vec::new(), eos_wrong: Vec::new(), nonfinite: 0 };
+    // Greedy never draws; the generator is only there because production's sampler takes one.
+    let mut rng = Rng::seeded(0);
     for (t, want) in ref_frames.iter().enumerate() {
         if let Some(hidden) = hidden {
             out.hidden_err = out.hidden_err.max(max_err(lm.hidden(&g), &hidden[t * h..(t + 1) * h]));
         }
-        let misses = &mut out.misses;
+        let (misses, nonfinite) = (&mut out.misses, &mut out.nonfinite);
         let (_, eos) = lm
             .acoustic_with(&g, |ch, logits| {
-                for c in history.seen(ch).collect::<Vec<_>>() {
-                    let x = logits[c];
-                    logits[c] = if x < 0.0 { x * Sampling::GREEDY.penalty } else { x / Sampling::GREEDY.penalty };
+                if logits.iter().any(|x| !x.is_finite()) {
+                    *nonfinite += 1;
                 }
-                let ours = argmax(logits);
+                // Production's own sampler: it leaves the penalised logits behind, which the margin is read from.
+                let ours = sample(logits, history.seen(ch), &Sampling::GREEDY, &mut rng);
                 if ours != want[ch] {
                     misses.push((t, ch, ours, want[ch], logits[ours] - logits[want[ch]]));
                 }
@@ -267,6 +279,9 @@ async fn vieneu_matches_the_python_reference_on_six_sentences() {
                 if tf.hidden_err > lim.hidden {
                     fail(format!("hidden state off by {} (limit {})", tf.hidden_err, lim.hidden));
                 }
+                if tf.nonfinite > 0 {
+                    fail(format!("{} channels had a NaN or infinite logit", tf.nonfinite));
+                }
                 if !tf.eos_wrong.is_empty() {
                     fail(format!("the end of speech is decided differently at frames {:?}", tf.eos_wrong));
                 }
@@ -316,4 +331,10 @@ fn a_nan_or_a_length_difference_is_never_within_tolerance() {
     assert_eq!(max_err(&[1.0], &[f32::NAN]), f32::INFINITY);
     assert_eq!(max_err(&[1.0], &[1.0, 2.0]), f32::INFINITY);
     assert_eq!(max_err(&[], &[]), 0.0);
+}
+
+#[test]
+fn a_nan_margin_is_never_a_near_tie() {
+    let f = Forced { hidden_err: 0.0, choices: 16, misses: vec![(0, 0, 1, 2, 0.01), (0, 1, 3, 4, f32::NAN)], eos_wrong: Vec::new(), nonfinite: 1 };
+    assert_eq!(f.worst(), f32::INFINITY);
 }

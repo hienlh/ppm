@@ -121,6 +121,7 @@ pub(crate) const SUPERTONIC_LANGS: [&str; 31] = [
 #[serde(rename_all = "camelCase")]
 pub(crate) enum LicenseKind {
     OpenRail,
+    Apache2,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -135,11 +136,19 @@ pub(crate) struct License {
     pub restrictions: &'static [&'static str],
 }
 
+/// Which code reads a model: sherpa-onnx's Supertonic (Supertonic 3, and KorvaTTS later) or ppm-rs's own VieNeu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Engine {
+    Supertonic,
+    Vieneu,
+}
+
 /// One voice model a user can install (ppm/177: several can sit side by side). Supertonic 3 is first and is what an
 /// install that names no model gets, as every install did before.
 #[derive(Debug)]
 pub(crate) struct ModelSpec {
     pub id: &'static str,
+    pub engine: Engine,
     pub name: &'static str,
     pub langs: &'static [&'static str],
     pub voices: &'static [Voice],
@@ -166,6 +175,7 @@ impl ModelSpec {
 
 pub(crate) const SUPERTONIC: ModelSpec = ModelSpec {
     id: MODEL_ID,
+    engine: Engine::Supertonic,
     name: "Supertonic 3",
     langs: &SUPERTONIC_LANGS,
     voices: &VOICES,
@@ -177,8 +187,66 @@ pub(crate) const SUPERTONIC: ModelSpec = ModelSpec {
     timeout_factor: 1,
 };
 
+/// VieNeu-TTS v3 Turbo's preset voices, in the order of `voices_v3_turbo.json` (v3.8.7): a voice's sid is its place there,
+/// and the engine is handed its name.
+pub(crate) const VIENEU_VOICES: [Voice; 25] = [
+    Voice { sid: 0, name: "Adam bựa", gender: "male" },
+    Voice { sid: 1, name: "Trúc Ly", gender: "female" },
+    Voice { sid: 2, name: "Thiện Minh", gender: "male" },
+    Voice { sid: 3, name: "Mai Anh", gender: "female" },
+    Voice { sid: 4, name: "Hải Đăng", gender: "male" },
+    Voice { sid: 5, name: "Thùy Dung", gender: "female" },
+    Voice { sid: 6, name: "Thiền Tâm Đức", gender: "male" },
+    Voice { sid: 7, name: "Ngọc Huyền", gender: "female" },
+    Voice { sid: 8, name: "Quang Sơn", gender: "male" },
+    Voice { sid: 9, name: "Ngọc Trân", gender: "female" },
+    Voice { sid: 10, name: "Minh Đức", gender: "male" },
+    Voice { sid: 11, name: "Phạm Tuyên", gender: "male" },
+    Voice { sid: 12, name: "Thái Sơn", gender: "male" },
+    Voice { sid: 13, name: "Xuân Vĩnh", gender: "male" },
+    Voice { sid: 14, name: "Thanh Bình", gender: "male" },
+    Voice { sid: 15, name: "Ngọc Linh", gender: "female" },
+    Voice { sid: 16, name: "Đoan Trang", gender: "female" },
+    Voice { sid: 17, name: "Thục Đoan", gender: "female" },
+    Voice { sid: 18, name: "Minh Triết", gender: "male" },
+    Voice { sid: 19, name: "Mỹ Duyên", gender: "female" },
+    Voice { sid: 20, name: "Quỳnh Anh", gender: "female" },
+    Voice { sid: 21, name: "Đức Trí", gender: "male" },
+    Voice { sid: 22, name: "Kim Thanh", gender: "female" },
+    Voice { sid: 23, name: "Adam", gender: "male" },
+    Voice { sid: 24, name: "Quốc Tuấn", gender: "male" },
+];
+
+const APACHE2: License = License { id: "apache-2.0", name: "Apache License 2.0", url: "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/blob/b5daee790bf7f94da74232259b4d8388dd2b80a7/LICENSE", kind: LicenseKind::Apache2, restrictions: &[] };
+
+pub(crate) const VIENEU_ID: &str = "vieneu-v3-turbo";
+pub(crate) const VIENEU_INT8_MODEL_ID: &str = "vieneu-v3-turbo-int8";
+
+pub(crate) const VIENEU_TURBO: ModelSpec = ModelSpec {
+    id: VIENEU_ID,
+    engine: Engine::Vieneu,
+    name: "VieNeu-TTS v3 Turbo",
+    langs: &["vi", "en"],
+    voices: &VIENEU_VOICES,
+    // The voices file's `default_voice`, "Hải Đăng".
+    default_voice: 4,
+    sample_rate: 48_000,
+    license: APACHE2,
+    components: &[SHERPA_LIB, VIENEU_COMMON_ID, VIENEU_FP32_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID],
+    needs_mb: 1_700,
+    timeout_factor: 3,
+};
+
+pub(crate) const VIENEU_TURBO_INT8: ModelSpec = ModelSpec {
+    id: VIENEU_INT8_MODEL_ID,
+    name: "VieNeu-TTS v3 Turbo (int8)",
+    components: &[SHERPA_LIB, VIENEU_COMMON_ID, VIENEU_INT8_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID],
+    needs_mb: 1_100,
+    ..VIENEU_TURBO
+};
+
 /// Every model, Supertonic 3 first.
-pub(crate) const MODELS: &[&ModelSpec] = &[&SUPERTONIC];
+pub(crate) const MODELS: &[&ModelSpec] = &[&SUPERTONIC, &VIENEU_TURBO, &VIENEU_TURBO_INT8];
 
 pub(crate) fn model(id: &str) -> Option<&'static ModelSpec> {
     MODELS.iter().copied().find(|m| m.id == id)
@@ -195,11 +263,6 @@ pub(crate) fn component_dir(home: &Path, id: &str) -> PathBuf {
         MODEL_ID => model_dir(home),
         other => tts_dir(home).join("components").join(other),
     }
-}
-
-/// The folder a Supertonic-engine model's files are in: its one component besides the library.
-pub(crate) fn model_files_dir(home: &Path, m: &ModelSpec) -> PathBuf {
-    component_dir(home, m.components.iter().find(|c| **c != SHERPA_LIB).copied().unwrap_or(MODEL_ID))
 }
 
 /// Whether `dir` holds a whole copy of component `id`.
@@ -454,7 +517,7 @@ mod tests {
         assert_eq!(component_dir(home, MODEL_ID), Path::new("/h/tts/models/supertonic-3"));
         assert_eq!(component_dir(home, "moss-codec"), Path::new("/h/tts/components/moss-codec"));
         for m in MODELS {
-            assert!(m.components.iter().all(|c| component_asset(c, "linux", "x64").is_some()), "{}", m.id);
+            assert!(m.components.iter().all(|c| component_asset(c, "linux", "x64").is_some() || component_files(c).is_some()), "{}", m.id);
         }
         assert_eq!((component_keep(SHERPA_LIB), component_keep(MODEL_ID)), (Some("lib"), None));
         assert_eq!(component_asset(MODEL_ID, "linux", "x64").unwrap(), model_asset());

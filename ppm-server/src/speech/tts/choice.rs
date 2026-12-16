@@ -108,6 +108,7 @@ pub(crate) mod tests {
     /// [`VI_EN`]'s fields, for tests that make up models of their own.
     pub(crate) const VI_EN_FIELDS: ModelSpec = ModelSpec {
         id: "test-vi-en",
+        engine: super::super::catalog::Engine::Supertonic,
         name: "Test vi/en",
         langs: &["vi", "en"],
         voices: &[Voice { sid: 0, name: "A", gender: "female" }; 30],

@@ -178,20 +178,13 @@ async fn post_preview(State(s): State<Server>, body: Bytes) -> Response {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     let out = tmp.join(format!("preview-{}.wav", &uuid::Uuid::new_v4().simple().to_string()[..8]));
-    let req = synth::Request {
-        lib_dir: catalog::component_dir(&s.home, catalog::SHERPA_LIB),
-        model_dir: catalog::model_files_dir(&s.home, reads.model),
-        text: preview_text(lang).unwrap().into(),
-        lang: lang.into(),
-        sid: reads.sid as i32,
-        speed: chosen["speed"].as_f64().unwrap_or(1.0) as f32,
-        steps: settings::steps(&chosen),
-        num_threads: 4,
-        out_path: out.clone(),
-        stream: false,
-        max_chunk_chars: None,
-    };
-    let res = runner::run(&req, Default::default()).await;
+    let req = synth::Request::for_model(
+        reads.model,
+        &|id| catalog::component_dir(&s.home, id),
+        synth::Reading { text: preview_text(lang).unwrap(), lang, sid: reads.sid as u32, speed: chosen["speed"].as_f64().unwrap_or(1.0) as f32, steps: settings::steps(&chosen), out_path: out.clone(), stream: false },
+    );
+    let timeout = Some(runner::SYNTH_TIMEOUT * reads.model.timeout_factor);
+    let res = runner::run(&req, runner::RunOptions { timeout, memory_max_mb: runner::memory_max_mb(reads.model), ..Default::default() }).await;
     let wav = match res.error() {
         Some(e) => Err(e.to_owned()),
         None => std::fs::read(&out).map_err(|e| e.to_string()),

@@ -3,7 +3,9 @@
 //! Temperature 0 is the penalised argmax.
 //!
 //! The draw uses a fixed generator (xoshiro256**, seeded through SplitMix64), not a crate's: the same seed must give
-//! the same speech on every build, which no general-purpose RNG crate promises across versions.
+//! the same random numbers on every build, which no general-purpose RNG crate promises across versions. That is not the
+//! same speech on every build of ONNX Runtime: logits that differ in their last digits between two releases can turn a
+//! near-tie the other way (the parity test measures how often).
 
 /// The sampling settings of one utterance (`infer`'s `temperature`, `top_k`, `top_p`, `repetition_penalty`,
 /// `repetition_window`).

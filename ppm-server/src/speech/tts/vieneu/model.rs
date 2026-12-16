@@ -210,7 +210,8 @@ pub(crate) fn embed_rows(cfg: &Config, heads: &Heads, rows: &[i64], anchor: Opti
     out
 }
 
-/// What each channel generated in the last `window` frames (`RepetitionHistory`): the codes the penalty applies to.
+/// What each channel generated in the last `window` frames (`RepetitionHistory`): the codes the penalty applies to. A
+/// window of 0 keeps every code for good, as the reference's `window <= 0` does.
 pub(crate) struct History {
     window: usize,
     channels: Vec<(VecDeque<usize>, HashMap<usize, usize>)>,
@@ -224,6 +225,9 @@ impl History {
     pub(crate) fn add(&mut self, ch: usize, code: usize) {
         let (order, seen) = &mut self.channels[ch];
         *seen.entry(code).or_default() += 1;
+        if self.window == 0 {
+            return;
+        }
         order.push_back(code);
         if order.len() > self.window {
             let old = order.pop_front().expect("longer than the window");
@@ -482,6 +486,9 @@ mod tests {
         hist.add(0, 64);
         assert_eq!(hist.seen(0).count(), 64, "64 frames of a channel, no more");
         assert!(!hist.seen(0).any(|c| c == 0));
+        let mut hist = History::new(1, 0);
+        (0..100).for_each(|c| hist.add(0, c % 70));
+        assert_eq!(hist.seen(0).count(), 70, "a window of 0 never forgets");
     }
 
     #[test]
