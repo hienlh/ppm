@@ -7670,13 +7670,14 @@ impl Turn {
                                     continue;
                                 }
                                 limit_hits = Some(hits);
+                            } else if tool_name == "AskUserQuestion" {
+                                // Questions need can_use_tool to display the card and supply the user's answers.
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                                continue;
                             } else if mode == "bypassPermissions" {
                                 // An empty hook result defers to the CLI's local/skill permission checks.
                                 // Explicitly honor Bypass here; machine and hard-limit hooks still run independently.
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
-                                continue;
-                            } else if tool_name == "AskUserQuestion" {
-                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
                             if !limit_hook && super::allowed_tools::is_preapproved_ppm_mcp_tool(tool_name, attached_ppm_mcp) {

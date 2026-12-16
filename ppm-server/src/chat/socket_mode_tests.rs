@@ -300,7 +300,7 @@ async fn a_mode_raised_while_a_card_is_open_decides_the_next_call_and_restarts_n
     let ids: Vec<&str> = run.cards.iter().filter_map(|c| c["requestId"].as_str()).collect();
     assert_eq!(ids, vec!["c-1"], "Ask carded the first call; in Bypass the second asks nothing");
     assert_eq!(run.answers["c-1"], json!("allow"));
-    assert_eq!(run.answers["c-2"], json!({}), "the permission hook stood aside for the mode the CLI is in now");
+    assert_eq!(run.answers["c-2"], json!("allow"), "the permission hook explicitly honors the live Bypass mode");
     assert_eq!(run.live_mode.as_deref(), Some("bypassPermissions"));
     assert_eq!((run.cli_mode, run.bypass_flag), (Some("bypassPermissions"), true), "what the hooks and the shell capture read");
     assert_eq!(run.pending_live_mode, None, "a Claude CLI takes the mode at once: nothing waits");
@@ -372,7 +372,7 @@ async fn the_picker_switches_a_running_cli() {
     let sid = uuid::Uuid::new_v4().to_string();
     let run = run_with_switch(&server, &proj, &tmp.path().join("pick"), &sid, "default", "bypassPermissions", Door::Pick, json!({"steps": steps}), COLD).await;
     assert_eq!(run.picked, Some(LiveSwitch::now()));
-    assert_eq!(run.answers["k-2"], json!({}));
+    assert_eq!(run.answers["k-2"], json!("allow"));
     assert_eq!(run.controls, vec![json!({"subtype":"set_permission_mode","mode":"bypassPermissions"})]);
 }
 

@@ -99,6 +99,7 @@ pub(super) async fn run_probe(
         match ev["type"].as_str() {
             Some("approval_request") => {
                 let req_id = ev["requestId"].as_str().unwrap().to_owned();
+                let question = ev["tool"] == "AskUserQuestion";
                 approval_cards.push(ev);
                 let ClaimOutcome::Claimed { token, .. } =
                     cards_watch.lock().unwrap().claim(&state_watch.lock().unwrap(), &req_id)
@@ -110,10 +111,10 @@ pub(super) async fn run_probe(
                         "type": "approval_response",
                         "requestId": req_id,
                         "_claimToken": token,
-                        "approved": true,
+                        "approved": !req_id.starts_with("hard-limit"),
                         "_fromUserSocket": true,
                         "_answerBy": "ws",
-                        "data": {"scope": if req_id.starts_with("chat-") { Some("chat") } else if req_id.starts_with("project-") { Some("project") } else { None }},
+                        "data": if question { json!({"Continue?":"Yes"}) } else { json!({"scope": if req_id.starts_with("chat-") { Some("chat") } else if req_id.starts_with("project-") { Some("project") } else { None }}) },
                         "_allowRemember": !req_id.starts_with("chat-") && !req_id.starts_with("project-"),
                         "_recordRemember": true,
                     }))

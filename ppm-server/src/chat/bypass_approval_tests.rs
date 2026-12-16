@@ -18,6 +18,13 @@ async fn probe(kind: &str, scope: Option<&str>) {
             [project.to_str().unwrap()]).unwrap();
         db.execute("INSERT INTO settings(key,value) VALUES('remembered_approvals',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [json!({"enabled":true}).to_string()]).unwrap();
+        if kind == "machine" {
+            db.execute("INSERT INTO settings(key,value) VALUES('ai',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [json!({"machine_guard":{"no_native_rust_build":true}}).to_string()]).unwrap();
+        }
+        if kind == "hard-limit" {
+            crate::smart_approval::hard_limits_in_bypass::set_hard_limits_in_bypass(&db, true).unwrap();
+        }
         if kind == "design" {
             db.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?1,'sample')", [&sid]).unwrap();
         }
@@ -26,6 +33,7 @@ async fn probe(kind: &str, scope: Option<&str>) {
     let marker = tmp.path().join("completed");
     let script = include_str!("bypass_approval_probe.py")
         .replace("__MARKER__", &serde_json::to_string(&marker).unwrap())
+        .replace("__KIND__", &serde_json::to_string(kind).unwrap())
         .replace("__SCOPE__", &serde_json::to_string(&scope).unwrap());
     crate::test_fakes::write_fake(&cli, &script);
     let mode = if scope.is_some() { "acceptEdits" } else { "bypassPermissions" };
@@ -48,8 +56,14 @@ async fn probe(kind: &str, scope: Option<&str>) {
             assert!(reloaded.saved_approval(&home, "another-chat", project.to_str(), "Skill",
                 &json!({"skill":"ak-engineer:ak-ui-ux-pro-max"})).is_some());
         }
+    } else if kind == "machine" {
+        assert!(cards.is_empty(), "machine guard denies without asking");
+    } else if kind == "hard-limit" {
+        assert_eq!(cards.len(), 1, "hard-limit still asks despite approve-write allowing");
+        assert_eq!(cards[0]["requestId"], "hard-limit-probe");
     } else {
-        assert!(cards.is_empty(), "Bypass must create no tool approval card: {cards:?}");
+        assert_eq!(cards.len(), 1, "Bypass asks only the explicit question: {cards:?}");
+        assert_eq!(cards[0]["tool"], "AskUserQuestion");
     }
 }
 
@@ -70,3 +84,9 @@ async fn design_remembers_project_allow_on_the_next_callback() { probe("design",
 
 #[tokio::test]
 async fn design_remembers_database_allow_on_the_next_callback() { probe("design", Some("remember")).await; }
+
+#[tokio::test]
+async fn bypass_preserves_machine_guard_denial() { probe("machine", None).await; }
+
+#[tokio::test]
+async fn bypass_preserves_hard_limit_card_and_denial() { probe("hard-limit", None).await; }

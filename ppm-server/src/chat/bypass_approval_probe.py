@@ -5,6 +5,7 @@ import pathlib
 import sys
 
 scope = json.loads('__SCOPE__')
+kind = __KIND__
 
 def send(value):
     print(json.dumps(value), flush=True)
@@ -18,6 +19,23 @@ send({"type": "control_response", "response": {
 user = recv()
 if scope is None:
     assert sys.argv[sys.argv.index("--permission-mode") + 1] == "bypassPermissions", sys.argv
+
+def hook(rid, callback, tool, data):
+    send({"type": "control_request", "request_id": rid, "request": {
+        "subtype": "hook_callback", "callback_id": callback, "input": {
+            "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": data}}})
+    return recv()["response"]["response"]
+
+if kind in ("machine", "hard-limit"):
+    data = {"command": "cargo check -p ppm-server" if kind == "machine" else "gh issue create -t sample -b sample"}
+    allowed = hook("ordinary", "approve-write", "Bash", data)
+    assert allowed["hookSpecificOutput"]["permissionDecision"] == "allow", allowed
+    guarded = hook(f"{kind}-probe", "machine-guard" if kind == "machine" else "hard-limit", "Bash", data)
+    assert guarded["hookSpecificOutput"]["permissionDecision"] == "deny", guarded
+    pathlib.Path(__MARKER__).write_text("guard still denies the permitted tool")
+    send({"type": "result", "subtype": "success", "session_id": user["session_id"],
+          "is_error": False, "result": "ok"})
+    sys.exit(0)
 
 calls = [
     ("PowerShell", {"command": "ppm342-probe --verify"}),
@@ -47,6 +65,16 @@ for index, (tool, data) in enumerate(calls):
             assert decision["hookSpecificOutput"]["permissionDecision"] == "allow", decision
         else:
             assert decision["behavior"] == "allow", decision
+if scope is None:
+    data = {"questions": [{"question": "Continue?", "header": "Choice", "options": [
+        {"label": "Yes", "description": "Continue"}, {"label": "No", "description": "Stop"}]}]}
+    decision = hook("question-hook", "approve-write", "AskUserQuestion", data)
+    assert decision == {}, "question hook must defer to can_use_tool"
+    send({"type": "control_request", "request_id": "question-card", "request": {
+        "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": data}})
+    answer = recv()["response"]["response"]
+    assert answer["behavior"] == "allow", answer
+    assert answer["updatedInput"]["answers"] == {"Continue?": "Yes"}, answer
 pathlib.Path(__MARKER__).write_text("all tool responses allowed")
 send({"type": "result", "subtype": "success", "session_id": user["session_id"],
       "is_error": False, "result": "ok"})
