@@ -270,6 +270,12 @@ mod dash_named_files {
         (dir, server, repo)
     }
 
+    /// `api::ok` wraps the answer as `{"ok":true,"data":…}`; the tests read the data.
+    fn data(reply: axum::Json<Value>) -> Value {
+        assert_eq!(reply.0["ok"], true, "{}", reply.0);
+        reply.0["data"].clone()
+    }
+
     fn q(pairs: &[(&str, &str)]) -> Params {
         pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
     }
@@ -287,8 +293,8 @@ mod dash_named_files {
             at("/api/project/demo/git/changes"),
         )
         .await
-        .unwrap()
-        .0;
+        .map(data)
+        .unwrap();
         let files = list["files"].as_array().unwrap();
         let row = |name: &str| {
             files.iter().find(|f| f["path"] == name).unwrap_or_else(|| panic!("no row for {name}"))
@@ -309,8 +315,8 @@ mod dash_named_files {
                 at("/api/project/demo/git/changes/file"),
             )
             .await
-            .unwrap()
-            .0;
+            .map(data)
+            .unwrap();
             assert_eq!(one["path"], name);
         }
         let detail = review(
@@ -320,8 +326,8 @@ mod dash_named_files {
             at("/api/project/demo/git/changes/file"),
         )
         .await
-        .unwrap()
-        .0;
+        .map(data)
+        .unwrap();
         assert_eq!(detail["unstaged"]["hunks"][0]["lines"][0]["text"], "hello");
         assert!(!repo.join("x").exists());
     }
@@ -332,19 +338,19 @@ mod dash_named_files {
         let p = |name: &str| q(&[("path", name)]);
         let hunks = super::super::hunks::list(State(s.clone()), Path("demo".into()), Query(p("--output=x")))
             .await
-            .unwrap()
-            .0;
+            .map(data)
+            .unwrap();
         assert_eq!(hunks["hunks"][0]["lines"][0]["text"], "hello");
 
         let base = super::super::blob::index_base(State(s.clone()), Path("demo".into()), Query(p("-tracked")))
             .await
-            .unwrap()
-            .0;
+            .map(data)
+            .unwrap();
         assert_eq!((base["state"].as_str(), base["content"].as_str()), (Some("ok"), Some("one\n")));
         let base = super::super::blob::index_base(State(s.clone()), Path("demo".into()), Query(p("-.png")))
             .await
-            .unwrap()
-            .0;
+            .map(data)
+            .unwrap();
         assert_eq!(base, json!({"state":"none","reason":"untracked"}));
 
         let blame = super::super::blame::blame(State(s.clone()), Path("demo".into()), Query(p("-tracked"))).await;
@@ -353,13 +359,13 @@ mod dash_named_files {
         let f = |name: &str| q(&[("file", name)]);
         let diff = super::super::blob::file_diff(State(s.clone()), Path("demo".into()), Query(f("--output=x")))
             .await
-            .unwrap()
-            .0;
+            .map(data)
+            .unwrap();
         assert!(diff["diff"].as_str().unwrap().contains("+hello"));
         let full = super::super::blob::full(State(s.clone()), Path("demo".into()), Query(f("-tracked")))
             .await
-            .unwrap()
-            .0;
+            .map(data)
+            .unwrap();
         assert_eq!((full["original"].as_str(), full["modified"].as_str()), (Some("one\n"), Some("two\n")));
         assert!(!repo.join("x").exists());
     }
