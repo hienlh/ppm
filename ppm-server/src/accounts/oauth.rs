@@ -151,6 +151,34 @@ async fn grant(body: Value) -> Result<http::Reply, api::Failure> {
     .await
     .map_err(api::bad)
 }
+/// Waits before the second and third try of a refresh (TS `postRefreshGrant`: `[2_000, 6_000]`, three 15 s attempts).
+const REFRESH_BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(6)];
+fn refresh_backoff() -> [Duration; 2] {
+    // A test must not sleep 8 s per case; the real schedule is pinned by its own test.
+    if cfg!(test) { [Duration::from_millis(1); 2] } else { REFRESH_BACKOFF }
+}
+/// POSTs the refresh grant, retrying 429, 5xx and a failure to get any answer after `backoff` (TS
+/// `postRefreshGrant`, ppm/125). A refresh runs at the point of use, inside the window before the token is needed, so
+/// one network blip or rate limit that spends the only attempt costs the turn: the 5-minute sweep is too late. These
+/// leave the refresh token intact, so asking again is safe. The last answer is returned whatever it is.
+async fn post_refresh_grant(body: &Value, label: &str, secrets: &[&str], backoff: &[Duration]) -> Result<http::Reply, api::Failure> {
+    let mut attempt = 0;
+    loop {
+        let retry_in = backoff.get(attempt).copied();
+        attempt += 1;
+        match grant(body.clone()).await {
+            Ok(r) if retry_in.is_some() && (r.status == 429 || r.status >= 500) => {
+                log_warn!("accounts", "Transient {} refreshing {label} — retrying in {}ms", r.status, retry_in.unwrap().as_millis());
+            }
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                let Some(wait) = retry_in else { return Err(e) };
+                log_warn!("accounts", "Network error refreshing {label} ({}) — retrying in {}ms", scrub(&e.1, secrets), wait.as_millis());
+            }
+        }
+        tokio::time::sleep(retry_in.unwrap()).await;
+    }
+}
 async fn complete(
     s: Server,
     code: &str,
@@ -330,10 +358,11 @@ pub(super) async fn refresh_if_current(s: Server, id: String, force: bool, rejec
         return Ok(());
     }
     let label = a["label"].as_str().unwrap_or(&id).to_owned();
-    let r = match grant(json!({"grant_type":"refresh_token","client_id":CLIENT,"refresh_token":old})).await {
+    let body = json!({"grant_type":"refresh_token","client_id":CLIENT,"refresh_token":old});
+    let r = match post_refresh_grant(&body, &label, &[old], &refresh_backoff()).await {
         Ok(r) => r,
         Err(e) => {
-            // Not a verdict on the grant (no answer at all), so nothing is marked; the sweep tries again.
+            // Not a verdict on the grant (no answer in three tries), so nothing is marked; the sweep tries again.
             log_warn!("accounts", "Refresh failed for {label} ({id}): {}", scrub(&e.1, &[old]));
             return Err(e);
         }
@@ -516,10 +545,65 @@ mod refresh_failure_tests {
             let (url, hits) = stub(status, body, || {}).await;
             endpoint.point_at(&url);
             let failure = refresh(server.clone(), "a1".into(), false).await.unwrap_err();
-            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            // 429 and 5xx are asked three times (ppm/125); any other refusal once.
+            assert_eq!(hits.load(Ordering::SeqCst), if status == 400 { 1 } else { 3 }, "{status}");
             assert!(failure.1.contains(&status.to_string()), "{}", failure.1);
             assert_eq!(read(&server, "a1").0["reauthRequired"], false, "{status} must not mark the account");
         }
+    }
+
+    /// ppm/125, TS `postRefreshGrant`: the schedule is 2 s then 6 s, three attempts.
+    #[test]
+    fn the_refresh_is_asked_three_times_two_seconds_then_six_apart() {
+        assert_eq!(REFRESH_BACKOFF, [Duration::from_secs(2), Duration::from_secs(6)]);
+    }
+
+    /// A 429 or 5xx that passes on the second try is a refresh that worked, and nothing is marked.
+    #[tokio::test]
+    async fn a_transient_refusal_that_clears_is_retried_and_succeeds() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "a1", false, lapsed());
+        for first in [429u16, 503] {
+            // Answers `first` once, then the grant.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            endpoint.point_at(&format!("http://{}/v1/oauth/token", listener.local_addr().unwrap()));
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = hits.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { return };
+                    let mut request = [0u8; 4096];
+                    let _ = sock.read(&mut request).await;
+                    let (status, body) = if counted.fetch_add(1, Ordering::SeqCst) == 0 { (first, "slow down") } else { (200, GRANTED) };
+                    let reply = format!(
+                        "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                }
+            });
+            refresh(server.clone(), "a1".into(), true).await.unwrap();
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{first}");
+            let (account, tokens) = read(&server, "a1");
+            assert_eq!(tokens["accessToken"], "sk-ant-oat01-new");
+            assert_eq!(account["reauthRequired"], false);
+        }
+    }
+
+    /// A rejection is a verdict, not a blip: asked once.
+    #[tokio::test]
+    async fn a_rejection_is_not_retried() {
+        let endpoint = Endpoint::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed(&server, "a1", false, lapsed());
+        let (url, hits) = stub(400, REJECTED, || {}).await;
+        endpoint.point_at(&url);
+        assert!(refresh(server.clone(), "a1".into(), false).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(read(&server, "a1").0["reauthRequired"], true);
     }
 
     /// No answer at all is no verdict either.

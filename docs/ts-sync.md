@@ -88,6 +88,16 @@ So TS clashes such as local 84-86 under main's 87-88, or the feed moving to 91 o
 | ppm/253 | 90b6a92a5 | `report_to_assistant` takes `draft_link`, the permalink of the thread, PR or ticket a draft replies into; the card's To line opens it (PPM and Telegram), else an https URL written in `draft_to` | — | 1e | ported (`p89-253`): `assistant/card_draft_link.rs` (`safe_https_url` on the `url` crate's WHATWG parse, `draft_to_parts`), the report tool, the card lookup, the Telegram To line; `src/shared/card-draft-link.ts` and `card-draft.tsx` as TS has them |
 | chore | b3e94580d, ef56681af, f7ec69f7e, 2d3f5821f | changelog, tests | — | — | skipped |
 
+## Wave 3 C, D and ppm/125 (`feat/p89-w3-cd`, TS main `457f8685c`)
+
+| Group | TS commits | What it is | Status in ppm-rs |
+|---|---|---|---|
+| C, web | fa32fa352; the `.ts` part of c2c0f5417 | The closed screen names why a passkey was refused (`passkey-failure.ts`), "Enrol this device" / code steps, one door-specific code (`enroll-code-request{path?}`, `service-protocol.ts`, `console-host-protocol.ts`), a synced passkey may scan on a browser with no pin | ported; test `tests/web/console-host-passkey.test.tsx` |
+| C, native | the Rust, `PROTOCOL.md` and `vectors/` part of c2c0f5417; 31f2cb6aa (ppm/315, owner-managed passkeys) | `native/ppm-console-host` Rust (`auth_failure.rs`, `webauthn_verify.rs`, `owner_management.rs`, …) | N/A: ppm-rs keeps only `native/ppm-console-host/protocol/console-host-protocol.ts`; there is no Rust service, `PROTOCOL.md` or `vectors/` to change here. The `.ts` protocol file is ported |
+| D | 4dfceb625, 215c2720c (ppm/258) | An npm install upgrades with npm; failures are logged and shown | ported where it applies: a prefix is npm's only when `<prefix>/bin/ppm` exists (`npm_install_for_with`), the failure is logged with the command and the whole output, the screen shows the last 300 characters, and EACCES/EPERM adds the command to run by hand (`describe_install_failure`). ppm-rs already installed into the prefix it runs from, with that prefix's own npm and `PATH`, and refuses any other layout |
+| D, N/A | 215c2720c `npm_config_prefix`; 4dfceb625 `loadCloudWs` | npm's prefix through the environment (a Windows quoting problem), and the Cloud WS module imported once (a Bun 1.3.x re-import hang in the supervisor) | N/A: ppm-rs passes `--prefix <path>` as an argument (Unix only, no `cmd.exe`; Windows is not recognised as an npm install), and it has no JS module to import twice |
+| ppm/125 | `postRefreshGrant` in `account.service.ts` | The OAuth refresh grant is retried on 429, 5xx and no answer | ported (`accounts/oauth.rs` `post_refresh_grant`): three attempts of 15 s, waits 2 s then 6 s, the last answer returned; a rejection or another refusal is asked once. The code→token exchange is not retried (TS does not either) |
+
 ## Deliberate differences from TS
 
 A sync must keep these; a three-way merge of `ts-web` can bring the TS value back when TS edits the same line.
@@ -140,7 +150,7 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 - P (0818fb21): a `Lagged` on the lifecycle bus can lose a `turn_started`/`user_message`, so a suggestion is not withdrawn; the web clears it by phase and a Telegram press checks running and turn id, so only the display is affected.
 - P: after a Codex rename, the native-suggestion timer clears `awaiting_native` under the old id, leaving the new id's entry until the next withdraw. TS has the same bug. Fixed here (`p89-fu`): the timer resolves the id the chat goes by now (`native_timed_out`), so a native suggestion arriving during the next turn is dropped as it is without a rename. TS keeps the bug.
 - P: `mirror.rs` `TurnEnded` builds a `renderer()` (with `check_trust`/`answer_turn`) even when there is neither final text nor footer, then skips it. Harmless, wasted work. Not quite harmless: building it noted a fresh, empty answer turn as the session's newest, so a voice reply anchored after such a turn end found no message to reply under. Fixed (`p89-fu`): the chat is skipped before a renderer is built.
-- ppm/125 (`accounts/oauth.rs`): TS `postRefreshGrant` retries a 429/5xx/network failure with backoff; ppm-rs does not port that, so the force-refresh path taken when a chat gets a 401 fails at the first 429 (the 5-minute usage sweep tries again, and a 429 marks nothing).
+- ppm/125 (`accounts/oauth.rs`): TS `postRefreshGrant` retries a 429/5xx/network failure with backoff. Fixed (`feat/p89-w3-cd`, see Wave 3 above): ppm-rs asks three times, 2 s then 6 s apart.
 - ppm/125 (`accounts/oauth.rs` `is_rejection`): `invalid_request` is matched as a substring, as TS does, so it also matches `invalid_request_error`.
 
 ## Known gaps shared with TS
