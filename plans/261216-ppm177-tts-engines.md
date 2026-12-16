@@ -148,6 +148,7 @@ Riêng `sherpa-lib` và `supertonic-3` giữ nguyên đường dẫn cũ (`<home
   - `runner.rs` thêm `-p MemoryMax=<needs_mb × 1,5>M -p CPUWeight=50` vào scope.
   - ORT: `intra_op` = min(số nhân vật lý / 2, 8), `inter_op` = 1, tắt spinning.
   - `memory_too_low()` dùng `needs_mb` của model sẽ đọc. Vẫn chỉ một lần đọc mỗi lúc (`QUEUE`).
+  - Ngoài lần kiểm sớm (đầu Reading, preview), runner kiểm lại ngay trước khi spawn, sau khi đã lấy `QUEUE` (`MemoryGate`), cho probe cài đặt, preview và từng mẩu: RAM có thể tụt khi chờ hàng đợi, khi đang tải hay giữa hai mẩu. Thiếu thì không spawn: mẩu đã đọc xong được giữ, probe không swap gì vào và không ghi licence. Ngưỡng 2048 MB của `commit_exhausted` vẫn áp dụng (Codex, review V5).
 - **Ngắt và lỗi** (dùng lại hành vi hiện có): Stop hay Remove (bị lease chặn) không làm hỏng file đã có. Một mẩu sau bị lỗi thì giữ phần đã đọc (như test `audio.rs:293`). Process bị kill khi hết timeout.
 
 ### 1.5 Chọn model thực: một lần cho cả câu trả lời
@@ -286,7 +287,7 @@ Tham chiếu là `vieneu==3.8.7` + `sea-g2p 0.11.0` + `tokenizers 0.22.2` (venv 
 4. **Codec và cách phát:**
    - Một chuỗi mã cố định → wav khớp Python, max abs err ≤ 1e-3.
    - Giải mã stream theo lịch = giải mã cả mẩu theo cửa sổ 25.
-   - **PCM gửi qua stream = WAV cuối process**, sau `trim_and_fade` và khoảng lặng, so từng mẫu.
+   - **PCM gửi qua stream = WAV cuối process**, kể cả khoảng lặng `pause_pad_samples` giữa các mẩu (không `trim_and_fade`, xem §2.4), so từng mẫu.
    - Khoảng lặng giữa các mẩu chữ đúng `gaps_to_silence`, sai số ± 1 mẫu.
 5. **Lấy mẫu:** cùng seed thì cùng kết quả; top-k/top-p cắt đúng; cửa sổ phạt lặp 64; `temperature 0` cho argmax.
 6. **Hiệu năng** (`#[ignore]`, 9950X, 8 luồng, 6 câu + đoạn 552 ký tự). Ngân sách theo số đo Python ở p177:

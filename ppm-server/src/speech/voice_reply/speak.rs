@@ -305,7 +305,7 @@ mod tests {
         index::record(&s.home, &session, &keys[1..], &stored).unwrap();
         // Neither the model nor the speech process may be asked: both fail loudly if they are.
         let seams = Seams {
-            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true },
+            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true, memory_low: None },
             ask: Some(Arc::new(|_, _| panic!("the answer was read a second time"))),
         };
         let job = Job { session_id: session, answer: answer.into(), keys: keys.clone(), source: "ws", anchor: None, requested: true };
@@ -321,7 +321,7 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(String::new()));
         let seen = asked.clone();
         let seams = Seams {
-            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true },
+            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true, memory_low: None },
             ask: Some(Arc::new(move |_, prompt| {
                 *seen.lock().unwrap() = prompt;
                 Err("no account".into())
@@ -365,7 +365,7 @@ mod tests {
         );
         let bravo = Arc::new(bravo);
         let seams = Seams {
-            audio: AudioOptions { synth_command: Some(vec![script.into_os_string()]), ffmpeg: Some(None), skip_memory_check: true },
+            audio: AudioOptions { synth_command: Some(vec![script.into_os_string()]), ffmpeg: Some(None), skip_memory_check: true, memory_low: None },
             ask: Some(Arc::new(move |_, prompt: String| {
                 if prompt.contains("Bravo") {
                     (*bravo).clone()
@@ -425,7 +425,7 @@ mod tests {
 
     fn chinese_seams() -> Seams {
         Seams {
-            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true },
+            audio: AudioOptions { synth_command: Some(vec!["/nonexistent/synth".into()]), ffmpeg: Some(None), skip_memory_check: true, memory_low: None },
             ask: Some(Arc::new(|_, _| Ok(r#"{"lang":"zh","spoken":"第2版今天发布了。"}"#.into()))),
         }
     }

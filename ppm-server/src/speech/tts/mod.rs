@@ -184,8 +184,11 @@ async fn post_preview(State(s): State<Server>, body: Bytes) -> Response {
         synth::Reading { text: preview_text(lang).unwrap(), lang, sid: reads.sid as u32, speed: chosen["speed"].as_f64().unwrap_or(1.0) as f32, steps: settings::steps(&chosen), out_path: out.clone(), stream: false },
     );
     let timeout = Some(runner::SYNTH_TIMEOUT * reads.model.timeout_factor);
-    let res = runner::run(&req, runner::RunOptions { timeout, memory_max_mb: runner::memory_max_mb(reads.model), ..Default::default() }).await;
+    let memory = Some(runner::MemoryGate::of(reads.model, None));
+    let res = runner::run(&req, runner::RunOptions { timeout, memory_max_mb: runner::memory_max_mb(reads.model), memory, ..Default::default() }).await;
     let wav = match res.error() {
+        // Memory ran short while it waited for the queue: the same answer as the check above.
+        Some(runner::OUT_OF_MEMORY) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, "The machine is out of memory; Listen can wait"),
         Some(e) => Err(e.to_owned()),
         None => std::fs::read(&out).map_err(|e| e.to_string()),
     };

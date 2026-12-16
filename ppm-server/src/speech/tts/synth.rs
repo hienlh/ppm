@@ -85,7 +85,8 @@ pub(crate) struct VieneuFiles {
     pub dict_path: PathBuf,
     /// A preset name in `voices_v3_turbo.json`.
     pub voice: String,
-    /// Same seed, same speech on the same build of ONNX Runtime; none draws one from the system.
+    /// Same seed, same random draws, not always the same speech: the int8 graphs gave different WAVs for one seed from
+    /// one ONNX Runtime build across runs (V5, 4 of 7 texts), and builds differ further. None draws one from the system.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
 }
