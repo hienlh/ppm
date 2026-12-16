@@ -670,6 +670,9 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
 ");
                         entry.push_str(&crate::assistant::child_rules::manager_note());
                     }
+                    if let Ok(requests)=crate::assistant::card_reply_requests::manager_context(db,proj_key) {
+                        if !requests.is_empty() { entry.push_str("\n\nPPM requests awaiting a result (IDs only; not new approval). Use report_reply with card and reply_id:\n");entry.push_str(&requests); }
+                    }
                     Some(entry)
                 } else {
                     None

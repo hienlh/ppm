@@ -21,7 +21,8 @@ export function waitingAge(createdAt: number, now = Date.now()): string {
 }
 
 export function WaitingItemMeta({ card }: { card: AssistantCard }) {
-  const { label, Icon, tone } = waitingAppearance(card.kind);
+  const active = card.replyRequests?.filter(r => r.state !== "closed");
+  const { label, Icon, tone } = active?.length ? { label: active.some(r => r.unread) ? "New result or update" : active.every(r => r.state === "result") ? "Result returned" : "Waiting for result", Icon: MessageSquare, tone: "text-primary" } : waitingAppearance(card.kind);
   return <span className="mt-0.5 flex items-center gap-2 text-[11px] leading-4 text-text-secondary">
     <span className={`inline-flex shrink-0 items-center gap-1 ${tone}`}><Icon className="size-3" />{label}</span>
     <span className="min-w-0 truncate">{card.projectName ?? "PPM"}</span>

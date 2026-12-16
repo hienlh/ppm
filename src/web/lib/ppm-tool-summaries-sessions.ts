@@ -346,6 +346,7 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "read_session_turns": return readTurns(ctx);
     case "report_to_assistant": return report(ctx);
     case "report_withdraw": return withdraw(ctx);
+    case "report_reply": return { label: labelFor(ctx, "Reply to card", "Replied to card"), detail: joinParts(str(ctx.args.outcome), str(ctx.args.card)?.slice(0, 8), str(ctx.args.body) && oneLine(String(ctx.args.body), 80)) };
     case "report_update": return update(ctx);
     case "session_set_mode": return setMode(ctx);
     case "session_set_model": return setModel(ctx);

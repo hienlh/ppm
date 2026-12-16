@@ -107,6 +107,12 @@ export interface AssistantCardAnswer {
  * The round is kept from the moment the reply is sent (`state: "waiting"`), and the answer is put
  * into the same round when it comes.
  */
+export interface CardReplyRequest {
+  id: string; cardId: string; state: "pending" | "blocked" | "result" | "closed";
+  reply: string; result?: string; outcome?: string; resultCard?: string | null;
+  createdAt: number; updatedAt: number; unread: boolean; revision?: number;
+  managerReminded?: boolean; userNotified?: boolean; delivery?: string;
+}
 export interface CardFollowUp {
   /** The id the reply was sent under: the round the answer belongs to. Absent on older rounds. */
   id?: string;
@@ -434,6 +440,7 @@ export interface AssistantCard {
    * `followUp` is the latest answered one. Absent when there is none.
    */
   followUps?: CardFollowUp[];
+  replyRequests?: CardReplyRequest[];
   /** Server-written line separating a manager's own words from PPM's ("Written by the X manager AI"). */
   provenance: string | null;
   /**
@@ -491,12 +498,13 @@ export function pickCardOpenChat(
 
 export interface AssistantWaiting {
   /** The same decision/report split for each project, including unassigned cards. */
-  byProjectSplit?: Record<string, { decisions: number; reports: number }>;
+  byProjectSplit?: Record<string, { decisions: number; reports: number; replies?: number }>;
   /** Everything "Waiting on you" lists: decisions and unseen reports. */
   total: number;
   byProject: Record<string, number>;
   /** How `total` splits; absent from a server that does not count reports. */
   decisions?: number;
+  replies?: number;
   reports?: number;
 }
 

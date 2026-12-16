@@ -48,7 +48,7 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
       actions={(
         <>
           {windowCard && options.length > 0 && choices}
-          {card.okOffered && options.length === 0 && (
+          {open && card.okOffered && options.length === 0 && (
             <CardButton variant={irreversible ? "danger" : "primary"} disabled={busy} onClick={() => (irreversible ? setConfirmingOk(true) : pressOk(false))}>
               {irreversible ? <TriangleAlert className="size-3.5" /> : <Check className="size-3.5" />}{okLabel}
             </CardButton>

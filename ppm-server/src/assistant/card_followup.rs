@@ -31,6 +31,7 @@ pub struct CardFollowupDelivery {
 /// Where follow-ups go beyond the card in PPM: the Telegram bridge while it runs.
 pub trait CardFollowupSink: Send + Sync {
     fn send(&self, delivery: CardFollowupDelivery);
+    fn send_durable(&self, _server: &Server, _event: &str, _delivery: CardFollowupDelivery) -> bool { false }
 }
 
 pub trait CardDeps: Send + Sync {
@@ -156,7 +157,7 @@ fn hand_on(deps: &dyn CardDeps, delivery: CardFollowupDelivery) {
     }
 }
 
-static SINK: Mutex<Option<Arc<dyn CardFollowupSink>>> = Mutex::new(None);
+pub(super) static SINK: Mutex<Option<Arc<dyn CardFollowupSink>>> = Mutex::new(None);
 
 /// The bridge started: follow-ups also go to Telegram.
 pub fn attach_sink(sink: Arc<dyn CardFollowupSink>) {
@@ -256,7 +257,9 @@ impl Deps for LiveTracker {
     }
 
     fn deliver(&self, result: FollowupResult) {
-        deliver_card_followup(&LiveCards(self.0.clone()), result);
+        if !super::card_reply_service::capture(&self.0,&result) {
+            deliver_card_followup(&LiveCards(self.0.clone()), result);
+        }
     }
 
     fn on_waiting(&self, reply: Waiting) {
@@ -303,8 +306,17 @@ pub fn start(s: Server) {
     let tracker = TRACKER.get_or_init(|| FollowupTracker::new(Arc::new(LiveTracker(s.clone())), Config::default())).clone();
     stop();
     let mut listeners = LISTENERS.lock().unwrap();
+    let durable_server=s.clone();
+    listeners.push(tokio::spawn(async move {
+        let mut interval=tokio::time::interval(std::time::Duration::from_secs(15));
+        loop { interval.tick().await;
+            super::card_reply_reminders::tick(&durable_server).await;
+            super::card_reply_outbox::tick(&durable_server).await;
+        }
+    }));
     if let Some(p) = ports::get() {
         let (tracker, mut rx) = (tracker.clone(), p.lifecycle.subscribe());
+        let migration_server=s.clone();
         listeners.push(tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -317,7 +329,12 @@ pub fn start(s: Server) {
                         });
                         tracker.on_turn_ended(&session_id, TurnEnd { outcome: Some(followup_outcome(&outcome, &cancelled_by)), turn_still_running, error });
                     }
-                    Ok(Lifecycle::Migrated { old_session_id, new_session_id }) => tracker.on_migrated(&old_session_id, &new_session_id),
+                    Ok(Lifecycle::Migrated { old_session_id, new_session_id }) => {
+                        tracker.on_migrated(&old_session_id, &new_session_id);
+                        if let Ok(db)=crate::storage::open_known(&migration_server.home,Some(migration_server.db_id)) {
+                            let _=db.execute("UPDATE assistant_card_replies SET session_id=?2 WHERE session_id=?1",rusqlite::params![old_session_id,new_session_id]);
+                        }
+                    },
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }

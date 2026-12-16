@@ -83,6 +83,7 @@ pub struct Deps {
     /// Whether this card went to this chat threaded under the user's reply.
     pub threaded_in: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     /// Checks absolute paths in the follow-up text before formatting so they become `/files?path=` links.
+    pub fallback_chats: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
     pub prime_paths: Option<Arc<dyn Fn(String) -> BoxFut<()> + Send + Sync>>,
 }
 
@@ -122,7 +123,7 @@ impl CardFollowups {
             Origin::Ppm => {
                 // A stopped turn is said only to a reply typed on Telegram; a PPM reply has the chat at hand. A new card goes
                 // to every chat by itself, as every card does: nothing to add under the old one.
-                if refs.is_empty() || d.result.stopped || !d.result.new_cards.is_empty() {
+                if d.result.stopped || !d.result.new_cards.is_empty() {
                     return Vec::new();
                 }
                 if (self.deps.quiet)() {
@@ -149,7 +150,8 @@ impl CardFollowups {
         d.result.new_cards.iter().filter(|c| !(self.deps.threaded_in)(&c.id, chat)).map(|c| c.title.clone()).collect()
     }
 
-    fn send_to(&self, d: &CardFollowupDelivery, all: Vec<Target>) {
+    fn send_to(&self, d: &CardFollowupDelivery, all: Vec<Target>, durable: Option<(&Server, &str)>) -> bool {
+        let mut complete = true;
         let card_id = d.card["id"].as_str().unwrap_or_default().to_owned();
         let mut pointers: HashMap<String, Vec<String>> = HashMap::new();
         let mut targets = all;
@@ -164,11 +166,15 @@ impl CardFollowups {
                 true
             });
             if targets.is_empty() {
-                return;
+                return true;
             }
         }
         let project = d.card["projectName"].as_str().filter(|p| !p.is_empty()).map(str::to_owned);
-        let url = project.as_ref().and_then(|_| (self.deps.chat_link)(&d.card, &d.result.session_id));
+        let url = if let Some((server,_))=durable {
+            let mut query=url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("card",&card_id); if let Some(project)=&project {query.append_pair("project",project);}
+            Some(format!("{}/waiting?{}",crate::notifications::cached_link_base(server).trim_end_matches('/'),query.finish()))
+        } else {project.as_ref().and_then(|_| (self.deps.chat_link)(&d.card, &d.result.session_id))};
         let detail = (self.deps.detail_of)(&d.card);
         let prime = self.deps.prime_paths.clone();
         let primed = Arc::new(tokio::sync::OnceCell::<()>::new());
@@ -197,11 +203,24 @@ impl CardFollowups {
             // The answer reads like a conversation, so the natural reply is to it: that reply has to reach the same manager,
             // as a reply to the card does, not the Assistant.
             let (refs, card, chat) = (self.deps.refs.clone(), card_id.clone(), t.chat_id.clone());
-            opts.on_sent = Some(Arc::new(move |message_id, _silent| refs.record(&card, &chat, message_id)));
+            let durable_sent=durable.map(|(s,e)|(s.clone(),e.to_owned(),chat.clone()));
+            opts.on_sent = Some(Arc::new(move |message_id, _silent| {
+                refs.record(&card, &chat, message_id);
+                if let Some((s,event,chat))=&durable_sent {crate::assistant::card_reply_outbox::finish(s,event,chat,Some(message_id));}
+            }));
+            if let Some((server,event))=durable {
+                let claim=crate::storage::open_known(&server.home,Some(server.db_id))
+                    .and_then(|db|Ok(crate::assistant::card_reply_outbox::claim(&db,event,&t.chat_id)?));
+                match claim { Ok(true)=>{}, Ok(false)=>continue, Err(_)=>{complete=false;continue;} }
+                opts.resend_once=false;
+                opts.key=Some(format!("reply:{event}:{}",t.chat_id));
+                let (s,event,chat)=(server.clone(),event.to_owned(),t.chat_id.clone());
+                opts.on_dropped=Some(Arc::new(move |_|crate::assistant::card_reply_outbox::finish(&s,&event,&chat,None)));
+            }
             if let Some(left) = pointers.get(&t.chat_id) {
                 let formatted = format_new_card_pointer(project.as_deref(), left, url.as_deref());
                 let message = Message { html: formatted.html, markup: formatted.markup, fallback_html: formatted.fallback_html, reply_to: t.reply_to };
-                self.deps.queue.enqueue(&t.chat_id, send_message_task(&self.deps.queue, &t.chat_id, message, opts));
+                self.enqueue(&t.chat_id, send_message_task(&self.deps.queue, &t.chat_id, message, opts), durable);
                 continue;
             }
             if let Some(ref prime_fn) = prime {
@@ -233,23 +252,51 @@ impl CardFollowups {
                     }),
                     opts,
                 );
-                self.deps.queue.enqueue(&t.chat_id, task);
+                self.enqueue(&t.chat_id, task, durable);
             } else {
                 let formatted = sync_answer.clone().unwrap();
                 let message = Message { html: formatted.html, markup: formatted.markup, fallback_html: formatted.fallback_html, reply_to: t.reply_to };
-                self.deps.queue.enqueue(&t.chat_id, send_message_task(&self.deps.queue, &t.chat_id, message, opts));
+                self.enqueue(&t.chat_id, send_message_task(&self.deps.queue, &t.chat_id, message, opts), durable);
             }
         }
+        complete
+    }
+
+    fn enqueue(&self, chat: &str, mut task: super::send_queue::Task, durable: Option<(&Server, &str)>) {
+        if let Some((server,event))=durable {
+            let (s,event,run)=(server.clone(),event.to_owned(),task.run.clone());
+            task.run=Arc::new(move |client| {
+                let (s,event,run)=(s.clone(),event.clone(),run.clone());
+                Box::pin(async move {
+                    let current=crate::storage::open_known(&s.home,Some(s.db_id)).and_then(|db|Ok(crate::assistant::card_reply_outbox::current(&db,&event)?));
+                    match current {
+                        Ok(true)=>run(client).await,
+                        Ok(false)=>super::send_queue::Outcome::Done,
+                        Err(_)=>super::send_queue::Outcome::Failed("Could not verify card reply delivery".into()),
+                    }
+                })
+            });
+        }
+        self.deps.queue.enqueue(chat,task);
     }
 }
 
 impl CardFollowupSink for CardFollowups {
+    fn send_durable(&self,s:&Server,event:&str,d:CardFollowupDelivery)->bool {
+        let mut targets=self.targets(&d);
+        if targets.is_empty() && d.result.origin==Origin::Ppm && !(self.deps.quiet)() && self.deps.refs.refs(&d.result.card_id).is_empty() {
+            targets=self.deps.fallback_chats.as_ref().map(|chats|chats().into_iter()
+                .filter(|c|(self.deps.can_send)(c)).map(|chat_id|Target {chat_id,reply_to:None,silent:self.deps.in_ppm.clone()}).collect()).unwrap_or_default();
+        }
+        if targets.is_empty() {return false}
+        self.send_to(&d,targets,Some((s,event)))
+    }
     fn send(&self, d: CardFollowupDelivery) {
         let targets = self.targets(&d);
         if targets.is_empty() {
             return;
         }
-        self.send_to(&d, targets);
+        self.send_to(&d, targets, None);
     }
 }
 
@@ -309,6 +356,7 @@ mod tests {
             now: Arc::new(move || *n.lock().unwrap()),
             threaded_in: Arc::new(move |card, chat| t.lock().unwrap().contains(&(card.to_owned(), chat.to_owned()))),
             prime_paths: None,
+            fallback_chats: None,
         });
         Rig { sink, fake, refs, now, in_ppm, quiet, threaded }
     }
@@ -342,6 +390,47 @@ mod tests {
     }
 
     const LINK: Option<&str> = Some("https://ppm.example.com/project/ppm?openChat=S");
+
+    fn durable_server() -> (tempfile::TempDir, Server) {
+        let temp=tempfile::tempdir().unwrap();let s=crate::test_server(temp.path());
+        let db=crate::storage::open_known(&s.home,Some(s.db_id)).unwrap();
+        db.execute("INSERT INTO assistant_cards(id,kind,title,body,payload_json,status,created_at,updated_at) VALUES('c1','needs_decision','Draft','','{}','answered',0,0)",[]).unwrap();
+        crate::assistant::card_reply_requests::create(&db,"c1","r","S",&json!({"channel":"ppm"}),"Revise",0).unwrap();
+        crate::assistant::card_reply_requests::answer(&db,"c1","r","Revised","result",None,1).unwrap();
+        (temp,s)
+    }
+    #[tokio::test]
+    async fn durable_reply_quiet_hours_then_duplicate_pumps_send_once() {
+        let (_temp,s)=durable_server();let r=rig(vec![("5",70)],Detail::Full,LINK);
+        *r.quiet.lock().unwrap()=true;
+        assert!(!r.sink.send_durable(&s,"r:result:1",delivery(Origin::Ppm,"Revised")));
+        assert!(r.fake.sent("sendMessage").is_empty());
+        *r.quiet.lock().unwrap()=false;
+        for _ in 0..3 {assert!(r.sink.send_durable(&s,"r:result:1",delivery(Origin::Ppm,"Revised")));}
+        r.sink.sink_queue().when_idle().await;
+        let sent=r.fake.sent("sendMessage");assert_eq!(sent.len(),1);
+        // Scratch servers use a local HTTP base: Telegram renders that link inline instead of as an HTTPS button.
+        assert!(sent[0].to_string().contains("/waiting?card=c1"));
+    }
+    #[tokio::test]
+    async fn durable_reply_uncertain_send_is_never_retried() {
+        let (_temp,s)=durable_server();let r=rig(vec![("5",70)],Detail::Full,LINK);
+        r.fake.script("sendMessage",Err(super::super::client::Failure {error_code:None,description:"uncertain".into(),retry_after:None,maybe_sent:true}));
+        r.sink.send_durable(&s,"r:result:1",delivery(Origin::Ppm,"Revised"));
+        r.sink.sink_queue().when_idle().await;
+        r.sink.send_durable(&s,"r:result:1",delivery(Origin::Ppm,"Revised"));
+        r.sink.sink_queue().when_idle().await;
+        assert_eq!(r.fake.sent("sendMessage").len(),1);
+    }
+    #[tokio::test]
+    async fn durable_reply_closed_before_send_is_not_delivered() {
+        let (_temp,s)=durable_server();let r=rig(vec![("5",70)],Detail::Full,LINK);
+        let db=crate::storage::open_known(&s.home,Some(s.db_id)).unwrap();
+        crate::assistant::card_reply_requests::control(&db,"c1","r","close",2).unwrap();
+        r.sink.send_durable(&s,"r:result:1",delivery(Origin::Ppm,"Revised"));
+        r.sink.sink_queue().when_idle().await;
+        assert!(r.fake.sent("sendMessage").is_empty());
+    }
 
     #[tokio::test]
     async fn a_telegram_reply_is_answered_in_its_chat_under_the_card_and_rings() {

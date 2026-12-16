@@ -51,6 +51,7 @@
     "session_status": "Part of working with other chats; the delegate line and send_to_session's description cover it.",
     "report_withdraw": "Follows report_to_assistant.",
     "report_update": "Follows report_to_assistant.",
+    "report_reply": "Answers a durable card reply; IDs are attached to manager context.",
     "open_for_user": "A manager's way to open a tab for the user; its description says when.",
     "session_schedule_list": "Manages what session_schedule_create made.",
     "session_schedule_delete": "Manages what session_schedule_create made.",

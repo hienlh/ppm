@@ -9,6 +9,7 @@
  * leaves, a new one joins), checked against every `assistant:waiting_changed` (counts that do not
  * describe the list refetch it) and refetched after a `/ws/global` reconnect. Nothing polls.
  */
+import { toast } from "sonner";
 import { useEffect } from "react";
 import { create } from "zustand";
 import {
@@ -35,8 +36,9 @@ interface OpenCardsState {
 export const useOpenCardsStore = create<OpenCardsState>(() => ({ cards: null, focus: null }));
 
 /** Whether a card is one the waiting counts include: a decision, or a report not seen yet. */
+export const hasReplyRequest = (card: AssistantCard): boolean => !!card.replyRequests?.some(r => r.state !== "closed");
 export function isWaitingCard(card: AssistantCard): boolean {
-  return card.status === "open" && SHOWN_WAITING_CARD_KINDS.includes(card.kind);
+  return hasReplyRequest(card) || (card.status === "open" && SHOWN_WAITING_CARD_KINDS.includes(card.kind));
 }
 
 /** A done or failed report rather than a decision. */
@@ -45,9 +47,10 @@ export function isReportCard(card: AssistantCard): boolean {
 }
 
 /** How many of the waiting cards are decisions and how many are reports. */
-export function waitingSplit(cards: readonly AssistantCard[]): { decisions: number; reports: number } {
-  const reports = cards.filter(isReportCard).length;
-  return { decisions: cards.length - reports, reports };
+export function waitingSplit(cards: readonly AssistantCard[]): { decisions: number; reports: number; replies?: number } {
+  const replies = cards.filter(c => c.status !== "open" && hasReplyRequest(c)).length;
+  const reports = cards.filter(c => c.status === "open" && isReportCard(c)).length;
+  return { decisions: cards.length - reports - replies, reports, ...(replies ? { replies } : {}) };
 }
 
 const byAge = (a: AssistantCard, b: AssistantCard) => a.createdAt - b.createdAt;
@@ -108,6 +111,9 @@ export function ensureOpenCards(): void {
     const card = cardFromEvent((event as CustomEvent).detail);
     if (!card) return;
     changes += 1;
+    const previous = (useOpenCardsStore.getState().cards ?? []).find(c => c.id === card.id);
+    const fresh = card.replyRequests?.find(r => r.unread && (r.state === "result" || r.userNotified) && !previous?.replyRequests?.some(old => old.id === r.id && old.revision === r.revision && old.userNotified === r.userNotified));
+    if (fresh) toast.info(fresh.state === "result" ? "The manager returned a result" : "Still waiting for the manager", { id: `reply-${fresh.id}-${fresh.revision}`, description: card.title, action: { label: "Show", onClick: () => focusWaitingCards(card.projectName, card.id) } });
     // A card this tab showed as waiting that its author just withdrew: said once, with Undo.
     const wasWaiting = (useOpenCardsStore.getState().cards ?? []).some((c) => c.id === card.id);
     applyOpenCardResult(card);

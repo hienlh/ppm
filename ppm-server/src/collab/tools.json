@@ -1,4 +1,41 @@
 [
+{
+  "name": "report_reply",
+  "title": "Reply to card",
+  "description": "Return progress, a result or a blocker into the original card the user replied to. Only the current project manager. Pass the card ID and reply_id from PPM context. Identical calls are idempotent. Does not change approval history or reopen old OK buttons. Optional result_card explicitly links a separately filed result.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "card": {
+        "type": "string"
+      },
+      "reply_id": {
+        "type": "string"
+      },
+      "body": {
+        "type": "string"
+      },
+      "outcome": {
+        "type": "string",
+        "enum": [
+          "progress",
+          "result",
+          "blocked"
+        ]
+      },
+      "result_card": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "card",
+      "reply_id",
+      "body",
+      "outcome"
+    ],
+    "additionalProperties": false
+  }
+},
   {
     "name": "create_session",
     "title": "Open another PPM session",

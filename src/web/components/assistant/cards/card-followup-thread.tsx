@@ -10,6 +10,7 @@
  * ({@link FollowUpNewCards}). Everything here was written by people or a manager AI, so it is
  * rendered as text, never markup.
  */
+import { CardReplyRequests } from "./card-reply-requests";
 import { cn } from "@/lib/utils";
 import { followUpRounds, type AssistantCard, type CardFollowUp } from "../../../../shared/assistant-cards";
 import { CardText, cardTime } from "./card-shell";
@@ -25,12 +26,16 @@ export const FOLLOWUP_STOPPED_NOTE = "The manager's turn stopped before it answe
 export const FOLLOWUP_UNANSWERED_NOTE = "No answer came back to this card. See the manager chat.";
 
 export function CardFollowUpThread({ card }: { card: AssistantCard }) {
-  const rounds = followUpRounds(card);
-  if (rounds.length === 0) return null;
+  const requestIds = new Set(card.replyRequests?.map(request => request.id));
+  const rounds = followUpRounds(card).filter(round => !round.id || !requestIds.has(round.id));
+  if (rounds.length === 0) return card.replyRequests?.length ? <CardReplyRequests card={card} /> : null;
   return (
+    <>
     <div className="mx-3.5 mb-3 space-y-2" data-card-followup="">
       {rounds.map((round, i) => <FollowUpRound key={round.id ?? `${round.at}-${i}`} card={card} round={round} />)}
     </div>
+    {card.replyRequests?.length ? <CardReplyRequests card={card} /> : null}
+    </>
   );
 }
 

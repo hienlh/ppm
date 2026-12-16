@@ -254,7 +254,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     .into_response();
                 }
                 if !enabled(tool) {
-                    if sessions && (tool == "report_to_assistant" || ((tool == "report_withdraw" || tool == crate::assistant::report_update::REPORT_UPDATE_TOOL) && (!is_manager || is_assistant))) {
+                    if sessions && (tool == "report_to_assistant" || ((tool == "report_withdraw" || tool == "report_reply" || tool == crate::assistant::report_update::REPORT_UPDATE_TOOL) && (!is_manager || is_assistant))) {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
                     } else if sessions && tool == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL && crate::collab::enabled(&ai, tool) {
                         text_result(crate::assistant::open_for_user::NOT_A_MANAGER, true)
@@ -293,6 +293,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::collab::schedules::call(s, session, tool, args).await
                         } else if tool == "report_to_assistant" {
                             crate::assistant::report_tools::call_report(s, session, args).await
+                        } else if tool == "report_reply" {
+                            crate::assistant::report_reply::call(s, session, args).await
                         } else if tool == "report_withdraw" {
                             crate::assistant::report_tools::call_withdraw(s, session, args).await
                         } else if tool == crate::assistant::report_update::REPORT_UPDATE_TOOL {
@@ -395,6 +397,8 @@ impl SessionToolGate {
         } else if name == crate::collab::org_tools::ORG_MEMBER_ADD_TOOL {
             self.org.2
         } else if name == "report_to_assistant" {
+            is_manager && !is_assistant
+        } else if name == "report_reply" {
             is_manager && !is_assistant
         } else if name == "report_withdraw" {
             is_manager && !is_assistant && crate::assistant::report_tools::withdraw_on(ai)

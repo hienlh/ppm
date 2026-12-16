@@ -782,7 +782,9 @@ impl Bridge {
         let (link_server, detail_server) = (s.clone(), s.clone());
         let (quiet, sendable) = (backend.clone(), backend.clone());
         let threaded_relay = relay_ref.clone();
+        let reply_targets=backend.clone();
         let sink: Arc<dyn CardFollowupSink> = Arc::new(CardFollowups::new(FollowupDeps {
+            fallback_chats: Some(Arc::new(move ||reply_targets.reachable_chat_ids())),
             queue: queue.clone(),
             refs: Arc::new(LiveStore(s.clone())),
             chat_link: Arc::new(move |card, session| live_chat_link(&link_server, card, session)),

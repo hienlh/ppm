@@ -214,6 +214,24 @@ impl ForwardEnv for Live {
         }
     }
 
+    fn record_request(&self, input: &Expect) -> Result<(), String> {
+        let db = crate::storage::open_known(&self.s.home, Some(self.s.db_id)).map_err(|_| "Could not store the reply request")?;
+        let origin = match &input.origin {
+            super::card_followup_tracker::Origin::Ppm => serde_json::json!({"channel":"ppm"}),
+            super::card_followup_tracker::Origin::Telegram {chat_id,reply_to,message_id} => serde_json::json!({"channel":"telegram","chatId":chat_id,"replyTo":reply_to,"messageId":message_id}),
+        };
+        let text = self.s.vault.scrubber.scrub(input.reply.as_deref().unwrap_or(""),None);
+        super::card_reply_requests::create(&db,&input.card_id,&input.client_message_id,&input.session_id,&origin,&text,now_ms())
+            .map_err(|_|"Could not store the reply request".to_owned())
+    }
+    fn request_delivered(&self, id: &str, delivered: bool) {
+        if let Ok(db) = crate::storage::open_known(&self.s.home,Some(self.s.db_id)) {
+            let _ = super::card_reply_requests::delivery(&db,id,delivered,now_ms());
+            if let Ok(card) = db.query_row("SELECT card_id FROM assistant_card_replies WHERE id=?",[id],|r|r.get::<_,String>(0)) {
+                let s=self.s.clone(); tokio::spawn(async move { super::card_reply_service::announce(&s,&card).await; });
+            }
+        }
+    }
     fn expect_followup(&self, input: Expect) -> Option<FollowupHandle> {
         Some(card_followup::tracker()?.expect(input))
     }

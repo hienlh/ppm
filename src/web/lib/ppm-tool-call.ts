@@ -131,7 +131,7 @@ export function ppmToolIcon(toolName: string): PpmToolIcon | null {
   if (t === "search_sessions" || t === "ppm_logs_search") return "search";
   if (t === "list_session_turns" || t === "read_session_turns") return "turns";
   if (t.startsWith("session_schedule_")) return "schedule";
-  if (t === "report_to_assistant" || t === "report_withdraw" || t === "report_update") return "report";
+  if (t === "report_to_assistant" || t === "report_withdraw" || t === "report_update" || t === "report_reply") return "report";
   if (t.startsWith("org_")) return "org";
   if (t === "session_set_mode" || t === "session_set_model") return "mode";
   if (t.startsWith("journal_") || t === "work_stats") return "journal";

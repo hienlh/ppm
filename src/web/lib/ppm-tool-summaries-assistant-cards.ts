@@ -68,5 +68,7 @@ function lookup(ctx: PpmToolContext): PpmToolSummary {
 
 /** The line for one of these tools, or null for any other tool. */
 export function assistantCardToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
+  if (ctx.tool === "card_replies_list") return { label: labelFor(ctx, "Read card requests", "Read card requests"), detail: str(ctx.args.card) };
+  if (ctx.tool === "card_reply_control") return { label: labelFor(ctx, "Manage card request", "Updated card request"), detail: joinParts(str(ctx.args.action), str(ctx.args.card)) };
   return ctx.tool === "card_lookup" ? lookup(ctx) : null;
 }

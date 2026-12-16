@@ -125,3 +125,36 @@ CREATE TABLE IF NOT EXISTS assistant_setting_changes (
   undone_by INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_setting_changes_at ON assistant_setting_changes(at);
+
+-- A reply is an obligation separate from the original decision and its approval history.
+CREATE TABLE IF NOT EXISTS assistant_card_replies (
+ id TEXT PRIMARY KEY, card_id TEXT NOT NULL REFERENCES assistant_cards(id) ON DELETE CASCADE,
+ session_id TEXT NOT NULL, origin_json TEXT NOT NULL, reply TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','blocked','result','closed')),
+ result TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT 'progress', result_card TEXT,
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, due_at INTEGER NOT NULL,
+ unread INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0,
+ manager_reminded INTEGER NOT NULL DEFAULT 0, user_notified INTEGER NOT NULL DEFAULT 0,
+ delivery TEXT NOT NULL DEFAULT 'sending'
+);
+CREATE INDEX IF NOT EXISTS assistant_card_replies_card ON assistant_card_replies(card_id);
+CREATE INDEX IF NOT EXISTS assistant_card_replies_due ON assistant_card_replies(state,due_at);
+-- One event per result revision or escalation. Destination sends are claimed before enqueue.
+CREATE TABLE IF NOT EXISTS assistant_reply_outbox (
+ id TEXT PRIMARY KEY, reply_id TEXT NOT NULL REFERENCES assistant_card_replies(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL,
+ dispatched INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS assistant_reply_deliveries (
+ event_id TEXT NOT NULL REFERENCES assistant_reply_outbox(id) ON DELETE CASCADE,
+ chat_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'claimed', message_id INTEGER,
+ PRIMARY KEY(event_id,chat_id)
+);
+
+-- Keep legacy unanswered rounds visible, without waking managers about historical work.
+INSERT OR IGNORE INTO assistant_card_replies(id,card_id,session_id,origin_json,reply,state,result,created_at,updated_at,due_at,manager_reminded,user_notified,delivery)
+SELECT coalesce(json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.id'),'legacy-'||c.id||'-'||r.key),c.id,c.session_id,'{"channel":"ppm"}',
+ coalesce(json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.reply'),''),'blocked','This reply was not completed before durable tracking was enabled.',
+ coalesce(json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.repliedAt'),c.updated_at),c.updated_at,c.updated_at,1,1,'unknown'
+FROM assistant_cards c,json_each(CASE WHEN json_valid(c.answer_json) THEN c.answer_json ELSE '{}' END,'$.followUps') r
+WHERE c.status!='open' AND c.session_id IS NOT NULL AND json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.state') IN ('waiting','unanswered','stopped');

@@ -25,6 +25,7 @@ fn all_tool_definitions(include_settings: bool, include_org: bool) -> Vec<Value>
     tools.extend(ui);
     let hub: Vec<Value> = serde_json::from_str(include_str!("hub-tools.json")).expect("hub tool definitions");
     tools.extend(hub);
+    tools.extend(super::card_reply_tools::definitions());
     let watches: Vec<Value> = serde_json::from_str(include_str!("watch-tools.json")).expect("watch tool definitions");
     tools.extend(watches);
     let notebook: Vec<Value> = serde_json::from_str(include_str!("notebook-tools.json")).expect("notebook tool definitions");
@@ -266,6 +267,13 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Ok(value) => text_result(&bounded_json(value, None), false),
                 Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
                 Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
+        Some("tools/call") if matches!(p["name"].as_str(),Some("card_replies_list"|"card_reply_control")) => {
+            match super::card_reply_tools::call(&s,&caller,p["name"].as_str().unwrap(),p["arguments"].clone()).await {
+                Ok(value)=>text_result(&bounded_json(value,None),false),
+                Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
+                Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }
         }
         Some("tools/call") if p["name"] == super::card_lookup::TOOL => {

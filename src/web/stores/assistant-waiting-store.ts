@@ -24,14 +24,14 @@ export function parseWaiting(raw: unknown): AssistantWaiting | null {
   if (r.byProject && typeof r.byProject === "object") {
     for (const [k, v] of Object.entries(r.byProject as Record<string, unknown>)) if (typeof v === "number") byProject[k] = v;
   }
-  const split = raw as { decisions?: unknown; reports?: unknown };
+  const split = raw as { decisions?: unknown; reports?: unknown; replies?: unknown };
   const out: AssistantWaiting = { total: Math.max(0, r.total), byProject };
   const projects = (raw as AssistantWaiting).byProjectSplit;
   if (projects && typeof projects === "object") {
     out.byProjectSplit = {};
     for (const [name, counts] of Object.entries(projects)) {
       if (counts && Number.isFinite(counts.decisions) && Number.isFinite(counts.reports)) {
-        out.byProjectSplit[name] = { decisions: Math.max(0, counts.decisions), reports: Math.max(0, counts.reports) };
+        out.byProjectSplit[name] = { decisions: Math.max(0, counts.decisions), reports: Math.max(0, counts.reports), ...(typeof counts.replies === "number" ? { replies: Math.max(0, counts.replies) } : {}) };
       }
     }
   }
@@ -39,6 +39,7 @@ export function parseWaiting(raw: unknown): AssistantWaiting | null {
     out.decisions = Math.max(0, split.decisions);
     out.reports = Math.max(0, split.reports);
   }
+  if (typeof split.replies === "number") out.replies = Math.max(0, split.replies);
   return out;
 }
 
@@ -50,7 +51,7 @@ async function refresh(): Promise<void> {
   const asked = changes;
   try {
     const counts = parseWaiting(await fetchAssistantWaiting());
-    if (counts && asked === changes) useAssistantWaitingStore.setState({ ...counts, loaded: true });
+    if (counts && asked === changes) useAssistantWaitingStore.setState({ ...counts, replies: counts.replies ?? 0, loaded: true });
   } catch {
     // A server without the Assistant, or a transient failure: the counts stay as they were.
   }
@@ -64,7 +65,7 @@ export function ensureAssistantWaiting(): void {
     const counts = parseWaiting((event as CustomEvent).detail);
     if (!counts) return;
     changes += 1;
-    useAssistantWaitingStore.setState({ ...counts, loaded: true });
+    useAssistantWaitingStore.setState({ ...counts, replies: counts.replies ?? 0, loaded: true });
   });
   void refresh();
 }
@@ -94,9 +95,10 @@ export function waitingSplitText(decisions: number, reports: number, separator =
 /** The waiting counts in words for a label: the split, or "N waiting" from a server that sends none. */
 export function useAssistantWaitingWords(): string | null {
   useEffect(() => ensureAssistantWaiting(), []);
-  const { total, decisions, reports } = useAssistantWaitingStore();
+  const { total, decisions, reports, replies = 0 } = useAssistantWaitingStore();
   if (!total) return null;
-  return (decisions !== undefined && reports !== undefined ? waitingSplitText(decisions, reports) : null) ?? `${total} waiting`;
+  const base = (decisions !== undefined && reports !== undefined ? waitingSplitText(decisions, reports) : null) ?? (decisions ? `${decisions} to decide` : null);
+  return replies ? [base, `${replies} waiting for result`].filter(Boolean).join(" \u00b7 ") : (decisions !== undefined && reports !== undefined ? waitingSplitText(decisions, reports) : null) ?? `${total} waiting`;
 }
 
 /** Waiting cards per project name. */
@@ -108,7 +110,7 @@ export function useAssistantWaitingByProject(): Record<string, number> {
 /** All count surfaces read the same server snapshot; cards are used only for navigation. */
 export function waitingParts(counts: AssistantWaiting, project?: string | null) {
   if (project != null) return counts.byProjectSplit?.[project] ?? { decisions: counts.byProject[project] ?? 0, reports: 0 };
-  return { decisions: counts.decisions ?? counts.total, reports: counts.reports ?? 0 };
+  return { decisions: counts.decisions ?? counts.total, reports: counts.reports ?? 0, ...(counts.replies ? { replies: counts.replies } : {}) };
 }
 
 export function useAssistantWaitingParts(project?: string | null) {

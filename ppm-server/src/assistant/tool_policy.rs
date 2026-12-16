@@ -52,6 +52,8 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-assistant__card_dismiss_reports",
         "mcp__ppm-assistant__card_restore_reports",
         "mcp__ppm-assistant__card_lookup",
+        "mcp__ppm-assistant__card_replies_list",
+        "mcp__ppm-assistant__card_reply_control",
         "mcp__ppm-assistant__card_offer",
         "mcp__ppm-assistant__rules_change_decide",
         "mcp__ppm-assistant__manager_rules_propose",

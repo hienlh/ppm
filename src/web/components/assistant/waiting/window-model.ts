@@ -1,8 +1,8 @@
 import type { AssistantCard } from "../../../../shared/assistant-cards";
-import { isReportCard, isWaitingCard } from "@/stores/assistant-open-cards-store";
+import { isReportCard, isWaitingCard, hasReplyRequest } from "@/stores/assistant-open-cards-store";
 
 export const WAITING_FILTERS = {
-  decisions: "Needs decision", reports: "Unread reports", approvals: "Tool approvals", questions: "Chat questions",
+  replies: "Waiting for result", decisions: "Needs decision", reports: "Unread reports", approvals: "Tool approvals", questions: "Chat questions",
   rules: "Rules changes", tasks: "Tasks waiting on you",
 } as const;
 export type WaitingKind = keyof typeof WAITING_FILTERS;
@@ -12,6 +12,8 @@ export function waitingKind(value: unknown): WaitingKind | null {
 }
 /** Decisions uses the same non-report set as ppm/305; the other kinds narrow that set. */
 export function matchesWaitingKind(card: AssistantCard, kind: WaitingKind | null): boolean {
+  if (kind === "replies") return hasReplyRequest(card);
+  if (kind && hasReplyRequest(card) && card.status !== "open") return false;
   switch (kind) {
     case "decisions": return !isReportCard(card);
     case "reports": return isReportCard(card);

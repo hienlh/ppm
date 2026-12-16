@@ -77,10 +77,11 @@ pub fn list_waiting(db: &Connection, now: i64, include_expired: bool) -> rusqlit
         "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key",
     );
     let mut stmt = db.prepare(&format!(
-        "{select} WHERE c.status='open' AND c.kind IN ({}){expiry} ORDER BY c.created_at,c.kind,c.rowid",
-        super::cards::WAITING_KINDS_SQL
+        "{select} WHERE (c.status='open' AND c.kind IN ({}){expiry}) OR {} ORDER BY c.created_at,c.kind,c.rowid",
+        super::cards::WAITING_KINDS_SQL, super::card_reply_requests::ACTIVE_SQL
     ))?;
-    let cards = stmt.query_map([], super::cards::render)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut cards = stmt.query_map([], super::cards::render)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for card in &mut cards { super::card_reply_requests::attach(db,card)?; }
     Ok(cards)
 }
 

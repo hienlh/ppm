@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 pub(crate) fn routes() -> Router<Server> {
     use axum::routing::post;
-    Router::new().route("/api/assistant/cards",get(list)).route("/api/assistant/cards/open",get(open))
+    Router::new().merge(super::card_reply_service::routes()).route("/api/assistant/cards",get(list)).route("/api/assistant/cards/open",get(open))
         .route("/api/assistant/cards/mcp-sign-in",get(super::mcp_sign_in_notice::list_route))
         .route("/api/assistant/cards/dismiss-reports",post(dismiss_reports_route))
         .route("/api/assistant/cards/restore-reports",post(restore_reports_route))
@@ -245,7 +245,7 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
             // Reports the user left past `report_expiry_days` are not in the default list; `?expired=1` keeps them.
             let mut cards=super::report_cleanup::list_waiting(db,jiff::Timestamp::now().as_millisecond(),include_expired)?;
             if let Some(project)=project{cards.retain(|c|c["projectName"]==project);}
-            for card in &mut cards{super::card_open_chat::attach(db,card);}
+            for card in &mut cards{super::card_open_chat::attach(db,card);super::card_reply_requests::attach(db,card)?;}
             return Ok(api::ok(json!({"cards":cards})));
         }else{
             let mut stmt=db.prepare(&format!("{select} WHERE (?1 IS NULL OR c.created_at<?1) AND (?2 IS NULL OR p.name=?2) ORDER BY c.created_at DESC,c.rowid DESC LIMIT ?3"))?;
@@ -254,7 +254,7 @@ async fn query(s:Server,q:Filters,open:bool)->Reply{
         };
         let more=cards.len()>limit;
         cards.truncate(limit);
-        for card in &mut cards{super::card_open_chat::attach(db,card);}
+        for card in &mut cards{super::card_open_chat::attach(db,card);super::card_reply_requests::attach(db,card)?;}
         Ok(api::ok(json!({"nextBefore":if more{cards.last().map(|c|&c["createdAt"])}else{None},"cards":cards})))
     }).await
 }

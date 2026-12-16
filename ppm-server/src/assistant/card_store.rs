@@ -91,7 +91,9 @@ fn cards_where(db: &Connection, clause: &str, args: impl rusqlite::Params) -> ru
 }
 
 pub fn read(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
-    db.query_row(&format!("{} WHERE c.id=?", crate::chat::remembered_approvals::key_join(SELECT)), [id], render).optional()
+    let mut card = db.query_row(&format!("{} WHERE c.id=?", crate::chat::remembered_approvals::key_join(SELECT)), [id], render).optional()?;
+    if let Some(c) = &mut card { super::card_reply_requests::attach(db,c)?; }
+    Ok(card)
 }
 
 /// Moves a card from `from` to `to`, storing `answer` (null clears it).
@@ -532,7 +534,7 @@ pub async fn answer_open_request_card(
 /// Deletes closed, non-pending cards older than `before` (TS `assistant-cards-db.ts::pruneOldCardRows`).
 pub fn prune_old_card_rows(db: &Connection, before: i64) -> rusqlite::Result<usize> {
     db.execute(
-        "DELETE FROM assistant_cards WHERE created_at < ?1 AND status <> 'open' AND wake <> 'pending'",
+        "DELETE FROM assistant_cards WHERE created_at < ?1 AND status <> 'open' AND wake <> 'pending' AND NOT EXISTS(SELECT 1 FROM assistant_card_replies rr WHERE rr.card_id=assistant_cards.id AND rr.state!='closed')",
         [before],
     )
 }

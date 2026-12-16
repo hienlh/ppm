@@ -1,0 +1,158 @@
+//! Live entry points shared by the user routes, manager tool and automatic capture.
+use super::{card_followup_tracker::FollowupResult, card_reply_requests as store, card_store};
+use crate::{
+    api::{self, Failure, Reply},
+    Server,
+};
+use axum::{
+    extract::{Path, State},
+    routing::post,
+    Router,
+};
+use serde_json::{json, Value};
+
+#[cfg(test)]
+#[path = "card_reply_capture_tests.rs"]
+mod tests;
+
+pub fn routes() -> Router<Server> {
+    Router::new().route("/api/assistant/cards/{card}/replies/{reply}/{action}", post(change))
+}
+async fn change(State(s): State<Server>, Path((card, reply, action)): Path<(String, String, String)>) -> Reply {
+    control(s, &card, &reply, &action).await.map(api::ok)
+}
+pub async fn announce(s: &Server, card: &str) {
+    let id = card.to_owned();
+    if let Ok(Some(card)) = api::db(s.clone(), move |db| Ok(card_store::read(db, &id)?)).await {
+        card_store::announce_screens(s, &card, true).await;
+    }
+}
+pub async fn answer(s: Server, card: &str, reply: &str, body: &str, outcome: &str, result_card: Option<&str>) -> Result<Value, Failure> {
+    if !matches!(outcome, "progress" | "result" | "blocked") {
+        return Err(api::bad("Invalid reply outcome"));
+    }
+    let (id, rid, text, kind, linked) = (
+        card.to_owned(),
+        reply.to_owned(),
+        s.vault.scrubber.scrub(body, None),
+        outcome.to_owned(),
+        result_card.map(str::to_owned),
+    );
+    let out = api::db(s.clone(), move |db| {
+        if store::get(db, &id, &rid)?.is_none() {
+            return Err(api::bad("No such reply on this card"));
+        }
+        let changed = store::answer(
+            db,
+            &id,
+            &rid,
+            &text,
+            &kind,
+            linked.as_deref(),
+            jiff::Timestamp::now().as_millisecond(),
+        )?;
+        Ok(json!({"cardId":id,"reply":store::get(db,&id,&rid)?,"changed":changed}))
+    })
+    .await?;
+    announce(&s, card).await;
+    Ok(out)
+}
+pub async fn control(s: Server, card: &str, reply: &str, action: &str) -> Result<Value, Failure> {
+    if !matches!(action, "close" | "retry" | "read") {
+        return Err(api::bad("Use close, retry or read"));
+    }
+    let (id, rid, action) = (card.to_owned(), reply.to_owned(), action.to_owned());
+    let out = api::db(s.clone(), move |db| {
+        if store::get(db, &id, &rid)?.is_none() {
+            return Err(api::bad("No such reply on this card"));
+        }
+        store::control(db, &id, &rid, &action, jiff::Timestamp::now().as_millisecond())?;
+        Ok(json!({"card":card_store::read(db,&id)?}))
+    })
+    .await?;
+    announce(&s, card).await;
+    Ok(out)
+}
+/// Correlation is exact when only one live request belongs to this turn. Acknowledgements stay pending.
+pub fn capture(s: &Server, result: &FollowupResult) -> bool {
+    let Some(reply) = result.client_message_id.as_deref() else {
+        return false;
+    };
+    let Ok(db) = crate::storage::open_known(&s.home, Some(s.db_id)) else {
+        return false;
+    };
+    let Ok(Some(current)) = store::get(&db, &result.card_id, reply) else {
+        return false;
+    };
+    // A tool has already provided an explicit result. The final chat line must not overwrite it.
+    if current["state"] == "result"
+        || current["state"] == "closed"
+        || (current["state"] == "blocked" && current["revision"].as_i64().unwrap_or(0) > 0)
+    {
+        return true;
+    }
+    let mut text = s.vault.scrubber.scrub(&result.text, None);
+    if result.overflow {
+        text.push_str("\n\nThis automatic excerpt was shortened. The manager can return the full result with report_reply.");
+    }
+    let active: i64 = db
+        .query_row(
+            "SELECT count(*) FROM assistant_card_replies WHERE session_id=? AND state IN ('pending','blocked')",
+            [&result.session_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(2);
+    let (body, outcome) = if result.stopped {
+        ("The manager's turn stopped before a result was returned.".to_owned(), "blocked")
+    } else if active > 1 {
+        (
+            "The manager replied while several requests were pending. Waiting for a result linked to this request.".to_owned(),
+            "progress",
+        )
+    } else if text.trim().is_empty() {
+        ("The manager has not returned a result to this card yet.".to_owned(), "progress")
+    } else {
+        (
+            text.clone(),
+            if active == 1 && result.new_cards.is_empty() && !acknowledgement(&text) {
+                "result"
+            } else {
+                "progress"
+            },
+        )
+    };
+    if store::answer(
+        &db,
+        &result.card_id,
+        reply,
+        &body,
+        outcome,
+        None,
+        jiff::Timestamp::now().as_millisecond(),
+    )
+    .is_ok()
+    {
+        let (s, id) = (s.clone(), result.card_id.clone());
+        tokio::spawn(async move {
+            announce(&s, &id).await;
+        });
+    }
+    true
+}
+fn acknowledgement(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    lower.len() < 40
+        || [
+            "i'll ",
+            "i will ",
+            "will look",
+            "will check",
+            "để em",
+            "em sẽ",
+            "đang kiểm",
+            "sẽ kiểm",
+            "sẽ làm",
+        ]
+        .iter()
+        .any(|s| lower.starts_with(s))
+}

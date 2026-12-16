@@ -11,11 +11,11 @@ export function AssistantWaitingChip() {
   useOpenCards();
   const counts = useAssistantWaitingParts();
   const filter = useAssistantCardsStore(s => s.filter);
-  const total = counts.decisions + counts.reports;
+  const total = counts.decisions + counts.reports + (counts.replies ?? 0);
   if (!total) return null;
   return <button className={TEXT_CONTROL_HEIGHT + " inline-flex shrink-0 items-center whitespace-nowrap gap-1.5 rounded-full bg-accent-wash px-2.5 text-[11.5px] text-text max-md:px-[5px]"}
     onClick={() => openWaitingWindow({ project: filter })} data-waiting-dock="" data-waiting-chip="" data-waiting-count={total}
-    aria-label={`${WAITING_LABEL}: ${waitingCountLabel(counts.decisions, counts.reports)}`}>
+    aria-label={`${WAITING_LABEL}: ${waitingCountLabel(counts.decisions, counts.reports, counts.replies)}`}>
     <BellRing className="size-3.5 shrink-0" /><span className="max-md:hidden">Waiting</span><span className="max-md:hidden"><WaitingCounts {...counts} compact /></span><span className="md:hidden"><WaitingCounts {...counts} totalBadge /></span>
   </button>;
 }

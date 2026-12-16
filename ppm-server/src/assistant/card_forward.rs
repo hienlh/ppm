@@ -48,6 +48,8 @@ pub trait ForwardEnv: Send + Sync {
     fn discard_images(&self, paths: &[PathBuf]);
     /// Starts following the turn that will answer words sent under `client_message_id` (TS `expectFollowup`); none when
     /// nothing follows replies in this process.
+    fn record_request(&self, _input: &Expect) -> Result<(), String> { Ok(()) }
+    fn request_delivered(&self, _id: &str, _delivered: bool) {}
     fn expect_followup(&self, _input: Expect) -> Option<FollowupHandle> {
         None
     }
@@ -132,9 +134,12 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
     // Chosen here, before the send, so the turn it opens can be followed even when the provider names it first.
     let client_message_id = format!("card-{}", uuid::Uuid::new_v4());
     // The words go along so the answer can be shown beside the start of what it answers.
-    let following = how.follow_up.as_ref().and_then(Origin::from_value).and_then(|origin| {
-        env.expect_followup(Expect { card_id: card_id.to_owned(), client_message_id: client_message_id.clone(), origin, session_id: target.session_id.clone(), reply: Some(text.to_owned()) })
-    });
+    let request = how.follow_up.as_ref().and_then(Origin::from_value).map(|origin|
+        Expect { card_id: card_id.to_owned(), client_message_id: client_message_id.clone(), origin, session_id: target.session_id.clone(), reply: Some(text.to_owned()) });
+    if let Some(input) = &request {
+        if let Err(error) = env.record_request(input) { discard(env, &written); return Forwarded::Failed(error); }
+    }
+    let following = request.and_then(|input| env.expect_followup(input));
     let delivered = env
         .deliver(DeliverWords {
             target_session_id: target.session_id.clone(),
@@ -149,13 +154,14 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
             card_context,
             task_refs: Vec::new(),
             supersede: how.supersede,
-            client_message_id,
+            client_message_id: client_message_id.clone(),
         })
         .await;
     let delivered = match delivered {
         Ok(d) => d,
         Err(error) => {
             // A send that failed delivered nothing: a reply left followed would wait 12 hours for a turn.
+            env.request_delivered(&client_message_id, false);
             if let Some(f) = &following {
                 f.abandon();
             }
@@ -163,6 +169,7 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
             return Forwarded::Failed(error);
         }
     };
+    env.request_delivered(&client_message_id, true);
     if let Some(f) = &following {
         f.attach(match delivered.delivered.as_str() {
             "inserted" => Some(Delivery::Inserted),
