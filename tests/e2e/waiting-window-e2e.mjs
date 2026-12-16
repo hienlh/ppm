@@ -348,7 +348,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await openRow(10);
   await detail.locator('[data-question-option="0"]').click();
   await waitFor("question toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “Week 1”"));
-  assert.match(await pg.locator("[data-waiting-toast]").innerText(), /sending in 5 s/);
+  assert.match(await pg.locator("[data-waiting-toast]").innerText(), /sending in [1-5] s/);
   assert.equal(await win.locator(`[data-waiting-item="${idOf(10)}"]`).count(), 0, "the answered question leaves the list at once");
   assert.equal(answers.length, 0, "nothing is sent during the undo window");
   await shot("question-answered-toast");
@@ -388,6 +388,58 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   for (const r of seen) assert.equal(r.ring, true, `focus ring on "${r.label}" (${name})`);
   assert.ok(seen.some((r) => r.label === "Open chat"), "Tab reaches Open chat");
   await shot("keyboard-focus");
+
+  // ---- every reply field: Enter sends, Shift+Enter is a new line, an empty Enter does nothing, Esc leaves the field and keeps the draft,
+  //      the keys work again afterwards, and a key hint shows beside the field on a desktop (never on a phone)
+  const toastText = async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => ""));
+  const replyRequests = []; pg.on("request", (r) => { if (r.url().includes("/reply") && r.method() === "POST") replyRequests.push(r.postDataJSON()); });
+  const FIELD_KINDS = [
+    { name: "decision", n: 2, open: async () => {}, field: "[data-decision-reply]", sent: async (before) => { await waitFor("decision reply held", async () => (await toastText()).includes("Reply sent")); } },
+    { name: "question", n: 5, open: async () => {}, field: "[data-decision-reply]", sent: async () => { await waitFor("question answer held", async () => (await toastText()).includes("Answered “hello world”")); } },
+    { name: "report reply", n: 8, open: async () => { await detail.getByRole("button", { name: /^Reply/ }).click(); }, field: "[data-decision-reply]", sent: async (before) => { await waitFor("report reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
+    { name: "rules ask for changes", n: 6, open: async () => { await detail.getByRole("button", { name: "Ask for changes", exact: true }).click(); }, field: "[data-card-reply-bar] textarea", sent: async (before) => { await waitFor("rules reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
+  ];
+  for (const f of FIELD_KINDS) {
+    await openRow(f.n);
+    await f.open();
+    const field = detail.locator(f.field);
+    await field.waitFor();
+    await field.click();
+    await field.fill(""); // an earlier step may have left a draft in the decision's field
+    const hint = detail.locator("[data-waiting-field-hint]");
+    assert.equal(await hint.count(), 1, `${f.name}: the hint is there`);
+    assert.equal(await hint.isVisible(), !phone, `${f.name}: the key hint shows on a desktop only`);
+    if (!phone) assert.equal(await hint.innerText(), "Enter send · Shift+Enter new line · Esc back");
+    const before = replyRequests.length, toastBefore = await toastText();
+    await pg.keyboard.press("Enter");
+    assert.equal(await field.inputValue(), "", `${f.name}: an empty Enter adds nothing`);
+    assert.equal(replyRequests.length, before, `${f.name}: an empty Enter sends nothing`);
+    await pg.keyboard.type("hello world");
+    await pg.keyboard.press("Shift+Enter");
+    assert.equal(await field.inputValue(), "hello world\n", `${f.name}: Shift+Enter is a new line`);
+    assert.equal(replyRequests.length, before, `${f.name}: Shift+Enter sends nothing`);
+    assert.equal(await toastText(), toastBefore, `${f.name}: nor holds anything`);
+    await pg.keyboard.press("Escape");
+    assert.equal(await pg.evaluate(() => document.activeElement?.hasAttribute("data-waiting-window")), true, `${f.name}: Esc gives the focus back to the inbox`);
+    assert.equal(await field.inputValue(), "hello world\n", `${f.name}: the draft is kept`);
+    assert.equal(await hint.isVisible(), false, `${f.name}: the hint goes with the focus`);
+    await pg.keyboard.press("r");
+    assert.equal(await pg.evaluate(() => document.activeElement?.tagName), "TEXTAREA", `${f.name}: R is back in the field`);
+    if (f.name === "decision") {
+      // the decision's draft lives in a store, so it survives moving away and back (the others reset with their card)
+      await pg.keyboard.press("Escape");
+      const position = await win.locator("[data-waiting-position]").innerText();
+      await pg.keyboard.press("ArrowDown");
+      assert.notEqual(await win.locator("[data-waiting-position]").innerText(), position, "the list keys work after Esc");
+      await pg.keyboard.press("ArrowUp");
+      assert.equal(await win.locator("[data-waiting-position]").innerText(), position);
+      await pg.keyboard.press("r");
+      assert.equal(await field.inputValue(), "hello world\n", "the draft is still there after moving away and back");
+    }
+    await pg.keyboard.press("Enter");
+    await f.sent(before);
+  }
+  await shot("reply-keys-done");
   // ---- empty
   sql("DELETE FROM assistant_cards");
   await pg.goto(base + "/waiting");

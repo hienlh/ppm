@@ -11,6 +11,7 @@ import type { AnswersById, NormalizedQuestion } from "../../../../shared/approva
 import type { CardVoiceTarget } from "@/hooks/use-card-voice-reply";
 import { DecisionReplyField } from "../cards/decision-set/decision-reply-field";
 import { WaitingChoiceTile } from "./waiting-choice-tile";
+import { FieldWithHint, enterToSend } from "./waiting-field-hint";
 import {
   EMPTY_ANSWERS, answeredCount, answersAtOnce, finalAnswer, isAnswered, nextUnanswered, pickOption, toAnswersById, typeAnswer,
 } from "./waiting-question-model";
@@ -75,6 +76,7 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
         </div>
       )}
       {q.allowsFreeText && !q.secret && (
+        <FieldWithHint>
         <DecisionReplyField
           key={active}
           voiceTarget={voiceTarget}
@@ -85,13 +87,14 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
           focused={false}
           onFocus={() => {}}
           inputRef={input}
-          onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); commitWords(typed); } }}
+          onKeyDown={enterToSend(() => commitWords(typed), typed.trim().length > 0)}
           placeholder={q.options.length ? "Or answer in your own words…" : "Type your answer…"}
           onChange={next => setState(typeAnswer(state, active, next.text))}
           onSend={() => commitWords(typed)}
           sendDisabled={!typed.trim()}
           attach={false}
         />
+        </FieldWithHint>
       )}
       {!atOnce && (
         <div className="flex items-center gap-2">

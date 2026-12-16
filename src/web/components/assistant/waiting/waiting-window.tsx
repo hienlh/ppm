@@ -125,6 +125,13 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   function onKeyDown(e: KeyboardEvent<HTMLElement>) {
     const detail = section.current?.querySelector<HTMLElement>("[data-waiting-detail]");
     const inField = !!(e.target as HTMLElement).closest("textarea, input, select, [contenteditable='true'], [role='textbox']");
+    // Esc leaves a reply field (the draft stays in it) and gives the keys back to the list: ↑↓ j k, 1–9, E, R.
+    if (e.key === "Escape" && inField) {
+      e.preventDefault();
+      (e.target as HTMLElement).blur();
+      section.current?.focus({ preventScroll: true });
+      return;
+    }
     const action = waitingShortcut({ key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, inField }, {
       hasCurrent: reading, isReport: !!current && isReportCard(current), choices: detail?.querySelectorAll("[data-question-option]").length ?? 0,
     });

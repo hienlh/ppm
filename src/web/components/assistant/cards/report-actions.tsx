@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Reply } from "@/lib/icons";
 import { Kbd } from "../waiting/waiting-kbd";
+import { FieldWithHint, enterToSend } from "../waiting/waiting-field-hint";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { applyAssistantCard } from "@/stores/assistant-cards-store";
 import { dismissAssistantCard, cardRefusal } from "@/lib/assistant-cards-api";
@@ -38,10 +39,12 @@ export function ReportActions({ card, onCard = applyAssistantCard }: { card: Ass
     if (outcome.card) onCard?.(outcome.card);
     if (outcome.status !== "sent") setError(outcome.message);
   }
+  // In the inbox Enter sends, Shift+Enter is a new line and Esc (the window's) leaves the field; elsewhere Enter stays a new line.
+  const field = <DecisionReplyField value={value} onChange={next => { setValue(next); setConfirmation(undefined); }} tone="decision" focused onFocus={() => {}} inputRef={input}
+    onKeyDown={windowCard ? enterToSend(() => void send(value, !!confirmation), value.text.trim().length > 0 || value.images.length > 0) : () => {}}
+    placeholder="Your words go to the manager chat as written…" disabled={busy} voiceTarget={cardVoiceTarget(card)} onSendNow={next => void send(next)} />;
   return <div className="w-full space-y-2" data-report-actions="">
-    {reply && <DecisionReplyField value={value} onChange={next => { setValue(next); setConfirmation(undefined); }} tone="decision" focused onFocus={() => {}} inputRef={input} onKeyDown={() => {}}
-      placeholder="Your words go to the manager chat as written…" disabled={busy} voiceTarget={cardVoiceTarget(card)} onSendNow={next => void send(next)} />}
-    {error && <p role="alert" className="text-xs text-error-ink">{error}</p>}
+    {reply && (windowCard ? <FieldWithHint>{field}</FieldWithHint> : field)}    {error && <p role="alert" className="text-xs text-error-ink">{error}</p>}
     {confirmation && <p role="alert" className="text-xs text-warning-ink">{confirmation}</p>}
     <div className="flex items-center gap-2 [&>button]:!w-auto">
       <CardButton act="read" variant="primary" disabled={busy} onClick={() => void read()}>

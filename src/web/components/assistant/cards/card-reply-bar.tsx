@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils";
 import { useProjectStore } from "@/stores/project-store";
 import { useCardVoiceReply } from "@/hooks/use-card-voice-reply";
 import { CardVoiceDraftArea, CardVoiceMicButton } from "./card-voice-reply-parts";
+import { FieldHintLine } from "../waiting/waiting-field-hint";
 
 export const REPLY_PLACEHOLDER = "Your words go to the manager chat word for word…";
 export const REPLYING_TO_CARD = "Replying to card";
@@ -87,7 +88,7 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
   const submit = () => (voice.draft ? voice.requestSend() : void send(false));
 
   return (
-    <div className="px-1 pt-0.5" data-card-reply-bar="">
+    <div className="group/field px-1 pt-0.5" data-card-reply-bar="">
       <div
         hidden={props.compact}
         className="mb-2 flex items-center gap-2 rounded-md border border-border border-l-2 border-l-primary bg-surface/60 py-1 pl-2 pr-0.5 text-xs"
@@ -128,12 +129,14 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
           rows={2}
           onChange={(e) => { setText(e.target.value); setQuestion(null); }}
           onKeyDown={(e) => {
-            // Escape ends the reply only, not a sheet the bar sits in.
-            if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
+            // In the inbox (`compact`) Escape leaves the field and keeps the draft: the window takes it.
+            // Elsewhere it ends the reply only, not a sheet the bar sits in.
+            if (e.key === "Escape") { if (props.compact) return; e.preventDefault(); e.stopPropagation(); close(); return; }
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); }
           }}
           placeholder={REPLY_PLACEHOLDER}
           aria-label="Your reply to the card"
+          data-decision-reply=""
           className="block max-h-40 min-h-11 w-full resize-none bg-transparent py-1.5 text-sm outline-none placeholder:text-text-subtle"
         />
         )}
@@ -146,6 +149,7 @@ export function CardReplyBar(props: { target?: CardReplyTarget; onClose?: () => 
           <ArrowUp className="size-4" />
         </button>
       </div>
+      {props.compact && <FieldHintLine />}
       {error && <p className="pt-1.5 text-xs text-error" role="alert">{error}</p>}
     </div>
   );

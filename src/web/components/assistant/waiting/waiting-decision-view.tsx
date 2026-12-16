@@ -22,6 +22,7 @@ import { useCardWindow } from "../cards/card-window-context";
 import { DecisionReplyField, type ReplyValue } from "../cards/decision-set/decision-reply-field";
 import { SET_BUTTON, toneButtons } from "../cards/decision-set/decision-set-buttons";
 import { WaitingChoiceTile } from "./waiting-choice-tile";
+import { FieldWithHint, enterToSend } from "./waiting-field-hint";
 
 const EMPTY_REPLY: ReplyValue = { text: "", images: [] };
 
@@ -83,6 +84,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
               ))}
             </div>
           )}
+          <FieldWithHint>
           <DecisionReplyField
             // A recording made on one card never carries over to the next.
             key={card.id}
@@ -94,12 +96,13 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
             focused={false}
             onFocus={() => {}}
             inputRef={replyRef}
-            onKeyDown={() => { /* Enter edits; sending is the arrow beside it. */ }}
+            onKeyDown={enterToSend(() => { if (readyReply) onSendReply(readyReply); }, !!readyReply)}
             placeholder={tiles.length ? "Or answer in your own words…" : "Your answer, to the manager chat word for word…"}
             onChange={next => onReplyChange(asAnswer(next))}
             onSend={() => { if (readyReply) onSendReply(readyReply); }}
             sendDisabled={!readyReply}
           />
+          </FieldWithHint>
           <p className="text-[11px] text-text-secondary">Your own words go to the manager chat as written.</p>
           {tiles.length === 0 && (
             <p className="text-xs text-text-secondary">

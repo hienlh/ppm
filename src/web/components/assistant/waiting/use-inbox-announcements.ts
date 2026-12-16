@@ -31,7 +31,7 @@ export function departureText(card: AssistantCard): { text: string; canUndo: boo
 export function useInboxAnnouncements({ viewed, show, onRestore }: {
   /** Ids of the requests opened in this window. */
   viewed: React.MutableRefObject<Set<string>>;
-  show: (text: string, undo?: () => void) => void;
+  show: (text: string, undo?: () => void, until?: number) => void;
   /** A request came back (Undo): select it again. */
   onRestore: (card: AssistantCard) => void;
 }) {
@@ -56,11 +56,11 @@ export function useInboxAnnouncements({ viewed, show, onRestore }: {
     if (!held || held.nonce === heldSeen.current) return;
     heldSeen.current = held.nonce;
     said.current.add(held.card.id);
-    show(`${held.text} · sending in ${UNDO_WINDOW_MS / 1000} s`, () => {
+    show(held.text, () => {
       const back = undoHeldAnswer(held.card.id);
       said.current.delete(held.card.id);
       if (back) onRestore(back); else show("Already sent");
-    });
+    }, Date.now() + UNDO_WINDOW_MS);
   }, [held, show, onRestore]);
 
   useEffect(() => {
