@@ -131,6 +131,46 @@ describe("<UsageLimitBanner>", () => {
     expect(picks).toEqual(["acc2"]);
   });
 
+  it("wraps the buttons under the text when the banner is narrow, × staying top right (ppm/185)", async () => {
+    spy?.mockRestore();
+    spy = spyOn(api, "get").mockImplementation((async (path: string) => {
+      if (path === "/api/codex-accounts") {
+        return { accounts: [{ id: "acc1", label: "Main", type: "chatgpt" }, { id: "acc2", label: "Thawng Hoof 2 (Nxsys)", type: "chatgpt" }] };
+      }
+      if (path === "/api/codex-accounts/usage") return { acc1: { fiveHour: 0.2, sevenDay: 0.99 }, acc2: { fiveHour: 0.05, sevenDay: 0.1 } };
+      return [];
+    }) as never);
+    const banner = () => <UsageLimitBanner
+      usageInfo={{ ...usage, sevenDay: 0.99 }} providerId="codex" model={null} pickedAccountId={null}
+      onViewUsage={() => {}} onSwitchAccount={async () => null}
+    />;
+    view = await mount(banner());
+    await new Promise((r) => setTimeout(r, 0));
+    await view.rerender?.(banner());
+    const root = document.querySelector("[data-usage-banner]")!;
+    // The row does not center children vertically across a wrapped second line.
+    expect(root.className).toContain("items-start");
+    // Text and buttons sit in one wrapping box; the text keeps a basis of its own instead of being squeezed.
+    const body = root.querySelector("[data-usage-banner-body]")!;
+    expect(body.parentElement).toBe(root as HTMLElement);
+    expect(body.className.split(" ")).toEqual(expect.arrayContaining(["flex-wrap", "min-w-0", "flex-1"]));
+    const text = body.querySelector("p")!;
+    expect(text.className.split(" ")).toEqual(expect.arrayContaining(["flex-1", "basis-[18rem]", "min-w-0"]));
+    expect(text.textContent).toContain("You've used 99% of your weekly limit");
+    const actions = body.querySelector("[data-usage-banner-actions]")!;
+    expect(actions.className.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "max-w-full"]));
+    // A long account name shrinks with an ellipsis rather than pushing.
+    const sw = [...actions.querySelectorAll("button")].find((b) => b.textContent?.includes("Switch to Thawng Hoof 2 (Nxsys)"))!;
+    expect(sw.className.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "shrink"]));
+    expect(sw.className.split(" ")).not.toContain("shrink-0");
+    const label = [...sw.querySelectorAll("span")].find((s) => s.textContent?.startsWith("Switch to"))!;
+    expect(label.className.split(" ")).toEqual(expect.arrayContaining(["truncate", "min-w-0"]));
+    // × is outside the wrapping box, the last thing in the row, so it never drops to the buttons' line.
+    const close = root.querySelector("button[aria-label='Hide until this limit resets']")!;
+    expect(body.contains(close)).toBe(false);
+    expect(root.lastElementChild?.contains(close)).toBe(true);
+  });
+
   it("offers no switch when the chat cannot change account", async () => {
     view = await mount(<UsageLimitBanner usageInfo={usage} providerId="claude" model={null} pickedAccountId={null} onViewUsage={() => {}} />);
     expect([...document.querySelectorAll("button")].some((b) => b.textContent?.includes("Switch"))).toBe(false);
