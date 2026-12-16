@@ -233,6 +233,8 @@ mod dash_named_files {
     fn run_git(repo: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            // A global signing or hook config on the machine running the suite must not decide this test.
+            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
             .args(args)
             .current_dir(repo)
             .output()
