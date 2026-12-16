@@ -2,9 +2,11 @@
  * Shared git execution + argument validation.
  *
  * Every git argument that originates in a webview passes through one of the
- * assert* guards here before it reaches `spawn`. The guards reject leading
- * dashes (option injection), control characters, and paths that escape the
- * project root.
+ * assert* guards here before it reaches `spawn`. The guards for refs, hashes,
+ * remotes and worktree paths reject leading dashes (option injection); the
+ * file-path guard does not, because `-.png` is a legal file name and every git
+ * call puts a file path after `--`. All of them reject control characters, and
+ * the file-path guard also rejects paths that escape the project root.
  */
 import * as nodePath from "node:path";
 import type { SpawnResult } from "@ppm/vscode-compat/src/process.ts";
