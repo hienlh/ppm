@@ -98,7 +98,10 @@ export function ToolRow({ toolName, summary, request, output, streaming, status,
         <span className="min-w-0 flex-1 truncate text-text-secondary">
           {label ? (
             <>{label.server} MCP · <span className="font-medium text-text-primary">{label.tool}</span></>
-          ) : summary}
+          ) : (
+            // A built-in tool's line keeps its name quiet and its argument bright, like the MCP line above.
+            <span className="[&>span]:font-medium [&>span]:text-text-primary">{summary}</span>
+          )}
         </span>
         {exitCode != null && exitCode !== 0 && (
           <span className="shrink-0 font-mono text-[10px] text-error">exit {exitCode}</span>
