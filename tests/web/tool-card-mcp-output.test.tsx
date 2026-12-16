@@ -18,11 +18,23 @@ const BLOCKS = [{ type: "text", text: "MsgID,UserID\n1,U1" }, { type: "text", te
 const MCP_OUTPUT = JSON.stringify(BLOCKS);
 
 const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
+const { useSettingsStore } = await import("../../src/web/stores/settings-store");
 
+// Stores are process-wide under `bun test tests/web`: pin what this file's cards read (the row look, normal view mode),
+// whatever a file that ran before it left, and put back what it found.
+const realCompactRows = useSettingsStore.getState().compactToolRows;
+const realViewMode = useChatViewMode.getState().mode;
 let view: Mounted | null = null;
-// Verbose mode opens every block; a file that ran before this one must not decide that for us.
-beforeEach(() => useChatViewMode.setState({ mode: "normal" }));
-afterEach(async () => { await view?.unmount(); view = null; });
+beforeEach(() => {
+  useSettingsStore.setState({ compactToolRows: true });
+  useChatViewMode.setState({ mode: "normal" });
+});
+afterEach(async () => {
+  await view?.unmount();
+  view = null;
+  useSettingsStore.setState({ compactToolRows: realCompactRows });
+  useChatViewMode.setState({ mode: realViewMode });
+});
 
 /** The card in the message boundary, opened the way a person opens it. */
 async function openCard(output: unknown) {

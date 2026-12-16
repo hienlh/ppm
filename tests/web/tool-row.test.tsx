@@ -12,6 +12,9 @@ afterAll(() => uninstallDom());
 const lib = await import("../../src/web/lib/tool-row");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
 const { useSettingsStore } = await import("../../src/web/stores/settings-store");
+// The store is process-wide under `bun test tests/web`: put back the compact-rows setting the tests below turn off.
+const realCompactRows = useSettingsStore.getState().compactToolRows;
+afterEach(() => useSettingsStore.setState({ compactToolRows: realCompactRows }));
 const { useTabStore } = await import("../../src/web/stores/tab-store");
 
 describe("tool-row helpers", () => {

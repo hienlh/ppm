@@ -13,6 +13,8 @@ const lib = await import("../../src/web/lib/tool-row");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
 const { useSettingsStore } = await import("../../src/web/stores/settings-store");
 const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
+const realCompactRows = useSettingsStore.getState().compactToolRows;
+const realViewMode = useChatViewMode.getState().mode;
 
 const tool = { type: "tool_use", tool: "mcp__slack__conversations_replies", toolUseId: "t1", input: { channel_id: "C1" } } as never;
 const result = (output: string) => ({ type: "tool_result", toolUseId: "t1", output }) as never;
@@ -40,9 +42,14 @@ describe("a tool row's output size", () => {
     useSettingsStore.setState({ compactToolRows: true });
     useChatViewMode.setState({ mode: "normal" });
   });
-  afterEach(async () => { await view?.unmount(); view = null; });
+  afterEach(async () => {
+    await view?.unmount();
+    view = null;
+    useSettingsStore.setState({ compactToolRows: realCompactRows });
+    useChatViewMode.setState({ mode: realViewMode });
+  });
 
-  const pre = () => document.querySelector("[data-tool-output] pre") as HTMLElement;
+  const pre =() => document.querySelector("[data-tool-output] pre") as HTMLElement;
   const button = (label: RegExp) => [...document.querySelectorAll("[data-tool-output] button")].find((b) => label.test(b.textContent ?? "")) ?? null;
 
   it("shows blocks as text, not as JSON with literal \\n", async () => {
