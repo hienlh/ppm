@@ -347,6 +347,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(target_os = "linux")]
     async fn linux_console_host_routes_match_ts_76b70b9d1_shape_and_guards() {
         let tmp = tempfile::tempdir().unwrap();
         let server = crate::test_server(tmp.path());
