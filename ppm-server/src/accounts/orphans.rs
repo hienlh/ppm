@@ -83,11 +83,11 @@ fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
 pub(crate) fn forget_account(db: &Connection, provider: &str, id: &str) -> rusqlite::Result<Forgotten> {
     let mut gone = Forgotten::default();
     gone.add(Kind::Bindings, db.execute("DELETE FROM managed_session_accounts WHERE provider=?1 AND account=?2", params![provider, id])?);
-    if provider == "claude" {
+    if provider == "claude" { // provider-lint: allow(the account store's own provider key, passed by each account's delete route; not a session's provider)
         gone.add(Kind::Usage, db.execute("DELETE FROM managed_usage WHERE account_id=?1", [id])?);
         gone.add(Kind::Parked, db.execute("DELETE FROM settings WHERE key=?1", [format!("claude_limit_until/{id}")])?);
     }
-    if (provider == "claude" || provider == "codex") && has_table(db, "claude_limit_snapshots")? {
+    if (provider == "claude" || provider == "codex") && has_table(db, "claude_limit_snapshots")? { // provider-lint: allow(the account store's own provider key, passed by each account's delete route; not a session's provider)
         gone.add(Kind::Snapshots, db.execute("DELETE FROM claude_limit_snapshots WHERE provider=?1 AND account_id=?2", params![provider, id])?);
     }
     Ok(gone)
