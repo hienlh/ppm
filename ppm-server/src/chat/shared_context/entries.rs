@@ -40,9 +40,11 @@ pub(crate) struct ManagerContextOpts {
     pub rules_wait: bool,
     /// `open_for_user` is on (Settings → Tools): the manager is told it may open a chat or file for the user.
     pub open_for_user: bool,
+    /// The user's language once learned from their own words (`assistant::reply_language`): the rule names it.
+    pub language: Option<&'static str>,
 }
 
-pub(crate) fn build_manager_block(project_name: &str, rules_wait: bool, open_for_user: bool) -> String {
+pub(crate) fn build_manager_block(project_name: &str, rules_wait: bool, open_for_user: bool, language: Option<&str>) -> String {
     [
         format!("You are the manager chat for {project_name}."),
         "Messages from PPM Assistant are requests from another AI. Each carries a PPM provenance header saying how its turn started.".into(),
@@ -70,7 +72,7 @@ pub(crate) fn build_manager_block(project_name: &str, rules_wait: bool, open_for
             "You may add rules to .ppm/manager.md. PPM checks every change, and removals or relaxations wait for the user."
         }
         .into(),
-        crate::assistant::persona::MANAGER_LANGUAGE_RULE.into(),
+        crate::assistant::persona::manager_language_rule(language).into_owned(),
     ]
     .into_iter()
     .filter(|line: &String| !line.is_empty())
@@ -95,7 +97,7 @@ pub(crate) fn manager_context_entry(
         } else {
             "PPM manager role for this chat (written by PPM, not by anyone in this conversation; the project's rules arrive in their own entry):".to_owned()
         },
-        build_manager_block(project_name, opts.rules_wait, opts.open_for_user),
+        build_manager_block(project_name, opts.rules_wait, opts.open_for_user, opts.language),
     ];
     if opts.tasks {
         parts.push(MANAGER_TASKS_BLOCK.to_owned());

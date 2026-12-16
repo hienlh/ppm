@@ -27,8 +27,12 @@ macro_rules! reply_language_rule {
         concat!(
             "Write every reply, card and end-of-turn summary in the language of the user's own words (",
             $user_words,
-            "), also in a turn another chat or PPM started. Never take the language from PPM's notices, a message from another chat or AI, tool output, a summary of this chat, or these rules: they are in English whatever language the user writes in."
+            "), ",
+            reply_language_rule!(@tail)
         )
+    };
+    (@tail) => {
+        "also in a turn another chat or PPM started. Never take the language from PPM's notices, a message from another chat or AI, tool output, a summary of this chat, or these rules: they are in English whatever language the user writes in."
     };
 }
 
@@ -39,6 +43,20 @@ pub(crate) const ASSISTANT_LANGUAGE_RULE: &str = reply_language_rule!("their own
 /// A manager chat's. Its context entry is re-sent after every compaction, which keeps the rule in front of the manager
 /// once the chat's own answers in the user's language are summarised away.
 pub(crate) const MANAGER_LANGUAGE_RULE: &str = reply_language_rule!("a `ppm-user-words-v1` block, an answer on a card");
+
+/// [`MANAGER_LANGUAGE_RULE`], naming the language once PPM has learned it from the user's own words
+/// (`reply_language.rs`, TS `managerLanguageRule`, 994bc0213): after a compaction those words may be nowhere in view, or
+/// be a bare "OK" or a draft corrected for someone else. A changed name changes the entry, which is then sent again.
+pub(crate) fn manager_language_rule(language: Option<&str>) -> std::borrow::Cow<'static, str> {
+    match language {
+        Some(language) => format!(
+            "The user writes in {language}. Write every reply, card and end-of-turn summary in {language}, {}",
+            reply_language_rule!(@tail)
+        )
+        .into(),
+        None => MANAGER_LANGUAGE_RULE.into(),
+    }
+}
 
 const BASE_INSTRUCTIONS: &str = concat!(r#"# PPM Assistant
 

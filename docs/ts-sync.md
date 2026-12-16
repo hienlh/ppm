@@ -154,6 +154,15 @@ A sync must keep these; a three-way merge of `ts-web` can bring the TS value bac
 - ppm/125 (`accounts/oauth.rs`): TS `postRefreshGrant` retries a 429/5xx/network failure with backoff; ppm-rs does not port that, so the force-refresh path taken when a chat gets a 401 fails at the first 429 (the 5-minute usage sweep tries again, and a 429 marks nothing).
 - ppm/125 (`accounts/oauth.rs` `is_rejection`): `invalid_request` is matched as a substring, as TS does, so it also matches `invalid_request_error`.
 
+## Wave 3, group B (994bc0213, ppm/260)
+
+Ported on `feat/p89-w3b` (from `main` `ac3a32d5`, apart from group A's branch; when both land, group A's table row for B becomes this): the manager answers in the user's language. `assistant/reply_language.rs` is TS `user-reply-language-detect.ts` + `user-reply-language.ts` (learned from the user's own words to a manager chat or the Assistant, never from an OK or a choice press, PPM's markers and notes, or a possible draft; a known language moves only after two messages in a row; kept in `<ppm dir>/user-reply-language.json`). `persona::manager_language_rule` names the language in the manager's rules entry, and `shared_context::prepare_for_turn` adds the one-line reminder to every message another chat, a schedule, PPM or the provider sends into a manager chat. Differences:
+
+- The reminder is the last entry of the block, after the spec block ppm-rs adds there (TS's list has no spec block).
+- The from-session `kind` and the user-words `ok`/`choice` are read from the block's JSON line after `chat::rollout::decode_message_blocks` found the block by its sentinels; TS `decodeUserWords` also rejects a block whose JSON does not validate, which only PPM's own encoder writes.
+- The learned language is held per PPM folder in one process-wide map (TS: one object per process, which is one folder).
+- The origin is the trace origin, except a session schedule's prompt, which is `schedule` as the lifecycle names it.
+
 ## Known gaps shared with TS
 
 Found by the 1b security review (084e8298). Each fails closed or needs a caller that does not exist yet; fix them in TS first, then port.

@@ -83,6 +83,7 @@ async fn goes_to_a_chat_another_chat_opened_never_to_one_nobody_delegated_to_a_m
                     from_telegram: false,
                     wake_context: None,
                     ui_summary: None,
+                    origin: "ws",
                 },
             )
             .await;
