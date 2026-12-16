@@ -3327,6 +3327,24 @@ pub(crate) fn set_test_idless_turn_after_done(folder: &std::path::Path, start: &
     TEST_IDLESS_TURN_AFTER_DONE.lock().unwrap().push((folder.to_path_buf(), start));
 }
 
+/// Holds a Codex turn's end right after its `done` and `idle` went out, so a test can act in the gap between a chat showing
+/// idle and the actor finishing the turn's bookkeeping (`warm`). `reached` says the actor stands there; `release` lets it go.
+/// It waits on the runtime's timer, never a blocked thread: a blocked worker may be the one driving the timers.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestHoldAfterIdle {
+    pub(crate) reached: std::sync::atomic::AtomicBool,
+    pub(crate) release: std::sync::atomic::AtomicBool,
+}
+#[cfg(test)]
+static TEST_HOLD_AFTER_IDLE: Mutex<Vec<(PathBuf, Arc<TestHoldAfterIdle>)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) fn hold_test_after_idle(folder: &std::path::Path) -> Arc<TestHoldAfterIdle> {
+    let hold = Arc::new(TestHoldAfterIdle::default());
+    TEST_HOLD_AFTER_IDLE.lock().unwrap().push((folder.to_path_buf(), hold.clone()));
+    hold
+}
+
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
 #[derive(Clone)]
 pub(crate) struct DeliveryChat(Handle);
@@ -5833,6 +5851,23 @@ impl Turn {
             done["lastMessageUuid"] = json!(uuid);
         }
         self.claude_done(done);
+    }
+    /// Test only: stands still where `hold_test_after_idle` asked, up to 10 s.
+    #[cfg(test)]
+    async fn test_hold_after_idle(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let hold = {
+            let mut held = TEST_HOLD_AFTER_IDLE.lock().unwrap();
+            held.iter().position(|(f, _)| *f == self.cwd).map(|i| held.remove(i).1)
+        };
+        let Some(hold) = hold else { return };
+        hold.reached.store(true, SeqCst);
+        for _ in 0..5000 {
+            if hold.release.load(SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
     }
     /// A turn's `done`, then `phase_changed` idle for the tabs already open (TS sets the phase idle after every
     /// provider's `done`). Every provider ends its turns here, not only Claude.
@@ -9108,6 +9143,8 @@ impl Turn {
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             if stopped {self.stopped_idle();} else {self.claude_done(done);}
+                            #[cfg(test)]
+                            self.test_hold_after_idle().await;
                             self.preview.lock().unwrap().warm = true;
                             // `continueInNewMode`: the old policy is gone with the turn that kept it, whichever way it
                             // ended, and the next turn's app-server resumes the thread in the stored mode. A turn stopped
