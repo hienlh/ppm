@@ -65,6 +65,14 @@ const GIT = new Map(Object.entries({
   status: "Check git status", diff: "Read the diff", show: "Read a commit", log: "Read the commit history",
   grep: "Search files", add: "Stage files", commit: "Commit changes", push: "Push commits", fetch: "Fetch from git", pull: "Pull from git",
 }));
+/** The flags with which these still do what their title says; `--dry-run`, `--delete`, `--prune` and the rest do not. */
+const GIT_FLAGS = new Map<string, RegExp>([
+  ["push", /^(?:-[ufqv]+|--(?:set-upstream|force|force-with-lease|force-if-includes|tags|follow-tags|no-verify|quiet|verbose|progress)|--force-with-lease=.*)$/],
+  ["commit", /^(?:-[amqsnFCSv]+|--(?:all|message|amend|no-edit|no-verify|quiet|signoff|allow-empty|file|author|date|fixup|no-gpg-sign)|--(?:message|author|date|file|fixup)=.*)$/],
+  ["add", /^(?:-[AufvN]+|--(?:all|update|force|verbose|intent-to-add)?)$/],
+  ["fetch", /^(?:-[qvtf]+|--(?:all|tags|no-tags|quiet|verbose|force|depth|unshallow)|--depth=.*)$/],
+  ["pull", /^(?:-[qvr]+|--(?:rebase|no-rebase|ff-only|no-ff|autostash|no-edit|quiet|verbose|tags)|--rebase=.*)$/],
+]);
 const SIMPLE = new Map(Object.entries({
   find: "Find files", fd: "Find files", tree: "List files", cp: "Copy files", mv: "Move files", rm: "Delete files", rmdir: "Delete folders", unlink: "Delete files", mkdir: "Create folders", wc: "Count lines",
   vitest: "Run tests", jest: "Run tests", pytest: "Run tests",
@@ -72,6 +80,8 @@ const SIMPLE = new Map(Object.entries({
   "remove-item": "Delete files", "set-content": "Write files", "add-content": "Write files", "out-file": "Write files",
 }));
 const TEST_RUN = /^(?:(?:npm|pnpm|yarn|bun)(?: run)? test|(?:npx|bunx) (?:vitest|jest)|(?:cargo|go) test|uv run pytest|python3? -m pytest)(?: |$)/;
+/** With these a program only tells about itself, or a test runner about its tests. */
+const ONLY_TELLS = /^--(?:help|version|no-run|list|collect-only|listTests)$/;
 /** Titles that only read: with the output sent to a file, the step is a write instead. */
 const READS = /^(?:Read|List|Search|Find|Count|Check) /;
 /** Titles that must be among the ones named, most telling first, when a command has more than two. */
@@ -262,6 +272,15 @@ function sedOf(args: string[]): { edits: boolean; reads: boolean; files: string[
   return { edits: args.some((a) => WRITES.get("sed")!.test(a)), reads: known && scripts.every((s) => s.split(/[;\n]/).every((c) => SED_READS.test(c))), files: operands };
 }
 
+/** Whether `curl` or `wget` saves what it gets; `out` and `named` are its flags for a given file and for the URL's own name. */
+function savesFile(args: string[], out: RegExp, named: RegExp | null): boolean {
+  return args.some((a, i) => {
+    const given = out.exec(a);
+    const file = given && (given[1] || args[i + 1] || "-");
+    return file ? file !== "-" && !NO_FILE.test(file) : !!named?.test(a);
+  });
+}
+
 /** What the step's program does; nothing when that is not worth naming. */
 function titlesOfProgram(step: Step, depth: number): string[] {
   const words = unwrap(step.words.map(dequote));
@@ -272,7 +291,12 @@ function titlesOfProgram(step: Step, depth: number): string[] {
   if (SILENT.has(program)) return [];
   if (program === "source" || program === ".") return /(?:^|\/)activate$/.test(args[0] ?? "") ? [] : [`Run ${basename(args[0] ?? "a script")}`];
   if (!/^\w[\w.+-]*$/.test(program) || /^(?:case|eval|trap)$/.test(program)) return unsure();
+  const tells = args.some((a) => ONLY_TELLS.test(a));
+  // After `--` a word with a dash is a file or a pattern; the programs read by their operands below would take it for a flag.
+  const byOperands = FILTERS.has(program) || SIMPLE.has(program) || /^(?:tee|sponge|ls|bat|ag)$/.test(program);
+  if (byOperands && args.includes("--") && args.slice(args.indexOf("--") + 1).some((a) => a.startsWith("-"))) return unsure();
   if (program === "tee" || program === "sponge") {
+    if (args.includes("-")) return unsure();
     const files = operands.filter((a) => !NO_FILE.test(a));
     return files.length > 0 ? [onFile("Write", files)] : [];
   }
@@ -282,14 +306,20 @@ function titlesOfProgram(step: Step, depth: number): string[] {
   if (sed ? !sed.reads : args.some((a) => WRITES.get(program)?.test(a)) || (program === "uniq" && args.filter((a) => a === "-" || !/^(?:-|\d+$)/.test(a)).length > 1)) return unsure();
   // `| grep` only filters; `| xargs grep` searches.
   if (step.piped && words.length === step.words.length && FILTERS.has(program)) return [];
-  if (TEST_RUN.test([program, ...args].join(" "))) return ["Run tests"];
+  if (byOperands && tells) return [`Run ${program}`];
+  if (!tells && TEST_RUN.test([program, ...args].join(" "))) return ["Run tests"];
 
   if (program === "git") {
     let i = 0;
     while (args[i]?.startsWith("-")) i += /^(?:-[Cc]|--git-dir|--work-tree|--namespace)$/.test(args[i]!) ? 2 : 1;
     const sub = args[i];
     if (!sub || !PLAIN_WORD.test(sub)) return ["Run git"];
-    return [GIT.get(sub) ?? `Run git ${sub}`];
+    const rest = args.slice(i + 1);
+    const known = GIT_FLAGS.get(sub);
+    const plain = !rest.includes("--help") && (!known || rest.every((a) => !a.startsWith("-") || known.test(a)));
+    // `git push origin :old` deletes too.
+    if (sub === "push" && (!plain || rest.some((a) => /^\+?:/.test(a)))) return unsure();
+    return [(plain && GIT.get(sub)) || `Run git ${sub}`];
   }
   if (/^(?:grep|egrep|fgrep|rg|ag)$/.test(program)) {
     const pattern = operands[0] ?? "";
@@ -301,10 +331,10 @@ function titlesOfProgram(step: Step, depth: number): string[] {
   }
   if (program === "ls") return [operands.length === 0 ? "List files" : onFile("List", operands)];
   if (program === "find" && args.includes("-delete")) return ["Delete files"];
-  if (program === "wget") return ["Download files"];
-  if (program === "curl") {
-    const at = args.findIndex((a) => /^(?:-[a-zA-Z]*[oO]|--output|--remote-name)/.test(a));
-    if (at >= 0 && !NO_FILE.test(args[at + 1] ?? "")) return ["Download files"];
+  if (program === "curl" && savesFile(args, /^(?:-[fsSLkgiv#]*o|--output=?)(.*)$/, /^(?:-[fsSLkgiv#]*O[a-zA-Z]*|--remote-name(?:-all)?)$/)) return ["Download files"];
+  if (program === "wget" && !tells && !args.includes("--spider")) {
+    const out = /^(?:-[qcnv]*O|--output-document=?)(.*)$/;
+    if (!args.some((a) => out.test(a)) || savesFile(args, out, null)) return ["Download files"];
   }
   const simple = SIMPLE.get(program.toLowerCase());
   if (simple) return [simple];
