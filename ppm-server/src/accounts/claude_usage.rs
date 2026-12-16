@@ -307,7 +307,8 @@ async fn sample_with_min_age(s: Server, id: String, min_age_ms: i64) -> Result<V
     }
     let token = t["accessToken"].as_str().unwrap_or_default();
     if !token.starts_with("sk-ant-oat") {
-        record_skip(&id, "no_oauth_access", "Usage refresh skipped: no OAuth access token");
+        // API-key accounts have no OAuth usage endpoint; keep their neutral card state.
+        read_errors().remove(&id);
         return Ok(json!({}));
     }
     #[cfg(test)]
@@ -317,7 +318,11 @@ async fn sample_with_min_age(s: Server, id: String, min_age_ms: i64) -> Result<V
     let mut read = fetch_account_at(&base, token, &id).await;
     if read.as_ref().is_err_and(|e| e.0 == StatusCode::UNAUTHORIZED) {
         // Retry exactly once after refreshing; never recurse through the per-account lock.
-        if oauth::refresh(s.clone(), id.clone(), true).await.is_err() {
+        if let Err(error) = oauth::refresh_if_current(s.clone(), id.clone(), true, Some(token)).await {
+            if error.1 == "Account unavailable" {
+                record_skip(&id, "account_unavailable", "Usage refresh skipped: account unavailable");
+                return Ok(json!({}));
+            }
             record_skip(&id, "refresh_failed", "Usage token refresh failed; sign in again");
             return Err(api::Failure(StatusCode::UNAUTHORIZED, "Usage token refresh failed; sign in again".into()));
         }
