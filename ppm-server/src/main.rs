@@ -2089,3 +2089,92 @@ mod router_fallback_tests {
         assert!(!penv.contains_key("PPM_ASSISTANT_DB"));
     }
 }
+
+/// The card-file viewer reads a registered copy by its id and nothing else: `GET /api/card-files/{id}` is the only way
+/// in, it answers GET only, behind the login, for an id PPM registered; the file doors (`/api/fs/*`) keep refusing the
+/// PPM folder, the copies under it included, on a default `.ppm-rs` home and on a custom one.
+#[cfg(test)]
+mod card_file_view_tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, HeaderMap, Method, Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210";
+
+    fn register(home: &std::path::Path, id: &str, name: &str, mime: &str, bytes: &[u8]) {
+        let dir = home.join("card-files");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.bin")), bytes).unwrap();
+        let record = serde_json::json!({
+            "id": id, "name": name, "size": bytes.len(), "kind": "other", "mime": mime, "sha256": "0".repeat(64),
+            "projectPath": "/work", "createdAt": "2026-01-01T00:00:00.000Z",
+        });
+        std::fs::write(dir.join(format!("{id}.json")), record.to_string()).unwrap();
+    }
+
+    async fn call(app: &Router, method: Method, uri: &str, authed: bool) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if authed {
+            req = req.header("Authorization", "Bearer test-token");
+        }
+        let res = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        (status, headers, to_bytes(res.into_body(), 1024 * 1024).await.unwrap().to_vec())
+    }
+
+    #[tokio::test]
+    async fn a_registered_copy_is_served_read_only_by_its_id_on_a_default_and_a_custom_home() {
+        for name in [".ppm-rs", "custom-ppm-home"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join(name);
+            let server = test_server(&home);
+            let app = build_app(server, "test-instance".into(), false);
+            register(&home, ID, "report.md", "text/markdown", b"# report\n");
+            // the copy Read used to place where the editor could not read it
+            let view_copy = home.join("uploads/card-files").join(ID);
+            std::fs::create_dir_all(&view_copy).unwrap();
+            std::fs::write(view_copy.join("report.md"), b"# report\n").unwrap();
+
+            // the viewer: info, then the bytes, as a read-only attachment that no browser runs as a page
+            let (status, _, body) = call(&app, Method::GET, &format!("/api/card-files/{ID}/info"), true).await;
+            assert_eq!(status, StatusCode::OK, "{name}: info");
+            assert!(String::from_utf8_lossy(&body).contains("report.md"));
+            let (status, headers, body) = call(&app, Method::GET, &format!("/api/card-files/{ID}"), true).await;
+            assert_eq!((status, body.as_slice()), (StatusCode::OK, b"# report\n".as_slice()), "{name}: bytes");
+            assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream", "{name}: text is never served as a page");
+            assert!(headers[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment"));
+            assert_eq!(headers["x-content-type-options"], "nosniff");
+            assert!(headers["content-security-policy"].to_str().unwrap().contains("sandbox"));
+
+            // behind the login, and nothing can be written through it
+            for uri in [format!("/api/card-files/{ID}"), format!("/api/card-files/{ID}/info")] {
+                assert_eq!(call(&app, Method::GET, &uri, false).await.0, StatusCode::UNAUTHORIZED, "{name}: {uri} needs the login");
+            }
+            for method in [Method::PUT, Method::POST, Method::DELETE, Method::PATCH] {
+                let (status, _, _) = call(&app, method.clone(), &format!("/api/card-files/{ID}"), true).await;
+                assert!(!status.is_success(), "{name}: {method} on a card file must not succeed ({status})");
+            }
+            assert_eq!(std::fs::read(home.join("card-files").join(format!("{ID}.bin"))).unwrap(), b"# report\n");
+
+            // an id that is not registered, and anything that is not an id, is refused
+            assert_eq!(call(&app, Method::GET, &format!("/api/card-files/{OTHER}"), true).await.0, StatusCode::NOT_FOUND, "{name}: unregistered id");
+            for bad in ["..%2Fppm-rs.db", "%2e%2e%2fppm-rs.db", "0123456789abcdef0123456789abcde", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdez", "..%5Cppm-rs.db", "card-files%2F0123456789abcdef0123456789abcdef.bin"] {
+                let (status, _, body) = call(&app, Method::GET, &format!("/api/card-files/{bad}"), true).await;
+                assert!(!status.is_success(), "{name}: {bad} must be refused ({status})");
+                assert!(!String::from_utf8_lossy(&body).contains("# report"), "{name}: {bad} must not reach a copy");
+            }
+
+            // the file doors are unchanged: the PPM folder, its card files and their view copies stay refused
+            for path in [home.join("card-files").join(format!("{ID}.bin")), view_copy.join("report.md"), home.join("ppm-rs.db")] {
+                let uri = format!("/api/fs/read?path={}", path.to_string_lossy().replace('\\', "/"));
+                let (status, _, body) = call(&app, Method::GET, &uri, true).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{name}: /api/fs/read of {} must stay denied", path.display());
+                assert!(String::from_utf8_lossy(&body).contains("Access denied"));
+            }
+        }
+    }
+}

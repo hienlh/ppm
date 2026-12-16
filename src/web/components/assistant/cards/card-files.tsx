@@ -3,18 +3,17 @@ import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { formatFileSize, type CardFile } from "../../../../shared/card-files";
-import { cardFileView } from "@/lib/card-file-view";
+import { cardFileView, offersOpen } from "@/lib/card-file-view";
 import { cardFileUrl } from "./card-file-url";
 import { openCardFile } from "./open-card-file";
 
 /**
  * The files a manager put on a report card (`payload.files`): one row each with its name, size,
- * its view button and Download. The view button (always "Open") opens the file in an
- * ordinary editor tab (`openCardFile`, the same tab a Telegram card's link opens): the file itself
- * while it is still there, else PPM's copy. (A third icon button used to open it in a floating
- * window; it was dropped as unclear: `openCardFile` still takes `inWindow` for a `/card-file/<id>`
- * link.) Which files offer a view is `cardFileView` (`lib/card-file-view.ts`). A small picture also
- * shows a thumbnail on the card.
+ * its view button and Download. The view button (always "Open") opens a read-only viewer tab that
+ * reads the file by its id (`openCardFile`, the same tab a Telegram card's link opens); it never
+ * goes through the editor or the file doors. Which files offer it is `offersOpen` (`lib/card-file-view.ts`):
+ * pictures, video, Markdown, text and PDF; a workbook, a document or a binary is Download only. A
+ * small picture also shows a thumbnail on the card.
  *
  * Every byte comes from `/api/card-files/<id>` behind the login. `<img>`, `<video>` and a download
  * link cannot send the token as a header, so it rides in the query string on that one route,
@@ -35,7 +34,7 @@ const KIND_ICON = { image: Image, video: Play, pdf: FileText, other: File } as c
 const THUMBNAIL_BYTES = 8 * 1024 * 1024;
 
 function CardFileRow({ file }: { file: CardFile }) {
-  const open = () => void openCardFile({ id: file.id });
+  const open = () => void openCardFile({ id: file.id, name: file.name });
   const view = cardFileView(file);
   const Icon = view.mode === "sheet" ? Table : view.mode === "markdown" || view.mode === "code" || view.mode === "document" ? FileText : KIND_ICON[file.kind];
   const thumbnail = file.kind === "image" && file.size <= THUMBNAIL_BYTES;
@@ -47,7 +46,7 @@ function CardFileRow({ file }: { file: CardFile }) {
           <div className="truncate text-[13px] font-medium text-text-primary" title={file.name}>{file.name}</div>
           <div className="text-[11px] text-text-secondary">{formatFileSize(file.size)}{view.tooLarge ? " · too large to read here" : ""}</div>
         </div>
-        {view.mode !== "none" && (
+        {offersOpen(view.mode) && (
           <Button variant="outline" size="sm" className={TEXT_BUTTON} onClick={() => open()} data-card-file-open>
             {file.kind === "video" && <Play className="size-3.5" />}Open
           </Button>

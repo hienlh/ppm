@@ -297,6 +297,9 @@ export function deriveTabId(type: TabType, metadata?: Record<string, unknown>): 
     // One journal per project, and one for All projects: opening it again focuses it.
     case "journal":
       return `journal:${metadata?.journalProject ?? "unknown"}`;
+    // One tab per card file: opening the same file again focuses it.
+    case "card-file":
+      return `card-file:${metadata?.fileId ?? "unknown"}`;
     // One tab per forwarded page: forwarding the same port again focuses it.
     case "web-preview":
       return `web-preview:${metadata?.url ?? "unknown"}`;
