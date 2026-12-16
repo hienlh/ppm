@@ -452,6 +452,31 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn durable_old_link_and_progress_link_do_not_hide_phone_messages() {
+        use crate::assistant::{card_reply_requests as store, card_reply_outbox};
+        for overdue in [false,true] {
+            for origin in [Origin::Ppm,telegram("5",Some(7))] {
+                let (_temp,s)=durable_server();let r=rig(vec![("5",70)],Detail::Full,LINK);
+                r.threaded.lock().unwrap().push(("linked".into(),"5".into()));
+                let db=crate::storage::open_known(&s.home,Some(s.db_id)).unwrap();
+                db.execute("INSERT INTO assistant_cards(id,kind,title,body,payload_json,status,created_at,updated_at) VALUES('linked','done','Reference','','{}','open',?1,?1)",[if overdue {11} else {0}]).unwrap();
+                db.execute("UPDATE assistant_card_replies SET state='pending',created_at=10,origin_json=? WHERE id='r'",[origin.to_value().to_string()]).unwrap();
+                db.execute("DELETE FROM assistant_reply_outbox",[]).unwrap();
+                store::answer(&db,"c1","r",if overdue {"Still working"} else {"Completed with the old reference"},if overdue {"progress"} else {"result"},Some("linked"),20).unwrap();
+                if overdue {
+                    let revision=store::get(&db,"c1","r").unwrap().unwrap()["revision"].as_i64().unwrap();
+                    store::enqueue(&db,"r","overdue",revision,30).unwrap();
+                }
+                drop(db);
+                card_reply_outbox::tick_with_sink(&s,&r.sink,40).await;
+                r.sink.sink_queue().when_idle().await;
+                let sent=r.fake.sent("sendMessage");assert_eq!(sent.len(),1);
+                let text=sent[0]["text"].as_str().unwrap();
+                assert!(text.contains(if overdue {"still waiting"} else {"Completed with the old reference"}));
+            }
+        }
+    }
+    #[tokio::test]
     async fn durable_ppm_stop_never_falls_back_to_reachable_chats() {
         let (_temp,s)=durable_server();let mut r=rig(vec![],Detail::Full,LINK);
         r.sink.deps.fallback_chats=Some(Arc::new(||vec!["5".into()]));

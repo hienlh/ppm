@@ -11,7 +11,7 @@ A free-form reply to a manager card creates a durable request, keyed by card ID 
 
 Waiting on you includes a **Waiting for result** filter and a separate count. It shows the user's request, manager's result and Mark read / Ask again / Close request controls. A new reply is a new request; an older result never closes a newer one.
 
-The existing turn tracker supplies automatic answers when correlation is unambiguous. Multiple pending delivered requests retain the manager text as progress and require an explicit result. A single newly created card is linked automatically for a sole pending request. Short real answers (including “Được anh.”) are valid results; acknowledgements starting with “Ok”, “On it”, “Let me”, “Em đang” or “Đang làm” remain progress, case-insensitively. A restart does not replay the user's instruction. Pending IDs and bounded JSON-quoted reply excerpts are included in the current manager's context, and a manager can return a result later with `report_reply`.
+The existing turn tracker supplies automatic answers when correlation is unambiguous. Multiple pending delivered requests retain the manager text as progress and require an explicit result. A single newly created card is linked automatically for a sole pending request. Short real answers (including “Được anh.”) are valid results; explicit acknowledgements starting with “Ok”, “On it”, “Let me”, “Em đang” or “Đang làm” remain progress, case-insensitively. An OK greeting alone or followed by a work promise stays pending; completed answers after OK and invitations such as Let me know remain results. Let me work promises use the six-word limit unless followed by another explicit work starter. A restart does not replay the user's instruction. Pending IDs and bounded JSON-quoted reply excerpts are included in the current manager's context, and a manager can return a result later with `report_reply`.
 
 ## Tools and protection
 
@@ -37,7 +37,7 @@ Result and escalation events are persisted before notification. Events expire af
 
 An uncertain Telegram send is not automatically retried: the Bot API cannot provide transactional exactly-once delivery. A crash between claim and acknowledgement may leave Telegram delivery uncertain; the result remains available on the card. The design favors no duplicate sends over blindly replaying uncertain delivery. Known transient failures still use the existing bounded send queue. Neither delivery nor reading grants approval.
 
-A linked new card is the whole answer: the durable outbox restores its ID and title instead of sending an extra result under the old card. PPM-origin replies send no extra message; Telegram-origin replies send only the existing pointer when the new card was not delivered under that user's reply.
+A result event linking a card created at or after the reply is the whole answer: the durable outbox restores its ID and title instead of sending an extra result under the old card. PPM-origin replies send no extra message; Telegram-origin replies send only the existing pointer when the new card was not delivered under that user's reply. Older reference cards do not replace the reply body, and a progress link never hides an overdue notice.
 
 ## Persistence
 

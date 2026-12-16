@@ -82,6 +82,7 @@ async fn short_acknowledgements_keep_reminders_without_result_notifications() {
         "EM ĐANG kiểm tra",
         "ĐANG LÀM",
         "ok.",
+        "ok, let me check",
     ] {
         let (_temp, s) = setup();
         assert!(capture(&s, &result(text)));
@@ -98,7 +99,15 @@ async fn short_acknowledgements_keep_reminders_without_result_notifications() {
 }
 #[tokio::test]
 async fn short_real_answers_complete_without_reminders() {
-    for text in ["Done, merged.", "Xong rồi anh, đã merge.", "Được anh."] {
+    for text in [
+        "Done, merged.",
+        "Xong rồi anh, đã merge.",
+        "Được anh.",
+        "OK, merged and deployed.",
+        "OK, merged and deployed to HIEN-PC.",
+        "Ok anh, đã merge xong.",
+        "Let me know if anything needs changing.",
+    ] {
         let (_temp, s) = setup();
         capture(&s, &result(text));
         assert_eq!(read(&s)["state"], "result");

@@ -158,10 +158,29 @@ pub fn capture(s: &Server, result: &FollowupResult) -> bool {
 }
 fn acknowledgement(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
+    let short = lower.split_whitespace().count() <= 6;
+    if let Some(rest) = phrase_rest(&lower, "ok") {
+        let rest = phrase_rest(rest, "anh").unwrap_or(rest);
+        // A short greeting alone is an acknowledgement; short completed answers are still results.
+        return (short && rest.is_empty()) || promise_starter(rest) || let_me_acknowledgement(rest);
+    }
+    promise_starter(&lower) || let_me_acknowledgement(&lower)
+}
+fn let_me_acknowledgement(text: &str) -> bool {
+    phrase_rest(text, "let me")
+        .is_some_and(|rest| phrase_rest(rest, "know").is_none() && (text.split_whitespace().count() <= 6 || promise_starter(rest)))
+}
+fn phrase_rest<'a>(text: &'a str, starter: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(starter)?;
+    if rest.chars().next().is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    Some(rest.trim_start_matches(|c: char| !c.is_alphanumeric()))
+}
+fn promise_starter(text: &str) -> bool {
     [
-        "ok",
         "on it",
-        "let me",
+        "em làm",
         "em đang",
         "đang làm",
         "i'll ",
@@ -175,9 +194,5 @@ fn acknowledgement(text: &str) -> bool {
         "sẽ làm",
     ]
     .iter()
-    .any(|s| {
-        lower
-            .strip_prefix(s)
-            .is_some_and(|rest| s.ends_with(' ') || rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
-    })
+    .any(|s| phrase_rest(text, s.trim_end()).is_some())
 }

@@ -63,11 +63,16 @@ pub(crate) async fn tick_with_sink(s: &Server, sink: &dyn CardFollowupSink, now:
     .unwrap_or_default();
     for (event, reply, card_id, kind, revision) in events {
         let (rid, cid) = (reply.clone(), card_id.clone());
+        let result_event = kind == "result";
         let Ok((Some(request), Some(card), new_cards)) = crate::api::db(s.clone(), move |db| {
             let request = store::get(db, &cid, &rid)?;
-            let linked = request.as_ref().and_then(|r| r["resultCard"].as_str());
+            let linked = request.as_ref().filter(|_| result_event).and_then(|r| r["resultCard"].as_str());
             let new_cards = match linked {
                 Some(id) => card_store::read(db, id)?
+                    .filter(|card| {
+                        card["createdAt"].as_i64().unwrap_or(i64::MIN)
+                            >= request.as_ref().and_then(|r| r["createdAt"].as_i64()).unwrap_or(i64::MAX)
+                    })
                     .map(|card| NewCard {
                         id: id.to_owned(),
                         title: card["title"].as_str().unwrap_or_default().to_owned(),

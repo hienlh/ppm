@@ -47,3 +47,10 @@ Resumable SFTP helper: `D:/ppm-wt/ppm345-build/Receive-Ppm345Artifact.ps1`. Hidd
 ## Remaining review
 
 Claude re-check of B1 and S1-S7 before any install. No unresolved design question.
+
+## Final two corrections after 0c2472a99
+
+- OK completion text and Let me know are results; bare short OK/greeting or OK followed by a work promise stays pending. This follows the concrete requested examples (which themselves have fewer than six words), rather than classifying all short OK text as progress. Let me uses the six-word bound except for explicit work starters; Let me know is excluded. NFC was not added because it requires an additional dependency/import rather than a one-line change.
+- Outbox restores new_cards only for result events where linked.createdAt >= request.createdAt. Durable tests cover both old reference cards and progress links with overdue notices, under both origins.
+- Exact own Windows build group 88844 was stopped with EXIT -15 before editing. Web unchanged.
+- Final validation will be recorded in the artifact manifest/final report outside the source tree after this commit; the preceding 223-test result belongs to 0c2472a99.
