@@ -482,6 +482,17 @@ fn authorized() -> &'static tokio::sync::broadcast::Sender<String> {
     AUTHORIZED.get_or_init(|| tokio::sync::broadcast::channel(64).0)
 }
 
+/// Every server a sign-in finishes for from now on (`mcpOAuthFlows.onAuthorized`).
+pub(crate) fn authorized_events() -> tokio::sync::broadcast::Receiver<String> {
+    authorized().subscribe()
+}
+
+/// The MCP servers (`{name, status}`) a chat in `cwd` would see, through the cached status probe (`mcpStatusProbe.status`).
+pub(crate) async fn server_states_in(s: &Server, cwd: &str) -> StatusResult {
+    let (server, cwd_owned) = (s.clone(), cwd.to_owned());
+    status_probe().status_with(cwd, false, move || async move { probe_once(&server, &cwd_owned).await }).await
+}
+
 /// `registerMcpSignInSync`: every sign-in that finishes is reconnected in the open chats that list the server.
 pub fn start_chat_sync(server: Server) {
     let mut done = authorized().subscribe();

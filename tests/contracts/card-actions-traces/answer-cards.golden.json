@@ -425,7 +425,7 @@
   "result": {
    "ok": false,
    "status": 400,
-   "error": "Sign in from the chat in PPM."
+   "error": "Sign in from the chat in PPM, or skip the card."
   },
   "calls": [],
   "changed": {}

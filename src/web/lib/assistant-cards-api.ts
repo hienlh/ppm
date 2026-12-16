@@ -25,7 +25,11 @@ export function fetchAssistantCards(q: { before?: number; limit?: number; projec
 export const fetchOpenAssistantCards = (): Promise<{ cards: AssistantCard[] }> =>
   api.get<{ cards: AssistantCard[] }>("/api/assistant/cards/open");
 
-export const fetchAssistantWaiting = (): Promise<AssistantWaiting> => api.get<AssistantWaiting>("/api/assistant/waiting");
+/** The open MCP sign-in notices: no waiting card, but a chat's sign-in bar shows them. */
+export const fetchMcpSignInNotices = (): Promise<{ cards: AssistantCard[] }> =>
+  api.get<{ cards: AssistantCard[] }>("/api/assistant/cards/mcp-sign-in");
+
+export const fetchAssistantWaiting =(): Promise<AssistantWaiting> => api.get<AssistantWaiting>("/api/assistant/waiting");
 
 export function answerAssistantCard(id: string, body: { decision?: "allow" | "deny"; answersById?: Record<string, string[]>; remember?: boolean }) {
   // The tab's id: a manager's `open_for_user` opens on the tab its card was answered from.

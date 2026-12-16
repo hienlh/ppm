@@ -1464,6 +1464,8 @@ impl Chats {
             if handle.is_deleted() || handle.preview.lock().unwrap().origin == Some(crate::assistant::full_mode::TurnOrigin::Internal) {
                 continue;
             }
+            // Signed in again: a later refusal is news once more, in every chat.
+            handle.preview.lock().unwrap().mcp_calls.signed_in(server_name);
             let rest = {
                 let mut state = handle.state.lock().unwrap();
                 let listed: Vec<String> = state["mcpNeedsAuth"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect();
@@ -1653,6 +1655,36 @@ fn release_warm_beside(server: &Server, handle: &Handle, why_str: &str, backgrou
         );
     }
     true
+}
+
+/// The Assistant's notice that a chat's call to these MCP servers was refused for want of a sign-in (`mcp_sign_in_needed`).
+fn tell_mcp_sign_in_needed(session_id: String, servers: Vec<String>) {
+    if let Some(ports) = crate::assistant::telegram::ports::get() {
+        let _ = ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::McpSignInNeeded { session_id, servers });
+    }
+}
+
+/// TS `confirmMcpSignInLost`: the chat's CLI, asked to reconnect `server` after a call came back with an unauthorized-looking
+/// error, reports it `needs-auth`. The chat's bar then lists the server and the Assistant gets its notice. Anything else (a
+/// wrong database password, a fetched page's 401, no live CLI) is left alone by the caller.
+fn confirm_mcp_sign_in_lost(server: &str, state: &Mutex<Value>, preview: &Mutex<Preview>, events: &broadcast::Sender<Value>, id: &str) {
+    let listed = {
+        let mut state = state.lock().unwrap();
+        let mut listed: Vec<String> = state["mcpNeedsAuth"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+        if !listed.iter().any(|n| n == server) {
+            listed.push(server.to_owned());
+        }
+        state["mcpNeedsAuth"] = json!(listed);
+        listed
+    };
+    let _ = events.send(json!({"type": "mcp_status", "needsAuth": listed}));
+    let (told, session_id) = {
+        let mut p = preview.lock().unwrap();
+        (p.mcp_calls.confirm_refusal(server), p.canonical.clone().unwrap_or_else(|| id.to_owned()))
+    };
+    if !told.is_empty() {
+        tell_mcp_sign_in_needed(session_id, told);
+    }
 }
 
 /// `reconnectMcpServer` (`claude-agent-sdk.ts`): reconnects one MCP server inside a chat's live CLI and answers its status
@@ -2018,8 +2050,10 @@ struct Preview {
     background_followup_active: bool,
     /// Whether this chat owes the user a "Chat completed" (ppm/108).
     done_gate: crate::notifications::chat_notify::DoneGate,
-    /// MCP servers the CLI last reported connected: one of them asking for a sign-in later lost it (`mcpConnected`).
+    /// MCP servers the CLI last reported connected: whose call coming back unauthorized names the server (`mcpConnected`).
     mcp_connected: Vec<String>,
+    /// MCP calls waiting for their result, and the servers already told about or checked (`chat-mcp-blocked-calls.ts`).
+    mcp_calls: super::mcp_blocked_calls::McpCalls,
     /// The live Claude CLI's control channel, while one runs for this chat (`/btw`, `/context-usage`).
     claude_control: Option<crate::claude::Controller>,
     /// The mode that CLI is in, which its hooks read per call and a live mode change moves (`live_mode.rs`); kept with
@@ -5446,6 +5480,34 @@ impl Turn {
     fn emit(&self, event: Value) {
         self.emit_with(event, true)
     }
+    /// A call (the chat's or a subagent's) refused for want of an MCP sign-in: the only time PPM says so (TS, the
+    /// `mcpBlockedServers` step of the consumer, ppm/259). Words that only look like a lost sign-in are checked with the
+    /// chat's own CLI first (`confirm_mcp_sign_in_lost`). An internal turn is no chat's (not in TS's `activeSessions`).
+    fn note_mcp_call(&self, event: &Value) {
+        let needs_auth: Vec<String> = self.state.lock().unwrap()["mcpNeedsAuth"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+        let (blocked, session_id, controller) = {
+            let mut guard = self.preview.lock().unwrap();
+            let p = &mut *guard;
+            if p.origin == Some(crate::assistant::full_mode::TurnOrigin::Internal) {
+                return;
+            }
+            let blocked = p.mcp_calls.blocked(&needs_auth, &p.mcp_connected, event);
+            (blocked, p.canonical.clone().unwrap_or_else(|| self.id.clone()), p.claude_control.clone())
+        };
+        if !blocked.refused.is_empty() {
+            tell_mcp_sign_in_needed(session_id, blocked.refused);
+        }
+        for server in blocked.suspect {
+            let (controller, state, preview, events, deleted, id) =
+                (controller.clone(), self.state.clone(), self.preview.clone(), self.events.clone(), self.deleted.clone(), self.id.clone());
+            tokio::spawn(async move {
+                if reconnect_mcp_server(controller, &server).await.as_deref() != Some("needs-auth") || deleted.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                confirm_mcp_sign_in_lost(&server, &state, &preview, &events, &id);
+            });
+        }
+    }
     /// A `thinking` event. TS's socket moves a streaming turn back to the `thinking` phase on one, whichever provider
     /// sent it (`ws/chat.ts`, the thinking/streaming transitions); a subagent's own thinking leaves the phase, because
     /// TS hands every `parentToolUseId` event to its Agent card (`emitNestedChild`) before those transitions.
@@ -5563,6 +5625,9 @@ impl Turn {
         };
         if runs {
             self.preview.lock().unwrap().done_gate.ran();
+        }
+        if matches!(event["type"].as_str(), Some("tool_use" | "tool_result")) {
+            self.note_mcp_call(&event);
         }
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {
@@ -6978,22 +7043,13 @@ impl Turn {
                         }
                         self.emit(json!({"type":"mcp_status","needsAuth":needs_auth}));
                         if let Some(servers)=f["mcp_servers"].as_array(){
-                            // A server that was connected and now needs a sign-in stopped working mid-session (`serversThatLostSignIn`).
+                            // No notice here: a server needing a sign-in is the bar's to show until a call to it is refused
+                            // (`note_mcp_call`). Signing in never waits on the user.
                             let mut connected:Vec<String>=Vec::new();
                             for name in servers.iter().filter(|e|e["status"]=="connected").filter_map(|e|e["name"].as_str()).filter(|n|!n.is_empty()){
                                 if !connected.iter().any(|c|c==name){connected.push(name.to_owned());}
                             }
-                            let (lost,session_id,internal)={
-                                let mut preview=self.preview.lock().unwrap();
-                                let lost:Vec<String>=needs_auth.iter().filter(|n|preview.mcp_connected.iter().any(|c|c==*n)).map(|n|n.to_string()).collect();
-                                preview.mcp_connected=connected;
-                                (lost,preview.canonical.clone().unwrap_or_else(||self.id.clone()),preview.origin==Some(crate::assistant::full_mode::TurnOrigin::Internal))
-                            };
-                            if !lost.is_empty() && !internal{
-                                if let Some(ports)=crate::assistant::telegram::ports::get(){
-                                    let _=ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::McpSignInNeeded{session_id,servers:lost});
-                                }
-                            }
+                            self.preview.lock().unwrap().mcp_connected=connected;
                         }
                         {
                             // The reference's SDK answers the CLI's prompt hook as soon as it reads it, ahead of the
