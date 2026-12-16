@@ -258,6 +258,8 @@ export interface AISettings {
   ppm_tools?: PpmToolSwitches;
   /** Claude chats lose CronCreate/CronList/CronDelete while PPM's schedule tool is on; unset is true. */
   hide_builtin_cron?: boolean;
+  /** Tell every project chat which PPM features it has and when to use them; unset is on. */
+  feature_hints?: boolean;
   /** Recover a chat Claude Code lost with the history PPM kept; unset is on. */
   resume_recovery?: boolean;
   /** Always complete in a server answer; a PUT may send any part of it. */

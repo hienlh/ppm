@@ -274,6 +274,16 @@ pub(crate) fn tool_on(ai: &Value, name: &str) -> bool {
     true
 }
 
+/// Every tool this server defines, browser tools included, in its order.
+pub(crate) fn tool_names() -> Vec<String> {
+    definitions().iter().filter_map(|d| d["name"].as_str().map(str::to_owned)).collect()
+}
+
+/// The names `tools/list` returns for these settings (`ai`, `web_browser`): the endpoint's own filter.
+pub(crate) fn listed_names(ai: &Value, wb: &Value) -> Vec<String> {
+    tool_names().into_iter().filter(|n| unavailable_reason(ai, wb, n).is_none()).collect()
+}
+
 /// Whether a chat is given this server at all: at least one of its tools is on.
 pub(crate) fn any_on(ai: &Value) -> bool {
     definitions()

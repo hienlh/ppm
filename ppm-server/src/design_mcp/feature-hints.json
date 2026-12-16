@@ -1,0 +1,7 @@
+{
+  "about": "PPM's 'features in this chat' lines for the tools of /api/design-mcp (tools.json beside this file). Format: see collab/feature-hints.json and chat/feature_hints.rs.",
+  "hints": [],
+  "unhinted": {
+    "design_check": "Only in a Design chat, which gets its own design instructions and no features entry."
+  }
+}

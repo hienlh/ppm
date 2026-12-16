@@ -1,0 +1,11 @@
+{
+  "about": "PPM's 'features in this chat' lines for the provider's own tools that PPM turns into its features. `@question` is the provider's question tool (chat/feature_hints.rs `question_tool`), shown as `{question}`; a provider without one gets no such line. Format: see collab/feature-hints.json.",
+  "hints": [
+    {
+      "id": "ask-user",
+      "requires": ["@question"],
+      "text": "A question or choice for the user → {question} (PPM shows it as a card). Not a question left in your reply."
+    }
+  ],
+  "unhinted": {}
+}

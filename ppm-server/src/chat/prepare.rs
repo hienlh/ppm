@@ -449,7 +449,7 @@ fn apply_changes(
                     ));
                 }
             }
-            "share_provider_context" | "tab_tools" | "hide_builtin_cron" | "resume_recovery" => {
+            "share_provider_context" | "tab_tools" | "hide_builtin_cron" | "resume_recovery" | "feature_hints" => {
                 if !item.is_boolean() {
                     return Err(api::bad(format!("{key} must be a boolean")));
                 }

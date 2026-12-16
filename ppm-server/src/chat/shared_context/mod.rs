@@ -75,6 +75,8 @@ pub(crate) enum Part {
     Delegated,
     /// The project's `.ppm/child.md`, for a chat its manager (or an agent) opened.
     ChildRules,
+    /// The PPM features the chat has (`chat::feature_hints`).
+    Features,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +95,7 @@ pub(crate) struct SentParts {
     pub notebook: Option<String>,
     pub delegated: Option<String>,
     pub child_rules: Option<String>,
+    pub features: Option<String>,
 }
 
 impl SentParts {
@@ -106,6 +109,7 @@ impl SentParts {
             (Part::Notebook, self.notebook.as_deref()),
             (Part::Delegated, self.delegated.as_deref()),
             (Part::ChildRules, self.child_rules.as_deref()),
+            (Part::Features, self.features.as_deref()),
         ]
         .into_iter()
         .filter_map(|(p, v)| v.filter(|s| !s.is_empty()).map(|s| (p, s)))
@@ -122,6 +126,7 @@ struct PartHashes {
     notebook: Option<String>,
     delegated: Option<String>,
     child_rules: Option<String>,
+    features: Option<String>,
 }
 
 impl PartHashes {
@@ -135,6 +140,7 @@ impl PartHashes {
             Part::Notebook => self.notebook.as_deref(),
             Part::Delegated => self.delegated.as_deref(),
             Part::ChildRules => self.child_rules.as_deref(),
+            Part::Features => self.features.as_deref(),
         }
     }
     fn set(&mut self, part: Part, value: Option<String>) {
@@ -147,6 +153,7 @@ impl PartHashes {
             Part::Notebook => self.notebook = value,
             Part::Delegated => self.delegated = value,
             Part::ChildRules => self.child_rules = value,
+            Part::Features => self.features = value,
         }
     }
     fn is_empty(&self) -> bool {
@@ -158,6 +165,7 @@ impl PartHashes {
             && self.notebook.is_none()
             && self.delegated.is_none()
             && self.child_rules.is_none()
+            && self.features.is_none()
     }
 }
 
@@ -375,6 +383,9 @@ pub(crate) struct TurnInput<'a> {
     pub telegram_recent: Option<&'a str>,
     pub wake_context: Option<&'a str>,
     pub ui_summary: Option<&'a Value>,
+    /// The PPM tool servers of the running process or session this message goes into, or `None` when the turn starts
+    /// one (`chat::feature_hints::Attached`).
+    pub attached: Option<crate::chat::feature_hints::Attached>,
 }
 
 pub(crate) struct PreparedTurn {
@@ -606,6 +617,16 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
             .filter(|text| !server.shared_context.unchanged(&key, Part::ChildRules, text));
     }
 
+    // The PPM features this chat has, built from the tools its PPM servers list for it (`chat::feature_hints`). Not for
+    // the Assistant, a Design chat or an extension-bound chat (`ppm_tools`). Boxed so the helper's own state lives on
+    // the heap: `prepare_for_turn` sits on the path of the debug build's stack overflow (ppm/321).
+    let mut features_entry = None;
+    if ppm_tools && !slash && crate::chat::feature_hints::switched_on(&initial.ai) {
+        features_entry = Box::pin(crate::chat::feature_hints::entry_for_turn(server, input.provider_id, input.project, input.session_id, input.attached))
+            .await
+            .filter(|text| !server.shared_context.unchanged(&key, Part::Features, text));
+    }
+
     // 4. DB-backed entries: manager, org, taskNews, Assistant managers list, Assistant notebook.
     let has_org_before = server.shared_context.has(&key, Part::Org);
     let has_notebook_before = server.shared_context.has(&key, Part::Notebook);
@@ -833,13 +854,14 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     };
 
     // Exact reference entry order (`chat.service.ts:708`):
-    // managerEntry, orgEntry, delegatedEntry, taskNews, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes,
+    // managerEntry, orgEntry, delegatedEntry, (childRules, features: Rust only), taskNews, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes,
     // specBlock, languageReminder; the Telegram recent-messages entry (Rust only) follows the channel entry it belongs to.
     let shared_context = join_entries(&[
         manager_entry.clone(),
         org_entry.clone(),
         delegated_entry.clone(),
         child_rules_entry.clone(),
+        features_entry.clone(),
         task_news_text,
         shared.clone(),
         ui.clone(),
@@ -864,6 +886,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
             notebook: notebook_entry,
             delegated: delegated_entry,
             child_rules: child_rules_entry,
+            features: features_entry,
         },
         task_news_commit,
     }
@@ -903,6 +926,7 @@ mod tests {
             telegram_recent: Some(recent),
             wake_context: None,
             ui_summary: None,
+            attached: None,
         }
     }
 
@@ -964,6 +988,7 @@ mod tests {
             telegram_recent: None,
             wake_context: wake,
             ui_summary: None,
+            attached: None,
         };
         ok("assistant-self-turn-wake", "e9bcb482-0000-4000-8000-000000000001");
         let ctx = prepare_for_turn(&r.server, turn("assistant-self-turn-wake", "ppm", Some(restart))).await.shared_context.unwrap_or_default();
