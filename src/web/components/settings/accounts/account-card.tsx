@@ -400,7 +400,7 @@ export function AccountCard({
       {(accountInfo?.email || accountInfo?.profileData?.organization?.name) && <p className="text-xs text-muted-foreground break-all">{[accountInfo?.email, accountInfo?.profileData?.organization?.name].filter(Boolean).join(" / ")}</p>}
       {accountInfo?.sameAccountAs?.map((other) => <p key={other.id} className="text-xs text-muted-foreground">Same Claude account as {other.label ?? other.id}</p>)}
       {!!accountInfo?.limitUntil && accountInfo.limitUntil * 1000 > Date.now() && <p className="text-xs text-warning">On hold until {new Date(accountInfo.limitUntil * 1000).toLocaleString()}: {accountInfo.limitReason || "usage limit reached"}. Chats skip this account until then.</p>}
-      {!!accountInfo?.usageCooldownSeconds &&<p className="text-xs text-warning">Usage refresh rate-limited; retry in {Math.ceil(accountInfo.usageCooldownSeconds / 60)} min.</p>}
+      {!!accountInfo?.usageCooldownSeconds &&<p className="text-xs text-warning">Usage reads are rate-limited; this does not mean chat quota is exhausted. {accountInfo.usageEarlyRetryAvailable ? "Reset time passed: Refresh can try once now." : <>Retry in {Math.ceil(accountInfo.usageCooldownSeconds / 60)} min.</>}</p>}
       {onRefreshUsage && <Button variant="outline" className={TEXT_BUTTON} onClick={onRefreshUsage} disabled={refreshingUsage} title="Read this account now. Scope-limited tokens use a one-token Haiku request.">
         <RefreshCw className={`size-3.5 ${refreshingUsage ? "animate-spin" : ""}`} />
         {refreshingUsage ? "Reading usage..." : "Refresh usage"}

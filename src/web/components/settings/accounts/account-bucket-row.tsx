@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 /**
  * The usage bar, and the rate-limit-bucket adapter over it.
  *
@@ -23,6 +24,12 @@ export function AccountUsageBar({ label, pct, reset, resetsAt, cap }: {
   /** The account's usage cap for this window (whole percent). Below 100 it is drawn as a tick on the bar. */
   cap?: number;
 }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, []);
+  if (resetsAt) reset = formatResetTime({utilization: 0, resetsAt, resetsInMinutes: null, resetsInHours: null, windowHours: 0}, now);
   const capped = cap != null && cap < 100;
   const resetOn = formatResetAt(resetsAt);
   return (

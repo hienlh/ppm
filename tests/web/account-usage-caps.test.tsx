@@ -61,13 +61,22 @@ describe("account card", () => {
     expect(view.container.textContent).toContain("Usage unknown - fallback under lowest-usage rotation");
     expect(view.container.textContent).toContain("Same Claude account as Alex");
     expect(view.container.textContent).toContain("alex@example.test");
-    expect(view.container.textContent).toContain("retry in 2 min");
+    expect(view.container.textContent).toContain("Retry in 2 min");
     const refresh=Array.from(view.container.querySelectorAll("button")).find(b=>b.textContent?.includes("Refresh usage"))!;
     await act(async()=>refresh.click());
     expect(clicks).toBe(1);
     await view.unmount();
   });
 
+  it("explains usage rate limits and offers the elapsed-reset retry", async () => {
+    const { AccountCard } = await import("../../src/web/components/settings/accounts/account-card");
+    const view = await mount(<AccountCard entry={{accountId:"early",accountLabel:"Alex",accountStatus:"active",isOAuth:true,usage:{}} as never}
+      accountInfo={{usageCooldownSeconds:3600,usageEarlyRetryAvailable:true} as never} isActive={false} />);
+    expect(view.container.textContent).toContain("Usage reads are rate-limited; this does not mean chat quota is exhausted.");
+    expect(view.container.textContent).toContain("Reset time passed: Refresh can try once now.");
+    expect(view.container.textContent).not.toContain("Retry in 60 min");
+    await view.unmount();
+  });
   it("shows the chip, the held-back line and the caps row", async () => {
     const state = { blocked: block(), fableBlocked: null };
     const { container, unmount } = await mount(

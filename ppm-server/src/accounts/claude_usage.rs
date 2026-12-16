@@ -285,9 +285,7 @@ async fn sample_with_min_age(s: Server, id: String, min_age_ms: i64) -> Result<V
     static LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
     let lock = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(id.clone()).or_default().clone();
     let _guard = lock.lock().await;
-    if let Some(left) = cooling_down(&id) {
-        return Err(api::Failure(StatusCode::TOO_MANY_REQUESTS, format!("Usage refresh is rate-limited; retry in {} seconds", left.as_secs().max(1))));
-    }
+
 
     let (a, t) = access(s.clone(), id.clone()).await?;
     if a["status"] == "disabled" {
@@ -297,6 +295,15 @@ async fn sample_with_min_age(s: Server, id: String, min_age_ms: i64) -> Result<V
     if a["reauthRequired"] == true {
         record_skip(&id, "reauth", "Usage refresh skipped: sign in again");
         return Ok(json!({}));
+    }
+    if let Some(left) = cooling_down(&id) {
+        let key = id.clone();
+        let early = min_age_ms > 0 && api::db(s.clone(), move |db| {
+            super::usage_reset_retry::take(db, &key, chrono::Utc::now().timestamp_millis())
+        }).await?;
+        if !early {
+            return Err(api::Failure(StatusCode::TOO_MANY_REQUESTS, format!("Usage refresh is rate-limited; retry in {} seconds", left.as_secs().max(1))));
+        }
     }
     if min_age_ms > 0 {
         let key=id.clone();
@@ -403,7 +410,7 @@ async fn fetch_account_at(base: &str, token: &str, account_id: &str) -> Result<(
     .await
     .map_err(api::bad)?;
     if r.status == 429 {
-        return Err(api::bad(cool_down(account_id, &retry_after, "Usage API")));
+        return Err(api::bad(format!("{}; usage reads are rate-limited, not evidence that chat quota is exhausted. Last shown usage may be stale.", cool_down(account_id, &retry_after, "Usage API"))));
     }
     // A `claude setup-token` token may not read the usage endpoint; a message's headers carry the same two windows.
     if is_missing_scope(r.status, &r.body) {

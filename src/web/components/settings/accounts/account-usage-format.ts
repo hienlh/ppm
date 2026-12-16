@@ -27,10 +27,14 @@ export function barColor(pct: number): string {
  * "Resets in" for a bucket, from whichever of the three shapes the server sent.
  * Returns null when the bucket carries no reset information at all.
  */
-export function formatResetTime(bucket?: LimitBucket): string | null {
+export function formatResetTime(bucket?: LimitBucket, now = Date.now()): string | null {
   if (!bucket) return null;
   let totalMins: number | null = null;
-  if (bucket.resetsInMinutes != null) {
+  const absolute = bucket.resetsAt ? Date.parse(bucket.resetsAt) : NaN;
+  if (Number.isFinite(absolute)) {
+    if (absolute <= now) return "Reset time passed; waiting to re-read";
+    totalMins = Math.ceil((absolute - now) / 60_000);
+  } else if (bucket.resetsInMinutes != null) {
     totalMins = bucket.resetsInMinutes;
   } else if (bucket.resetsInHours != null) {
     totalMins = Math.round(bucket.resetsInHours * 60);

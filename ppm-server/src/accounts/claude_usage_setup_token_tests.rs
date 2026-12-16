@@ -254,3 +254,35 @@ async fn usage_duplicate_uuid_shares_cooldown_and_manual_refresh_honors_it() {
     assert!(cooling_down("uuid-other").is_none());
     server.abort();
 }
+
+#[tokio::test]
+async fn usage_stale_reset_allows_one_manual_retry_not_background_polling() {
+    let mut answers = scope_refused((200, vec![], "{}".into()));
+    answers.usage = (429, vec![("retry-after", "3600".into())], "{}".into());
+    let (base, seen, server) = fake(answers).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = crate::test_server(dir.path());
+    let id = "stale-reset-manual";
+    {
+        let db = s._db_anchor.lock().unwrap();
+        store::save(&db,&s.home,"claude",&json!({"id":id,"status":"active"}),&json!({"accessToken":"sk-ant-oat-test-reset"})).unwrap();
+        let now = chrono::Utc::now();
+        let usage = json!({"lastFetchedAt":(now-chrono::Duration::hours(2)).to_rfc3339(),"weekly":{"resetsAt":(now-chrono::Duration::minutes(1)).to_rfc3339(),"utilization":1}});
+        db.execute("INSERT INTO managed_usage(account_id,usage) VALUES (?,?)", [id,&usage.to_string()]).unwrap();
+    }
+    cool_down(id,"3600","Usage API");
+    TEST_BASE.scope(base, async {
+        assert!(sample(s.clone(),id.into()).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(),0);
+        let error = refresh_usage(State(s.clone()),Path(id.into())).await.unwrap_err();
+        assert!(error.1.contains("usage reads are rate-limited"));
+        assert!(error.1.contains("not evidence that chat quota is exhausted"));
+        assert_eq!(seen.lock().unwrap().len(),1);
+        assert!(refresh_usage(State(s.clone()),Path(id.into())).await.is_err());
+        assert!(sample(s.clone(),id.into()).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(),1);
+    }).await;
+    assert!(read_error(id).unwrap()["message"].as_str().unwrap().contains("Last shown usage may be stale"));
+    cooldowns().remove(id);
+    server.abort();
+}
