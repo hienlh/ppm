@@ -404,6 +404,29 @@ mod tests {
         v["content"][0]["text"].as_str().unwrap().to_owned()
     }
 
+    /// ppm/186: a memory call from an Antigravity chat names its ACP id; the chat's project store is still available.
+    /// Run with `PPM_RS_HOME` on a scratch folder: the read looks at the store of that home.
+    #[tokio::test]
+    async fn a_memory_call_by_an_antigravity_acp_id_reaches_the_project_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        {
+            let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha','/work/alpha',0)", []).unwrap();
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('ppm-id-1','alpha','Chat','2026-12-16T00:00:00.000Z')", []).unwrap();
+            db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES('ppm-id-1','acp-id-1')", []).unwrap();
+        }
+        let read = json!({"id": "m-0000000000000000", "scope": "project"});
+        for named in ["ppm-id-1", "acp-id-1"] {
+            let answer = call(&s, named, &json!({}), "memory_read", &read).await.unwrap();
+            let said = text(&answer);
+            assert!(!said.contains("has no project"), "{named}: {said}");
+            assert!(said.contains("in the project store"), "{named}: {said}");
+        }
+        let nobody = call(&s, "acp-id-2", &json!({}), "memory_read", &read).await.unwrap();
+        assert!(text(&nobody).contains("has no project"), "an unknown chat still has none");
+    }
+
     #[test]
     fn tofixed_rounds_a_tie_up_like_javascript() {
         assert_eq!((fixed2(0.125), fixed2(1.0), fixed2(0.5), fixed2(0.3333)), ("0.13".into(), "1.00".into(), "0.50".into(), "0.33".into()));

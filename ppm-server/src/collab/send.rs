@@ -117,9 +117,10 @@ pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> R
              FROM chat_sessions s
              LEFT JOIN projects p ON p.name=s.project
              LEFT JOIN codex_sessions c ON c.id=s.id
+             LEFT JOIN antigravity_sessions a ON a.id=s.id
              LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id)
              LEFT JOIN chat_permission_modes m ON m.id=s.id
-             WHERE (s.id=?1 OR c.thread_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
+             WHERE (s.id=?1 OR c.thread_id=?1 OR a.acp_id=?1) AND s.id NOT IN (SELECT id FROM internal_chats)",
             [id],
             |r| {
                 Ok((
