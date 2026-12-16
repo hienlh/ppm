@@ -4,14 +4,14 @@
  * and "Open in tab" puts the whole answer in a read-only editor tab.
  * Settings → General → "Compact tool rows" off brings back the card (`ToolCard`'s own layout).
  */
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, ExternalLink } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useTabStore } from "@/stores/tab-store";
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
 import {
-  PREVIEW_LINES, mcpLabel, mcpToolName, moreLinesLabel, openInTabContent, previewLines, tailLines,
+  PREVIEW_CHARS, PREVIEW_LINES, mcpLabel, mcpToolName, moreLinesLabel, openInTabContent, previewLines, tailLines, textBlocksOf,
 } from "@/lib/tool-row";
 
 export type ToolRowStatus = "running" | "done" | "error" | "stopped";
@@ -61,6 +61,7 @@ export function ToolRow({ toolName, summary, request, output, streaming, status,
   const phone = useIsMobile();
   const [requestOpen, setRequestOpen] = useState(verbose);
   const [outputOpen, setOutputOpen] = useState(verbose);
+  const [raw, setRaw] = useState(false);
   const firstMode = useRef(true);
   useEffect(() => {
     if (firstMode.current) { firstMode.current = false; return; }
@@ -71,8 +72,18 @@ export function ToolRow({ toolName, summary, request, output, streaming, status,
   const mcp = mcpToolName(toolName);
   const label = mcp ? mcpLabel(mcp) : null;
   const limit = phone ? PREVIEW_LINES.phone : PREVIEW_LINES.desktop;
-  const text = output ?? "";
+  const rawText = output ?? "";
+  // An MCP block array reads as its text; "Show raw" brings the JSON back.
+  const unwrapped = useMemo(() => textBlocksOf(rawText), [rawText]);
+  const text = unwrapped != null && !raw ? unwrapped : rawText;
   const preview = text.trim() ? previewLines(text, limit) : null;
+  const maxChars = phone ? PREVIEW_CHARS.phone : PREVIEW_CHARS.desktop;
+  const cutByChars = preview != null && preview.shown.length > maxChars;
+  const expandable = preview != null && (preview.more > 0 || cutByChars);
+  // An open row keeps its Show less while a narrower window would fold it, so a window grown after opening
+  // cannot strand it open; an output no width folds has nothing to hide.
+  const foldable = expandable || (preview != null && outputOpen && (preview.total > PREVIEW_LINES.phone || text.length > PREVIEW_CHARS.phone));
+  const shownText = preview == null ? "" : cutByChars ? `${preview.shown.slice(0, maxChars)}…` : preview.shown;
 
   const openInTab = () => openOutputInTab(label ? `${label.tool} output` : `${toolName} output`, text, projectName);
 
@@ -133,24 +144,33 @@ export function ToolRow({ toolName, summary, request, output, streaming, status,
               outputOpen && "max-h-80 overflow-auto",
             )}
           >
-            {outputOpen ? text : preview.shown}
+            {outputOpen ? text : shownText}
           </pre>
-          {(preview.more > 0 || outputOpen) && (
+          {(expandable || outputOpen || unwrapped != null) && (
             <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-text-subtle">
-              {preview.more > 0 ? (
+              {foldable ? (
                 <button
                   type="button"
                   onClick={() => setOutputOpen((o) => !o)}
                   aria-expanded={outputOpen}
                   className="flex items-center gap-0.5 hover:text-text-secondary"
                 >
-                  {outputOpen ? "Show less" : moreLinesLabel(preview.more)}
+                  {outputOpen ? "Show less" : preview.more > 0 ? moreLinesLabel(preview.more) : `Show all (${text.length.toLocaleString("en-US")} characters)`}
                   <ChevronDown className={cn("size-3 transition-transform", outputOpen && "rotate-180")} />
                 </button>
               ) : <span />}
-              <button type="button" onClick={openInTab} className="flex items-center gap-1 underline-offset-2 hover:text-text-secondary hover:underline">
-                <ExternalLink className="size-3" /> Open in tab
-              </button>
+              <span className="flex items-center gap-3">
+                {unwrapped != null && (
+                  <button type="button" onClick={() => setRaw((r) => !r)} aria-pressed={raw} className="underline-offset-2 hover:text-text-secondary hover:underline">
+                    {raw ? "Show text" : "Show raw"}
+                  </button>
+                )}
+                {(expandable || outputOpen) && (
+                  <button type="button" onClick={openInTab} className="flex items-center gap-1 underline-offset-2 hover:text-text-secondary hover:underline">
+                    <ExternalLink className="size-3" /> Open in tab
+                  </button>
+                )}
+              </span>
             </div>
           )}
         </div>

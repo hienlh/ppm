@@ -148,7 +148,9 @@ export function BashBlock({ toolName, command, description, background, output, 
             >
               {open ? text : preview.shown}
             </pre>
-            {preview.more > 0 && (
+            {/* An open block keeps its Show less while a narrower window would fold it, so a window grown
+                after opening cannot strand it open; an output no width folds has nothing to hide. */}
+            {(preview.more > 0 || (open && preview.total > TERMINAL_PREVIEW_LINES.phone)) && (
               <div className="mt-1.5 flex items-center justify-between gap-2 font-sans text-[11px] text-text-3">
                 <button
                   type="button"
