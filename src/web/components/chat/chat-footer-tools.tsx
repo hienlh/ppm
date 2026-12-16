@@ -372,6 +372,7 @@ export function ChatFooterTools({
           rows={limitRows(buckets)}
           manage={manageUsageLink(providerId)}
           contributing={isClaude ? { accountId: currentId } : null}
+          onRefresh={onRefreshUsage}
           onClose={close}
         />
       )}

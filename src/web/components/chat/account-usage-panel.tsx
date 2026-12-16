@@ -5,13 +5,13 @@
  * this machine. A dialog of its own centred on the window on a desktop (Esc, ×, or a press outside closes it), a
  * bottom sheet below `md`; the body scrolls when the window is too short for it.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ExternalLink, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { resetLine, type LimitRow } from "@/lib/account-usage-view";
+import { msUntilNextReset, passedResets, resetLine, type LimitRow } from "@/lib/account-usage-view";
 import {
   causeRows, fetchUsageContributing, mcpRows, rangeNote,
   type ContributingRange, type UsageContributing,
@@ -28,6 +28,8 @@ export interface AccountUsagePanelProps {
   manage: { href: string; label: string } | null;
   /** The account the "contributing" figures are for; absent for a provider PPM cannot explain (Codex). */
   contributing?: { accountId: string | null } | null;
+  /** Reads the limits again; asked once for each reset time that passes while the panel is open (ppm/184). */
+  onRefresh?: () => void;
   onClose: () => void;
 }
 
@@ -61,7 +63,36 @@ export function AccountUsageDialog({ open, ...panel }: AccountUsagePanelProps & 
   );
 }
 
-export function AccountUsagePanel({ account, plan, rows, manage, contributing, onClose }: AccountUsagePanelProps) {
+/**
+ * A reading from before a window's reset says nothing about the new window ("80%" next to "Resets now"), so once a row's
+ * reset time has passed, or when it comes while the panel is open, the limits are read again, once per reset time: a
+ * reading that still names the old time is shown as it is, not asked for in a loop.
+ */
+function useRefreshAfterReset(rows: LimitRow[], onRefresh?: () => void) {
+  const asked = useRef(new Set<string>());
+  const refresh = useRef(onRefresh);
+  refresh.current = onRefresh;
+  const signature = rows.map((r) => r.key + "@" + r.resetsAt).join("|");
+  useEffect(() => {
+    if (!refresh.current) return;
+    const ask = () => {
+      const fresh = passedResets(rows).filter((k) => !asked.current.has(k));
+      if (fresh.length === 0) return false;
+      for (const k of fresh) asked.current.add(k);
+      refresh.current?.();
+      return true;
+    };
+    if (ask()) return;
+    const wait = msUntilNextReset(rows);
+    if (wait == null) return;
+    const timer = setTimeout(ask, Math.min(wait + 1000, 2_000_000_000));
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `signature` stands for `rows`
+  }, [signature]);
+}
+
+export function AccountUsagePanel({ account, plan, rows, manage, contributing, onRefresh, onClose }: AccountUsagePanelProps) {
+  useRefreshAfterReset(rows, onRefresh);
   return (
     <>
       <FooterPopoverHeader>
@@ -172,6 +203,7 @@ function Contributing({ accountId }: { accountId: string | null }) {
               <span className="w-9 shrink-0 text-right font-semibold tabular-nums text-text-primary">{c.pct}%</span>
               <span className="min-w-0">
                 <span className="block text-text-primary">{c.title}</span>
+                <span className="block text-[11px] text-text-3" data-contributing-detail="">{c.detail}</span>
                 <span className="block text-[11px] text-text-3">{c.hint}</span>
               </span>
             </div>

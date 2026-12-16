@@ -198,6 +198,50 @@ describe("AccountUsageDialog", () => {
   });
 });
 
+describe("a reading from before a reset (ppm/184)", () => {
+  const past = view_.limitRows({ session: bucket(0.8, "2026-12-15T19:30:00Z"), weekly: bucket(0.16, "2099-12-22T11:00:00Z") });
+
+  it("names the rows whose reset has passed, and how long until the next one", () => {
+    expect(view_.passedResets(past, NOW)).toEqual(["five_hour@2026-12-15T19:30:00Z"]);
+    expect(view_.msUntilNextReset(past, NOW)).toBeGreaterThan(1e9);
+    expect(view_.msUntilNextReset(view_.limitRows({ sevenDay: 0.5 }), NOW)).toBeNull();
+  });
+
+  it("reads the limits again once when the 5-hour reset has passed, not on every render", async () => {
+    serve(() => answer());
+    let refreshed = 0;
+    const draw = (rows: typeof past) => <AccountUsagePanel account="a" plan={null} rows={rows} manage={null} onRefresh={() => { refreshed++; }} onClose={() => {}} />;
+    view = await mount(draw(past));
+    expect(refreshed).toBe(1);
+    // The same stale reading again (a copy of it, as every render builds one): not asked for again.
+    await view.rerender(draw(past.map((r) => ({ ...r }))));
+    expect(refreshed).toBe(1);
+    // A new reading naming a new reset time that is ahead: nothing to ask.
+    await view.rerender(draw(view_.limitRows({ session: bucket(0.3, "2099-12-16T11:20:00Z") })));
+    expect(refreshed).toBe(1);
+  });
+
+  it("asks when a reset arrives while the panel is open", async () => {
+    serve(() => answer());
+    let refreshed = 0;
+    const soon = view_.limitRows({ session: bucket(0.8, new Date(Date.now() + 40).toISOString()) });
+    view = await mount(<AccountUsagePanel account="a" plan={null} rows={soon} manage={null} onRefresh={() => { refreshed++; }} onClose={() => {}} />);
+    expect(refreshed).toBe(0);
+    await act(async () => { await new Promise((r) => setTimeout(r, 1200)); });
+    expect(refreshed).toBe(1);
+  });
+
+  it("shows what each contributing row counted under its title", async () => {
+    serve(() => answer());
+    view = await mount(<AccountUsagePanel account="a" plan={null} rows={[]} manage={null} contributing={{ accountId: "x" }} onClose={() => {}} />);
+    await settle();
+    const context = view.container.querySelector("[data-contributing-cause=context]")!;
+    expect(context.querySelector("[data-contributing-detail]")!.textContent).toBe("Turns run with 150k+ tokens in context");
+    expect(view.container.querySelector("[data-contributing-cause=idle] [data-contributing-detail]")!.textContent)
+      .toBe("Turns that wrote the whole context again after the chat sat idle past its cache window");
+  });
+});
+
 describe("the ··· menu", () => {
   it("offers View usage beside the account line when it can open Account and usage", async () => {
     let opened = 0;

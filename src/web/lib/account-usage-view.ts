@@ -59,6 +59,17 @@ export function resetLine(resetsAt: string | null, now = Date.now()): string | n
   return `Resets ${when}${countdown ? ` · ${countdown}` : ""}`;
 }
 
+/** Keys ("five_hour@<reset time>") of the rows whose reset time has passed: the figure beside them is from before the reset. */
+export function passedResets(rows: LimitRow[], now = Date.now()): string[] {
+  return rows.filter((r) => r.resetsAt && Date.parse(r.resetsAt) <= now).map((r) => r.key + "@" + r.resetsAt);
+}
+
+/** Milliseconds until the first reset still ahead, or null when none is. */
+export function msUntilNextReset(rows: LimitRow[], now = Date.now()): number | null {
+  const ahead = rows.map((r) => (r.resetsAt ? Date.parse(r.resetsAt) - now : NaN)).filter((ms) => ms > 0);
+  return ahead.length ? Math.min(...ahead) : null;
+}
+
 const CLAUDE_ORG_PLANS: Record<string, string> = {
   claude_team: "Claude Team",
   claude_enterprise: "Claude Enterprise",
