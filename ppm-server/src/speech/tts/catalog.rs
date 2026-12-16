@@ -207,7 +207,7 @@ pub(crate) fn component_complete(id: &str, dir: &Path) -> bool {
     match id {
         SHERPA_LIB => library_installed(dir),
         MODEL_ID => supertonic_installed(dir),
-        VIENEU_COMMON_ID | VIENEU_FP32_ID | VIENEU_INT8_ID | MOSS_CODEC_ID => component_files(id).is_some_and(|f| files_complete(&f, dir)),
+        VIENEU_COMMON_ID | VIENEU_FP32_ID | VIENEU_INT8_ID | MOSS_CODEC_ID | SEA_G2P_DICT_ID => component_files(id).is_some_and(|f| files_complete(&f, dir)),
         // Components of the models the tests make up: complete once they hold `ok`.
         #[cfg(test)]
         other if other.starts_with("test-") => dir.join("ok").exists(),
@@ -227,6 +227,7 @@ pub(crate) struct FileAsset {
 
 const VIENEU_REPO: &str = "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/b5daee790bf7f94da74232259b4d8388dd2b80a7";
 const VIENEU_GITHUB: &str = "https://raw.githubusercontent.com/pnnbao97/VieNeu-TTS/e5013a1cadc2c754e292edc89bc7da0abfb42c96";
+const SEA_G2P_REPO: &str = "https://raw.githubusercontent.com/pnnbao97/sea-g2p/b98ca19a1365662d70b06bf4e85dd97256629f65";
 const MOSS_REPO: &str = "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae";
 
 /// `(base, path in the repository, sha256, bytes)`; the file keeps the path's last part as its name.
@@ -266,13 +267,18 @@ const MOSS_CODEC: &[Pinned] = &[
     (MOSS_REPO, "codec_browser_onnx_meta.json", "3e291c883bb7d11ff2fe8e964e3e495519760358859f35c951254c7741592731", 17_036),
 ];
 
+/// sea-g2p's phoneme dictionary (tag v0.11.0, the commit `vendor/sea-g2p` is): the normaliser and the G2P of VieNeu's
+/// text read it. The same bytes as the v0.11.0 release asset `sea_g2p.bin`.
+const SEA_G2P_DICT: &[Pinned] = &[(SEA_G2P_REPO, "python/sea_g2p/sea_g2p.bin", "4346e690d0711ebc5231e7a42c5c88aaf6e40377e894b4617c018fd81c6f4096", 62_829_820)];
+
 pub(crate) const VIENEU_COMMON_ID: &str = "vieneu-common";
 pub(crate) const VIENEU_FP32_ID: &str = "vieneu-fp32";
 pub(crate) const VIENEU_INT8_ID: &str = "vieneu-int8";
 pub(crate) const MOSS_CODEC_ID: &str = "moss-codec";
+pub(crate) const SEA_G2P_DICT_ID: &str = "sea-g2p-dict";
 
 /// Every component the catalog knows, whether or not a model uses it yet: what an install transaction may touch.
-pub(crate) const COMPONENT_IDS: &[&str] = &[SHERPA_LIB, MODEL_ID, VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID];
+pub(crate) const COMPONENT_IDS: &[&str] = &[SHERPA_LIB, MODEL_ID, VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID];
 
 fn pinned_files(id: &str) -> Option<&'static [Pinned]> {
     match id {
@@ -280,6 +286,7 @@ fn pinned_files(id: &str) -> Option<&'static [Pinned]> {
         VIENEU_FP32_ID => Some(VIENEU_FP32),
         VIENEU_INT8_ID => Some(VIENEU_INT8),
         MOSS_CODEC_ID => Some(MOSS_CODEC),
+        SEA_G2P_DICT_ID => Some(SEA_G2P_DICT),
         _ => None,
     }
 }
@@ -373,7 +380,7 @@ mod tests {
     #[test]
     fn every_file_component_is_pinned_to_a_commit_with_a_hash_and_a_size() {
         let commit = |url: &str| url.split('/').any(|part| part.len() == 40 && part.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        for id in [VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID] {
+        for id in [VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID] {
             let files = component_files(id).unwrap();
             assert!(!files.is_empty(), "{id}");
             let mut names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
@@ -390,7 +397,7 @@ mod tests {
             }
         }
         // Production never encodes or decodes whole, and does not clone voices.
-        let every: Vec<String> = [VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID].iter().flat_map(|id| component_files(id).unwrap()).map(|f| f.name).collect();
+        let every: Vec<String> = [VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID].iter().flat_map(|id| component_files(id).unwrap()).map(|f| f.name).collect();
         assert!(every.iter().all(|n| !n.contains("encode") && !n.contains("decode_full") && !n.contains("speaker_encoder") && !n.contains("denoiser")), "{every:?}");
         assert!(component_files(SHERPA_LIB).is_none() && component_files(MODEL_ID).is_none());
     }
