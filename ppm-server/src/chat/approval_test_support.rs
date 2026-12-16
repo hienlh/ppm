@@ -128,4 +128,3 @@ pub(super) async fn run_probe(
     exec.await.unwrap().expect("execute_with_cli");
     (approval_cards, auto_approved)
 }
-

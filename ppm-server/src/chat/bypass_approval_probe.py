@@ -4,7 +4,7 @@ import json
 import pathlib
 import sys
 
-scope = __SCOPE__
+scope = json.loads('__SCOPE__')
 
 def send(value):
     print(json.dumps(value), flush=True)
