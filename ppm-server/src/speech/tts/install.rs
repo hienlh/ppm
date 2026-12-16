@@ -280,7 +280,7 @@ async fn fetch_and_unpack(home: &Path, asset: &Asset, staging: &Path, slot: &Job
             })
         })
         .await?;
-        let _ = std::fs::remove_dir_all(staging);
+        clear_dir(staging)?;
         std::fs::create_dir_all(staging).map_err(|e| e.to_string())?;
         extract(tar, &archive, staging).await?;
         let entries: Vec<String> = std::fs::read_dir(staging)
@@ -303,6 +303,15 @@ enum Source {
     Files(Vec<FileAsset>),
 }
 
+/// Removes a leftover folder before it is filled again: one that cannot be removed would mix stale files into the new
+/// one, so that is an error (a folder already gone is not).
+fn clear_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Could not clear {}: {e}", dir.display())),
+        _ => Ok(()),
+    }
+}
+
 /// A component this install downloads: its id, where it goes and what to fetch.
 struct Missing {
     id: &'static str,
@@ -313,7 +322,7 @@ struct Missing {
 /// Fetches each file into `stage` (made afresh), checking its SHA-256 and size; progress counts the files together.
 async fn fetch_files(home: &Path, files: &[FileAsset], stage: &Path, slot: &JobSlot) -> Result<(), String> {
     safe(home, stage)?;
-    let _ = std::fs::remove_dir_all(stage);
+    clear_dir(stage)?;
     std::fs::create_dir_all(stage).map_err(|e| e.to_string())?;
     let total: u64 = files.iter().map(|f| f.bytes).sum();
     set_job(slot, |j| {
@@ -388,7 +397,7 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
             match &m.source {
                 Source::Archive { asset, keep } => {
                     let root = fetch_and_unpack(home, asset, &unpack, slot, tar).await?;
-                    let _ = std::fs::remove_dir_all(&stage);
+                    clear_dir(&stage)?;
                     let kept = keep.map_or_else(|| root.clone(), |k| root.join(k));
                     std::fs::rename(&kept, &stage).map_err(|_| missing_from_download())?;
                 }
@@ -443,6 +452,12 @@ pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license:
         return Err(Refused::Other(format!("unknown voice model: {model_id}")));
     };
     start_model(home, slot, model, accept_license, opts)
+}
+
+/// [`start_model`] with the license accepted, for a model only a test knows (the VieNeu spike).
+#[cfg(test)]
+pub(crate) fn start_model_for_test(home: &Path, slot: &JobSlot, model: &'static ModelSpec, opts: InstallOptions) -> Result<Job, Refused> {
+    start_model(home, slot, model, true, opts)
 }
 
 fn start_model(home: &Path, slot: &JobSlot, model: &'static ModelSpec, accept_license: bool, opts: InstallOptions) -> Result<Job, Refused> {
@@ -1108,5 +1123,21 @@ mod tests {
         std::fs::write(catalog::manifest_file(&home), r#"{"models":["test-model-a"]}"#).unwrap();
         uninstall_in(&home, &JobSlot::default(), Removal::Model(&SHARED_A), models).unwrap();
         assert!(!catalog::tts_dir(&home).exists(), "the last model takes the library and agreements with it");
+    }
+
+    #[test]
+    fn a_leftover_stage_that_cannot_be_cleared_is_an_error_and_a_missing_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("never-made");
+        assert_eq!(clear_dir(&gone), Ok(()));
+        let stale = dir.path().join("stage");
+        std::fs::create_dir_all(stale.join("sub")).unwrap();
+        std::fs::write(stale.join("sub/old.onnx"), b"stale").unwrap();
+        assert_eq!(clear_dir(&stale), Ok(()));
+        assert!(!stale.exists());
+        // A file where the folder should be: remove_dir_all fails with something other than NotFound.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a folder").unwrap();
+        assert!(clear_dir(&blocked).unwrap_err().starts_with("Could not clear"), "the install stops instead of mixing old files in");
     }
 }
