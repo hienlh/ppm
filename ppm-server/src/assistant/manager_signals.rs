@@ -298,7 +298,7 @@ impl ManagerSignals {
                 waiting_cards::raise_mcp_sign_in(self.owner_of(session_id).as_ref(), servers, cards);
             }
             Lifecycle::ApprovalResolved { session_id, request_id, approved, reason, by, .. } => {
-                self.overdue.cancel(request_id);
+                self.overdue.cancel(session_id, request_id);
                 waiting_cards::resolved(session_id, request_id, *approved, reason, by.as_deref(), (self.deps.now)(), cards);
             }
             _ => {}
