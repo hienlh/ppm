@@ -454,7 +454,7 @@ pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license:
     start_model(home, slot, model, accept_license, opts)
 }
 
-/// [`start_model`] with the license accepted, for a model only a test knows (the VieNeu spike).
+/// [`start_model`] with the license accepted, for a model only a test knows (the VieNeu parity test).
 #[cfg(test)]
 pub(crate) fn start_model_for_test(home: &Path, slot: &JobSlot, model: &'static ModelSpec, opts: InstallOptions) -> Result<Job, Refused> {
     start_model(home, slot, model, true, opts)

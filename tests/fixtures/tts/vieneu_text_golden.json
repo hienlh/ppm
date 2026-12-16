@@ -7994,5 +7994,172 @@
    ],
    "len": 12800
   }
- }
+ },
+ "babble": [
+  {
+   "n": 1,
+   "on": 120,
+   "off": 200,
+   "phonemes": "ɗˌyə6c.",
+   "cap": 13,
+   "frames": 8,
+   "bursts": 1,
+   "verdict": [
+    false,
+    1,
+    1,
+    8
+   ]
+  },
+  {
+   "n": 2,
+   "on": 120,
+   "off": 200,
+   "phonemes": "ɗˌyə6c.",
+   "cap": 13,
+   "frames": 8,
+   "bursts": 2,
+   "verdict": [
+    true,
+    1,
+    2,
+    8
+   ]
+  },
+  {
+   "n": 1,
+   "on": 120,
+   "off": 200,
+   "phonemes": "ɗˌyə6c.",
+   "cap": 13,
+   "frames": 12,
+   "bursts": 1,
+   "verdict": [
+    true,
+    1,
+    1,
+    12
+   ]
+  },
+  {
+   "n": 3,
+   "on": 100,
+   "off": 150,
+   "phonemes": "vˈəŋ ˈaː6.",
+   "cap": 18,
+   "frames": 10,
+   "bursts": 3,
+   "verdict": [
+    true,
+    2,
+    3,
+    10
+   ]
+  },
+  {
+   "n": 2,
+   "on": 100,
+   "off": 30,
+   "phonemes": "vˈəŋ ˈaː6.",
+   "cap": 18,
+   "frames": 10,
+   "bursts": 1,
+   "verdict": [
+    false,
+    2,
+    1,
+    10
+   ]
+  },
+  {
+   "n": 1,
+   "on": 20,
+   "off": 200,
+   "phonemes": "ɗˌyə6c.",
+   "cap": 13,
+   "frames": 6,
+   "bursts": 0,
+   "verdict": [
+    false,
+    1,
+    0,
+    6
+   ]
+  },
+  {
+   "n": 4,
+   "on": 100,
+   "off": 150,
+   "phonemes": "mˈo6t hˈaːj bˈaː bˈoɜn.",
+   "cap": 40,
+   "frames": 30,
+   "bursts": 4,
+   "verdict": [
+    false,
+    4,
+    0,
+    0
+   ]
+  },
+  {
+   "n": 2,
+   "on": 100,
+   "off": 150,
+   "phonemes": "<|emotion_1|>.",
+   "cap": 13,
+   "frames": 12,
+   "bursts": 2,
+   "verdict": [
+    true,
+    0,
+    0,
+    12
+   ]
+  },
+  {
+   "n": 0,
+   "on": 100,
+   "off": 150,
+   "phonemes": "ɗˌyə6c.",
+   "cap": 13,
+   "frames": 5,
+   "bursts": 0,
+   "verdict": [
+    false,
+    1,
+    0,
+    5
+   ]
+  },
+  {
+   "n": 3,
+   "on": 80,
+   "off": 100,
+   "phonemes": "tʃˈaː2w ˈaɲ.",
+   "cap": 15,
+   "frames": 14,
+   "bursts": 3,
+   "verdict": [
+    true,
+    2,
+    3,
+    14
+   ]
+  },
+  {
+   "n": 2,
+   "on": 60,
+   "off": 70,
+   "phonemes": "kwˈaːɜ.",
+   "cap": 13,
+   "frames": 9,
+   "bursts": 2,
+   "verdict": [
+    true,
+    1,
+    2,
+    9
+   ]
+  }
+ ]
 }
