@@ -83,8 +83,10 @@ export function cardStatusLine(card: AssistantCard): string | null {
   }
 }
 
-export function CardButton({ children, onClick, variant = "default", disabled, secondary, title }: {
+export function CardButton({ children, onClick, variant = "default", disabled, secondary, title, act }: {
   children: ReactNode; onClick: () => void; variant?: "primary" | "default" | "danger" | "ghost"; disabled?: boolean;
+  /** What the button does, for the inbox's keys (`data-waiting-act`): "read", "reply". */
+  act?: string;
   /** A tooltip with the long form of a short label ("Open chat" → "Open manager chat"). */
   title?: string;
   /** A lesser action (Open manager chat, Dismiss): quieter, and one of two per row on a phone. */
@@ -97,6 +99,7 @@ export function CardButton({ children, onClick, variant = "default", disabled, s
       disabled={disabled}
       onClick={onClick}
       title={title}
+      data-waiting-act={act}
       className={cn(
         // The app's button standard (docs/design-guidelines.md rule 3): 28px, 26px on a phone, where
         // a card's buttons share the row's width.

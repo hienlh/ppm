@@ -1,4 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Check, Reply } from "@/lib/icons";
+import { Kbd } from "../waiting/waiting-kbd";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { applyAssistantCard } from "@/stores/assistant-cards-store";
 import { dismissAssistantCard, cardRefusal } from "@/lib/assistant-cards-api";
@@ -18,6 +20,8 @@ export function ReportActions({ card, onCard = applyAssistantCard }: { card: Ass
   const [error, setError] = useState<string>();
   const [confirmation, setConfirmation] = useState<string>();
   const input = useRef<HTMLTextAreaElement>(null);
+  // The field appears only after Reply, and takes the focus so the words can be typed at once.
+  useEffect(() => { if (reply) input.current?.focus(); }, [reply]);
   async function read() {
     setBusy(true); setError(undefined);
     try { const result = await dismissAssistantCard(card.id); onCard?.(result.card); windowCard?.onReportDismissed?.(result.card); }
@@ -40,8 +44,12 @@ export function ReportActions({ card, onCard = applyAssistantCard }: { card: Ass
     {error && <p role="alert" className="text-xs text-error-ink">{error}</p>}
     {confirmation && <p role="alert" className="text-xs text-warning-ink">{confirmation}</p>}
     <div className="flex items-center gap-2 [&>button]:!w-auto">
-      <CardButton variant="primary" disabled={busy} onClick={() => void read()}>OK (read)</CardButton>
-      {reply ? <><CardButton disabled={busy || (!value.text.trim() && !value.images.length)} onClick={() => void send(value, !!confirmation)}>{confirmation ? "Send anyway" : "Send reply"}</CardButton><CardButton variant="ghost" disabled={busy} onClick={() => setReply(false)}>Cancel</CardButton></> : <CardButton disabled={busy || !card.sessionId} onClick={() => setReply(true)}>Reply</CardButton>}
+      <CardButton act="read" variant="primary" disabled={busy} onClick={() => void read()}>
+        {windowCard && <Check className="size-3.5" />}{windowCard ? "Mark as read" : "OK (read)"}{windowCard && <Kbd className="border-white/30 bg-white/15 text-inherit max-md:hidden">E</Kbd>}
+      </CardButton>
+      {reply
+        ? <><CardButton act="send" disabled={busy || (!value.text.trim() && !value.images.length)} onClick={() => void send(value, !!confirmation)}>{confirmation ? "Send anyway" : "Send reply"}</CardButton><CardButton variant="ghost" disabled={busy} onClick={() => setReply(false)}>Cancel</CardButton></>
+        : <CardButton act="reply" disabled={busy || !card.sessionId} onClick={() => setReply(true)}>{windowCard && <Reply className="size-3.5" />}Reply{windowCard && <Kbd className="max-md:hidden">R</Kbd>}</CardButton>}
     </div>
   </div>;
 }

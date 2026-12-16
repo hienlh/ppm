@@ -18,6 +18,8 @@ import type { OrgRuleScope } from "../../../../shared/org-rules";
 import { CHILD_RULES_SCOPE, GLOSSARY_SCOPE, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton, CardShell, cardTime } from "./card-shell";
 import { useCardAction } from "./use-card-action";
+import { useCardWindow } from "./card-window-context";
+import { useCardReplyHost } from "./card-reply-host";
 import { ChangeLine, type Change } from "./rules-change-line";
 import { openRulesChangeScreen, RulesChangeFull, useRulesChangeReview, type LoadedRulesChange } from "./rules-change-review";
 
@@ -118,6 +120,8 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
   onDecided?: () => void;
 }) {
   const { busy, error, run } = useCardAction(onCard);
+  const windowCard = useCardWindow();
+  const { replyTo } = useCardReplyHost();
   const hash = card.payload.rulesHash;
   const whole = card.payload.rulesComplete === true;
   const scope = card.payload.rulesScope;
@@ -152,11 +156,17 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
         <>
           {canApprove || review.loading ? (
             <CardButton variant="primary" disabled={busy || !hash || !canApprove} onClick={() => decide("approve")}>
-              {review.loading ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}Approve change
+              {review.loading ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}{windowCard ? "Approve rule" : "Approve change"}
             </CardButton>
           ) : (
             <CardButton variant="primary" onClick={() => openRulesChangeScreen(card)}>
               {scope ? <Layers className="size-3.5" /> : <Settings className="size-3.5" />}{screenLabel(card)}
+            </CardButton>
+          )}
+          {/* In the inbox the change can also be sent back: the words go to the card's chat and the rules stay as they are. */}
+          {windowCard && (
+            <CardButton disabled={!card.sessionId} onClick={() => replyTo(card)}>
+              <MessageCircle className="size-3.5" />Ask for changes
             </CardButton>
           )}
           <CardButton variant="danger" disabled={busy || !hash} onClick={() => decide("revert")}>
@@ -170,7 +180,7 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
         </CardButton>
       ) : undefined}
     >
-      <h4 className="text-sm font-semibold">{card.title}</h4>
+      {!windowCard && <h4 className="text-sm font-semibold">{card.title}</h4>}
       {card.body && <p className="text-text-secondary">{card.body}</p>}
       {card.payload.sourceMessage && card.projectName && (
         <CardButton secondary onClick={() => {

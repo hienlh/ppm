@@ -30,7 +30,7 @@ export function OutcomeCard({ card, onCard }: Props) {
       )}
       secondary={<ReportActions card={card} onCard={onCard} />}
     >
-      <h4 className="text-[15px] font-semibold leading-snug text-text-primary" data-card-title="">{card.title}</h4>
+      {!windowCard && <h4 className="text-[15px] font-semibold leading-snug text-text-primary" data-card-title="">{card.title}</h4>}
       {/* A report only tells: long text folds even while the card is open. */}
       {/* A task-changes card lists its changes as rows with Undo; the body repeats them as text for Telegram. */}
       {card.body && !card.payload.taskChanges?.length && <CardText text={card.body} fold={!windowCard} projectName={card.projectName} />}

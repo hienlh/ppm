@@ -1,0 +1,78 @@
+import { CheckCircle2, Loader2 } from "@/lib/icons";
+import { cn } from "@/lib/utils";
+import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
+import type { AssistantCard } from "../../../../shared/assistant-cards";
+import { WaitingDismissReports } from "./waiting-dismiss-reports";
+import { WaitingRow } from "./waiting-row";
+import { Kbd } from "./waiting-kbd";
+import { WAITING_FILTERS, type WaitingKind } from "./window-model";
+import { isExtraKind, TYPE_FILTERS, type WaitingGroup } from "./waiting-inbox-model";
+
+const CHIP = `${TEXT_CONTROL_HEIGHT} inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors`;
+const COUNT = "text-[10.5px] font-medium tabular-nums text-text-secondary";
+
+/**
+ * The left pane: a segmented control (All / Needs answer / Reports), one chip per project, then the
+ * requests in groups. On a phone it is a screen of its own; on a desktop it is 340px beside the
+ * detail, with the keys it answers to written under the list.
+ */
+export function WaitingListPane({ loaded, error, groups, total, project, kind, projects, projectCounts, typeCounts, currentId, unread, now, hidden, onType, onProject, onKind, onSelect, onReset, onRetry }: {
+  loaded: boolean; error?: string | null; groups: WaitingGroup[]; total: number;
+  project: string | null; kind: WaitingKind | null; projects: string[];
+  projectCounts: Record<string, number>; typeCounts: Record<(typeof TYPE_FILTERS)[number]["id"], number>;
+  currentId: string | undefined; unread: ReadonlySet<string>; now: number; hidden: boolean;
+  onType: (kind: WaitingKind | null) => void; onProject: (project: string | null) => void; onKind: (kind: WaitingKind | null) => void;
+  onSelect: (card: AssistantCard) => void; onReset: () => void; onRetry: () => void;
+}) {
+  const filtered = project !== null || kind !== null;
+  return (
+    <aside className={cn("flex min-h-0 w-full flex-col bg-panel md:w-[340px] md:shrink-0 md:border-r md:border-border-soft", hidden && "max-md:hidden")} aria-label="Requests">
+      <div className="flex shrink-0 flex-col gap-2 px-3 pb-1.5 pt-2.5" data-waiting-filters="">
+        <div role="tablist" aria-label="Kind filters" className="flex gap-0.5 rounded-[9px] bg-surface-hover p-0.5">
+          {TYPE_FILTERS.map(t => {
+            const on = isExtraKind(kind) ? false : kind === t.kind;
+            return <button key={t.id} type="button" role="tab" aria-selected={on} onClick={() => onType(t.kind)}
+              className={cn(TEXT_CONTROL_HEIGHT, "inline-flex flex-1 items-center justify-center gap-1.5 rounded-[7px] text-xs font-medium transition-colors", on ? "bg-panel-2 text-text shadow-[0_0_0_1px_var(--border-soft),0_1px_2px_rgb(0_0_0/0.08)]" : "text-text-secondary can-hover:hover:text-text")}>
+              {t.label}<span className={COUNT}>{typeCounts[t.id]}</span>
+            </button>;
+          })}
+        </div>
+        <nav aria-label="Project filters" className="-mx-3 flex gap-1.5 overflow-x-auto px-3 [scrollbar-width:none]">
+          {[null, ...projects].map(p => {
+            const on = project === p;
+            return <button key={p ?? "all"} type="button" aria-pressed={on} onClick={() => onProject(on ? null : p)}
+              className={cn(CHIP, on ? "border-accent-wash-border bg-accent-wash text-text" : "border-border-soft text-text-secondary can-hover:hover:border-border can-hover:hover:text-text")}>
+              {p ?? "All projects"}{p !== null && <span className={COUNT}>{projectCounts[p] ?? 0}</span>}
+            </button>;
+          })}
+          {kind !== null && isExtraKind(kind) && (
+            <button type="button" aria-pressed onClick={() => onKind(null)} className={cn(CHIP, "border-accent-wash-border bg-accent-wash text-text")} title="Show every kind again">
+              {WAITING_FILTERS[kind]}<span aria-hidden className="text-text-secondary">×</span>
+            </button>
+          )}
+        </nav>
+        {kind === "reports" && <div className="flex justify-end"><WaitingDismissReports project={project} disabled={!total} /></div>}
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2 [scrollbar-width:thin]" data-waiting-list="">
+        {error && <p role="alert" className="flex items-center gap-2 p-3 text-xs text-error-ink">{error}<button type="button" className={`${TEXT_BUTTON} border border-border`} onClick={onRetry}>Retry</button></p>}
+        {!loaded && !error && <p className="flex items-center gap-2 p-3 text-xs text-text-secondary"><Loader2 className="size-3 animate-spin" />Loading…</p>}
+        {groups.map(g => (
+          <section key={g.id} aria-label={g.label} data-waiting-group={g.id}>
+            <h3 className="mx-1.5 mb-1 mt-2.5 flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-text-secondary">{g.label}<span className="tracking-normal tabular-nums">{g.rows.length}</span></h3>
+            {g.rows.map(c => <WaitingRow key={c.id} card={c} selected={c.id === currentId} unread={unread.has(c.id)} now={now} onSelect={() => onSelect(c)} />)}
+          </section>
+        ))}
+        {loaded && !groups.length && (
+          <div className="flex flex-col items-center gap-2 px-4 py-12 text-[12.5px] text-text-secondary">
+            <CheckCircle2 className="size-6 text-success" />
+            <p>{filtered ? "Nothing matches these filters." : "Nothing waiting."}</p>
+            {filtered && <button type="button" className={`${TEXT_BUTTON} border border-border bg-panel-2 text-text`} onClick={onReset}>Show everything</button>}
+          </div>
+        )}
+      </div>
+      <p className="hidden shrink-0 items-center gap-1 border-t border-border-soft px-3.5 py-2 text-[11px] text-text-secondary md:flex" data-waiting-hint="">
+        <Kbd>↑</Kbd><Kbd>↓</Kbd> move<span className="mx-1">·</span><Kbd>1</Kbd>–<Kbd>9</Kbd> answer<span className="mx-1">·</span><Kbd>E</Kbd> read<span className="mx-1">·</span><Kbd>R</Kbd> reply
+      </p>
+    </aside>
+  );
+}

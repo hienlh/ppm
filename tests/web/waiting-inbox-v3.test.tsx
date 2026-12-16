@@ -6,17 +6,31 @@ const { ReportActions } = await import("../../src/web/components/assistant/cards
 const { OutcomeCard } = await import("../../src/web/components/assistant/cards/outcome-card");
 const { CardWindowContext } = await import("../../src/web/components/assistant/cards/card-window-context");
 const { historicalCards } = await import("../../src/web/components/assistant/use-assistant-stream-timeline");
-const { waitingAge, waitingAppearance } = await import("../../src/web/components/assistant/waiting/waiting-item-meta");
+const { kindLook } = await import("../../src/web/components/assistant/waiting/waiting-kind-look");
+const { shortSpan } = await import("../../src/web/components/assistant/waiting/waiting-inbox-model");
+const { WaitingDetailHead } = await import("../../src/web/components/assistant/waiting/waiting-detail-head");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
 afterAll(uninstallDom);
 const report = { id: "report-v3", kind: "done", status: "open", title: "Preview", body: "", payload: {}, projectName: "alpha", sessionId: "manager", createdAt: Date.now(), updatedAt: 1, answer: null } as Card;
 
-test("window report keeps its kind header and exhausted Assistant wake notice", async () => {
-  const view = await mount(<CardWindowContext.Provider value={{ reply: null }}><OutcomeCard card={{ ...report, wakeStatus: "exhausted" }} onCard={() => {}} /></CardWindowContext.Provider>);
+test("window report is headed by the window (kind, project, title once) and keeps the exhausted Assistant wake notice", async () => {
+  const card = { ...report, wakeStatus: "exhausted" } as Card;
+  const view = await mount(<CardWindowContext.Provider value={{ reply: null, head: <WaitingDetailHead card={card} /> }}><OutcomeCard card={card} onCard={() => {}} /></CardWindowContext.Provider>);
   try {
-    expect(view.container.querySelector("[data-assistant-card] span.rounded-full")?.textContent).toBe("Done");
+    expect(view.container.querySelector("[data-assistant-card] [data-card-kind-label]")?.textContent).toBe("Done");
     expect(view.container.textContent).toContain("alpha");
+    // The title is the window head's, written once: the card does not repeat it.
+    expect(view.container.querySelectorAll("[data-card-title]").length).toBe(1);
     expect(view.container.textContent).toContain("The Assistant could not receive this report after three attempts.");
+    expect(view.container.textContent).toContain("Mark as read");
+    expect(view.container.textContent).not.toContain("OK (read)");
+  } finally { await view.unmount(); }
+});
+
+test("outside the window a report keeps its own header and its OK (read) button", async () => {
+  const view = await mount(<OutcomeCard card={report} onCard={() => {}} />);
+  try {
+    expect(view.container.querySelector("[data-card-kind-label]")?.textContent).toBe("Done");
     expect(view.container.textContent).toContain("OK (read)");
   } finally { await view.unmount(); }
 });
@@ -27,10 +41,11 @@ test("Miu keeps history without embedding any open waiting card", () => {
 });
 
 test("priority remains legible without colour and age never becomes negative", () => {
-  expect(waitingAppearance("urgent").label).toBe("Urgent decision");
-  expect(waitingAppearance("failed").label).toContain("Failed");
-  expect(waitingAge(10, 0)).toBe("waiting 0m");
-  expect(waitingAge(0, 4 * 3600_000)).toBe("waiting 4h");
+  expect(kindLook({ ...report, kind: "urgent" } as Card).label).toBe("Urgent decision");
+  expect(kindLook({ ...report, kind: "failed" } as Card).label).toBe("Failed");
+  expect(kindLook({ ...report, kind: "rules_change" } as Card).label).toBe("Rules change");
+  expect(shortSpan(Math.max(0, 0 - 10))).toBe("now");
+  expect(shortSpan(4 * 3600_000)).toBe("4h");
 });
 
 test("report reply sends the user's words unchanged and preserves explicit stale confirmation", async () => {

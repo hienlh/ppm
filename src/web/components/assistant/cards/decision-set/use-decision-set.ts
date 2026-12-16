@@ -38,6 +38,32 @@ function takeCard(card: AssistantCard): void {
 }
 
 /**
+ * What the server said about one card; returns the line to show when the card left the set. Shared
+ * with the waiting window's undoable answer, which sends the same way a little later.
+ */
+export function landOutcome(card: AssistantCard, answer: DecisionAnswer, outcome: SendOutcome): SetFlash | null {
+  setSending(card, false);
+  switch (outcome.status) {
+    case "sent":
+      forgetCard(card.id);
+      takeCard(outcome.card);
+      return { tone: "sent", text: `Sent “${card.title}”: ${answerLabel(card, answer)}` };
+    case "elsewhere":
+      forgetCard(card.id);
+      if (outcome.card) takeCard(outcome.card);
+      return { tone: "elsewhere", text: `“${card.title}”: ${outcome.message}` };
+    case "confirm":
+      setConfirm(card.id, outcome.question);
+      return null;
+    case "changed":
+    case "failed":
+      setNotice(card.id, outcome.message);
+      if (outcome.card) takeCard(outcome.card);
+      return null;
+  }
+}
+
+/**
  * Forgets what was picked for cards that left the waiting list, and starts the set clean once
  * nothing waits. Watches the whole list, not one surface's share of it: a project filter hiding a
  * card is not the card being answered.
@@ -118,28 +144,7 @@ export function useDecisionSet(scope: (card: AssistantCard) => boolean) {
     return null;
   }, [tabs]);
 
-  /** What the server said about one card; returns the line to show when the card left the set. */
-  const land = useCallback((card: AssistantCard, answer: DecisionAnswer, outcome: SendOutcome): SetFlash | null => {
-    setSending(card, false);
-    switch (outcome.status) {
-      case "sent":
-        forgetCard(card.id);
-        takeCard(outcome.card);
-        return { tone: "sent", text: `Sent “${card.title}”: ${answerLabel(card, answer)}` };
-      case "elsewhere":
-        forgetCard(card.id);
-        if (outcome.card) takeCard(outcome.card);
-        return { tone: "elsewhere", text: `“${card.title}”: ${outcome.message}` };
-      case "confirm":
-        setConfirm(card.id, outcome.question);
-        return null;
-      case "changed":
-      case "failed":
-        setNotice(card.id, outcome.message);
-        if (outcome.card) takeCard(outcome.card);
-        return null;
-    }
-  }, []);
+  const land = landOutcome;
 
   const sendOne = useCallback(async (card: AssistantCard, answer: DecisionAnswer, confirmAge = false) => {
     // One send per card at a time: a second press while the first is out does nothing.

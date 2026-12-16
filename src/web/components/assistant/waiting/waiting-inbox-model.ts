@@ -1,0 +1,108 @@
+/**
+ * What the "Waiting on you" inbox shows, as pure functions: the three groups (plus the
+ * "waiting for the manager" rows a reply opened), the type filter and its counts, the short time on
+ * a row, the header's summary line and the keys the list answers to. Nothing here reads a store, so
+ * every rule can be tested on its own.
+ */
+import type { AssistantCard } from "../../../../shared/assistant-cards";
+import { hasReplyRequest, isReportCard, waitingSplit } from "@/stores/assistant-open-cards-store";
+import { waitingView, type WaitingKind } from "./window-model";
+
+export type WaitingGroupId = "urgent" | "answer" | "read" | "result";
+
+/** In the order the list draws them. */
+export const WAITING_GROUPS: ReadonlyArray<readonly [WaitingGroupId, string]> = [
+  ["urgent", "Urgent"], ["answer", "Needs your answer"], ["read", "To read"], ["result", "Waiting for result"],
+];
+
+export function waitingGroupOf(card: AssistantCard): WaitingGroupId {
+  // A card already answered that is only waiting for the manager's result is not waiting on the user.
+  if (card.status !== "open" && hasReplyRequest(card)) return "result";
+  if (isReportCard(card)) return "read";
+  return card.kind === "urgent" ? "urgent" : "answer";
+}
+
+export interface WaitingGroup { id: WaitingGroupId; label: string; rows: AssistantCard[] }
+
+/** `rows` (already oldest first) split into the groups that have something in them. */
+export function groupWaitingRows(rows: readonly AssistantCard[]): WaitingGroup[] {
+  const sorted = [...rows].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  return WAITING_GROUPS
+    .map(([id, label]) => ({ id, label, rows: sorted.filter(c => waitingGroupOf(c) === id) }))
+    .filter(g => g.rows.length > 0);
+}
+
+/** The order the list is drawn in and `↑`/`↓` and "2 of 7" walk. */
+export const orderedWaitingRows = (rows: readonly AssistantCard[]): AssistantCard[] => groupWaitingRows(rows).flatMap(g => g.rows);
+
+/** The segmented control; each segment is one of the existing kind filters. */
+export const TYPE_FILTERS = [
+  { id: "all", label: "All", kind: null },
+  { id: "answer", label: "Needs answer", kind: "decisions" },
+  { id: "reports", label: "Reports", kind: "reports" },
+] as const satisfies ReadonlyArray<{ id: string; label: string; kind: WaitingKind | null }>;
+
+/** A kind a link or the Assistant asked for that the segmented control has no segment for. */
+export const isExtraKind = (kind: WaitingKind | null): boolean => kind !== null && !TYPE_FILTERS.some(t => t.kind === kind);
+
+/** How many cards each segment holds for `project`; the same views the list is made from. */
+export function typeCounts(cards: readonly AssistantCard[], project: string | null): Record<(typeof TYPE_FILTERS)[number]["id"], number> {
+  return {
+    all: waitingView(cards, project, null).length,
+    answer: waitingView(cards, project, "decisions").length,
+    reports: waitingView(cards, project, "reports").length,
+  };
+}
+
+/** "5 need an answer · 2 to read", with the manager's pending results named when there are any. */
+export function waitingSummary(cards: readonly AssistantCard[]): string {
+  if (!cards.length) return "All caught up";
+  const { decisions, reports, replies } = waitingSplit(cards);
+  return [`${decisions} need${decisions === 1 ? "s" : ""} an answer`, `${reports} to read`, ...(replies ? [`${replies} waiting for result`] : [])].join(" · ");
+}
+
+/** "20m", "3h", "2d": how long a card has waited, in the fewest words. */
+export function shortSpan(ms: number): string {
+  const minutes = Math.max(0, Math.floor(ms / 60_000));
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
+  return `${Math.floor(minutes / 1440)}d`;
+}
+
+/** The time on a row: red "due 20m" for a card that gives up by itself, else how long it has waited. */
+export function rowTime(card: AssistantCard, now = Date.now()): { text: string; due: boolean } {
+  const expires = card.payload.expiresAt;
+  if (expires && card.status === "open") return expires > now ? { text: `due ${shortSpan(expires - now)}`, due: true } : { text: "overdue", due: true };
+  return { text: shortSpan(now - card.createdAt), due: false };
+}
+
+/** The same, written out for the detail: "Waiting 20m". */
+export const waitedLabel = (card: AssistantCard, now = Date.now()): string => {
+  const t = rowTime(card, now);
+  return t.due ? (t.text === "overdue" ? "Overdue" : `Due in ${t.text.slice(4)}`) : t.text === "now" ? "Just now" : `Waiting ${t.text}`;
+};
+
+export type ShortcutAction =
+  | { type: "move"; by: 1 | -1 }
+  | { type: "choose"; index: number }
+  | { type: "read" }
+  | { type: "reply" };
+
+export interface ShortcutKey { key: string; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; inField: boolean }
+export interface ShortcutContext { hasCurrent: boolean; isReport: boolean; choices: number }
+
+/**
+ * What a key does in the list: ↑/↓ (or k/j) move, 1–9 choose that answer, E marks a report read, R
+ * opens the reply. Nothing fires while the user types, with a modifier held, or with nothing open.
+ */
+export function waitingShortcut(e: ShortcutKey, ctx: ShortcutContext): ShortcutAction | null {
+  if (e.inField || e.ctrlKey || e.metaKey || e.altKey || !ctx.hasCurrent) return null;
+  const key = e.key.toLowerCase();
+  if (key === "arrowdown" || key === "j") return { type: "move", by: 1 };
+  if (key === "arrowup" || key === "k") return { type: "move", by: -1 };
+  if (/^[1-9]$/.test(key)) return Number(key) <= ctx.choices ? { type: "choose", index: Number(key) - 1 } : null;
+  if (key === "e") return ctx.isReport ? { type: "read" } : null;
+  if (key === "r") return { type: "reply" };
+  return null;
+}

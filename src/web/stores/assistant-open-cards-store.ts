@@ -26,14 +26,20 @@ export interface WaitingFocus {
   nonce: number;
 }
 
+/** The last card that stopped waiting, as it was after it did (answered, dismissed…); `nonce` makes each new. */
+export interface DepartedCard { card: AssistantCard; nonce: number }
+
 interface OpenCardsState {
   error?: string | null;
   /** Null until the first answer. */
   cards: AssistantCard[] | null;
   focus: WaitingFocus | null;
+  /** What the inbox says in its toast ("Answered…", "Dismissed"); only a card that was in the list counts. */
+  departed: DepartedCard | null;
 }
 
-export const useOpenCardsStore = create<OpenCardsState>(() => ({ cards: null, focus: null }));
+export const useOpenCardsStore = create<OpenCardsState>(() => ({ cards: null, focus: null, departed: null }));
+let departures = 0;
 
 /** Whether a card is one the waiting counts include: a decision, or a report not seen yet. */
 export const hasReplyRequest = (card: AssistantCard): boolean => !!card.replyRequests?.some(r => r.state !== "closed");
@@ -145,7 +151,12 @@ export function focusWaitingCards(projectName: string | null, cardId?: string): 
 
 /** A card an action or an event brought: taken in at once, or dropped once it stopped waiting. */
 export function applyOpenCardResult(card: AssistantCard): void {
-  useOpenCardsStore.setState((s) => (s.cards ? { cards: applyOpenCard(s.cards, card) } : s));
+  useOpenCardsStore.setState((s) => {
+    if (!s.cards) return s;
+    const cards = applyOpenCard(s.cards, card);
+    const left = s.cards.some((c) => c.id === card.id) && !isWaitingCard(card);
+    return left ? { cards, departed: { card, nonce: ++departures } } : { cards };
+  });
 }
 
 /** The waiting cards, following them from the first mount where `enabled`. */

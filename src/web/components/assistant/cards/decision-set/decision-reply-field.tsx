@@ -11,7 +11,7 @@
  * transcript before sending" off, a tidied transcript sends this card at once (`onSendNow`).
  */
 import { useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { Paperclip, X } from "@/lib/icons";
+import { ArrowUp, Paperclip, X } from "@/lib/icons";
 import { cn, randomId } from "@/lib/utils";
 import { downscaleImage } from "@/lib/image-resize";
 import { MAX_REPLY_IMAGES, type ReplyImage } from "@/lib/decision-set/decision-set-model";
@@ -51,7 +51,7 @@ async function readPicture(file: File): Promise<ReplyImage | string> {
   return { id: randomId(), name: file.name || "pasted image", data, mediaType: scaled.file.type };
 }
 
-export function DecisionReplyField({ value, onChange, tone, focused, onFocus, inputRef, onKeyDown, placeholder, disabled, voiceTarget, onSendNow }: {
+export function DecisionReplyField({ value, onChange, tone, focused, onFocus, inputRef, onKeyDown, placeholder, disabled, voiceTarget, onSendNow, onSend, sendDisabled }: {
   value: ReplyValue;
   onChange: (next: ReplyValue) => void;
   tone: QuestionTone;
@@ -65,6 +65,9 @@ export function DecisionReplyField({ value, onChange, tone, focused, onFocus, in
   voiceTarget?: CardVoiceTarget | null;
   /** Sends this card's answer at once (a spoken answer with review off). */
   onSendNow?: (value: ReplyValue) => void;
+  /** With it, a send button ends the row (the waiting inbox, where the words are sent from the field itself). */
+  onSend?: () => void;
+  sendDisabled?: boolean;
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -131,6 +134,19 @@ export function DecisionReplyField({ value, onChange, tone, focused, onFocus, in
           >
             <Paperclip />
           </button>
+          {onSend && (
+            <button
+              type="button"
+              onClick={onSend}
+              disabled={disabled || sendDisabled}
+              aria-label="Send answer"
+              title="Send answer"
+              className={cn(SET_ICON_BUTTON, "bg-primary text-primary-foreground can-hover:enabled:hover:bg-primary/90 can-hover:enabled:hover:text-primary-foreground")}
+              data-decision-send=""
+            >
+              <ArrowUp />
+            </button>
+          )}
           <input
             ref={fileInput}
             type="file"
