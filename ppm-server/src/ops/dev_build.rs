@@ -882,6 +882,9 @@ mod tests {
         let pkg_dir = main.join(format!("node_modules/@hienlh/ppm-{PLAT}"));
         fs::create_dir_all(pkg_dir.join("web")).unwrap();
         fs::create_dir_all(pkg_dir.join("app")).unwrap();
+        // `npm install -g` leaves its `ppm` launcher in `<prefix>/bin`; a prefix without it is not npm's (ppm/258).
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::write(prefix.join("bin/ppm"), b"").unwrap();
         fs::write(pkg_dir.join("ppm"), b"old").unwrap();
         fs::write(pkg_dir.join("ppm-walk"), b"walk-old").unwrap();
         fs::write(pkg_dir.join("web/index.html"), b"old").unwrap();
