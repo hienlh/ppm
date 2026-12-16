@@ -34,7 +34,7 @@
 - A task's page refreshes when its schedules change; a milestone's wake-up is listed once.
 - A PPM server started by hand refuses a database a running PPM already holds.
 - Clearer log lines when a review-address connector fails or a named tunnel restarts.
-- An account that hits its spend limit is held until its reset and shown on its card, and the retry no longer sends your message more than once.
+- An account that hits its spend limit is held until its reset and shown on its card, and a retry no longer repeats your message.
 - Codex: an account out of credits is held and the chat moves to an allowed account; a stale stop notice clears.
 - Usage refreshes after an import and per account, recovers from a failed sign-in, and says why a read was skipped.
 - A Claude chat that cannot start within 60 seconds stops with a clear error and keeps its queued messages; account holds show in the chat.
