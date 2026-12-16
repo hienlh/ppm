@@ -389,7 +389,8 @@ impl ManagerSignals {
                 });
             }
         }
-        if *end.outcome == Outcome::Done || end.cancelled_by.is_some() || is_transient_stop(end.stop, end.error) {
+        if *end.outcome == Outcome::Done || end.cancelled_by.is_some() || is_transient_stop(end.stop, end.error)
+            || end.stop.is_some_and(|stop|matches!(stop["subtype"].as_str(),Some("error_accounts_capped"|"error_startup_timeout"))) {
             return;
         }
         let ended_at = (self.deps.now)();

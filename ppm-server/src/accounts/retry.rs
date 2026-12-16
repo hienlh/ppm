@@ -24,6 +24,20 @@ static DATED_RESET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)resets?\s+(?:on\s+)?(([A-Za-z]{3,9})\.?\s+([0-9]{1,2}),?\s+(?:at\s+)?([0-9]{1,2})(?::([0-9]{2}))?\s*(am|pm)?)").unwrap()
 });
 
+/// Zero keeps the Settings contract: try every eligible alternative. A positive
+/// value limits switches after a provider refusal, never pre-request cap routing.
+pub(crate) fn can_switch(max_retry: u64, switches: u64) -> bool {
+    max_retry == 0 || switches < max_retry
+}
+
+#[cfg(test)]
+#[test]
+fn account_retry_budget_matches_settings() {
+    assert!(can_switch(0, 100));
+    assert!(can_switch(3, 2));
+    assert!(!can_switch(3, 3));
+}
+
 pub(crate) enum Failure {
     Auth,
     Transient,

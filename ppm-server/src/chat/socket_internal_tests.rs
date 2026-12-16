@@ -53,6 +53,10 @@ while True:
     user = next_user()
     sid = user["session_id"]
     n += 1
+    rejection = os.path.join(here, "reject-first.json")
+    if os.path.exists(rejection) and len(open(os.path.join(here, "argv.log")).readlines()) <= json.load(open(rejection)):
+        send({"type": "assistant", "error": "rate_limit", "message": {"content": [{"type": "text", "text": "Rate limited"}]}})
+        continue
     for step in json.load(open(os.path.join(here, "steps.json"))):
         rid = "%s-%d" % (step["id"], n)
         send({"type": "control_request", "request_id": rid, "request": {"subtype": "hook_callback", "callback_id": "approve-write",
@@ -384,6 +388,123 @@ async fn a_warm_cli_takes_a_schedule_message_without_restarting() {
     assert_eq!(outcome.text, "answer 2", "the same CLI answered its second message");
     let starts = std::fs::read_to_string(st.cli_dir.join("argv.log")).unwrap();
     assert_eq!(starts.lines().count(), 1, "one CLI for both turns");
+}
+
+/// A cap changes the login fingerprint, closing the warm CLI as options_changed.
+/// Both deliveries must leave the queue and run on the account with room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capped_warm_cli_options_changed_dispatches_queued_messages() {
+    for max_retry in [0, 3] {
+        let st = setup(json!([]));
+        let server = st.server.clone();
+        crate::accounts::seed_claude_account(&server, "jim", "sk-ant-oat-test-jim");
+        crate::accounts::seed_claude_account(&server, "alden", "sk-ant-oat-test-alden");
+        crate::accounts::seed_claude_usage(&server, "jim", 0.1, 0.1);
+        crate::accounts::seed_claude_usage(&server, "alden", 0.1, 0.95);
+        let sid = new_chat(&server);
+        {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            crate::accounts::bind(&db, &sid, "claude", "jim").unwrap();
+            crate::basic::settings_store::put(&db, "account_max_retry", &json!(max_retry)).unwrap();
+        }
+        let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+        let mut events = chat.events();
+        chat.submit(json!({"type":"message","content":"warm","permissionMode":"default","clientMessageId":"warm","_fromUserSocket":true})).unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap().unwrap();
+            if ev["type"] == "done" { break; }
+        }
+        crate::accounts::seed_claude_usage(&server, "jim", 0.1, 0.95);
+        {
+            let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+            let mut a = crate::accounts::store::account(&db, "claude", "jim").unwrap().unwrap();
+            a["usageCaps"] = json!({"weekly":95});
+            crate::accounts::store::update(&db, "claude", &a).unwrap();
+        }
+        for id in ["queued-1", "queued-2"] {
+            chat.submit(json!({"type":"message","content":id,"permissionMode":"default","clientMessageId":id,"priority":"later"})).unwrap();
+        }
+        let mut starts = Vec::new();
+        let mut notices = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "status_update" { notices.push(ev["message"].as_str().unwrap_or_default().to_owned()); }
+                if ev["type"] == "turn_started" { starts.push(ev["clientMessageId"].clone()); }
+                if ev["type"] == "done" && starts.len() == 2 { break; }
+            }
+        }).await.expect("queued messages must run after options_changed");
+        assert_eq!(starts, vec![json!("queued-1"), json!("queued-2")]);
+        assert!(notices.iter().any(|n|n=="jim reached its 95% cap; switched to alden"),"{notices:?}");
+        assert_eq!(server.chats.phase("demo", &sid)["phase"], "idle");
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        let bound: String = db.query_row("SELECT account FROM managed_session_accounts WHERE session=? AND provider='claude'", [&sid], |r| r.get(0)).unwrap();
+        assert_eq!(bound, "alden");
+        assert_eq!(std::fs::read_to_string(st.cli_dir.join("argv.log")).unwrap().lines().count(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_capped_accounts_stop_initializing_and_show_a_waiting_report() {
+    for fail_report in [false,true] {
+    let st=setup(json!([]));
+    let server=st.server.clone();
+    crate::accounts::seed_claude_account(&server,"jim","sk-ant-oat-test-jim");
+    crate::accounts::seed_claude_usage(&server,"jim",0.1,0.95);
+    let sid=new_chat(&server);
+    {
+        let db=crate::storage::open_known(&server.home,Some(server.db_id)).unwrap();
+        db.execute("INSERT INTO chat_spawns(child,parent) VALUES(?1,'manager')",[&sid]).unwrap();
+        if fail_report {db.execute_batch("CREATE TRIGGER refuse_report BEFORE INSERT ON assistant_cards BEGIN SELECT RAISE(ABORT,'test report unavailable'); END;").unwrap();}
+        let mut a=crate::accounts::store::account(&db,"claude","jim").unwrap().unwrap();
+        a["usageCaps"]=json!({"weekly":95});
+        crate::accounts::store::update(&db,"claude",&a).unwrap();
+        crate::accounts::bind(&db,&sid,"claude","jim").unwrap();
+    }
+    let chat=open_for_delivery(server.clone(),"demo".into(),sid.clone()).await.unwrap();
+    let mut events=chat.events();
+    chat.submit(json!({"type":"message","content":"test","clientMessageId":"capped","_fromUserSocket":true})).unwrap();
+    tokio::time::timeout(Duration::from_secs(15),async {
+        while events.recv().await.unwrap()["type"]!="done" {}
+    }).await.expect("cap refusal must end initializing");
+    assert_eq!(server.chats.phase("demo",&sid)["phase"],"idle");
+    let db=crate::storage::open_known(&server.home,Some(server.db_id)).unwrap();
+    let status=crate::accounts::session_status::read(&db,&sid,"claude").unwrap();
+    assert_eq!(status["turnStop"]["subtype"],"error_accounts_capped");
+    assert_eq!(status["account"]["capState"]["blocked"]["cap"],95);
+    let count:i64=db.query_row("SELECT count(*) FROM assistant_cards WHERE session_id=? AND status='open' AND json_extract(payload_json,'$.accountHold')=1",[&sid],|r|r.get(0)).unwrap();
+    assert_eq!(count,if fail_report {0} else {1});
+    assert!(!st.cli_dir.join("argv.log").exists(),"no provider request was sent");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_retry_setting_limits_actual_provider_failure_switches() {
+    for maximum in [0,1,3] {
+        let st=setup(json!([]));let server=st.server.clone();
+        std::fs::write(st.cli_dir.join("reject-first.json"),"2").unwrap();
+        for id in ["a","b","c"] {
+            crate::accounts::seed_claude_account(&server,id,&format!("sk-ant-oat-test-{id}"));
+            crate::accounts::seed_claude_usage(&server,id,0.1,0.1);
+        }
+        let sid=new_chat(&server);
+        {let db=server._db_anchor.lock().unwrap();
+            crate::accounts::bind(&db,&sid,"claude","a").unwrap();
+            crate::basic::settings_store::put(&db,"account_max_retry",&json!(maximum)).unwrap();}
+        let chat=open_for_delivery(server.clone(),"demo".into(),sid.clone()).await.unwrap();
+        let mut events=chat.events();
+        chat.submit(json!({"type":"message","content":"test","clientMessageId":"retry","_fromUserSocket":true})).unwrap();
+        let mut errors=Vec::new();
+        tokio::time::timeout(Duration::from_secs(20),async {
+            loop {let ev=events.recv().await.unwrap();
+                if ev["type"]=="error" {errors.push(ev["message"].clone());}
+                if ev["type"]=="done" {break;}}
+        }).await.expect("retry budget terminates");
+        let starts=std::fs::read_to_string(st.cli_dir.join("argv.log")).unwrap().lines().count();
+        assert_eq!(starts,if maximum==1{2}else{3});
+        if maximum==1 {assert!(errors.iter().any(|e|e.as_str().unwrap_or_default().contains("configured retry limit")),"{errors:?}");}
+        else {assert!(errors.is_empty(),"{errors:?}");}
+    }
 }
 
 /// A browser frame cannot carry what only the server sets: `_internalOrigin` and the per-message options are dropped.

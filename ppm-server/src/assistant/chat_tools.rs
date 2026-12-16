@@ -27,6 +27,8 @@ use std::{
 
 #[path = "chat_media.rs"]
 mod media;
+#[path = "chat_account.rs"]
+mod account;
 
 pub(crate) const CHAT_STOP: &str = "chat_stop";
 pub(crate) const CHAT_ORGANIZE: &str = "chat_organize";
@@ -35,6 +37,8 @@ pub(crate) const CHAT_CHANGES: &str = "chat_changes";
 pub(crate) const CHAT_CHANGES_ANSWER: &str = "chat_changes_answer";
 
 pub(crate) const TOOLS: &[&str] = &[
+    "chat_account_status",
+    "chat_switch_account",
     "chat_send_media",
     CHAT_STOP,
     CHAT_ORGANIZE,
@@ -61,6 +65,7 @@ const REVERT_WARNING: &str = "Changes the files on disk; undo is available after
 
 /// The only routes the chat tools may call (`CHAT_ROUTES` in `assistant-chat-tools.ts`).
 pub(crate) const CHAT_ROUTES: &[Rule] = &[
+    allow("PUT", "/api/project/:project/chat/sessions/:id/account"),
     allow("PATCH", "/api/project/:project/chat/sessions/:id"),
     allow_query("DELETE", "/api/project/:project/chat/sessions/:id", &["providerId", "stopRunning"]),
     allow("PUT", "/api/project/:project/chat/sessions/:id/pin"),
@@ -628,6 +633,8 @@ pub(crate) async fn call(
         route: route_call::caller(s.clone(), CHAT_ROUTES),
     };
     match name {
+        "chat_account_status" => account::status(&ctx, &args).await.map(|v|(v,None)),
+        "chat_switch_account" => account::switch(&ctx, &args).await.map(|v|(v,None)),
         "chat_send_media" => media::send(&ctx, &args).await.map(|v| (v, None)),
         CHAT_STOP => chat_stop(&ctx, &args).await.map(|v| (v, None)),
         CHAT_ORGANIZE => chat_organize(&ctx, &args, clean_before_call).await.map(|v| (v, None)),
@@ -1804,7 +1811,7 @@ mod tests {
 
     #[test]
     fn chat_routes_all_pass_rule_problem() {
-        assert_eq!(CHAT_ROUTES.len(), 15);
+        assert_eq!(CHAT_ROUTES.len(), 16);
         for rule in CHAT_ROUTES {
             assert_eq!(route_call::rule_problem(rule), None, "{} {}", rule.method, rule.path);
         }
