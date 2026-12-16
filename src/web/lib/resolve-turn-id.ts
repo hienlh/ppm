@@ -11,7 +11,7 @@
  */
 import type { ChatMessage } from "../../types/chat";
 import { api } from "./api-client";
-import { boundTurnId } from "@/stores/turn-binding-store";
+import { boundTurnId, boundUuidTurnId, useTurnBindingStore } from "@/stores/turn-binding-store";
 import { TURN_ID_RE } from "../../shared/session-turn-ids";
 
 export interface TurnIdContext {
@@ -24,9 +24,12 @@ export interface TurnIdContext {
 export const TURN_ID_WAIT_MS = 120_000;
 const POLL_MS = 200;
 
-/** Steps 1 and 2: the id when it is already known, without asking anyone. */
-export function knownTurnId(message: Pick<ChatMessage, "turnId" | "clientId">): string | undefined {
-  return message.turnId ?? boundTurnId(message.clientId);
+/** Steps 1 and 2 (plus cached session+uuid bindings): the id when it is already known, without asking anyone. */
+export function knownTurnId(
+  message: Pick<ChatMessage, "turnId" | "clientId"> & Partial<Pick<ChatMessage, "sdkUuid">>,
+  sessionId?: string,
+): string | undefined {
+  return message.turnId ?? boundTurnId(message.clientId) ?? boundUuidTurnId(sessionId, message.sdkUuid);
 }
 
 /** Step 3: the session's index, by the message's record uuid. Null when it does not know. */
@@ -53,14 +56,18 @@ export async function resolveTurnId(
   ctx: TurnIdContext,
   opts: { waitMs?: number; signal?: AbortSignal } = {},
 ): Promise<string | null> {
-  const known = knownTurnId(current());
+  const known = knownTurnId(current(), ctx.sessionId);
   if (known) return known;
-  const resolved = await resolveByUuid(current(), ctx);
-  if (resolved) return resolved;
+  const before = current();
+  const resolved = await resolveByUuid(before, ctx);
+  if (resolved) {
+    if (before.sdkUuid) useTurnBindingStore.getState().bindUuid(ctx.sessionId, before.sdkUuid, resolved);
+    return resolved;
+  }
   const deadline = Date.now() + (opts.waitMs ?? TURN_ID_WAIT_MS);
   while (Date.now() < deadline && !opts.signal?.aborted) {
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-    const id = knownTurnId(current());
+    const id = knownTurnId(current(), ctx.sessionId);
     if (id) return id;
   }
   return null;

@@ -47,6 +47,8 @@ type UserBubbleProps = {
   prompt?: boolean;
   /** What names this message's turn, for Copy turn link; without it there is no such action. */
   turn?: Pick<ChatMessage, "turnId" | "turnN" | "clientId" | "sdkUuid">;
+  /** Override for the bookmark label when this message steered an earlier opening prompt. */
+  bookmarkText?: string;
   timestamp: string;
   projectName?: string;
   onFork?: () => void;
@@ -92,7 +94,7 @@ export function UserBubble(props: UserBubbleProps) {
 }
 
 /** User message bubble — full width, collapsible, with system tag badges */
-function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, timestamp, projectName, onFork, onEdit, onReply, onJumpToReply, replyAvailable, isEditing, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled }: UserBubbleProps & {
+function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, bookmarkText, timestamp, projectName, onFork, onEdit, onReply, onJumpToReply, replyAvailable, isEditing, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled }: UserBubbleProps & {
   parsed: ParsedUserMessage;
 }) {
   const { files, text, tags, command, terminalBlocks, idePath, agent, replyTo, turnRefs, taskRefs } = parsed;
@@ -220,7 +222,7 @@ function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, timest
             <CopyTurnLinkButton message={turn} projectName={projectName} sessionId={sessionId} providerId={providerId} />
           )}
           {turn && projectName && sessionId && (providerId === "claude" || providerId === "codex") && (
-            <BookmarkTurnButton message={turn} text={typedText(parsed)} projectName={projectName} sessionId={sessionId} providerId={providerId} />
+            <BookmarkTurnButton message={turn} text={bookmarkText ?? typedText(parsed)} projectName={projectName} sessionId={sessionId} providerId={providerId} />
           )}
           {onReply && <ActionButton icon={<RotateCcw className="size-3.5" />} label="Reply" title="Reply to this message" onClick={onReply} standardSize />}
           {onEdit && (
