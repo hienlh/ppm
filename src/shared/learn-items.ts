@@ -144,7 +144,12 @@ export function sessionLessonsText(raw: SessionLessons | null): string | null {
   const v = asSessionLessons(raw);
   if (!v) return null;
   const first = v.learned[0];
-  if (first) return "PPM learned: " + first.lesson + (v.learned.length > 1 ? " (+" + (v.learned.length - 1) + " more)" : "");
+  if (first) {
+    // A learned item with no text (an older ledger row) reads "PPM learned something", never "PPM learned: undefined".
+    const lesson = typeof first.lesson === "string" ? first.lesson.trim() : "";
+    const more = v.learned.length > 1 ? " (+" + (v.learned.length - 1) + " more)" : "";
+    return (lesson ? "PPM learned: " + lesson : "PPM learned something") + more;
+  }
   if (v.suggested) return "PPM suggested " + v.suggested + (v.suggested === 1 ? " lesson" : " lessons");
   return null;
 }

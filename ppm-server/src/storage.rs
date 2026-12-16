@@ -568,7 +568,8 @@ mod tests {
     fn overnight_tables_reach_a_database_at_versions_6_7_8_and_9() {
         // Schema 10 is ppm/154 D's, 9 is ppm/162's, 7 and 8 are ppm/154 B's and C's (`learn_*`). Whichever version a
         // database is at, the next open creates the overnight tables (a database is only skipped at or above the
-        // current version), keeps every learn table and the D column, and ends at the current version.
+        // current version), creates every learn table again (they are dropped here too) with the D column, and ends at the
+        // current version.
         let has = |db: &rusqlite::Connection, table: &str| {
             db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1").unwrap().exists([table]).unwrap()
         };
@@ -578,13 +579,16 @@ mod tests {
                 let db = super::open(dir.path()).unwrap().detach();
                 db.execute_batch(&format!(
                     "DROP TABLE overnight_events; DROP TABLE overnight_items; DROP TABLE overnight_nights; DROP TABLE overnight_settings;
+                     DROP TABLE learn_effects; DROP TABLE learn_ledger; DROP TABLE learn_reviews; DROP TABLE learn_backoff;
+                     DROP TABLE learn_spend; DROP TABLE learn_items;
                      PRAGMA user_version = {older};"
                 ))
                 .unwrap();
                 assert!(!has(&db, "overnight_nights"));
+                assert!(!has(&db, "learn_items"), "the learn tables are gone before the open that must create them again");
             }
             let db = super::open(dir.path()).unwrap().detach();
-            for table in ["learn_items", "learn_effects", "learn_ledger", "overnight_settings", "overnight_nights", "overnight_items", "overnight_events"] {
+            for table in ["learn_items", "learn_effects", "learn_ledger", "learn_spend", "learn_backoff", "learn_reviews", "overnight_settings", "overnight_nights", "overnight_items", "overnight_events"] {
                 assert!(has(&db, table), "a database at version {older} has {table} after its next open");
             }
             let replaces: bool = db
