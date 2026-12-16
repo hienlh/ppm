@@ -290,10 +290,14 @@ pub(super) async fn delete(State(s): State<Server>, Path(id): Path<String>) -> a
             {
                 let _ = std::fs::remove_dir_all(dir);
             }
-            db.execute(
+            // The account, its chats' bindings and its stored readings go together or not at all (ppm/184).
+            let tx = db.unchecked_transaction()?;
+            tx.execute(
                 "DELETE FROM managed_accounts WHERE provider='codex' AND id=?",
-                [id],
+                [&id],
             )?;
+            super::orphans::forget_account(&tx, "codex", &id)?;
+            tx.commit()?;
         }
         Ok(api::ok(json!({"removed":true})))
     })

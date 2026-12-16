@@ -312,10 +312,14 @@ pub(super) async fn add(
 
 pub(super) async fn delete(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     api::db(s, move |db| {
-        db.execute(
+        // The account, its chats' bindings and its stored readings go together or not at all (ppm/184).
+        let tx = db.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM managed_accounts WHERE provider='claude' AND id=?",
-            [id],
+            [&id],
         )?;
+        super::orphans::forget_account(&tx, "claude", &id)?;
+        tx.commit()?;
         Ok(api::ok(json!({"deleted":true})))
     })
     .await
