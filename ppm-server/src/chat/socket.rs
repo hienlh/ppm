@@ -9142,10 +9142,12 @@ impl Turn {
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
+                            // Warm before the idle phase goes out: a mode picked the moment the chat shows idle must find a
+                            // chat that keeps its subprocess for the next turn, or it is dropped (ppm/189).
+                            self.preview.lock().unwrap().warm = true;
                             if stopped {self.stopped_idle();} else {self.claude_done(done);}
                             #[cfg(test)]
                             self.test_hold_after_idle().await;
-                            self.preview.lock().unwrap().warm = true;
                             // `continueInNewMode`: the old policy is gone with the turn that kept it, whichever way it
                             // ended, and the next turn's app-server resumes the thread in the stored mode. A turn stopped
                             // for the mode goes on in it, unless a message queued meanwhile already does.
