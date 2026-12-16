@@ -4,11 +4,19 @@
 //! alone, never from guessing at `.old` and `.new` folders: a model installed for the first time leaves no `.old`, and a
 //! crash while the old copies are being removed must finish the removal, not undo an install that already succeeded.
 //!
-//! Order: journal (`swapping`) → copy the old metadata files to `*.old` → per folder `target`→`target.old`, `staged`→
-//! `target` → write the metadata → journal (`committed`) → remove every `.old` → remove the journal.
+//! Order: journal (`swapping`) → copy the old metadata files to `*.old` (each through a synced temporary file and a
+//! rename, so a `.old` is always whole) → per folder `target`→`target.old`, `staged`→`target` → write the metadata →
+//! journal (`committed`) → remove every `.old` → remove the journal.
+//!
+//! The journal is trusted only as far as the [`Scope`] the catalog gives: two phases, the component folders and the
+//! metadata files, and no symbolic link on the way to any of them. A journal that is unreadable, names anything else, or
+//! whose undo or clean-up fails is kept, and no other install or removal runs until it is dealt with ([`unresolved`]).
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+const SWAPPING: &str = "swapping";
+const COMMITTED: &str = "committed";
 
 /// A staged folder that replaces `target`.
 pub(crate) struct Swap {
@@ -22,13 +30,31 @@ pub(crate) struct FileWrite {
     pub bytes: Vec<u8>,
 }
 
+/// Every folder and file a transaction under `root` may touch, relative to it: what the catalog names, nothing a journal
+/// says.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Scope {
+    dirs: Vec<String>,
+    files: Vec<String>,
+}
+
+impl Scope {
+    /// Paths outside `root` are left out, so they can never be touched.
+    pub(crate) fn new(root: &Path, dirs: &[PathBuf], files: &[PathBuf]) -> Scope {
+        let keep = |ps: &[PathBuf]| ps.iter().filter_map(|p| rel(root, p).ok()).collect();
+        Scope { dirs: keep(dirs), files: keep(files) }
+    }
+}
+
 /// Test seams: where the step fails (and is undone) or where the process "dies" (nothing undone until [`recover`]).
-/// Points are `rename:<n>` (the n-th folder, after its old copy was moved aside), `write:<n>` (the n-th file),
-/// `after-renames` and `cleanup` (after the first old copy is removed).
+/// Points are `backup:<n>` (half-way through copying the n-th old file), `rename:<n>` (the n-th folder, after its old copy
+/// was moved aside), `write:<n>` (the n-th file), `after-renames` and `cleanup` (after the first old copy is removed).
+/// `fail_undo: "restore"` fails the undo after its first file is put back.
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Faults {
     pub fail: Option<String>,
     pub crash: Option<String>,
+    pub fail_undo: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -50,12 +76,32 @@ enum Stop {
     Crash,
 }
 
+impl Stop {
+    fn message(self) -> String {
+        match self {
+            Stop::Fail(e) => e,
+            Stop::Crash => "crashed (test)".into(),
+        }
+    }
+}
+
+fn suffixed(p: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", p.display()))
+}
+
 fn old_of(p: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.old", p.display()))
+    suffixed(p, ".old")
 }
 
 fn tmp_of(p: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.tmp", p.display()))
+    suffixed(p, ".tmp")
+}
+
+fn sync_parent(path: &Path) {
+    if let Some(dir) = path.parent() {
+        // Best effort: makes a rename itself survive a power cut (not possible on Windows).
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
 }
 
 /// Writes `bytes` to `path` through a synced temporary file and a rename, so the file is either the old one or the new
@@ -68,10 +114,24 @@ pub(crate) fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        // Best effort: makes the rename itself survive a power cut (not possible on Windows).
-        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    sync_parent(path);
+    Ok(())
+}
+
+/// Copies `src` to `dst` the way [`write_durable`] writes: `dst` appears only once it is whole.
+fn copy_durable(src: &Path, dst: &Path, faults: &Faults, n: usize) -> Result<(), Stop> {
+    let bytes = std::fs::read(src).map_err(io)?;
+    let tmp = tmp_of(dst);
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(io)?;
+        let half = bytes.len() / 2;
+        f.write_all(&bytes[..half]).map_err(io)?;
+        point(faults, &format!("backup:{n}"))?;
+        f.write_all(&bytes[half..]).map_err(io)?;
+        f.sync_all().map_err(io)?;
     }
+    std::fs::rename(&tmp, dst).map_err(io)?;
+    sync_parent(dst);
     Ok(())
 }
 
@@ -89,28 +149,103 @@ fn io(e: std::io::Error) -> Stop {
     Stop::Fail(e.to_string())
 }
 
+/// `Ok` when it was done or there was nothing to do: an undo or a clean-up run again after a crash finds some of its
+/// work already done.
+fn done_or_gone(r: std::io::Result<()>, what: &str, p: &Path) -> Result<(), String> {
+    match r {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not {what} {}: {e}", p.display())),
+    }
+}
+
 fn rel(root: &Path, p: &Path) -> Result<String, String> {
     p.strip_prefix(root).map(|r| r.to_string_lossy().into_owned()).map_err(|_| format!("{} is outside {}", p.display(), root.display()))
+}
+
+fn is_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+/// `root/rel`, when no folder from `root` down to it, and none of the names this module puts beside it, is a symbolic
+/// link (one would take a rename or a removal somewhere else).
+fn resolved(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut p = root.to_path_buf();
+    if is_link(&p) {
+        return Err(format!("{} is a symbolic link", p.display()));
+    }
+    for c in Path::new(rel).components() {
+        let Component::Normal(name) = c else { return Err(format!("{rel} is not a plain relative path")) };
+        p.push(name);
+        if is_link(&p) {
+            return Err(format!("{} is a symbolic link", p.display()));
+        }
+    }
+    for beside in [old_of(&p), suffixed(&p, ".new"), tmp_of(&p), tmp_of(&old_of(&p))] {
+        if is_link(&beside) {
+            return Err(format!("{} is a symbolic link", beside.display()));
+        }
+    }
+    Ok(p)
+}
+
+/// The journal as far as the scope allows it: one of the two phases, and only folders and files the catalog names.
+fn check(root: &Path, scope: &Scope, j: &Journal) -> Result<(), String> {
+    if j.phase != SWAPPING && j.phase != COMMITTED {
+        return Err(format!("names an unknown phase {:?}", j.phase));
+    }
+    for (items, allowed, kind) in [(&j.dirs, &scope.dirs, "folder"), (&j.files, &scope.files, "file")] {
+        for item in items {
+            if !allowed.contains(&item.path) {
+                return Err(format!("names {:?}, which is not a voice model {kind}", item.path));
+            }
+            resolved(root, &item.path)?;
+        }
+    }
+    Ok(())
 }
 
 fn save(journal_path: &Path, j: &Journal) -> std::io::Result<()> {
     write_durable(journal_path, &serde_json::to_vec(j).unwrap_or_default())
 }
 
-/// Swaps `swaps` in and writes `writes`, all under `root` (the voice reply folder), journalled in `journal_path`.
-/// On `Err` everything is as it was before, unless a test asked for a crash.
-pub(crate) fn commit(root: &Path, journal_path: &Path, swaps: &[Swap], writes: &[FileWrite], faults: &Faults) -> Result<(), String> {
+/// Whether a journal is waiting to be finished or undone: until it is, no install or removal may run.
+pub(crate) fn unresolved(journal_path: &Path) -> bool {
+    exists(journal_path)
+}
+
+/// Swaps `swaps` in and writes `writes`, all under `root` (the voice reply folder) and within `scope`, journalled in
+/// `journal_path`. Refused while an earlier journal is unresolved. On `Err` everything is as it was before, unless putting
+/// it back failed too (the error says so, and the journal is kept for [`recover`]) or a test asked for a crash.
+pub(crate) fn commit(root: &Path, journal_path: &Path, scope: &Scope, swaps: &[Swap], writes: &[FileWrite], faults: &Faults) -> Result<(), String> {
+    if unresolved(journal_path) {
+        return Err("an earlier voice model install was interrupted and is not finished or undone yet".into());
+    }
     let mut journal = Journal {
-        phase: "swapping".into(),
-        dirs: swaps.iter().map(|s| Ok(Item { path: rel(root, &s.target)?, had_old: s.target.exists() })).collect::<Result<_, String>>()?,
-        files: writes.iter().map(|w| Ok(Item { path: rel(root, &w.path)?, had_old: w.path.exists() })).collect::<Result<_, String>>()?,
+        phase: SWAPPING.into(),
+        dirs: swaps.iter().map(|s| Ok(Item { path: rel(root, &s.target)?, had_old: exists(&s.target) })).collect::<Result<_, String>>()?,
+        files: writes.iter().map(|w| Ok(Item { path: rel(root, &w.path)?, had_old: exists(&w.path) })).collect::<Result<_, String>>()?,
     };
+    check(root, scope, &journal)?;
+    // A `.old` left from before would be taken for this step's old copy by an undo.
+    for item in &journal.dirs {
+        let p = root.join(&item.path);
+        done_or_gone(std::fs::remove_dir_all(old_of(&p)), "remove", &old_of(&p))?;
+    }
+    for item in &journal.files {
+        let p = root.join(&item.path);
+        done_or_gone(std::fs::remove_file(old_of(&p)), "remove", &old_of(&p))?;
+        done_or_gone(std::fs::remove_file(tmp_of(&old_of(&p))), "remove", &tmp_of(&old_of(&p)))?;
+    }
     save(journal_path, &journal).map_err(|e| e.to_string())?;
     let steps = (|| -> Result<(), Stop> {
-        for (item, w) in journal.files.iter().zip(writes) {
+        for (n, (item, w)) in journal.files.iter().zip(writes).enumerate() {
             if item.had_old {
-                std::fs::copy(&w.path, old_of(&w.path)).map_err(io)?;
-                std::fs::File::open(old_of(&w.path)).and_then(|f| f.sync_all()).map_err(io)?;
+                copy_durable(&w.path, &old_of(&w.path), faults, n)?;
             }
         }
         for (n, (item, s)) in journal.dirs.iter().zip(swaps).enumerate() {
@@ -132,90 +267,117 @@ pub(crate) fn commit(root: &Path, journal_path: &Path, swaps: &[Swap], writes: &
     })();
     match steps {
         Err(Stop::Crash) => return Err("crashed (test)".into()),
-        Err(Stop::Fail(e)) => {
-            roll_back(root, &journal);
-            let _ = std::fs::remove_file(journal_path);
-            return Err(e);
-        }
+        Err(Stop::Fail(e)) => return Err(undo(root, journal_path, &journal, faults, e)),
         Ok(()) => {}
     }
-    journal.phase = "committed".into();
+    journal.phase = COMMITTED.into();
     if let Err(e) = save(journal_path, &journal) {
-        // The metadata is written but not marked committed: undo it all, so no half-recorded install remains.
-        journal.phase = "swapping".into();
-        roll_back(root, &journal);
-        let _ = std::fs::remove_file(journal_path);
-        return Err(e.to_string());
+        // The metadata is written but not marked committed (the journal on disk still says swapping): undo it all, so
+        // no half-recorded install remains.
+        journal.phase = SWAPPING.into();
+        return Err(undo(root, journal_path, &journal, faults, e.to_string()));
     }
     match clean_up(root, journal_path, &journal, faults) {
         Err(Stop::Crash) => Err("crashed (test)".into()),
-        // The install stands; a leftover `.old` is removed at the next start.
-        _ => Ok(()),
+        Err(Stop::Fail(e)) => {
+            // The install stands; the journal stays, and the clean-up is finished before the next install or removal.
+            plog!(Warn, "tts", "", "a voice model was installed, but removing its old copies failed (retried before the next change): {e}");
+            Ok(())
+        }
+        Ok(()) => Ok(()),
     }
 }
 
-/// Puts every folder and file back as the journal found them.
-fn roll_back(root: &Path, j: &Journal) {
-    for item in &j.files {
+/// Undoes a failed step; the error to answer with. The journal goes only once everything is back.
+fn undo(root: &Path, journal_path: &Path, j: &Journal, faults: &Faults, e: String) -> String {
+    match roll_back(root, j, faults) {
+        Ok(()) => {
+            // Left behind, it is only undone again (finding everything back) before the next change.
+            let _ = std::fs::remove_file(journal_path);
+            e
+        }
+        Err(e2) => format!("{e}; putting the previous files back failed too, retried before the next change: {e2}"),
+    }
+}
+
+/// Puts every folder and file back as the journal found them. Run again after it stopped part-way, it finishes the job.
+fn roll_back(root: &Path, j: &Journal, faults: &Faults) -> Result<(), String> {
+    for (n, item) in j.files.iter().enumerate() {
         let path = root.join(&item.path);
-        let _ = std::fs::remove_file(tmp_of(&path));
+        done_or_gone(std::fs::remove_file(tmp_of(&path)), "remove", &tmp_of(&path))?;
+        done_or_gone(std::fs::remove_file(tmp_of(&old_of(&path))), "remove", &tmp_of(&old_of(&path)))?;
         if item.had_old {
-            if old_of(&path).exists() {
-                let _ = std::fs::rename(old_of(&path), &path);
+            // No `.old` means the old file was never overwritten (the writes come after every copy is whole), or it was
+            // already put back.
+            if exists(&old_of(&path)) {
+                std::fs::rename(old_of(&path), &path).map_err(|e| format!("could not put back {}: {e}", path.display()))?;
             }
         } else {
-            let _ = std::fs::remove_file(&path);
+            done_or_gone(std::fs::remove_file(&path), "remove", &path)?;
+        }
+        if n == 0 && faults.fail_undo.as_deref() == Some("restore") {
+            return Err("failed at restore (test)".into());
         }
     }
     for item in j.dirs.iter().rev() {
         let target = root.join(&item.path);
         if item.had_old {
-            // No `.old` means the old folder was never moved aside: it is still the target.
-            if old_of(&target).exists() {
-                let _ = std::fs::remove_dir_all(&target);
-                let _ = std::fs::rename(old_of(&target), &target);
+            // No `.old` means the old folder was never moved aside, or was already put back: it is the target.
+            if exists(&old_of(&target)) {
+                done_or_gone(std::fs::remove_dir_all(&target), "remove", &target)?;
+                std::fs::rename(old_of(&target), &target).map_err(|e| format!("could not put back {}: {e}", target.display()))?;
             }
         } else {
-            let _ = std::fs::remove_dir_all(&target);
+            done_or_gone(std::fs::remove_dir_all(&target), "remove", &target)?;
         }
-        let _ = std::fs::remove_dir_all(PathBuf::from(format!("{}.new", target.display())));
+        let staged = suffixed(&target, ".new");
+        done_or_gone(std::fs::remove_dir_all(&staged), "remove", &staged)?;
     }
+    Ok(())
 }
 
 fn clean_up(root: &Path, journal_path: &Path, j: &Journal, faults: &Faults) -> Result<(), Stop> {
     let mut first = true;
     for item in j.dirs.iter().filter(|i| i.had_old) {
         let old = old_of(&root.join(&item.path));
-        if old.exists() {
-            std::fs::remove_dir_all(&old).map_err(io)?;
-        }
+        done_or_gone(std::fs::remove_dir_all(&old), "remove", &old).map_err(Stop::Fail)?;
         if std::mem::take(&mut first) {
             point(faults, "cleanup")?;
         }
     }
     for item in j.files.iter().filter(|i| i.had_old) {
-        let _ = std::fs::remove_file(old_of(&root.join(&item.path)));
+        let old = old_of(&root.join(&item.path));
+        done_or_gone(std::fs::remove_file(&old), "remove", &old).map_err(Stop::Fail)?;
     }
     std::fs::remove_file(journal_path).map_err(io)
 }
 
-/// At start, before anything reads which models are installed: an install interrupted while swapping is undone, one
-/// interrupted after it was committed has its old copies removed. What was done, if anything.
-pub(crate) fn recover(root: &Path, journal_path: &Path) -> Option<&'static str> {
-    let text = std::fs::read_to_string(journal_path).ok()?;
-    let Ok(j) = serde_json::from_str::<Journal>(&text) else {
-        // Unreadable: written by nothing but `commit`, so it was cut while being written, before any rename.
-        let _ = std::fs::remove_file(journal_path);
-        return Some("dropped an unreadable journal");
-    };
-    if j.phase == "committed" {
-        let _ = clean_up(root, journal_path, &j, &Faults::default());
-        let _ = std::fs::remove_file(journal_path);
-        Some("finished")
+/// At start and before any install or removal: an install interrupted while swapping is undone, one interrupted after it
+/// was committed has its old copies removed. `Ok(None)` when there was nothing to do, `Ok(Some(what was done))`, or `Err`
+/// with the journal kept: unreadable, outside the scope, or its undo or clean-up failed (tried again next time).
+pub(crate) fn recover(root: &Path, journal_path: &Path, scope: &Scope) -> Result<Option<&'static str>, String> {
+    recover_with(root, journal_path, scope, &Faults::default())
+}
+
+fn recover_with(root: &Path, journal_path: &Path, scope: &Scope, faults: &Faults) -> Result<Option<&'static str>, String> {
+    if !unresolved(journal_path) {
+        return Ok(None);
+    }
+    let kept = |why: String| format!("the voice model install journal {} {why}; it is kept, and installs and removals wait until it is dealt with", journal_path.display());
+    if is_link(journal_path) {
+        return Err(kept("is a symbolic link".into()));
+    }
+    let text = std::fs::read(journal_path).map_err(|e| kept(format!("cannot be read ({e})")))?;
+    // `commit` writes it whole or not at all, so an unreadable one is not one it wrote.
+    let j = serde_json::from_slice::<Journal>(&text).map_err(|e| kept(format!("is not one PPM wrote ({e})")))?;
+    check(root, scope, &j).map_err(kept)?;
+    if j.phase == COMMITTED {
+        clean_up(root, journal_path, &j, faults).map_err(|e| kept(format!("could not be finished ({})", e.message())))?;
+        Ok(Some("finished"))
     } else {
-        roll_back(root, &j);
-        let _ = std::fs::remove_file(journal_path);
-        Some("rolled back")
+        roll_back(root, &j, faults).map_err(|e| kept(format!("could not be undone ({e})")))?;
+        std::fs::remove_file(journal_path).map_err(|e| kept(format!("was undone but could not be removed ({e})")))?;
+        Ok(Some("rolled back"))
     }
 }
 
@@ -224,9 +386,27 @@ mod tests {
     use super::*;
 
     struct Fixture {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         root: PathBuf,
         journal: PathBuf,
+        scope: Scope,
+    }
+
+    impl Fixture {
+        fn commit(&self, swaps: &[Swap], writes: &[FileWrite], faults: Faults) -> Result<(), String> {
+            commit(&self.root, &self.journal, &self.scope, swaps, writes, &faults)
+        }
+        fn recover(&self) -> Result<Option<&'static str>, String> {
+            recover(&self.root, &self.journal, &self.scope)
+        }
+    }
+
+    fn fail(at: &str) -> Faults {
+        Faults { fail: Some(at.into()), ..Default::default() }
+    }
+
+    fn crash(at: &str) -> Faults {
+        Faults { crash: Some(at.into()), ..Default::default() }
     }
 
     /// `root/lib` (old "L0"), `root/models/m` absent (fresh), `root/meta-a.json` old "A0", `root/meta-b.json` absent;
@@ -242,7 +422,8 @@ mod tests {
         let swaps = vec![Swap { staged: root.join("lib.new"), target: root.join("lib") }, Swap { staged: root.join("models/m.new"), target: root.join("models/m") }];
         let writes = vec![FileWrite { path: root.join("meta-a.json"), bytes: b"A1".to_vec() }, FileWrite { path: root.join("meta-b.json"), bytes: b"B1".to_vec() }];
         let journal = root.join("txn.json");
-        (Fixture { _dir: dir, root, journal }, swaps, writes)
+        let scope = Scope::new(&root, &[root.join("lib"), root.join("models/m")], &[root.join("meta-a.json"), root.join("meta-b.json")]);
+        (Fixture { dir, root, journal, scope }, swaps, writes)
     }
 
     fn read(p: &Path) -> Option<String> {
@@ -256,7 +437,7 @@ mod tests {
             for e in std::fs::read_dir(dir).unwrap() {
                 let p = e.unwrap().path();
                 out.push(p.strip_prefix(base).unwrap().to_string_lossy().into_owned());
-                if p.is_dir() {
+                if p.is_dir() && !is_link(&p) {
                     walk(base, &p, out);
                 }
             }
@@ -269,7 +450,7 @@ mod tests {
     fn assert_as_before(f: &Fixture) {
         assert_eq!(read(&f.root.join("lib/f")).as_deref(), Some("L0"), "the old library is back");
         assert!(!f.root.join("models/m").exists(), "a folder that had no old copy is removed");
-        assert_eq!(read(&f.root.join("meta-a.json")).as_deref(), Some("A0"), "old metadata is back");
+        assert_eq!(std::fs::read(f.root.join("meta-a.json")).unwrap(), b"A0", "old metadata is back, byte for byte");
         assert!(!f.root.join("meta-b.json").exists(), "metadata that did not exist is removed");
         let left = listing(&f.root);
         assert!(left.iter().all(|p| ["lib", "lib/f", "meta-a.json", "models", "lib.new", "lib.new/f"].contains(&p.as_str())), "{left:?}");
@@ -287,14 +468,14 @@ mod tests {
     #[test]
     fn a_commit_swaps_every_folder_writes_the_metadata_and_leaves_no_old_copy() {
         let (f, swaps, writes) = fixture();
-        commit(&f.root, &f.journal, &swaps, &writes, &Faults::default()).unwrap();
+        f.commit(&swaps, &writes, Faults::default()).unwrap();
         assert_installed(&f);
     }
 
     #[test]
     fn a_failed_second_metadata_write_undoes_the_first_write_and_every_folder() {
         let (f, swaps, writes) = fixture();
-        let err = commit(&f.root, &f.journal, &swaps, &writes, &Faults { fail: Some("write:1".into()), ..Default::default() }).unwrap_err();
+        let err = f.commit(&swaps, &writes, fail("write:1")).unwrap_err();
         assert!(err.contains("write:1"), "{err}");
         assert_as_before(&f);
     }
@@ -302,24 +483,24 @@ mod tests {
     #[test]
     fn a_failed_first_metadata_write_undoes_every_folder() {
         let (f, swaps, writes) = fixture();
-        commit(&f.root, &f.journal, &swaps, &writes, &Faults { fail: Some("write:0".into()), ..Default::default() }).unwrap_err();
+        f.commit(&swaps, &writes, fail("write:0")).unwrap_err();
         assert_as_before(&f);
     }
 
     #[test]
     fn a_failed_second_rename_puts_the_first_folder_back() {
         let (f, swaps, writes) = fixture();
-        commit(&f.root, &f.journal, &swaps, &writes, &Faults { fail: Some("rename:1".into()), ..Default::default() }).unwrap_err();
+        f.commit(&swaps, &writes, fail("rename:1")).unwrap_err();
         assert_as_before(&f);
     }
 
     #[test]
     fn a_crash_after_the_last_rename_is_undone_at_start_even_for_a_folder_that_had_no_old_copy() {
         let (f, swaps, writes) = fixture();
-        commit(&f.root, &f.journal, &swaps, &writes, &Faults { crash: Some("after-renames".into()), ..Default::default() }).unwrap_err();
+        f.commit(&swaps, &writes, crash("after-renames")).unwrap_err();
         // What a guess from `.old`/`.new` would miss: the fresh folder is in place with nothing beside it.
         assert!(f.root.join("models/m/f").exists() && !f.root.join("models/m.old").exists() && !f.root.join("models/m.new").exists());
-        assert_eq!(recover(&f.root, &f.journal), Some("rolled back"));
+        assert_eq!(f.recover(), Ok(Some("rolled back")));
         assert_as_before(&f);
     }
 
@@ -328,22 +509,149 @@ mod tests {
         let (f, swaps, writes) = fixture();
         std::fs::create_dir_all(f.root.join("models/m")).unwrap();
         std::fs::write(f.root.join("models/m/f"), "M0").unwrap();
-        commit(&f.root, &f.journal, &swaps, &writes, &Faults { crash: Some("cleanup".into()), ..Default::default() }).unwrap_err();
+        f.commit(&swaps, &writes, crash("cleanup")).unwrap_err();
         assert!(f.root.join("models/m.old").exists(), "the second old copy is still there");
-        assert_eq!(recover(&f.root, &f.journal), Some("finished"));
+        assert_eq!(f.recover(), Ok(Some("finished")));
         assert_installed(&f);
     }
 
     #[test]
     fn a_crash_before_any_rename_is_undone_and_no_journal_means_nothing_to_do() {
         let (f, swaps, writes) = fixture();
-        commit(&f.root, &f.journal, &swaps, &writes, &Faults { crash: Some("rename:0".into()), ..Default::default() }).unwrap_err();
+        f.commit(&swaps, &writes, crash("rename:0")).unwrap_err();
         assert!(f.root.join("lib.old").exists() && !f.root.join("lib").exists(), "died with the library moved aside");
-        assert_eq!(recover(&f.root, &f.journal), Some("rolled back"));
+        assert_eq!(f.recover(), Ok(Some("rolled back")));
         assert_as_before(&f);
-        assert_eq!(recover(&f.root, &f.journal), None);
-        std::fs::write(&f.journal, "{cut").unwrap();
-        assert_eq!(recover(&f.root, &f.journal), Some("dropped an unreadable journal"));
+        assert_eq!(f.recover(), Ok(None));
+    }
+
+    #[test]
+    fn a_crash_half_way_through_copying_an_old_file_never_puts_a_partial_copy_back() {
+        let (f, swaps, writes) = fixture();
+        let original = b"{\"supertonic-3\":{\"at\":\"2026-12-01T00:00:00Z\"}}".to_vec();
+        std::fs::write(f.root.join("meta-a.json"), &original).unwrap();
+        f.commit(&swaps, &writes, crash("backup:0")).unwrap_err();
+        assert!(!f.root.join("meta-a.json.old").exists(), "no `.old` until the copy is whole");
+        assert!(std::fs::read(f.root.join("meta-a.json.old.tmp")).unwrap().len() < original.len(), "the cut copy is only the temporary file");
+        assert_eq!(f.recover(), Ok(Some("rolled back")));
+        assert_eq!(std::fs::read(f.root.join("meta-a.json")).unwrap(), original, "the original, byte for byte");
+        assert!(!f.root.join("meta-a.json.old.tmp").exists() && !f.journal.exists());
+        // And failing there (not dying) is undone at once, the same way.
+        f.commit(&swaps, &writes, fail("backup:0")).unwrap_err();
+        assert_eq!(std::fs::read(f.root.join("meta-a.json")).unwrap(), original);
+        assert!(!f.root.join("meta-a.json.old.tmp").exists() && !f.journal.exists());
+    }
+
+    #[test]
+    fn an_undo_that_fails_keeps_the_journal_blocks_the_next_commit_and_is_finished_by_recover() {
+        let (f, swaps, writes) = fixture();
+        let err = f.commit(&swaps, &writes, Faults { fail: Some("write:1".into()), fail_undo: Some("restore".into()), ..Default::default() }).unwrap_err();
+        assert!(err.contains("write:1") && err.contains("restore"), "{err}");
+        assert!(f.journal.exists(), "kept for the retry");
+        let again = f.commit(&swaps, &writes, Faults::default()).unwrap_err();
+        assert!(again.contains("not finished or undone"), "{again}");
+        assert!(f.journal.exists(), "never overwritten by the refused commit");
+        assert_eq!(f.recover(), Ok(Some("rolled back")));
+        assert_as_before(&f);
+    }
+
+    #[test]
+    fn a_recover_whose_undo_fails_keeps_the_journal_and_the_next_one_finishes() {
+        let (f, swaps, writes) = fixture();
+        f.commit(&swaps, &writes, crash("after-renames")).unwrap_err();
+        let err = recover_with(&f.root, &f.journal, &f.scope, &Faults { fail_undo: Some("restore".into()), ..Default::default() }).unwrap_err();
+        assert!(err.contains("could not be undone") && err.contains("kept"), "{err}");
+        assert!(f.journal.exists());
+        assert_eq!(f.recover(), Ok(Some("rolled back")));
+        assert_as_before(&f);
+    }
+
+    #[test]
+    fn a_failed_clean_up_keeps_the_install_and_the_journal_until_recover_finishes_it() {
+        let (f, swaps, writes) = fixture();
+        std::fs::create_dir_all(f.root.join("models/m")).unwrap();
+        std::fs::write(f.root.join("models/m/f"), "M0").unwrap();
+        f.commit(&swaps, &writes, fail("cleanup")).unwrap();
+        assert!(f.journal.exists() && f.root.join("models/m.old").exists(), "the journal waits for the rest of the clean-up");
+        assert!(f.commit(&swaps, &writes, Faults::default()).is_err(), "nothing else is committed meanwhile");
+        let err = recover_with(&f.root, &f.journal, &f.scope, &fail("cleanup")).unwrap_err();
+        assert!(err.contains("could not be finished"), "{err}");
+        assert!(f.journal.exists());
+        assert_eq!(f.recover(), Ok(Some("finished")));
+        assert_installed(&f);
+    }
+
+    /// A folder beside the voice folder, holding what a journal outside the scope would point at.
+    fn outside(f: &Fixture) -> PathBuf {
+        let out = f.dir.path().join("outside");
+        std::fs::create_dir_all(out.join("m")).unwrap();
+        std::fs::write(out.join("m/keep"), "K").unwrap();
+        std::fs::write(out.join("keep.json"), "J").unwrap();
+        out
+    }
+
+    fn assert_outside_untouched(out: &Path) {
+        assert_eq!(read(&out.join("m/keep")).as_deref(), Some("K"));
+        assert_eq!(read(&out.join("keep.json")).as_deref(), Some("J"));
+        assert_eq!(listing(out), ["keep.json", "m", "m/keep"]);
+    }
+
+    #[test]
+    fn a_journal_naming_anything_outside_the_scope_is_kept_and_touches_nothing() {
+        let (f, swaps, writes) = fixture();
+        let out = outside(&f);
+        let before = listing(&f.root);
+        for journal in [
+            r#"{"phase":"swapping","dirs":[{"path":"../outside/m","had_old":false}],"files":[]}"#,
+            r#"{"phase":"swapping","dirs":[],"files":[{"path":"../outside/keep.json","had_old":false}]}"#,
+            r#"{"phase":"committed","dirs":[{"path":"../outside/m","had_old":true}],"files":[]}"#,
+            r#"{"phase":"swapping","dirs":[{"path":"/etc","had_old":false}],"files":[]}"#,
+            r#"{"phase":"swapping","dirs":[{"path":"lib/../../outside/m","had_old":false}],"files":[]}"#,
+            r#"{"phase":"swapping","dirs":[{"path":"meta-a.json","had_old":false}],"files":[]}"#,
+            r#"{"phase":"undo-everything","dirs":[{"path":"lib","had_old":false}],"files":[]}"#,
+            r#"{cut"#,
+        ] {
+            std::fs::write(&f.journal, journal).unwrap();
+            let err = f.recover().unwrap_err();
+            assert!(err.contains("kept"), "{journal}: {err}");
+            assert_eq!(read(&f.journal).as_deref(), Some(journal), "the journal is kept as it was");
+            assert!(f.commit(&swaps, &writes, Faults::default()).is_err(), "{journal}: no commit while it waits");
+            assert_outside_untouched(&out);
+            let mut now = listing(&f.root);
+            now.retain(|p| p != "txn.json");
+            assert_eq!(now, before, "{journal}: nothing under the voice folder moved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_reaching_through_a_symbolic_link_is_kept_and_touches_nothing() {
+        let (f, swaps, writes) = fixture();
+        let out = outside(&f);
+        // `models` points outside: `models/m` is in the scope, but undoing it would remove `outside/m`.
+        std::fs::remove_dir_all(f.root.join("models")).unwrap();
+        std::os::unix::fs::symlink(&out, f.root.join("models")).unwrap();
+        std::fs::write(&f.journal, r#"{"phase":"swapping","dirs":[{"path":"models/m","had_old":false}],"files":[]}"#).unwrap();
+        let err = f.recover().unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert!(f.journal.exists());
+        assert_outside_untouched(&out);
+        // A commit through it is refused before it writes anything.
+        std::fs::remove_file(&f.journal).unwrap();
+        let err = f.commit(&swaps, &writes, Faults::default()).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
         assert!(!f.journal.exists());
+        assert_outside_untouched(&out);
+        assert_eq!(read(&f.root.join("lib/f")).as_deref(), Some("L0"));
+    }
+
+    #[test]
+    fn a_commit_outside_the_scope_is_refused_before_anything_is_written() {
+        let (f, mut swaps, writes) = fixture();
+        swaps.push(Swap { staged: f.root.join("other.new"), target: f.root.join("other") });
+        let err = f.commit(&swaps, &writes, Faults::default()).unwrap_err();
+        assert!(err.contains("not a voice model folder"), "{err}");
+        assert!(!f.journal.exists());
+        assert_eq!(read(&f.root.join("lib/f")).as_deref(), Some("L0"));
     }
 }

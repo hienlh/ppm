@@ -186,10 +186,40 @@ pub(crate) fn status(home: &Path, slot: &JobSlot, platform: &str, arch: &str, se
     })
 }
 
+/// What an install transaction may touch: every catalog component's folder and the two metadata files.
+fn txn_scope(home: &Path) -> txn::Scope {
+    let ids: Vec<&str> = catalog::MODELS.iter().flat_map(|m| m.components.iter().copied()).collect();
+    let dirs: Vec<PathBuf> = ids.iter().map(|id| catalog::component_dir(home, id)).collect();
+    txn::Scope::new(&catalog::tts_dir(home), &dirs, &[catalog::license_file(home), catalog::manifest_file(home)])
+}
+
+fn recover(home: &Path) -> Result<Option<&'static str>, String> {
+    txn::recover(&catalog::tts_dir(home), &catalog::txn_file(home), &txn_scope(home))
+}
+
 /// At server start: finishes or undoes an install a crash interrupted ([`txn::recover`]).
 pub(crate) fn recover_at_start(home: &Path) {
-    if let Some(done) = txn::recover(&catalog::tts_dir(home), &catalog::txn_file(home)) {
-        plog!(Warn, "tts", "", "an interrupted voice model install was found at start: {done}");
+    match recover(home) {
+        Ok(None) => {}
+        Ok(Some(done)) => plog!(Warn, "tts", "", "an interrupted voice model install was found at start: {done}"),
+        Err(e) => plog!(Error, "tts", "", "an interrupted voice model install could not be dealt with: {e}"),
+    }
+}
+
+/// Before an install or a removal: an interrupted install is finished or undone first (tried again each time), and while
+/// it cannot be, nothing else changes the voice folder.
+fn settle_interrupted(home: &Path) -> Result<(), String> {
+    if !txn::unresolved(&catalog::txn_file(home)) {
+        return Ok(());
+    }
+    let every: Vec<&'static str> = catalog::MODELS.iter().flat_map(|m| m.components.iter().copied()).collect();
+    let done = super::lease::unless_leased(&every, || recover(home)).map_err(|_| "A reply is being read aloud; try again in a moment".to_string())?;
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            plog!(Error, "tts", "", "{e}");
+            Err("An earlier voice model install was interrupted and could not be finished or undone; see the PPM log".into())
+        }
     }
 }
 
@@ -340,7 +370,7 @@ async fn run_install(home: &Path, model: &'static ModelSpec, missing: &[Missing]
         let ids: Vec<&'static str> = missing.iter().map(|m| m.id).collect();
         let writes = metadata_after_install(home, model, acceptance);
         // A component a reply is reading is never swapped (only missing ones are installed, so this is a guard).
-        super::lease::unless_leased(&ids, || txn::commit(&catalog::tts_dir(home), &catalog::txn_file(home), &swaps, &writes, &opts.faults))
+        super::lease::unless_leased(&ids, || txn::commit(&catalog::tts_dir(home), &catalog::txn_file(home), &txn_scope(home), &swaps, &writes, &opts.faults))
             .map_err(|c| format!("{c} is being read aloud with; try again in a moment"))?
     }
     .await;
@@ -373,6 +403,7 @@ pub(crate) fn start(home: &Path, slot: &JobSlot, model_id: &str, accept_license:
     if opts.lib_asset.is_none() && catalog::lib_asset_for(platform, arch).is_none() {
         return Err(Refused::Other(format!("sherpa-onnx publishes no library for {platform}/{arch}")));
     }
+    settle_interrupted(home).map_err(Refused::Other)?;
     let mut missing = Vec::new();
     for &id in model.components {
         let target = catalog::component_dir(home, id);
@@ -469,6 +500,7 @@ fn uninstall_in(home: &Path, slot: &JobSlot, what: Removal, models: &[&'static M
     if runner::busy() || queue.is_none() {
         return Err(RemoveRefused::Busy("A reply is being read aloud; try again in a moment".into()));
     }
+    settle_interrupted(home).map_err(RemoveRefused::Busy)?;
     let installed = installed_in(home, models);
     let model = match what {
         Removal::Unnamed if installed.iter().any(|m| m.id != catalog::MODEL_ID) => return Err(RemoveRefused::Ambiguous),
@@ -766,6 +798,31 @@ mod tests {
         recover_at_start(&home);
         assert!(!catalog::lib_dir(&home).exists() && !catalog::model_dir(&home).exists());
         assert!(!catalog::txn_file(&home).exists() && !catalog::license_file(&home).exists());
+    }
+
+    #[tokio::test]
+    async fn a_journal_that_cannot_be_dealt_with_stops_installs_and_removals_and_is_kept() {
+        let _serial = runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fake_install(&home);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "K").unwrap();
+        let journal = r#"{"phase":"swapping","dirs":[{"path":"../../outside","had_old":false}],"files":[]}"#;
+        std::fs::write(catalog::txn_file(&home), journal).unwrap();
+        recover_at_start(&home);
+        let refused = start(&home, &JobSlot::default(), catalog::MODEL_ID, true, InstallOptions { which: Some(|_| true), ..Default::default() }).unwrap_err();
+        assert!(refused.message().contains("could not be finished or undone"), "{}", refused.message());
+        let refused = uninstall(&home, &JobSlot::default(), Removal::All).unwrap_err();
+        assert!(refused.message().contains("could not be finished or undone"), "{}", refused.message());
+        assert_eq!(std::fs::read_to_string(catalog::txn_file(&home)).unwrap(), journal, "kept as it was");
+        assert!(installed(&home), "nothing was removed");
+        assert_eq!(std::fs::read_to_string(outside.join("keep")).unwrap(), "K");
+        // Once it is dealt with (here: taken away by hand), removals work again.
+        std::fs::remove_file(catalog::txn_file(&home)).unwrap();
+        uninstall(&home, &JobSlot::default(), Removal::All).unwrap();
+        assert!(!catalog::tts_dir(&home).exists());
     }
 
     #[test]
