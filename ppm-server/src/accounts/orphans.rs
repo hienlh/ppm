@@ -51,6 +51,27 @@ fn live_ids(provider: &str) -> &'static str {
     }
 }
 
+/// Bind a chat to an account only while that account still exists, in the one statement that writes the binding: a read
+/// followed by a separate INSERT could write the binding back after the account was deleted. `false` when the account is
+/// gone (nothing written). A Claude or Codex chat's id is the one its Codex thread maps to, if it has one.
+pub(crate) fn bind_if_account_exists(db: &Connection, session: &str, provider: &str, account: &str) -> rusqlite::Result<bool> {
+    let changed = if provider == "antigravity" {
+        db.execute(
+            "INSERT OR REPLACE INTO managed_session_accounts(session,provider,account) SELECT ?1,'antigravity',?2
+             WHERE EXISTS (SELECT 1 FROM antigravity_accounts WHERE id=?2)",
+            params![session, account],
+        )?
+    } else {
+        db.execute(
+            "INSERT OR REPLACE INTO managed_session_accounts(session,provider,account)
+             SELECT COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1),?2,?3
+             WHERE EXISTS (SELECT 1 FROM managed_accounts WHERE provider=?2 AND id=?3)",
+            params![session, provider, account],
+        )?
+    };
+    Ok(changed > 0)
+}
+
 /// Some of these tables are created when they are first used (`claude_limit_snapshots`, `antigravity_accounts`): on a
 /// machine that never used them there is nothing to remove from them, and a missing table must not stop a delete.
 fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -88,7 +109,7 @@ fn orphan_rules(db: &Connection) -> rusqlite::Result<Vec<(Kind, &'static str, St
             format!("provider='{provider}' AND account<>'' AND account NOT IN ({})", live_ids(provider)),
         ));
     }
-    rules.push((Kind::Usage, "managed_usage", format!("account_id NOT IN ({})", live_ids("claude"))));
+    rules.push((Kind::Usage, "managed_usage", format!("account_id<>'' AND account_id NOT IN ({})", live_ids("claude"))));
     if has_table(db, "claude_limit_snapshots")? {
         for provider in ["claude", "codex"] {
             rules.push((
@@ -98,11 +119,12 @@ fn orphan_rules(db: &Connection) -> rusqlite::Result<Vec<(Kind, &'static str, St
             ));
         }
     }
-    // "claude_limit_until/" is 19 characters.
+    // GLOB, not LIKE: LIKE ignores case and reads `_` as any character, so it would also take other keys that merely look like
+    // this one. "claude_limit_until/" is 19 characters, and `?*` wants at least one more.
     rules.push((
         Kind::Parked,
         "settings",
-        format!("key LIKE 'claude_limit_until/%' AND substr(key,20) NOT IN ({})", live_ids("claude")),
+        format!("key GLOB 'claude_limit_until/?*' AND substr(key,20) NOT IN ({})", live_ids("claude")),
     ));
     Ok(rules)
 }
@@ -117,28 +139,66 @@ pub(crate) fn count_orphans(db: &Connection) -> rusqlite::Result<Forgotten> {
     Ok(n)
 }
 
-/// Remove them, all or none.
-pub(crate) fn sweep_orphans(db: &Connection) -> rusqlite::Result<Forgotten> {
-    let tx = db.unchecked_transaction()?;
+fn delete_orphans(db: &Connection) -> rusqlite::Result<Forgotten> {
     let mut gone = Forgotten::default();
-    for (kind, table, cond) in orphan_rules(&tx)? {
-        gone.add(kind, tx.execute(&format!("DELETE FROM {table} WHERE {cond}"), [])?);
+    for (kind, table, cond) in orphan_rules(db)? {
+        gone.add(kind, db.execute(&format!("DELETE FROM {table} WHERE {cond}"), [])?);
     }
-    tx.commit()?;
     Ok(gone)
 }
 
+/// Run `work` inside a write transaction taken up front (`BEGIN IMMEDIATE`): all of it or none.
+fn in_write_transaction<T>(db: &Connection, work: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    match work() {
+        Ok(v) => db.execute_batch("COMMIT").map(|()| v),
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Remove them, all or none.
+pub(crate) fn sweep_orphans(db: &Connection) -> rusqlite::Result<Forgotten> {
+    in_write_transaction(db, || delete_orphans(db))
+}
+
+/// SQLite's counter of commits by OTHER connections: it differs between two reads of one connection exactly when another
+/// writer committed in between.
+fn data_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("PRAGMA data_version", [], |r| r.get(0))
+}
+
 /// The one-time sweep, at start: with nothing to remove it touches nothing and writes no snapshot; otherwise it takes a
-/// verified snapshot first and removes nothing when that fails.
+/// verified snapshot first and removes nothing when that fails. What is removed must be what the snapshot holds: the
+/// write lock is taken before the removal and, if another connection committed since the snapshot began, this start
+/// leaves the rows alone (the next start looks again).
 pub(crate) fn sweep_orphans_at_start(db: &Connection, db_path: &Path) -> Result<Forgotten, String> {
+    sweep_between(db, db_path, || {})
+}
+
+fn sweep_between(db: &Connection, db_path: &Path, after_snapshot: impl FnOnce()) -> Result<Forgotten, String> {
     let found = count_orphans(db).map_err(|e| e.to_string())?;
     if found.total() == 0 {
-        return Ok(found);
+        return Ok(Forgotten::default());
     }
+    let version = data_version(db).map_err(|e| e.to_string())?;
     let mut opts = BackupOptions::for_path(db_path);
     opts.source_db = Some(db);
     let snapshot = backup_db_sync(BackupReason::Manual, opts).map_err(|e| format!("no snapshot, nothing removed: {e}"))?;
-    let gone = sweep_orphans(db).map_err(|e| e.to_string())?;
+    after_snapshot();
+    let gone = in_write_transaction(db, || {
+        if data_version(db)? != version {
+            return Ok(None);
+        }
+        delete_orphans(db).map(Some)
+    })
+    .map_err(|e| e.to_string())?;
+    let Some(gone) = gone else {
+        log_warn!("accounts", "Another connection wrote while the snapshot was taken; leftover rows of deleted accounts left for the next start (snapshot {})", snapshot.path.display());
+        return Ok(Forgotten::default());
+    };
     log_info!(
         "accounts",
         "Removed what deleted accounts left behind: {} chat bindings, {} usage readings, {} limit snapshots, {} parked marks (snapshot {})",
@@ -332,5 +392,158 @@ mod tests {
         assert_eq!(sweep_orphans(&db).unwrap().bindings, 1);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM managed_session_accounts"), 1);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM managed_session_accounts WHERE provider='antigravity'"), 1);
+    }
+
+    const START_SCHEMA: &str =
+        "CREATE TABLE managed_accounts(provider TEXT NOT NULL, id TEXT NOT NULL, metadata TEXT NOT NULL, credentials TEXT NOT NULL, PRIMARY KEY(provider,id));
+         CREATE TABLE antigravity_accounts(id TEXT PRIMARY KEY);
+         CREATE TABLE managed_usage(id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, usage TEXT NOT NULL);
+         CREATE TABLE managed_session_accounts(session TEXT NOT NULL,provider TEXT NOT NULL,account TEXT NOT NULL,PRIMARY KEY(session,provider));
+         CREATE TABLE claude_limit_snapshots(id INTEGER PRIMARY KEY, provider TEXT NOT NULL, account_id TEXT);
+         CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+         INSERT INTO managed_accounts VALUES ('claude','live','{}','');
+         INSERT INTO managed_session_accounts VALUES ('s1','claude','live'),('s2','claude','dead');";
+
+    fn file_db(dir: &Path) -> (Connection, std::path::PathBuf) {
+        let path = dir.join("ppm-rs.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(START_SCHEMA).unwrap();
+        (db, path)
+    }
+
+    fn snapshots_in(dir: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir.join("backups"))
+            .map(|d| d.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "db")).collect())
+            .unwrap_or_default()
+    }
+
+    /// The snapshot holds the rows as they were before the removal.
+    #[test]
+    fn the_snapshot_holds_the_rows_the_sweep_then_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, path) = file_db(tmp.path());
+        sweep_orphans_at_start(&db, &path).unwrap();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM managed_session_accounts WHERE account='dead'"), 0);
+        let shots = snapshots_in(tmp.path());
+        assert_eq!(shots.len(), 1);
+        let shot = Connection::open_with_flags(&shots[0], rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(count(&shot, "SELECT COUNT(*) FROM managed_session_accounts WHERE account='dead'"), 1);
+        assert_eq!(count(&shot, "SELECT COUNT(*) FROM managed_session_accounts"), 2);
+    }
+
+    /// Nothing is removed that the snapshot does not hold: a row another connection commits between the snapshot and the
+    /// removal makes this start leave everything alone, and the next start takes a snapshot that has it.
+    #[test]
+    fn a_write_by_another_connection_after_the_snapshot_cancels_this_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, path) = file_db(tmp.path());
+        let other = Connection::open(&path).unwrap();
+        let gone = sweep_between(&db, &path, || {
+            other.execute("INSERT INTO managed_session_accounts VALUES ('late','claude','dead2')", []).unwrap();
+        })
+        .unwrap();
+        assert_eq!(gone, Forgotten::default());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM managed_session_accounts"), 3, "the old orphan and the late one both stay");
+        // The next start: a snapshot that holds both, then the removal.
+        let gone = sweep_orphans_at_start(&db, &path).unwrap();
+        assert_eq!(gone.bindings, 2);
+        let newest = snapshots_in(tmp.path()).into_iter().max_by_key(|p| std::fs::metadata(p).unwrap().len()).unwrap();
+        let shot = Connection::open_with_flags(&newest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(count(&shot, "SELECT COUNT(*) FROM managed_session_accounts WHERE account IN ('dead','dead2')"), 2);
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_taken_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, path) = file_db(tmp.path());
+        // A file where the snapshot folder should be.
+        std::fs::write(tmp.path().join("backups"), "not a folder").unwrap();
+        let err = sweep_orphans_at_start(&db, &path).unwrap_err();
+        assert!(err.contains("nothing removed"), "{err}");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM managed_session_accounts WHERE account='dead'"), 1);
+    }
+
+    /// LIKE would take these (case-insensitive, `_` = any character, and an empty suffix); GLOB does not.
+    #[test]
+    fn only_the_exact_parked_keys_of_deleted_accounts_go() {
+        let db = db();
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('claude_limit_until/live','1'),('claude_limit_until/gone','1'),
+               ('claudeXlimitYuntil/custom','1'),('CLAUDE_LIMIT_UNTIL/test','1'),('claude_limit_until/','1'),('claude_limit_until','1');",
+        )
+        .unwrap();
+        assert_eq!(count_orphans(&db).unwrap().parked, 1);
+        sweep_orphans(&db).unwrap();
+        let keys: Vec<String> = {
+            let mut q = db.prepare("SELECT key FROM settings ORDER BY key").unwrap();
+            q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(keys, ["CLAUDE_LIMIT_UNTIL/test", "claudeXlimitYuntil/custom", "claude_limit_until", "claude_limit_until/", "claude_limit_until/live"]);
+    }
+
+    #[test]
+    fn a_usage_reading_with_no_account_id_is_not_a_deleted_account() {
+        let db = db();
+        db.execute_batch("INSERT INTO managed_usage(account_id,usage) VALUES ('','{}'),('gone','{}'),('live','{}')").unwrap();
+        assert_eq!(sweep_orphans(&db).unwrap().usage, 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM managed_usage WHERE account_id=''"), 1);
+    }
+
+    /// A chat is bound to an account only while the account exists, in one statement.
+    #[test]
+    fn a_binding_is_never_written_for_an_account_that_is_gone() {
+        let db = db();
+        db.execute_batch("CREATE TABLE codex_sessions(id TEXT, thread_id TEXT); INSERT INTO antigravity_accounts VALUES ('agy-live');").unwrap();
+        assert!(bind_if_account_exists(&db, "chat", "claude", "live").unwrap());
+        assert!(!bind_if_account_exists(&db, "chat", "claude", "gone").unwrap());
+        assert!(!bind_if_account_exists(&db, "chat", "codex", "live").unwrap(), "the id is looked up under its own provider");
+        assert!(bind_if_account_exists(&db, "chat", "antigravity", "agy-live").unwrap());
+        assert!(!bind_if_account_exists(&db, "chat", "antigravity", "agy-gone").unwrap());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM managed_session_accounts WHERE session='chat'"), 2);
+        // A Codex chat's binding is kept under the chat's own id, not its thread's.
+        db.execute_batch("INSERT INTO codex_sessions VALUES ('chat-id','thread-1');").unwrap();
+        assert!(bind_if_account_exists(&db, "thread-1", "codex", "cx").unwrap());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM managed_session_accounts WHERE session='chat-id' AND provider='codex'"), 1);
+    }
+
+    /// The Codex login folder goes only once the delete has gone through.
+    #[tokio::test]
+    async fn a_codex_delete_that_fails_keeps_the_account_its_bindings_and_its_login_folder() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        let dir = tmp.path().join("codex-accounts").join("cx1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), "marker").unwrap();
+        let meta = format!("{{\"id\":\"cx1\",\"home\":{}}}", serde_json::to_string(&dir.to_string_lossy()).unwrap());
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO managed_accounts VALUES ('codex','cx1',?1,'')", [meta])?;
+            db.execute_batch(
+                "INSERT INTO managed_session_accounts VALUES ('s1','codex','cx1');
+                 CREATE TRIGGER no_unbinding BEFORE DELETE ON managed_session_accounts BEGIN SELECT RAISE(ABORT,'blocked'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let app = crate::accounts::routes();
+        let resp = app.clone().with_state(s.clone()).oneshot(Request::delete("/api/codex-accounts/cx1").body(Body::empty()).unwrap()).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::OK);
+        assert!(dir.join("auth.json").exists(), "the login folder is still there");
+        let left = crate::api::db(s.clone(), |db| {
+            Ok((
+                db.query_row("SELECT COUNT(*) FROM managed_accounts WHERE id='cx1'", [], |r| r.get::<_, i64>(0))?,
+                db.query_row("SELECT COUNT(*) FROM managed_session_accounts WHERE account='cx1'", [], |r| r.get::<_, i64>(0))?,
+                db.execute("DROP TRIGGER no_unbinding", [])?,
+            ))
+        })
+        .await
+        .unwrap();
+        assert_eq!((left.0, left.1), (1, 1));
+        // With the block gone the same request deletes the account and then its folder.
+        let resp = app.with_state(s.clone()).oneshot(Request::delete("/api/codex-accounts/cx1").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!dir.exists());
     }
 }
