@@ -7,7 +7,7 @@ import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { Bookmark, Loader2 } from "@/lib/icons";
 import { knownTurnId, resolveTurnId } from "@/lib/resolve-turn-id";
-import { useBoundTurnId, useTurnBindingStore } from "@/stores/turn-binding-store";
+import { useBoundTurnId, useBoundUuidTurnId, useTurnBindingStore } from "@/stores/turn-binding-store";
 import { useChatBookmarks, useSessionBookmarks } from "@/stores/session-bookmarks-store";
 import { bookmarkLabelOf } from "../../../shared/session-bookmarks";
 import type { ChatMessage } from "../../../types/chat";
@@ -24,6 +24,7 @@ export interface BookmarkTurnButtonProps {
 
 export function BookmarkTurnButton({ message, text, projectName, sessionId, providerId }: BookmarkTurnButtonProps) {
   useBoundTurnId(message.clientId);
+  useBoundUuidTurnId(sessionId, message.sdkUuid);
   // History reloads replace the message object; the wait reads the newest one.
   const messageRef = useRef(message);
   messageRef.current = message;
@@ -32,8 +33,7 @@ export function BookmarkTurnButton({ message, text, projectName, sessionId, prov
   const bookmarks = useChatBookmarks(projectName, sessionId);
   const toggle = useSessionBookmarks((s) => s.toggle);
   const [waiting, setWaiting] = useState(false);
-  const [resolved, setResolved] = useState<{ uuid: string; id: string } | null>(null);
-  const turnId = knownTurnId(message) ?? (resolved && message.sdkUuid === resolved.uuid ? resolved.id : undefined);
+  const turnId = knownTurnId(message, sessionId);
   const marked = !!turnId && !!bookmarks?.some((b) => b.turnId === turnId);
 
   const save = (id: string) => void toggle(projectName, sessionId, {
@@ -48,10 +48,12 @@ export function BookmarkTurnButton({ message, text, projectName, sessionId, prov
     void resolveTurnId(() => messageRef.current, { projectName, sessionId, providerId }).then((id) => {
       setWaiting(false);
       if (id) {
-        // Bind live turns back into the shared store so the paired user/assistant button
-        // immediately sees the same turnId too.
-        if (messageRef.current.clientId) useTurnBindingStore.getState().bind(messageRef.current.clientId, id);
-        else if (messageRef.current.sdkUuid) setResolved({ uuid: messageRef.current.sdkUuid, id });
+        // Share resolved turn ids through the store so both the user and assistant buttons
+        // immediately observe the same marked state (by clientId or by session + sdkUuid).
+        const cur = messageRef.current;
+        const store = useTurnBindingStore.getState();
+        if (cur.clientId) store.bind(cur.clientId, id);
+        if (cur.sdkUuid) store.bindUuid(sessionId, cur.sdkUuid, id);
         save(id);
       } else {
         toast.error("Couldn't get this turn's id yet");

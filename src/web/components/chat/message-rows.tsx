@@ -18,6 +18,8 @@ import type { BashPartialEntry } from "../../hooks/use-chat";
 import type { TurnFileChange } from "@/lib/aggregate-turn-file-changes";
 import { knownTurnId } from "@/lib/resolve-turn-id";
 import type { SessionTurn } from "@/lib/session-turns";
+import { useSessionTurnsStore } from "@/stores/session-turns-store";
+import { useTurnBindingStore } from "@/stores/turn-binding-store";
 import { RenderErrorBoundary } from "@/components/shared/markdown-error-boundary";
 import { resolveReplyMessage } from "./message-reply-reference";
 import { MessageBubble, assistantMessageText } from "./message-bubble";
@@ -116,33 +118,53 @@ export function turnPromptOf(msg: ChatMessage): string | null {
   return prompt;
 }
 
+export interface TurnBookmarkPlan {
+  /** Index of each turn's last assistant message -> its opening prompt message (if loaded in
+   *  `rows`) and prompt label text. Turns with no known prompt are omitted (button stays hidden). */
+  assistantTargets: Map<number, { owner: ChatMessage | null; prompt: string }>;
+  /** Index of a steered user message (e.g. Codex steer sharing an earlier turnId) -> the
+   *  opening prompt text of that turn, so bookmarking from it uses the opening prompt too. */
+  steeredUserPrompt: Map<number, string>;
+}
+
 /**
- * Maps the row index of each turn's last assistant message to the user prompt that opened the
- * turn (or `null` when that prompt is absent from `rows`, e.g. a history slice opening mid-turn
- * on an assistant message that still carries a `turnId`).
- *
- * One entry per turn, so a turn with several assistant blocks — even across a compaction divider,
- * system notice, non-prompt user record, or steered Codex message of the same turn — shows one
- * Bookmark button on its last assistant message.
+ * Resolves bookmark placement and opening-prompt labels across `rows`:
+ * - One assistant-side Bookmark button per turn, on its last assistant message (even across
+ *   mid-turn non-prompt records, compaction dividers, system notices, or steered Codex messages).
+ * - Always labels bookmarks with the turn's opening prompt: from the opening user message in
+ *   `rows`, or looked up by `turnId` in `knownPromptsByTurnId` (e.g. `useSessionTurnsStore`).
+ *   When no prompt is known for a mid-turn slice, the assistant button stays hidden like the user side.
  */
-export function turnBookmarkOwners(rows: readonly ChatMessage[]): Map<number, ChatMessage | null> {
+export function turnBookmarkPlan(
+  rows: readonly ChatMessage[],
+  opts: { sessionId?: string; knownPromptsByTurnId?: ReadonlyMap<string, string> } = {},
+): TurnBookmarkPlan {
   interface Slot {
     owner: ChatMessage | null;
     turnId: string | undefined;
+    prompt: string | undefined;
     lastAssistantIdx: number;
   }
+  const { sessionId, knownPromptsByTurnId } = opts;
   const slots: Slot[] = [];
+  const steeredUserPrompt = new Map<number, string>();
   let current: Slot | null = null;
   for (let i = 0; i < rows.length; i++) {
     const msg = rows[i]!;
-    const msgTurnId = knownTurnId(msg);
-    if (turnPromptOf(msg) !== null) {
+    const msgTurnId = knownTurnId(msg, sessionId);
+    const prompt = turnPromptOf(msg);
+    if (prompt !== null) {
       // A steered Codex message reads as a prompt but carries the same turnId as the
-      // opening prompt it joined — keep it in that turn so there is still one button.
+      // opening prompt it joined — keep it in that turn and label it with the opening prompt.
       if (current && msgTurnId && current.turnId && msgTurnId === current.turnId) {
+        if (current.prompt) steeredUserPrompt.set(i, current.prompt);
         continue;
       }
-      current = { owner: msg, turnId: msgTurnId, lastAssistantIdx: -1 };
+      // If history opened mid-turn on a steered message whose turnId already has an opening
+      // prompt recorded in the session's turn list, prefer that opening prompt.
+      const canonical = (msgTurnId ? knownPromptsByTurnId?.get(msgTurnId) : undefined) || prompt;
+      if (canonical !== prompt) steeredUserPrompt.set(i, canonical);
+      current = { owner: msg, turnId: msgTurnId, prompt: canonical, lastAssistantIdx: -1 };
       slots.push(current);
       continue;
     }
@@ -151,35 +173,26 @@ export function turnBookmarkOwners(rows: readonly ChatMessage[]): Map<number, Ch
       // history slice missing its prompt, or a different turn after an unanswered prompt)
       // starts a promptless slot of its own so it never borrows another turn's prompt.
       if (msgTurnId && (!current || (current.turnId && msgTurnId !== current.turnId))) {
-        current = { owner: null, turnId: msgTurnId, lastAssistantIdx: i };
+        current = { owner: null, turnId: msgTurnId, prompt: knownPromptsByTurnId?.get(msgTurnId), lastAssistantIdx: i };
         slots.push(current);
         continue;
       }
       if (current) {
-        if (!current.turnId && msgTurnId) current.turnId = msgTurnId;
+        if (!current.turnId && msgTurnId) {
+          current.turnId = msgTurnId;
+          if (!current.prompt) current.prompt = knownPromptsByTurnId?.get(msgTurnId);
+        }
         current.lastAssistantIdx = i;
       }
     }
   }
-  const out = new Map<number, ChatMessage | null>();
+  const assistantTargets = new Map<number, { owner: ChatMessage | null; prompt: string }>();
   for (const slot of slots) {
-    if (slot.lastAssistantIdx >= 0) out.set(slot.lastAssistantIdx, slot.owner);
+    if (slot.lastAssistantIdx >= 0 && slot.prompt) {
+      assistantTargets.set(slot.lastAssistantIdx, { owner: slot.owner, prompt: slot.prompt });
+    }
   }
-  return out;
-}
-
-/** Fallback bookmark label text when a turn's user prompt is absent from `rows`: visible text
- *  from this turn's assistant run (matching `msg.turnId` so another turn's text is never mixed in). */
-function fallbackAnswerBookmarkText(rows: readonly ChatMessage[], idx: number): string {
-  const turnId = rows[idx]!.turnId;
-  const parts: string[] = [];
-  for (let j = idx; j >= 0 && rows[j]!.role === "assistant"; j--) {
-    const cur = rows[j]!;
-    if (turnId && cur.turnId && cur.turnId !== turnId) break;
-    const t = assistantMessageText(cur);
-    if (t) parts.unshift(t);
-  }
-  return parts.join("\n\n");
+  return { assistantTargets, steeredUserPrompt };
 }
 
 export function MessageRows({
@@ -194,7 +207,19 @@ export function MessageRows({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const late = useMemo(() => found, [lateKey]);
   const live = liveMessageIds(rows, isStreaming);
-  const bookmarkOwners = turnBookmarkOwners(rows);
+  const sessionTurns = useSessionTurnsStore((s) => (sessionId ? s.bySession[sessionId]?.turns : undefined));
+  // Subscribe so live bindings (`turn_started` or uuid resolution) update steered-turn grouping too.
+  useTurnBindingStore((s) => s.bindings);
+  useTurnBindingStore((s) => s.uuidBindings);
+  const knownPromptsByTurnId = useMemo(() => {
+    if (!sessionTurns?.length) return undefined;
+    const map = new Map<string, string>();
+    for (const t of sessionTurns) {
+      if (t.turnId && t.prompt.trim() && !map.has(t.turnId)) map.set(t.turnId, t.prompt);
+    }
+    return map.size ? map : undefined;
+  }, [sessionTurns]);
+  const bookmarkPlan = turnBookmarkPlan(rows, { sessionId, knownPromptsByTurnId });
   return (
     <LateResultsContext.Provider value={late}>
       {rows.map((msg, globalIdx) => {
@@ -238,11 +263,12 @@ export function MessageRows({
           && !!msg.events?.length && msg.events.every((e) => e.type === "tool_result");
         if (silent) return extrasNode ? <Fragment key={msg.id}>{extrasNode}</Fragment> : null;
         const pageTurn = msg.turnId ? pageTurns?.get(msg.turnId) : undefined;
-        const showTurnBookmark = isLastAssistantInTurn && bookmarkOwners.has(globalIdx);
-        const turnBookmarkOwner = showTurnBookmark ? bookmarkOwners.get(globalIdx) ?? undefined : undefined;
-        const turnBookmarkText = showTurnBookmark
-          ? (turnBookmarkOwner ? turnPromptOf(turnBookmarkOwner) : null) || fallbackAnswerBookmarkText(rows, globalIdx)
-          : undefined;
+        const assistantBookmark = isLastAssistantInTurn ? bookmarkPlan.assistantTargets.get(globalIdx) : undefined;
+        const showTurnBookmark = !!assistantBookmark;
+        const turnBookmarkOwner = assistantBookmark?.owner ?? undefined;
+        const turnBookmarkText = msg.role === "user"
+          ? bookmarkPlan.steeredUserPrompt.get(globalIdx)
+          : assistantBookmark?.prompt;
         const row = (
           <div
             key={msg.id}
