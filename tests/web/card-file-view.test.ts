@@ -11,9 +11,10 @@ import {
 const other = (name: string, size = 18 * 1024) => ({ kind: "other" as const, name, size });
 
 describe("cardFileView", () => {
-  it("keeps pictures, videos and PDFs on the kind their bytes gave them", () => {
+  it("keeps pictures, videos, audio and PDFs on the kind their bytes gave them", () => {
     expect(cardFileView({ kind: "image", name: "a.png", size: 10 }).mode).toBe("image");
     expect(cardFileView({ kind: "video", name: "a.mp4", size: 10 }).mode).toBe("video");
+    expect(cardFileView({ kind: "audio", name: "a.wav", size: 10 }).mode).toBe("audio");
     expect(cardFileView({ kind: "pdf", name: "a.pdf", size: 10 }).mode).toBe("pdf");
     // A name cannot turn a sniffed picture into text.
     expect(cardFileView({ kind: "image", name: "a.md", size: 10 }).mode).toBe("image");

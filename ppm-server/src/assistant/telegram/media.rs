@@ -32,6 +32,8 @@ pub enum MediaAs {
     Photo,
     Video,
     Audio,
+    /// A voice note (`sendVoice`): an Ogg/Opus file sent on its own.
+    Voice,
     Document,
 }
 
@@ -42,15 +44,17 @@ impl MediaAs {
             Self::Photo => "photo",
             Self::Video => "video",
             Self::Audio => "audio",
-            Self::Document => "document",
+            // `sendMediaGroup` has no voice notes: in a group an Ogg/Opus clip goes as a document.
+            Self::Voice | Self::Document => "document",
         }
     }
-    /// Which items may share a `sendMediaGroup`: photos with videos; audio and documents only with their own kind.
+    /// Which items may share a `sendMediaGroup`: photos with videos; audio only with audio; documents
+    /// with documents and voice notes (which then go as documents, TS 1aad36382).
     pub fn family(self) -> u8 {
         match self {
             Self::Photo | Self::Video => 0,
             Self::Audio => 1,
-            Self::Document => 2,
+            Self::Voice | Self::Document => 2,
         }
     }
 }
@@ -137,27 +141,19 @@ pub fn picture_send_as(size: Option<PictureSize>, bytes: u64) -> MediaAs {
     MediaAs::Photo
 }
 
-/// The audio formats sent with `sendAudio`, so the phone plays them in Telegram's own player: MP3 and
-/// M4A/M4B (AAC in MP4, by its brand), the two the Bot API documents for `sendAudio` and
-/// `InputMediaAudio`, as their MIME type. Anything else goes as a document, byte for byte.
+/// How Telegram plays an audio file a card carries, read from its bytes (`card_files::stage::sniff_audio`),
+/// with the MIME type it is uploaded as; None for anything that is not audio, which goes as a document.
 ///
-/// Ogg, FLAC and WAV are left out on purpose (TS 1aad36382): Telegram refused every audio group of
-/// Ogg/Opus clips ("Wrong file identifier/HTTP URL specified", its words for the server's
-/// MEDIA_EMPTY on an album item), so each such card cost one refused upload before the files went
-/// as documents anyway. The refused-audio fallback in `card_relay.rs` stays for anything Telegram
-/// still refuses.
-pub fn telegram_audio(b: &[u8]) -> Option<&'static str> {
-    if ascii(b, 0, 3) == b"ID3" {
-        return Some("audio/mpeg");
-    }
-    // An MPEG audio frame: 11 sync bits, then layer III (MP3). A bare AAC (ADTS) stream is left out.
-    if b.len() >= 2 && b[0] == 0xff && (b[1] & 0xe0) == 0xe0 && (b[1] & 0x06) == 0x02 {
-        return Some("audio/mpeg");
-    }
-    if ascii(b, 4, 4) == b"ftyp" && matches!(ascii(b, 8, 4), b"M4A " | b"M4B ") {
-        return Some("audio/mp4");
-    }
-    None
+/// An Ogg/Opus file goes as a voice note (`sendVoice`), the one call that plays Opus with one tap. Telegram
+/// refused every audio group of Ogg/Opus clips (TS 1aad36382: "Wrong file identifier/HTTP URL specified"),
+/// and `sendMediaGroup` has no voice notes, so several such clips still go as one document group
+/// ([`MediaAs::family`]). Every other audio (MP3, M4A, WAV, FLAC, Ogg Vorbis) goes with `sendAudio`; the
+/// Bot API documents only MP3 and M4A there, so the refused-audio fallback in `card_relay.rs` sends
+/// anything Telegram refuses (400) again as a document.
+pub fn telegram_audio(b: &[u8]) -> Option<(MediaAs, &'static str)> {
+    let mime = crate::card_files::stage::sniff_audio(b)?;
+    let as_ = if crate::card_files::stage::is_ogg_opus(b) { MediaAs::Voice } else { MediaAs::Audio };
+    Some((as_, mime))
 }
 
 /// Splits items into groups Telegram accepts; each keeps the items' order within its family, and the
@@ -250,20 +246,21 @@ mod tests {
 
     #[test]
     fn audio_is_read_from_the_bytes() {
-        assert_eq!(telegram_audio(b"ID3\x04\0"), Some("audio/mpeg"));
-        assert_eq!(telegram_audio(&[0xff, 0xfb, 0x90, 0x64]), Some("audio/mpeg"));
-        assert_eq!(telegram_audio(b"\0\0\0\x20ftypM4A \0\0\0\0"), Some("audio/mp4"));
-        assert_eq!(telegram_audio(b"\0\0\0\x18ftypisom"), None);
-        assert_eq!(telegram_audio(&png_head(10, 10)), None);
-        // Formats the Bot API does not document for audio go as documents (TS 1aad36382).
+        use MediaAs::*;
+        assert_eq!(telegram_audio(b"ID3\x04\0"), Some((Audio, "audio/mpeg")));
+        assert_eq!(telegram_audio(&[0xff, 0xfb, 0x90, 0x64]), Some((Audio, "audio/mpeg")));
+        assert_eq!(telegram_audio(b"\0\0\0\x20ftypM4A \0\0\0\0"), Some((Audio, "audio/mp4")));
+        assert_eq!(telegram_audio(b"RIFF\0\0\0\0WAVE"), Some((Audio, "audio/wav")));
+        assert_eq!(telegram_audio(b"fLaC"), Some((Audio, "audio/flac")));
         let mut ogg = vec![0u8; 40];
         ogg[..4].copy_from_slice(b"OggS");
+        ogg[26] = 1;
         ogg[28..36].copy_from_slice(b"OpusHead");
-        assert_eq!(telegram_audio(&ogg), None);
+        assert_eq!(telegram_audio(&ogg), Some((Voice, "audio/ogg")), "Ogg/Opus is a voice note");
         ogg[28..36].copy_from_slice(b"\x01vorbis\0");
-        assert_eq!(telegram_audio(&ogg), None);
-        assert_eq!(telegram_audio(b"fLaC"), None);
-        assert_eq!(telegram_audio(b"RIFF\0\0\0\0WAVE"), None);
+        assert_eq!(telegram_audio(&ogg), Some((Audio, "audio/ogg")));
+        assert_eq!(telegram_audio(b"\0\0\0\x18ftypisom"), None);
+        assert_eq!(telegram_audio(&png_head(10, 10)), None);
         assert_eq!(telegram_audio(b"%PDF-1.7"), None);
     }
 

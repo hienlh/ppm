@@ -1,4 +1,4 @@
-import { AppWindow, Download, File, FileText, Image, Play, Table } from "@/lib/icons";
+import { AppWindow, Download, File, FileText, Image, Music, Play, Table } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { formatFileSize, type CardFile } from "../../../../shared/card-files";
@@ -13,9 +13,9 @@ import { openCardFile } from "./open-card-file";
  * while it is still there, else PPM's copy. On a desktop the window button beside it opens that tab
  * in a floating window, so the cards and other chats stay in view while it is read. Which files
  * offer a view is `cardFileView` (`lib/card-file-view.ts`). A small picture also shows a thumbnail
- * on the card.
+ * on the card, and an audio file a player, so a clip is heard without leaving the card.
  *
- * Every byte comes from `/api/card-files/<id>` behind the login. `<img>`, `<video>` and a download
+ * Every byte comes from `/api/card-files/<id>` behind the login. `<img>`, `<video>`, `<audio>` and a download
  * link cannot send the token as a header, so it rides in the query string on that one route,
  * which names an id PPM made, never a path. Download is answered as an attachment
  * (`?download=1`), so a browser that ignores `download` still never opens an HTML file as a page.
@@ -29,7 +29,7 @@ export function CardFiles({ files }: { files?: CardFile[] }) {
   );
 }
 
-const KIND_ICON = { image: Image, video: Play, pdf: FileText, other: File } as const;
+const KIND_ICON = { image: Image, video: Play, audio: Music, pdf: FileText, other: File } as const;
 /** Pictures this small show a thumbnail on the card; larger ones wait for Open. */
 const THUMBNAIL_BYTES = 8 * 1024 * 1024;
 
@@ -69,6 +69,12 @@ function CardFileRow({ file }: { file: CardFile }) {
         <button type="button" className="block w-full border-t border-border-soft bg-background" onClick={() => open()} aria-label={`Open ${file.name}`}>
           <img src={cardFileUrl(file.id)} alt={file.name} loading="lazy" className="max-h-56 w-full object-contain" />
         </button>
+      )}
+      {file.kind === "audio" && (
+        <div className="border-t border-border-soft bg-background px-2.5 py-2">
+          {/* `metadata`: the length shows at once, the clip itself loads only when played. */}
+          <audio src={cardFileUrl(file.id)} controls preload="metadata" aria-label={`Play ${file.name}`} className="block w-full" data-card-file-audio />
+        </div>
       )}
     </li>
   );

@@ -105,6 +105,29 @@ describe("CardFiles on a card", () => {
     expect(q("img")?.getAttribute("src")).toBe(`/api/card-files/${ID}?token=tok`);
   });
 
+  it("plays an audio file right on the card from the bytes route, and keeps Download", async () => {
+    view = await mount(createElement(CardFiles, { files: [file({ name: "take-3.wav", kind: "audio", mime: "audio/wav", size: 1_200_000 })] }));
+    const row = q("[data-card-file]")!;
+    expect(row.getAttribute("data-card-file")).toBe("audio");
+    const audio = q<HTMLAudioElement>("audio[data-card-file-audio]")!;
+    expect(audio.getAttribute("src")).toBe(`/api/card-files/${ID}?token=tok`);
+    expect(audio.hasAttribute("controls")).toBe(true);
+    expect(audio.getAttribute("preload")).toBe("metadata");
+    expect(audio.getAttribute("aria-label")).toBe("Play take-3.wav");
+    // As wide as the card, on a 390 px phone too.
+    expect(audio.className).toContain("w-full");
+    const dl = q<HTMLAnchorElement>("[data-card-file-download]")!;
+    expect(dl.getAttribute("href")).toBe(`/api/card-files/${ID}?download=1&token=tok`);
+    expect(dl.getAttribute("download")).toBe("take-3.wav");
+    expect(q("[data-card-file-open]")?.textContent).toBe("Open");
+    expect(q("img")).toBeNull();
+  });
+
+  it("shows no player for a file that is not audio", async () => {
+    view = await mount(createElement(CardFiles, { files: [file({}), other("take-3.wav")] }));
+    expect(q("audio")).toBeNull();
+  });
+
   it("uses the standard text-button size and adds no invisible press area", async () => {
     view = await mount(createElement(CardFiles, { files: [file({})] }));
     for (const b of view.container.querySelectorAll("[data-card-file-open], [data-card-file-download]")) {
