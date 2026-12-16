@@ -24,6 +24,15 @@ pub(super) async fn list(State(s): State<Server>) -> api::Reply {
                 .into();
             a["sameAccountAs"] = json!(identities.iter().filter(|other| other["id"] != a["id"] && super::claude_usage::same_identity(a, other)).map(|other| json!({"id":other["id"],"label":other["label"]})).collect::<Vec<_>>());
             a["usageCooldownSeconds"] = json!(super::claude_usage::cooling_down(&id).map(|d| d.as_secs()));
+            // A refusal that holds the account (`retry::park`): chats skip it until then, and the card says why.
+            let held = settings_store::get(db, &format!("claude_limit_until/{id}"))?
+                .and_then(|v| v.as_i64())
+                .filter(|t| *t > chrono::Utc::now().timestamp());
+            a["limitUntil"] = json!(held);
+            a["limitReason"] = match held {
+                Some(_) => settings_store::get(db, &format!("claude_limit_reason/{id}"))?.unwrap_or(Value::Null),
+                None => Value::Null,
+            };
             a["capState"] = super::usage_caps::state_for(db, "claude", a, chrono::Utc::now().timestamp_millis());
         }
         Ok(api::ok(json!(records)))

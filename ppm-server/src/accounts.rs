@@ -836,7 +836,7 @@ pub(crate) async fn record_claude_problem(s: Server, id: String, failure: retry:
             let _ = retry::auth_failed(s, id).await;
         }
         retry::Failure::Limit(_, until) => {
-            let _ = retry::park(s, id, until).await;
+            let _ = retry::park(s, id, until, "Usage limit reached").await;
         }
         retry::Failure::Transient | retry::Failure::Overloaded => {
             let _ = retry::rate_limited(s, id).await;

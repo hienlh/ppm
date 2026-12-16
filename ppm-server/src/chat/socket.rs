@@ -2197,6 +2197,47 @@ fn retry_frame(frame: &Value) -> Value {
     frame
 }
 
+/// Where a chat's transcript stood just before PPM pushed the prompt an attempt answers: `None` for a file that did not
+/// exist yet. An attempt an account refused before writing anything is put back to this point before the retry sends
+/// the prompt again, so the model reads it once (ppm/339: three refusing accounts left four copies in one turn).
+fn transcript_mark(path: &std::path::Path) -> Option<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Some(Some(meta.len())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
+        // Unreadable: no mark, so nothing is rewound.
+        Err(_) => None,
+    }
+}
+
+/// Removes what a refused attempt appended to the transcript after `mark` (`transcript_mark`), once the CLI that wrote
+/// it has exited. Refuses, leaving the file as it is, when the file is shorter than the mark (something rewrote it) or
+/// the tail holds an assistant message that is not an API error record (the attempt produced output after all).
+/// Answers how many bytes went.
+fn rewind_refused_attempt(path: &std::path::Path, mark: Option<u64>) -> io::Result<u64> {
+    let start = mark.unwrap_or(0);
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let len = bytes.len() as u64;
+    if len < start {
+        return Err(io::Error::other(format!("transcript is shorter ({len} bytes) than before the attempt ({start})")));
+    }
+    let tail = &bytes[start as usize..];
+    for line in tail.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
+        if record["type"] == "assistant" && record["isApiErrorMessage"] != true && record["error"].is_null() {
+            return Err(io::Error::other("the refused attempt wrote an answer; transcript left as it is"));
+        }
+    }
+    match mark {
+        None => std::fs::remove_file(path)?,
+        Some(n) => std::fs::OpenOptions::new().write(true).open(path)?.set_len(n)?,
+    }
+    Ok(len - start)
+}
+
 /// What a CLI restarted for a retry is sent (TS `buildRetryMsg`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetryPrompt {
@@ -6429,6 +6470,10 @@ impl Turn {
         if host_turns && !reused {super::prompt_turn_binder::forget(&self.id);}
         if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&initial_frame),Some(client));}
         let mut last_client=client.to_owned();
+        // The transcript, and where it stood before this attempt's prompt (`transcript_mark`): a retry before any output
+        // puts it back there, so the prompt is not left in it once per refusing account.
+        let mut attempt_mark=super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id).ok()
+            .and_then(|path|transcript_mark(&path).map(|mark|(path,mark)));
         conn.send(&initial_frame).await?;
         // What a retry before any committed output sends again: the latest message pushed into the
         // CLI, its images included, as the reference re-sends its last user content.
@@ -6666,6 +6711,20 @@ impl Turn {
                             }
                             self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":"error_during_execution"}));return Ok(())
                         }
+                    } else if let Some((path,mark))=attempt_mark.take().filter(|_|!progressed && !ended && !notification_turn && steered.is_empty()) {
+                        // The refused attempt left its prompt (and the API's error record) in the transcript, and the
+                        // prompt is about to be sent again: without this the model reads it once per refusing account
+                        // (ppm/339). Rewound rather than forked: it needs no CLI flag, works on a chat's first turn
+                        // (no earlier message to fork from) and leaves no dead branch for history views to show. As with
+                        // the image strip, the CLI is gone before the file it appends to is touched.
+                        let _ = conn.cancel().await;
+                        if host_options.is_some(){crate::claude_host::wait_for_close(&self.id).await;}
+                        let shown=path.display().to_string();
+                        match tokio::task::spawn_blocking(move||rewind_refused_attempt(&path,mark)).await {
+                            Ok(Ok(bytes))=>log_info!("chat","session={} refused attempt rewound from {shown} ({bytes} bytes) before the retry",self.id),
+                            Ok(Err(e))=>log_warn!("chat","session={} refused attempt not rewound ({e}): the retry may repeat the prompt",self.id),
+                            Err(e)=>log_warn!("chat","session={} refused attempt not rewound ({e})",self.id),
+                        }
                     } else {
                         drop(conn);
                     }
@@ -6707,6 +6766,9 @@ impl Turn {
                     // a nudge would open a turn nobody asked for, and the new CLI waits for the next real message.
                     let retry=retry_prompt(progressed,notification_turn&&steered.is_empty(),ended&&steered.is_empty());
                     if host_turns{super::prompt_turn_binder::forget(&self.id);if retry==RetryPrompt::Again{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
+                    // The prompt sent again opens a new attempt, marked like the first; a nudge or nothing is not rewound.
+                    attempt_mark=(retry==RetryPrompt::Again).then(||super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id).ok()).flatten()
+                        .and_then(|path|transcript_mark(&path).map(|mark|(path,mark)));
                     match retry{
                         RetryPrompt::Nudge=>conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?,
                         RetryPrompt::Again=>conn.send(&retry_frame(&last_frame)).await?,
@@ -7007,6 +7069,8 @@ impl Turn {
                             content = claude_user_content(content, &next["images"]);
                             last_frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}});
                             let mut frame=last_frame.clone();frame["priority"]=json!("next");
+                            // A steered message follows the prompt in the transcript: a retry no longer rewinds it.
+                            attempt_mark=None;
                             last_client=next["clientMessageId"].as_str().unwrap_or("").to_owned();
                             if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&frame),Some(&last_client));}
                             conn.send(&frame).await?;
@@ -7090,7 +7154,7 @@ impl Turn {
                                         "API authentication failed. Check your account credentials in Settings → Accounts.".to_owned()
                                     }
                                     Failure::Limit(ref text,at)=>{
-                                        retry::park(self.server.clone(),id.clone(),at).await.map_err(|e|io::Error::other(e.1))?;
+                                        retry::park(self.server.clone(),id.clone(),at,retry::hold_reason(&f)).await.map_err(|e|io::Error::other(e.1))?;
                                         if !usage_limited.contains(&id){usage_limited.push(id.clone());}
                                         if switch_to!(usage_limited.clone(),"Usage limit reached — switching account"){continue 'frames;}
                                         format!("All accounts have hit their usage limit. Resets {text}. Add another account in Settings → Accounts or wait for the reset.")
@@ -15673,6 +15737,10 @@ mod mode_tests;
 #[cfg(test)]
 #[path = "socket_picks_tests.rs"]
 mod picks_tests;
+
+#[cfg(test)]
+#[path = "socket_refused_attempt_tests.rs"]
+mod refused_attempt_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_prompt_cache_tests.rs"]
