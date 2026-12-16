@@ -3,6 +3,11 @@
  * window (ppm/152, Claude Code's usage notice). View usage opens the footer's usage menu; when
  * another account still has room, one button moves the chat there. × hides it until that window
  * resets, on this device.
+ *
+ * The text and the buttons share one row only while the banner is wide enough for both (the text
+ * keeps at least 18rem); in a narrow window such as the Assistant sidebar the buttons wrap onto a
+ * line of their own under the text, whatever the viewport. A long account name in Switch is cut
+ * with an ellipsis. The icon and × sit outside the wrapping part, so × stays top right.
  */
 import { useMemo, useState } from "react";
 import { AlertTriangle, X } from "@/lib/icons";
@@ -14,6 +19,9 @@ import {
   accountWithRoom, bannerText, bannerWindow, chatLimitWindows, dismissKey, periodOf, readDismissed, writeDismissed,
 } from "@/lib/usage-limit-banner";
 import type { UsageInfo } from "../../../types/chat";
+
+/** The height of a button row, so the icon, the text's first line and × line up with the buttons. */
+const ROW = "flex min-h-7 items-center max-md:min-h-[26px]";
 
 export function UsageLimitBanner({ usageInfo, providerId, model, pickedAccountId, onViewUsage, onSwitchAccount }: {
   usageInfo: UsageInfo;
@@ -49,42 +57,52 @@ export function UsageLimitBanner({ usageInfo, providerId, model, pickedAccountId
       role="status"
       data-usage-banner={shown.key}
       className={cn(
-        "flex items-center gap-2 border-b px-3 py-1.5 text-xs max-md:px-2 max-md:py-1",
+        "flex items-start gap-2 border-b px-3 py-1.5 text-xs max-md:px-2 max-md:py-1",
         full ? "border-error/30 bg-error/10" : "border-warning/30 bg-warning/10",
       )}
     >
-      <AlertTriangle className={cn("size-3.5 shrink-0", full ? "text-error" : "text-warning")} aria-hidden="true" />
-      <p className="min-w-0 flex-1 leading-snug max-md:line-clamp-2">
-        <span className="font-medium text-text-primary">{used}</span>
-        {resets && <span className="text-text-secondary"> · {resets}</span>}
-      </p>
-      {room && (
-        <Button
-          variant="outline"
-          className={cn(TEXT_BUTTON, "shrink-0")}
-          disabled={switching}
-          title={`Move this chat to ${room.label}`}
-          onClick={async () => {
-            setSwitching(true);
-            try { await onSwitchAccount!(room.id, room.label); } finally { setSwitching(false); }
-          }}
+      <span className={cn(ROW, "shrink-0")}>
+        <AlertTriangle className={cn("size-3.5", full ? "text-error" : "text-warning")} aria-hidden="true" />
+      </span>
+      <div data-usage-banner-body className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+        <p className={cn(ROW, "min-w-0 flex-1 basis-[18rem]")}>
+          <span className="min-w-0 leading-snug max-md:line-clamp-2">
+            <span className="font-medium text-text-primary">{used}</span>
+            {resets && <span className="text-text-secondary"> · {resets}</span>}
+          </span>
+        </p>
+        <div data-usage-banner-actions className="flex min-w-0 max-w-full items-center gap-2">
+          {room && (
+            <Button
+              variant="outline"
+              className={cn(TEXT_BUTTON, "min-w-0 shrink")}
+              disabled={switching}
+              title={`Move this chat to ${room.label}`}
+              onClick={async () => {
+                setSwitching(true);
+                try { await onSwitchAccount!(room.id, room.label); } finally { setSwitching(false); }
+              }}
+            >
+              <span className="min-w-0 truncate max-md:hidden">Switch to {room.label}</span>
+              <span className="md:hidden">Switch</span>
+            </Button>
+          )}
+          <Button variant="outline" className={cn(TEXT_BUTTON, "shrink-0")} onClick={onViewUsage}>
+            View usage
+          </Button>
+        </div>
+      </div>
+      <span className={cn(ROW, "shrink-0")}>
+        <button
+          type="button"
+          onClick={dismiss}
+          aria-label="Hide until this limit resets"
+          title="Hide until this limit resets"
+          className={cn(ICON_CONTROL_SIZE, "flex items-center justify-center rounded text-text-subtle hover:bg-surface-hover hover:text-text-primary")}
         >
-          <span className="max-md:hidden">Switch to {room.label}</span>
-          <span className="md:hidden">Switch</span>
-        </Button>
-      )}
-      <Button variant="outline" className={cn(TEXT_BUTTON, "shrink-0")} onClick={onViewUsage}>
-        View usage
-      </Button>
-      <button
-        type="button"
-        onClick={dismiss}
-        aria-label="Hide until this limit resets"
-        title="Hide until this limit resets"
-        className={cn(ICON_CONTROL_SIZE, "flex shrink-0 items-center justify-center rounded text-text-subtle hover:bg-surface-hover hover:text-text-primary")}
-      >
-        <X className="size-3.5" />
-      </button>
+          <X className="size-3.5" />
+        </button>
+      </span>
     </div>
   );
 }
