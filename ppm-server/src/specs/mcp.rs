@@ -51,6 +51,9 @@ pub(crate) struct Access {
     sessions_on: bool,
     sessions_store: Tokens,
     session: String,
+    /// The id the chat had when this was made (PPM's own). `rekey_session` moves `session` to the provider's id, but cards and
+    /// waits of the session tools are keyed by the chat's own id, so a drop clears both.
+    origin: String,
     approvals:crate::collab::approvals::Approvals,
     waits:crate::collab::waits::Waits,
     vault_broker:Arc<crate::vault::broker::VaultUnlockBroker>,
@@ -87,7 +90,7 @@ impl Access {
             s.sessions_tokens.0.lock().unwrap().insert(sessions_token.clone(), (project.into(), session.into()));
         }
         Ok(Self {
-            session:session.into(),approvals:s.collab_approvals.clone(),waits:s.collab_waits.clone(),
+            session:session.into(),origin:session.into(),approvals:s.collab_approvals.clone(),waits:s.collab_waits.clone(),
             vault_broker:s.vault.broker.clone(),
             sessions_token, sessions_url, sessions_on, sessions_store:s.sessions_tokens.clone(),
             tokens: s.spec_tokens.clone(),
@@ -176,9 +179,14 @@ impl Drop for Access {
     fn drop(&mut self) {
         self.sessions_store.0.lock().unwrap().remove(&self.sessions_token);
         self.sessions_store.1.lock().unwrap().remove(&self.sessions_token);
-        self.approvals.cancel(&self.session);
         self.vault_broker.cancel_session(&self.session, "The call was cancelled before the user answered.");
-        self.waits.settle(&self.session,None,json!({"replied":false,"reason":"cancelled"}));
+        for id in [&self.origin, &self.session] {
+            self.approvals.cancel(id);
+            self.waits.settle(id,None,json!({"replied":false,"reason":"cancelled"}));
+        }
+        if self.origin != self.session {
+            self.vault_broker.cancel_session(&self.origin, "The call was cancelled before the user answered.");
+        }
         self.tokens.0.lock().unwrap().remove(&self.token);
     }
 }
@@ -689,6 +697,42 @@ mod antigravity_vault_tests {
         let text = answered["result"]["content"][0]["text"].as_str().unwrap_or_default();
         assert!(!text.contains("Antigravity"), "{answered}");
         assert!(!text.contains("turned off"), "{answered}");
+    }
+
+    /// ppm/186 (Codex round 2): `rekey_session` moves an Access from the chat's own id to the provider's, but the session
+    /// tools key a card and a wait by the chat's own id. Dropping the Access must still end both, or a call still waiting
+    /// is left behind and the same pair cannot wait again.
+    #[tokio::test]
+    async fn dropping_a_rekeyed_access_ends_the_cards_and_waits_of_the_chats_own_id() {
+        let (own, acp) = ("ppm-id-1", "acp-id-1");
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let mut access = Access::new_scoped(&s, "alpha", own, false, true).unwrap();
+        access.rekey_session(acp);
+        // The chat is open, so its card can be shown.
+        let _open = s.chats.insert_test_handle(&s, "alpha", dir.path().to_path_buf(), own, "idle");
+        let s2 = s.clone();
+        let card = tokio::spawn(async move {
+            crate::collab::approvals::request(&s2, "alpha", own, json!({"kind": "pair_limit", "target": "elsewhere"}), false).await
+        });
+        for _ in 0..500 {
+            if s.collab_approvals.pending_id_for(own).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(s.collab_approvals.pending_id_for(own).is_some(), "the card waits under the chat's own id");
+        let wait = s.collab_waits.start(own, "target-chat", "hi").unwrap();
+        assert!(s.collab_waits.start(own, "target-chat", "again").is_err(), "one wait per pair");
+
+        drop(access);
+
+        assert!(s.collab_approvals.pending_id_for(own).is_none(), "no card is left pending");
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), wait.outcome(std::time::Duration::from_secs(60))).await.expect("the wait ended at once");
+        assert_eq!(outcome["reason"], "cancelled", "{outcome}");
+        let card = tokio::time::timeout(std::time::Duration::from_secs(5), card).await.expect("the card call ended").unwrap();
+        assert!(matches!(card, crate::collab::approvals::Outcome::Refused { .. }));
+        assert!(s.collab_waits.start(own, "target-chat", "again").is_ok(), "the pair can wait again");
     }
 
     /// ppm/186: the token of a real Antigravity chat names its ACP id, a different id from the one PPM stores the chat

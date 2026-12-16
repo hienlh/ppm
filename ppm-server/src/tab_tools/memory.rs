@@ -404,10 +404,10 @@ mod tests {
         v["content"][0]["text"].as_str().unwrap().to_owned()
     }
 
-    /// ppm/186: a memory call from an Antigravity chat names its ACP id; the chat's project store is still available.
-    /// Run with `PPM_RS_HOME` on a scratch folder: the read looks at the store of that home.
+    /// ppm/186: a memory call from an Antigravity chat names its ACP id; the chat's project store is the one it writes and
+    /// reads. The store is a scratch folder: nothing here touches PPM's own memory.
     #[tokio::test]
-    async fn a_memory_call_by_an_antigravity_acp_id_reaches_the_project_store() {
+    async fn an_antigravity_chat_named_by_its_acp_id_writes_and_reads_its_project_store() {
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path());
         {
@@ -416,15 +416,27 @@ mod tests {
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('ppm-id-1','alpha','Chat','2026-12-16T00:00:00.000Z')", []).unwrap();
             db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES('ppm-id-1','acp-id-1')", []).unwrap();
         }
-        let read = json!({"id": "m-0000000000000000", "scope": "project"});
-        for named in ["ppm-id-1", "acp-id-1"] {
-            let answer = call(&s, named, &json!({}), "memory_read", &read).await.unwrap();
-            let said = text(&answer);
-            assert!(!said.contains("has no project"), "{named}: {said}");
-            assert!(said.contains("in the project store"), "{named}: {said}");
+        let store = root();
+        for (named, body) in [("acp-id-1", "written by the ACP id"), ("ppm-id-1", "written by the chat id")] {
+            let project = project_of(&s, named).await.unwrap().map(|p| p.path);
+            assert_eq!(project.as_deref(), Some("/work/alpha"), "{named}");
+            let wrote = write_tool(
+                store.path(),
+                project.as_deref(),
+                &json!({"name": named, "description": "d", "type": store::TYPES[0], "body": body, "scope": "project"}),
+            )
+            .unwrap();
+            let said = text(&wrote.0);
+            assert!(said.starts_with("Created memory") && said.contains("(project)"), "{named}: {said}");
+            let id = said.split_whitespace().nth(2).unwrap().to_owned();
+            let read = read_tool(store.path(), project.as_deref(), &json!({"id": id, "scope": "project"})).unwrap();
+            assert!(text(&read).contains(body), "{named}: {}", text(&read));
         }
-        let nobody = call(&s, "acp-id-2", &json!({}), "memory_read", &read).await.unwrap();
-        assert!(text(&nobody).contains("has no project"), "an unknown chat still has none");
+        // The same record is a project record of that project only: a chat with no project does not see it.
+        let nobody = project_of(&s, "acp-id-2").await.unwrap();
+        assert!(nobody.is_none());
+        let refused = read_tool(store.path(), None, &json!({"id": "m-0000000000000000", "scope": "project"})).unwrap_err();
+        assert!(refused.contains("has no project"), "{refused}");
     }
 
     #[test]
