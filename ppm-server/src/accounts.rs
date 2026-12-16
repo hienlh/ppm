@@ -260,7 +260,11 @@ pub(crate) fn bind(
     if account["status"] == "disabled" {
         return Err(api::bad("That account is switched off."));
     }
-    db.execute("INSERT OR REPLACE INTO managed_session_accounts(session,provider,account) VALUES (COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1),?2,?3)",rusqlite::params![session,provider,id])?;
+    // One statement that checks the account again as it writes: a delete between the read above and this write must not leave
+    // a binding behind (ppm/184).
+    if !orphans::bind_if_account_exists(db, session, provider, id)? {
+        return Err(api::bad("That account no longer exists."));
+    }
     Ok(())
 }
 

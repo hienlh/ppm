@@ -547,10 +547,9 @@ pub(crate) fn bind_session_account(
     if account["status"] == "disabled" {
         return Err(api::bad("That account is switched off."));
     }
-    db.execute(
-        "INSERT OR REPLACE INTO managed_session_accounts(session, provider, account) VALUES (?1, 'antigravity', ?2)",
-        rusqlite::params![session_id, account_id],
-    )?;
+    if !crate::accounts::orphans::bind_if_account_exists(db, session_id, "antigravity", account_id)? {
+        return Err(api::bad("That account no longer exists."));
+    }
     Ok(())
 }
 
@@ -581,10 +580,7 @@ pub(crate) async fn resolve_account_for_session(
         }).cloned();
         if let Some(ref acc) = brain_match {
             if let Some(aid) = acc["id"].as_str() {
-                let _ = db.execute(
-                    "INSERT OR REPLACE INTO managed_session_accounts(session, provider, account) VALUES (?1, 'antigravity', ?2)",
-                    rusqlite::params![sid, aid],
-                );
+                let _ = crate::accounts::orphans::bind_if_account_exists(db, &sid, "antigravity", aid);
             }
         }
         let sticky: Option<String> = db
@@ -667,10 +663,7 @@ pub(crate) async fn resolve_account_for_session(
     if let Some(aid) = picked["id"].as_str().map(str::to_owned) {
         let sid = session_id.to_owned();
         let _ = api::db(s.clone(), move |db| {
-            let _ = db.execute(
-                "INSERT OR REPLACE INTO managed_session_accounts(session, provider, account) VALUES (?1, 'antigravity', ?2)",
-                rusqlite::params![sid, aid],
-            );
+            let _ = crate::accounts::orphans::bind_if_account_exists(db, &sid, "antigravity", &aid);
             Ok(())
         })
         .await;
