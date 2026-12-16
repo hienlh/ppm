@@ -102,7 +102,7 @@ export function peer() {
         if (!f) return Response.json({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }, { status: 400 });
         return Response.json({ ok: true, result: { file_id: body.file_id, file_path: f.file_path, file_size: f.bytes.byteLength } });
       }
-      if (method === "sendMessage" || method === "sendDocument") {
+      if (["sendMessage", "sendDocument", "sendAudio", "sendVoice"].includes(method)) {
         const message_id = nextMessage++;
         entry.message_id = message_id;
         return Response.json({ ok: true, result: { message_id } });
