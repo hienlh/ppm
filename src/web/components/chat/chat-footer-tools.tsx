@@ -1,7 +1,7 @@
 /**
  * The right end of the chat footer's context row, one chip-shaped group: a labelled ring per usage
- * window ("5h 47%", "Wk 52%"), History, and the ··· menu. The rings open the same menu as ···,
- * which holds the account serving
+ * window ("5h 47%", "Wk 52%"), History, and the ··· menu. The rings open Account and usage (every
+ * limit, and what has been using them up); the ··· menu holds the account serving
  * this chat (and a drill-in to switch it), AI settings, Team activity, Reload messages and the
  * folded session actions.
  *
@@ -50,7 +50,7 @@ import { FOOTER_CLUSTER, FOOTER_GHOST } from "./footer-chip";
 import { UsageWindow } from "./usage-meters";
 import { AntigravityUsagePanel } from "./antigravity-usage-panel";
 import { isAssistantProject } from "../../../shared/assistant-project";
-import { AccountUsagePanel } from "./account-usage-panel";
+import { AccountUsageDialog } from "./account-usage-panel";
 import { claudePlanLine, limitRows, manageUsageLink, type AccountBuckets } from "@/lib/account-usage-view";
 import type { LimitBucket } from "../../../types/chat";
 import { ContextMeterFace, ContextMeterPanel } from "./context-meter";
@@ -128,8 +128,6 @@ export function ChatFooterTools({
   /** Back from Switch account: the main view slides in from the left rather than just appearing. */
   const [returned, setReturned] = useState(false);
   const backToMain = () => { setReturned(true); setMoreView("main"); };
-  /** Which of the two triggers opened the menu: only that one shows as pressed. */
-  const [moreFrom, setMoreFrom] = useState<"ring" | "dots">("dots");
   const [debugOpen, setDebugOpen] = useState(false);
   const [addAccount, setAddAccount] = useState<{ id: string; label: string } | true | null>(null);
   const [codexReauth, setCodexReauth] = useState<{ id: string; label: string } | null>(null);
@@ -161,12 +159,6 @@ export function ChatFooterTools({
     setReturned(false);
   };
   const close = () => setPanel(null);
-  // The menu opened from the other trigger stays open and only changes which one is pressed.
-  const openMore = (from: "ring" | "dots") => {
-    setMoreFrom(from);
-    if (panel === "more" && moreFrom !== from) return;
-    toggle("more");
-  };
 
   // Account events can arrive before the new quota snapshot: never put the previous account's
   // numbers under the newly selected account's name. Switch account's own reading of the chosen
@@ -250,8 +242,8 @@ export function ChatFooterTools({
           <>
             <button
               type="button"
-              onClick={() => (isAntigravity ? toggle("usage") : openMore("ring"))}
-              aria-expanded={isAntigravity ? panel === "usage" : panel === "more" && moreFrom === "ring"}
+              onClick={() => toggle(isAntigravity ? "usage" : "account")}
+              aria-expanded={isAntigravity ? panel === "usage" : panel === "account"}
               aria-haspopup="dialog"
               title={ringTitle}
               aria-label={`Usage: ${ringTitle}`}
@@ -278,8 +270,8 @@ export function ChatFooterTools({
         </button>
         <button
           type="button"
-          onClick={() => openMore("dots")}
-          aria-expanded={(panel === "more" && moreFrom === "dots") || panel === "config" || panel === "team"}
+          onClick={() => toggle("more")}
+          aria-expanded={panel === "more" || panel === "config" || panel === "team"}
           aria-haspopup="dialog"
           aria-label="More"
           title="More"
@@ -372,18 +364,18 @@ export function ChatFooterTools({
         )}
       </FooterPopover>
 
-      <FooterPopover open={panel === "account" && hasAccounts} onClose={close} align="right" label="Account and usage" anchorRef={clusterRef} className="w-[min(100%,380px)]">
-        {hasAccounts && (
-          <AccountUsagePanel
-            account={accountName}
-            plan={planLine}
-            rows={limitRows(buckets)}
-            manage={manageUsageLink(providerId)}
-            contributing={isClaude ? { accountId: currentId } : null}
-            onClose={close}
-          />
-        )}
-      </FooterPopover>
+      {/* A dialog of its own, centred on the window, rather than a popover over the footer. */}
+      {hasAccounts && (
+        <AccountUsageDialog
+          open={panel === "account"}
+          account={accountName}
+          plan={planLine}
+          rows={limitRows(buckets)}
+          manage={manageUsageLink(providerId)}
+          contributing={isClaude ? { accountId: currentId } : null}
+          onClose={close}
+        />
+      )}
 
       <FooterPopover open={!isAssistantProject(projectName) && panel === "context"} onClose={close} align="right" label="Context" anchorRef={clusterRef} className="w-[min(100%,360px)]">
         <ContextMeterPanel

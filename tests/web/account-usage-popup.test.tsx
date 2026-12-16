@@ -8,10 +8,13 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { click, installDom, installGlobal, mount, uninstallDom, type Mounted } from "./helpers/react-dom";
 
 installDom();
+// Radix's dialog watches its content (as in rewind-code-button.test.tsx).
+installGlobal("MutationObserver", (window as unknown as { MutationObserver: unknown }).MutationObserver);
 const { act } = await import("react");
 const view_ = await import("../../src/web/lib/account-usage-view");
 const contrib = await import("../../src/web/lib/usage-contributing");
-const { AccountUsagePanel } = await import("../../src/web/components/chat/account-usage-panel");
+const { AccountUsagePanel, AccountUsageDialog } = await import("../../src/web/components/chat/account-usage-panel");
+const { usagePctClass } = await import("../../src/web/components/chat/usage-meters");
 const { ChatMoreMenu } = await import("../../src/web/components/chat/chat-more-menu");
 
 afterAll(uninstallDom);
@@ -46,10 +49,7 @@ describe("resetLine", () => {
   });
 });
 
-describe("limitTone and the plan line", () => {
-  it("is the accent below 70%, orange from 70% and full only at 100%", () => {
-    expect([0, 69, 70, 94, 99, 100].map(view_.limitTone)).toEqual(["normal", "normal", "high", "high", "high", "full"]);
-  });
+describe("the plan line", () => {
   it("names a team plan with its organization, a personal one without", () => {
     expect(view_.claudePlanLine({ organization: { organization_type: "claude_team", name: "Nxsys" } })).toBe("Claude Team · Nxsys");
     expect(view_.claudePlanLine({ account: { has_claude_max: true }, organization: { organization_type: "claude_max", name: "someone's Organization" } })).toBe("Claude Max");
@@ -104,8 +104,12 @@ describe("AccountUsagePanel", () => {
     expect(c.querySelector("[data-account-usage-account]")!.textContent).toBe("Account email");
     expect(c.querySelector("[data-account-usage-plan]")!.textContent).toBe("Claude Team · Nxsys");
     expect(c.querySelector("[data-limit-row=five_hour]")!.textContent).toContain("10%");
-    expect(c.querySelector("[data-limit-row=five_hour] [data-limit-bar]")!.getAttribute("data-limit-bar")).toBe("normal");
-    expect(c.querySelector("[data-limit-row=week] [data-limit-bar]")!.getAttribute("data-limit-bar")).toBe("high");
+    // The footer ring's colours: 94% is red in both places, 10% quiet.
+    expect(c.querySelector("[data-limit-row=week] [data-limit-pct]")!.className).toContain(usagePctClass(94));
+    expect(usagePctClass(94)).toBe("text-error");
+    expect(c.querySelector("[data-limit-row=week] .bg-error")).not.toBeNull();
+    expect(c.querySelector("[data-limit-row=five_hour] .bg-success")).not.toBeNull();
+    expect(c.querySelector("[data-limit-row=five_hour] [data-limit-pct]")!.className).toContain("text-text-2");
     const link = c.querySelector("a")!;
     expect(link.getAttribute("href")).toBe("https://claude.ai/settings/usage");
     expect(link.getAttribute("rel")).toContain("noopener");
@@ -153,6 +157,44 @@ describe("AccountUsagePanel", () => {
     view = await mount(<AccountUsagePanel account="a" plan={null} rows={rows} manage={null} onClose={() => { closed++; }} />);
     await click(view.container.querySelector("[aria-label=Close]"));
     expect(closed).toBe(1);
+  });
+});
+
+describe("AccountUsageDialog", () => {
+  const rows = view_.limitRows({ weekly: bucket(0.94, "2026-12-16T11:59:00Z") });
+  const pressEscape = () => act(async () => {
+    document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+
+  it("is a dialog of its own over the page on a desktop, closed by Esc", async () => {
+    serve(() => answer());
+    let closed = 0;
+    view = await mount(<AccountUsageDialog open account="a" plan={null} rows={rows} manage={null} onClose={() => { closed++; }} />);
+    // Portalled to the body, not inside the footer.
+    const dialog = document.body.querySelector("[role=dialog][data-account-usage-dialog]")!;
+    expect(dialog).not.toBeNull();
+    expect(view.container.contains(dialog)).toBe(false);
+    expect(dialog.textContent).toContain("Account and usage");
+    expect(dialog.querySelector("[data-limit-row=week]")).not.toBeNull();
+    await pressEscape();
+    expect(closed).toBe(1);
+    await view.rerender(<AccountUsageDialog open={false} account="a" plan={null} rows={rows} manage={null} onClose={() => {}} />);
+    await settle();
+    expect(document.body.querySelector("[data-account-usage-dialog]")).toBeNull();
+  });
+
+  it("is a bottom sheet below 768px", async () => {
+    const width = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+    try {
+      serve(() => answer());
+      view = await mount(<AccountUsageDialog open account="a" plan={null} rows={rows} manage={null} onClose={() => {}} />);
+      const sheet = document.body.querySelector("[role=dialog][data-account-usage-dialog]")!;
+      expect(sheet.getAttribute("aria-label")).toBe("Account and usage");
+      expect(sheet.querySelector("[data-account-usage]")!.className).toContain("overflow-y-auto");
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    }
   });
 });
 
