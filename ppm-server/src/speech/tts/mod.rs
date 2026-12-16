@@ -6,6 +6,7 @@ pub(crate) mod catalog;
 pub(crate) mod choice;
 pub(crate) mod ffi;
 pub(crate) mod install;
+pub(crate) mod korva;
 pub(crate) mod layout;
 pub(crate) mod lease;
 pub(crate) mod pauses;

@@ -35,6 +35,10 @@ pub(crate) struct Request {
     pub lib_dir: PathBuf,
     /// Folder holding the seven Supertonic files.
     pub model_dir: PathBuf,
+    /// Their names in `model_dir`, in [`catalog::SUPERTONIC_FILES`] order, for a model that names them otherwise
+    /// (KorvaTTS); left out for Supertonic 3, so its request is what it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_files: Option<Vec<String>>,
     pub text: String,
     /// A Supertonic language code.
     pub lang: String,
@@ -110,6 +114,7 @@ impl Request {
         let mut req = Request {
             lib_dir: dir_of(catalog::SHERPA_LIB),
             model_dir: dir_of(own(&[catalog::SHERPA_LIB]).unwrap_or(catalog::MODEL_ID)),
+            model_files: (model.files != &catalog::SUPERTONIC_FILES).then(|| model.files.iter().map(|f| (*f).to_owned()).collect()),
             text: r.text.to_owned(),
             lang: r.lang.to_owned(),
             sid: r.sid as i32,
@@ -123,6 +128,7 @@ impl Request {
             vieneu: None,
         };
         if model.engine == catalog::Engine::Vieneu {
+            req.model_files = None;
             let graphs = own(&[catalog::SHERPA_LIB, catalog::VIENEU_COMMON_ID]).unwrap_or(catalog::VIENEU_FP32_ID);
             req.engine = Engine::Vieneu;
             req.model_dir = dir_of(graphs);
@@ -230,7 +236,11 @@ pub(crate) fn run(req: &Request, print: &mut dyn FnMut(&str) -> Result<(), Strin
         };
     }
     let t0 = Instant::now();
-    let tts = match super::ffi::Supertonic::open(&req.lib_dir, &req.model_dir, req.num_threads, SILENCE_SCALE) {
+    let files: Vec<&str> = match &req.model_files {
+        Some(names) => names.iter().map(String::as_str).collect(),
+        None => catalog::SUPERTONIC_FILES.to_vec(),
+    };
+    let tts = match super::ffi::Supertonic::open(&req.lib_dir, &req.model_dir, &files, req.num_threads, SILENCE_SCALE) {
         Ok(t) => t,
         Err(e) => return Response::failed(e),
     };
@@ -332,6 +342,7 @@ mod tests {
         let req = Request {
             lib_dir: "/l".into(),
             model_dir: "/m".into(),
+            model_files: None,
             text: "Dạ anh".into(),
             lang: "vi".into(),
             sid: 0,
@@ -351,11 +362,28 @@ mod tests {
     }
 
     #[test]
+    fn korva_is_read_from_its_own_component_under_its_own_file_names_and_supertonic_3_asks_as_before() {
+        let dir_of = |id: &str| PathBuf::from(format!("/c/{id}"));
+        let reading = || Reading { text: "Dạ anh", lang: "vi", sid: 4, speed: 1.0, steps: 8, out_path: "/o.wav".into(), stream: false };
+        let korva = Request::for_model(&catalog::KORVA, &dir_of, reading());
+        assert_eq!((korva.engine, korva.lib_dir.as_path(), korva.model_dir.as_path()), (Engine::Supertonic, std::path::Path::new("/c/sherpa-lib"), std::path::Path::new("/c/korva-onnx")));
+        assert_eq!(korva.model_files.as_deref(), Some(&catalog::KORVA_FILES.map(String::from)[..]));
+        let wire = serde_json::to_value(&korva).unwrap();
+        assert_eq!(wire["modelFiles"][0], "duration_predictor.onnx");
+        assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), korva, "the child reads back what was sent");
+        let supertonic = serde_json::to_value(Request::for_model(&catalog::SUPERTONIC, &dir_of, reading())).unwrap();
+        assert!(supertonic.get("modelFiles").is_none(), "{supertonic}");
+        assert_eq!(supertonic["modelDir"], "/c/supertonic-3");
+        assert!(Request::for_model(&catalog::VIENEU_TURBO, &dir_of, reading()).model_files.is_none());
+    }
+
+    #[test]
     fn a_library_that_will_not_load_is_a_failed_answer() {
         let dir = tempfile::tempdir().unwrap();
         let req = Request {
             lib_dir: dir.path().into(),
             model_dir: dir.path().into(),
+            model_files: None,
             text: "OK.".into(),
             lang: "en".into(),
             sid: 0,
