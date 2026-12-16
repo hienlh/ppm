@@ -107,9 +107,11 @@ impl Hunk {
         json!({"oldStart":self.old,"oldLines":self.old_count,"newStart":self.new,"newLines":self.new_count,"heading":String::from_utf8_lossy(&self.heading),"lines":lines,"id":self.id()})
     }
 }
+/// A leading `-` is a legal file name (`-.png`, `--output=x`), so it is not refused here:
+/// every git command that takes one of these paths puts it after `--` (and under
+/// `--literal-pathspecs`), which is what keeps it from being read as an option.
 pub(super) fn check_path(file: &str) -> Result<(), Failure> {
-    if file.is_empty() || file.starts_with(['-', '/']) || file.bytes().any(|b| b.is_ascii_control())
-    {
+    if file.is_empty() || file.starts_with('/') || file.bytes().any(|b| b.is_ascii_control()) {
         return Err(fail(format!("Invalid file path: \"{file}\"")));
     }
     let mut depth = 0;

@@ -88,14 +88,20 @@ export function assertValidRemote(value: unknown): string {
  */
 type PathApi = Pick<typeof nodePath, "resolve" | "relative" | "isAbsolute" | "sep">;
 
-/** Validate file paths are relative and don't escape the project root */
+/**
+ * Validate file paths are relative and don't escape the project root.
+ *
+ * A leading `-` is deliberately allowed: `-.png` and `--output=x` are legal file
+ * names. Every git call that takes one of these paths puts it after `--` (or
+ * inside `-L<range>:<path>`), which is what stops it being read as an option.
+ */
 export function assertSafeFilePaths(
   files: string[],
   projectPath: string,
   path: PathApi = nodePath,
 ): void {
   for (const f of files) {
-    if (!f || f.startsWith("-") || path.isAbsolute(f) || /[\x00-\x1f\x7f]/.test(f)) {
+    if (!f || path.isAbsolute(f) || /[\x00-\x1f\x7f]/.test(f)) {
       throw new Error(`Invalid file path: "${f}"`);
     }
     // Containment is asked of `relative`, not of a string prefix. Comparing a
