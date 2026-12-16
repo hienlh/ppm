@@ -19,6 +19,8 @@ function serve(file: ReturnType<typeof meta>, text = "# Heading\n\nbody text") {
     asked.push(`${init?.method ?? "GET"} ${u}`);
     if (u.includes(`/api/card-files/${ID}/info`)) return new Response(JSON.stringify({ ok: true, data: { file } }), { headers: { "Content-Type": "application/json" } });
     if (u.includes(`/api/card-files/${ID}`)) return new Response(text, { headers: { "Content-Type": "application/octet-stream" } });
+    // If anything ever asked the file door, it would find a real file, so an editor tab would open: the tests then fail loudly
+    if (u.includes("/api/fs/stat")) return new Response(JSON.stringify({ ok: true, data: { kind: "file", name: "notes.txt", path: "D:/work/notes.txt", size: 1 } }), { headers: { "Content-Type": "application/json" } });
     return new Response("{}", { status: 404 });
   });
   return asked;
@@ -86,7 +88,14 @@ test("hostile Markdown in an attachment is inert: no file lookup, no editor tab,
     for (const el of body.querySelectorAll<HTMLElement>("a, code, span")) await act(async () => { el.click(); });
     await new Promise(r => setTimeout(r, 100));
     expect(asked.some(a => a.includes("/api/fs/"))).toBe(false);
-    expect(asked.every(a => a.includes("/api/card-files/"))).toBe(true);
+    // every request, exactly: a GET whose path is one of this card file's two routes, nothing else
+    const allowed = new Set([`/api/card-files/${ID}`, `/api/card-files/${ID}/info`]);
+    expect(asked.length).toBeGreaterThan(0);
+    for (const entry of asked) {
+      const [method, url] = [entry.slice(0, entry.indexOf(" ")), entry.slice(entry.indexOf(" ") + 1)];
+      expect(method).toBe("GET");
+      expect(allowed.has(new URL(url, "http://ppm.test").pathname)).toBe(true);
+    }
     expect(editorTabs()).toBe(before);
     expect(body.querySelector("[data-card-file-markdown]")).not.toBeNull();
   } finally { await view.unmount(); }
