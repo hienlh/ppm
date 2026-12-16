@@ -222,7 +222,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
       assert.equal(await detail.locator("[data-waiting-question-send]").count(), k.tag === "question-multi" ? 1 : 0, "one send only where choices are ticked first");
       if (k.tag === "question-multi") near(await h(detail.locator("[data-waiting-question-send]")), phone ? 26 : 28, "Send answer height");
     }
-    if (k.tag === "rules") for (const label of ["Approve rule", "Ask for changes", "Reject change"]) near(await h(detail.getByRole("button", { name: new RegExp(`^${label}`) })), phone ? 26 : 28, label);
+    if (k.tag === "rules") for (const label of ["Approve change", "Ask for changes", "Revert"]) near(await h(detail.getByRole("button", { name: label, exact: true })), phone ? 26 : 28, label);
     if (k.tag.startsWith("report")) {
       near(await h(detail.getByRole("button", { name: /^Mark as read/ })), phone ? 26 : 28, "Mark as read");
       assert.equal(await detail.locator("textarea").count(), 0, "the reply field appears only after Reply");
@@ -246,7 +246,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     }
     // text contrast (4.5:1): the kind label and every enabled primary button
     await audit(detail.locator("[data-card-kind-label]").first(), `${k.tag} kind label`);
-    for (const label of { approval: ["Allow"], rules: ["Approve rule"], report: ["Mark as read"], "report-files": ["Mark as read"] }[k.tag] ?? []) {
+    for (const label of { approval: ["Allow"], rules: ["Approve change"], report: ["Mark as read"], "report-files": ["Mark as read"] }[k.tag] ?? []) {
       const primary = detail.getByRole("button", { name: new RegExp(`^${label}`) });
       await audit(primary, `${label} button`);
       // the key cap inside a filled button reads as well as the button's own label (an outline in the label's colour, on the fill)
@@ -575,6 +575,30 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     assert.equal(response.request().postDataJSON().action, action, `${letter.toUpperCase()} sends ${action}`);
     assert.equal(response.status(), 200, `the server accepts the rules decision (it holds that change, by its hash): ` + await response.text());
     await waitFor("the decided rules card leaves the list", async () => (await win.locator(`[data-waiting-item="${idOf(6)}"]`).count()) === 0);
+  }
+
+  // ---- the rules-matrix harness's own way in (tests/e2e/fixtures/rules-matrix-web.mjs webDecide): the card by its data attributes and the button by its
+  //      EXACT accessible name ("Approve change" / "Revert"), the POST whose URL contains /decision, and the card leaving the page. The key cap beside the
+  //      label must not become part of the name, on a desktop or a phone.
+  for (const [button, action] of [["Revert", "revert"], ["Approve change", "approve"]]) {
+    seed();
+    await pg.goto(base + "/waiting");
+    await win.waitFor({ timeout: 45000 });
+    await waitFor("the rules card after the reseed", async () => (await win.locator(`[data-waiting-item="${idOf(6)}"]`).count()) === 1);
+    await openRow(6);
+    const target = pg.locator('[data-assistant-card="rules_change"][data-card-status="open"]:visible').first();
+    await target.waitFor({ timeout: 10000 });
+    const names = await target.getByRole("button").evaluateAll((els) => els.map((e) => e.getAttribute("aria-label") ?? [...e.childNodes].filter((n) => n.nodeType === 3 || (n.nodeType === 1 && n.getAttribute("aria-hidden") !== "true" && getComputedStyle(n).display !== "none")).map((n) => n.textContent).join("").trim()));
+    assert.ok(names.includes(button), `${name}: a button named exactly "${button}" (names: ${JSON.stringify(names)})`);
+    assert.equal(await target.getByRole("button", { name: button, exact: true }).count(), 1, `${name}: the harness locator for "${button}" finds one button`);
+    const decided = pg.waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/decision"), { timeout: 10000 });
+    await target.getByRole("button", { name: button, exact: true }).click();
+    const response = await decided;
+    assert.equal(response.request().postDataJSON().action, action, `${button} sends ${action}`);
+    assert.equal(response.status(), 200, `${button}: the server accepts the rules decision: ` + await response.text());
+    await waitFor("the open rules card leaves the page", async () => !(await target.isVisible().catch(() => false)));
+    // (this scratch server has no extension host, so it raises its own "Extension … failed to activate" error toast now and then: not about the decision)
+    assert.equal(await pg.locator('[data-sonner-toast][data-type="error"]:visible, [role="alert"]:visible').filter({ hasNotText: /Extension/ }).count(), 0, "no error toast or alert after the decision");
   }
 
 

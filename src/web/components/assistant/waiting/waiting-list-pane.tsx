@@ -83,7 +83,7 @@ export function WaitingListPane({ loaded, error, groups, sort, onSort, total, pr
         )}
       </div>
       <p className="hidden shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 border-t border-border-soft px-3.5 py-2 text-[11px] text-text-secondary md:flex" data-waiting-hint="">
-        {HINTS.map(([keys, label]) => <span key={label} className="inline-flex items-center gap-1 whitespace-nowrap">{keys.map((k, i) => <span key={k} className="inline-flex items-center gap-1">{i > 0 && keys[0] === "1" && "–"}<Kbd>{k}</Kbd></span>)}{label}</span>)}
+        {HINTS.map(([keys, label]) => <span key={label} className="inline-flex items-center gap-1 whitespace-nowrap">{keys.map((k, i) => <span key={k} className="inline-flex items-center gap-1">{i > 0 && keys[0] === "1" && "–"}<Kbd readable>{k}</Kbd></span>)}{label}</span>)}
       </p>
     </aside>
   );

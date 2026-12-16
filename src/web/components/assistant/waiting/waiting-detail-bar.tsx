@@ -26,10 +26,10 @@ export function WaitingDetailBar({ position, total, onPrev, onNext, onBack, onOp
       <button type="button" className={ICON_BUTTON} onClick={onPrev} disabled={position <= 1} aria-label="Previous request"><ChevronUp /></button>
       <button type="button" className={ICON_BUTTON} onClick={onNext} disabled={position >= total} aria-label="Next request"><ChevronDown /></button>
       <span className="flex-1" />
-      <button type="button" className={GHOST} onClick={onOpenChat} disabled={openChatDisabled} aria-label="Open chat" title="Open manager chat" data-waiting-act="chat">
+      <button type="button" className={GHOST} onClick={onOpenChat} disabled={openChatDisabled} aria-label="Open chat" aria-keyshortcuts="O" title="Open manager chat" data-waiting-act="chat">
         <ExternalLink className="size-3.5" /><span className="max-md:hidden">Open chat</span><Kbd className="max-md:hidden">O</Kbd>
       </button>
-      <button type="button" className={GHOST} onClick={onDismiss} disabled={busy || !dismissable} aria-label="Dismiss" data-waiting-act="dismiss"
+      <button type="button" className={GHOST} onClick={onDismiss} disabled={busy || !dismissable} aria-label="Dismiss" aria-keyshortcuts="X" data-waiting-act="dismiss"
         title={dismissable ? "Dismiss this request" : "This request is answered, not dismissed"}>
         <X className="size-3.5" /><span className="max-md:hidden">Dismiss</span><Kbd className="max-md:hidden">X</Kbd>
       </button>

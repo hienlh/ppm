@@ -156,7 +156,7 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
         <>
           {canApprove || review.loading ? (
             <CardButton act="approve" keyHint="A" variant="primary" disabled={busy || !hash || !canApprove} onClick={() => decide("approve")}>
-              {review.loading ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}{windowCard ? "Approve rule" : "Approve change"}
+              {review.loading ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}Approve change
             </CardButton>
           ) : (
             <CardButton variant="primary" onClick={() => openRulesChangeScreen(card)}>
@@ -170,7 +170,7 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
             </CardButton>
           )}
           <CardButton act="decline" keyHint="D" variant="danger" disabled={busy || !hash} onClick={() => decide("revert")}>
-            <Undo2 className="size-3.5" />{windowCard ? "Reject change" : "Revert"}
+            <Undo2 className="size-3.5" />Revert
           </CardButton>
         </>
       )}

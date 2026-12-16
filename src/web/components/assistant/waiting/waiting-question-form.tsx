@@ -100,7 +100,7 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
       )}
       {!atOnce && (
         <div className="flex items-center gap-2">
-          <button type="button" disabled={busy || !ready} onClick={() => { const all = toAnswersById(questions, state); if (all) onSubmit(all); }} data-waiting-question-send="" data-waiting-act="send-answers"
+          <button type="button" disabled={busy || !ready} onClick={() => { const all = toAnswersById(questions, state); if (all) onSubmit(all); }} data-waiting-question-send="" data-waiting-act="send-answers" aria-keyshortcuts={`${sendModifier() === "⌘" ? "Meta" : "Control"}+Enter`}
             className={cn(TEXT_BUTTON, "inline-flex items-center bg-primary font-medium text-primary-foreground shadow-sm disabled:opacity-50")}>
             Send answer<Kbd onPrimary className="max-md:hidden">{`${sendModifier()}+↵`}</Kbd>
           </button>

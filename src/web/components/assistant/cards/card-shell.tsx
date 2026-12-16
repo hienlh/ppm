@@ -103,6 +103,7 @@ export function CardButton({ children, onClick, variant = "default", disabled, s
       onClick={onClick}
       title={title}
       data-waiting-act={act}
+      aria-keyshortcuts={keyHint && windowCard ? keyHint : undefined}
       className={cn(
         // The app's button standard (docs/design-guidelines.md rule 3): 28px, 26px on a phone, where
         // a card's buttons share the row's width.
