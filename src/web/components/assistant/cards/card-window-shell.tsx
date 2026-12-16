@@ -27,6 +27,7 @@ export function CardWindowShell({ card, children, actions, secondary, error }: {
     <div className="relative shrink-0 border-t border-border-soft bg-panel px-3 py-3 md:px-6" data-card-actions="" data-sticky="">
       {context?.toast}
       <div className="max-h-[55dvh] space-y-2 overflow-y-auto">
+        {context?.hint}
         {error && <p className="text-xs text-error-ink" role="alert">{error}</p>}
         {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         {secondary && <div className="flex flex-wrap items-center gap-2">{secondary}</div>}

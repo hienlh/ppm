@@ -11,7 +11,7 @@ import { isExtraKind, sendModifier, TYPE_FILTERS, type WaitingGroup } from "./wa
 
 const CHIP = `${TEXT_CONTROL_HEIGHT} inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors`;
 /** The keys the inbox answers to, as the foot of the list shows them (the mapping is `waitingShortcut`'s). */
-const HINTS: ReadonlyArray<readonly [string[], string]> = [[["↑", "↓"], "move"], [["1", "9"], "answer"], [["A"], "approve"], [["D"], "deny"], [["E"], "read"], [["R"], "reply"], [["C"], "changes"], [["X"], "dismiss"], [["O"], "chat"], [[`${sendModifier()}`, "↵"], "send answers"]];
+const HINTS: ReadonlyArray<readonly [string[], string]> = [[["↑", "↓"], "move"], [["1", "9"], "choose"], [["A"], "approve"], [["D"], "deny"], [["↵"], "send it"], [["Esc"], "cancel"], [["E"], "read"], [["R"], "reply"], [["C"], "changes"], [["X"], "dismiss"], [["O"], "chat"], [[`${sendModifier()}`, "↵"], "send answers"]];
 const COUNT = "text-[10.5px] font-medium tabular-nums text-text-secondary";
 
 /**

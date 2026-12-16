@@ -73,7 +73,7 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
         <div className="grid grid-cols-1 gap-2 @[34rem]/set:grid-cols-[repeat(auto-fit,minmax(14rem,1fr))]" role="group" aria-label="Answers">
           {q.options.map((o, oi) => (
             <WaitingChoiceTile key={oi} index={oi} label={o.label} description={o.description} disabled={busy}
-              multi={q.multiSelect === true} selected={(state.picks[active] ?? []).includes(o.label) && !typed.trim()} onSelect={() => press(oi)} />
+              multi={q.multiSelect === true} sends={atOnce} selected={(state.picks[active] ?? []).includes(o.label) && !typed.trim()} onSelect={() => press(oi)} />
           ))}
         </div>
       )}

@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { ArrowRight, Check } from "@/lib/icons";
 import { cn } from "@/lib/utils";
+import { useKeySelection } from "./waiting-key-selection";
 
 /**
  * One answer as a tile: its number (the key that picks it), the choice in bold, what it does under
@@ -8,9 +9,14 @@ import { cn } from "@/lib/utils";
  * check box that fills with a tick. Its height is its words': no fixed minimum, which would be a new
  * touch minimum the app does not have. It is not one of the 28px text buttons either.
  */
-export function WaitingChoiceTile({ index, label, description, selected, disabled, multi = false, onSelect, children }: {
-  index: number; label: ReactNode; description?: ReactNode; selected: boolean; disabled?: boolean; multi?: boolean; onSelect: () => void; children?: ReactNode;
+export function WaitingChoiceTile({ index, label, description, selected, disabled, multi = false, sends = false, onSelect, children }: {
+  index: number; label: ReactNode; description?: ReactNode; selected: boolean; disabled?: boolean; multi?: boolean;
+  /** Pressing this tile answers at once (a single choice). A digit key then only selects it; Enter sends. A tile that only ticks or picks is pressed by its digit as is. */
+  sends?: boolean;
+  onSelect: () => void; children?: ReactNode;
 }) {
+  const keySelection = useKeySelection();
+  const keySelected = sends && keySelection?.kind === "choice" && keySelection.index === index;
   return (
     <button
       type="button"
@@ -18,9 +24,13 @@ export function WaitingChoiceTile({ index, label, description, selected, disable
       disabled={disabled}
       aria-pressed={selected}
       data-question-option={index}
+      data-sends={sends ? "" : undefined}
+      data-key-selected={keySelected ? "" : undefined}
       className={cn(
         "group flex w-full items-center gap-2.5 rounded-xl border py-2.5 pl-2.5 pr-3 text-left transition-[background-color,border-color,transform] active:scale-[0.98] disabled:opacity-60",
         selected ? "border-accent-wash-border bg-accent-wash" : "border-border bg-panel-2 can-hover:hover:border-accent-wash-border can-hover:hover:bg-accent-wash",
+        // Selected with a key, not sent yet: a solid ring in the primary colour, readable in light and dark.
+        keySelected && "border-primary bg-accent-wash ring-2 ring-primary",
       )}
     >
       <span aria-hidden className={cn("inline-grid h-[18px] min-w-[18px] place-items-center rounded-[5px] border border-b-2 px-1 font-mono text-[10px] font-semibold leading-none", selected ? "border-accent-wash-border text-primary" : "border-border bg-panel text-text-secondary can-hover:group-hover:border-accent-wash-border can-hover:group-hover:text-primary")}>{index + 1}</span>

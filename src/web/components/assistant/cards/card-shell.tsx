@@ -16,6 +16,7 @@ import { createContext, useContext, useLayoutEffect, useRef, useState, type Comp
 import { useCardWindow } from "./card-window-context";
 import { CardWindowShell } from "./card-window-shell";
 import { Kbd } from "../waiting/waiting-kbd";
+import { useKeySelection } from "../waiting/waiting-key-selection";
 import { ChevronDown } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
@@ -96,6 +97,9 @@ export function CardButton({ children, onClick, variant = "default", disabled, s
   secondary?: boolean;
 }) {
   const windowCard = useCardWindow();
+  const keySelection = useKeySelection();
+  // Selected with A or D, not sent yet: only the two buttons that answer can be selected this way.
+  const keySelected = Boolean(windowCard) && keySelection?.kind === "act" && ((act === "approve" && keySelection.act === "approve") || (act === "decline" && keySelection.act === "decline"));
   return (
     <button
       type="button"
@@ -103,8 +107,10 @@ export function CardButton({ children, onClick, variant = "default", disabled, s
       onClick={onClick}
       title={title}
       data-waiting-act={act}
+      data-key-selected={keySelected ? "" : undefined}
       aria-keyshortcuts={keyHint && windowCard ? keyHint : undefined}
       className={cn(
+        keySelected && "ring-2 ring-primary ring-offset-2 ring-offset-panel",
         // The app's button standard (docs/design-guidelines.md rule 3): 28px, 26px on a phone, where
         // a card's buttons share the row's width.
         "inline-flex w-full items-center justify-center whitespace-nowrap font-medium transition-colors disabled:opacity-50 md:w-auto",

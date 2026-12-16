@@ -66,12 +66,14 @@ test("multi-select: the Send answer button carries the chord on its cap and the 
 test("multi-select: Ctrl+Enter sends the ticked answers, from the list and from inside the field; empty or composing does nothing", async () => {
   const { view, win, press, tick, toast } = await openMulti();
   try {
-    // nothing ticked: the button is off, so the chord does nothing
+    // nothing ticked: the button is off, so the chord and a plain Enter do nothing
     expect(await press({ ctrlKey: true })).toBe(false);
-    expect(toast()).toBe("");
-    // a plain Enter never sends the answers
-    await tick(0); await tick(2);
     expect(await press({})).toBe(false);
+    expect(toast()).toBe("");
+    // Shift+Enter or Alt+Enter is not a send
+    await tick(0); await tick(2);
+    expect(await press({ shiftKey: true })).toBe(false);
+    expect(await press({ altKey: true })).toBe(false);
     expect(toast()).toBe("");
     // an input method that is composing never sends
     expect(await press({ ctrlKey: true, isComposing: true })).toBe(false);
@@ -90,6 +92,13 @@ test("multi-select: Ctrl+Enter sends the ticked answers, from the list and from 
     expect(await second.press({ metaKey: true })).toBe(true);
     expect(second.toast()).toContain("Android");
   } finally { await second.view.unmount(); flushHeldAnswers(); }
+  // plain Enter, with the focus on nothing in particular, sends the ticked answers too
+  const third = await openMulti();
+  try {
+    await third.tick(0);
+    expect(await third.press({})).toBe(true);
+    expect(third.toast()).toContain("iOS");
+  } finally { await third.view.unmount(); flushHeldAnswers(); }
 });
 
 // ---- Sort ---------------------------------------------------------------------------------------------------

@@ -81,7 +81,9 @@ const KINDS = [
   { n: 7, kind: "done", project: "studio", age: 30, title: "Help-centre answers drafted: 37 of 39 ready", body: "- **20 answers** came straight from the product.\n\nThe full and the clean versions are attached.", pay: { files }, tag: "report-files" },
   { n: 8, kind: "failed", project: "alpha", age: 15, title: "Preview build did not finish", body: "A dependency was unavailable. Nothing was published.", pay: {}, tag: "report" },
 ];
-const idOf = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+// A reseed late in a combo uses fresh ids (ID_SHIFT), so a reply or answer still settling on the server for an earlier card of the same id cannot reach the new one.
+let ID_SHIFT = 0;
+const idOf = (n) => `00000000-0000-4000-8000-${String(n + ID_SHIFT).padStart(12, "0")}`;
 function seed(only = KINDS) {
   sql("DELETE FROM assistant_cards");
   for (const k of only) {
@@ -340,7 +342,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   const choose = (await detail.locator("[data-question-option]").count()) === 2;
   assert.ok(choose);
   const early = []; pg.on("request", (r) => { if (r.url().includes("/choose")) early.push(r.url()); });
-  if (phone) await detail.locator('[data-question-option="0"]').click(); else await pg.keyboard.press("1");
+  if (phone) await detail.locator('[data-question-option="0"]').click(); else { await pg.keyboard.press("1"); assert.equal(early.length, 0, "a digit only selects"); await pg.keyboard.press("Enter"); }
   await waitFor("answered toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “Merge now”"));
   assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL - 1, "the answered request leaves the list at once");
   assert.equal(await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail"), idOf(2), "the next request is open");
@@ -493,7 +495,8 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await openRow(4);
   // the seeded approval mirrors a real request (a request id and its session), so the server accepts the answer
   let sentKey = pg.waitForResponse((r) => r.url().endsWith("/answer") && r.request().method() === "POST", { timeout: 15000 });
-  await pg.keyboard.press("a");
+  await pg.keyboard.press("a"); // A only selects Allow; Enter sends it
+  await pg.keyboard.press("Enter");
   const allowed = await sentKey;
   assert.equal(allowed.request().postDataJSON().decision, "allow", "A allows the approval");
   assert.equal(allowed.status(), 200, "the server accepts the approval's answer: " + await allowed.text());
@@ -528,7 +531,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     const hint = detail.locator("[data-waiting-field-hint]");
     assert.equal(await hint.count(), 1, `${f.name}: the hint is there`);
     assert.equal(await hint.isVisible(), !phone, `${f.name}: the key hint shows on a desktop only`);
-    if (!phone) assert.equal(await hint.innerText(), "Enter send · Shift+Enter new line · Esc back");
+    if (!phone) assert.equal(await hint.textContent().then((s) => s.replace(/\s+/g, " ").trim()), "Enter send · Shift+Enter new line · Esc back");
     const before = replyRequests.length, toastBefore = await toastText();
     await pg.keyboard.press("Enter");
     assert.equal(await field.inputValue(), "", `${f.name}: an empty Enter adds nothing`);
@@ -563,7 +566,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   // ---- D rejects and A approves a rules change the server really holds: both are accepted (HTTP 200) and close the card.
   //      Each starts from a fresh seed, because answering a request uses it up.
   for (const [letter, action] of [["d", "revert"], ["a", "approve"]]) {
-    seed();
+    ID_SHIFT += 100; seed();
     await pg.goto(base + "/waiting");
     await win.waitFor({ timeout: 45000 });
     // only the rules card matters here (an earlier reply on another card can still be settling on the server)
@@ -571,8 +574,9 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     await openRow(6);
     const decided = pg.waitForResponse((r) => r.url().includes("/rules/decision") && r.request().method() === "POST", { timeout: 15000 });
     await pg.keyboard.press(letter);
+    await pg.keyboard.press("Enter");
     const response = await decided;
-    assert.equal(response.request().postDataJSON().action, action, `${letter.toUpperCase()} sends ${action}`);
+    assert.equal(response.request().postDataJSON().action, action, `${letter.toUpperCase()} then Enter sends ${action}`);
     assert.equal(response.status(), 200, `the server accepts the rules decision (it holds that change, by its hash): ` + await response.text());
     await waitFor("the decided rules card leaves the list", async () => (await win.locator(`[data-waiting-item="${idOf(6)}"]`).count()) === 0);
   }
@@ -581,7 +585,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   //      EXACT accessible name ("Approve change" / "Revert"), the POST whose URL contains /decision, and the card leaving the page. The key cap beside the
   //      label must not become part of the name, on a desktop or a phone.
   for (const [button, action] of [["Revert", "revert"], ["Approve change", "approve"]]) {
-    seed();
+    ID_SHIFT += 100; seed();
     await pg.goto(base + "/waiting");
     await win.waitFor({ timeout: 45000 });
     await waitFor("the rules card after the reseed", async () => (await win.locator(`[data-waiting-item="${idOf(6)}"]`).count()) === 1);
@@ -599,6 +603,78 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     await waitFor("the open rules card leaves the page", async () => !(await target.isVisible().catch(() => false)));
     // (this scratch server has no extension host, so it raises its own "Extension … failed to activate" error toast now and then: not about the decision)
     assert.equal(await pg.locator('[data-sonner-toast][data-type="error"]:visible, [role="alert"]:visible').filter({ hasNotText: /Extension/ }).count(), 0, "no error toast or alert after the decision");
+  }
+
+  // ---- select, then Enter: a digit or A / D never sends. It selects (drawn on the tile or the button, with the hint line), another key moves the selection,
+  //      Esc drops it, Enter sends and the five-second hold with its Undo follows. A press with the mouse or a touch still sends at once (every step above).
+  {
+    ID_SHIFT += 100; seed();
+    await pg.goto(base + "/waiting");
+    await win.waitFor({ timeout: 45000 });
+    await waitFor("the cards after the reseed", async () => (await win.locator(`[data-waiting-item="${idOf(10)}"], [data-waiting-item="${idOf(4)}"], [data-waiting-item="${idOf(6)}"]`).count()) === 3);
+    await clearToasts();
+    const sentPaths = []; const record = (r) => { if (r.method() === "POST") { const p = new URL(r.url()).pathname; if (/\/(answer|choose|decision)$/.test(p)) sentPaths.push(p); } };
+    pg.on("request", record);
+    const marked = () => win.locator("[data-key-selected]").evaluateAll((els) => els.map((e) => e.getAttribute("data-question-option") ?? e.getAttribute("data-waiting-act")));
+    // the selection is drawn a frame after the key: poll briefly instead of reading it at once
+    const expectMarked = async (want, what) => { await waitFor(`${what} (want ${JSON.stringify(want)})`, async () => JSON.stringify(await marked()) === JSON.stringify(want), 3000); };
+    const hint = win.locator("[data-key-hint]");
+    const HINT = "Enter to send · Esc to cancel";
+
+    // choices: the single-answer question "Which launch week works best…" (options Week 1 … Week 4)
+    await openRow(10);
+    await pg.keyboard.press("2");
+    await expectMarked(["1"], "2 selects the second choice");
+    assert.equal(await hint.textContent().then((s) => s.replace(/\s+/g, " ").trim()), HINT, "the hint line appears");
+    assert.ok(await detail.locator('[data-question-option="1"]').evaluate((e) => getComputedStyle(e).boxShadow !== "none"), "the selected tile is ringed");
+    await audit(hint, "key hint line");
+    await pg.waitForTimeout(600);
+    assert.equal(sentPaths.length, 0, "a digit sends nothing");
+    assert.equal(await pg.locator("[data-waiting-toast]").count(), 0, "and holds nothing");
+    await shot("select-then-enter-selected");
+    await pg.keyboard.press("3");
+    await expectMarked(["2"], "another number moves the selection");
+    await pg.keyboard.press("Escape");
+    await expectMarked([], "Esc drops the selection");
+    await waitFor("the hint goes with the selection", async () => (await hint.count()) === 0, 3000);
+    assert.equal(sentPaths.length, 0);
+    await pg.keyboard.press("2");
+    const answered = pg.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/answer"), { timeout: 20000 });
+    await pg.keyboard.press("Enter");
+    await waitFor("held after Enter", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “Week 2”"));
+    assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 1, "Undo is offered during the five-second hold");
+    assert.equal(sentPaths.length, 0, "nothing has gone out yet: it is held");
+    const answer = await answered;
+    // (the seeded question card has no live request behind it, so the server may refuse it: what matters here is that the POST goes out after Enter, with the chosen answer)
+    assert.deepEqual(answer.request().postDataJSON().answersById, { week: ["Week 2"] });
+
+    // the approval: A selects Allow, D moves to Deny, Esc drops it, A then Enter sends Allow
+    await openRow(4);
+    await pg.keyboard.press("a");
+    await expectMarked(["approve"], "selection"); assert.equal(await hint.textContent().then((s) => s.replace(/\s+/g, " ").trim()), HINT);
+    await pg.keyboard.press("d");
+    await expectMarked(["decline"], "D moves the selection to Deny");
+    await pg.keyboard.press("Escape");
+    await expectMarked([], "selection");
+    const before = sentPaths.length; await pg.waitForTimeout(400);
+    assert.equal(sentPaths.length, before, "A and D sent nothing");
+    await pg.keyboard.press("a");
+    const allowedNow = pg.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/answer"), { timeout: 15000 });
+    await pg.keyboard.press("Enter");
+    const allow = await allowedNow;
+    assert.equal(allow.request().postDataJSON().decision, "allow"); assert.equal(allow.status(), 200);
+
+    // the rules change: A selects Approve change, then Enter decides it (the harness's button name, the POST /decision, the card leaving)
+    await openRow(6);
+    await pg.keyboard.press("a");
+    await expectMarked(["approve"], "selection");
+    assert.equal(await win.locator("[data-key-selected]").first().innerText().then((t) => t.replace(/\s+/g, " ").trim().replace(/ A$/, "")), "Approve change");
+    const decidedNow = pg.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/decision"), { timeout: 15000 });
+    await pg.keyboard.press("Enter");
+    const decision = await decidedNow;
+    assert.equal(decision.request().postDataJSON().action, "approve"); assert.equal(decision.status(), 200);
+    await waitFor("the rules card leaves", async () => (await win.locator(`[data-waiting-item="${idOf(6)}"]`).count()) === 0);
+    pg.off("request", record);
   }
 
 

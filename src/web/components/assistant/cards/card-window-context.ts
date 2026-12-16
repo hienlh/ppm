@@ -15,6 +15,8 @@ export interface CardWindow {
   head?: ReactNode;
   /** The "Answered …" line, lifted over the top edge of the answers. */
   toast?: ReactNode;
+  /** "Enter to send · Esc to cancel", shown while a key has selected an answer; drawn at the top of the pinned answers. */
+  hint?: ReactNode;
 }
 export const CardWindowContext = createContext<CardWindow | null>(null);
 export const useCardWindow = () => useContext(CardWindowContext);

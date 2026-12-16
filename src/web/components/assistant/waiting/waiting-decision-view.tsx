@@ -72,11 +72,12 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
       <div className="relative shrink-0 border-t border-border-soft bg-panel" data-pinned-actions="">
         {win?.toast}
         <div className="max-h-[55dvh] space-y-2 overflow-y-auto px-3 py-3 md:px-6">
+          {win?.hint}
           {tiles.length > 0 && <p className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-text-secondary">{tiles.length > 1 ? "Choose one" : "Your answer"}</p>}
           {tiles.length > 0 && (
             <div className="grid grid-cols-1 gap-2 @[34rem]/set:grid-cols-[repeat(auto-fit,minmax(14rem,1fr))]" role="group" aria-label="Answers">
               {tiles.map((tile, i) => (
-                <WaitingChoiceTile key={tile.key} index={i} label={tile.label} description={tile.description || undefined} disabled={busy}
+                <WaitingChoiceTile key={tile.key} index={i} label={tile.label} description={tile.description || undefined} disabled={busy} sends
                   selected={sameAnswer(answer, tile.answer)} onSelect={() => onChoose(tile.answer, tile.irreversible === true)}>
                   {tile.irreversible && <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-error-ink [&_svg]:size-3" data-irreversible=""><TriangleAlert />Cannot be undone: PPM asks again before sending it</span>}
                   {tile.draftSha256 && <span className="inline-flex items-center gap-1 text-[10.5px] text-text-secondary [&_svg]:size-3"><Lock />Bound to this draft (sha256 {tile.draftSha256.slice(0, 8)}…)</span>}

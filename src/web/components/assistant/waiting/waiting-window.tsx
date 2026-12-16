@@ -25,6 +25,8 @@ import { WaitingDetailHead } from "./waiting-detail-head";
 import { WaitingToast, useInboxToast } from "./waiting-toast";
 import { useInboxAnnouncements } from "./use-inbox-announcements";
 import { flushHeldAnswers, useHeldAnswers } from "./waiting-held-answers";
+import { WaitingKeyHint } from "./waiting-key-hint";
+import { clearKeySelection, getKeySelection, selectKeyStep, setKeySelection } from "./waiting-key-selection";
 import { isUnreadCard, markCardSeen, useSeenCards } from "./waiting-seen-cards";
 
 // The keyboard focus ring of every control in the window is a rule in `globals.css` (`[data-waiting-window] …:focus-visible`).
@@ -89,6 +91,8 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   lastIndex.current = Math.max(index, 0);
   const current = rows[index];
   useEffect(() => setReply(null), [current?.id]);
+  // A selection made with the keys belongs to one request: moving to another (or answering, or leaving) drops it.
+  useEffect(() => { clearKeySelection(); return clearKeySelection; }, [current?.id]);
   // A request opens at its top: the title is never cut off by what a previous one (or a focus) scrolled.
   useLayoutEffect(() => {
     const top = () => section.current?.querySelectorAll<HTMLElement>("[data-waiting-detail] [data-waiting-scroll]").forEach(el => { el.scrollTop = 0; });
@@ -98,6 +102,9 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   }, [current?.id]);
   const reading = Boolean(current) && (showCard || !mobile);
   useEffect(() => { if (current && reading) { viewed.current.add(current.id); markCardSeen(current.id); } }, [current?.id, reading]);
+  // On a phone the list is hidden while a request is open, and the row that was tapped is hidden with it: the focus then falls to the
+  // page, and every key after the first would miss the window. The window itself takes the focus when the detail opens.
+  useEffect(() => { if (mobile && showCard && current) section.current?.focus({ preventScroll: true }); }, [mobile, showCard, current?.id]);
   // After an answer the tile that had the focus is gone; keep the keys working for the next request.
   useEffect(() => {
     if (hadFocus.current && (!document.activeElement || document.activeElement === document.body)) section.current?.focus({ preventScroll: true });
@@ -112,7 +119,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   }, [rows, seenIds]);
   const changed = useCallback((card: Card) => { applyAssistantCard(card); applyOpenCardResult(card); }, []);
 
-  const select = useCallback((card: Card) => { setSelected(card.id); setShowCard(true); setReply(null); }, []);
+  const select = useCallback((card: Card) => { clearKeySelection(); setSelected(card.id); setShowCard(true); setReply(null); }, []);
   const go = (by: number) => { const next = rows[Math.min(rows.length - 1, Math.max(0, index + by))]; if (next && next.id !== current?.id) select(next); };
   const resetFilters = () => { setProject(null); setKind(null); setSelected(null); lastIndex.current = 0; setReply(null); setShowCard(false); resyncOpenCards(); };
   const narrow = (next: () => void) => { next(); setSelected(null); lastIndex.current = 0; setReply(null); setShowCard(false); };
@@ -126,35 +133,65 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLElement>) {
+    const target = e.target as HTMLElement;
     const detail = section.current?.querySelector<HTMLElement>("[data-waiting-detail]");
-    const inField = !!(e.target as HTMLElement).closest("textarea, input, select, [contenteditable='true'], [role='textbox']");
-    // Ctrl+Enter (Cmd+Enter on a Mac) sends the ticked answers of a question, from the list or from inside its field.
-    if (isSendChord({ key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing })) {
-      const send = section.current?.querySelector<HTMLButtonElement>("[data-waiting-act='send-answers']");
-      if (send && !send.disabled) { e.preventDefault(); send.click(); }
-      return;
-    }
-    // Esc leaves a reply field (the draft stays in it) and gives the keys back to the list: ↑↓ j k, 1–9, E, R.
-    if (e.key === "Escape" && inField) {
-      e.preventDefault();
-      (e.target as HTMLElement).blur();
-      section.current?.focus({ preventScroll: true });
-      return;
-    }
+    const inField = !!target.closest("textarea, input, select, [contenteditable='true'], [role='textbox']");
     const action = waitingShortcut({ key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, inField }, {
       hasCurrent: reading, isReport: !!current && isReportCard(current), choices: detail?.querySelectorAll("[data-question-option]").length ?? 0,
     });
+    const live = (selector: string) => {
+      const el = section.current?.querySelector<HTMLButtonElement>(selector);
+      return el && !el.disabled ? el : null;
+    };
+    // Select, then Enter: a digit, A or D only selects (drawn on the tile or the button, with a hint); Enter sends it, Esc drops it.
+    // Ctrl/Cmd+Enter sends the selected answer or the ticked ones, from the list or from inside a field. The focus on a button of
+    // the detail keeps plain Enter for that button.
+    const step = selectKeyStep(e.nativeEvent, {
+      inField,
+      neutral: !target.closest("button, a, summary, select, [role='tab']") || !!target.closest("[data-waiting-item]"),
+      selection: getKeySelection(),
+      sendReady: !!live("[data-waiting-act='send-answers']"),
+      choiceSends: index => {
+        const tile = detail?.querySelector<HTMLButtonElement>(`[data-question-option="${index}"]`);
+        return !tile || tile.disabled ? null : tile.hasAttribute("data-sends");
+      },
+      actReady: act => !!live(`[data-waiting-act='${act}']`),
+    }, action);
+    if (step) {
+      e.preventDefault();
+      if (step.type === "arm") setKeySelection(step.selection);
+      else if (step.type === "toggle") detail?.querySelector<HTMLElement>(`[data-question-option="${step.index}"]`)?.click();
+      else if (step.type === "cancel") clearKeySelection();
+      else if (step.type === "send-answers") live("[data-waiting-act='send-answers']")?.click();
+      else {
+        // The same tile or button a pointer presses, so every check it makes (a confirm before something that cannot be undone,
+        // a card that went stale) still happens; one that is gone or off does nothing.
+        const selection = getKeySelection();
+        clearKeySelection();
+        if (selection?.kind === "choice") detail?.querySelector<HTMLButtonElement>(`[data-question-option="${selection.index}"]:not(:disabled)`)?.click();
+        else if (selection?.kind === "act") live(`[data-waiting-act='${selection.act}']`)?.click();
+      }
+      return;
+    }
+    if (isSendChord({ key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing })) return;
+    // Esc leaves a reply field (the draft stays in it) and gives the keys back to the list: ↑↓ j k, 1–9, E, R.
+    if (e.key === "Escape" && inField) {
+      e.preventDefault();
+      target.blur();
+      section.current?.focus({ preventScroll: true });
+      return;
+    }
     if (!action) return;
     e.preventDefault();
+    // Every key that is not a selection acts at once and drops any selection (moving to another request included).
+    clearKeySelection();
     if (action.type === "move") go(action.by);
-    else if (action.type === "choose") detail?.querySelector<HTMLElement>(`[data-question-option="${action.index}"]`)?.click();
     else if (action.type === "read") detail?.querySelector<HTMLElement>("[data-waiting-act='read']")?.click();
     else if (action.type === "act") {
-      // The same buttons a pointer presses, so every check they make (a confirm before something that cannot be undone,
-      // a card that went stale) still happens; a button the card does not have, or that is off, does nothing.
-      const button = section.current?.querySelector<HTMLButtonElement>(`[data-waiting-act='${action.act}']`);
-      if (button && !button.disabled) button.click();
-    } else {
+      // C (ask for changes), X (dismiss), O (open chat): the buttons a pointer presses. Allow/Approve and Deny/Revert are
+      // selected, not pressed, so they only get here when the card has no such button: nothing happens.
+      if (action.act !== "approve" && action.act !== "decline") live(`[data-waiting-act='${action.act}']`)?.click();
+    } else if (action.type === "reply") {
       // Reply: a report's button opens its field; a decision already has its own field, which takes the focus.
       const button = detail?.querySelector<HTMLElement>("[data-waiting-act='reply']");
       if (button) button.click(); else detail?.querySelector<HTMLElement>("[data-decision-reply]")?.focus();
@@ -164,11 +201,12 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   const win = current ? {
     head: <WaitingDetailHead card={current} now={now} />,
     toast: <WaitingToast toast={toast} onUndone={hide} />,
+    hint: <WaitingKeyHint />,
     reply: reply === current.id ? <CardReplyBar target={cardReplyTarget(current)} onClose={closeReply} onCard={changed} compact /> : null,
     onBack: () => setShowCard(false),
   } : null;
   return <section ref={section} tabIndex={-1} className={WINDOW_CLASS} data-waiting-window="" onKeyDown={onKeyDown}
-    onFocusCapture={() => { hadFocus.current = true; }} onBlurCapture={e => { if (e.relatedTarget && !section.current?.contains(e.relatedTarget as Node)) hadFocus.current = false; }}>
+    onFocusCapture={e => { hadFocus.current = true; if ((e.target as HTMLElement).closest("textarea, input, [contenteditable='true'], [role='textbox']")) clearKeySelection(); }} onBlurCapture={e => { if (e.relatedTarget && !section.current?.contains(e.relatedTarget as Node)) hadFocus.current = false; }}>
     <header className="flex shrink-0 items-center gap-2.5 border-b border-border-soft px-4 py-2.5">
       <span aria-hidden className="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-wash text-primary"><ListChecks className="size-[15px]" /></span>
       <div className="min-w-0"><h1 className="text-sm font-semibold leading-[18px]">Waiting on you</h1><p className="truncate text-[11.5px] leading-4 text-text-secondary" data-waiting-summary="">{all === null ? "Loading…" : waitingSummary(waiting)}</p></div>

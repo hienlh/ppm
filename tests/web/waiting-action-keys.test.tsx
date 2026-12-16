@@ -40,10 +40,17 @@ test("an approval: A allows, D denies, and each button shows its key", async () 
     try {
       expect(chip("approve")).toBe("A");
       expect(chip("decline")).toBe("D");
+      // A or D only selects: the button is drawn selected, the hint appears, nothing is sent
       await key(letter);
+      expect(urls.filter(u => u.url.endsWith("/answer")).length).toBe(0);
+      expect(view.container.querySelector(`[data-waiting-act='${letter === "a" ? "approve" : "decline"}']`)?.hasAttribute("data-key-selected")).toBe(true);
+      expect(view.container.querySelector("[data-key-hint]")?.textContent).toBe("Enter to send · Esc to cancel");
+      // Enter sends it
+      await key("Enter");
       const sent = urls.filter(u => u.url.endsWith("/answer"));
       expect(sent.length).toBe(1);
       expect(sent[0]!.body).toMatchObject({ decision });
+      expect(view.container.querySelector("[data-key-hint]")).toBeNull();
     } finally { await view.unmount(); }
   }
 });
@@ -60,6 +67,8 @@ test("a rules change: A approves, D rejects, C opens the reply field", async () 
     const { view, urls, key } = await open(rules);
     try {
       await key(letter);
+      expect(urls.filter(u => u.url.includes("/rules/decision")).length).toBe(0);
+      await key("Enter");
       const sent = urls.filter(u => u.url.includes("/rules/decision"));
       expect(sent.length).toBe(1);
       expect(sent[0]!.body).toMatchObject({ action, hash: "h1" });
@@ -86,7 +95,9 @@ test("a key for a button the card does not have does nothing, and typing never p
   const { view, urls, key } = await open(report);
   try {
     await key("a"); await key("d"); await key("c");
-    expect(urls.length).toBe(0);
+    // (only the calls that answer or change a request count: other test files' background fetches can land in the same process)
+    const answering = () => urls.filter(u => /\/(answer|dismiss|reply|choose|ok|decision|restore)(\?|$)/.test(u.url));
+    expect(answering().length).toBe(0);
     const field = document.createElement("textarea");
     view.container.querySelector("[data-waiting-window]")!.appendChild(field);
     await key("x", {}, field);

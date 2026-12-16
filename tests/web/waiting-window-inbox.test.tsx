@@ -64,6 +64,10 @@ test("a number answers with that choice, the inbox moves on, and Undo brings the
     expect(detail()).toBe("a-ask");
     expect(view.container.querySelectorAll("[data-question-option]").length).toBe(2);
     await key("1");
+    // a number only selects: nothing is held or sent until Enter
+    expect(view.container.querySelector("[data-waiting-item='a-ask']")).not.toBeNull();
+    expect(view.container.querySelector("[data-question-option='0']")?.hasAttribute("data-key-selected")).toBe(true);
+    await key("Enter");
     // held for the undo window: gone from the list, the next request is open, the toast says what was answered
     expect(view.container.querySelector("[data-waiting-item='a-ask']")).toBeNull();
     expect(detail()).toBe("a-report");
