@@ -8,7 +8,8 @@ import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { hasReplyRequest, isReportCard, waitingSplit } from "@/stores/assistant-open-cards-store";
 import { waitingView, type WaitingKind } from "./window-model";
 
-export type WaitingGroupId = "urgent" | "answer" | "read" | "result";
+/** `all`: the single flat run a time sort draws (no group heading). */
+export type WaitingGroupId = "urgent" | "answer" | "read" | "result" | "all";
 
 /** In the order the list draws them. */
 export const WAITING_GROUPS: ReadonlyArray<readonly [WaitingGroupId, string]> = [
@@ -82,6 +83,14 @@ export const waitedLabel = (card: AssistantCard, now = Date.now()): string => {
   const t = rowTime(card, now);
   return t.due ? (t.text === "overdue" ? "Overdue" : `Due in ${t.text.slice(4)}`) : t.text === "now" ? "Just now" : `Waiting ${t.text}`;
 };
+
+/** The modifier of "send the ticked answers": Cmd on a Mac, Ctrl elsewhere. */
+export const sendModifier = (platform = typeof navigator === "undefined" ? "" : navigator.platform ?? ""): "⌘" | "Ctrl" =>
+  /Mac|iPhone|iPad/i.test(platform) ? "⌘" : "Ctrl";
+
+/** Whether a key press is that chord (Ctrl+Enter, or Cmd+Enter), with no other modifier and no input method composing. */
+export const isSendChord = (e: { key: string; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; shiftKey?: boolean; isComposing?: boolean }): boolean =>
+  e.key === "Enter" && Boolean(e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && !e.isComposing;
 
 /** A button the keys press, named by its `data-waiting-act`: approve/Allow, decline/Deny/Reject, changes, dismiss, chat. */
 export type KeyedAct = "approve" | "decline" | "changes" | "dismiss" | "chat";

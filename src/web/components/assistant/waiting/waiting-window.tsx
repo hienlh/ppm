@@ -17,7 +17,8 @@ import { CardReplyBar } from "../cards/card-reply-bar";
 import { CardWindowContext } from "../cards/card-window-context";
 import { openCardManagerChat } from "../cards/use-card-action";
 import { waitingKind, waitingView, type WaitingKind } from "./window-model";
-import { groupWaitingRows, isExtraKind, orderedWaitingRows, typeCounts as countTypes, waitingShortcut, waitingSummary } from "./waiting-inbox-model";
+import { isSendChord, isExtraKind, typeCounts as countTypes, waitingShortcut, waitingSummary } from "./waiting-inbox-model";
+import { readWaitingSort, sortedWaitingRows, waitingSections, writeWaitingSort, type WaitingSort } from "./waiting-sort";
 import { WaitingListPane } from "./waiting-list-pane";
 import { WaitingDetailBar } from "./waiting-detail-bar";
 import { WaitingDetailHead } from "./waiting-detail-head";
@@ -53,6 +54,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   const mobile = useIsMobile();
   const [project, setProject] = useState<string | null>(null);
   const [kind, setKind] = useState<WaitingKind | null>(null);
+  const [sort, setSort] = useState<WaitingSort>(readWaitingSort);
   const [selected, setSelected] = useState<string | null>(null);
   const [showCard, setShowCard] = useState(false);
   const [reply, setReply] = useState<string | null>(null);
@@ -80,7 +82,8 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   const waiting = useMemo(() => (all ?? []).filter(c => !heldIds.includes(c.id)), [all, heldIds]);
   // Nothing waits at all: on a phone "You're all caught up" is the screen, not an empty list.
   const empty = all !== null && !waiting.length;
-  const rows = useMemo(() => orderedWaitingRows(waitingView(waiting, project, kind)), [waiting, project, kind]);
+  // The order shown is the order the keys and "2 of 7" walk, whatever the sort.
+  const rows = useMemo(() => sortedWaitingRows(waitingView(waiting, project, kind), sort), [waiting, project, kind, sort]);
   let index = rows.findIndex(c => c.id === selected);
   if (index < 0) index = Math.min(lastIndex.current, rows.length - 1);
   lastIndex.current = Math.max(index, 0);
@@ -125,6 +128,12 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   function onKeyDown(e: KeyboardEvent<HTMLElement>) {
     const detail = section.current?.querySelector<HTMLElement>("[data-waiting-detail]");
     const inField = !!(e.target as HTMLElement).closest("textarea, input, select, [contenteditable='true'], [role='textbox']");
+    // Ctrl+Enter (Cmd+Enter on a Mac) sends the ticked answers of a question, from the list or from inside its field.
+    if (isSendChord({ key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing })) {
+      const send = section.current?.querySelector<HTMLButtonElement>("[data-waiting-act='send-answers']");
+      if (send && !send.disabled) { e.preventDefault(); send.click(); }
+      return;
+    }
     // Esc leaves a reply field (the draft stays in it) and gives the keys back to the list: ↑↓ j k, 1–9, E, R.
     if (e.key === "Escape" && inField) {
       e.preventDefault();
@@ -165,7 +174,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
       <div className="min-w-0"><h1 className="text-sm font-semibold leading-[18px]">Waiting on you</h1><p className="truncate text-[11.5px] leading-4 text-text-secondary" data-waiting-summary="">{all === null ? "Loading…" : waitingSummary(waiting)}</p></div>
     </header>
     <div className="flex min-h-0 flex-1">
-      <WaitingListPane loaded={all !== null} error={loadError} groups={groupWaitingRows(rows)} total={rows.length} project={project} kind={kind} projects={projects}
+      <WaitingListPane loaded={all !== null} error={loadError} groups={waitingSections(rows, sort)} sort={sort} onSort={s => { setSort(s); writeWaitingSort(s); }} total={rows.length} project={project} kind={kind} projects={projects}
         projectCounts={projectCounts} typeCounts={typeCounts} currentId={reading ? current?.id : undefined} unread={unread} now={now} hidden={(showCard && !!current) || empty}
         onType={k => narrow(() => setKind(kind === k ? null : k))} onProject={p => narrow(() => setProject(p))} onKind={k => narrow(() => setKind(k))}
         onSelect={select} onReset={resetFilters} onRetry={resyncOpenCards} />

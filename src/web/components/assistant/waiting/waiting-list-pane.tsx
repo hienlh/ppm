@@ -4,13 +4,14 @@ import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { WaitingDismissReports } from "./waiting-dismiss-reports";
 import { WaitingRow } from "./waiting-row";
+import { WAITING_SORTS, type WaitingSort } from "./waiting-sort";
 import { Kbd } from "./waiting-kbd";
 import { WAITING_FILTERS, type WaitingKind } from "./window-model";
-import { isExtraKind, TYPE_FILTERS, type WaitingGroup } from "./waiting-inbox-model";
+import { isExtraKind, sendModifier, TYPE_FILTERS, type WaitingGroup } from "./waiting-inbox-model";
 
 const CHIP = `${TEXT_CONTROL_HEIGHT} inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors`;
 /** The keys the inbox answers to, as the foot of the list shows them (the mapping is `waitingShortcut`'s). */
-const HINTS: ReadonlyArray<readonly [string[], string]> = [[["↑", "↓"], "move"], [["1", "9"], "answer"], [["A"], "approve"], [["D"], "deny"], [["E"], "read"], [["R"], "reply"], [["C"], "changes"], [["X"], "dismiss"], [["O"], "chat"]];
+const HINTS: ReadonlyArray<readonly [string[], string]> = [[["↑", "↓"], "move"], [["1", "9"], "answer"], [["A"], "approve"], [["D"], "deny"], [["E"], "read"], [["R"], "reply"], [["C"], "changes"], [["X"], "dismiss"], [["O"], "chat"], [[`${sendModifier()}`, "↵"], "send answers"]];
 const COUNT = "text-[10.5px] font-medium tabular-nums text-text-secondary";
 
 /**
@@ -18,8 +19,8 @@ const COUNT = "text-[10.5px] font-medium tabular-nums text-text-secondary";
  * requests in groups. On a phone it is a screen of its own; on a desktop it is 340px beside the
  * detail, with the keys it answers to written under the list.
  */
-export function WaitingListPane({ loaded, error, groups, total, project, kind, projects, projectCounts, typeCounts, currentId, unread, now, hidden, onType, onProject, onKind, onSelect, onReset, onRetry }: {
-  loaded: boolean; error?: string | null; groups: WaitingGroup[]; total: number;
+export function WaitingListPane({ loaded, error, groups, sort, onSort, total, project, kind, projects, projectCounts, typeCounts, currentId, unread, now, hidden, onType, onProject, onKind, onSelect, onReset, onRetry }: {
+  loaded: boolean; error?: string | null; groups: WaitingGroup[]; sort: WaitingSort; onSort: (sort: WaitingSort) => void; total: number;
   project: string | null; kind: WaitingKind | null; projects: string[];
   projectCounts: Record<string, number>; typeCounts: Record<(typeof TYPE_FILTERS)[number]["id"], number>;
   currentId: string | undefined; unread: ReadonlySet<string>; now: number; hidden: boolean;
@@ -53,14 +54,23 @@ export function WaitingListPane({ loaded, error, groups, total, project, kind, p
             </button>
           )}
         </nav>
-        {kind === "reports" && <div className="flex justify-end"><WaitingDismissReports project={project} disabled={!total} /></div>}
+        <div className="flex items-center justify-between gap-2">
+          <label className="inline-flex items-center gap-1.5 text-[11.5px] text-text-secondary">
+            Sort
+            <select aria-label="Sort requests" value={sort} onChange={e => onSort(e.target.value as WaitingSort)} data-waiting-sort=""
+              className={cn(TEXT_CONTROL_HEIGHT, "rounded-full border border-border-soft bg-panel-2 px-2 text-[11.5px] font-medium text-text")}>
+              {WAITING_SORTS.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
+            </select>
+          </label>
+          {kind === "reports" && <WaitingDismissReports project={project} disabled={!total} />}
+        </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2 [scrollbar-width:thin]" data-waiting-list="">
         {error && <p role="alert" className="flex items-center gap-2 p-3 text-xs text-error-ink">{error}<button type="button" className={`${TEXT_BUTTON} border border-border`} onClick={onRetry}>Retry</button></p>}
         {!loaded && !error && <p className="flex items-center gap-2 p-3 text-xs text-text-secondary"><Loader2 className="size-3 animate-spin" />Loading…</p>}
         {groups.map(g => (
           <section key={g.id} aria-label={g.label} data-waiting-group={g.id}>
-            <h3 className="mx-1.5 mb-1 mt-2.5 flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-text-secondary">{g.label}<span className="tracking-normal tabular-nums">{g.rows.length}</span></h3>
+            {g.id !== "all" && <h3 className="mx-1.5 mb-1 mt-2.5 flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-text-secondary">{g.label}<span className="tracking-normal tabular-nums">{g.rows.length}</span></h3>}
             {g.rows.map(c => <WaitingRow key={c.id} card={c} selected={c.id === currentId} unread={unread.has(c.id)} now={now} onSelect={() => onSelect(c)} />)}
           </section>
         ))}

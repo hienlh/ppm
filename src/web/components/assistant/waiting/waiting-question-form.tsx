@@ -12,6 +12,8 @@ import type { CardVoiceTarget } from "@/hooks/use-card-voice-reply";
 import { DecisionReplyField } from "../cards/decision-set/decision-reply-field";
 import { WaitingChoiceTile } from "./waiting-choice-tile";
 import { FieldWithHint, enterToSend } from "./waiting-field-hint";
+import { Kbd } from "./waiting-kbd";
+import { sendModifier } from "./waiting-inbox-model";
 import {
   EMPTY_ANSWERS, answeredCount, answersAtOnce, finalAnswer, isAnswered, nextUnanswered, pickOption, toAnswersById, typeAnswer,
 } from "./waiting-question-model";
@@ -98,9 +100,9 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
       )}
       {!atOnce && (
         <div className="flex items-center gap-2">
-          <button type="button" disabled={busy || !ready} onClick={() => { const all = toAnswersById(questions, state); if (all) onSubmit(all); }} data-waiting-question-send=""
+          <button type="button" disabled={busy || !ready} onClick={() => { const all = toAnswersById(questions, state); if (all) onSubmit(all); }} data-waiting-question-send="" data-waiting-act="send-answers"
             className={cn(TEXT_BUTTON, "inline-flex items-center bg-primary font-medium text-primary-foreground shadow-sm disabled:opacity-50")}>
-            Send answer
+            Send answer<Kbd onPrimary className="max-md:hidden">{`${sendModifier()}+↵`}</Kbd>
           </button>
           <span className="text-[11.5px] tabular-nums text-text-secondary" data-waiting-question-count="">{countText}</span>
         </div>

@@ -55,6 +55,8 @@ for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending
 
 const esc = (s) => s.replaceAll("'", "''");
 const MIN = 60_000;
+// The held rules change the rules card names: the manager row holds this hash as pending, so a decision on it is accepted.
+const RULES_HASH = "a1".repeat(32);
 // A card file is two files in <home>/card-files: <id>.bin (the bytes) and <id>.json (the record the server reads).
 const FILE_TEXT = "# Help-centre answers\n\nFictional sample content for the download check.\n";
 const stage = (id, name) => {
@@ -70,12 +72,12 @@ const files = [stage("a".repeat(32), "help-centre-answers-full.md"), stage("b".r
 const KINDS = [
   { n: 1, kind: "urgent", project: "alpha", age: 5, title: "Merge ppm/298 into main?", body: "The branch is ready.\n\n- 3 files changed\n- Merges into `main`", pay: { options: [{ id: "merge", label: "Merge now", description: "Merge and start the release check." }, { id: "wait", label: "Wait for review", description: "Keep the branch open." }], rev: 1, expiresAt: () => Date.now() + 20 * MIN }, tag: "decision" },
   { n: 2, kind: "needs_decision", project: "beta", age: 240, title: "Which provider should we use for ID checks, given that both support the checks we need and only one has clear audit records?", body: "Both providers work:\n\n- **Harbor ID** — simple\n- **Cedar Verify** — configurable", pay: { options: [{ id: "harbor", label: "Harbor ID" }, { id: "cedar", label: "Cedar Verify" }], rev: 1 }, tag: "decision" },
-  { n: 4, kind: "approval", project: "alpha", age: 180, title: "Install development build 8eb504d?", body: "", pay: { deciding: { kind: "command", title: "Install development build", facts: [{ label: "Build", value: "8eb504d" }], text: "ppm install --build 8eb504d", complete: true } }, tag: "approval" },
+  { n: 4, kind: "approval", project: "alpha", age: 180, title: "Install development build 8eb504d?", body: "", pay: { requestId: "scratch-request-1", deciding: { kind: "command", title: "Install development build", facts: [{ label: "Build", value: "8eb504d" }], text: "ppm install --build 8eb504d", complete: true } }, tag: "approval" },
   { n: 5, kind: "question", project: "studio", age: 120, title: "Which cover direction should we use?", body: "", pay: { questions: [{ id: "cover", header: "Cover", question: "Pick one, or describe what you would change.", options: [{ label: "Direction A" }, { label: "Direction B" }], allowsFreeText: true }] }, tag: "question" },
   { n: 9, kind: "question", project: "studio", age: 110, title: "Which platforms should the first release support?", body: "", pay: { questions: [{ id: "platforms", header: "Platforms", question: "Pick every platform the first release should support.", multiSelect: true, allowsFreeText: true, options: [{ label: "iOS", description: "iPhone and iPad" }, { label: "Android" }, { label: "Web", description: "Works in any browser" }, { label: "Desktop" }] }] }, tag: "question-multi" },
   { n: 10, kind: "question", project: "studio", age: 100, title: "Which launch week works best for the announcement?", body: "", pay: { questions: [{ id: "week", header: "Timing", question: "Pick the week.", options: [{ label: "Week 1", description: "Right after the release check" }, { label: "Week 2" }, { label: "Week 3", description: "After the holiday" }, { label: "Week 4" }], allowsFreeText: true }] }, tag: "question" },
   { n: 3, kind: "needs_decision", project: "alpha", age: 75, title: "Should the preview open in dark mode by default?", body: "Only the default changes.", pay: { does: "Tells the manager to go ahead.", rev: 1 }, tag: "decision" },
-  { n: 6, kind: "rules_change", project: "beta", age: 60, title: "Add a rule: keep release notes short", body: "Applies to all future work in beta.", pay: { rulesHash: "scratch", rulesComplete: true, changes: [{ op: "add", line: "Summarise user-visible changes first." }] }, tag: "rules" },
+  { n: 6, kind: "rules_change", project: "beta", age: 60, title: "Add a rule: keep release notes short", body: "Applies to all future work in beta.", pay: { rulesHash: RULES_HASH, rulesComplete: true, changes: [{ op: "add", line: "Summarise user-visible changes first." }] }, tag: "rules" },
   { n: 7, kind: "done", project: "studio", age: 30, title: "Help-centre answers drafted: 37 of 39 ready", body: "- **20 answers** came straight from the product.\n\nThe full and the clean versions are attached.", pay: { files }, tag: "report-files" },
   { n: 8, kind: "failed", project: "alpha", age: 15, title: "Preview build did not finish", body: "A dependency was unavailable. Nothing was published.", pay: {}, tag: "report" },
 ];
@@ -87,6 +89,7 @@ function seed(only = KINDS) {
     const pay = Object.fromEntries(Object.entries(k.pay).map(([a, b]) => [a, typeof b === "function" ? b() : b]));
     sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at) VALUES('${idOf(k.n)}','${k.kind}','${esc(projects[k.project])}','${managers[k.project]}','${esc(k.title)}','${esc(k.body)}','${esc(JSON.stringify(pay))}','open',${at},${at})`);
   }
+  sql(`UPDATE manager_chats SET rules_approved='- Keep answers short\n', rules_accepted='- Keep answers short\n', rules_proposed='- Keep answers short\n- Summarise user-visible changes first.\n', rules_pending_hash='${RULES_HASH}' WHERE project_key='${esc(projects.beta)}'`);
 }
 const waitFor = async (what, fn, ms = 45000) => {
   for (const until = Date.now() + ms; Date.now() < until;) { if (await fn()) return; await new Promise((r) => setTimeout(r, 150)); }
@@ -263,14 +266,39 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no horizontal scroll");
     await shot(k.tag + "-" + k.n);
     if (k.tag === "report-files") {
-      // Open finds the file (it opens an editor tab over the inbox, so come back to the inbox afterwards)
-      const opened = pg.waitForResponse((r) => r.url().includes(`/api/card-files/${files[0].id}/open`) && r.request().method() === "POST");
+      // Open is a read-only viewer tab fed by the card-id routes alone: no file door, no /open, only GETs
+      const asked = [];
+      const record = (r) => asked.push(`${r.method()} ${new URL(r.url()).pathname}`);
+      pg.on("request", record);
       await detail.locator("[data-card-file]").first().locator("[data-card-file-open]").click();
-      const openResponse = await opened;
-      assert.equal(openResponse.status(), 200, "Open finds the file");
-      assert.match((await openResponse.json()).data.filePath, /help-centre-answers-full\.md$/);
-      assert.equal(await pg.locator("[data-sonner-toast]", { hasText: /no longer kept|could not be opened/ }).count(), 0, "Open shows no error");
-      await pg.waitForTimeout(800);
+      const viewer = pg.locator(`[data-card-file-viewer="${files[0].id}"]`);
+      await viewer.waitFor({ timeout: 20000 });
+      await waitFor("the viewer shows the file", async () => (await viewer.locator("[data-card-file-viewer-body]").innerText()).includes("Fictional sample content"));
+      assert.match(await viewer.locator("h1").first().innerText(), /help-centre-answers-full\.md/);
+      assert.equal(await viewer.locator("[data-card-file-viewer-body] h1").first().innerText(), "Help-centre answers", "Markdown is rendered from the route's bytes");
+      assert.match(await viewer.innerText(), /read only/);
+      pg.off("request", record);
+      const cardAsked = asked.filter((a) => a.includes("/api/card-files/"));
+      assert.ok(cardAsked.length >= 2, "the viewer asked the card-file routes: " + asked.join(", "));
+      assert.ok(cardAsked.every((a) => a.startsWith("GET ")), "only reads: " + cardAsked.join(", "));
+      assert.ok(!asked.some((a) => a.includes("/api/fs/") || a.endsWith("/open")), "no file door, no /open: " + asked.join(", "));
+      assert.equal(await pg.locator("[data-sonner-toast]", { hasText: /no longer kept|could not be opened|denied/i }).count(), 0, "Open shows no error");
+      await pg.screenshot({ path: join(out, `${name}-report-files-viewer.png`) }); // the whole page: the viewer tab and the inbox window over it
+      // Download from the viewer still hands over the exact bytes
+      // (the viewer tab sits behind the floating inbox window, so the link is read and fetched rather than clicked through it)
+      const downloadHref = await viewer.locator("[data-card-file-viewer-download]").getAttribute("href");
+      const fetched = await pg.evaluate(async (href) => { const r = await fetch(href); return { status: r.status, disposition: r.headers.get("content-disposition"), text: await r.text() }; }, downloadHref);
+      assert.equal(fetched.status, 200);
+      assert.match(fetched.disposition ?? "", /^attachment/, "the viewer's Download is answered as an attachment");
+      assert.equal(fetched.text, FILE_TEXT, "the viewer's Download gives the file's bytes");
+      // the file door still refuses a path under the PPM folder, and an unknown id (or a path as an id) is refused by the card route
+      const door = await call("GET", "/api/fs/read?path=" + encodeURIComponent(join(rsHome, "card-files", files[0].id + ".bin")));
+      assert.ok(door[0] >= 400, "/api/fs/read of a card-file path stays refused: " + door[0]);
+      for (const bad of ["c".repeat(32), "..%2Fppm-rs.db", "%2e%2e%2f%2e%2e%2fppm-rs.db", "A".repeat(32)]) {
+        const refused = await call("GET", `/api/card-files/${bad}/info`);
+        assert.ok(refused[0] >= 400, `an unregistered or malformed id is refused (${bad}): ${refused[0]}`);
+      }
+      await pg.waitForTimeout(300);
       await pg.goto(base + "/waiting");
       await win.waitFor({ timeout: 45000 });
       await waitFor("all rows again", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
@@ -351,6 +379,47 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await win.getByRole("button", { name: "Show everything" }).first().click();
   await waitFor("everything back", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL - 1);
 
+  // ---- sort: Priority (groups) by default; Newest/Oldest first are one flat list with no group headings, remembered on this device,
+  //      and the keys walk the order drawn
+  {
+    const order = () => win.locator("[data-waiting-item]").evaluateAll((els) => els.map((e) => e.getAttribute("data-waiting-item")));
+    const sortBox = win.locator("[data-waiting-sort]");
+    const PRIORITY = [2, 4, 5, 9, 10, 3, 6, 7, 8].map(idOf);
+    const NEWEST = [8, 7, 6, 3, 10, 9, 5, 4, 2].map(idOf);
+    assert.equal(await sortBox.inputValue(), "priority", "Priority is the default");
+    assert.deepEqual(await sortBox.locator("option").allInnerTexts(), ["Priority", "Newest first", "Oldest first"]);
+    near(await h(sortBox), phone ? 26 : 28, "sort control height");
+    await audit(sortBox, "sort control text");
+    assert.deepEqual(await order(), PRIORITY);
+    assert.equal(await win.locator("[data-waiting-group]").count(), 2, "Priority keeps its groups");
+    await sortBox.selectOption("newest");
+    assert.deepEqual(await order(), NEWEST, "Newest first");
+    assert.equal(await win.locator("[data-waiting-group]").count(), 1, "a time sort is one flat list");
+    assert.equal(await win.locator("[data-waiting-list] h3").count(), 0, "with no group heading");
+    for (const row of await win.locator("[data-waiting-item]").all()) assert.ok(await row.locator("svg").count() > 0, "each row keeps its kind tile");
+    await shot("sort-newest");
+    await sortBox.selectOption("oldest");
+    assert.deepEqual(await order(), [...NEWEST].reverse(), "Oldest first");
+    await shot("sort-oldest");
+    if (!phone) {
+      await openRow(2);
+      await pg.keyboard.press("k");
+      assert.equal(await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail"), idOf(2), "k at the top of the list stays put");
+      await pg.keyboard.press("j");
+      assert.equal(await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail"), idOf(4), "j goes to the next one in the order drawn (oldest first)");
+    }
+    // remembered per device: a reload keeps the choice
+    await pg.goto(base + "/waiting");
+    await win.waitFor({ timeout: 45000 });
+    await waitFor("rows after reload", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL - 1);
+    assert.equal(await sortBox.inputValue(), "oldest", "the choice survives a reload");
+    assert.deepEqual(await order(), [...NEWEST].reverse());
+    await sortBox.selectOption("priority");
+    assert.deepEqual(await order(), PRIORITY, "back to Priority");
+    assert.equal(await win.locator("[data-waiting-group]").count(), 2);
+    await clearToasts();
+  }
+
   // ---- dismiss a decision: said, and no Undo is offered because the server cannot restore it
   await openRow(3);
   await win.locator("[data-waiting-bar]").getByRole("button", { name: "Dismiss" }).click();
@@ -377,6 +446,13 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   const send = detail.locator("[data-waiting-question-send]");
   assert.equal(await send.isDisabled(), true, "nothing to send yet");
   assert.equal(await detail.locator("[data-waiting-question-count]").innerText(), "0 selected");
+  if (!phone) {
+    // the chord does nothing while nothing is ticked
+    await pg.keyboard.press("Control+Enter");
+    await pg.waitForTimeout(300);
+    assert.equal(answers.length, 0, "Ctrl+Enter with nothing ticked sends nothing");
+    assert.equal(await pg.locator("[data-waiting-toast]").count(), 0, "and says nothing");
+  }
   await detail.locator('[data-question-option="0"]').click();
   await detail.locator('[data-question-option="2"]').click();
   await detail.locator('[data-question-option="3"]').click();
@@ -388,7 +464,15 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.equal(await send.isDisabled(), false);
   await shot("question-multi-ticked");
   await audit(send, "Send answer button");
-  await send.click();
+  // the chord is on the button's cap and in the list's hint line on a desktop, and neither shows on a phone
+  const sendCap = send.locator("kbd");
+  assert.match(await sendCap.textContent(), /^(Ctrl|⌘)\+↵$/, "Send answer carries its chord");
+  assert.equal(await sendCap.isVisible(), !phone, "the Send answer cap shows on a desktop only");
+  if (!phone) {
+    await audit(sendCap, "Send answer key cap");
+    assert.match(await win.locator("[data-waiting-hint]").innerText(), /(Ctrl|⌘)\s*↵\s*send answers/i, "the hint line names the chord");
+    await pg.keyboard.press("Control+Enter");
+  } else await send.click();
   await waitFor("multi toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “iOS, Web”"));
   assert.equal(answers.length, 0, "held, not sent yet");
   await waitFor("answer sent", async () => answers.length === 1);
@@ -407,18 +491,19 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   const toastText = async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => ""));
   // ---- action keys press the same buttons a pointer does (A approve, D decline, C changes, X dismiss), never while typing
   await openRow(4);
-  let sentKey = pg.waitForRequest((r) => r.url().endsWith("/answer") && r.method() === "POST", { timeout: 15000 });
+  // the seeded approval mirrors a real request (a request id and its session), so the server accepts the answer
+  let sentKey = pg.waitForResponse((r) => r.url().endsWith("/answer") && r.request().method() === "POST", { timeout: 15000 });
   await pg.keyboard.press("a");
-  assert.equal((await sentKey).postDataJSON().decision, "allow", "A allows the approval");
+  const allowed = await sentKey;
+  assert.equal(allowed.request().postDataJSON().decision, "allow", "A allows the approval");
+  assert.equal(allowed.status(), 200, "the server accepts the approval's answer: " + await allowed.text());
+  assert.equal((await allowed.json()).ok, true);
   await openRow(6);
   await pg.keyboard.press("c");
   assert.equal(await pg.evaluate(() => document.activeElement?.tagName), "TEXTAREA", "C opens the reply field");
   await pg.keyboard.type("a d x c");
   assert.equal(await detail.locator("[data-card-reply-bar] textarea").inputValue(), "a d x c", "letters type into a field");
   await pg.keyboard.press("Escape");
-  sentKey = pg.waitForRequest((r) => r.url().includes("/rules/decision") && r.method() === "POST", { timeout: 15000 });
-  await pg.keyboard.press("d");
-  assert.equal((await sentKey).postDataJSON().action, "revert", "D rejects the rules change");
   await openRow(7);
   await pg.keyboard.press("x");
   await waitFor("X dismissed the report", async () => (await toastText()).includes("Marked as read"));
@@ -474,6 +559,23 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     await f.sent(before);
   }
   await shot("reply-keys-done");
+
+  // ---- D rejects and A approves a rules change the server really holds: both are accepted (HTTP 200) and close the card.
+  //      Each starts from a fresh seed, because answering a request uses it up.
+  for (const [letter, action] of [["d", "revert"], ["a", "approve"]]) {
+    seed();
+    await pg.goto(base + "/waiting");
+    await win.waitFor({ timeout: 45000 });
+    // only the rules card matters here (an earlier reply on another card can still be settling on the server)
+    await waitFor("the rules card after the reseed", async () => (await win.locator(`[data-waiting-item="${idOf(6)}"]`).count()) === 1);
+    await openRow(6);
+    const decided = pg.waitForResponse((r) => r.url().includes("/rules/decision") && r.request().method() === "POST", { timeout: 15000 });
+    await pg.keyboard.press(letter);
+    const response = await decided;
+    assert.equal(response.request().postDataJSON().action, action, `${letter.toUpperCase()} sends ${action}`);
+    assert.equal(response.status(), 200, `the server accepts the rules decision (it holds that change, by its hash): ` + await response.text());
+    await waitFor("the decided rules card leaves the list", async () => (await win.locator(`[data-waiting-item="${idOf(6)}"]`).count()) === 0);
+  }
 
 
   // ---- empty
