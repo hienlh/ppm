@@ -10,8 +10,8 @@
 //   2. a Markdown file still in the project, naming an external picture -> held: a link, no request;
 //   3. Download of every card file: an attachment with the exact bytes;
 //   4. a 390 px phone: the preview fits, no sideways scroll; a reload brings no card-file tab back;
-//   5. a file whose source is gone -> PPM's copy under uploads/: it must open in the same editor tab.
-//      (Reported as a gap, not hidden, when the server's file door refuses the copy.)
+//   5. a file whose source is gone -> PPM's copy under uploads/, which the server's file doors refuse:
+//      it is handed over as a download with a toast, never as a tab that can only say Access denied.
 //
 //   PORT=<odd port> PLAYWRIGHT_MODULE=<playwright-core>/index.mjs CHROME=<chrome.exe> \
 //   PPM_RS_BINARY=<ppm.exe|ppm-server> PPM_RS_WEB=<dist/web> node tests/e2e/card-file-open-e2e.mjs <out dir>
@@ -65,7 +65,6 @@ process.on("exit", () => { try { process.kill(server.pid, "SIGTERM"); } catch { 
 const base = "http://127.0.0.1:" + port;
 let browser, lastPage;
 const failures = [];
-const gaps = [];
 try {
   for (let i = 0; ; i++) {
     if (await fetch(base + "/api/health").then((r) => r.ok, () => false)) break;
@@ -166,28 +165,24 @@ try {
   console.log("PASS phone: the preview fits, no sideways scroll");
   await phone.ctx.close();
 
-  // ---- a file whose source is gone: PPM's copy must open in the same tab
+  // ---- a file whose source is gone: PPM's copy cannot be read by the file doors, so it is handed over as a download
   const copy = await session(1440, 900);
-  try {
-    await copy.page.goto(`${base}/card-file/${files.copy.id}`);
-    await copy.page.locator(previewFrame).waitFor({ timeout: 30000 });
-    await copy.page.frameLocator(previewFrame).locator("h1").filter({ hasText: "Copy only" }).waitFor({ timeout: 30000 });
-    console.log("PASS a file with no source opens PPM's copy in the editor tab with the preview");
-  } catch (e) {
-    await shot(copy.page, "5-copy-gap");
-    const text = (await copy.page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ");
-    gaps.push({ what: "PPM's copy of a card file (source gone) does not open in the editor tab",
-      shown: /Access denied/.test(text) ? "the tab says Access denied" : "no preview appeared",
-      api: failures.filter((f) => f.includes("/api/fs/") || f.includes("html-preview")).slice(-3) });
-  }
+  const downloading = copy.page.waitForEvent("download", { timeout: 30000 });
+  await copy.page.goto(`${base}/card-file/${files.copy.id}`);
+  const download = await downloading;
+  assert.equal(download.suggestedFilename(), files.copy.name, "the download keeps the file's name");
+  const { readFileSync } = await import("node:fs");
+  assert.equal(readFileSync(await download.path(), "utf8"), files.copy.text, "the download has the exact bytes");
+  await copy.page.locator("[data-sonner-toast]").filter({ hasText: /download/i }).first().waitFor({ timeout: 15000 });
+  await noCardFileTab(copy.page);
+  assert.equal(await copy.page.locator(`[data-tab-id^="editor"]`).filter({ hasText: files.copy.name }).count(), 0, "no editor tab that could only say Access denied");
+  assert.equal(failures.filter((f) => f.startsWith("403")).length, 0, "no refused file read");
+  await shot(copy.page, "5-copy-download-toast");
+  console.log("PASS a file with no source: handed over as a download with a toast, no doomed tab");
 
   const own = errors.filter((e) => !/localStorage|serviceWorker/.test(e));
   assert.deepEqual(own, [], "no page errors");
-  if (gaps.length) {
-    console.log("GAPS:", JSON.stringify(gaps, null, 1));
-    console.log("PARTIAL: every in-project case passed; the copy case did not");
-    process.exitCode = 1;
-  } else console.log("ALL PASS");
+  console.log("ALL PASS");
 } catch (e) {
   // Say what the page showed when a step failed, so a failure can be told from a product fault.
   if (lastPage) {

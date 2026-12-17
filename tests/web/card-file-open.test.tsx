@@ -95,17 +95,50 @@ describe("Open opens an ordinary editor tab", () => {
     expect(tabs[0]!.metadata).toMatchObject({ filePath: "plans/hal-setup-guide.md", projectName: "nxsys" });
   });
 
-  it("on PPM's copy by its absolute path, as a file outside any project (an HTML report)", async () => {
-    target = { filePath: "/home/u/.ppm/uploads/card-files/abc/report.html", projectName: null };
+  it("on a file outside every project by its absolute path, while it is still there (an HTML report)", async () => {
+    target = { filePath: "D:/work/reports/report.html", projectName: null };
     view = await mount(createElement(CardFiles, { files: [other("report.html", 29 * 1024)] }));
     await click(q("[data-card-file-open]"));
     await flush();
     const [tab] = allTabs();
     expect([tab!.type, tab!.title, tab!.projectId]).toEqual(["editor", "report.html", null]);
-    expect(tab!.metadata).toMatchObject({ filePath: "/home/u/.ppm/uploads/card-files/abc/report.html" });
+    expect(tab!.metadata).toMatchObject({ filePath: "D:/work/reports/report.html" });
     expect(tab!.metadata?.projectName).toBeUndefined();
     // The card's own bytes route serves Download and thumbnails, never what the tab reads.
     expect(asked.some((a) => a.startsWith("GET /api/card-files/"))).toBe(false);
+  });
+
+  it("hands PPM's own copy over as a download with a toast, since the file doors refuse the PPM folder", async () => {
+    target = { filePath: "C:\\Users\\u\\.ppm-rs\\uploads\\card-files\\" + ID + "\\report.html", projectName: null };
+    const clicked: string[] = [];
+    // The harness installs only a few DOM classes as globals; an anchor's class is on the window.
+    const anchorProto = (window as unknown as { HTMLAnchorElement: { prototype: { click(): void } } }).HTMLAnchorElement.prototype;
+    const realClick = anchorProto.click;
+    anchorProto.click = function (this: HTMLAnchorElement) { clicked.push(this.getAttribute("href") ?? ""); };
+    const told: string[] = [];
+    const realInfo = toast.info;
+    toast.info = ((m: string) => { told.push(m); return 0; }) as typeof toast.info;
+    try {
+      view = await mount(createElement(CardFiles, { files: [other("report.html", 29 * 1024)] }));
+      await click(q("[data-card-file-open]"));
+      await flush();
+      expect(clicked).toEqual([`/api/card-files/${ID}?download=1&token=tok`]);
+      expect(told).toHaveLength(1);
+      expect(told[0]).toContain("download");
+      expect(allTabs()).toHaveLength(0);
+    } finally {
+      anchorProto.click = realClick;
+      toast.info = realInfo;
+    }
+  });
+
+  it("tells PPM's copy from a file that is merely outside a project", async () => {
+    const { isPpmCopy } = await import("../../src/web/components/assistant/cards/open-card-file");
+    expect(isPpmCopy({ filePath: "/home/u/.ppm-rs/uploads/card-files/abc/report.html", projectName: null })).toBe(true);
+    expect(isPpmCopy({ filePath: "C:\\Users\\u\\.ppm\\uploads\\card-files\\abc\\a.md", projectName: null })).toBe(true);
+    expect(isPpmCopy({ filePath: "/work/uploads/card-files/abc/a.md", projectName: "alpha" })).toBe(false);
+    expect(isPpmCopy({ filePath: "D:/work/reports/report.html", projectName: null })).toBe(false);
+    expect(isPpmCopy({ filePath: "plans/report.html", projectName: "alpha" })).toBe(false);
   });
 
   it("creates no tab of the removed card-file type", async () => {

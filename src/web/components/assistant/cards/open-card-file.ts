@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api-client";
 import { basename } from "@/lib/utils";
 import { isTabForFile } from "@/lib/ai-tab-placement";
+import { cardFileUrl } from "./card-file-url";
 import { showProjectWorkspace } from "@/lib/show-project-workspace";
 import { usePanelStore } from "@/stores/panel-store";
 import { windowIdFromPanelId } from "@/stores/panel-utils";
@@ -39,11 +40,31 @@ export interface CardFileOpenTarget {
 export async function openCardFile({ id }: OpenCardFileInput): Promise<string> {
   try {
     const target = await api.post<CardFileOpenTarget>(`/api/card-files/${encodeURIComponent(id)}/open`, {});
+    if (isPpmCopy(target)) return downloadInstead(id);
     return openTarget(target);
   } catch (e) {
     toast.error(e instanceof Error ? e.message : "This file could not be opened");
     return "";
   }
+}
+
+/**
+ * PPM's own copy of the file, placed under `<ppm dir>/uploads/card-files/<id>/` when the original is gone or may not be
+ * opened where it is. The server's file doors refuse the PPM folder, copies included (`GET /api/fs/read` answers 403),
+ * so an editor tab on it would only say "Access denied".
+ */
+export function isPpmCopy({ filePath, projectName }: CardFileOpenTarget): boolean {
+  return projectName === null && /[\\/]uploads[\\/]card-files[\\/][^\\/]+[\\/]/.test(filePath);
+}
+
+/** What can be done with a copy the editor may not read: hand it over as a download, and say why. */
+function downloadInstead(id: string): string {
+  const link = document.createElement("a");
+  link.href = cardFileUrl(id, { download: true });
+  link.rel = "noopener";
+  link.click();
+  toast.info("Saved as a download: PPM's copy of this file cannot be previewed yet.");
+  return "";
 }
 
 /** The editor tab for `target`, focused: an existing one wherever it is, else a new one. */

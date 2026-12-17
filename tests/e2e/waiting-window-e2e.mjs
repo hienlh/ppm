@@ -268,32 +268,26 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no horizontal scroll");
     await shot(k.tag + "-" + k.n);
     if (k.tag === "report-files") {
-      // Open is a read-only viewer tab fed by the card-id routes alone: no file door, no /open, only GETs
-      const asked = [];
-      const record = (r) => asked.push(`${r.method()} ${new URL(r.url()).pathname}`);
-      pg.on("request", record);
+      // Open on a card file whose original is gone (these two have none): PPM's copy cannot be read by the file doors,
+      // so it is handed over as a download with a toast, never as a tab that could only say Access denied.
+      const openDownload = pg.waitForEvent("download", { timeout: 15000 });
       await detail.locator("[data-card-file]").first().locator("[data-card-file-open]").click();
-      const viewer = pg.locator(`[data-card-file-viewer="${files[0].id}"]`);
-      await viewer.waitFor({ timeout: 20000 });
-      await waitFor("the viewer shows the file", async () => (await viewer.locator("[data-card-file-viewer-body]").innerText()).includes("Fictional sample content"));
-      assert.match(await viewer.locator("h1").first().innerText(), /help-centre-answers-full\.md/);
-      assert.equal(await viewer.locator("[data-card-file-viewer-body] h1").first().innerText(), "Help-centre answers", "Markdown is rendered from the route's bytes");
-      assert.match(await viewer.innerText(), /read only/);
-  
-    pg.off("request", record);
-      const cardAsked = asked.filter((a) => a.includes("/api/card-files/"));
-      assert.ok(cardAsked.length >= 2, "the viewer asked the card-file routes: " + asked.join(", "));
-      assert.ok(cardAsked.every((a) => a.startsWith("GET ")), "only reads: " + cardAsked.join(", "));
-      assert.ok(!asked.some((a) => a.includes("/api/fs/") || a.endsWith("/open")), "no file door, no /open: " + asked.join(", "));
-      assert.equal(await pg.locator("[data-sonner-toast]", { hasText: /no longer kept|could not be opened|denied/i }).count(), 0, "Open shows no error");
-      await pg.screenshot({ path: join(out, `${name}-report-files-viewer.png`) }); // the whole page: the viewer tab and the inbox window over it
-      // Download from the viewer still hands over the exact bytes
-      // (the viewer tab sits behind the floating inbox window, so the link is read and fetched rather than clicked through it)
-      const downloadHref = await viewer.locator("[data-card-file-viewer-download]").getAttribute("href");
+      const openedFile = await openDownload;
+      assert.equal(openedFile.suggestedFilename(), "help-centre-answers-full.md");
+      const { readFile: readOpened } = await import("node:fs/promises");
+      assert.equal(await readOpened(await openedFile.path(), "utf8"), FILE_TEXT, "Open's download has the file's bytes");
+      await waitFor("the toast says it was saved as a download", async () => (await pg.locator("[data-sonner-toast]", { hasText: /download/i }).count()) > 0);
+      assert.equal(await pg.locator('[data-tab-id^="card-file"]').count(), 0, "no card-file tab");
+      assert.equal(await pg.locator('[data-tab-id^="editor"]', { hasText: "help-centre-answers-full.md" }).count(), 0, "no editor tab that could only say Access denied");
+      await pg.screenshot({ path: join(out, `${name}-report-files-open-download.png`) });
+      await clearToasts();
+      // The card's own Download link still hands over the exact bytes
+      // (the floating inbox window sits over the page, so the link is read and fetched rather than clicked through it)
+      const downloadHref = await detail.locator("[data-card-file]").first().locator("[data-card-file-download]").getAttribute("href");
       const fetched = await pg.evaluate(async (href) => { const r = await fetch(href); return { status: r.status, disposition: r.headers.get("content-disposition"), text: await r.text() }; }, downloadHref);
       assert.equal(fetched.status, 200);
-      assert.match(fetched.disposition ?? "", /^attachment/, "the viewer's Download is answered as an attachment");
-      assert.equal(fetched.text, FILE_TEXT, "the viewer's Download gives the file's bytes");
+      assert.match(fetched.disposition ?? "", /^attachment/, "Download is answered as an attachment");
+      assert.equal(fetched.text, FILE_TEXT, "Download gives the file's bytes");
       // the file door still refuses a path under the PPM folder, and an unknown id (or a path as an id) is refused by the card route
       const door = await call("GET", "/api/fs/read?path=" + encodeURIComponent(join(rsHome, "card-files", files[0].id + ".bin")));
       assert.ok(door[0] >= 400, "/api/fs/read of a card-file path stays refused: " + door[0]);
