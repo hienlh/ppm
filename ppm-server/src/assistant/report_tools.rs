@@ -4,6 +4,7 @@
 use super::{
     card_store,
     digest::Answer as DigestAnswer,
+    report_duplicates::{DISTINCT_REASON_MAX, DISTINCT_REASON_MIN},
     private_paths::Places,
     quiet_hours::{window_start, Quiet},
     startup,
@@ -90,6 +91,8 @@ pub const CHOICES_IN_TEXT_NOTE: &str = "This card lists choices in its text, so 
 pub const DIGEST_ITEMS_REQUIRED: &str = "A digest needs `items`: one short line each, at most 12. Pass `items: []` if there is nothing to report.";
 pub const DIGEST_BODY_REFUSED: &str = "`body` does not go with digest: only `items` reach the digest card. Put each line in `items` (at most 12, 200 characters each) and call again without `body`.";
 pub const DIGEST_NOT_ASKED: &str = "No morning digest was asked of this chat; use done, failed, needs_decision or urgent.";
+/// Under a card rewritten through `report_to_assistant`'s `update` when the manager gave no `update_reason`.
+pub const UPDATE_DEFAULT_REASON: &str = "A newer version of this matter.";
 pub const SAME_REPORT_NOTE: &str = "The same report is already on the user's card, still open; it was not filed again.";
 /// Told to a manager whose `draft_link` was left off the card.
 pub const DRAFT_LINK_IGNORED_NOTE: &str = "`draft_link` was not an https URL, so the card shows the recipient without a link. Pass the permalink of the thread, PR, issue or ticket, starting with https://.";
@@ -440,6 +443,28 @@ pub fn normalize_report_args(raw: &Map<String, Value>) -> Map<String, Value> {
     if is_blank(args.get("supersedes")) {
         args.remove("supersedes");
     }
+    // The same for the three answers to "what is this card to the one it looks like?".
+    for key in ["update", "update_reason", "distinct_reason"] {
+        if is_blank(args.get(key)) || args.get(key).is_some_and(Value::is_null) {
+            args.remove(key);
+        }
+    }
+    // `distinct` as models write it: a real boolean, or the word; false and blank mean "not distinct".
+    match args.get("distinct").cloned() {
+        Some(Value::String(word)) => match word.trim().to_lowercase().as_str() {
+            "true" => {
+                args.insert("distinct".into(), json!(true));
+            }
+            "false" | "" => {
+                args.remove("distinct");
+            }
+            _ => {}
+        },
+        Some(Value::Bool(false)) | Some(Value::Null) => {
+            args.remove("distinct");
+        }
+        _ => {}
+    }
     if is_blank(args.get("draft_to")) && !args.contains_key("draft") {
         args.remove("draft_to");
     }
@@ -649,6 +674,10 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         "options",
         "chat",
         "supersedes",
+        "update",
+        "update_reason",
+        "distinct",
+        "distinct_reason",
         "task",
         "does",
         "irreversible",
@@ -742,8 +771,11 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
             return Some(err);
         }
     }
-    if let Some(err) = ok_does_error(args) {
-        return Some(err);
+    // An `update` rewrites a card that already says what its OK does: the rewritten card is checked on its own.
+    if !args.contains_key("update") {
+        if let Some(err) = ok_does_error(args) {
+            return Some(err);
+        }
     }
     if let Some(chat) = args.get("chat") {
         if kind != "needs_decision" && kind != "urgent" {
@@ -765,6 +797,42 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         if let Err(err) = withdraw_refs(Some(sup), "supersedes") {
             return Some(err);
         }
+    }
+    for key in ["update", "update_reason", "distinct", "distinct_reason"] {
+        if kind == "digest" && args.contains_key(key) {
+            return Some(format!("`{key}` does not go with digest."));
+        }
+    }
+    let distinct = args.get("distinct");
+    if distinct.is_some_and(|d| !d.is_boolean()) {
+        return Some("`distinct` is true or false.".into());
+    }
+    let distinct_on = distinct == Some(&json!(true));
+    let answers = usize::from(args.contains_key("supersedes")) + usize::from(args.contains_key("update")) + usize::from(distinct_on);
+    if answers > 1 {
+        return Some("Pass only one of `supersedes`, `update` or `distinct`: each says something different about the card this one looks like.".into());
+    }
+    if distinct_on {
+        let reason = args.get("distinct_reason").and_then(Value::as_str).map(|r| r.trim_matches(js_space));
+        if !reason.is_some_and(|r| (DISTINCT_REASON_MIN..=DISTINCT_REASON_MAX).contains(&units(r))) {
+            return Some(format!(
+                "`distinct: true` needs `distinct_reason`: why this is a different matter from the card it looks like, {DISTINCT_REASON_MIN} to {DISTINCT_REASON_MAX} characters."
+            ));
+        }
+    } else if args.contains_key("distinct_reason") {
+        return Some("`distinct_reason` goes with `distinct: true`.".into());
+    }
+    if args.contains_key("update") {
+        if !args.get("update").and_then(Value::as_str).is_some_and(|t| CARD_REF_SHAPE.is_match(t.trim_matches(js_space))) {
+            return Some("`update` is the id of your open card to rewrite (the whole id, or its first 8 characters).".into());
+        }
+        if let Some(extra) = ["draft", "draft_to", "draft_link", "images", "files", "chat", "task"].iter().find(|k| args.contains_key(**k)) {
+            return Some(format!(
+                "`update` rewrites a card in place, so it takes only `title`, `body`, `options`, `does`, `irreversible` and `update_reason`, not `{extra}`."
+            ));
+        }
+    } else if args.contains_key("update_reason") {
+        return Some("`update_reason` goes with `update`.".into());
     }
     if let Some(task) = args.get("task") {
         if kind == "digest" {
@@ -975,7 +1043,7 @@ fn describe_withdrawals(items: &[WithdrawItem]) -> String {
         .join("\n")
 }
 
-fn age_text(ms: i64) -> String {
+pub(super) fn age_text(ms: i64) -> String {
     let min = ((ms as f64) / 60_000.0).round().max(0.0) as i64;
     if min < 60 {
         return format!("{min} min");
@@ -1018,7 +1086,12 @@ pub(super) fn owns_card_as_manager(project_key: &str, card: &Value) -> bool {
         && card["payload"]["byAssistant"] != true
 }
 
-pub(super) fn find_card_by_ref(db: &Connection, reference: &str) -> Result<Value, &'static str> {
+/// A card by its id or an id prefix, **whatever its state**: open, answered, dismissed or withdrawn. A short id used to
+/// be looked up among open cards only, so a card the user had answered or that was already withdrawn read as "no such
+/// card" (160 of the 371 `supersedes` in one week of `ppm.log`), and a manager could not tell that from a mistyped id.
+/// A prefix that one open card matches is that card, even when older closed cards share it; otherwise a prefix that
+/// matches one card of any state is that card. `Err("not_found")` means no card has that id at all.
+pub(super) fn find_card_any_state(db: &Connection, reference: &str) -> Result<Value, &'static str> {
     let id = reference.trim_matches(js_space);
     if UUID_RE.is_match(id) {
         let found = card_store::read(db, &id.to_lowercase())
@@ -1030,18 +1103,16 @@ pub(super) fn find_card_by_ref(db: &Connection, reference: &str) -> Result<Value
     if !PREFIX_RE.is_match(id) {
         return Err("not_found");
     }
-    let lower = id.to_lowercase();
-    let mut stmt = db
-        .prepare(&crate::chat::remembered_approvals::key_join("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.status='open' AND c.id LIKE ? ORDER BY c.created_at LIMIT 5"))
-        .map_err(|_| "not_found")?;
-    let rows: Vec<Value> = stmt
-        .query_map([format!("{lower}%")], super::cards::render)
-        .ok()
-        .map(|iter| iter.flatten().collect())
-        .unwrap_or_default();
+    let rows = card_store::list_with_id_prefix(db, &id.to_lowercase(), 5).map_err(|_| "not_found")?;
+    let open: Vec<&Value> = rows.iter().filter(|c| c["status"] == "open").collect();
+    match open.len() {
+        1 => return Ok(open[0].clone()),
+        0 => {}
+        _ => return Err("ambiguous"),
+    }
     match rows.len() {
-        1 => Ok(rows.into_iter().next().unwrap()),
         0 => Err("not_found"),
+        1 => Ok(rows.into_iter().next().unwrap()),
         _ => Err("ambiguous"),
     }
 }
@@ -1102,7 +1173,7 @@ fn withdrawn_count(
     }
 }
 
-fn open_cards_of_manager(
+pub(super) fn open_cards_of_manager(
     db: &Connection,
     project_key: &str,
     except: Option<&str>,
@@ -1174,7 +1245,7 @@ fn withdraw_cards_in_db(
     let mut results = Vec::new();
     let mut announced = Vec::new();
     for reference in refs {
-        let card = match find_card_by_ref(tx, reference) {
+        let card = match find_card_any_state(tx, reference) {
             Ok(c) => c,
             Err(outcome) => {
                 results.push(WithdrawItem {
@@ -1565,6 +1636,24 @@ async fn call_report_inner(
         return Ok(text_result(&err, true));
     }
 
+    // `update`: the card is the one already waiting, rewritten in place (`report_update`), and nothing is filed.
+    if let Some(target) = args.get("update").and_then(Value::as_str) {
+        let mut update = Map::new();
+        update.insert("card".into(), json!(target));
+        let reason = args
+            .get("update_reason")
+            .and_then(Value::as_str)
+            .filter(|r| !r.trim_matches(js_space).is_empty())
+            .unwrap_or(UPDATE_DEFAULT_REASON);
+        update.insert("reason".into(), json!(reason));
+        for key in ["title", "body", "options", "does", "irreversible"] {
+            if let Some(v) = args.get(key) {
+                update.insert(key.into(), v.clone());
+            }
+        }
+        return super::report_update::call_update(s, session_id, Value::Object(update)).await;
+    }
+
     let check_key = super::card_button_check::report_key(&caller.session_id, args.get("title").and_then(Value::as_str).unwrap_or(""));
     let check_note = match button_check(&s, &args, &caller.project_key, &check_key, &assistant).await {
         ButtonCheck::Refuse(refusal) => return Ok(text_result(&refusal, true)),
@@ -1758,6 +1847,30 @@ fn execute_report_tx(
     } else {
         None
     };
+
+    // A `supersedes` id no card has (a typo, a cut-short or invented id) is refused with the cards that do wait, instead
+    // of being filed with a "not withdrawn" line the manager rarely reads. A card that exists in any state is accepted:
+    // one the user answered or that was withdrawn is a link to the previous card, not a mistake.
+    if withdraw_enabled {
+        if let Some(refs) = args.get("supersedes").and_then(|sup| withdraw_refs(Some(sup), "supersedes").ok()) {
+            let unknown: Vec<String> = refs
+                .iter()
+                .filter_map(|r| match find_card_any_state(&tx, r) {
+                    Ok(_) => None,
+                    Err("ambiguous") => Some(format!("{} (starts several cards: give the whole id)", prefix(r, 40))),
+                    Err(_) => Some(format!("{} (no such card)", prefix(r, 40))),
+                })
+                .collect();
+            if !unknown.is_empty() {
+                let open = open_cards_of_manager(&tx, &caller.project_key, None)?;
+                return fail(format!(
+                    "Not filed: `supersedes` names a card PPM does not have: {}.\nYour cards still waiting on the user:\n{}\nCall again with an id from that list, or leave `supersedes` out if this card replaces none of them.",
+                    unknown.join(", "),
+                    describe_open_cards(&open, now, 10)
+                ));
+            }
+        }
+    }
 
     let mut replaces: Vec<Value> = Vec::new();
     if withdraw_enabled {
@@ -2126,12 +2239,54 @@ fn execute_report_tx(
         }
     }
 
+    // Does it repeat a card of this manager that still waits on the user? Not filed until the call says what it is to
+    // that card (`supersedes`, `update` or `distinct`); `report_duplicates` has the rules. After the identical-card
+    // check above, so sending the very same card twice still just returns the first.
+    let mut duplicate_check: Option<Value> = None;
+    if withdraw_enabled {
+        let distinct_reason = (args.get("distinct") == Some(&json!(true)))
+            .then(|| args.get("distinct_reason").and_then(Value::as_str))
+            .flatten();
+        let supersedes_refs = args
+            .get("supersedes")
+            .and_then(|sup| withdraw_refs(Some(sup), "supersedes").ok())
+            .unwrap_or_default();
+        let chat_session = args
+            .get("chat")
+            .and_then(Value::as_str)
+            .and_then(|chat| super::card_open_chat::about_chat(&tx, &caller.project_key, &caller.session_id, chat));
+        let request = super::report_duplicates::Request {
+            kind: requested,
+            title: &title,
+            task: payload_val.get("aboutTask"),
+            chat: chat_session.as_deref(),
+            supersedes: &supersedes_refs,
+            distinct_reason,
+            now,
+        };
+        match super::report_duplicates::evaluate(&tx, caller, &assistant_settings(&tx), &request)? {
+            super::report_duplicates::Verdict::Refuse(text) => return fail(text),
+            super::report_duplicates::Verdict::Pass { note: extra, check } => {
+                duplicate_check = check;
+                if let Some(extra) = extra {
+                    note = Some(match note {
+                        Some(n) => format!("{n}\n\n{extra}"),
+                        None => extra,
+                    });
+                }
+            }
+        }
+    }
+
     if let Some(ref fs) = files {
         for f in fs {
             taken_files.insert(f.id.clone());
         }
     }
     let mut stored_payload = payload;
+    if let Some(check) = duplicate_check {
+        stored_payload.insert("duplicateCheck".into(), check);
+    }
     if !caller.project_name.is_empty() {
         stored_payload.insert("projectName".into(), json!(caller.project_name));
     }
@@ -2685,6 +2840,231 @@ mod tests {
         assert_eq!(URGENT_PER_MANAGER_PER_WINDOW, 2);
     }
 
+    /// `supersedes`, `update` and `distinct` are three different answers to "what is this card to the one it looks
+    /// like?": exactly one, and `distinct` says why.
+    #[test]
+    fn the_three_answers_to_a_look_alike_card_are_checked_and_exclusive() {
+        let norm = |v: Value| normalize_report_args(v.as_object().unwrap());
+        let err = |v: Value| field_error(&norm(v));
+        let base = json!({"kind":"needs_decision","title":"Merge #12?","does":"Merges #12 into main now."});
+        let with = |extra: Value| {
+            let mut b = base.clone();
+            for (k, v) in extra.as_object().unwrap() {
+                b[k] = v.clone();
+            }
+            b
+        };
+        assert_eq!(err(with(json!({"supersedes":"aaaaaaaa"}))), None);
+        assert_eq!(err(with(json!({"distinct":true,"distinct_reason":"The docs PRs, not the release ones"}))), None);
+        assert_eq!(err(json!({"kind":"needs_decision","title":"Merge #12 now","update":"aaaaaaaa"})), None, "an update needs no `does`: the card already says it");
+        // Exactly one.
+        assert!(err(with(json!({"supersedes":"aaaaaaaa","update":"bbbbbbbb"}))).unwrap().contains("only one of"));
+        assert!(err(with(json!({"supersedes":"aaaaaaaa","distinct":true,"distinct_reason":"A different matter entirely"}))).unwrap().contains("only one of"));
+        // `distinct` says why, in 12 to 200 characters.
+        assert!(err(with(json!({"distinct":true}))).unwrap().contains("needs `distinct_reason`"));
+        assert!(err(with(json!({"distinct":true,"distinct_reason":"too short"}))).unwrap().contains("12 to 200"));
+        assert!(err(with(json!({"distinct":true,"distinct_reason":"x".repeat(201)}))).unwrap().contains("12 to 200"));
+        assert!(err(with(json!({"distinct_reason":"A different matter entirely"}))).unwrap().contains("goes with `distinct: true`"));
+        // false and blank mean "not distinct"; the word is read as a boolean.
+        assert_eq!(err(with(json!({"distinct":false}))), None);
+        assert_eq!(err(with(json!({"distinct":"false","distinct_reason":""}))), None);
+        assert_eq!(norm(with(json!({"distinct":"true","distinct_reason":"A different matter entirely"})))["distinct"], json!(true));
+        // `update` names a card, takes no new draft, files, links or task, and its reason goes with it.
+        assert!(err(json!({"kind":"needs_decision","title":"t","update":"nope"})).unwrap().contains("id of your open card"));
+        assert!(err(json!({"kind":"needs_decision","title":"t","update":"aaaaaaaa","draft":"Hi","draft_to":"Jim"})).unwrap().contains("takes only"));
+        assert!(err(json!({"kind":"needs_decision","title":"t","update":"aaaaaaaa","task":"ppm/76"})).unwrap().contains("not `task`"));
+        assert!(err(with(json!({"update_reason":"x"}))).unwrap().contains("goes with `update`"));
+        // None of them goes with a digest.
+        assert!(err(json!({"kind":"digest","title":"x","items":[],"update":"aaaaaaaa"})).unwrap().contains("does not go with digest"));
+        assert!(err(json!({"kind":"digest","title":"x","items":[],"distinct":true,"distinct_reason":"A different matter entirely"})).unwrap().contains("does not go with digest"));
+    }
+
+    /// A short id finds the card whatever its state; a prefix an open card matches is that card.
+    #[test]
+    fn a_card_is_found_by_id_prefix_in_any_state_and_an_open_one_wins_a_shared_prefix() {
+        let (_dir, _home, db_path, caller) = setup_file_db();
+        let conn = Connection::open(&db_path).unwrap();
+        let (k, s) = (caller.project_key.clone(), caller.session_id.clone());
+        let user = Some(r#"{"by":"user","at":1}"#);
+        seed_card(&conn, "11111111-1111-4111-8111-111111111111", "needs_decision", &k, &s, "Open one", "open", None, 1);
+        seed_card(&conn, "22222222-2222-4222-8222-222222222222", "needs_decision", &k, &s, "Answered", "answered", user, 1);
+        seed_card(&conn, "33333333-3333-4333-8333-333333333333", "needs_decision", &k, &s, "Withdrawn", "dismissed", Some(r#"{"by":"manager","at":1,"withdrawn":{"reason":"x"}}"#), 1);
+        assert_eq!(find_card_any_state(&conn, "22222222").unwrap()["title"], "Answered");
+        assert_eq!(find_card_any_state(&conn, "33333333").unwrap()["status"], "dismissed");
+        assert_eq!(find_card_any_state(&conn, "11111111").unwrap()["status"], "open");
+        assert_eq!(find_card_any_state(&conn, "22222222-2222-4222-8222-222222222222").unwrap()["title"], "Answered");
+        assert_eq!(find_card_any_state(&conn, "99999999").unwrap_err(), "not_found");
+        assert_eq!(find_card_any_state(&conn, "not-an-id").unwrap_err(), "not_found");
+        // One open card and one closed card share a prefix: the open one.
+        seed_card(&conn, "44444444-4444-4444-8444-444444444441", "needs_decision", &k, &s, "Old", "answered", user, 1);
+        seed_card(&conn, "44444444-4444-4444-8444-444444444442", "needs_decision", &k, &s, "Live", "open", None, 2);
+        assert_eq!(find_card_any_state(&conn, "44444444").unwrap()["title"], "Live");
+        // Two closed cards share one: ambiguous, never a guess.
+        seed_card(&conn, "55555555-5555-4555-8555-555555555551", "needs_decision", &k, &s, "Closed A", "answered", user, 1);
+        seed_card(&conn, "55555555-5555-4555-8555-555555555552", "needs_decision", &k, &s, "Closed B", "answered", user, 2);
+        assert_eq!(find_card_any_state(&conn, "55555555").unwrap_err(), "ambiguous");
+    }
+
+    /// Files one report through the real transaction, as `call_report` does after its checks.
+    fn file_report(db_path: &Path, home: &Path, caller: &ManagerRow, raw: Value, withdraw_enabled: bool, now: i64) -> ReportOutcome {
+        let args = normalize_report_args(raw.as_object().unwrap());
+        assert_eq!(field_error(&args), None);
+        let requested = args["kind"].as_str().unwrap().to_owned();
+        let mut conn = Connection::open(db_path).unwrap();
+        execute_report_tx(&mut conn, home, caller, &args, &requested, &[], withdraw_enabled, None, now, &HashMap::new()).unwrap()
+    }
+
+    fn card_count(db_path: &Path) -> i64 {
+        Connection::open(db_path).unwrap().query_row("SELECT COUNT(*) FROM assistant_cards", [], |r| r.get(0)).unwrap()
+    }
+
+    const LOOK_ALIKE_OLD: &str = "Merge the two PRs for the release";
+    const LOOK_ALIKE_NEW: &str = "Merge both PRs for the release today";
+    const OLD_CARD: &str = "aaaaaaaa-1111-4111-8111-111111111111";
+
+    fn look_alike_report() -> Value {
+        json!({"kind":"needs_decision","title":LOOK_ALIKE_NEW,"does":"Merges both PRs now."})
+    }
+
+    fn seed_look_alike(db_path: &Path, caller: &ManagerRow, now: i64) {
+        seed_card(&Connection::open(db_path).unwrap(), OLD_CARD, "needs_decision", &caller.project_key, &caller.session_id, LOOK_ALIKE_OLD, "open", None, now - 60_000);
+    }
+
+    #[test]
+    fn a_supersedes_naming_no_card_is_refused_with_the_cards_that_wait_and_a_closed_card_is_a_link() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_000_000;
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            seed_card(&conn, "aaaaaaaa-1111-4111-8111-111111111111", "needs_decision", &caller.project_key, &caller.session_id, "Pay the invoice", "open", None, now - 60_000);
+            seed_card(&conn, "bbbbbbbb-2222-4222-8222-222222222222", "needs_decision", &caller.project_key, &caller.session_id, "Reply to Jim", "answered", Some(r#"{"by":"user","at":1}"#), now - 120_000);
+        }
+        let deploy = |replaces: &str| json!({"kind":"needs_decision","title":"Deploy the fix?","does":"Deploys now.","supersedes":replaces});
+        let bad = file_report(&db_path, &home, &caller, deploy("deadbeef"), true, now);
+        assert!(!bad.ok);
+        assert!(bad.body.contains("deadbeef (no such card)") && bad.body.contains("aaaaaaaa"), "{}", bad.body);
+        assert_eq!(card_count(&db_path), 2, "nothing was filed");
+        // An answered card is the previous card, not a mistake: filed, nothing withdrawn, and it says why.
+        let linked = file_report(&db_path, &home, &caller, deploy("bbbbbbbb"), true, now);
+        assert!(linked.ok, "{}", linked.body);
+        let body: Value = serde_json::from_str(&linked.body).unwrap();
+        assert!(body["note"].as_str().unwrap().contains("not withdrawn — it no longer waits"), "{body}");
+        assert_eq!(card_count(&db_path), 3);
+    }
+
+    #[test]
+    fn the_guard_refuses_a_look_alike_card_and_files_nothing() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_000_000;
+        seed_look_alike(&db_path, &caller, now);
+        let out = file_report(&db_path, &home, &caller, look_alike_report(), true, now);
+        assert!(!out.ok);
+        for part in ["looks like another of your cards", "aaaaaaaa", "`supersedes: \"aaaaaaaa\"`", "`update: \"aaaaaaaa\"`", "`distinct: true`"] {
+            assert!(out.body.contains(part), "{part} in {}", out.body);
+        }
+        assert_eq!(card_count(&db_path), 1);
+    }
+
+    #[test]
+    fn a_distinct_card_is_filed_and_keeps_what_the_manager_said() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_000_000;
+        seed_look_alike(&db_path, &caller, now);
+        let mut raw = look_alike_report();
+        raw["distinct"] = json!(true);
+        raw["distinct_reason"] = json!("The docs PRs, not the release ones");
+        let out = file_report(&db_path, &home, &caller, raw, true, now);
+        assert!(out.ok, "{}", out.body);
+        let id = serde_json::from_str::<Value>(&out.body).unwrap()["cardId"].as_str().unwrap().to_owned();
+        let card = card_store::read(&Connection::open(&db_path).unwrap(), &id).unwrap().unwrap();
+        assert_eq!(card["payload"]["duplicateCheck"]["distinctReason"], "The docs PRs, not the release ones");
+        assert_eq!(card["payload"]["duplicateCheck"]["matches"][0]["id"], OLD_CARD);
+    }
+
+    #[test]
+    fn a_card_that_supersedes_the_look_alike_is_filed_and_withdraws_it() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_000_000;
+        seed_look_alike(&db_path, &caller, now);
+        let mut raw = look_alike_report();
+        raw["supersedes"] = json!("aaaaaaaa");
+        let out = file_report(&db_path, &home, &caller, raw, true, now);
+        assert!(out.ok, "{}", out.body);
+        let conn = Connection::open(&db_path).unwrap();
+        let old = card_store::read(&conn, OLD_CARD).unwrap().unwrap();
+        assert_eq!(old["status"], "dismissed");
+        assert_eq!(old["answer"]["withdrawn"]["supersededBy"]["title"], LOOK_ALIKE_NEW);
+        assert!(old["payload"].get("duplicateCheck").is_none());
+    }
+
+    /// Sending the very same card again returns the first one: the identical-card check comes before the guard, which
+    /// would otherwise refuse a card for looking like itself.
+    #[test]
+    fn the_identical_card_still_returns_the_first_and_is_not_refused_as_a_look_alike() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_000_000;
+        let first = file_report(&db_path, &home, &caller, look_alike_report(), true, now);
+        assert!(first.ok, "{}", first.body);
+        let again = file_report(&db_path, &home, &caller, look_alike_report(), true, now + 1_000);
+        assert!(again.ok, "{}", again.body);
+        let (a, b): (Value, Value) = (serde_json::from_str(&first.body).unwrap(), serde_json::from_str(&again.body).unwrap());
+        assert_eq!(a["cardId"], b["cardId"]);
+        assert_eq!(b["note"], SAME_REPORT_NOTE);
+        assert_eq!(card_count(&db_path), 1);
+    }
+
+    /// The guard exists only with card withdrawal on (`supersedes` does not exist without it), and has its own switch.
+    #[test]
+    fn the_guard_is_off_without_card_withdrawal_and_with_its_own_switch_off() {
+        let now = 1_765_000_000_000;
+        let (_dir, home, db_path, caller) = setup_file_db();
+        seed_look_alike(&db_path, &caller, now);
+        let out = file_report(&db_path, &home, &caller, look_alike_report(), false, now);
+        assert!(out.ok, "withdrawal off: advisory only: {}", out.body);
+
+        let (_dir2, home2, db_path2, caller2) = setup_file_db();
+        seed_look_alike(&db_path2, &caller2, now);
+        Connection::open(&db_path2)
+            .unwrap()
+            .execute("INSERT INTO settings(key,value) VALUES('assistant',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [json!({"duplicate_card_guard": false}).to_string()])
+            .unwrap();
+        let out = file_report(&db_path2, &home2, &caller2, look_alike_report(), true, now);
+        assert!(out.ok, "guard switched off: {}", out.body);
+    }
+
+    /// One open card per task: a second card naming the same task is refused whatever its words, and replacing the
+    /// first is the one short retry.
+    #[test]
+    fn a_second_card_for_the_same_task_is_refused_until_it_replaces_the_first() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_000_000;
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO task_statuses(id,project_key,name,base_group,closed_as,position) VALUES('todo',?1,'To do','not_started',NULL,0)",
+                [&caller.project_key],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks(id,project_key,number,title,status_id,urgency,importance,created_at,updated_at) VALUES('t1',?1,76,'Ship it','todo','later','should',0,0)",
+                [&caller.project_key],
+            )
+            .unwrap();
+        }
+        let first = file_report(&db_path, &home, &caller, json!({"kind":"needs_decision","title":"Ship the release?","does":"Ships it now.","task":"demo/76"}), true, now);
+        assert!(first.ok, "{}", first.body);
+        let first_id = serde_json::from_str::<Value>(&first.body).unwrap()["cardId"].as_str().unwrap().to_owned();
+        let second = json!({"kind":"needs_decision","title":"Totally different headline","does":"Ships it tonight.","task":"demo/76"});
+        let refused = file_report(&db_path, &home, &caller, second.clone(), true, now + 1_000);
+        assert!(!refused.ok);
+        assert!(refused.body.contains("same task demo/76") && refused.body.contains(&first_id[..8]), "{}", refused.body);
+        let mut replacing = second;
+        replacing["supersedes"] = json!(first_id[..8].to_owned());
+        let filed = file_report(&db_path, &home, &caller, replacing, true, now + 2_000);
+        assert!(filed.ok, "{}", filed.body);
+        assert_eq!(card_count(&db_path), 2);
+    }
+
     #[test]
     fn draft_hash_matches_sha256_of_to_newline_text() {
         let got = draft_sha256("team@example.com", "Deploying now.");
@@ -3032,7 +3412,7 @@ mod tests {
         }
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let handles: Vec<_> = ["Second alert A", "Second alert B"]
+        let handles: Vec<_> = ["Disk full on the build box", "Certificate expires tomorrow"]
             .into_iter()
             .map(|title| {
                 let db_path = db_path.clone();
