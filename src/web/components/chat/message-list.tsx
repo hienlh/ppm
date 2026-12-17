@@ -859,8 +859,10 @@ export function MessageList({
         <ChatFindBar
           root={scrollEl}
           openSignal={findSignal}
-          hasOlder={canLoadOlderPage}
-          onLoadOlder={canLoadOlderPage ? () => { void onLoadOlderHistory!(); } : undefined}
+          hasOlder={hasMore}
+          onLoadOlder={hasMore ? loadMore : undefined}
+          loading={autoLoadingCompact}
+          loadError={compactLoadError}
         />
       )}
       {!windowView && <ChatScrollNav scrollElement={scrollEl} userIndices={userIndices} scrollToBottom={followBottom} hideOnPhone={dockApproval} />}
