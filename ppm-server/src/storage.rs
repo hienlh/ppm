@@ -1,5 +1,6 @@
 #[path = "platform_win.rs"]
 pub(crate) mod platform_win;
+mod keep_running_choices;
 
 use rusqlite::Connection;
 use std::{
@@ -11,7 +12,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -605,6 +606,10 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
         if changed > 0 {
             log_info!("storage", "{changed} row(s) keyed by a lower-cased project folder now use the project's own path");
         }
+    }
+    // Version 11: a database that ran the previous release keeps the values it ran on where defaults changed.
+    if version == keep_running_choices::FROM_VERSION {
+        keep_running_choices::keep(&db)?;
     }
     if version < SCHEMA_VERSION {
         db.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
