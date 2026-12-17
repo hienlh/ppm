@@ -68,8 +68,6 @@ function seed() {
     const at = Date.now() - k.age * MIN;
     sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at) VALUES('${idOf(k.n)}','${k.kind}','${esc(project)}','${manager}','${esc(k.title)}','${esc(k.body)}','${esc(JSON.stringify(k.pay))}','open',${at},${at})`);
   }
-  const at = Date.now() - 50 * MIN;
-  sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,created_at,updated_at,answer_json) VALUES('${idOf(9)}','needs_decision','${esc(project)}','${manager}','Merge ppm/339 again?','','{}','answered',${at},${at},'${esc(JSON.stringify({ by: "user", channel: "ppm", at: Date.now() - 10 * MIN, note: "You replied in PPM", words: true }))}')`);
 }
 const waitFor = async (what, fn, ms = 30000) => {
   for (const until = Date.now() + ms; Date.now() < until;) { if (await fn()) return; await new Promise((r) => setTimeout(r, 150)); }
@@ -118,7 +116,7 @@ for (const theme of ["light", "dark"]) {
       if (!b.w || !b.h) continue;
       assert.ok(b.x >= box.x - 0.5 && b.r <= box.r + 0.5, `${w}px ${what}: "${b.name}" is clipped (${b.x.toFixed(0)}–${b.r.toFixed(0)} in ${box.x.toFixed(0)}–${box.r.toFixed(0)})`);
     }
-    const row = await win.locator("[data-timeline-actions] button:visible").evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return { name: (e.textContent || "").trim().slice(0, 30), x: r.x, y: r.y, r: r.right, b: r.bottom }; }));
+    const row = await win.locator("[data-pinned-actions] button:visible").evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return { name: (e.textContent || "").trim().slice(0, 30), x: r.x, y: r.y, r: r.right, b: r.bottom }; }));
     for (let i = 0; i < row.length; i++) for (let j = i + 1; j < row.length; j++) {
       const a = row[i], c = row[j];
       const overlap = a.x < c.r - 0.5 && c.x < a.r - 0.5 && a.y < c.b - 0.5 && c.y < a.b - 0.5;
@@ -161,31 +159,32 @@ for (const theme of ["light", "dark"]) {
     // a request with two answers
     await open(3);
     await waitFor("answers", async () => (await win.locator("[data-question-option]:visible").count()) === 2);
-    for (const b of await win.locator("[data-timeline-actions] button:visible").all()) {
-      const h = await bar(b);
-      assert.ok(h >= 24 && h <= 30, `${w}px: an action button is ${h}px tall, the standard is 28 (26 on a phone)`);
-    }
-    await noOverflow(w, "request with two answers"); await shot(w, "detail");
-    // keys caps only where there is room for them
-    assert.equal(await win.locator("[data-timeline-actions] kbd").first().isVisible(), layout !== "narrow", `${w}px: key caps`);
-
-    // a long title, a long body and four answers behind one button
-    await open(2);
-    const title = win.locator("[data-card-title]").first();
-    assert.ok(await title.evaluate((e) => e.scrollWidth <= e.clientWidth + 1), `${w}px: a long title wraps, it is not cut or pushed out`);
-    await win.locator("[data-timeline-answer-button]").click();
-    assert.equal(await win.locator("[role='menuitem']:visible").count(), 4);
-    const menu = await rect(win.locator("[role='menu']")), box = await rect(win);
-    assert.ok(menu.x >= box.x - 0.5 && menu.r <= box.r + 0.5 && menu.y >= box.y - 0.5 && menu.b <= box.b + 0.5, `${w}px: the choices menu stays inside the window`);
-    if (layout === "narrow") near(menu.b, box.b, "the sheet sits on the window's bottom edge", 1);
-    await shot(w, "menu");
+    // a press only selects: Send appears, is a text button of the standard height, has the key cap only where there is room, and stays inside
+    await win.locator("[data-question-option='0']").click();
+    const send = win.locator("[data-waiting-act='send-selected']");
+    await send.waitFor();
+    const sendHeight = await bar(send);
+    assert.ok(sendHeight >= 24 && sendHeight <= 30, `${w}px: Send is ${sendHeight}px tall, the standard is 28 (26 on a phone)`);
+    assert.equal(await send.locator("kbd").first().isVisible(), layout !== "narrow", `${w}px: key cap`);
+    await noOverflow(w, "request with a selected answer"); await shot(w, "detail");
     await pg.keyboard.press("Escape");
+
+    // a long title, a long body and four answers
+    await open(2);
+    const title = win.locator("[data-waiting-head] h2").first();
+    assert.ok(await title.evaluate((e) => e.scrollWidth <= e.clientWidth + 1), `${w}px: a long title wraps, it is not cut or pushed out`);
+    assert.equal(await win.locator("[data-question-option]:visible").count(), 4);
+    const tiles = await win.locator("[data-question-option]:visible").evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return { x: r.x, r: r.right }; }));
+    const box = await rect(win);
+    for (const t of tiles) assert.ok(t.x >= box.x - 0.5 && t.r <= box.r + 0.5, `${w}px: the choices stay inside the window`);
+    await shot(w, "four-answers");
     await noOverflow(w, "request with four answers");
 
     // narrow: answering opens the next request's detail, never the list and never a card that jumped in
     if (layout === "narrow" && theme === "light" && w === 480) {
       await open(3);
       await win.locator("[data-question-option='0']").click();
+      await win.locator("[data-waiting-act='send-selected']").click();
       await waitFor("3 leaves, its neighbour opens", async () => (await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail")) === idOf(4));
       assert.equal(await win.locator("[data-waiting-pane]").isVisible(), false, "answering goes to the next request, not back to the list");
       await shot(w, "answered-next");
