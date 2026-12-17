@@ -12,7 +12,6 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-const WEEK_HOURS: f64 = 168.0;
 /// The share of the weekly window kept for reserved work when an account does not say otherwise.
 pub(crate) const DEFAULT_PERCENT: u8 = 30;
 /// How long before the reset the waiver is decided.
@@ -61,11 +60,10 @@ pub(crate) struct ReserveState {
     pub waived: bool,
 }
 
-/// When the week ends, in ms, and the weekly bucket's own check: a 168-hour window that has not reset yet.
+/// When the week ends, in ms: any `weekly` bucket that has not reset yet. The bucket's name already says it is the
+/// long window; its `windowHours` is not asked, because a reading that arrives with no duration carries 0 there and
+/// would switch the reserve off without a word.
 fn week_end_ms(bucket: &Value, now_ms: i64) -> Option<i64> {
-    if bucket["windowHours"].as_f64() != Some(WEEK_HOURS) {
-        return None;
-    }
     let ends = chrono::DateTime::parse_from_rfc3339(bucket["resetsAt"].as_str()?).ok()?.timestamp_millis();
     (ends > now_ms).then_some(ends)
 }
@@ -76,11 +74,22 @@ fn weekly(quota: &Value, now_ms: i64) -> Option<(f64, i64)> {
     Some((bucket["utilization"].as_f64()?, week_end_ms(bucket, now_ms)?))
 }
 
+/// When a stored reading was taken. A fresh one carries no stamp and was taken just now.
+fn reading_at_ms(quota: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(quota["lastFetchedAt"].as_str()?).ok().map(|d| d.timestamp_millis())
+}
+
 /// The latch's value for this reading: `Some(waived)` once the last two days of the week have begun, `None` before.
 /// Waived means more than `percent` of the week was still left when the window opened.
 pub(crate) fn latch_value(quota: &Value, percent: u8, now_ms: i64) -> Option<bool> {
     let (used, ends) = weekly(quota, now_ms)?;
-    if now_ms < ends - WAIVE_DAYS * DAY_MS {
+    let opens = ends - WAIVE_DAYS * DAY_MS;
+    if now_ms < opens {
+        return None;
+    }
+    // Only a reading taken inside the window may decide it: a stored one that is older (the reads have been failing
+    // since) says nothing about how much was left when the window opened. Left undecided, the reserve stays in force.
+    if reading_at_ms(quota).is_some_and(|at| at < opens) {
         return None;
     }
     // Whole-percent figures are floats: 70% used leaves 0.30000000000000004, which is not "more than 30%".
@@ -126,7 +135,7 @@ pub(crate) fn verdict(quota: &Value, percent: u8, waived: bool, class: WorkClass
 
 pub(crate) fn message(state: &ReserveState, percent: u8) -> String {
     format!(
-        "Codex reserve reached: {}% of the week used. The last {percent}% is kept for images, video and scripts, so this work goes to Claude. Lower the reserve on the account's card in Settings → Accounts → Codex to continue here.",
+        "Codex reserve reached: {}% of the week used. The last {percent}% is kept for images, video and scripts, so ordinary work (code, tests, review, ops) stops here. Start it on Claude, or lower the reserve on the account's card in Settings → Accounts → Codex.",
         (state.used * 100.0).round(),
     )
 }
@@ -168,8 +177,11 @@ mod tests {
     #[test]
     fn only_a_running_weekly_window_has_a_reserve() {
         let now = at(MID);
-        let short = json!({"weekly":{"utilization":0.99,"windowHours":5.0,"resetsAt":"2026-12-23T03:32:00Z"}});
-        assert!(verdict(&short, 30, false, WorkClass::Ordinary, now).is_none());
+        // A reading that arrives with no duration is the weekly one all the same: the reserve does not go quiet.
+        let no_duration = json!({"weekly":{"utilization":0.99,"windowHours":0.0,"resetsAt":"2026-12-23T03:32:00Z"}});
+        assert!(verdict(&no_duration, 30, false, WorkClass::Ordinary, now).unwrap().blocked);
+        let none_given = json!({"weekly":{"utilization":0.99,"resetsAt":"2026-12-23T03:32:00Z"}});
+        assert!(verdict(&none_given, 30, false, WorkClass::Ordinary, now).unwrap().blocked);
         assert!(verdict(&week(0.99), 30, false, WorkClass::Ordinary, at("2026-12-23T04:00:00Z")).is_none(), "already reset");
         assert!(verdict(&json!({}), 30, false, WorkClass::Ordinary, now).is_none());
     }
@@ -188,6 +200,28 @@ mod tests {
         let now = at("2026-12-22T00:00:00Z");
         assert!(!verdict(&week(0.9), 30, true, WorkClass::Ordinary, now).unwrap().blocked);
         assert!(verdict(&week(0.9), 30, false, WorkClass::Ordinary, now).unwrap().blocked);
+    }
+
+    /// A stored reading from before the window opened (reads have been failing since) cannot decide the waiver: left
+    /// undecided, the reserve stays in force. A reading from inside the window, or a fresh one with no stamp, can.
+    #[test]
+    fn only_a_reading_taken_inside_the_window_can_decide_the_latch() {
+        let quota_at = |stamp: Option<&str>, used: f64| {
+            let mut quota = week(used);
+            if let Some(stamp) = stamp {
+                quota["lastFetchedAt"] = json!(stamp);
+            }
+            quota
+        };
+        let now = at("2026-12-22T00:00:00Z");
+        assert_eq!(latch_value(&quota_at(Some("2026-12-18T10:00:00Z"), 0.5), 30, now), None, "three days old: before the window");
+        assert_eq!(latch_value(&quota_at(Some("2026-12-21T03:31:00Z"), 0.5), 30, now), None, "a minute before it opened");
+        assert_eq!(latch_value(&quota_at(Some("2026-12-21T04:00:00Z"), 0.5), 30, now), Some(true));
+        assert_eq!(latch_value(&quota_at(None, 0.5), 30, now), Some(true), "a fresh reading has no stamp and is current");
+        let db = scratch();
+        assert!(!waived(&db, "a", &quota_at(Some("2026-12-18T10:00:00Z"), 0.5), 30, now), "a stale reading leaves it undecided");
+        assert!(db.query_row("SELECT count(*) FROM settings", [], |r| r.get::<_, i64>(0)).unwrap() == 0, "and stores nothing");
+        assert!(waived(&db, "a", &quota_at(Some("2026-12-21T04:00:00Z"), 0.5), 30, now), "a reading from inside the window decides it");
     }
 
     fn scratch() -> Connection {
@@ -228,7 +262,7 @@ mod tests {
     fn the_refusal_names_the_percent_and_the_way_out() {
         let state = verdict(&week(0.71), 30, false, WorkClass::Ordinary, at(MID)).unwrap();
         let text = message(&state, 30);
-        assert!(text.contains("71% of the week used") && text.contains("last 30%") && text.contains("goes to Claude"), "{text}");
+        assert!(text.contains("71% of the week used") && text.contains("last 30%") && text.contains("Start it on Claude") && !text.contains("goes to Claude"), "{text}");
     }
 
     #[test]

@@ -40,7 +40,7 @@ async fn an_ordinary_chat_is_refused_past_the_reserve_line_and_others_are_not() 
     chat(&server, "mine-declared", Some(("code", "user")));
     let login = |id: &str| session_login(server.clone(), id.to_owned(), "codex");
     let refused = login("code").await.unwrap_err();
-    assert!(refused.1.starts_with(REFUSED) && refused.1.contains("goes to Claude"), "{}", refused.1);
+    assert!(refused.1.starts_with(REFUSED) && refused.1.contains("Start it on Claude"), "{}", refused.1);
     assert_eq!(login("media").await.unwrap(), Some(("c0".into(), "/homes/c0".into())), "reserved work may spend the reserve");
     assert_eq!(login("mine").await.unwrap(), Some(("c0".into(), "/homes/c0".into())), "a chat the user opened is never blocked");
     assert_eq!(login("mine-declared").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
@@ -58,8 +58,10 @@ async fn below_the_line_an_ordinary_chat_runs_as_before() {
     assert!(refused.1.starts_with("Codex reserve reached: 70%"), "{}", refused.1);
 }
 
+/// The live-turn check does not judge the reserve (it cannot move a chat): that is left to `session_login`, which
+/// runs at every turn, so an ordinary chat over the line moves to an account below it, or is refused when none is.
 #[tokio::test]
-async fn a_live_turn_is_refused_for_an_ordinary_chat_only() {
+async fn a_live_turn_leaves_the_reserve_to_the_login_which_can_move_the_chat() {
     let dir = tempfile::tempdir().unwrap();
     let server = server_at(dir.path(), MID_WEEK, 0.75);
     for id in ["code", "media", "mine"] {
@@ -68,10 +70,30 @@ async fn a_live_turn_is_refused_for_an_ordinary_chat_only() {
         bind(&db, id, "codex", "c0").unwrap();
     }
     let check = |id: &str| codex_turn_guard(server.clone(), id.to_owned());
-    assert!(check("code").await.unwrap().unwrap().starts_with(REFUSED));
-    assert_eq!(check("media").await.unwrap(), None);
-    assert_eq!(check("mine").await.unwrap(), None);
-    assert_eq!(check("unbound").await.unwrap(), None);
+    for id in ["code", "media", "mine", "unbound"] {
+        assert_eq!(check(id).await.unwrap(), None, "{id}: the turn check says nothing about the reserve");
+    }
+    // The login that follows it holds the ordinary chat back, with no other account to go to.
+    let refused = session_login(server.clone(), "code".into(), "codex").await.unwrap_err();
+    assert!(refused.1.starts_with(REFUSED), "{}", refused.1);
+    assert!(session_login(server.clone(), "media".into(), "codex").await.unwrap().is_some());
+}
+
+/// Two Codex accounts, A over its line and B under it: an ordinary chat bound to A moves to B at its next turn, and
+/// a chat a person opened stays where it is.
+#[tokio::test]
+async fn an_ordinary_chat_over_the_line_moves_to_an_account_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), MID_WEEK, 0.75);
+    seed_codex_guarded(&server, "c1", std::path::Path::new("/homes/c1"), false);
+    server.account_codex.set_quota("c1", weekly(0.20));
+    for (id, kind) in [("code", Some(("code", "ai"))), ("mine", None)] {
+        chat(&server, id, kind);
+        let db = server._db_anchor.lock().unwrap();
+        bind(&db, id, "codex", "c0").unwrap();
+    }
+    assert_eq!(session_login(server.clone(), "code".into(), "codex").await.unwrap(), Some(("c1".into(), "/homes/c1".into())));
+    assert_eq!(session_login(server.clone(), "mine".into(), "codex").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
 }
 
 #[tokio::test]

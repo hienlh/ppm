@@ -398,14 +398,13 @@ pub(crate) async fn codex_login_for_listing(s: &Server) -> Result<CodexListingLo
 /// opted into pacing and is over its cap. The chat does not move to another account, as it would on a connect.
 pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Option<String>, api::Failure> {
     use rusqlite::OptionalExtension;
-    let (account, class) = api::db(s.clone(), move |db| {
+    let account = api::db(s.clone(), move |db| {
         let id: Option<String> = db
             .query_row("SELECT account FROM managed_session_accounts WHERE provider='codex' AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)", [&session], |r| r.get(0))
             .optional()?;
-        let class = chat_work_kind::class_of_session(db, &session);
         match id {
-            Some(id) => Ok((store::account(db, "codex", &id)?, class)),
-            None => Ok((None, class)),
+            Some(id) => store::account(db, "codex", &id),
+            None => Ok(None),
         }
     })
     .await?;
@@ -415,7 +414,9 @@ pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Optio
             let quota=codex_accounts::usage_of(&s,&account).await;
             // Let session_login create the incident and choose only an authorized fallback.
             if !codex_credit_hold::reading_current(&account,&quota,chrono::Utc::now().timestamp()) || codex_credit_hold::depletion(&quota).is_some() { None }
-            else { codex_accounts::guard_refusal(&s,&account,class).await }
+            // The reserve is not judged here: this check cannot move the chat, and `session_login`, which runs at
+            // every turn right after it, either moves an ordinary chat to an account below its line or refuses it.
+            else { codex_accounts::guard_refusal(&s,&account,codex_reserve::WorkClass::UserOwned).await }
         },
         None => None,
     })
