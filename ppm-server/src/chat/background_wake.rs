@@ -222,20 +222,32 @@ impl WakeRecord {
     }
 }
 
-static LOG: LazyLock<Mutex<VecDeque<WakeRecord>>> = LazyLock::new(Default::default);
+/// The last [`WAKE_LOG_SIZE`] wakes, oldest first.
+#[derive(Default)]
+pub(crate) struct WakeLog(VecDeque<WakeRecord>);
 
-/// Adds a wake to the log, keeping the last [`WAKE_LOG_SIZE`].
-pub(crate) fn record(rec: WakeRecord) {
-    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    log.push_back(rec);
-    while log.len() > WAKE_LOG_SIZE {
-        log.pop_front();
+impl WakeLog {
+    pub(crate) fn push(&mut self, rec: WakeRecord) {
+        self.0.push_back(rec);
+        while self.0.len() > WAKE_LOG_SIZE {
+            self.0.pop_front();
+        }
+    }
+    pub(crate) fn to_vec(&self) -> Vec<WakeRecord> {
+        self.0.iter().cloned().collect()
     }
 }
 
-/// The logged wakes, oldest first.
+static LOG: LazyLock<Mutex<WakeLog>> = LazyLock::new(Default::default);
+
+/// Adds a wake to the server's log.
+pub(crate) fn record(rec: WakeRecord) {
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).push(rec);
+}
+
+/// The server's logged wakes, oldest first.
 pub(crate) fn recent() -> Vec<WakeRecord> {
-    LOG.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).to_vec()
 }
 
 /// Whether one more background wake of `session` fits in its hourly cap.

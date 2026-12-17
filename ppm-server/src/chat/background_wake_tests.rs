@@ -119,10 +119,13 @@ fn background_wakes_are_capped_per_chat_per_hour() {
 
 #[test]
 fn the_log_keeps_the_last_hundred() {
+    // A log of its own: the server's is shared by tests running beside this one.
+    let mut log = WakeLog::default();
     for i in 0..(WAKE_LOG_SIZE + 7) {
-        record(WakeRecord { at: i as i64, session_id: "log-test".into(), kind: "stall", reason: String::new(), outcome: "delivered".into() });
+        log.push(WakeRecord { at: i as i64, session_id: "log-test".into(), kind: "stall", reason: String::new(), outcome: "delivered".into() });
     }
-    let log = recent();
-    assert!(log.len() <= WAKE_LOG_SIZE);
-    assert_eq!(log.last().unwrap().at, (WAKE_LOG_SIZE + 6) as i64);
+    let kept = log.to_vec();
+    assert_eq!(kept.len(), WAKE_LOG_SIZE);
+    assert_eq!(kept.first().unwrap().at, 7);
+    assert_eq!(kept.last().unwrap().at, (WAKE_LOG_SIZE + 6) as i64);
 }

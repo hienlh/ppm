@@ -18,6 +18,8 @@ pub(crate) mod wake_settings;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod own_wakes_tests;
+#[cfg(test)]
 pub(crate) mod target_tests;
 
 use crate::{
