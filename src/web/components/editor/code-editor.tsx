@@ -6,7 +6,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useTabStore } from "@/stores/tab-store";
 import { usePanelStore } from "@/stores/panel-store";
 import { emitOnboardingEvidence } from "@/lib/onboarding/onboarding-types";
-import { OnboardingRunDocumentPreview } from "@/components/onboarding/onboarding-run-document-preview";
+import { MarkdownPreview } from "./markdown-preview";
 import { useSettingsStore } from "@/stores/settings-store";
 import { basename } from "@/lib/utils";
 import { useMonacoTheme } from "@/lib/use-monaco-theme";
@@ -47,9 +47,6 @@ import { reserveLightbulbGutter } from "@/lib/monaco-lightbulb-gutter";
 import { useTabLiveContent } from "@/lib/assistant-ui/tab-live-content";
 import { applyEditorSelection, clearEditor, parseSelectionTarget, setEditorUnsaved, setFocusedEditor } from "@/lib/open-editors-registry";
 
-const MarkdownRenderer = lazy(() =>
-  import("@/components/shared/markdown-renderer").then((m) => ({ default: m.MarkdownRenderer }))
-);
 // Only mounted while the language-server setting is on, which is what keeps
 // the LSP client, the Monaco providers and the conversions out of the chunk
 // that opening a file pulls in. Static-importing anything from that module —
@@ -999,7 +996,7 @@ export const CodeEditor = memo(function CodeEditor({ metadata, tabId }: CodeEdit
           <CsvPreview content={content ?? ""} onContentChange={handleChange} wordWrap={wrapOn} />
         </Suspense>
       ) : isMarkdown && mdMode === "preview" ? (
-        <MarkdownPreview content={content ?? ""} projectName={projectName} filePath={filePath} tabId={tabId}
+        <MarkdownPreview content={content ?? ""} projectName={projectName} filePath={filePath} tabId={tabId} held={metadata?.fromCard === true}
           ready={!loading && !error && loadedFile === `${projectName}:${filePath}` && inlineContent == null && !isUntitled} />
       ) : (
         <div className={htmlPreviewVisible ? "hidden" : "flex-1 overflow-hidden min-h-0"}>
@@ -1187,14 +1184,4 @@ function SqlResultPanel({ result, error, loading, connName, onClose, onOpenInTab
 
 function LoadingSpinner() {
   return <div className="flex items-center justify-center h-full"><Loader2 className="size-5 animate-spin text-text-subtle" /></div>;
-}
-
-function MarkdownPreview({ content, ...context }: { content: string; projectName?: string; filePath?: string; tabId?: string; ready: boolean }) {
-  return (
-    <Suspense fallback={<div className="animate-pulse h-4 bg-muted rounded m-4" />}>
-      <OnboardingRunDocumentPreview {...context}>
-        <MarkdownRenderer content={content} className="flex-1 overflow-auto p-4" />
-      </OnboardingRunDocumentPreview>
-    </Suspense>
-  );
 }

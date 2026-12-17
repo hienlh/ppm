@@ -5,6 +5,8 @@
  * (`POST /api/card-files/<id>/open`, `ppm-server/src/card_files/open.rs`): the file itself while it
  * is still there and the editor may read it, else PPM's copy placed where the editor may read it.
  *
+ * The tab is marked `fromCard`: a Markdown preview in it loads nothing the attachment names (external
+ * pictures become links, no raw HTML). A tab for the same file the user opened another way is left as it is.
  * Opening the same file again focuses its tab, in the grid or in a floating window. A tab of
  * another project is shown only in that project's layout, so its workspace comes up first.
  *
@@ -59,7 +61,8 @@ export function openTarget({ filePath, projectName }: CardFileOpenTarget): strin
     title: basename(filePath),
     projectId: projectName,
     closable: true,
-    metadata: { filePath, ...(projectName ? { projectName } : {}) },
+    // `fromCard`: the text was written by a manager AI, so the editor previews it held (see markdown-preview.tsx).
+    metadata: { filePath, ...(projectName ? { projectName } : {}), fromCard: true },
   });
   return tabId ?? "";
 }
