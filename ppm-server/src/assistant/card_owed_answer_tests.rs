@@ -72,7 +72,7 @@ fn with_no_card_exactly_one_is_filed_and_a_second_delivery_files_none() {
     let first = settle_in(&db, &request, &[], Some(&text("The build failed on the second job; I re-ran it.")), "turn", &scrub, 100).unwrap();
     let filed = first.filed.expect("PPM files the answer");
     assert_eq!((filed["kind"].as_str(), filed["status"].as_str()), (Some("done"), Some("open")));
-    assert_eq!(filed["title"], "Answer: Build report");
+    assert_eq!(filed["title"], "The build failed on the second job; I re-ran it");
     assert_eq!(filed["body"], "The build failed on the second job; I re-ran it.");
     assert_eq!(filed["provenance"], "Filed by PPM for the manager");
     assert_eq!(filed["payload"]["filedByPpm"], true);
@@ -121,37 +121,56 @@ fn a_stopped_failed_or_silent_turn_files_a_short_failed_card_and_says_why() {
 }
 
 #[test]
-fn a_decision_stays_a_decision_with_the_original_choices() {
-    for why in [text("Yes: it is safe."), Why::Stopped { error: None }, Why::NoAnswer] {
-        let db2 = card_store::memory_db();
-        card(&db2, "old", "needs_decision", "Ship 1.5 today?", json!({"projectName":"ppm","options":[{"id":"a","label":"Yes","description":"Ships it"},{"id":"b","label":"No"}],"rev":7}));
-        let request = reply(&db2, "old", "r1", json!({"channel":"ppm"}));
-        let filed = settle_in(&db2, &request, &[], Some(&why), "turn", &scrub, 100).unwrap().filed.unwrap();
-        assert_eq!(filed["kind"], "needs_decision", "{why:?}");
-        assert_eq!(filed["payload"]["options"], json!([{"id":"a","label":"Yes","description":"Ships it"},{"id":"b","label":"No"}]));
-        assert_eq!(filed["payload"]["rev"], 1);
-        assert_eq!(filed["payload"]["answersCard"], "old");
-        assert_eq!(filed["okOffered"], true, "the choices can be pressed");
-        assert!(filed["body"].as_str().unwrap().contains("still yours"));
+fn a_reply_to_a_decision_is_answered_by_a_report_with_no_choices_draft_or_ok() {
+    let draft = json!({"to":"#devs","text":"Fixed, deploying now.","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"});
+    let decisions = [
+        json!({"projectName":"ppm","options":[{"id":"a","label":"Yes","description":"Ships it"},{"id":"b","label":"No"}],"rev":7}),
+        json!({"draft":draft,"does":"Posts in the thread.","irreversible":true,"files":[{"id":"x"}],"images":[1],"detected":true}),
+        json!({"does":"Deletes the old bucket now.","irreversible":true}),
+    ];
+    for (n, payload) in decisions.into_iter().enumerate() {
+        for kind in ["needs_decision", "urgent"] {
+            for (why, want) in [(text("Run it by hand. The job is idle."), "done"), (Why::Stopped { error: None }, "failed"), (Why::NoAnswer, "failed")] {
+                let db = card_store::memory_db();
+                card(&db, "old", kind, "Ship 1.5 today?", payload.clone());
+                let request = reply(&db, "old", "r1", json!({"channel":"ppm"}));
+                let filed = settle_in(&db, &request, &[], Some(&why), "turn", &scrub, 100).unwrap().filed.unwrap();
+                let at = format!("decision {n} {kind} {why:?}");
+                assert_eq!(filed["kind"], want, "{at}");
+                for key in ["options", "draft", "does", "irreversible", "multiple", "min", "max", "answersCard", "rev"] {
+                    assert!(filed["payload"][key].is_null(), "{at}: {key} is never carried over");
+                }
+                assert_ne!(filed["okOffered"], true, "{at}: nothing on it can be pressed");
+                assert!(!filed["body"].as_str().unwrap().contains("still yours") && !filed["body"].as_str().unwrap().contains("did not decide"), "{at}");
+                assert_eq!(filed["payload"]["replyTo"]["cardId"], "old", "{at}: still linked to the card it answers");
+            }
+        }
     }
 }
 
 #[test]
-fn a_draft_decision_carries_its_draft_what_ok_does_and_irreversible() {
-    let db = card_store::memory_db();
-    let draft = json!({"to":"#devs","text":"Fixed, deploying now.","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"});
-    card(&db, "old", "urgent", "Reply in the thread?", json!({"draft":draft,"does":"Posts in the thread.","irreversible":true,"files":[{"id":"x"}],"images":[1],"detected":true}));
-    let request = reply(&db, "old", "r1", json!({"channel":"telegram","chatId":"5"}));
-    let filed = settle_in(&db, &request, &[], Some(&text("It posts to the thread only.")), "turn", &scrub, 100).unwrap().filed.unwrap();
-    assert_eq!(filed["kind"], "needs_decision", "an urgent decision comes back as one decision, not a second alarm");
-    for key in ["draft", "does", "irreversible"] {
-        assert_eq!(filed["payload"][key], json!({"draft":draft,"does":"Posts in the thread.","irreversible":true})[key], "{key}");
+fn an_answer_is_titled_by_its_first_sentence_and_a_prefix_is_never_stacked() {
+    let title_of = |original: &str, why: Why| {
+        let db = card_store::memory_db();
+        card(&db, "old", "done", original, json!({}));
+        let request = reply(&db, "old", "r1", json!({"channel":"ppm"}));
+        settle_in(&db, &request, &[], Some(&why), "turn", &scrub, 100).unwrap().filed.unwrap()["title"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(title_of("Merge?", text("Chạy ngay bằng tay. Job đang rảnh, không có gì chặn.")), "Chạy ngay bằng tay");
+    assert_eq!(title_of("Merge?", text("## **Done**: the job ran.\nMore detail below.")), "Done: the job ran");
+    assert_eq!(title_of("Merge?", text(&"x".repeat(300))).chars().count(), ANSWER_TITLE_MAX + 1, "cut, with an ellipsis");
+    // No usable words: the old title, with the prefix once.
+    assert_eq!(title_of("Merge?", text("...")), "Answer: Merge?");
+    // Three rounds on the cards PPM filed: the prefix never stacks.
+    let mut title = "693 CI coverage: run it now?".to_owned();
+    for _ in 0..3 {
+        title = title_of(&title, Why::NoAnswer);
+        assert_eq!(title, "No answer: 693 CI coverage: run it now?");
     }
-    for key in ["files", "images", "detected"] {
-        assert!(filed["payload"][key].is_null(), "{key} is not carried over");
-    }
-    assert_eq!(filed["payload"]["replyTo"]["channel"], "telegram");
-    assert_eq!(filed["payload"]["replyTo"]["chatId"], "5");
+    assert_eq!(title_of("Answer: Answer: No answer: Blocked: Merge?", Why::Blocked { text: "x".into() }), "Blocked: Merge?");
+    assert_eq!(title_of("answer:No answer:", Why::NoAnswer), "No answer: a card");
+    assert_eq!(strip_filed_prefixes("  Answer:  Answer: x"), "x");
+    assert_eq!(strip_filed_prefixes("Answers are in"), "Answers are in");
 }
 
 #[test]
@@ -159,7 +178,7 @@ fn a_report_reply_with_a_body_files_one_card_per_change_and_a_linked_card_or_pro
     let db = card_store::memory_db();
     card(&db, "old", "done", "Build report", json!({}));
     reply(&db, "old", "r1", json!({"channel":"ppm"}));
-    // As eport_reply calls it: a call that names no card keeps the card an earlier one linked.
+    // As `report_reply` calls it: a call that names no card keeps the card an earlier one linked.
     let run = |outcome: &str, body: &str, result_card: Option<&str>| {
         let kept = requests::get(&db, "old", "r1").unwrap().unwrap()["resultCard"].as_str().map(str::to_owned);
         requests::answer(&db, "old", "r1", body, outcome, result_card.or(kept.as_deref()), 20).unwrap();
@@ -174,7 +193,7 @@ fn a_report_reply_with_a_body_files_one_card_per_change_and_a_linked_card_or_pro
     };
     assert!(run("progress", "On it", None).filed.is_none(), "progress files nothing");
     let first = run("result", "Re-ran it: green.", None).filed.expect("a result with no card is filed");
-    assert_eq!(first["title"], "Answer: Build report");
+    assert_eq!(first["title"], "Re-ran it: green");
     // The same call again is the same revision: no second card.
     let request = requests::get(&db, "old", "r1").unwrap().unwrap();
     let event = format!("revision:{}", request["revision"].as_i64().unwrap());
@@ -280,7 +299,9 @@ fn the_title_is_cut_and_the_manager_text_is_scrubbed() {
     let request = json!({"id":"r1","cardId":"old","createdAt":10,"origin":{"channel":"ppm"}});
     let secret = |t: &str| t.replace("hunter2", "[redacted]");
     let owed = build(&original, &request, &Why::Text { text: "the password is hunter2".into(), cut: true }, "turn", &secret);
-    assert!(owed.title.chars().count() <= TITLE_MAX + "Answer: ".len() + 1);
+    assert_eq!(owed.title, "the password is [redacted]", "the title is the manager's first sentence, scrubbed");
+    let silent = build(&original, &request, &Why::NoAnswer, "turn", &secret);
+    assert!(silent.title.chars().count() <= TITLE_MAX + "No answer: ".len() + 1);
     assert_eq!(owed.body, "the password is [redacted]\n\nThe rest is in the manager chat.");
     assert_eq!(owed.payload["projectName"], "ppm");
 }
@@ -328,7 +349,7 @@ async fn a_claude_and_a_codex_manager_get_the_same_card() {
         filed.push(cards.into_iter().next().unwrap());
     }
     assert_eq!(filed[0], filed[1]);
-    assert_eq!(filed[0].1, "Answer: Build report");
+    assert_eq!(filed[0].1, "Re-ran it: green");
 }
 
 #[test]

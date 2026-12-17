@@ -248,8 +248,6 @@ export interface AssistantCardPayload {
   replyTo?: CardReplyTo;
   /** PPM filed this card itself, because the manager's turn ended without one for the reply. */
   filedByPpm?: boolean;
-  /** A decision PPM filed for a reply: the card the choices were first asked on. */
-  answersCard?: string;
   /** Report cards: the manager's draft. */
   draft?: CardDraft;
   /**

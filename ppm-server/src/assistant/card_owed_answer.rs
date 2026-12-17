@@ -7,9 +7,9 @@
 //!   `result_card`) is tagged with `replyTo` and PPM files nothing. The first link is kept.
 //! - **Filed once**: the owed card is keyed by the reply and the event (`answersEvent`), read back from the cards
 //!   themselves, so a second delivery, a replayed turn end or a restart cannot file a second one.
-//! - **A decision stays a decision**: a typed reply does not choose, so when the card was a decision the filed card is a
-//!   `needs_decision` carrying the original's choices (or draft and what OK does). A press on it is routed to the manager
-//!   exactly as a press on the original would be, naming the original card (`answersCard`).
+//! - **Always a report**: a typed reply is the user's answer, so the original card is closed for good and the filed card
+//!   never carries its choices, draft or OK over: it is a `done` report (`failed` when the turn was stopped, wrote nothing
+//!   or never came back), read and dismissed, never decided. Choices appear only on a card the manager itself files.
 //! - **Never another reply's answer**: the card carries `filedByPpm`, which the follow-up tracker does not count as an
 //!   answer to whatever reply it is following at that moment.
 use super::{card_followup_tracker::NewCard, card_reply_requests as requests, card_store};
@@ -51,15 +51,31 @@ pub struct Settled {
 const TITLE_MAX: usize = 200;
 /// The words the filed card carries to say who filed it; the web and Telegram show them under the title.
 pub const FILED_BY_PPM: &str = "Filed by PPM for the manager";
-/// Payload keys of the original decision a filed card keeps, so the user can still decide on it.
-const DECISION_KEYS: [&str; 4] = ["options", "draft", "does", "irreversible"];
+/// The longest title a filed card takes from the manager's own words.
+const ANSWER_TITLE_MAX: usize = 120;
 
 fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
-fn is_decision(card: &Value) -> bool {
-    matches!(card["kind"].as_str(), Some("needs_decision" | "urgent"))
+/// `title` without any run of leading "Answer: ", "No answer: " or "Blocked: " (this module's own prefixes), so a card
+/// filed for an answer card, and again for that one, never reads "Answer: Answer: …".
+pub fn strip_filed_prefixes(title: &str) -> &str {
+    let mut rest = title.trim();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(prefix) = ["answer:", "no answer:", "blocked:"].into_iter().find(|p| lower.starts_with(p)) else { return rest };
+        rest = rest[prefix.len()..].trim_start();
+    }
+}
+
+/// The first sentence of the manager's answer as a card title: Markdown marks and a leading list dash dropped, cut at the
+/// first full stop, `!`, `?` or line break, and to `ANSWER_TITLE_MAX` characters. Empty when there is nothing to say.
+fn first_sentence(text: &str) -> String {
+    let line = text.lines().map(|l| l.trim().trim_start_matches(['#', '>', '*', '-', '•', ' ', '`']).trim()).find(|l| !l.is_empty()).unwrap_or("");
+    let line = line.replace(['*', '`', '_'], "");
+    let end = line.char_indices().find(|(i, c)| matches!(c, '.' | '!' | '?') && line[i + c.len_utf8()..].starts_with(char::is_whitespace)).map(|(i, c)| i + c.len_utf8()).unwrap_or(line.len());
+    short(line[..end].trim_end_matches(['.', ':', ' ']), ANSWER_TITLE_MAX)
 }
 
 fn short(text: &str, max: usize) -> String {
@@ -73,16 +89,20 @@ fn short(text: &str, max: usize) -> String {
 
 /// The card to file for `why`, answering `request` on `original`. Pure: the caller stores it.
 pub fn build(original: &Value, request: &Value, why: &Why, event: &str, scrub: &dyn Fn(&str) -> String) -> OwedCard {
-    let decision = is_decision(original);
     let answered = matches!(why, Why::Text { text, .. } if !text.trim().is_empty());
-    let prefix = match why {
-        Why::Text { text, .. } if !text.trim().is_empty() => "Answer: ",
-        Why::Blocked { .. } => "Blocked: ",
-        _ => "No answer: ",
-    };
     let original_title = scrub(original["title"].as_str().unwrap_or("a card"));
-    let title: String = format!("{prefix}{}", short(&original_title, TITLE_MAX));
-    let mut body = match why {
+    let subject = strip_filed_prefixes(&original_title);
+    let subject = if subject.is_empty() { "a card" } else { subject };
+    // An answer is titled by its own first sentence (the old card's title is one tap away under "Previous card"); a card
+    // that says nothing was answered names what it was about, with this module's prefix once, whatever the title held.
+    let title: String = match why {
+        Why::Text { text, .. } if answered && !first_sentence(&scrub(text.trim())).is_empty() => first_sentence(&scrub(text.trim())),
+        // Words with no sentence in them ("...") still answered; only blank text is "no answer".
+        Why::Text { .. } if answered => format!("Answer: {}", short(subject, TITLE_MAX)),
+        Why::Blocked { .. } => format!("Blocked: {}", short(subject, TITLE_MAX)),
+        _ => format!("No answer: {}", short(subject, TITLE_MAX)),
+    };
+    let body = match why {
         Why::Text { text, cut } if answered => {
             let mut body = scrub(text.trim());
             if *cut {
@@ -101,16 +121,8 @@ pub fn build(original: &Value, request: &Value, why: &Why, event: &str, scrub: &
         }
         Why::Expired => "The manager did not answer your reply within 12 hours. Open the manager chat to see where it stands.".to_owned(),
     };
-    if decision {
-        body.push_str("\n\nYour reply did not decide this: the choices of the original card are still yours.");
-    }
-    let kind = if decision {
-        "needs_decision"
-    } else if answered {
-        "done"
-    } else {
-        "failed"
-    };
+    // Always a report: read and dismissed. The original's choices, draft and OK never come along, even for a decision.
+    let kind = if answered { "done" } else { "failed" };
     let mut payload = Map::new();
     if let Some(project) = original["projectName"].as_str().filter(|p| !p.is_empty()) {
         payload.insert("projectName".into(), json!(project));
@@ -118,15 +130,6 @@ pub fn build(original: &Value, request: &Value, why: &Why, event: &str, scrub: &
     payload.insert("filedByPpm".into(), json!(true));
     payload.insert("answersEvent".into(), json!(event));
     payload.insert("replyTo".into(), reply_to_of(original, request));
-    if decision {
-        for key in DECISION_KEYS {
-            if !original["payload"][key].is_null() {
-                payload.insert(key.into(), original["payload"][key].clone());
-            }
-        }
-        payload.insert("rev".into(), json!(1));
-        payload.insert("answersCard".into(), original["id"].clone());
-    }
     OwedCard { kind, title, body, payload: Value::Object(payload) }
 }
 

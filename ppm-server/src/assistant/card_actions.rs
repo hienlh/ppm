@@ -9,8 +9,8 @@
 //!   that option up on the stored card and forwards its id and label.
 //! - **A reply** goes word for word to the card's manager chat. A card that no longer waits, or is older than a day,
 //!   asks first. The reply answers the card whatever its kind, so it leaves "Waiting on you"; the manager answers in a new
-//!   card linked to it, which PPM files when the manager does not (`card_owed_answer.rs`). Asking a question never chooses
-//!   an option or approves a draft: the card that comes back carries the same choices.
+//!   card linked to it, which PPM files when the manager does not (`card_owed_answer.rs`). The typed reply is the answer:
+//!   the card is closed for good, and what comes back is a report, never the old choices again.
 //!   Replies on provider approval/question cards still supersede the provider request.
 //!
 //! The card store, the clock and the forward are injected, so a test replays the pinned TS scenarios against fakes.
@@ -563,16 +563,6 @@ async fn answer_by_press<C: Cards, E: Env, F: Forward>(
         return Err(fail(400, "This card has no manager chat"));
     }
     let id = card["id"].as_str().unwrap_or("");
-    // A press on the card PPM filed for a reply is the same decision as on the card the reply was typed on: the manager is
-    // told which card that was, since it asked the question there.
-    let named;
-    let text = match card["payload"]["answersCard"].as_str() {
-        Some(original) => {
-            named = format!("{text}\n\n(This is my press on PPM's answer card to my earlier reply; the decision was first asked on card {original}.)");
-            named.as_str()
-        }
-        None => text,
-    };
     let mut stored = Map::new();
     stored.insert("by".into(), json!("user"));
     stored.insert("channel".into(), json!(how.actor.channel));
@@ -789,9 +779,9 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
         return Err(confirm(card));
     }
     // A reply takes its card out of "Waiting on you", whatever the kind: the manager answers in a new card linked to this one
-    // (PPM files it when the manager does not). A reply to a decision does not choose it: the card that comes back carries
-    // the same choices (`card_owed_answer`). Provider approval/question cards still supersede their outstanding provider
-    // request as before.
+    // (PPM files it when the manager does not, as a report: `card_owed_answer`). A reply to a decision is the user's answer
+    // to it: the card is closed and never comes back with its choices. Provider approval/question cards still supersede
+    // their outstanding provider request as before.
     let mut answered = false;
     if card["status"] == "open" && card["payload"]["answerInPpm"] != "review_in_ppm" {
         let note = format!("You replied {}", actor.where_());

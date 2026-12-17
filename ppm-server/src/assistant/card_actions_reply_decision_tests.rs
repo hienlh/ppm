@@ -113,6 +113,22 @@ fn filed_for_reply(rig: &Rig, text: &str) -> String {
     let settled = settle_in(&db, &request, &[], Some(&why), "turn", &|t: &str| t.to_owned(), 1001).unwrap();
     settled.filed.expect("PPM files the owed card")["id"].as_str().unwrap().to_owned()
 }
+/// A decision card the manager itself files in answer to the reply (`report_to_assistant` with choices): PPM links it to the
+/// reply and files nothing of its own.
+fn manager_card_for_reply(rig: &Rig) -> String {
+    let db = rig.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,status,payload_json,created_at,updated_at)
+        VALUES('m','needs_decision','/p','mgr-1','Which one now?','open',?1,100,100)",
+        [json!({"options":[{"id":"a","label":"First"},{"id":"b","label":"Second"}],"rev":1}).to_string()],
+    )
+    .unwrap();
+    let request = requests::get(&db, "c", "r").unwrap().unwrap();
+    let why = Why::Text { text: "Which one now?".into(), cut: false };
+    let settled = settle_in(&db, &request, &["m".to_owned()], Some(&why), "turn", &|t: &str| t.to_owned(), 1001).unwrap();
+    assert!(settled.filed.is_none() && settled.tagged.len() == 1, "the manager's card is the answer: nothing is filed");
+    "m".to_owned()
+}
 fn assert_closed(rig: &Rig) {
     let db = rig.db.lock().unwrap();
     assert_eq!(
@@ -131,7 +147,7 @@ fn assert_closed(rig: &Rig) {
 }
 
 #[tokio::test]
-async fn a_reply_answers_the_decision_and_the_card_filed_for_it_takes_the_press_on_both_surfaces() {
+async fn a_reply_answers_the_decision_for_good_and_the_card_filed_for_it_is_a_report_with_no_choices() {
     for channel in ["ppm", "telegram"] {
         for result in [false, true] {
             let rig = decision();
@@ -141,54 +157,50 @@ async fn a_reply_answers_the_decision_and_the_card_filed_for_it_takes_the_press_
             }
             let filed = filed_for_reply(&rig, "Pick First, it is cheaper.");
             let card = rig.get(&filed).await.unwrap();
-            assert_eq!((card["kind"].as_str(), card["status"].as_str()), (Some("needs_decision"), Some("open")));
-            assert_eq!(card["payload"]["answersCard"], "c");
+            assert_eq!((card["kind"].as_str(), card["status"].as_str()), (Some("done"), Some("open")), "a report, never a decision");
             assert_eq!(card["payload"]["replyTo"]["replyId"], "r");
-            let phone = format_manager_card(CardView { card: &card, ok_offered: true, file_link_base: None }, Detail::Full);
-            assert_eq!(phone.buttons.iter().filter(|b| matches!(b.op, Op::Choose)).count(), 2);
-            if channel == "telegram" {
-                assert!(phone_press_on(&rig, &filed, "choose").await.contains("First"));
-            } else {
-                choose_card_option(&filed, &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.unwrap();
+            for key in ["options", "draft", "does", "irreversible", "answersCard", "rev"] {
+                assert!(card["payload"][key].is_null(), "{key} is not carried over");
             }
-            assert_eq!(rig.get(&filed).await.unwrap()["answer"]["choice"]["id"], "a");
-            // Deciding ends what the reply was owed.
-            assert_closed(&rig);
-            let call = rig.forwards.lock().unwrap().calls.last().unwrap().clone();
-            let text = call["text"].as_str().unwrap();
-            assert!(text.starts_with("I choose: First"), "{text}");
-            assert!(text.contains("card c"), "the manager is told which card the decision was first asked on: {text}");
-            assert!(call["how"]["followUp"].is_null(), "a press is the user's decision, not a question: it owes no answer");
-            assert!(choose_card_option(&filed, &json!({"optionId":"b"}), Actor::default(), &rig, &rig, &rig).await.is_err());
-            assert_eq!(rig.get(&filed).await.unwrap()["status"], "answered");
+            let phone = format_manager_card(CardView { card: &card, ok_offered: true, file_link_base: None }, Detail::Full);
+            assert_eq!(phone.buttons.iter().filter(|b| matches!(b.op, Op::Choose | Op::Ok)).count(), 0, "nothing to press on it");
+            // Nothing can be chosen on either card: the reply was the answer.
+            assert!(choose_card_option(&filed, &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.is_err());
+            assert!(choose_card_option("c", &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.is_err());
             assert_eq!(rig.get("c").await.unwrap()["status"], "answered", "the card the reply was typed on stays answered");
-            requests::answer(&rig.db.lock().unwrap(), "c", "r", "Late result", "result", None, 1002).unwrap();
-            assert_closed(&rig);
+            assert_eq!(rig.forwards.lock().unwrap().calls.len(), 1, "only the reply itself went to the manager");
         }
     }
 }
 
 #[tokio::test]
-async fn a_draft_decision_comes_back_with_its_draft_and_what_ok_does() {
-    let rig = decision_with(json!({"draft":{"to":"#devs","text":"Fixed, deploying now.","sha256":SHA},"does":"Posts the reply in the thread.","irreversible":true,"rev":4}));
-    reply(&rig, "ppm").await;
-    let filed = filed_for_reply(&rig, "It posts to the thread, not to the channel.");
-    let card = rig.get(&filed).await.unwrap();
-    assert_eq!(card["payload"]["draft"]["sha256"], SHA);
-    assert_eq!(card["payload"]["does"], "Posts the reply in the thread.");
-    assert_eq!(card["payload"]["irreversible"], true);
-    assert_eq!(card["payload"]["rev"], 1, "a new card is at its first version");
-    assert_eq!(card["okOffered"], true);
-    // The OK is the original's: confirmed once because it cannot be undone, and it names the draft it was given for.
-    let first = ok_card(&filed, &json!({"draftSha256":SHA}), Actor::default(), &rig, &rig, &rig).await.err().unwrap();
-    assert_eq!(first.error, CONFIRM_IRREVERSIBLE);
-    ok_card(&filed, &json!({"draftSha256":SHA,"confirmed":true}), Actor::default(), &rig, &rig, &rig).await.unwrap();
-    let call = rig.forwards.lock().unwrap().calls.last().unwrap().clone();
-    assert_eq!((call["how"]["draftSha256"].as_str(), call["how"]["ok"].as_bool()), (Some(SHA), Some(true)));
-    assert!(call["text"].as_str().unwrap().starts_with("OK") && call["text"].as_str().unwrap().contains("card c"));
-    assert_closed(&rig);
+async fn a_decision_the_manager_files_itself_keeps_its_choices_and_a_press_on_it_decides() {
+    for channel in ["ppm", "telegram"] {
+        let rig = decision();
+        reply(&rig, channel).await;
+        let filed = manager_card_for_reply(&rig);
+        let card = rig.get(&filed).await.unwrap();
+        assert_eq!((card["kind"].as_str(), card["status"].as_str()), (Some("needs_decision"), Some("open")));
+        assert_eq!(card["payload"]["replyTo"]["replyId"], "r");
+        let phone = format_manager_card(CardView { card: &card, ok_offered: true, file_link_base: None }, Detail::Full);
+        assert_eq!(phone.buttons.iter().filter(|b| matches!(b.op, Op::Choose)).count(), 2);
+        if channel == "telegram" {
+            assert!(phone_press_on(&rig, &filed, "choose").await.contains("First"));
+        } else {
+            choose_card_option(&filed, &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.unwrap();
+        }
+        assert_eq!(rig.get(&filed).await.unwrap()["answer"]["choice"]["id"], "a");
+        // Deciding ends what the reply was owed.
+        assert_closed(&rig);
+        let call = rig.forwards.lock().unwrap().calls.last().unwrap().clone();
+        assert_eq!(call["text"], "I choose: First");
+        assert!(call["how"]["followUp"].is_null(), "a press is the user's decision, not a question: it owes no answer");
+        assert!(choose_card_option(&filed, &json!({"optionId":"b"}), Actor::default(), &rig, &rig, &rig).await.is_err());
+        assert_eq!(rig.get("c").await.unwrap()["status"], "answered", "the card the reply was typed on stays answered");
+        requests::answer(&rig.db.lock().unwrap(), "c", "r", "Late result", "result", None, 1002).unwrap();
+        assert_closed(&rig);
+    }
 }
-
 #[tokio::test]
 async fn a_reply_answers_every_kind_of_card_and_only_a_reply_owes_an_answer() {
     for kind in ["needs_decision", "urgent", "done", "failed"] {
@@ -236,38 +248,10 @@ async fn decision_reply_close_or_dismiss_ends_request_and_the_card_stays_answere
     }
 }
 
-#[tokio::test]
-async fn a_failed_choice_keeps_the_request_and_ok_remains_available_on_the_filed_card() {
-    let rig = decision();
-    reply(&rig, "ppm").await;
-    let filed = filed_for_reply(&rig, "Take the first.");
-    rig.forwards
-        .lock()
-        .unwrap()
-        .results
-        .push_back(json!({"ok":false,"error":"offline"}));
-    assert!(choose_card_option(&filed, &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.is_err());
-    assert_eq!(rig.get(&filed).await.unwrap()["status"], "open");
-    assert_eq!(requests::get(&rig.db.lock().unwrap(), "c", "r").unwrap().unwrap()["state"], "pending");
-    // The same card without its choices takes an OK.
-    rig.db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE assistant_cards SET payload_json='{\"replyTo\":{\"cardId\":\"c\",\"replyId\":\"r\"},\"answersCard\":\"c\"}' WHERE id=?1",
-            [&filed],
-        )
-        .unwrap();
-    assert!(ok_card(&filed, &json!({}), Actor::default(), &rig, &rig, &rig).await.is_ok());
-    assert_closed(&rig);
-    assert!(ok_card(&filed, &json!({}), Actor::default(), &rig, &rig, &rig).await.is_err());
-}
-
-#[tokio::test]
 async fn queued_choice_closes_reply_only_after_delivery() {
     let rig = decision();
     reply(&rig, "ppm").await;
-    let filed = filed_for_reply(&rig, "Take the first.");
+    let filed = manager_card_for_reply(&rig);
     rig.forwards.lock().unwrap().results.push_back(json!({"ok":true,"to":"manager","projectName":"p","sessionId":"mgr-1","delivered":"queued","clientMessageId":"queued-choice"}));
     choose_card_option(&filed, &json!({"optionId":"a"}), Actor::default(), &rig, &rig, &rig).await.unwrap();
     assert_eq!(rig.get(&filed).await.unwrap()["answer"]["delivery"], "pending");
@@ -284,7 +268,7 @@ async fn withdrawal_bulk_dismiss_and_restore_preserve_the_open_reply() {
     ] {
         let rig = decision();
         reply(&rig, "ppm").await;
-        let filed = filed_for_reply(&rig, "Take the first.");
+        let filed = manager_card_for_reply(&rig);
         let mut db = rig.db.lock().unwrap();
         assert!(crate::assistant::card_store::cas(&mut db, &filed, "open", "dismissed", Some(&answer), 1001).unwrap().ok);
         assert_eq!(requests::get(&db, "c", "r").unwrap().unwrap()["state"], "pending");
@@ -298,7 +282,7 @@ async fn withdrawn_reply_matrix_leaves_waiting_and_dismiss_clears_history_reques
     for outcome in ["pending", "progress", "result", "blocked", "closed"] {
         let rig = decision();
         reply(&rig, "ppm").await;
-        let filed = filed_for_reply(&rig, "Take the first.");
+        let filed = manager_card_for_reply(&rig);
         if outcome == "closed" {
             requests::close_all(&rig.db.lock().unwrap(), "c", 1001).unwrap();
         } else if outcome != "pending" {
