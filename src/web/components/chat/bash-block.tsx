@@ -4,6 +4,9 @@
  * rule, its output. Long output folds to its first lines with "N more lines" and "Open in editor".
  * It is the only look for shell calls; the compact-row setting covers the other tools.
  *
+ * The title beside the tool's name is the AI's `description`, as bright as body text and up to three lines
+ * (Claude Code's VS Code extension, ppm/188). Without one it is named from the command (`command-title.ts`).
+ *
  * "Run in background" shows while the command runs in a chat that can move it (a Claude chat: its live CLI
  * answers `background_tool` with `Query.backgroundTasks(toolUseId)`); the chat provides the action through
  * `ShellBackgroundContext`, and anywhere it does not (another provider, an agent's window) the link is absent.
@@ -15,6 +18,7 @@ import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
 import { TERMINAL_PREVIEW_LINES, moreLinesLabel, previewLines, tailLines } from "@/lib/tool-row";
 import { tokenizeShell, type ShellTokenKind } from "@/lib/shell-highlight";
+import { commandTitle } from "@/lib/command-title";
 import { openOutputInTab, type ToolRowStatus } from "./tool-row";
 
 /** Moves a running shell call to the background, by its tool_use id; null where nothing can. */
@@ -89,6 +93,8 @@ export function BashBlock({ toolName, command, description, background, output, 
   const preview = text.trim() ? previewLines(text, limit) : null;
   const live = streaming && !output && streaming.content.trim() ? tailLines(streaming.content, limit) : null;
   const prompt = toolName === "PowerShell" ? "PS>" : "$";
+  const said = description?.trim();
+  const title = useMemo(() => said || commandTitle(command), [said, command]);
 
   return (
     <div
@@ -104,10 +110,22 @@ export function BashBlock({ toolName, command, description, background, output, 
         aria-label={STATUS_LABEL[status]}
         className={cn("absolute left-[1px] top-[7px] size-2 rounded-full", DOT[status])}
       />
-      <div className="flex min-w-0 items-center gap-2 pb-1 pt-0.5">
-        <span className="shrink-0 text-[12px] text-text-2">{toolName}</span>
-        {description && <span className="min-w-0 truncate text-[11px] text-text-3">{description}</span>}
-        <span className="flex-1" />
+      <div className="flex min-w-0 items-baseline gap-2 pb-1 pt-0.5">
+        <span className="line-clamp-3 min-w-0 flex-1 text-pretty text-[12px] text-text-2 [overflow-wrap:anywhere]">
+          {toolName}
+          {title && (
+            <>
+              {" "}
+              <span
+                className="font-medium text-text"
+                data-bash-title={said ? "description" : "command"}
+                title={said ? undefined : "Named by PPM from the command: the AI gave no description"}
+              >
+                {title}
+              </span>
+            </>
+          )}
+        </span>
         {background && <span className="shrink-0 text-[10px] text-text-3">in background</span>}
         {canMove && (
           <button
