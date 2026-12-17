@@ -284,6 +284,7 @@ mod tests {
         Request {
             lib_dir: dir.join("lib"),
             model_dir: dir.join("model"),
+            model_files: None,
             text: "Dạ anh".into(),
             lang: "vi".into(),
             sid: 0,

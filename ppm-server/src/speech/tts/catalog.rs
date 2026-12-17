@@ -140,8 +140,9 @@ pub(crate) struct License {
     pub caveats: &'static [&'static str],
 }
 
-/// Which code reads a model: sherpa-onnx's Supertonic (Supertonic 3, and KorvaTTS later) or ppm-rs's own VieNeu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which code reads a model: sherpa-onnx's Supertonic (Supertonic 3 and KorvaTTS) or ppm-rs's own VieNeu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Engine {
     Supertonic,
     Vieneu,
@@ -162,10 +163,16 @@ pub(crate) struct ModelSpec {
     pub license: License,
     /// The parts it needs, shared parts included ([`component_dir`]).
     pub components: &'static [&'static str],
+    /// The seven files sherpa-onnx's Supertonic reads from the model's own component, in [`SUPERTONIC_FILES`] order
+    /// (KorvaTTS names its fp32 graphs as they are). The VieNeu engine reads none of them.
+    pub files: &'static [&'static str; 7],
     /// Free memory one reading needs.
     pub needs_mb: i64,
     /// How many times [`crate::speech::voice_reply::audio::synth_timeout`] a piece may take.
     pub timeout_factor: u32,
+    /// Flow-matching steps at Quality "High" ([`super::settings::steps`]; Fast is 5 for every model). Only the
+    /// Supertonic engine reads it; VieNeu has no such setting.
+    pub high_steps: i32,
     /// Reads only on a CPU with AVX-VNNI or AVX-512 VNNI ([`vnni_supported`]): VieNeu's int8 graphs, measured only
     /// there. Elsewhere it is neither installed nor read with ([`for_cpu`]).
     pub needs_vnni: bool,
@@ -192,8 +199,10 @@ pub(crate) const SUPERTONIC: ModelSpec = ModelSpec {
     sample_rate: 44_100,
     license: License { id: LICENSE_ID, name: LICENSE_NAME, url: LICENSE_URL, kind: LicenseKind::OpenRail, restrictions: &RESTRICTIONS, notice: "", caveats: &[] },
     components: &[SHERPA_LIB, MODEL_ID],
+    files: &SUPERTONIC_FILES,
     needs_mb: 600,
     timeout_factor: 1,
+    high_steps: 8,
     needs_vnni: false,
     cpu_note: "Runs on any CPU; needs about 0.6 GB of free memory while reading.",
 };
@@ -252,8 +261,10 @@ pub(crate) const VIENEU_TURBO: ModelSpec = ModelSpec {
     sample_rate: 48_000,
     license: APACHE2,
     components: &[SHERPA_LIB, VIENEU_COMMON_ID, VIENEU_FP32_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID],
+    files: &SUPERTONIC_FILES,
     needs_mb: 1_700,
     timeout_factor: 3,
+    high_steps: 8,
     needs_vnni: false,
     cpu_note: "Runs on any 64-bit CPU; needs about 1.7 GB of free memory while reading.",
 };
@@ -266,6 +277,74 @@ pub(crate) const VIENEU_TURBO_INT8: ModelSpec = ModelSpec {
     needs_vnni: true,
     cpu_note: "Faster and lighter, but needs a CPU with AVX-VNNI or AVX-512 VNNI; about 1.1 GB of free memory while reading.",
     ..VIENEU_TURBO
+};
+
+/// KorvaTTS's ten voices (`voice_styles/`), in the order of their file names: [`KORVA_ONNX`] lists them so, and
+/// `voice.bin` stacks them in it, so a voice's sid is its place here. Names and genders as the model card gives them.
+pub(crate) const KORVA_VOICES: [Voice; 10] = [
+    Voice { sid: 0, name: "Bảo Kim", gender: "female" },
+    Voice { sid: 1, name: "Gia Bảo", gender: "male" },
+    Voice { sid: 2, name: "Hoàng Nam", gender: "male" },
+    Voice { sid: 3, name: "Hữu Đạt", gender: "male" },
+    Voice { sid: 4, name: "Khánh Vy", gender: "female" },
+    Voice { sid: 5, name: "Ngọc Huyền", gender: "female" },
+    Voice { sid: 6, name: "Phương Linh", gender: "female" },
+    Voice { sid: 7, name: "Quang Huy", gender: "male" },
+    Voice { sid: 8, name: "Quỳnh Như", gender: "female" },
+    Voice { sid: 9, name: "Thanh Phong", gender: "male" },
+];
+
+pub(crate) const KORVA_ID: &str = "korva-tts";
+
+/// KorvaTTS's seven files as sherpa-onnx's Supertonic reads them: its own fp32 graphs under their own names, and the
+/// two files the install converts ([`super::korva`]).
+pub(crate) const KORVA_FILES: [&str; 7] = [
+    "duration_predictor.onnx",
+    "text_encoder.onnx",
+    "vector_estimator.onnx",
+    "vocoder.onnx",
+    "tts.json",
+    "unicode_indexer.bin",
+    "voice.bin",
+];
+
+const KORVA_LICENSE: License = License {
+    id: "apache-2.0",
+    name: "Apache License 2.0",
+    url: "https://huggingface.co/dogenthq/KorvaTTS/blob/e5c8c218e93c1d8daa53bfe0e62b8fbc5a5e991d/README.md",
+    kind: LicenseKind::Apache2,
+    restrictions: &[],
+    // The repository's NOTICE is about its inference code, which PPM does not use; the weights carry none.
+    notice: "",
+    caveats: &KORVA_CAVEATS,
+};
+
+const KORVA_CAVEATS: [&str; 3] = [
+    "Reads Vietnamese and English only; an answer in another language is read by Supertonic 3 when it is installed.",
+    "Part of its training data, a subset of the PhoAudiobook corpus, states no license.",
+    "The model card asks that generated speech not be used to deceive, harass or impersonate anyone.",
+];
+
+pub(crate) const KORVA: ModelSpec = ModelSpec {
+    id: KORVA_ID,
+    engine: Engine::Supertonic,
+    name: "KorvaTTS",
+    langs: &["vi", "en"],
+    voices: &KORVA_VOICES,
+    // The voice of the model card's own example, "Khánh Vy".
+    default_voice: 4,
+    sample_rate: 44_100,
+    license: KORVA_LICENSE,
+    components: &[SHERPA_LIB, KORVA_ONNX_ID],
+    files: &KORVA_FILES,
+    needs_mb: 900,
+    // fp32 graphs, three times Supertonic 3's int8: more time on a slow CPU.
+    timeout_factor: 2,
+    // Chosen after listening to 5, 8 and 16 steps (ppm/177): ~1.7 times as long as 8, still 21% of the timeout for
+    // 4,000 characters on one core (plan §1.4).
+    high_steps: 16,
+    needs_vnni: false,
+    cpu_note: "Runs on any CPU; needs about 0.9 GB of free memory while reading.",
 };
 
 /// Whether this CPU runs VieNeu's int8 graphs ([`ModelSpec::needs_vnni`]): AVX-512 VNNI or AVX-VNNI on x86-64; never
@@ -288,7 +367,7 @@ pub(crate) fn for_cpu(model: &'static ModelSpec, vnni: bool) -> &'static ModelSp
 }
 
 /// Every model, Supertonic 3 first.
-pub(crate) const MODELS: &[&ModelSpec] = &[&SUPERTONIC, &VIENEU_TURBO, &VIENEU_TURBO_INT8];
+pub(crate) const MODELS: &[&ModelSpec] = &[&SUPERTONIC, &VIENEU_TURBO, &VIENEU_TURBO_INT8, &KORVA];
 
 pub(crate) fn model(id: &str) -> Option<&'static ModelSpec> {
     MODELS.iter().copied().find(|m| m.id == id)
@@ -313,6 +392,8 @@ pub(crate) fn component_complete(id: &str, dir: &Path) -> bool {
         SHERPA_LIB => library_installed(dir),
         MODEL_ID => supertonic_installed(dir),
         VIENEU_COMMON_ID | VIENEU_FP32_ID | VIENEU_INT8_ID | MOSS_CODEC_ID | SEA_G2P_DICT_ID => component_files(id).is_some_and(|f| files_complete(&f, dir)),
+        // The downloads, and the two files converted from them at their exact sizes.
+        KORVA_ONNX_ID => component_files(id).is_some_and(|f| files_complete(&f, dir)) && super::korva::converted(dir),
         // Components of the models the tests make up: complete once they hold `ok`.
         #[cfg(test)]
         other if other.starts_with("test-") => dir.join("ok").exists(),
@@ -333,6 +414,7 @@ pub(crate) struct FileAsset {
 const VIENEU_REPO: &str = "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/b5daee790bf7f94da74232259b4d8388dd2b80a7";
 const VIENEU_GITHUB: &str = "https://raw.githubusercontent.com/pnnbao97/VieNeu-TTS/e5013a1cadc2c754e292edc89bc7da0abfb42c96";
 const SEA_G2P_REPO: &str = "https://raw.githubusercontent.com/pnnbao97/sea-g2p/b98ca19a1365662d70b06bf4e85dd97256629f65";
+const KORVA_REPO: &str = "https://huggingface.co/dogenthq/KorvaTTS/resolve/e5c8c218e93c1d8daa53bfe0e62b8fbc5a5e991d";
 const MOSS_REPO: &str = "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae";
 
 /// `(base, path in the repository, sha256, bytes)`; the file keeps the path's last part as its name.
@@ -365,6 +447,33 @@ const VIENEU_INT8: &[Pinned] = &[
     (VIENEU_REPO, "onnx_int8/vieneu_v3_heads.npz", "fb22484baa424bbb775133a6e5f0d00d6299b2b256fbe3312a864b85b9aed01e", 52_219_622),
 ];
 
+/// KorvaTTS's graphs (fp32), configuration, character table and voice styles, in Supertonic 3's own formats; the install
+/// converts the table and the styles into what sherpa-onnx reads ([`super::korva`]). The voice styles are in the order of
+/// their names, which is their sids ([`KORVA_VOICES`]).
+const KORVA_ONNX: &[Pinned] = &[
+    (KORVA_REPO, "onnx/duration_predictor.onnx", "c59dd540d003e781f55efc3f39807ad9939164a34dbc74eb05f39ab41b4632d7", 3_573_391),
+    (KORVA_REPO, "onnx/text_encoder.onnx", "4522eea5c39f68c101f27fc14758cc65311a4abfc64500ddf32e6d582de5daab", 35_678_255),
+    (KORVA_REPO, "onnx/vector_estimator.onnx", "f7a5abb7feca5e657977781953cd30997869eb54363bdcc729e848b4c7ca2702", 256_700_640),
+    (KORVA_REPO, "onnx/vocoder.onnx", "7d305c4cc06e9cd2ac47834d90e9b97b69df316cbda75682dd0f4c17d289324f", 101_426_104),
+    (KORVA_REPO, "onnx/tts.json", "d9b6bd2844a45ecccfd521b2defeaf74d45ea23e8cc099b980c1e0198c7f2365", 8_493),
+    (KORVA_REPO, "onnx/unicode_indexer.json", "9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f", 277_676),
+    (KORVA_REPO, "voice_styles/bao_kim.json", "89cd8c7d9c834118b523d04ba8d556e7664fc9c3fc7fd5247194355d2561234b", 271_241),
+    (KORVA_REPO, "voice_styles/gia_bao.json", "c6e04d3219695fd0f76ad7602c572c0a10d2d4750237e46ec68b57befc3d1e74", 271_907),
+    (KORVA_REPO, "voice_styles/hoang_nam.json", "e18fbef2e3b85ca3a883c019031dcb135f3d52f75a75678d95d677b05e61c77a", 271_277),
+    (KORVA_REPO, "voice_styles/huu_dat.json", "508256f14e4bd71971ba2dcde1f0c828b12ad50b1852f43f6f758728a643c112", 271_469),
+    (KORVA_REPO, "voice_styles/khanh_vy.json", "8fae3454ffb773fc0cbcdbe75625c4f2779b9a657d485416835287a95b673e8e", 270_909),
+    (KORVA_REPO, "voice_styles/ngoc_huyen.json", "9acca9036984db64c5dc72d79e5ec685354bd6f9676827c9e5839c72e2c1adeb", 273_504),
+    (KORVA_REPO, "voice_styles/phuong_linh.json", "a79ea59ad370023e34f24da9e4feafb748262e0800d070f8d84f7776beef7dbb", 271_332),
+    (KORVA_REPO, "voice_styles/quang_huy.json", "f58c5ad23292b04f5d3dc4588babcd45d5e4e095e5f02fc10891764618c3f163", 271_867),
+    (KORVA_REPO, "voice_styles/quynh_nhu.json", "3f41b6c46dd0f480989fce0a1060143310ebbc0c19e56e1dc2ccbafbf8ff973e", 271_427),
+    (KORVA_REPO, "voice_styles/thanh_phong.json", "a41e410887d029480f36c154a11e0df951f621e0d6bc7efaffe923aecc105ec9", 270_538),
+];
+
+/// The voice style files of [`KORVA_ONNX`], in sid order.
+pub(crate) fn korva_voice_files() -> Vec<&'static str> {
+    KORVA_ONNX.iter().filter_map(|(_, path, ..)| path.strip_prefix("voice_styles/")).collect()
+}
+
 /// The MOSS codec's streaming decoder only: production never encodes or decodes whole.
 const MOSS_CODEC: &[Pinned] = &[
     (MOSS_REPO, "moss_audio_tokenizer_decode_step.onnx", "9527c86a29e1837edec1f74db57d5eeaadb3a715af3382703566460afed25855", 351_400),
@@ -381,9 +490,10 @@ pub(crate) const VIENEU_FP32_ID: &str = "vieneu-fp32";
 pub(crate) const VIENEU_INT8_ID: &str = "vieneu-int8";
 pub(crate) const MOSS_CODEC_ID: &str = "moss-codec";
 pub(crate) const SEA_G2P_DICT_ID: &str = "sea-g2p-dict";
+pub(crate) const KORVA_ONNX_ID: &str = "korva-onnx";
 
 /// Every component the catalog knows, whether or not a model uses it yet: what an install transaction may touch.
-pub(crate) const COMPONENT_IDS: &[&str] = &[SHERPA_LIB, MODEL_ID, VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID];
+pub(crate) const COMPONENT_IDS: &[&str] = &[SHERPA_LIB, MODEL_ID, VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID, KORVA_ONNX_ID];
 
 fn pinned_files(id: &str) -> Option<&'static [Pinned]> {
     match id {
@@ -392,6 +502,7 @@ fn pinned_files(id: &str) -> Option<&'static [Pinned]> {
         VIENEU_INT8_ID => Some(VIENEU_INT8),
         MOSS_CODEC_ID => Some(MOSS_CODEC),
         SEA_G2P_DICT_ID => Some(SEA_G2P_DICT),
+        KORVA_ONNX_ID => Some(KORVA_ONNX),
         _ => None,
     }
 }
@@ -485,7 +596,7 @@ mod tests {
     #[test]
     fn every_file_component_is_pinned_to_a_commit_with_a_hash_and_a_size() {
         let commit = |url: &str| url.split('/').any(|part| part.len() == 40 && part.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        for id in [VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID] {
+        for id in [VIENEU_COMMON_ID, VIENEU_FP32_ID, VIENEU_INT8_ID, MOSS_CODEC_ID, SEA_G2P_DICT_ID, KORVA_ONNX_ID] {
             let files = component_files(id).unwrap();
             assert!(!files.is_empty(), "{id}");
             let mut names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
@@ -591,6 +702,28 @@ mod tests {
         assert_eq!(VIENEU_NOTICE.len() as u64, pinned.3);
         let sha: String = sha2::Sha256::digest(VIENEU_NOTICE.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(sha, pinned.2);
+    }
+
+    #[test]
+    fn korva_reads_its_own_files_its_voices_are_its_styles_in_name_order_and_supertonic_keeps_its_names() {
+        assert_eq!(model(KORVA_ID).unwrap().engine, Engine::Supertonic);
+        assert_eq!(KORVA.files, &KORVA_FILES);
+        assert!(MODELS.iter().filter(|m| m.id != KORVA_ID).all(|m| m.files == &SUPERTONIC_FILES), "only KorvaTTS names its files otherwise");
+        let styles = korva_voice_files();
+        let mut sorted = styles.clone();
+        sorted.sort();
+        assert_eq!(styles, sorted, "voice.bin stacks the styles in name order");
+        assert_eq!(styles.len(), KORVA_VOICES.len());
+        assert!(KORVA_VOICES.iter().enumerate().all(|(i, v)| v.sid as usize == i));
+        assert_eq!((styles[4], KORVA_VOICES[KORVA.default_voice as usize].name), ("khanh_vy.json", "Khánh Vy"));
+        assert_eq!(KORVA_VOICES.iter().filter(|v| v.gender == "female").count(), 5);
+        assert!(KORVA.speaks("vi") && KORVA.speaks("en") && !KORVA.speaks("ja"));
+        assert_eq!(component_dir(Path::new("/h"), KORVA_ONNX_ID), Path::new("/h/tts/components/korva-onnx"));
+        // What sherpa-onnx reads is what the component holds once converted.
+        let names: Vec<String> = component_files(KORVA_ONNX_ID).unwrap().into_iter().map(|f| f.name).collect();
+        for f in &KORVA_FILES[..5] {
+            assert!(names.iter().any(|n| n == f), "{f}");
+        }
     }
 
     #[test]

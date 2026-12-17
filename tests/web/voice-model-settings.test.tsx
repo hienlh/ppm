@@ -27,10 +27,11 @@ const APACHE = {
   notice: "VieNeu-TTS\nCopyright 2025-2026 Pham Nguyen Ngoc Bao\n", caveats: ["Reads Vietnamese and English only.", "Acronyms may be mispronounced."], restrictions: [],
 };
 const model = (id: string, name: string, over: Record<string, unknown> = {}) => ({
-  id, name, langs: ["vi", "en"], voices: VIENEU_VOICES, defaultVoice: 4, sampleRate: 48000, license: APACHE,
+  id, name, engine: "vieneu", langs: ["vi", "en"], voices: VIENEU_VOICES, defaultVoice: 4, sampleRate: 48000, license: APACHE,
   installed: false, downloadBytes: 612_000_000, cpuNote: `${name} note`, int8Supported: true, ...over,
 });
 const SUPERTONIC = model("supertonic-3", "Supertonic 3", {
+  engine: "supertonic",
   langs: Array.from({ length: 31 }, (_, i) => `l${i}`), voices: SUPERTONIC_VOICES, defaultVoice: 0, sampleRate: 44100,
   license: { id: "openrail", name: "BigScience OpenRAIL-M", url: "https://example.invalid/openrail", kind: "openRail", notice: "", caveats: [], restrictions: ["harm people"] },
 });
@@ -295,6 +296,28 @@ describe("Reads with", () => {
       expect(select(view.container, "Quality")).not.toBeNull();
       expect(select(view.container, "Model").disabled).toBe(true);
       expect(view.container.textContent).not.toContain("reads at its own pace");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("KorvaTTS, read by the Supertonic engine, has Quality and speed; VieNeu's speed note names it", async () => {
+    const korva = model("korva-tts", "KorvaTTS", { engine: "supertonic", installed: true, voices: SUPERTONIC_VOICES, defaultVoice: 4, sampleRate: 44100 });
+    const srv = server(status({
+      settings: { when: "voice", engine: "host", model: "korva-tts", sid: 4, speed: 1, quality: "high" },
+      models: [{ ...SUPERTONIC, installed: true }, model("vieneu-v3-turbo", "VieNeu-TTS v3 Turbo", { installed: true }), korva],
+      reads: { model: "korva-tts", sid: 4 },
+    }));
+    const view = await mount(<VoiceReplySettings />);
+    try {
+      await settle();
+      expect(select(view.container, "Model").value).toBe("korva-tts");
+      expect(select(view.container, "Quality")).not.toBeNull();
+      expect(view.container.textContent).not.toContain("reads at its own pace");
+      await choose(select(view.container, "Model"), "vieneu-v3-turbo");
+      expect(srv.writes.at(-1)).toEqual({ path: "/api/speech/voice-reply-settings", body: { model: "vieneu-v3-turbo", sid: 4 } });
+      expect(select(view.container, "Quality")).toBeNull();
+      expect(view.container.textContent).toContain("VieNeu-TTS v3 Turbo reads at its own pace: speed applies to Supertonic 3, KorvaTTS and the browser voice.");
     } finally {
       await view.unmount();
     }

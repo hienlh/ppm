@@ -287,6 +287,7 @@ mod tests {
         let req = Request {
             lib_dir: dir.path().into(),
             model_dir: dir.path().into(),
+            model_files: None,
             text: "Dạ anh.".into(),
             lang: "vi".into(),
             sid: 4,

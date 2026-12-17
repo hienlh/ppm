@@ -146,6 +146,10 @@ export function VoiceReplySettings() {
   // The model the voice and quality rows are about: the chosen one where it can read, else the one reading.
   const shown = usable.find((m) => m.id === chosenId) ?? reads;
   const installedCount = models.filter((m) => m.installed).length;
+  // Speed and quality apply to the models the Supertonic engine reads; VieNeu reads at its own pace.
+  const tunable = shown?.engine === "supertonic";
+  const paced = [...models.filter((m) => m.engine === "supertonic").map((m) => m.name), "the browser voice"];
+  const pacedList = `${paced.slice(0, -1).join(", ")} and ${paced[paced.length - 1]}`;
   const pick = (id: string) => {
     const next = usable.find((m) => m.id === id);
     if (!next || next.id === shown?.id) return;
@@ -215,7 +219,7 @@ export function VoiceReplySettings() {
         {!hostReads && browser && <BrowserVoiceRows speed={s.speed} />}
         <Row
           label="Speed"
-          note={hostReads && shown && shown.id !== SUPERTONIC ? `${shown.name} reads at its own pace: speed applies to Supertonic 3 and the browser voice.` : undefined}
+          note={hostReads && shown && !tunable ? `${shown.name} reads at its own pace: speed applies to ${pacedList}.` : undefined}
         >
           <Select
             value={String(s.speed)}
@@ -275,7 +279,7 @@ export function VoiceReplySettings() {
                 </Button>
               </div>
             </Row>
-            {shown.id === SUPERTONIC && (
+            {tunable && (
               <Row label="Quality" note="Fast is ready in about half the time, but its speech is noticeably rougher and some words come out wrong.">
                 <Select
                   value={s.quality}

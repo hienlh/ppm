@@ -6,6 +6,7 @@ pub(crate) mod catalog;
 pub(crate) mod choice;
 pub(crate) mod ffi;
 pub(crate) mod install;
+pub(crate) mod korva;
 pub(crate) mod layout;
 pub(crate) mod lease;
 pub(crate) mod pauses;
@@ -181,7 +182,7 @@ async fn post_preview(State(s): State<Server>, body: Bytes) -> Response {
     let req = synth::Request::for_model(
         reads.model,
         &|id| catalog::component_dir(&s.home, id),
-        synth::Reading { text: preview_text(lang).unwrap(), lang, sid: reads.sid as u32, speed: chosen["speed"].as_f64().unwrap_or(1.0) as f32, steps: settings::steps(&chosen), out_path: out.clone(), stream: false },
+        synth::Reading { text: preview_text(lang).unwrap(), lang, sid: reads.sid as u32, speed: chosen["speed"].as_f64().unwrap_or(1.0) as f32, steps: settings::steps(&chosen, reads.model), out_path: out.clone(), stream: false },
     );
     let timeout = Some(runner::SYNTH_TIMEOUT * reads.model.timeout_factor);
     let memory = Some(runner::MemoryGate::of(reads.model, None));
