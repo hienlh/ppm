@@ -5,6 +5,7 @@ import type { TaskReference } from "./chat-task-ref";
 import type { FromSessionReference } from "./chat-from-session";
 import type { AssistantProvenance } from "./assistant-provenance";
 import type { UserWordsReference } from "./user-words-block";
+import type { CardContextReference } from "./chat-card-context";
 import { decodeScheduleRunInCommandArgs, type ScheduleRunReference } from "./chat-schedule-run";
 /**
  * Parsing for stored user-message content.
@@ -157,6 +158,8 @@ export interface ParsedUserMessage {
   provenance: AssistantProvenance | null;
   /** Set when PPM forwarded the user's own words from one of the Assistant's cards. */
   userWords: UserWordsReference | null;
+  /** The card those words answer, paired with `userWords` by `cardId`. */
+  cardContext: CardContextReference | null;
   /** Set when a session schedule sent it, PPM rather than the user typing it then. */
   scheduleRun: ScheduleRunReference | null;
   files: string[];
@@ -206,7 +209,7 @@ export function parseUserMessage(content: string): ParsedUserMessage {
   }
   const { agent, cleanText: body } = parseAgentTag(cleanText);
   const text = command?.args ? (body ? `${command.args}\n\n${body}` : command.args) : body;
-  return { files: parsed.files, text, body, tags, command, terminalBlocks: blocks, idePath, agent, replyTo: decoded.replyTo, turnRefs: decoded.turnRefs, taskRefs: decoded.taskRefs, fromSession: decoded.fromSession, provenance: decoded.provenance, userWords: decoded.userWords, scheduleRun };
+  return { files: parsed.files, text, body, tags, command, terminalBlocks: blocks, idePath, agent, replyTo: decoded.replyTo, turnRefs: decoded.turnRefs, taskRefs: decoded.taskRefs, fromSession: decoded.fromSession, provenance: decoded.provenance, userWords: decoded.userWords, cardContext: decoded.cardContext, scheduleRun };
 }
 
 /**

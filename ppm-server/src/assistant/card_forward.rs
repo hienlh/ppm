@@ -10,7 +10,7 @@
 use super::card_actions::{replies_to_manager, Forward, Forwarded, How};
 use super::card_images::{ValidImage, WrittenImage};
 use super::card_notes::{CardAnswerNote, NoteChannel, NotedCardAnswer};
-use super::forward_blocks::{card_context_from, CardContext, UserWords};
+use super::forward_blocks::{card_context_for_chat, card_context_from, CardContext, UserWords};
 use super::card_followup_tracker::{Expect, FollowupHandle, Origin};
 use super::telegram::ports::{BoxFut, Delivery, DeliverWords, Delivered, Image};
 use super::telegram::documents::with_sent_files;
@@ -139,13 +139,17 @@ pub fn kind_name(kind: &str) -> &'static str {
 
 use super::card_store::truthy;
 
-/// The card's own block for words forwarded on it: only a card PPM raised itself, which no chat filed.
+/// The card's own block for words forwarded on it: full context for a card PPM raised itself (`detected && !chat`),
+/// and title-only context (`"filedBy":"chat"`, empty body) for a card a chat filed or mirrored (ppm/205).
 pub fn forwarded_card_context(card: &Value) -> Option<CardContext> {
+    let id = card["id"].as_str()?;
+    let kind = card["kind"].as_str()?;
+    let title = card["title"].as_str().unwrap_or("");
     let payload = &card["payload"];
-    if !truthy(&payload["detected"]) || truthy(&payload["chat"]) {
-        return None;
+    if truthy(&payload["detected"]) && !truthy(&payload["chat"]) {
+        return card_context_from(id, kind, title, card["body"].as_str().unwrap_or(""), &payload["tasks"]);
     }
-    card_context_from(card["id"].as_str()?, card["kind"].as_str()?, card["title"].as_str().unwrap_or(""), card["body"].as_str().unwrap_or(""), &payload["tasks"])
+    card_context_for_chat(id, kind, title)
 }
 
 fn discard(env: &dyn ForwardEnv, written: &[WrittenImage]) {
@@ -435,7 +439,9 @@ mod tests {
         fn deliver(&self, w: DeliverWords) -> BoxFut<Result<Delivered, String>> {
             let mut d = json!({"targetSessionId":w.target_session_id,"providerId":w.provider_id,"projectName":w.project_name,"projectPath":w.project_path,
                 "text":w.text,"userWords":uw_json(&w.user_words),"supersede":w.supersede,"clientMessageId":w.client_message_id});
-            if let Some(c) = &w.card_context {
+            // Pinned TS 76b70b9d1 attaches cardContext only for PPM-raised cards (filed_by: None);
+            // chat-filed title-only context is a ppm-rs deviation (docs/deviations.md), tested separately below.
+            if let Some(c) = w.card_context.as_ref().filter(|c| c.filed_by.is_none()) {
                 d["cardContext"] = ctx_json(c);
             }
             if !w.images.is_empty() {
@@ -697,5 +703,127 @@ mod tests {
         let mut nameless = checker_card();
         nameless["projectKey"] = Value::Null;
         assert_eq!(wake_for_checker_card(&nameless, &web, &fake).await, Forwarded::Failed("This card names no project".into()));
+    }
+
+    #[tokio::test]
+    async fn chat_filed_cards_carry_title_only_card_context_while_ppm_raised_cards_keep_body_and_tasks() {
+        let card_id = "3f2c8a10-1b2c-4d3e-8f90-123456789abc";
+
+        // Regular manager-filed card (choice / reply / OK): title only, empty body, filedBy = "chat".
+        let manager_card = json!({
+            "id": card_id,
+            "kind": "needs_decision",
+            "sessionId": "mgr-1",
+            "projectKey": "/work/ppm",
+            "projectName": "ppm",
+            "title": "Chọn cách sửa ppm/200?",
+            "body": "Body must not be duplicated into chat-filed card context.",
+            "payload": {"options": [{"id": "all", "label": "Sửa cả (a)(b)(c)"}]}
+        });
+        let mgr_ctx = forwarded_card_context(&manager_card).expect("chat-filed card gets card context");
+        assert_eq!(mgr_ctx.title, "Chọn cách sửa ppm/200?");
+        assert_eq!(mgr_ctx.body, "");
+        assert!(mgr_ctx.tasks.is_empty());
+        assert_eq!(mgr_ctx.filed_by.as_deref(), Some("chat"));
+
+        // Mirrored chat question card (`mirror_card_input` shape: no `detected`, `chat` is `{title, providerId}`).
+        let mirrored_question = json!({
+            "id": card_id,
+            "kind": "question",
+            "sessionId": "mgr-1",
+            "projectKey": "/work/ppm",
+            "projectName": "ppm",
+            "title": "Which branch?",
+            "body": "",
+            "payload": {
+                "requestId": "q1",
+                "questions": [{"question": "Which branch?", "header": "Branch", "options": []}],
+                "chat": {"title": "Worker chat", "providerId": "claude"}
+            }
+        });
+        let mir_q_ctx = forwarded_card_context(&mirrored_question).expect("mirrored question card gets card context");
+        assert_eq!(mir_q_ctx.title, "Which branch?");
+        assert_eq!(mir_q_ctx.body, "");
+        assert!(mir_q_ctx.tasks.is_empty());
+        assert_eq!(mir_q_ctx.filed_by.as_deref(), Some("chat"));
+
+        // Mirrored chat approval card (`mirror_card_input` shape: no `detected`, `deciding`, `chat` object).
+        let mirrored_approval = json!({
+            "id": card_id,
+            "kind": "approval",
+            "sessionId": "mgr-1",
+            "projectKey": "/work/ppm",
+            "projectName": "ppm",
+            "title": "Run git status",
+            "body": "",
+            "payload": {
+                "requestId": "a1",
+                "deciding": {"title": "Run git status", "tool": "Bash"},
+                "chat": {"title": "Worker chat", "providerId": "codex"}
+            }
+        });
+        let mir_a_ctx = forwarded_card_context(&mirrored_approval).expect("mirrored approval card gets card context");
+        assert_eq!(mir_a_ctx.title, "Run git status");
+        assert_eq!(mir_a_ctx.body, "");
+        assert!(mir_a_ctx.tasks.is_empty());
+        assert_eq!(mir_a_ctx.filed_by.as_deref(), Some("chat"));
+
+        // Blank title on a chat-filed card emits no card-context block.
+        let blank_card = json!({
+            "id": card_id,
+            "kind": "needs_decision",
+            "title": "   \n ",
+            "body": "Body",
+            "payload": {}
+        });
+        assert!(forwarded_card_context(&blank_card).is_none());
+
+        // PPM-raised checker card (detected && !chat) keeps full body, tasks, and filed_by = None.
+        let detected_ctx = forwarded_card_context(&checker_card()).expect("checker card keeps full context");
+        assert_eq!(detected_ctx.filed_by, None);
+        assert!(!detected_ctx.body.is_empty());
+        assert_eq!(detected_ctx.tasks.len(), 2);
+
+        // End-to-end forward_user_words: Telegram typed reply carries chat-filed card_context and untouched userWords.
+        let delivered_ctx: Mutex<Option<CardContext>> = Mutex::new(None);
+        struct CaptureCtx<'a>(&'a Mutex<Option<CardContext>>);
+        impl ForwardEnv for CaptureCtx<'_> {
+            fn now(&self) -> i64 { 1_796_119_200_000 }
+            fn manager_target(&self, _: &Value) -> BoxFut<Option<ForwardTarget>> {
+                Box::pin(async {
+                    Some(ForwardTarget {
+                        session_id: "mgr-1".into(),
+                        provider_id: "claude".into(),
+                        project_name: "ppm".into(),
+                        project_path: "/work/ppm".into(),
+                    })
+                })
+            }
+            fn deliver(&self, w: DeliverWords) -> BoxFut<Result<Delivered, String>> {
+                *self.0.lock().unwrap() = w.card_context;
+                Box::pin(async move {
+                    Ok(Delivered {
+                        session_id: "mgr-1".into(),
+                        delivered: "inserted".into(),
+                        client_message_id: w.client_message_id,
+                    })
+                })
+            }
+            fn send_to_assistant(&self, _: String, _: Value, _: Vec<Image>, _: Vec<PathBuf>) -> BoxFut<Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn user_wrote(&self, _: &str) {}
+            fn main_session(&self) -> BoxFut<Option<String>> { Box::pin(async { None }) }
+            fn note(&self, _: &str, _: CardAnswerNote) {}
+            fn trace(&self, _: &str, _: &str, _: Value) {}
+            fn write_images(&self, _: &[ValidImage]) -> std::io::Result<Vec<WrittenImage>> { Ok(Vec::new()) }
+            fn discard_images(&self, _: &[PathBuf]) {}
+        }
+        let env = CaptureCtx(&delivered_ctx);
+        let how = How { actor: Actor::telegram("42"), ..How::default() };
+        let res = forward_user_words(&manager_card, "Làm đi em", how, &env).await;
+        assert!(matches!(res, Forwarded::Manager { .. }));
+        let got = delivered_ctx.lock().unwrap().clone().expect("telegram reply delivers card_context");
+        assert_eq!(got, mgr_ctx);
     }
 }
