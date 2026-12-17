@@ -9,6 +9,7 @@ import { RememberApprovalControl } from "./remember-approval-control";
 import { ApprovalActions, CappedBlock } from "./approval-card-long-content";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
+import { ApprovalFactList } from "./approval-fact-list";
 
 /**
  * An answer button on an approval card (Allow, Deny, and the session tools' answers), at the app's
@@ -87,19 +88,15 @@ export function SummaryBody({ summary }: { summary: ApprovalSummary }) {
     <>
       <p className="text-sm text-text-primary">{summary.headline}</p>
       {summary.facts.length > 0 && (
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
-          {summary.facts.map((f, i) => (
-            // A label can repeat (one "Sends to chat" per chat), so the position keys it.
-            <div key={`${i}-${f.label}`} className="contents">
-              <dt className="text-text-secondary">{f.label}</dt>
-              <dd className={f.tone === "warning" ? "font-medium text-warning break-words" : "text-text-primary break-words"}>
-                {f.value.length > LONG_FACT_CHARS || f.value.includes("\n")
-                  ? <CappedBlock as="div" text={f.value} className="whitespace-pre-wrap" capClassName="max-h-24 overflow-y-auto"><RevealedText text={f.value} /></CappedBlock>
-                  : <RevealedText text={f.value} />}
-              </dd>
-            </div>
-          ))}
-        </dl>
+        <ApprovalFactList rows={summary.facts.map((f, i) => ({
+          // A label can repeat (one "Sends to chat" per chat), so the position keys it.
+          key: `${i}-${f.label}`,
+          label: f.label,
+          valueClassName: f.tone === "warning" ? "font-medium text-warning" : undefined,
+          value: f.value.length > LONG_FACT_CHARS || f.value.includes("\n")
+            ? <CappedBlock as="div" text={f.value} className="whitespace-pre-wrap" capClassName="max-h-24 overflow-y-auto"><RevealedText text={f.value} /></CappedBlock>
+            : <RevealedText text={f.value} />,
+        }))} />
       )}
       {summary.body && (
         <div className="space-y-1">
@@ -157,14 +154,7 @@ function RawInputBody({ tool, input }: { tool: string; input: unknown }) {
         <RevealedText text={text} />
       </CappedBlock>
       {shell && shell.facts.length > 0 && (
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
-          {shell.facts.map((f) => (
-            <div key={f.label} className="contents">
-              <dt className="text-text-secondary">{f.label}</dt>
-              <dd className="text-text-primary break-words"><RevealedText text={f.value} /></dd>
-            </div>
-          ))}
-        </dl>
+        <ApprovalFactList rows={shell.facts.map((f) => ({ key: f.label, label: f.label, value: <RevealedText text={f.value} /> }))} />
       )}
       {hidden && <WarningLine>{HIDDEN_CHARACTERS_WARNING}</WarningLine>}
     </>

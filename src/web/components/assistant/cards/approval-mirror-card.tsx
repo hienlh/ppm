@@ -28,6 +28,7 @@ import { useCardWindow } from "./card-window-context";
 import { WaitingQuestionForm } from "../waiting/waiting-question-form";
 import { sendQuestionAnswer } from "../waiting/waiting-answer-send";
 import { ApprovalActionsStickyContext, CappedBlock } from "@/components/chat/approval-card-long-content";
+import { ApprovalFactList } from "@/components/chat/approval-fact-list";
 import { actCap } from "../waiting/waiting-inbox-model";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
@@ -144,14 +145,7 @@ export function ApprovalMirrorCard({ card, onCard }: Props) {
     >
       <p className="text-[13px] text-text-secondary"><Asker card={card} /> wants to use <b className="font-semibold text-text-primary">{d?.title ?? card.title}</b>:</p>
       {d && d.facts.length > 0 && (
-        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-          {d.facts.map((f) => (
-            <div key={`${f.label}:${f.value}`} className="contents">
-              <dt className="text-text-subtle">{f.label}</dt>
-              <dd className="min-w-0 break-words">{f.value}</dd>
-            </div>
-          ))}
-        </dl>
+        <ApprovalFactList labelClassName="text-text-subtle" valueClassName="" rows={d.facts.map((f) => ({ key: `${f.label}:${f.value}`, label: f.label, value: f.value }))} />
       )}
       {d?.text && (
         <CappedBlock
