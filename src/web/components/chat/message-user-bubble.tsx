@@ -21,7 +21,7 @@ import {
 } from "@/lib/icons";
 import { CollapsibleMessageBody } from "./collapsible-message-body";
 import { cn, basename } from "@/lib/utils";
-import { MessageActionBar, ActionButton } from "./message-action-bar";
+import { MessageActionBar, ActionButton, ACTIONS_LOCKED_TITLE } from "./message-action-bar";
 import { VersionSwitcher } from "./version-switcher";
 import { parseUserMessage, typedText, type ParsedUserMessage, type SystemTag } from "../../../shared/user-message-parse";
 import { FromSessionBubble } from "./from-session-bubble";
@@ -53,6 +53,8 @@ type UserBubbleProps = {
   projectName?: string;
   onFork?: () => void;
   onEdit?: () => void;
+  /** A turn is running: Edit, Fork and "Rewind and fork" are drawn dimmed (or left out) and do nothing. */
+  actionsLocked?: boolean;
   onReply?: () => void;
   onJumpToReply?: (reply: ReplyReference) => void;
   replyAvailable?: boolean;
@@ -94,7 +96,7 @@ export function UserBubble(props: UserBubbleProps) {
 }
 
 /** User message bubble — full width, collapsible, with system tag badges */
-function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, bookmarkText, timestamp, projectName, onFork, onEdit, onReply, onJumpToReply, replyAvailable, isEditing, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled }: UserBubbleProps & {
+function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, bookmarkText, timestamp, projectName, onFork, onEdit, actionsLocked, onReply, onJumpToReply, replyAvailable, isEditing, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled }: UserBubbleProps & {
   parsed: ParsedUserMessage;
 }) {
   const { files, text, tags, command, terminalBlocks, idePath, agent, replyTo, turnRefs, taskRefs } = parsed;
@@ -231,6 +233,7 @@ function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, bookma
               label="Edit"
               title="Edit this message (continue in the same tab)"
               onClick={onEdit}
+              lockedReason={actionsLocked ? ACTIONS_LOCKED_TITLE : undefined}
             />
           )}
           {onFork && (
@@ -239,9 +242,10 @@ function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, bookma
               label="Fork"
               title="Retry from this message (fork into a new tab)"
               onClick={onFork}
+              lockedReason={actionsLocked ? ACTIONS_LOCKED_TITLE : undefined}
             />
           )}
-          {prompt && messageId && <RewindCodeButton messageId={messageId} onFork={onFork} />}
+          {prompt && messageId && <RewindCodeButton messageId={messageId} onFork={actionsLocked ? undefined : onFork} />}
         </MessageActionBar>
       )}
     </div>
