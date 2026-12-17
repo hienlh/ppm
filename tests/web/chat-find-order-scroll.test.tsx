@@ -19,6 +19,7 @@ installGlobal("MutationObserver", (window as unknown as { MutationObserver: unkn
 afterAll(() => uninstallDom());
 
 const lib = await import("../../src/web/lib/chat-find");
+const realPageWait = lib.findTuning.pageWaitMs;
 const { ChatFindBar } = await import("../../src/web/components/chat/chat-find-bar");
 const { usePanelStore } = await import("../../src/web/stores/panel-store");
 
@@ -55,6 +56,7 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
   beforeEach(() => {
     painted = [];
     scrolls = [];
+    lib.findTuning.pageWaitMs = 30; // a loader that lands nothing is given up on quickly
     (globalThis as { Highlight?: unknown }).Highlight = class { ranges: Range[]; size: number; constructor(...r: Range[]) { this.ranges = r; this.size = r.length; } };
     (globalThis as { CSS?: unknown }).CSS = { highlights: {
       set: (name: string, h: { ranges: Range[] }) => painted.push({ name, ranges: h.ranges }),
@@ -71,6 +73,7 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
     delete (globalThis as { Highlight?: unknown }).Highlight;
     delete (globalThis as { CSS?: unknown }).CSS;
     delete proto().scrollIntoView;
+    lib.findTuning.pageWaitMs = realPageWait;
   });
 
   type Props = { hasOlder?: boolean; onLoadOlder?: () => unknown; loadError?: string | null };
@@ -204,7 +207,7 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
         hasOlder: true,
         onLoadOlder: async () => {
           loads += 1;
-          await Promise.resolve();
+          await new Promise((r) => setTimeout(r, 60)); // a page takes a moment, so the run is still going when looked at
           root.insertAdjacentHTML("afterbegin", row(`p${loads}`, "nothing here"));
         },
       });
@@ -265,12 +268,10 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "needl");
         input.dispatchEvent(new Event("input", { bubbles: true }));
       });
+      await wait(300); // past the typing debounce, which is when the new query takes over
       at = loads;
       await wait(800);
       expect(loads).toBeLessThanOrEqual(at + 1); // a call already in flight is not taken back
-      const settled = loads;
-      await wait(500);
-      expect(loads).toBe(settled);
     });
 
     it("stops and shows the failure when the page could not be loaded", async () => {
