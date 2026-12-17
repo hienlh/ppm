@@ -78,6 +78,11 @@ export const chooseAssistantCardOption = (id: string, optionId: string, opts: Pr
   api.post<{ card: AssistantCard; to: "manager" | "assistant"; projectName?: string }>(
     `/api/assistant/cards/${encodeURIComponent(id)}/choose`, { optionId, ...pressExtras(opts), deviceId: getDeviceId(), clientId: getChatClientId() });
 
+/** The user's press on a multi-select card's Send: the ticked options by id; the server checks the set against the card's limits. */
+export const chooseAssistantCardOptions = (id: string, optionIds: readonly string[], opts: PressOptions = {}) =>
+  api.post<{ card: AssistantCard; to: "manager" | "assistant"; projectName?: string }>(
+    `/api/assistant/cards/${encodeURIComponent(id)}/choose`, { optionIds, ...pressExtras(opts), deviceId: getDeviceId(), clientId: getChatClientId() });
+
 /**
  * The user's own words to a card's manager chat; `force` after the user confirmed a stale card
  * (it is sent even if the card closed meanwhile). `confirmAge` confirms only the card's age: a card

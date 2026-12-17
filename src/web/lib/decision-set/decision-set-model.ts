@@ -9,7 +9,7 @@
  */
 import { STALE_REPLY_MS } from "../../../shared/assistant-limits";
 import { escapeHiddenCharacters } from "../../../shared/reveal-hidden-characters";
-import { okDoes, okIrreversible, type AssistantCard } from "../../../shared/assistant-cards";
+import { multiSelectLimits, okDoes, okIrreversible, type AssistantCard } from "../../../shared/assistant-cards";
 import type { HeldVoice } from "../card-voice-reply";
 
 /** Most pictures one reply carries; the server refuses more. */
@@ -26,6 +26,8 @@ export interface ReplyImage {
 export type DecisionAnswer =
   | { kind: "ok"; draftSha256: string | null }
   | { kind: "choose"; optionId: string }
+  /** The options ticked on a multi-select card, in the card's order. */
+  | { kind: "choose_many"; optionIds: string[] }
   /** `voice`: the words are the transcript of a recording, sent as a voice message. */
   | { kind: "reply"; text: string; images: ReplyImage[]; voice?: HeldVoice };
 
@@ -60,8 +62,26 @@ export function cardVersion(card: AssistantCard): string {
   const options = (card.payload.options ?? []).map((o) => [o.id, o.label, o.description ?? "", o.irreversible === true]);
   const draft = card.payload.draft;
   return JSON.stringify([card.title, card.body, draft ? [draft.sha256, draft.to] : null, options, card.okOffered === true,
-    card.payload.does ?? null, card.payload.irreversible === true, card.payload.rev ?? 0]);
+    card.payload.does ?? null, card.payload.irreversible === true, card.payload.rev ?? 0,
+    card.payload.multiple === true ? [card.payload.min ?? 1, card.payload.max ?? null] : null]);
 }
+
+/** Whether the card takes a set of its options rather than one. */
+export const isMultiSelect = (card: AssistantCard): boolean => multiSelectLimits(card.payload) !== null;
+
+/** Ticks `optionId` on or off a multi-select card's pick: the new answer, in the card's own order, or undefined when none is ticked. */
+export function toggleOption(card: AssistantCard, current: DecisionAnswer | undefined, optionId: string): DecisionAnswer | undefined {
+  const options = card.payload.options ?? [];
+  if (!options.some((o) => o.id === optionId)) return current;
+  const ticked = new Set(current?.kind === "choose_many" ? current.optionIds : []);
+  if (!ticked.delete(optionId)) ticked.add(optionId);
+  const optionIds = options.filter((o) => ticked.has(o.id)).map((o) => o.id);
+  return optionIds.length ? { kind: "choose_many", optionIds } : undefined;
+}
+
+/** Whether `answer` has this option ticked. */
+export const isTicked = (answer: DecisionAnswer | undefined, optionId: string): boolean =>
+  answer?.kind === "choose_many" && answer.optionIds.includes(optionId);
 
 /**
  * The tiles a card offers. None when the server says the card is not shown whole here
@@ -95,6 +115,7 @@ export function sameAnswer(a: DecisionAnswer | undefined, b: DecisionAnswer | un
   if (!a || !b || a.kind !== b.kind) return false;
   if (a.kind === "ok" && b.kind === "ok") return a.draftSha256 === b.draftSha256;
   if (a.kind === "choose" && b.kind === "choose") return a.optionId === b.optionId;
+  if (a.kind === "choose_many" && b.kind === "choose_many") return a.optionIds.length === b.optionIds.length && a.optionIds.every((id, i) => id === b.optionIds[i]);
   return false;
 }
 
@@ -102,6 +123,16 @@ export function sameAnswer(a: DecisionAnswer | undefined, b: DecisionAnswer | un
 export function answerIsReady(card: AssistantCard, answer: DecisionAnswer | undefined): answer is DecisionAnswer {
   if (!answer) return false;
   if (answer.kind === "reply") return (answer.text.trim().length > 0 || answer.images.length > 0) && !!card.sessionId;
+  if (answer.kind === "choose_many") {
+    // A set is ready when the card is shown whole, takes sets, offers every ticked option and the count fits its limits.
+    const limits = multiSelectLimits(card.payload);
+    const offered = new Set((card.payload.options ?? []).map((o) => o.id));
+    const unique = new Set(answer.optionIds);
+    return card.okOffered === true && !!limits && unique.size === answer.optionIds.length && answer.optionIds.every((id) => offered.has(id))
+      && answer.optionIds.length >= limits.min && answer.optionIds.length <= limits.max;
+  }
+  // A multi-select card is not answered by one option.
+  if (isMultiSelect(card)) return false;
   return decisionTiles(card).some((t) => sameAnswer(t.answer, answer));
 }
 
@@ -138,6 +169,10 @@ export function answerLabel(card: AssistantCard, answer: DecisionAnswer): string
   if (answer.kind === "choose") {
     const label = card.payload.options?.find((o) => o.id === answer.optionId)?.label ?? answer.optionId;
     return `Chose “${label}”`;
+  }
+  if (answer.kind === "choose_many") {
+    const labels = answer.optionIds.map((id) => card.payload.options?.find((o) => o.id === id)?.label ?? id);
+    return `Chose ${labels.map((l) => `“${l}”`).join(", ")}`;
   }
   if (answer.kind === "ok") return card.payload.draft ? `OK — send the draft to ${escapeHiddenCharacters(card.payload.draft.to)}` : "OK — go ahead";
   const pictures = answer.images.length ? ` + ${answer.images.length} picture${answer.images.length === 1 ? "" : "s"}` : "";

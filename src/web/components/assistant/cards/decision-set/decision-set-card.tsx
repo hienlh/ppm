@@ -8,8 +8,8 @@ import { useMemo, type KeyboardEvent, type RefObject, type ReactNode } from "rea
 import { BellRing, ExternalLink, Lock, TriangleAlert, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { QuestionOptionTile, type QuestionTone } from "@/components/chat/question-form-parts";
-import { decisionTiles, sameAnswer, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
-import { IRREVERSIBLE_QUESTION_PREFIX, type AssistantCard } from "../../../../../shared/assistant-cards";
+import { decisionTiles, isTicked, sameAnswer, toggleOption, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { IRREVERSIBLE_QUESTION_PREFIX, multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../../shared/assistant-cards";
 import { CardText, cardTime } from "../card-shell";
 import { CardImages } from "../card-images";
 import { CardFiles } from "../card-files";
@@ -103,6 +103,7 @@ export function DecisionSetCard({
 }) {
   const tone = toneOf(card);
   const tiles = decisionTiles(card);
+  const limits = multiSelectLimits(card.payload);
   const draft = card.payload.draft;
   const reply = answer?.kind === "reply" ? answer : EMPTY_REPLY;
   const voiceTarget = useMemo(() => (card.sessionId ? cardVoiceTarget(card) : null), [card.projectName, card.sessionId, card.payload.chat?.providerId]);
@@ -132,7 +133,7 @@ export function DecisionSetCard({
       </div>
       <div className={pinned ? "max-h-[65%] shrink-0 space-y-2.5 overflow-y-auto" : "contents"} data-pinned-actions={pinned || undefined}>
       <p className="pt-1 text-[11px] font-semibold uppercase tracking-wide text-text-subtle">
-        {tiles.length > 1 ? "Choose one" : "Your answer"}
+        {limits ? multiSelectHint(limits, tiles.length) : tiles.length > 1 ? "Choose one" : "Your answer"}
       </p>
       <div className="flex flex-col gap-1.5" role="group" aria-label="Answers">
         {tiles.map((tile, i) => (
@@ -142,10 +143,15 @@ export function DecisionSetCard({
             tone={tone}
             label={tile.label}
             description={tile.description || undefined}
-            selected={sameAnswer(answer, tile.answer)}
+            selected={limits && tile.answer.kind === "choose" ? isTicked(answer, tile.answer.optionId) : sameAnswer(answer, tile.answer)}
             focused={focusedRow === i}
             disabled={busy}
-            onSelect={() => { setFocusedRow(i); onAnswer(sameAnswer(answer, tile.answer) ? null : tile.answer); }}
+            onSelect={() => {
+              setFocusedRow(i);
+              // A multi-select card ticks the option on or off the pick; any other card picks the tile or takes it back.
+              if (limits && tile.answer.kind === "choose") { onAnswer(toggleOption(card, answer, tile.answer.optionId) ?? null); return; }
+              onAnswer(sameAnswer(answer, tile.answer) ? null : tile.answer);
+            }}
           >
             {tile.irreversible && (
               <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-error-ink [&_svg]:size-3" data-irreversible="">

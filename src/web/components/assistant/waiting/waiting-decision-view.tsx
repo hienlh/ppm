@@ -7,9 +7,9 @@
  */
 import { useMemo, useRef, type RefObject } from "react";
 import { TriangleAlert, Lock } from "@/lib/icons";
-import { answerIsReady, decisionTiles, sameAnswer, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
+import { answerIsReady, decisionTiles, isTicked, sameAnswer, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
-import { IRREVERSIBLE_QUESTION_PREFIX, type AssistantCard } from "../../../../shared/assistant-cards";
+import { IRREVERSIBLE_QUESTION_PREFIX, multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardText } from "../cards/card-shell";
 import { CardImages } from "../cards/card-images";
 import { CardFiles } from "../cards/card-files";
@@ -29,7 +29,7 @@ import { SendSelectedButton } from "./waiting-send-selected-button";
 
 const EMPTY_REPLY: ReplyValue = { text: "", images: [] };
 
-export function WaitingDecisionView({ card, answer, replyRef, busy, notice, confirm, onSelect, onSendSelected, onReplyChange, onSendReply, onSendNow, onConfirm, onCancelConfirm }: {
+export function WaitingDecisionView({ card, answer, replyRef, busy, notice, confirm, onSelect, onToggle, onSendSelected, onReplyChange, onSendReply, onSendNow, onConfirm, onCancelConfirm }: {
   card: AssistantCard;
   answer: DecisionAnswer | undefined;
   replyRef: RefObject<HTMLTextAreaElement | null>;
@@ -38,6 +38,8 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
   confirm?: string;
   /** A tile was pressed: it is selected, nothing is sent. */
   onSelect: (index: number) => void;
+  /** A multi-select card's tile was pressed: that option is ticked or unticked, nothing is sent. */
+  onToggle?: (optionId: string) => void;
   /** Send was pressed (or Enter) for the selected tile: the answer, and whether it cannot be undone. */
   onSendSelected: (answer: DecisionAnswer, irreversible: boolean) => void;
   onReplyChange: (answer: DecisionAnswer | null) => void;
@@ -59,6 +61,11 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
   const asAnswer = (next: ReplyValue): DecisionAnswer | null =>
     next.text.length || next.images.length ? { kind: "reply", text: next.text, images: next.images, ...(next.voice ? { voice: next.voice } : {}) } : null;
   const readyReply = answer?.kind === "reply" && answerIsReady(card, answer) ? answer : null;
+  // A multi-select card: tiles tick, and one Send button shows how many are ticked.
+  const limits = multiSelectLimits(card.payload);
+  const ticked = answer?.kind === "choose_many" ? answer : null;
+  const tickedReady = !!ticked && answerIsReady(card, ticked);
+  const tickedIrreversible = !!ticked && ticked.optionIds.some(id => card.payload.options?.find(o => o.id === id)?.irreversible);
   return (
     <div className="@container/set flex h-full min-h-0 flex-col bg-bg" data-decision-card={card.id} data-assistant-card={card.kind} data-card-status={card.status}>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 @[40rem]/win:px-6 @[40rem]/win:pt-[18px]" data-waiting-scroll="">
@@ -82,19 +89,26 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
         {win?.toast}
         <div className="max-h-[55dvh] space-y-2 overflow-y-auto px-3 py-3 @[40rem]/win:px-6">
           {win?.hint}
-          {tiles.length > 0 && <p className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-text-secondary">{tiles.length > 1 ? "Choose one" : "Your answer"}</p>}
+          {tiles.length > 0 && <p className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-text-secondary" data-multi-hint={limits ? "" : undefined}>{limits ? multiSelectHint(limits, tiles.length) : tiles.length > 1 ? "Choose one" : "Your answer"}</p>}
           {tiles.length > 0 && (
             <div className="grid grid-cols-1 gap-2 @[34rem]/set:grid-cols-[repeat(auto-fit,minmax(14rem,1fr))]" role="group" aria-label="Answers">
               {tiles.map((tile, i) => (
-                <WaitingChoiceTile key={tile.key} index={i} label={tile.label} description={tile.description || undefined} disabled={busy} sends
-                  selected={sameAnswer(answer, tile.answer)} onSelect={() => { onSelect(i); requestAnimationFrame(() => sendRef.current?.focus({ preventScroll: true })); }}>
+                <WaitingChoiceTile key={tile.key} index={i} label={tile.label} description={tile.description || undefined} disabled={busy} sends={!limits} multi={!!limits}
+                  selected={limits && tile.answer.kind === "choose" ? isTicked(answer, tile.answer.optionId) : sameAnswer(answer, tile.answer)}
+                  onSelect={() => {
+                    if (limits && tile.answer.kind === "choose") { onToggle?.(tile.answer.optionId); return; }
+                    onSelect(i); requestAnimationFrame(() => sendRef.current?.focus({ preventScroll: true }));
+                  }}>
                   {tile.irreversible && <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-error-ink [&_svg]:size-3" data-irreversible=""><TriangleAlert />Cannot be undone: PPM asks again before sending it</span>}
                   {tile.draftSha256 && <span className="inline-flex items-center gap-1 text-[10.5px] text-text-secondary [&_svg]:size-3"><Lock />Bound to this draft (sha256 {tile.draftSha256.slice(0, 8)}…)</span>}
                 </WaitingChoiceTile>
               ))}
             </div>
           )}
-          {picked && <SendSelectedButton ref={sendRef} label={picked.label} busy={busy} onSend={() => onSendSelected(picked.answer, picked.irreversible === true)} />}
+          {limits && tiles.length > 0
+            ? <SendSelectedButton ref={sendRef} label="" busy={busy} ticked={{ count: ticked?.optionIds.length ?? 0, ready: tickedReady }}
+                onSend={() => { if (ticked && tickedReady) onSendSelected(ticked, tickedIrreversible); }} />
+            : picked && <SendSelectedButton ref={sendRef} label={picked.label} busy={busy} onSend={() => onSendSelected(picked.answer, picked.irreversible === true)} />}
           <FieldWithHint>
           <DecisionReplyField
             // A recording made on one card never carries over to the next.

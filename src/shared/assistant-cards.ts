@@ -86,6 +86,8 @@ export interface AssistantCardAnswer {
   ok?: boolean;
   /** The option the user picked on a card that offered choices, as the card showed it. */
   choice?: { id: string; label: string };
+  /** A multi-select card: every option that was sent, in the card's order (`choice` then holds them joined). */
+  choices?: Array<{ id: string; label: string }>;
   /**
    * The user's words forwarded to the manager chat: `pending` until the chat took them into a turn
    * (they may wait behind an approval), `delivered` once it did. A card whose words never arrive
@@ -184,6 +186,21 @@ export const IRREVERSIBLE_QUESTION_PREFIX = "This cannot be undone.";
 /** The refusal a first press on such a button gets: the surface asks again with the question. */
 export const CONFIRM_IRREVERSIBLE = "confirm_irreversible";
 
+/** The fewest and most options a multi-select card takes (as the server stores them), or null for a single-choice card. */
+export function multiSelectLimits(payload: Pick<AssistantCardPayload, "multiple" | "min" | "max" | "options">): { min: number; max: number } | null {
+  const count = payload.options?.length ?? 0;
+  if (payload.multiple !== true || count < 2) return null;
+  return { min: Math.max(1, payload.min ?? 1), max: Math.min(count, payload.max ?? count) };
+}
+
+/** "Choose 1 or more", "Choose exactly 2", "Choose up to 3", "Choose 2 to 3": what a multi-select card asks. */
+export function multiSelectHint({ min, max }: { min: number; max: number }, count: number): string {
+  if (min === max) return `Choose exactly ${min}`;
+  if (min <= 1 && max >= count) return "Choose one or more";
+  if (min <= 1) return `Choose up to ${max}`;
+  return `Choose ${min} to ${max}`;
+}
+
 /** What a decision card's OK does, when it says: its own `does`, or sending its draft. */
 export function okDoes(payload: Pick<AssistantCardPayload, "does" | "draft">): string | undefined {
   if (payload.does?.trim()) return payload.does.trim();
@@ -255,6 +272,14 @@ export interface AssistantCardPayload {
    * draft: the button the user presses is the whole answer.
    */
   options?: CardOption[];
+  /**
+   * Decision cards with choices: the user may tick several and send them together. The server fills in
+   * `min` (1) and `max` (the number of choices) when it stores the card, so a card that says `multiple`
+   * always has both.
+   */
+  multiple?: boolean;
+  min?: number;
+  max?: number;
   /** Decision cards with no choices: what the OK does and when. */
   does?: string;
   /** Decision cards with no choices: the OK cannot be undone, so it asks again before it acts. */

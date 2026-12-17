@@ -18,6 +18,8 @@ export interface DecisionSendApi {
   /** `rev`: the card's version the answer was picked on. `confirmed`: the user confirmed a button that cannot be undone. */
   ok(cardId: string, draftSha256: string | null, rev?: number, confirmed?: boolean): Promise<{ card: AssistantCard }>;
   choose(cardId: string, optionId: string, rev?: number, confirmed?: boolean): Promise<{ card: AssistantCard }>;
+  /** A multi-select card's ticked set. */
+  chooseMany(cardId: string, optionIds: readonly string[], rev?: number, confirmed?: boolean): Promise<{ card: AssistantCard }>;
   /**
    * `confirmAge`: the user confirmed the card's age (it must still wait). `voice`: the words were spoken.
    * `force`: the words go to the card's manager whatever the card's state ("Send anyway" on a card that no longer waits).
@@ -51,6 +53,7 @@ function call(card: AssistantCard, answer: DecisionAnswer, api: DecisionSendApi,
   const rev = card.payload.rev ?? 0;
   if (answer.kind === "ok") return api.ok(card.id, answer.draftSha256, rev, confirm);
   if (answer.kind === "choose") return api.choose(card.id, answer.optionId, rev, confirm);
+  if (answer.kind === "choose_many") return api.chooseMany(card.id, answer.optionIds, rev, confirm);
   return api.reply(card.id, answer.text, confirm, answer.images, answer.voice, force);
 }
 
@@ -85,6 +88,8 @@ export async function sendDecision(
       }
       return { status: "confirm", question: refusal.question ?? "Send anyway?", ...(now ? { card: now } : {}) };
     }
+    // Too few or too many ticked: say how many the card takes (the card is still waiting, the pick stays).
+    if (refusal.error === "choice_count") return { status: "failed", message: refusal.question ?? "That is not the number of choices this card takes.", ...(now ? { card: now } : {}) };
     if (CHANGED.test(refusal.error)) return { status: "changed", message: refusal.error, ...(now ? { card: now } : {}) };
     return { status: "failed", message: refusal.error, ...(now ? { card: now } : {}) };
   }

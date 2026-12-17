@@ -13,9 +13,10 @@ import { BellRing, Check, ExternalLink, TriangleAlert, Undo2, X } from "@/lib/ic
 import { CardDraft } from "./card-draft";
 import { CardImages } from "./card-images";
 import { CardFiles } from "./card-files";
-import { chooseAssistantCardOption, dismissAssistantCard, okAssistantCard } from "@/lib/assistant-cards-api";
+import { chooseAssistantCardOption, chooseAssistantCardOptions, dismissAssistantCard, okAssistantCard } from "@/lib/assistant-cards-api";
 import { CardChoices } from "./card-choices";
-import { okDoes, okIrreversible, type AssistantCard } from "../../../../shared/assistant-cards";
+import { CardMultiChoices } from "./card-multi-choices";
+import { multiSelectLimits, okDoes, okIrreversible, type AssistantCard } from "../../../../shared/assistant-cards";
 import { escapeHiddenCharacters } from "../../../../shared/reveal-hidden-characters";
 import { CardConfirmPress } from "./card-confirm-press";
 import { CardButton, CardShell, CardText, cardTime } from "./card-shell";
@@ -27,8 +28,13 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
   const { busy, error, run } = useCardAction(onCard);
   const { replyTo, inManagerChat } = useCardReplyHost();
   const windowCard = useCardWindow();
+  const limits = multiSelectLimits(card.payload);
   const choices = optionsForCard();
-  function optionsForCard() { return <CardChoices options={card.payload.options ?? []} pressable={card.status === "open" && card.okOffered === true} chosenId={card.answer?.choice?.id} disabled={busy} onChoose={(optionId, confirmed) => void run(() => chooseAssistantCardOption(card.id, optionId, { rev: card.payload.rev ?? 0, confirmed }))} compact={Boolean(windowCard)} />; }
+  function optionsForCard() {
+    if (limits) return <CardMultiChoices options={card.payload.options ?? []} limits={limits} pressable={card.status === "open" && card.okOffered === true} sentIds={card.answer?.choices?.map(c => c.id)} disabled={busy}
+      onSend={(optionIds, confirmed) => void run(() => chooseAssistantCardOptions(card.id, optionIds, { rev: card.payload.rev ?? 0, confirmed }))} />;
+    return <CardChoices options={card.payload.options ?? []} pressable={card.status === "open" && card.okOffered === true} chosenId={card.answer?.choice?.id} disabled={busy} onChoose={(optionId, confirmed) => void run(() => chooseAssistantCardOption(card.id, optionId, { rev: card.payload.rev ?? 0, confirmed }))} compact={Boolean(windowCard)} />;
+  }
   const urgent = card.kind === "urgent";
   const draft = card.payload.draft;
   const options = card.payload.options ?? [];
@@ -77,7 +83,8 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
       <CardImages images={card.payload.images} />
       <CardFiles files={card.payload.files} />
       {card.payload.tasks && <CardHandedOffTasks projectName={card.projectName} tasks={card.payload.tasks} />}
-      {!windowCard && options.length > 0 && (
+      {!windowCard && limits && choices}
+      {!windowCard && !limits && options.length > 0 && (
         <CardChoices
           options={options}
           pressable={open && card.okOffered === true}

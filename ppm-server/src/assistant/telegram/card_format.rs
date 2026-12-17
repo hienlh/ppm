@@ -844,7 +844,9 @@ mod pressed_tests {
         payload["min"] = json!(1);
         payload["max"] = json!(2);
         let open = card("open", payload.clone(), Value::Null);
-        let view = |c: &Value| CardView { card: c, ok_offered: true, file_link_base: None };
+        fn view(c: &Value) -> CardView<'_> {
+            CardView { card: c, ok_offered: true, file_link_base: None }
+        }
         let drawn = format_manager_card(view(&open), Detail::Full);
         let ops: Vec<(Op, &str)> = drawn.buttons.iter().map(|b| (b.op, b.text.as_str())).collect();
         assert_eq!(ops, vec![(Op::Toggle, "☐ 1. Ship tonight"), (Op::Toggle, "☐ 2. Wait <review>"), (Op::SendChoices, "Send (0)")]);
