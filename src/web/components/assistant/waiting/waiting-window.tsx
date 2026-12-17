@@ -27,7 +27,6 @@ import { WaitingDetailBar } from "./waiting-detail-bar";
 import { WaitingDetailHead } from "./waiting-detail-head";
 import { WaitingToast, useInboxToast } from "./waiting-toast";
 import { useInboxAnnouncements } from "./use-inbox-announcements";
-import { flushHeldAnswers, useHeldAnswers } from "./waiting-held-answers";
 import { WaitingKeyHint } from "./waiting-key-hint";
 import { clearKeySelection, getKeySelection, selectKeyStep, setKeySelection } from "./waiting-key-selection";
 import { isUnreadCard, markCardSeen, useSeenCards } from "./waiting-seen-cards";
@@ -54,7 +53,6 @@ const WINDOW_CLASS = cn(
 export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown> }) {
   const all = useOpenCards();
   const loadError = useOpenCardsStore(s => s.error);
-  const heldIds = useHeldAnswers(s => s.ids);
   const seenIds = useSeenCards(s => s.ids);
   const [project, setProject] = useState<string | null>(null);
   const [kind, setKind] = useState<WaitingKind | null>(null);
@@ -79,7 +77,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   useEffect(() => { if (layout !== "medium") setRailOpen(false); }, [layout]);
   const hadFocus = useRef(false);
   const viewed = useRef(new Set<string>());
-  const { toast, show, hide } = useInboxToast();
+  const { toast, show } = useInboxToast();
   const closeReply = useCallback(() => setReply(null), []);
   const host = useMemo(() => ({ replyTo: (card: Card) => setReply(id => id === card.id ? null : card.id), inManagerChat: true }), []);
   useEffect(() => {
@@ -96,11 +94,8 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
     return () => { cancelled = true; };
   }, [metadata?.waitingRequest]);
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(t); }, []);
-  // Leaving the inbox sends any answer still waiting out its five seconds: it is never lost.
-  useEffect(() => () => flushHeldAnswers(), []);
-
-  // A card whose answer is held is hidden at once, so the inbox has already moved on to the next one.
-  const waiting = useMemo(() => (all ?? []).filter(c => !heldIds.includes(c.id)), [all, heldIds]);
+  // What the user sent leaves the list the moment the server takes it, and the inbox opens the next one in the walking order.
+  const waiting = useMemo(() => all ?? [], [all]);
   // Nothing waits at all: on a phone "You're all caught up" is the screen, not an empty list.
   const empty = all !== null && !waiting.length;
   // The order shown is the order the keys and "2 of 7" walk, whatever the sort.
@@ -147,7 +142,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
   const go = (by: number) => { const next = rows[Math.min(rows.length - 1, Math.max(0, index + by))]; if (next && next.id !== current?.id) select(next); };
   const resetFilters = () => { setLinkId(null); setLinked(null); setProject(null); setKind(null); setSelected(null); walked.current = []; setReply(null); setShowCard(false); resyncOpenCards(); };
   const narrow = (next: () => void) => { setLinkId(null); setLinked(null); next(); setSelected(null); walked.current = []; setReply(null); setShowCard(false); };
-  useInboxAnnouncements({ viewed, show, onRestore: select });
+  useInboxAnnouncements({ viewed, show });
 
   async function dismiss(card: Card) {
     setDismissing(true);
@@ -192,7 +187,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
         // a card that went stale) still happens; one that is gone or off does nothing.
         const selection = getKeySelection();
         clearKeySelection();
-        if (selection?.kind === "choice") detail?.querySelector<HTMLButtonElement>(`[data-question-option="${selection.index}"]:not(:disabled)`)?.click();
+        if (selection?.kind === "choice") live("[data-waiting-act='send-selected']")?.click();
         else if (selection?.kind === "act") live(`[data-waiting-act='${selection.act}']`)?.click();
       }
       return;
@@ -224,7 +219,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
 
   const win = current ? {
     head: <WaitingDetailHead card={current} now={now} />,
-    toast: <WaitingToast toast={toast} onUndone={hide} />,
+    toast: <WaitingToast toast={toast} />,
     hint: <WaitingKeyHint />,
     reply: reply === current.id ? <CardReplyBar target={cardReplyTarget(current)} onClose={closeReply} onCard={changed} compact /> : null,
     onBack: () => setShowCard(false),
@@ -258,7 +253,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
             <h2 className="mt-2.5 text-[17px] font-semibold">{linkId ? linkError ?? "Loading card?" : loadError ? "Could not load requests" : all === null ? "Loading…" : empty ? "You're all caught up" : "Nothing matches these filters"}</h2>
             {!loadError && all !== null && <p className="text-[13px] text-text-secondary">{empty ? "New requests from your managers will show up here." : "Clear the filters to see what is waiting."}</p>}
             {!empty && all !== null && !loadError && (project !== null || kind !== null || isExtraKind(kind)) && <button type="button" className={`${TEXT_BUTTON} mt-2 inline-flex border border-border bg-panel-2`} onClick={resetFilters}>Show everything</button>}
-            <div className="absolute inset-x-0 bottom-4 h-0"><WaitingToast toast={toast} onUndone={hide} /></div>
+            <div className="absolute inset-x-0 bottom-4 h-0"><WaitingToast toast={toast} /></div>
           </div>}
       </main>
     </div>

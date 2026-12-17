@@ -4,7 +4,6 @@ installDom();
 const { act } = await import("react");
 const { WaitingWindow } = await import("../../src/web/components/assistant/waiting/waiting-window");
 const { useOpenCardsStore } = await import("../../src/web/stores/assistant-open-cards-store");
-const { flushHeldAnswers } = await import("../../src/web/components/assistant/waiting/waiting-held-answers");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
 afterAll(uninstallDom);
 
@@ -21,8 +20,8 @@ const cards = [decision, question, report, rules];
 
 /** Every reply field of the inbox: Enter sends, Shift+Enter is a new line, an IME never sends, an empty field does nothing, Esc leaves and keeps the draft. */
 const FIELDS: Array<{ name: string; card: Card; open: (c: HTMLElement) => Promise<void>; field: string; sent: (urls: string[], held: () => string) => boolean }> = [
-  { name: "decision", card: decision, open: async () => {}, field: "[data-decision-reply]", sent: (_u, held) => held().includes("Reply sent") },
-  { name: "question", card: question, open: async () => {}, field: "[data-decision-reply]", sent: (_u, held) => held().includes("Answered “my words”") },
+  { name: "decision", card: decision, open: async () => {}, field: "[data-decision-reply]", sent: urls => urls.some(u => u.includes("/reply")) },
+  { name: "question", card: question, open: async () => {}, field: "[data-decision-reply]", sent: urls => urls.some(u => u.includes("/answer")) },
   { name: "report reply", card: report, open: async c => { await act(async () => { c.querySelector<HTMLElement>("[data-waiting-act='reply']")!.click(); }); }, field: "[data-decision-reply]", sent: urls => urls.some(u => u.includes("/reply")) },
   { name: "rules ask for changes", card: rules, open: async c => { await act(async () => { c.querySelector<HTMLElement>("[data-waiting-act='changes']")!.click(); }); }, field: "[data-card-reply-bar] textarea", sent: urls => urls.some(u => u.includes("/reply")) },
 ];
@@ -81,7 +80,7 @@ for (const kind of FIELDS) {
       expect(await press({ key: "Enter" })).toBe(true);
       await wait();
       expect(kind.sent(urls.slice(before), toast)).toBe(true);
-    } finally { await view.unmount(); flushHeldAnswers(); }
+    } finally { await view.unmount() }
   });
 }
 

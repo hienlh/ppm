@@ -4,7 +4,6 @@ installDom();
 const { act } = await import("react");
 const { WaitingWindow } = await import("../../src/web/components/assistant/waiting/waiting-window");
 const { useOpenCardsStore } = await import("../../src/web/stores/assistant-open-cards-store");
-const { flushHeldAnswers } = await import("../../src/web/components/assistant/waiting/waiting-held-answers");
 const { selectKeyStep, getKeySelection, clearKeySelection, KEY_SELECTION_HINT } = await import("../../src/web/components/assistant/waiting/waiting-key-selection");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
 afterAll(uninstallDom);
@@ -98,47 +97,69 @@ async function open(id: string) {
   return { view, win, key, $, selected, hint, toast, urls, sentTo };
 }
 
-test("a decision's choices: 2 selects, nothing is sent, 1 moves it, Esc drops it, Enter sends and Undo is offered", async () => {
+test("a decision's choices: a number selects, nothing is sent, another moves it, Esc drops it, Enter sends at once with nothing to undo", async () => {
   const h = await open("s-decision");
   try {
     expect(await h.key("2")).toBe(true);
     expect(h.selected()).toEqual(["1"]);
     expect(h.$("[data-question-option='1']")!.className).toContain("ring-2");
     expect(h.hint()).toBe(KEY_SELECTION_HINT);
+    expect(h.$("[data-waiting-act='send-selected']")!.textContent).toContain("Send “Cedar Verify”");
     expect(h.toast()).toBe("");
-    expect(h.view.container.querySelector("[data-waiting-item='s-decision']")).not.toBeNull(); // not held, not gone
+    expect(h.view.container.querySelector("[data-waiting-item='s-decision']")).not.toBeNull(); // not sent, not gone
     await h.key("1");
     expect(h.selected()).toEqual(["0"]); // another number moves the selection
     await h.key("Escape");
-    expect(h.selected()).toEqual([]); expect(h.hint()).toBeNull();
+    expect(h.selected()).toEqual([]); expect(h.hint()).toBeNull(); expect(h.$("[data-waiting-act='send-selected']")).toBeNull();
     expect(h.view.container.querySelector("[data-waiting-item='s-decision']")).not.toBeNull();
+    expect(h.sentTo("/choose").length).toBe(0);
     await h.key("2"); await h.key("Enter");
-    expect(h.toast()).toContain("Answered “Cedar Verify”");
-    expect(h.toast()).toContain("Undo"); // the five-second hold with its Undo is unchanged
+    expect(h.sentTo("/choose").length).toBe(1);
+    expect(h.sentTo("/choose")[0]!.body).toMatchObject({ optionId: "c" });
+    expect(h.toast()).toContain("Answered");
+    expect(h.view.container.textContent).not.toMatch(/Undo|sending in/);
     expect(h.view.container.querySelector("[data-waiting-item='s-decision']")).toBeNull();
     expect(h.hint()).toBeNull();
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
 
-test("a mouse or touch press on a choice still sends at once, with no Enter", async () => {
+test("a mouse or touch press on a choice only selects it; the Send button sends it", async () => {
   const h = await open("s-decision");
   try {
     await act(async () => { h.$("[data-question-option='0']")!.click(); });
-    expect(h.toast()).toContain("Answered “Harbor ID”");
-    expect(h.selected()).toEqual([]);
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+    expect(h.selected()).toEqual(["0"]); expect(h.hint()).toBe(KEY_SELECTION_HINT);
+    expect(h.sentTo("/choose").length).toBe(0); expect(h.toast()).toBe("");
+    // pressing another one moves the selection, still nothing sent
+    await act(async () => { h.$("[data-question-option='1']")!.click(); });
+    expect(h.selected()).toEqual(["1"]); expect(h.sentTo("/choose").length).toBe(0);
+    // the Send button has the focus, so Enter from the keyboard is its press too
+    expect(document.activeElement).toBe(h.$("[data-waiting-act='send-selected']"));
+    await act(async () => { h.$("[data-waiting-act='send-selected']")!.click(); await new Promise(r => setTimeout(r, 15)); });
+    expect(h.sentTo("/choose").length).toBe(1);
+    expect(h.sentTo("/choose")[0]!.body).toMatchObject({ optionId: "c" });
+    expect(h.toast()).toContain("Answered");
+    expect(h.view.container.textContent).not.toMatch(/Undo|sending in/);
+  } finally { await h.view.unmount() }
 });
 
-test("a single-answer question works the same way: the digit selects, Enter sends", async () => {
+test("a single-answer question works the same way: a digit or a press selects, Enter or Send sends", async () => {
   const h = await open("s-question");
   try {
     await h.key("2");
     expect(h.selected()).toEqual(["1"]); expect(h.hint()).toBe(KEY_SELECTION_HINT); expect(h.toast()).toBe("");
+    expect(h.sentTo("/answer").length).toBe(0);
     await h.key("Enter");
-    expect(h.toast()).toContain("Answered “Direction B”");
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+    expect(h.sentTo("/answer")[0]!.body).toMatchObject({ answersById: { c: ["Direction B"] } });
+    expect(h.toast()).toContain("Answered");
+  } finally { await h.view.unmount() }
+  const pressed = await open("s-question");
+  try {
+    await act(async () => { pressed.$("[data-question-option='0']")!.click(); });
+    expect(pressed.selected()).toEqual(["0"]); expect(pressed.sentTo("/answer").length).toBe(0);
+    await act(async () => { pressed.$("[data-waiting-act='send-selected']")!.click(); await new Promise(r => setTimeout(r, 15)); });
+    expect(pressed.sentTo("/answer")[0]!.body).toMatchObject({ answersById: { c: ["Direction A"] } });
+  } finally { await pressed.view.unmount() }
 });
-
 test("a multi-select: a digit toggles that option (no hint, nothing sent), Enter and Ctrl+Enter send every ticked one", async () => {
   for (const send of [{ key: "Enter", init: {} }, { key: "Enter", init: { ctrlKey: true } }]) {
     const h = await open("s-multi");
@@ -148,8 +169,8 @@ test("a multi-select: a digit toggles that option (no hint, nothing sent), Enter
       expect(h.hint()).toBeNull(); expect(h.toast()).toBe("");
       await h.key("3"); await h.key("3"); // toggled off and on again
       await h.key(send.key, send.init);
-      expect(h.toast()).toContain("Answered “iOS, Web”");
-    } finally { await h.view.unmount(); flushHeldAnswers(); }
+      expect(h.sentTo("/answer")[0]!.body).toMatchObject({ answersById: { p: ["iOS", "Web"] } });
+    } finally { await h.view.unmount() }
   }
 });
 
@@ -212,7 +233,7 @@ test("a selection never follows you to another request: moving with j/k, or open
     await h.key("2");
     await act(async () => { h.view.container.querySelector<HTMLElement>("[data-waiting-item='s-approval']")!.click(); });
     expect(h.selected()).toEqual([]); expect(getKeySelection()).toBeNull();
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
 
 test("in a text field digits and letters type, Enter is the field's, and the field taking the focus drops a selection", async () => {
@@ -232,7 +253,7 @@ test("in a text field digits and letters type, Enter is the field's, and the fie
     // Enter in a field is the field's (an empty one just does nothing): the window sends nothing, selects nothing
     await h.key("Enter", {}, field);
     expect(h.toast()).toBe(""); expect(h.selected()).toEqual([]);
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
 
 test("with the focus on a button of the detail, plain Enter stays that button's and sends nothing", async () => {

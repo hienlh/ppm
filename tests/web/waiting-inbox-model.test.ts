@@ -128,14 +128,17 @@ describe("keyboard", () => {
 describe("what the toast says after a request left", () => {
   const left = (kind: AssistantCard["kind"], status: AssistantCard["status"], answer: Partial<NonNullable<AssistantCard["answer"]>>) =>
     card("x", kind, "a", 1, { status, answer: { by: "user", channel: "ppm", at: 1, ...answer } as AssistantCard["answer"] });
-  it("marking a report read can be undone; dismissing a decision and answering cannot (the server only restores reports)", () => {
-    expect(departureText(left("needs_decision", "dismissed", {}))).toEqual({ text: "Dismissed", canUndo: false });
-    expect(departureText(left("done", "dismissed", {}))).toEqual({ text: "Marked as read", canUndo: true });
-    expect(departureText(left("needs_decision", "answered", { choice: { id: "m", label: "Merge now" } }))).toEqual({ text: "Answered “Merge now”", canUndo: false });
-    expect(departureText(left("approval", "answered", { approved: false }))).toEqual({ text: "Denied “Title x”", canUndo: false });
-    expect(departureText(left("question", "answered", { channel: "telegram" }))).toEqual({ text: "Answered “Title x” on Telegram", canUndo: false });
+  it("says what happened, and offers nothing to take it back", () => {
+    expect(departureText(left("needs_decision", "dismissed", {}))).toBe("Dismissed");
+    expect(departureText(left("done", "dismissed", {}))).toBe("Marked as read");
+    expect(departureText(left("needs_decision", "answered", { choice: { id: "m", label: "Merge now" } }))).toBe("Answered “Merge now”");
+    expect(departureText(left("approval", "answered", { approved: false }))).toBe("Denied “Title x”");
+    expect(departureText(left("question", "answered", { channel: "telegram" }))).toBe("Answered “Title x” on Telegram");
   });
-  it("says nothing for what someone else did to the card", () => {
+  it("calls words typed on a card a reply, which the manager answers with a card", () => {
+    expect(departureText(left("needs_decision", "answered", { note: "You replied in PPM" }))).toBe("Reply sent");
+    expect(departureText(left("done", "answered", { note: "You replied on Telegram", channel: "telegram" }))).toBe("Reply sent on Telegram");
+  });  it("says nothing for what someone else did to the card", () => {
     expect(departureText(left("done", "dismissed", { by: "manager" }))).toBeNull();
     expect(departureText(left("done", "dismissed", { by: "ppm" }))).toBeNull();
     expect(departureText(left("done", "dismissed", { bulk: { batch: "b", olderThanDays: 0, by: "user" } }))).toBeNull();

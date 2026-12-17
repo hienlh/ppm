@@ -6,7 +6,6 @@ const { waitingLayout, WAITING_NARROW_REM, WAITING_WIDE_REM } = await import("..
 const { WaitingWindow } = await import("../../src/web/components/assistant/waiting/waiting-window");
 const { useOpenCardsStore } = await import("../../src/web/stores/assistant-open-cards-store");
 const { useAssistantCardsStore } = await import("../../src/web/stores/assistant-cards-store");
-const { flushHeldAnswers } = await import("../../src/web/components/assistant/waiting/waiting-held-answers");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
 afterAll(uninstallDom);
 
@@ -61,7 +60,7 @@ test("narrow: one column, the list first, then a request with a Back button", as
     expect(back.className).toContain("@[40rem]/win:hidden");
     await act(async () => { back.click(); });
     expect(h.$("[data-waiting-pane]")!.classList.contains("hidden")).toBe(false);
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
 
 test("narrow: answering opens the next request's detail, and with none left the all-caught-up screen", async () => {
@@ -73,7 +72,7 @@ test("narrow: answering opens the next request's detail, and with none left the 
     expect(h.$("[data-waiting-pane]")!.classList.contains("hidden")).toBe(true);
     await act(async () => { useOpenCardsStore.setState({ cards: [] }); });
     expect(h.$("[data-waiting-empty]")?.textContent).toContain("all caught up");
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
 
 test("medium: a collapsed sidebar beside the request, opening as the full list over it", async () => {
@@ -91,7 +90,7 @@ test("medium: a collapsed sidebar beside the request, opening as the full list o
     await act(async () => { h.$("[data-waiting-pane] [data-waiting-item='c']")!.click(); });
     expect(h.$("[data-waiting-pane]")).toBeNull();
     expect(h.$("[data-waiting-detail]")?.getAttribute("data-waiting-detail")).toBe("c");
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
 
 test("wide: the list and the request side by side, as before", async () => {
@@ -102,5 +101,5 @@ test("wide: the list and the request side by side, as before", async () => {
     expect(h.$("[data-waiting-pane]")?.getAttribute("data-waiting-pane")).toBe("wide");
     expect(h.$("[data-waiting-pane]")!.className).toContain("w-[340px]");
     expect(h.$("[data-waiting-detail]")?.getAttribute("data-waiting-detail")).toBe("a");
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });

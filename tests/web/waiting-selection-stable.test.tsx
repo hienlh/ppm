@@ -5,7 +5,6 @@ const { act } = await import("react");
 const { WaitingWindow } = await import("../../src/web/components/assistant/waiting/waiting-window");
 const { useOpenCardsStore } = await import("../../src/web/stores/assistant-open-cards-store");
 const { useAssistantCardsStore } = await import("../../src/web/stores/assistant-cards-store");
-const { flushHeldAnswers, holdSend } = await import("../../src/web/components/assistant/waiting/waiting-held-answers");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
 afterAll(uninstallDom);
 
@@ -37,7 +36,7 @@ test("a card that arrives, even an urgent one sorting to the top, never takes th
     // an older card turning up (a reopened one) sorts above everything and still changes nothing on screen
     await h.set([card("old", 90), card("urgent", 1, { kind: "urgent" }), a, b, c]);
     expect(h.shown()).toBe("b");
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
 
 test("when the open request leaves, the next one in the walking order opens, not the top and not a card that just arrived", async () => {
@@ -51,7 +50,7 @@ test("when the open request leaves, the next one in the walking order opens, not
     // b is answered and leaves: c opens, the neighbour it had
     await h.set([c, d, card("fresh", 1)]);
     expect(h.shown()).toBe("c");
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
 
 test("answering the last card of the list opens the one before it", async () => {
@@ -61,26 +60,22 @@ test("answering the last card of the list opens the one before it", async () => 
     expect(h.shown()).toBe("c");
     await h.set([a, b]);
     expect(h.shown()).toBe("b");
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
 
-test("a card answered here and held, then back in the list when its answer went out, does not pull the screen back", async () => {
+test("an answered card leaves at once and the next one opens; the same card coming back later does not pull the screen back", async () => {
   const a = card("a", 30), b = card("b", 20), c = card("c", 10);
   const h = await open([a, b, c], "a");
   try {
     expect(h.shown()).toBe("a");
-    // the user answers a: it is hidden for the undo window, and b opens
-    holdSend(a, "Answered Yes", async () => true, 5);
-    await act(async () => { await new Promise(r => setTimeout(r, 1)); });
+    // the user sends a: the server takes it, a leaves the list, b (its neighbour) opens
+    await h.set([b, c]);
     expect(h.shown()).toBe("b");
-    // the answer goes out and a is still in the store (the server kept it open): b stays
-    await act(async () => { await new Promise(r => setTimeout(r, 30)); });
-    expect(h.shown()).toBe("b");
+    // a comes back (the server reopened it, or it was restored) and a new card arrives: b stays
     await h.set([a, b, c, card("late", 2)]);
     expect(h.shown()).toBe("b");
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });
-
 test("the open request keeps its scroll position while another card updates", async () => {
   const a = card("a", 30, { body: "line\n\n".repeat(80) }), b = card("b", 20);
   const h = await open([a, b], "a");
@@ -90,5 +85,5 @@ test("the open request keeps its scroll position while another card updates", as
     await h.set([a, card("b", 20, { title: "Title b, updated", updatedAt: NOW + 5 }), card("n", 1)]);
     expect(h.shown()).toBe("a");
     expect(scroller().scrollTop).toBe(120);
-  } finally { await h.view.unmount(); flushHeldAnswers(); }
+  } finally { await h.view.unmount() }
 });

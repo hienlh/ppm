@@ -26,7 +26,7 @@ import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
 import { CardVoiceCapture } from "./card-voice-reply-parts";
 import { useCardWindow } from "./card-window-context";
 import { WaitingQuestionForm } from "../waiting/waiting-question-form";
-import { holdQuestionAnswer } from "../waiting/waiting-held-answers";
+import { sendQuestionAnswer } from "../waiting/waiting-answer-send";
 import { ApprovalActionsStickyContext, CappedBlock } from "@/components/chat/approval-card-long-content";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
@@ -209,7 +209,7 @@ export function QuestionMirrorCard({ card, onCard }: Props) {
       look={{ label: many ? `${questions.length} questions` : "Needs your answer", Icon: CircleHelp, tone: "need" }}
       error={error}
       secondary={windowCard ? undefined : <OpenChat card={card} />}
-      actions={inInbox ? <WaitingQuestionForm questions={asked} busy={busy} voiceTarget={voiceTarget} onSubmit={answersById => { if (!busy) holdQuestionAnswer(card, answersById); }} /> : undefined}
+      actions={inInbox ? <WaitingQuestionForm questions={asked} busy={busy} voiceTarget={voiceTarget} onSubmit={answersById => { if (!busy) void sendQuestionAnswer(card, answersById); }} /> : undefined}
     >
       {inInbox ? (
         <div className="space-y-3" data-card-question-form="">

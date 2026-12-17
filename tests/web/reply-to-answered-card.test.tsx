@@ -5,7 +5,6 @@ const { act } = await import("react");
 const { ReportActions } = await import("../../src/web/components/assistant/cards/report-actions");
 const { WaitingWindow } = await import("../../src/web/components/assistant/waiting/waiting-window");
 const { useOpenCardsStore } = await import("../../src/web/stores/assistant-open-cards-store");
-const { flushHeldAnswers } = await import("../../src/web/components/assistant/waiting/waiting-held-answers");
 const { sendDecision, sendAllDecisions } = await import("../../src/web/lib/decision-set/decision-set-send");
 const { cardReplyTarget } = await import("../../src/web/stores/assistant-card-reply-store");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
@@ -212,7 +211,7 @@ test("a decision answered elsewhere while the user typed: Send reply asks, Send 
     const $ = (s: string) => view.container.querySelector<HTMLElement>(s);
     await typeInto($("[data-decision-reply]") as HTMLTextAreaElement, "also, a question");
     await act(async () => { $("[data-decision-send]")!.click(); });
-    await act(async () => { flushHeldAnswers(); await new Promise(r => setTimeout(r, 30)); });
+    await act(async () => { await new Promise(r => setTimeout(r, 30)); });
     const replies = () => seen.filter(s => s.url.includes("/reply"));
     expect(replies().length).toBe(1);
     expect(replies()[0]!.body.force).toBeUndefined();
@@ -224,5 +223,5 @@ test("a decision answered elsewhere while the user typed: Send reply asks, Send 
     await act(async () => { button!.click(); await new Promise(r => setTimeout(r, 30)); });
     expect(replies().length).toBe(2);
     expect(replies()[1]!.body).toMatchObject({ text: "also, a question", force: true });
-  } finally { await view.unmount(); flushHeldAnswers(); }
+  } finally { await view.unmount() }
 });
