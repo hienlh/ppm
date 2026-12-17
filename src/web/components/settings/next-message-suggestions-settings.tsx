@@ -7,12 +7,18 @@ import { api } from "@/lib/api-client";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import { NEXT_MESSAGE_SUGGESTIONS_PATH } from "@/lib/next-message-suggestion";
 import {
-  DEFAULT_SUGGESTION_MODEL, SUGGESTION_LIMITS, resolveSuggestionSettings, type NextMessageSuggestionSettings,
+  SUGGESTION_LIMITS, resolveSuggestionSettings, type NextMessageSuggestionSettings,
 } from "../../../shared/next-message-suggestions";
+import type { ModelOption } from "../../../types/chat";
 
 interface SuggestionSettingsResponse {
   settings: NextMessageSuggestionSettings;
   spentTodayUsd: number;
+}
+
+async function fetchProviderModels(provider: string): Promise<ModelOption[]> {
+  const list = await api.get<ModelOption[]>(`/api/settings/ai/providers/${encodeURIComponent(provider)}/models`);
+  return Array.isArray(list) ? list : [];
 }
 
 /** The route's answer, checked: anything without a settings object is an error, not defaults. */
@@ -27,7 +33,7 @@ function parseResponse(raw: unknown): SuggestionSettingsResponse {
 
 /**
  * Settings → AI Provider: next-message suggestions (`src/shared/next-message-suggestions.ts`).
- * Switches save at once; the model and the daily cap save on blur, like the fields above them.
+ * Switches and selects save at once; the daily cap saves on blur, like the fields above it.
  * A refused save shows the server's message under the section and puts the saved values back.
  */
 export function NextMessageSuggestionsSettings({ providers, compact, labelSize, fieldGap }: {
@@ -40,6 +46,10 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
   const [data, setData] = useState<SuggestionSettingsResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
   // Bumped on every load and save, so the uncontrolled inputs show what the server now holds.
   const [revision, setRevision] = useState(0);
 
@@ -51,6 +61,32 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
   useEffect(load, [load]);
   useSettingsChanged("ai", load);
 
+  const currentProvider = data?.settings.provider;
+  const providerRegistered = !!currentProvider && providers.some((p) => p.id === currentProvider);
+  const modelsKey = currentProvider ? `${currentProvider}:${providerRegistered ? "1" : "0"}` : null;
+
+  useEffect(() => {
+    if (!currentProvider || !modelsKey || loadedKey === modelsKey) return;
+    let active = true;
+    setModels([]);
+    setModelsLoading(true);
+    fetchProviderModels(currentProvider)
+      .then((list) => {
+        if (!active) return;
+        setModels(list);
+        setLoadedKey(modelsKey);
+      })
+      .catch(() => {
+        if (!active) return;
+        setModels([]);
+        setLoadedKey(modelsKey);
+      })
+      .finally(() => {
+        if (active) setModelsLoading(false);
+      });
+    return () => { active = false; };
+  }, [currentProvider, modelsKey, loadedKey]);
+
   const save = async (patch: Partial<NextMessageSuggestionSettings>) => {
     setSaving(true);
     setError(null);
@@ -60,6 +96,39 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
       setError((e as Error).message);
     } finally {
       setRevision((r) => r + 1);
+      setSaving(false);
+    }
+  };
+
+  const handleProviderChange = async (nextProvider: string) => {
+    if (!data || nextProvider === data.settings.provider) return;
+    setSaving(true);
+    setSwitchingProvider(true);
+    setError(null);
+    try {
+      let nextModels: ModelOption[] = [];
+      try {
+        nextModels = await fetchProviderModels(nextProvider);
+      } catch {
+        nextModels = [];
+      }
+      const keepCurrent = nextModels.some((m) => m.value === data.settings.model);
+      const pickedModel = keepCurrent
+        ? undefined
+        : (nextModels.find((m) => m.isDefault)?.value ?? nextModels[0]?.value);
+      const patch: Partial<NextMessageSuggestionSettings> = pickedModel
+        ? { provider: nextProvider, model: pickedModel }
+        : { provider: nextProvider };
+      const saved = parseResponse(await api.put<unknown>(NEXT_MESSAGE_SUGGESTIONS_PATH, patch));
+      const nextRegistered = providers.some((p) => p.id === nextProvider);
+      setModels(nextModels);
+      setLoadedKey(saved.settings.provider === nextProvider ? `${nextProvider}:${nextRegistered ? "1" : "0"}` : null);
+      setData(saved);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setRevision((r) => r + 1);
+      setSwitchingProvider(false);
       setSaving(false);
     }
   };
@@ -89,6 +158,13 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
   const s = data.settings;
   // The saved provider stays choosable even when chat cannot reach it right now.
   const providerOptions = providers.some((p) => p.id === s.provider) ? providers : [...providers, { id: s.provider, name: s.provider }];
+  const isLoadingModels = switchingProvider || modelsLoading || loadedKey !== modelsKey;
+  // A saved model missing from the provider's list (custom, retired, or load failed) stays selected.
+  const modelOptions = isLoadingModels
+    ? []
+    : s.model && !models.some((m) => m.value === s.model)
+      ? [...models, { value: s.model, label: s.model }]
+      : models;
   const { min: capMin, max: capMax } = SUGGESTION_LIMITS.daily_budget_usd;
 
   return (
@@ -98,31 +174,31 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
         (v) => void save({ enabled: v }))}
 
       <div className="grid gap-2 sm:grid-cols-2">
-        <div className={fieldGap}>
+        <div className={`min-w-0 ${fieldGap}`}>
           <Label htmlFor="ai-suggestions-provider" className={labelClass}>Suggestion model provider</Label>
-          <Select value={s.provider} disabled={saving} onValueChange={(provider) => void save({ provider })}>
+          <Select value={s.provider} disabled={saving} onValueChange={(provider) => void handleProviderChange(provider)}>
             <SelectTrigger id="ai-suggestions-provider" className={`w-full ${compact ? "h-7 text-[11px]" : ""}`}><SelectValue /></SelectTrigger>
             <SelectContent>
               {providerOptions.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
             </SelectContent>
           </Select>
         </div>
-        <div className={fieldGap}>
+        <div className={`min-w-0 ${fieldGap}`}>
           <Label htmlFor="ai-suggestions-model" className={labelClass}>Suggestion model</Label>
-          <Input
-            key={`model-${revision}`}
-            id="ai-suggestions-model"
-            defaultValue={s.model}
-            placeholder={DEFAULT_SUGGESTION_MODEL}
-            disabled={saving}
-            className={inputClass}
-            onBlur={(e) => {
-              const model = e.target.value.trim();
-              // A cleared field shows the saved model again rather than looking saved.
-              if (!model) { e.target.value = s.model; return; }
-              if (model !== s.model) void save({ model });
+          <Select
+            value={isLoadingModels ? "" : s.model}
+            disabled={saving || isLoadingModels}
+            onValueChange={(model) => {
+              if (model && model !== s.model) void save({ model });
             }}
-          />
+          >
+            <SelectTrigger id="ai-suggestions-model" className={`w-full ${compact ? "h-7 text-[11px]" : ""}`}>
+              <SelectValue placeholder={isLoadingModels ? "Loading models..." : "Select model"} />
+            </SelectTrigger>
+            <SelectContent className="max-h-[300px]">
+              {modelOptions.map((opt) => <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>)}
+            </SelectContent>
+          </Select>
         </div>
       </div>
 
