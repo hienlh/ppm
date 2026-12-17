@@ -232,7 +232,7 @@ fn spawn_announce(s: &Server, settled: Settled) {
     handle.spawn(async move { announce(&s, &settled).await });
 }
 
-fn open(s: &Server) -> Option<Connection> {
+fn open(s: &Server) -> Option<crate::storage::Db> {
     crate::storage::open_known(&s.home, Some(s.db_id)).ok()
 }
 

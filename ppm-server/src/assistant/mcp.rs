@@ -580,6 +580,7 @@ mod tests {
         const NON_ASSISTANT_SESSIONS_TOOLS: &[&str] = &[
             "report_to_assistant",
             "report_withdraw",
+            "report_reply",
             "report_update",
             "open_for_user",
             "manager_spec_status",

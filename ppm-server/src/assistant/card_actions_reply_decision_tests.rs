@@ -194,7 +194,7 @@ async fn a_reply_answers_every_kind_of_card_and_only_a_reply_owes_an_answer() {
     for kind in ["needs_decision", "urgent", "done", "failed"] {
         let rig = decision_with(json!({}));
         rig.db.lock().unwrap().execute("UPDATE assistant_cards SET kind=?1 WHERE id='c'", [kind]).unwrap();
-        let sent = reply_to_card("c", &json!({"text":"Why?"}), Actor::default(), &rig, &rig, &rig).await.unwrap();
+        let sent = reply_to_card("c", &json!({"text":"Why?"}), Actor::ppm(), &rig, &rig, &rig).await.unwrap();
         assert_eq!(sent.card["status"], "answered", "{kind}");
         let call = rig.forwards.lock().unwrap().calls.last().unwrap().clone();
         assert_eq!(call["how"]["followUp"]["channel"], "ppm", "{kind}: the words are followed until the manager answers");

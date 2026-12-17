@@ -81,8 +81,8 @@ fn with_no_card_exactly_one_is_filed_and_a_second_delivery_files_none() {
     assert_eq!(filed["sessionId"], "mgr-1");
     let wake: String = db.query_row("SELECT wake FROM assistant_cards WHERE id=?", [filed["id"].as_str().unwrap()], |r| r.get(0)).unwrap();
     assert_eq!(wake, "none", "PPM's card does not wake the Assistant");
-    // The reply now points at its card, so the notice about its result is that card and not a second message.
-    assert_eq!(requests::get(&db, "old", "r1").unwrap().unwrap()["resultCard"], filed["id"]);
+    // A reply still pending (a plain answer the ledger took as progress) keeps no link, so a later result is not taken as answered.
+    assert!(requests::get(&db, "old", "r1").unwrap().unwrap()["resultCard"].is_null());
     // Delivered again (a replay, a restart): the request is read again and still files nothing.
     let request = requests::get(&db, "old", "r1").unwrap().unwrap();
     let second = settle_in(&db, &request, &[], Some(&text("The build failed on the second job; I re-ran it.")), "turn", &scrub, 101).unwrap();
@@ -347,4 +347,15 @@ fn an_acknowledgement_gets_its_card_and_the_real_result_later_gets_another() {
     let second = settle_in(&db, &request, &[], Some(&text("Fixed and deployed.")), "revision:1", &scrub, 110).unwrap().filed.expect("the result gets its own card");
     assert_eq!(second["body"], "Fixed and deployed.");
     assert_eq!(filed_cards(&db), 2);
+}
+#[test]
+fn a_reply_that_already_has_its_result_points_at_the_card_filed_for_it() {
+    let db = card_store::memory_db();
+    card(&db, "old", "done", "Build report", json!({}));
+    reply(&db, "old", "r1", json!({"channel":"ppm"}));
+    requests::answer(&db, "old", "r1", "Re-ran it: green.", "result", None, 20).unwrap();
+    let request = requests::get(&db, "old", "r1").unwrap().unwrap();
+    let filed = settle_in(&db, &request, &[], Some(&text("Re-ran it: green.")), "turn", &scrub, 100).unwrap().filed.unwrap();
+    // The notice about the result then goes out as that card, not as a second message.
+    assert_eq!(requests::get(&db, "old", "r1").unwrap().unwrap()["resultCard"], filed["id"]);
 }
