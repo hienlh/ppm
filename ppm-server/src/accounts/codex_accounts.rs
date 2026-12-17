@@ -841,6 +841,33 @@ async fn cap_blocks(s: &Server, accounts: &[&Value]) -> Vec<Option<usage_caps::C
     .await;
     read(records.clone()).await.unwrap_or(first)
 }
+/// The once-a-day heads-up for a chat the user opened when its account is past the reserve line: `Some(text)` the
+/// first time on a UTC day, `None` after that. The reserve never holds such a chat back; this only says so.
+pub(crate) async fn reserve_notice(s: &Server, a: &Value, session: &str) -> Option<String> {
+    let percent = codex_reserve::percent_of(a);
+    if percent == 0 {
+        return None;
+    }
+    let usage = usage_of(s, a).await;
+    let now = s.account_codex.now_ms();
+    let (id, session) = (a["id"].as_str().unwrap_or_default().to_owned(), session.to_owned());
+    api::db(s.clone(), move |db| {
+        let waived = codex_reserve::waived(db, &id, &usage, percent, now);
+        let Some(state) = codex_reserve::verdict(&usage, percent, waived, codex_reserve::WorkClass::Ordinary, now).filter(|st| st.blocked) else {
+            return Ok(None);
+        };
+        let today = chrono::DateTime::from_timestamp_millis(now).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+        let key = format!("codex_reserve_notice/{session}");
+        if crate::basic::settings_store::get(db, &key)?.as_ref().and_then(Value::as_str) == Some(today.as_str()) {
+            return Ok(None);
+        }
+        crate::basic::settings_store::put(db, &key, &json!(today))?;
+        Ok(Some(codex_reserve::notice(&state, percent)))
+    })
+    .await
+    .ok()
+    .flatten()
+}
 /// TS `dailyGuardError`: the refusal of a turn on a live chat whose account opted into pacing and is over its cap.
 pub(crate) async fn guard_refusal(s: &Server, a: &Value, class: codex_reserve::WorkClass) -> Option<String> {
     if super::codex_credit_hold::active(a,chrono::Utc::now().timestamp()) { return Some(super::codex_credit_hold::message(a)); }

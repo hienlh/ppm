@@ -152,3 +152,35 @@ async fn before_the_last_two_days_the_reserve_is_not_waived() {
     chat(&server, "code", Some(("code", "ai")));
     assert!(session_login(server.clone(), "code".into(), "codex").await.is_err());
 }
+
+/// A chat the user opened is told once a day, never stopped, when its account passes the line; no other chat is
+/// told, and nothing is said below the line.
+#[tokio::test]
+async fn a_chat_the_user_opened_is_told_once_a_day_and_never_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), MID_WEEK, 0.75);
+    chat(&server, "mine", None);
+    chat(&server, "mine-declared", Some(("code", "user")));
+    chat(&server, "code", Some(("code", "ai")));
+    chat(&server, "media", Some(("media", "ai")));
+    for id in ["mine", "mine-declared", "code", "media"] {
+        let db = server._db_anchor.lock().unwrap();
+        bind(&db, id, "codex", "c0").unwrap();
+    }
+    let notice = |id: &str| codex_reserve_notice(server.clone(), id.to_owned());
+    let first = notice("mine").await.expect("told the first time");
+    assert!(first.contains("75%") && first.contains("nothing is stopped"), "{first}");
+    assert_eq!(notice("mine").await, None, "once a day");
+    assert!(notice("mine-declared").await.is_some(), "each chat has its own day");
+    assert_eq!(notice("code").await, None, "an AI-made ordinary chat is held back, not told");
+    assert_eq!(notice("media").await, None);
+    assert_eq!(notice("unbound").await, None);
+    // The chat is never refused, whatever it was told.
+    assert!(session_login(server.clone(), "mine".into(), "codex").await.unwrap().is_some());
+    assert_eq!(codex_turn_guard(server.clone(), "mine".into()).await.unwrap(), None);
+    // The next UTC day it is told again, and below the line it is told nothing.
+    server.account_codex.set_clock(MID_WEEK + 24 * 60 * 60 * 1000);
+    assert!(notice("mine").await.is_some());
+    server.account_codex.set_quota("c0", weekly(0.40));
+    assert_eq!(notice("mine-declared").await, None);
+}

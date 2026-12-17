@@ -422,6 +422,29 @@ pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Optio
     })
 }
 
+/// The heads-up for a chat the user opened whose Codex account is past its reserve line: once a day, never a refusal.
+/// `None` for every other chat, for a chat on no account yet, and after the day's notice.
+pub(crate) async fn codex_reserve_notice(s: Server, session: String) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    let key = session.clone();
+    let account = api::db(s.clone(), move |db| {
+        if chat_work_kind::class_of_session(db, &key) != codex_reserve::WorkClass::UserOwned {
+            return Ok(None);
+        }
+        let id: Option<String> = db
+            .query_row("SELECT account FROM managed_session_accounts WHERE provider='codex' AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)", [&key], |r| r.get(0))
+            .optional()?;
+        match id {
+            Some(id) => store::account(db, "codex", &id),
+            None => Ok(None),
+        }
+    })
+    .await
+    .ok()
+    .flatten()?;
+    codex_accounts::reserve_notice(&s, &account, &session).await
+}
+
 pub(crate) async fn session_login(
     s: Server,
     session: String,

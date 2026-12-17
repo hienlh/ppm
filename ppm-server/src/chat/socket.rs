@@ -8747,6 +8747,10 @@ impl Turn {
                 return Ok(());
             }
         }
+        // A chat the user opened is never held back by the Codex reserve; once a day it is told its account is past the line.
+        if let Some(note) = crate::accounts::codex_reserve_notice(self.server.clone(), self.id.clone()).await {
+            self.emit(json!({"type":"status_update","phase":"notice","message":note}));
+        }
         let spec_access = if self.project == "__assistant__" {
             Some(crate::specs::mcp::Access::new_scoped(&self.server, &self.project, &self.id, false, true)?)
         } else if !design && !extension {

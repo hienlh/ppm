@@ -140,6 +140,15 @@ pub(crate) fn message(state: &ReserveState, percent: u8) -> String {
     )
 }
 
+/// What a chat the user opened is told, once a day, when its account has passed the line: a heads-up, since the
+/// reserve never holds such a chat back.
+pub(crate) fn notice(state: &ReserveState, percent: u8) -> String {
+    format!(
+        "Heads-up: this Codex account has used {}% of its week. The last {percent}% is kept for images, video and scripts, and PPM's own helper chats may not spend it. This chat is yours, so nothing is stopped; you may want to leave that share alone.",
+        (state.used * 100.0).round(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
