@@ -533,6 +533,32 @@ impl Chats {
         }
         None
     }
+    /// What will start the chat's next turn by itself, or keeps it busy now, for PPM's own wakes (ppm/371): `running`
+    /// (a turn runs), `card` (a card waits for the user), `queued` (a message waits), `background` (its CLI runs a
+    /// background task), `followup` (its CLI is answering one's end); `None` when nothing will.
+    pub(crate) fn wake_blocker(&self, id: &str) -> Option<&'static str> {
+        for handle in &self.handles() {
+            let state = handle.state.lock().unwrap();
+            let preview = handle.preview.lock().unwrap();
+            if state["sessionId"] != id && preview.canonical.as_deref() != Some(id) {
+                continue;
+            }
+            return if state["phase"] != "idle" {
+                Some("running")
+            } else if !state["pendingApproval"].is_null() || handle.cards.lock().unwrap().queued_count() > 0 {
+                Some("card")
+            } else if state["queue"].as_array().is_some_and(|q| !q.is_empty()) {
+                Some("queued")
+            } else if !preview.running_tasks.is_empty() || !preview.live_tasks.is_empty() || preview.shells.any_live() {
+                Some("background")
+            } else if preview.background_followup_active {
+                Some("followup")
+            } else {
+                None
+            };
+        }
+        None
+    }
     /// What next-message suggestions read of a live chat (TS `liveState` + `hasBackgroundWork` + `entry.liveMode`).
     pub(crate) fn suggestion_live(&self, id: &str) -> Option<crate::suggestions::LiveFacts> {
         for handle in &self.handles() {
@@ -1761,6 +1787,56 @@ impl Chats {
             }
         }
         released
+    }
+    /// Every open chat with background work, or whose CLI PPM holds between turns, and why it is held: what the PPM
+    /// Assistant's `background_work` tool lists (ppm/371). Chats with background work come first. Commands are passed
+    /// through the log secret rules.
+    pub(crate) fn background_snapshot(&self) -> Vec<Value> {
+        let snapshot: Vec<Handle> = self.0.lock().unwrap().values().cloned().collect();
+        let mut busy = Vec::new();
+        let mut warm = Vec::new();
+        for handle in snapshot {
+            if handle.is_deleted() {
+                continue;
+            }
+            let state = handle.state.lock().unwrap();
+            let p = handle.preview.lock().unwrap();
+            let shells: Vec<Value> = p
+                .shells
+                .list()
+                .into_iter()
+                .filter(|s| s["status"] != "stopped")
+                .map(|mut s| {
+                    let command = crate::logs::redact::redact_log_text(s["command"].as_str().unwrap_or(""));
+                    s["command"] = json!(crate::chat::background_wake::clip_command(&command));
+                    s
+                })
+                .collect();
+            let background = !p.running_tasks.is_empty() || !p.live_tasks.is_empty() || !shells.is_empty();
+            if !background && !p.background_followup_active && !p.warm {
+                continue;
+            }
+            let held = if background {
+                "a background task runs in it: PPM keeps its CLI (a memory_wait does not release it, that would end the task)"
+            } else if p.background_followup_active {
+                "its CLI is answering the end of a background task"
+            } else {
+                "kept warm between turns (released when idle, under memory pressure or on memory_wait)"
+            };
+            let entry = json!({
+                "sessionId": p.canonical.clone().unwrap_or_else(|| state["sessionId"].as_str().unwrap_or("").to_owned()),
+                "project": handle.project,
+                "provider": handle.provider.as_str(),
+                "phase": state["phase"],
+                "cliHeld": held,
+                "backgroundTasks": p.live_tasks,
+                "runningShells": shells,
+                "taskEndsNotYetAnswered": p.task_ends.len(),
+            });
+            if background || p.background_followup_active { busy.push(entry) } else { warm.push(entry) }
+        }
+        busy.extend(warm);
+        busy
     }
     /// `enforceWarmIdleCap`: past `MAX_WARM_IDLE` chats holding a Claude CLI with no tab watching, the longest quiet
     /// lose theirs (`warm_idle_cap`).

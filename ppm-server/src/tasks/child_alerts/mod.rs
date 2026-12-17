@@ -8,9 +8,12 @@ pub(crate) mod alerts;
 pub(crate) mod findings;
 mod ordered;
 pub(crate) mod runner;
+pub(crate) mod stall_wakes;
 pub(crate) mod target;
 pub(crate) mod teller;
+pub(crate) mod wait_chains;
 pub(crate) mod wake_debts;
+pub(crate) mod wake_settings;
 
 #[cfg(test)]
 mod tests;
@@ -134,6 +137,45 @@ impl Env for LiveEnv {
     fn tell_assistant(&self, news: Vec<MemoryWaitNews>) {
         crate::assistant::memory_wait_news::source().add(news);
     }
+    fn wake_settings(&self) -> wake_settings::WakeSettings {
+        self.db().map_or_else(wake_settings::WakeSettings::default, |db| wake_settings::read(&db))
+    }
+    fn chat_facts(&self, session_id: &str) -> Option<stall_wakes::ChatFacts> {
+        let mut facts = target::wake_facts(&*self.db()?, session_id)?;
+        // What only the live server knows comes first: it says the chat is busy now, not later.
+        let live = self.0.chats.session_live(session_id);
+        let waker = if live.as_ref().is_some_and(|l| l.card) {
+            Some("card")
+        } else if let Some(blocker) = self.0.chats.wake_blocker(session_id) {
+            Some(blocker)
+        } else if self.0.memory_waits.is_waiting(session_id) {
+            Some("memory_wait")
+        } else {
+            facts.waker
+        };
+        facts.waker = waker;
+        Some(facts)
+    }
+    fn wake_chat(&self, session_id: &str, project_name: &str, text: String) -> ports::BoxFut<Result<bool, String>> {
+        let (s, session, project) = (self.0.clone(), session_id.to_owned(), project_name.to_owned());
+        Box::pin(async move { crate::chat::socket::deliver_system_note(s, project, session, "claude".into(), text).await.map_err(|e| e.1) })
+    }
+}
+
+/// The running chat alerts, for the doors that feed them outside the lifecycle (`send_to_session`) and for the
+/// Assistant's `background_work`.
+static RUNNER: std::sync::OnceLock<Arc<Runner>> = std::sync::OnceLock::new();
+
+/// A chat wrote to another through `send_to_session` (ppm/371 wait chains). `wait`: the sender blocks for the answer.
+pub(crate) fn chat_message_sent(from: &str, to: &str, text: &str, wait: bool) {
+    if let Some(runner) = RUNNER.get() {
+        runner.on_send(from, to, text, wait);
+    }
+}
+
+/// The chats PPM will wake if they stay quiet (stall wakes, wait chains), for the Assistant's `background_work`.
+pub(crate) fn watch_snapshot() -> Vec<Value> {
+    RUNNER.get().map(|r| r.watch_snapshot()).unwrap_or_default()
 }
 
 /// "its background task `npm test` ended (killed)": the command folded and cut to 80 characters, else the task's id.
@@ -161,6 +203,7 @@ pub(crate) fn background_task_ended(session_id: String, task_id: &str, command: 
 pub(crate) fn start(s: Server) {
     let Some(ports) = ports::get() else { return };
     let runner = Runner::new(Arc::new(LiveEnv(s)));
+    let _ = RUNNER.set(runner.clone());
     let mut events = ports.lifecycle.subscribe();
     let listener = runner.clone();
     tokio::spawn(async move {

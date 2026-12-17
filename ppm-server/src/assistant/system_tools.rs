@@ -30,6 +30,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "jira_config_get",
     "codex_quota_status",
     "codex_usage_curve",
+    "background_work",
 ];
 
 pub(crate) const SYSTEM_TOOL_MAX_BYTES: usize = 32 * 1024;
@@ -223,6 +224,7 @@ pub(crate) async fn call(s: &Server, session: &str, name: &str, args: &Value) ->
         "jira_config_get" => jira_config_get(s, session, &args).await,
         "codex_quota_status" => super::codex_quota_tools::status(s).await,
         "codex_usage_curve" => super::codex_quota_tools::curve(s, &args).await,
+        "background_work" => super::background_work_tool::call(s, &args).await,
         _ => Err(format!("Unknown system tool: {name}")),
     }
 }

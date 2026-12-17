@@ -542,6 +542,8 @@ async fn call_inner(
     .await;
     let (delivered, wait) = match outcome {
         Ok(v) => {
+            // A message that asks for an answer opens a wait chain; any message answers the receiver's (ppm/371).
+            crate::tasks::child_alerts::chat_message_sent(&from.id, &to.id, message, args["wait"] == true);
             if let Some(claim) = manager_body_claim {
                 claim.keep();
             }

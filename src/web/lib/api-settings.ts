@@ -271,6 +271,10 @@ export interface AISettings {
   memory_block_free_gb?: number;
   idle_cli_release_minutes?: number;
   chat_memory_max_gb?: number;
+  /** PPM wakes a quiet chat on duty after this many minutes (10 when unset, 0 = off): `src/shared/chat-wakes.ts`. */
+  stall_wake_minutes?: number;
+  /** PPM wakes a chat another chat waits on after this many minutes (15 when unset, 0 = off). */
+  wait_chain_wake_minutes?: number;
   /** The machine guard: commands PPM refuses for every chat on this machine. A PUT may send any part of it. */
   machine_guard?: MachineGuardSettings;
   providers: Record<string, AIProviderSettings>;

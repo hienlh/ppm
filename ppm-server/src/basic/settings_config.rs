@@ -234,6 +234,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("ai.memory_warn_free_gb", "number"),
     ("ai.memory_block_free_gb", "number"),
     ("ai.idle_cli_release_minutes", "number"),
+    ("ai.stall_wake_minutes", "number"),
+    ("ai.wait_chain_wake_minutes", "number"),
     ("ai.chat_memory_max_gb", "number"),
     ("ai.machine_guard.no_native_rust_build", "boolean"),
     ("ai.machine_guard.block_ppm_db", "boolean"),
@@ -396,6 +398,11 @@ fn checked(key: &str, value: Value, current: &Value) -> Result<Value, String> {
         }
         "ai.chat_memory_max_gb" if !(n.fract() == 0.0 && (0.0..=1024.0).contains(&n)) => {
             return Err("ai.chat_memory_max_gb must be a whole number of GB from 0 to 1024, 0 for off".into())
+        }
+        "ai.stall_wake_minutes" | "ai.wait_chain_wake_minutes"
+            if !(n.fract() == 0.0 && (0.0..=crate::tasks::child_alerts::wake_settings::MAX_WAKE_MINUTES as f64).contains(&n)) =>
+        {
+            return Err(format!("{key} must be a whole number from 0 to 1440, 0 for off"))
         }
         _ => (),
     }

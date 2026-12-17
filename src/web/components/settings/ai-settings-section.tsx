@@ -24,6 +24,7 @@ import type { EffortStatus } from "../../../shared/effort-status";
 import type { ModelOption } from "../../../types/chat";
 import { LOG_ONLY_IDLE_MINUTES, leftoverIdleMinutes, MAX_LEFTOVER_IDLE_MINUTES } from "../../../shared/leftover-processes";
 import { MemoryGuardSettingsFields } from "./memory-guard-settings";
+import { ChatWakeSettingsFields } from "./chat-wake-settings";
 import { MachineGuardSettingsFields } from "./machine-guard-settings";
 import { NextMessageSuggestionsSettings } from "./next-message-suggestions-settings";
 import type { ProviderProbeStatus } from "../../../shared/provider-probe-status";
@@ -307,6 +308,15 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
       </div>
 
       <MemoryGuardSettingsFields
+        settings={settings}
+        revision={revision}
+        compact={compact}
+        labelSize={labelSize}
+        fieldGap={fieldGap}
+        onSave={(patch) => handleSettingsSave(patch)}
+      />
+
+      <ChatWakeSettingsFields
         settings={settings}
         revision={revision}
         compact={compact}

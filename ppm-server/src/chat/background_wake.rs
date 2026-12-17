@@ -160,6 +160,11 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
+/// A command on one line, cut to its first [`COMMAND_CHARS`] characters.
+pub(crate) fn clip_command(command: &str) -> String {
+    one_line(command, COMMAND_CHARS)
+}
+
 /// How the task ended, in a few words: "failed, exit code 1".
 fn outcome(end: &TaskEnd) -> String {
     match exit_code(&end.summary) {

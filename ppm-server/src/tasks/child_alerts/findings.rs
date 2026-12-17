@@ -14,6 +14,10 @@ pub(crate) enum FindingState {
     TurnFailed,
     MemoryWait,
     WakeUnanswered,
+    /// PPM woke a chat on duty that went quiet, twice, and it went quiet again (`stall_wakes`, ppm/371).
+    Stalled,
+    /// A chat left another waiting for its answer and PPM woke it (`wait_chains`, ppm/371).
+    WaitChain,
 }
 
 impl FindingState {
@@ -22,6 +26,8 @@ impl FindingState {
             Self::TurnFailed => "turn_failed",
             Self::MemoryWait => "memory_wait",
             Self::WakeUnanswered => "wake_unanswered",
+            Self::Stalled => "stalled",
+            Self::WaitChain => "wait_chain",
         }
     }
 }
@@ -95,7 +101,7 @@ pub(crate) fn minutes(ms: i64) -> i64 {
 fn what(f: &Finding) -> String {
     match f.state {
         FindingState::TurnFailed => format!("its turn failed ({}); it stopped there and nothing will restart it", f.reason),
-        FindingState::MemoryWait | FindingState::WakeUnanswered => f.reason.clone(),
+        FindingState::MemoryWait | FindingState::WakeUnanswered | FindingState::Stalled | FindingState::WaitChain => f.reason.clone(),
     }
 }
 

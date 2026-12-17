@@ -115,6 +115,53 @@ pub(crate) fn works_for_another_chat(db: &Connection, raw: &str) -> bool {
     parent_of(db, &session).is_some() || open_task_worked_by(db, &key, &session).is_some()
 }
 
+/// The task of the project this chat works on that is In progress (`active`), as `ppm/371`.
+fn active_task_ref(db: &Connection, key: &str, session: &str, project_name: &str) -> Option<String> {
+    let number: Option<i64> = db
+        .query_row(
+            &aliased(
+                "SELECT t.number FROM tasks t JOIN task_statuses s ON s.id = t.status_id
+                 WHERE t.project_key = ?2 AND t.deleted_at IS NULL AND t.working_session_id IN ALIASES AND s.base_group = 'active'
+                 ORDER BY t.number DESC LIMIT 1",
+            ),
+            rusqlite::params![session, key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    number.map(|n| crate::assistant::telegram::tasks_deck::format_task_ref(n, project_name))
+}
+
+/// Whether an enabled session schedule will start a turn of this chat.
+fn has_session_schedule(db: &Connection, session: &str) -> bool {
+    exists(db, "SELECT EXISTS(SELECT 1 FROM schedules WHERE kind='session' AND enabled=1 AND session_id IN ALIASES)", session)
+}
+
+/// What PPM's own wakes read about a chat from the database (ppm/371): its project, its In-progress task, who opened
+/// it, the project's manager, whether it is never woken (an Assistant or Design chat), and a session schedule that will
+/// wake it (`waker`). What the live server knows (a running turn, a card, background work, a memory wait) is added by
+/// the caller.
+pub(crate) fn wake_facts(db: &Connection, raw: &str) -> Option<super::stall_wakes::ChatFacts> {
+    let session = live_id(db, raw);
+    if is_assistant(db, &session) {
+        return Some(super::stall_wakes::ChatFacts { excluded: true, ..Default::default() });
+    }
+    let path = project_path_of(db, &session)?;
+    let key = project_key(&path);
+    let project_name = project_name_for_path(db, &path);
+    Some(super::stall_wakes::ChatFacts {
+        active_task: active_task_ref(db, &key, &session, &project_name),
+        parent: parent_of(db, &session),
+        manager: manager_of(db, &key),
+        excluded: is_design(db, &session),
+        waker: has_session_schedule(db, &session).then_some("schedule"),
+        title: title_of(db, &session),
+        project_name,
+        project_key: key,
+    })
+}
+
 pub(crate) fn live_chat_target(db: &Connection, raw: &str) -> Option<ChatTarget> {
     let session = live_id(db, raw);
     if is_assistant(db, &session) {

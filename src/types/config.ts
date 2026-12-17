@@ -283,6 +283,10 @@ export interface AIConfig {
   idle_cli_release_minutes?: number;
   /** ppm-rs: GB a chat's commands may hold at once (its systemd slice), 16 when unset, 0 = off. Linux only. */
   chat_memory_max_gb?: number;
+  /** ppm-rs: minutes before PPM wakes a quiet chat on duty (10 when unset, 0 = off); `src/shared/chat-wakes.ts`. */
+  stall_wake_minutes?: number;
+  /** ppm-rs: minutes before PPM wakes a chat another chat waits on (15 when unset, 0 = off). */
+  wait_chain_wake_minutes?: number;
   /**
    * Limits for sessions that open and message each other. Read through
    * `resolveSessionCollabSettings` (`src/shared/session-collab-settings.ts`), which fills defaults

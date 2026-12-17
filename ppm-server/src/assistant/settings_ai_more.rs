@@ -77,6 +77,13 @@ pub(super) fn ai_more_rows(db: &Connection) -> Vec<Entry> {
             .reason(GUARD_WEAKER),
         Base::direct("ai.idle_cli_release_minutes", PROVIDER, "AI Provider → Release a quiet chat's subprocess after (0 = never)", Spec::Int { min: 0, max: 10080, unit: Some("minutes") })
             .with(|db| json!(guard(db).idle_cli_release_minutes), top("idle_cli_release_minutes")),
+        // PPM's own wakes of quiet chats (ppm/371): read directly, changed only on a card, either way.
+        Base::card("ai.stall_wake_minutes", PROVIDER, "AI Provider → Wake a chat on duty that went quiet after (0 = off)", Spec::Int { min: 0, max: 1440, unit: Some("minutes") })
+            .with(|db| json!(crate::tasks::child_alerts::wake_settings::read(db).stall_minutes), top("stall_wake_minutes"))
+            .reason("It changes when PPM wakes chats that stopped on unfinished work"),
+        Base::card("ai.wait_chain_wake_minutes", PROVIDER, "AI Provider → Wake a chat another chat waits on after (0 = off)", Spec::Int { min: 0, max: 1440, unit: Some("minutes") })
+            .with(|db| json!(crate::tasks::child_alerts::wake_settings::read(db).wait_chain_minutes), top("wait_chain_wake_minutes"))
+            .reason("It changes when PPM wakes chats that leave another chat waiting for an answer"),
         Base::direct("ai.chat_memory_max_gb", PROVIDER, "AI Provider → Memory cap per chat (0 = off)", Spec::Int { min: 0, max: 1024, unit: Some("GB") })
             .with(|db| ai(db)["chat_memory_max_gb"].as_u64().map(|v| json!(v)).unwrap_or(json!(0)), top("chat_memory_max_gb"))
             .when(raised_or_unlimited, "when it raises the cap or switches it off")

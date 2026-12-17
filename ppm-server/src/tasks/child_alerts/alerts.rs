@@ -323,6 +323,8 @@ impl ChatAlerts {
                     chain.manager_level = chain.manager_level.max(chain.due_level);
                 }
             }
+            // Told once by their own rules (`stall_wakes`, `wait_chains`): a retry needs no bookkeeping here.
+            FindingState::Stalled | FindingState::WaitChain => {}
         }
     }
 

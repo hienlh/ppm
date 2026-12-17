@@ -466,6 +466,12 @@ fn apply_changes(
                     )));
                 }
             }
+            "stall_wake_minutes" | "wait_chain_wake_minutes" => {
+                use crate::tasks::child_alerts::wake_settings::{valid_minutes, MAX_WAKE_MINUTES};
+                if valid_minutes(&item).is_none() {
+                    return Err(api::bad(format!("{key} must be a whole number from 0 to {MAX_WAKE_MINUTES}, 0 for off")));
+                }
+            }
             "machine_guard" => {
                 crate::machine_guard::GuardSettings::validate_patch(&item).map_err(api::bad)?;
             }

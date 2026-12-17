@@ -450,6 +450,8 @@ const AI_TOP_FIELDS: &[(&str, ConfigValueType)] = &[
     ("memory_warn_free_gb", ConfigValueType::Number),
     ("memory_block_free_gb", ConfigValueType::Number),
     ("idle_cli_release_minutes", ConfigValueType::Number),
+    ("stall_wake_minutes", ConfigValueType::Number),
+    ("wait_chain_wake_minutes", ConfigValueType::Number),
     ("chat_memory_max_gb", ConfigValueType::Number),
 ];
 
