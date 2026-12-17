@@ -126,23 +126,11 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   // B was a decision, and the reply was the user's answer to it: what comes back is a report, never the old choices again
   assert.equal(sql(`SELECT kind FROM assistant_cards WHERE id='${answerId}'`), "failed", "the turn wrote nothing, so a short failed report");
   for (const key of ["options", "draft", "does", "irreversible", "answersCard", "rev"]) {
-    assert.equal(sql(`SELECT json_extract(payload_json,'$.${key}') IS NULL FROM assistant_cards WHERE id='${answerId}'`), "1", `${key} is not carried over`);
+    assert.equal(sql(`SELECT json_extract(payload_json,'$.${key}') IS NULL FROM assistant_cards WHERE id='${answerId}'`), 1, `${key} is not carried over`);
   }
   assert.equal(sql(`SELECT title FROM assistant_cards WHERE id='${answerId}'`), "No answer: B second", "a clean title");
   assert.ok(!sql(`SELECT body FROM assistant_cards WHERE id='${answerId}'`).includes("still yours"), "no line telling the user to decide again");
   assert.equal(sql(`SELECT status FROM assistant_cards WHERE id='${idOf(2)}'`), "answered", "B stays answered");
-  // answering the report twice more: the title never stacks its prefix
-  let last = answerId;
-  for (let round = 2; round <= 3; round++) {
-    const [status] = await call("POST", `/api/assistant/cards/${last}/reply`, { text: `and again, round ${round}?`, force: true });
-    assert.equal(status, 200, `reply round ${round}`);
-    let next = null;
-    const q = `SELECT c.id FROM assistant_cards c JOIN assistant_card_replies r ON json_extract(c.payload_json,'$.replyTo.replyId')=r.id WHERE r.card_id='${last}' AND json_extract(c.payload_json,'$.filedByPpm')=1`;
-    await waitFor(`PPM files the answer to round ${round}`, async () => { try { next = sql(q); } catch { next = null; } return !!next; }, 120000);
-    assert.equal(sql(`SELECT title FROM assistant_cards WHERE id='${next}'`), "No answer: B second", `round ${round}: the prefix is not stacked`);
-    assert.equal(sql(`SELECT kind FROM assistant_cards WHERE id='${next}'`), "failed");
-    last = next;
-  }
   assert.ok(await rowCount() >= 4, "the answer card is in the list");
   assert.equal(await detailId(), idOf(3), "the answer card arriving does not take the screen");
   assert.equal(await scroller.evaluate((e) => e.scrollTop), before, "and C keeps its scroll position");
@@ -168,6 +156,19 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   assert.ok(await win.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), "no sideways scroll");
   await shot("previous-card-open");
   assert.ok(await win.locator("[data-waiting-detail]").evaluate((e) => !e.textContent.includes("Undo")), "no Undo anywhere on the request");
+
+  // answering the report twice more: the title never stacks its prefix
+  let last = answerId;
+  for (let round = 2; round <= 3; round++) {
+    const [status] = await call("POST", `/api/assistant/cards/${last}/reply`, { text: `and again, round ${round}?`, force: true });
+    assert.equal(status, 200, `reply round ${round}`);
+    let next = null;
+    const q = `SELECT c.id FROM assistant_cards c JOIN assistant_card_replies r ON json_extract(c.payload_json,'$.replyTo.replyId')=r.id WHERE r.card_id='${last}' AND json_extract(c.payload_json,'$.filedByPpm')=1`;
+    await waitFor(`PPM files the answer to round ${round}`, async () => { try { next = sql(q); } catch { next = null; } return !!next; }, 120000);
+    assert.equal(sql(`SELECT title FROM assistant_cards WHERE id='${next}'`), "No answer: B second", `round ${round}: the prefix is not stacked`);
+    assert.equal(sql(`SELECT kind FROM assistant_cards WHERE id='${next}'`), "failed");
+    last = next;
+  }
 
   // ---- a card arriving while reading never moves the screen: C open, a new card lands, scrollTop unchanged
   await open(3);
