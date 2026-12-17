@@ -547,8 +547,15 @@
         "title": "Ship it?",
         "body": "Ready.",
         "payload": {},
-        "status": "open",
-        "answer": null,
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "ppm",
+          "at": 1796119200000,
+          "note": "You replied in PPM",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
         "outbound": "pending",
         "provenance": "Written by the ppm manager AI",
         "createdAt": 1796119200000,
@@ -579,13 +586,40 @@
         }
       }
     ],
-    "changed": {}
+    "changed": {
+      "r1": {
+        "id": "<r1>",
+        "kind": "needs_decision",
+        "projectName": "ppm",
+        "projectKey": "/work/ppm",
+        "sessionId": "mgr-1",
+        "title": "Ship it?",
+        "body": "Ready.",
+        "payload": {},
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "ppm",
+          "at": 1796119200000,
+          "note": "You replied in PPM",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
+        "outbound": "pending",
+        "provenance": "Written by the ppm manager AI",
+        "createdAt": 1796119200000,
+        "updatedAt": 1796119200000,
+        "okOffered": true
+      }
+    }
   },
   {
     "step": 28,
     "op": "reply",
     "result": {
-      "ok": true,
+      "ok": false,
+      "status": 409,
+      "error": "confirm",
       "card": {
         "id": "<r1>",
         "kind": "needs_decision",
@@ -595,45 +629,33 @@
         "title": "Ship it?",
         "body": "Ready.",
         "payload": {},
-        "status": "open",
-        "answer": null,
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "ppm",
+          "at": 1796119200000,
+          "note": "You replied in PPM",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
         "outbound": "pending",
         "provenance": "Written by the ppm manager AI",
         "createdAt": 1796119200000,
         "updatedAt": 1796119200000,
         "okOffered": true
       },
-      "to": "manager",
-      "projectName": "ppm"
+      "question": "This card was answered at 17:00 — send anyway?"
     },
-    "calls": [
-      {
-        "forward": "r1",
-        "text": "And one more thing.",
-        "how": {
-          "actor": {
-            "channel": "ppm"
-          },
-          "ok": false,
-          "choice": null,
-          "draftSha256": null,
-          "draftTo": null,
-          "supersede": false,
-          "followUp": {
-            "channel": "ppm"
-          },
-          "images": [],
-          "voice": null
-        }
-      }
-    ],
+    "calls": [],
     "changed": {}
   },
   {
     "step": 29,
     "op": "reply",
     "result": {
-      "ok": true,
+      "ok": false,
+      "status": 409,
+      "error": "already_answered",
       "card": {
         "id": "<r1>",
         "kind": "needs_decision",
@@ -643,38 +665,24 @@
         "title": "Ship it?",
         "body": "Ready.",
         "payload": {},
-        "status": "open",
-        "answer": null,
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "ppm",
+          "at": 1796119200000,
+          "note": "You replied in PPM",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
         "outbound": "pending",
         "provenance": "Written by the ppm manager AI",
         "createdAt": 1796119200000,
         "updatedAt": 1796119200000,
         "okOffered": true
       },
-      "to": "manager",
-      "projectName": "ppm"
+      "question": "Already answered in PPM at 17:00."
     },
-    "calls": [
-      {
-        "forward": "r1",
-        "text": "And one more thing.",
-        "how": {
-          "actor": {
-            "channel": "ppm"
-          },
-          "ok": false,
-          "choice": null,
-          "draftSha256": null,
-          "draftTo": null,
-          "supersede": false,
-          "followUp": {
-            "channel": "ppm"
-          },
-          "images": [],
-          "voice": null
-        }
-      }
-    ],
+    "calls": [],
     "changed": {}
   },
   {
@@ -691,8 +699,15 @@
         "title": "Ship it?",
         "body": "Ready.",
         "payload": {},
-        "status": "open",
-        "answer": null,
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "ppm",
+          "at": 1796119200000,
+          "note": "You replied in PPM",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
         "outbound": "pending",
         "provenance": "Written by the ppm manager AI",
         "createdAt": 1796119200000,
@@ -870,8 +885,15 @@
         "title": "Images",
         "body": "",
         "payload": {},
-        "status": "open",
-        "answer": null,
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "telegram",
+          "at": 1796119200000,
+          "note": "You replied on Telegram",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
         "outbound": "pending",
         "provenance": "Written by the ppm manager AI",
         "createdAt": 1796119200000,
@@ -913,13 +935,40 @@
         }
       }
     ],
-    "changed": {}
+    "changed": {
+      "r6": {
+        "id": "<r6>",
+        "kind": "needs_decision",
+        "projectName": "ppm",
+        "projectKey": "/work/ppm",
+        "sessionId": "mgr-1",
+        "title": "Images",
+        "body": "",
+        "payload": {},
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "telegram",
+          "at": 1796119200000,
+          "note": "You replied on Telegram",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
+        "outbound": "pending",
+        "provenance": "Written by the ppm manager AI",
+        "createdAt": 1796119200000,
+        "updatedAt": 1796119200000,
+        "okOffered": true
+      }
+    }
   },
   {
     "step": 35,
     "op": "reply",
     "result": {
-      "ok": true,
+      "ok": false,
+      "status": 409,
+      "error": "confirm",
       "card": {
         "id": "<r6>",
         "kind": "needs_decision",
@@ -929,45 +978,24 @@
         "title": "Images",
         "body": "",
         "payload": {},
-        "status": "open",
-        "answer": null,
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "telegram",
+          "at": 1796119200000,
+          "note": "You replied on Telegram",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
         "outbound": "pending",
         "provenance": "Written by the ppm manager AI",
         "createdAt": 1796119200000,
         "updatedAt": 1796119200000,
         "okOffered": true
       },
-      "to": "manager",
-      "projectName": "ppm"
+      "question": "This card was answered at 17:00 — send anyway?"
     },
-    "calls": [
-      {
-        "forward": "r6",
-        "text": "",
-        "how": {
-          "actor": {
-            "channel": "telegram",
-            "telegramChatId": "42"
-          },
-          "ok": false,
-          "choice": null,
-          "draftSha256": null,
-          "draftTo": null,
-          "supersede": false,
-          "followUp": {
-            "channel": "telegram",
-            "chatId": "42"
-          },
-          "images": [
-            {
-              "mediaType": "image/png",
-              "bytes": 70
-            }
-          ],
-          "voice": null
-        }
-      }
-    ],
+    "calls": [],
     "changed": {}
   },
   {
@@ -1634,8 +1662,15 @@
         "title": "Voice",
         "body": "",
         "payload": {},
-        "status": "open",
-        "answer": null,
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "telegram",
+          "at": 1796209200000,
+          "note": "You replied on Telegram",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
         "outbound": "pending",
         "provenance": "Written by the ppm manager AI",
         "createdAt": 1796209200000,
@@ -1675,6 +1710,31 @@
         }
       }
     ],
-    "changed": {}
+    "changed": {
+      "r11": {
+        "id": "<r11>",
+        "kind": "needs_decision",
+        "projectName": "ppm",
+        "projectKey": "/work/ppm",
+        "sessionId": "mgr-1",
+        "title": "Voice",
+        "body": "",
+        "payload": {},
+        "status": "answered",
+        "answer": {
+          "by": "user",
+          "channel": "telegram",
+          "at": 1796209200000,
+          "note": "You replied on Telegram",
+          "delivery": "delivered",
+          "deliveredTo": "mgr-1"
+        },
+        "outbound": "pending",
+        "provenance": "Written by the ppm manager AI",
+        "createdAt": 1796209200000,
+        "updatedAt": 1796209200000,
+        "okOffered": true
+      }
+    }
   }
 ]

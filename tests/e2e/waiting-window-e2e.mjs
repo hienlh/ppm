@@ -1,5 +1,5 @@
 // Windows scratch-server E2E for the Waiting on you inbox (ppm/306, redesigned in ppm/349).
-// Desktop and 390px phone, light and dark, every kind of request, answer + Undo, empty list.
+// Desktop and 390px phone, light and dark, every kind of request, select-then-send answers (no Undo), empty list.
 // No OS input, no live data, no live APIs: a scratch PPM_RS_HOME and a copy of the server binary.
 // Usage: PORT=<odd> PLAYWRIGHT_MODULE=<index.mjs> CHROME=<chrome.exe> PPM_RS_BINARY=<exe> PPM_RS_WEB=<dist/web> node waiting-window-e2e.mjs <out dir>
 import assert from "node:assert/strict";
@@ -314,7 +314,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await waitFor("reply field focused", async () => pg.evaluate(() => document.activeElement?.tagName === "TEXTAREA"));
   await shot("rules-ask-for-changes");
 
-  // ---- report: Reply shows the field; Mark as read says so and offers a real Undo
+  // ---- report: Reply shows the field; Mark as read says so, with nothing to undo
   await openRow(8);
   await detail.getByRole("button", { name: /^Reply/ }).click();
   await detail.locator("textarea").waitFor();
@@ -324,40 +324,40 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await waitFor("marked as read toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Marked as read"));
   assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL - 1);
   await shot("toast-read");
-  const undo = pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" });
-  near(await h(undo), phone ? 26 : 28, "Undo is a text button");
-  await audit(undo, "Undo");
-  await undo.click();
-  await waitFor("Undo restores the report", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
-
-  // ---- dismiss a report from the bar: the same, with Undo
+  assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "marking a report read offers no Undo");
+  assert.equal((await call("POST", `/api/assistant/cards/${idOf(8)}/restore`))[0], 200, "the report is brought back for the steps below");
+  await waitFor("the report is back", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
+  // ---- dismiss a report from the bar: the same
   await openRow(7);
   await win.locator("[data-waiting-bar]").getByRole("button", { name: "Dismiss" }).click();
   await waitFor("report dismissed toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Marked as read"));
-  await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).click();
-  await waitFor("Undo restores the report", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
-
-  // ---- answer: tile → moves to the next request, toast with Undo, nothing sent yet; Undo takes it back; then let it go out
+  assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "dismissing a report offers no Undo");
+  assert.equal((await call("POST", `/api/assistant/cards/${idOf(7)}/restore`))[0], 200);
+  await waitFor("the report is back", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
+  // ---- answer: a tile (or its digit) only selects; Send (or Enter) sends at once; the request leaves and the next one opens, with no Undo
   await openRow(1);
   const choose = (await detail.locator("[data-question-option]").count()) === 2;
   assert.ok(choose);
   const early = []; pg.on("request", (r) => { if (r.url().includes("/choose")) early.push(r.url()); });
-  if (phone) await detail.locator('[data-question-option="0"]').click(); else { await pg.keyboard.press("1"); assert.equal(early.length, 0, "a digit only selects"); await pg.keyboard.press("Enter"); }
-  await waitFor("answered toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “Merge now”"));
-  assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL - 1, "the answered request leaves the list at once");
-  assert.equal(await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail"), idOf(2), "the next request is open");
-  assert.equal(early.length, 0, "nothing is sent during the undo window");
-  await shot("answered-toast");
-  await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).click();
-  await waitFor("Undo reopens the request", async () => (await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail")) === idOf(1));
-  assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL);
-  await pg.waitForTimeout(5600);
-  assert.equal(early.length, 0, "an undone answer is never sent");
+  if (phone) await detail.locator('[data-question-option="0"]').click(); else await pg.keyboard.press("1");
+  await waitFor("the choice is selected", async () => (await win.locator("[data-key-selected]").count()) === 1);
+  await pg.waitForTimeout(600);
+  assert.equal(early.length, 0, "a press or a digit only selects");
+  assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL, "the request is still there");
+  const sendSelected = detail.locator("[data-waiting-act='send-selected']");
+  near(await h(sendSelected), phone ? 26 : 28, "Send is a text button");
+  await audit(sendSelected, "Send selected");
+  await shot("answer-selected");
   const sent = pg.waitForResponse((r) => r.url().includes("/choose") && r.request().method() === "POST", { timeout: 15000 });
-  await detail.locator('[data-question-option="0"]').click();
-  assert.equal((await sent).status(), 200, "the answer goes out after the undo window");
+  if (phone) await sendSelected.click(); else await pg.keyboard.press("Enter");
+  assert.equal((await sent).status(), 200, "Send (or Enter) sends it");
+  await waitFor("answered toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “Merge now”"));
   await waitFor("answered request gone", async () => (await win.locator(`[data-waiting-item="${idOf(1)}"]`).count()) === 0);
-
+  assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL - 1, "the answered request left the list");
+  assert.equal(await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail"), idOf(2), "the next request is open");
+  assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "nothing to undo");
+  assert.doesNotMatch(await pg.locator("[data-waiting-toast]").innerText(), /sending in/);
+  await shot("answered-toast");
   // ---- keyboard on a desktop: ↓ ↑ move, E reads, nothing fires while typing
   if (!phone) {
     await openRow(2);
@@ -429,21 +429,19 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "no false Undo for a decision");
   assert.equal(await win.locator(`[data-waiting-item="${idOf(3)}"]`).count(), 0);
 
-  // ---- a question's single choice is held like a decision's: toast + Undo, nothing sent during the undo window
+  // ---- a question's single choice selects first too: Send sends it, and nothing is held
   const answers = []; pg.on("request", (r) => { if (r.url().includes("/answer") && r.method() === "POST") answers.push(r.postDataJSON()); });
   await openRow(10);
   await detail.locator('[data-question-option="0"]').click();
-  await waitFor("question toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “Week 1”"));
-  assert.match(await pg.locator("[data-waiting-toast]").innerText(), /sending in [1-5] s/);
-  assert.equal(await win.locator(`[data-waiting-item="${idOf(10)}"]`).count(), 0, "the answered question leaves the list at once");
-  assert.equal(answers.length, 0, "nothing is sent during the undo window");
-  await shot("question-answered-toast");
-  await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).click();
-  await waitFor("Undo reopens the question", async () => (await win.locator(`[data-waiting-item="${idOf(10)}"]`).count()) === 1);
-  await pg.waitForTimeout(5600);
-  assert.equal(answers.length, 0, "an undone question answer is never sent");
-
-  // ---- multi-select: ticks show as checks with a count; Send answer holds, then sends every ticked option once, by question id
+  await pg.waitForTimeout(600);
+  assert.equal(answers.length, 0, "a press on a choice sends nothing");
+  assert.equal(await win.locator(`[data-waiting-item="${idOf(10)}"]`).count(), 1, "and the question stays");
+  await shot("question-selected");
+  await detail.locator("[data-waiting-act='send-selected']").click();
+  await waitFor("the answer is sent", async () => answers.length === 1);
+  assert.deepEqual(answers[0].answersById, { week: ["Week 1"] });
+  assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "nothing to undo");
+  // ---- multi-select: ticks show as checks with a count; Send answer sends every ticked option once, by question id
   await openRow(9);
   const send = detail.locator("[data-waiting-question-send]");
   assert.equal(await send.isDisabled(), true, "nothing to send yet");
@@ -452,7 +450,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     // the chord does nothing while nothing is ticked
     await pg.keyboard.press("Control+Enter");
     await pg.waitForTimeout(300);
-    assert.equal(answers.length, 0, "Ctrl+Enter with nothing ticked sends nothing");
+    assert.equal(answers.length, 1, "Ctrl+Enter with nothing ticked sends nothing more");
     assert.equal(await pg.locator("[data-waiting-toast]").count(), 0, "and says nothing");
   }
   await detail.locator('[data-question-option="0"]').click();
@@ -462,7 +460,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.deepEqual(await detail.locator("[data-question-option]").evaluateAll((els) => els.map((e) => e.getAttribute("aria-pressed"))), ["true", "false", "true", "false"], "tiles toggle");
   assert.deepEqual(await detail.locator("[data-tile-check]").evaluateAll((els) => els.map((e) => e.getAttribute("data-tile-check"))), ["on", "off", "on", "off"], "ticked tiles show a check");
   assert.equal(await detail.locator("[data-waiting-question-count]").innerText(), "2 selected");
-  assert.equal(answers.length, 0, "ticking sends nothing");
+  assert.equal(answers.length, 1, "ticking sends nothing more");
   assert.equal(await send.isDisabled(), false);
   await shot("question-multi-ticked");
   await audit(send, "Send answer button");
@@ -475,10 +473,9 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     assert.match(await win.locator("[data-waiting-hint]").innerText(), /(Ctrl|⌘)\s*↵\s*send answers/i, "the hint line names the chord");
     await pg.keyboard.press("Control+Enter");
   } else await send.click();
-  await waitFor("multi toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “iOS, Web”"));
-  assert.equal(answers.length, 0, "held, not sent yet");
-  await waitFor("answer sent", async () => answers.length === 1);
-  assert.deepEqual(answers[0].answersById, { platforms: ["iOS", "Web"] });
+  await waitFor("answer sent", async () => answers.length === 2);
+  assert.deepEqual(answers[1].answersById, { platforms: ["iOS", "Web"] });
+  assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "nothing to undo");
 
   // ---- keyboard focus is visible on every kind of control (a ring from the ring token)
   await openRow(2);
@@ -516,8 +513,8 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   //      the keys work again afterwards, and a key hint shows beside the field on a desktop (never on a phone)
   const replyRequests = []; pg.on("request", (r) => { if (r.url().includes("/reply") && r.method() === "POST") replyRequests.push(r.postDataJSON()); });
   const FIELD_KINDS = [
-    { name: "decision", n: 2, open: async () => {}, field: "[data-decision-reply]", sent: async (before) => { await waitFor("decision reply held", async () => (await toastText()).includes("Reply sent")); } },
-    { name: "question", n: 5, open: async () => {}, field: "[data-decision-reply]", sent: async () => { await waitFor("question answer held", async () => (await toastText()).includes("Answered “hello world”")); } },
+    { name: "decision", n: 2, open: async () => {}, field: "[data-decision-reply]", sent: async (before) => { await waitFor("decision reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
+    { name: "question", n: 5, open: async () => {}, field: "[data-decision-reply]", sent: async () => { const n = answers.length; await waitFor("question answer sent", async () => answers.length > n && answers.at(-1)?.answersById?.cover?.[0] === "hello world"); } },
     { name: "report reply", n: 8, open: async () => { await detail.getByRole("button", { name: /^Reply/ }).click(); }, field: "[data-decision-reply]", sent: async (before) => { await waitFor("report reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
     { name: "rules ask for changes", n: 6, open: async () => { await detail.getByRole("button", { name: /^Ask for changes/ }).click(); }, field: "[data-card-reply-bar] textarea", sent: async (before) => { await waitFor("rules reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
   ];
@@ -540,7 +537,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     await pg.keyboard.press("Shift+Enter");
     assert.equal(await field.inputValue(), "hello world\n", `${f.name}: Shift+Enter is a new line`);
     assert.equal(replyRequests.length, before, `${f.name}: Shift+Enter sends nothing`);
-    assert.equal(await toastText(), toastBefore, `${f.name}: nor holds anything`);
+    assert.equal(await toastText(), toastBefore, `${f.name}: nor says anything`);
     await pg.keyboard.press("Escape");
     assert.equal(await pg.evaluate(() => document.activeElement?.hasAttribute("data-waiting-window")), true, `${f.name}: Esc gives the focus back to the inbox`);
     assert.equal(await field.inputValue(), "hello world\n", `${f.name}: the draft is kept`);
@@ -606,7 +603,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   }
 
   // ---- select, then Enter: a digit or A / D never sends. It selects (drawn on the tile or the button, with the hint line), another key moves the selection,
-  //      Esc drops it, Enter sends and the five-second hold with its Undo follows. A press with the mouse or a touch still sends at once (every step above).
+  //      Esc drops it, Enter sends at once with nothing to undo. A press with the mouse or a touch only selects as well: Send sends it.
   {
     ID_SHIFT += 100; seed();
     await pg.goto(base + "/waiting");
@@ -630,7 +627,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     await audit(hint, "key hint line");
     await pg.waitForTimeout(600);
     assert.equal(sentPaths.length, 0, "a digit sends nothing");
-    assert.equal(await pg.locator("[data-waiting-toast]").count(), 0, "and holds nothing");
+    assert.equal(await pg.locator("[data-waiting-toast]").count(), 0, "and says nothing");
     await shot("select-then-enter-selected");
     await pg.keyboard.press("3");
     await expectMarked(["2"], "another number moves the selection");
@@ -641,12 +638,23 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     await pg.keyboard.press("2");
     const answered = pg.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/answer"), { timeout: 20000 });
     await pg.keyboard.press("Enter");
-    await waitFor("held after Enter", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Answered “Week 2”"));
-    assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 1, "Undo is offered during the five-second hold");
-    assert.equal(sentPaths.length, 0, "nothing has gone out yet: it is held");
-    const answer = await answered;
+    assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "no Undo is offered");
+    assert.doesNotMatch(await pg.locator("[data-waiting-toast]").innerText().catch(() => ""), /sending in/);    const answer = await answered;
     // (the seeded question card has no live request behind it, so the server may refuse it: what matters here is that the POST goes out after Enter, with the chosen answer)
     assert.deepEqual(answer.request().postDataJSON().answersById, { week: ["Week 2"] });
+
+    // a press with the mouse or a touch only selects too; Send (which takes the focus) sends it
+    await openRow(2);
+    await detail.locator('[data-question-option="1"]').click();
+    await expectMarked(["1"], "a press selects");
+    const beforePress = sentPaths.length; await pg.waitForTimeout(500);
+    assert.equal(sentPaths.length, beforePress, "a press sends nothing");
+    const sendPressed = detail.locator("[data-waiting-act='send-selected']");
+    await sendPressed.waitFor();
+    assert.equal(await pg.evaluate(() => document.activeElement?.getAttribute("data-waiting-act")), "send-selected", "Send has the focus, so Enter sends too");
+    const chosenNow = pg.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/choose"), { timeout: 15000 });
+    await sendPressed.click();
+    assert.equal((await chosenNow).request().postDataJSON().optionId, "cedar");
 
     // the approval: A selects Allow, D moves to Deny, Esc drops it, A then Enter sends Allow
     await openRow(4);

@@ -1,7 +1,7 @@
 /**
  * A chat's question, answered in the inbox's pinned reply area: numbered tiles for the options and
- * "Or answer in your own words…" (with a mic where voice is on). One question with one choice is
- * answered by pressing a tile or sending the words. Several questions, or one that takes several
+ * "Or answer in your own words…" (with a mic where voice is on). One question with one choice: a tile only
+ * selects, and Send (or Enter) answers with it; sending the words answers too. Several questions, or one that takes several
  * choices, tick first and go with one "Send answer". There is no Skip: the chat itself still takes one.
  */
 import { useRef, useState } from "react";
@@ -13,6 +13,8 @@ import { DecisionReplyField } from "../cards/decision-set/decision-reply-field";
 import { WaitingChoiceTile } from "./waiting-choice-tile";
 import { FieldWithHint, enterToSend } from "./waiting-field-hint";
 import { Kbd } from "./waiting-kbd";
+import { setKeySelection, useKeySelection } from "./waiting-key-selection";
+import { SendSelectedButton } from "./waiting-send-selected-button";
 import { sendModifier } from "./waiting-inbox-model";
 import {
   EMPTY_ANSWERS, answeredCount, answersAtOnce, finalAnswer, isAnswered, nextUnanswered, pickOption, toAnswersById, typeAnswer,
@@ -24,6 +26,8 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
   const [state, setState] = useState(EMPTY_ANSWERS);
   const [active, setActive] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
+  const sendRef = useRef<HTMLButtonElement>(null);
+  const keySelection = useKeySelection();
   const q = questions[active]!;
   const many = questions.length > 1;
   const atOnce = answersAtOnce(questions);
@@ -43,10 +47,12 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
     const all = toAnswersById(questions, next);
     if (all) onSubmit(all); else setActive(nextUnanswered(next, active, questions.length));
   }
-  function press(oi: number) {
+  function press(oi: number, send = false) {
     const label = q.options[oi]?.label;
     if (!label || busy) return;
-    if (atOnce) { onSubmit({ [q.id]: [label] }); return; }
+    if (atOnce && send) { onSubmit({ [q.id]: [label] }); return; }
+    // One question, one choice: the press selects it; the Send button (or Enter) answers.
+    if (atOnce) { setKeySelection({ kind: "choice", index: oi }); requestAnimationFrame(() => sendRef.current?.focus({ preventScroll: true })); return; }
     const next = pickOption(state, active, label, q.multiSelect === true);
     setState(next);
     if (!q.multiSelect && many) setActive(nextUnanswered(next, active, questions.length));
@@ -77,6 +83,9 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
           ))}
         </div>
       )}
+      {atOnce && keySelection?.kind === "choice" && q.options[keySelection.index] && (
+        <SendSelectedButton ref={sendRef} label={q.options[keySelection.index]!.label} busy={busy} onSend={() => press(keySelection.index, true)} />
+      )}
       {q.allowsFreeText && !q.secret && (
         <FieldWithHint>
         <DecisionReplyField
@@ -102,7 +111,7 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
         <div className="flex items-center gap-2">
           <button type="button" disabled={busy || !ready} onClick={() => { const all = toAnswersById(questions, state); if (all) onSubmit(all); }} data-waiting-question-send="" data-waiting-act="send-answers" aria-keyshortcuts={`${sendModifier() === "⌘" ? "Meta" : "Control"}+Enter`}
             className={cn(TEXT_BUTTON, "inline-flex items-center bg-primary font-medium text-primary-foreground shadow-sm disabled:opacity-50")}>
-            Send answer<Kbd onPrimary className="max-md:hidden">{`${sendModifier()}+↵`}</Kbd>
+            Send answer<Kbd onPrimary className="@max-[40rem]/win:hidden">{`${sendModifier()}+↵`}</Kbd>
           </button>
           <span className="text-[11.5px] tabular-nums text-text-secondary" data-waiting-question-count="">{countText}</span>
         </div>

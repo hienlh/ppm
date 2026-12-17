@@ -587,22 +587,50 @@ impl Relay {
     fn reply_threads(&self, card: &Value) -> HashMap<String, (i64, bool)> {
         let mut out = HashMap::new();
         let kind = card["kind"].as_str().unwrap_or_default();
-        if kind == "approval" || kind == "question" || !is_answer_card(&CardCandidate::from_card(card)) {
+        if kind == "approval" || kind == "question" {
             return out;
         }
-        let Some(ref ask) = self.answering else { return out };
-        let now = now_ms();
-        let created_at = card["createdAt"].as_i64().unwrap_or(now);
-        for a in ask(card["sessionId"].as_str()) {
-            let Origin::Telegram { chat_id, reply_to, message_id } = a.origin else { continue };
-            if out.contains_key(&chat_id) || created_at < a.replied_at {
-                continue;
-            }
-            if let Some(target) = message_id.or(reply_to) {
-                out.insert(chat_id, (target, now - a.replied_at <= CARD_FOLLOWUP_LOUD_MS));
+        if let (Some(ask), true) = (self.answering.as_ref(), is_answer_card(&CardCandidate::from_card(card))) {
+            let now = now_ms();
+            let created_at = card["createdAt"].as_i64().unwrap_or(now);
+            for a in ask(card["sessionId"].as_str()) {
+                let Origin::Telegram { chat_id, reply_to, message_id } = a.origin else { continue };
+                if out.contains_key(&chat_id) || created_at < a.replied_at {
+                    continue;
+                }
+                if let Some(target) = message_id.or(reply_to) {
+                    out.insert(chat_id, (target, now - a.replied_at <= CARD_FOLLOWUP_LOUD_MS));
+                }
             }
         }
+        self.replied_threads(card, &mut out);
         out
+    }
+
+    /// A card that answers a reply the user typed on an older card goes under that card's message in every chat that has it
+    /// (a chat already threaded under the user's own reply keeps that). It rings only for the chat the reply came from,
+    /// and only while the user is still waiting there.
+    fn replied_threads(&self, card: &Value, out: &mut HashMap<String, (i64, bool)>) {
+        let link = &card["payload"]["replyTo"];
+        let Some(old) = link["cardId"].as_str() else { return };
+        let now = now_ms();
+        for (chat, message) in self.store.refs(old) {
+            if out.contains_key(&chat) {
+                continue;
+            }
+            let loud = link["channel"] == "telegram"
+                && link["chatId"].as_str() == Some(chat.as_str())
+                && link["at"].as_i64().is_some_and(|at| now - at <= CARD_FOLLOWUP_LOUD_MS);
+            out.insert(chat, (message, loud));
+        }
+    }
+
+    /// For a chat that has no message of the older card to thread under: the card says which card it answers, with a link.
+    fn name_replied_card(&self, card: &mut Value) {
+        let link = card["payload"]["replyTo"].clone();
+        let (Some(id), Some(title)) = (link["cardId"].as_str(), link["title"].as_str()) else { return };
+        let url = self.file_link_base.as_ref().and_then(|f| f()).map(|base| format!("{}/waiting?card={id}", base.trim_end_matches('/')));
+        card["payload"]["replyingTo"] = json!({"title": title, "url": url});
     }
 
     /// A card's text and buttons for one chat, its codes minted in the card's group there.
@@ -993,6 +1021,10 @@ impl Relay {
         let shown = rewritten.unwrap_or_else(|| card.clone());
         let extras = self.task_extras.as_ref().and_then(|f| f(card));
         let thread = reply_thread.or_else(|| self.superseded_thread(card, chat));
+        let mut shown = shown;
+        if thread.is_none() {
+            self.name_replied_card(&mut shown);
+        }
         let loud_thread = thread.is_some_and(|(_, loud)| loud);
         let card_msg_id: Arc<Mutex<Option<i64>>> = Arc::default();
         let desk_rendered: Arc<Mutex<Option<(String, Vec<Value>)>>> = Arc::default();
@@ -1990,6 +2022,51 @@ mod tests {
         t.relay.send(&[card], None);
         t.relay.queue.when_idle().await;
         assert!(t.fake.sent("sendDocument").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_card_that_answers_a_reply_goes_under_the_older_cards_message_and_in_other_chats_names_it() {
+        let mut r = rig(vec!["5", "6"], Detail::Full);
+        r.relay.file_link_base = Some(Arc::new(|| Some("http://localhost:8403/".into())));
+        r.store.add_ref("old-card", "5", 42);
+        let mut card = decision("c9");
+        card["kind"] = json!("done");
+        card["payload"] = json!({"replyTo": {"cardId": "old-card", "replyId": "r1", "title": "Old <deploy>"}});
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+        let sent = r.fake.sent("sendMessage");
+        assert_eq!(sent.len(), 2);
+        let (under, elsewhere) = (sent.iter().find(|m| m["chat_id"] == "5").unwrap(), sent.iter().find(|m| m["chat_id"] == "6").unwrap());
+        assert_eq!(under["reply_parameters"]["message_id"], 42, "under the card the user replied to");
+        assert!(!under["text"].as_str().unwrap().contains("Replies to"), "the thread already says it");
+        assert!(elsewhere.get("reply_parameters").is_none_or(Value::is_null), "no message of the older card in this chat");
+        let line = elsewhere["text"].as_str().unwrap();
+        assert!(line.contains("Replies to: <a href=\"http://localhost:8403/waiting?card=old-card\">Old &lt;deploy&gt;</a>"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_typed_on_telegram_rings_for_its_answer_card_in_that_chat_while_the_user_waits() {
+        let r = rig(vec!["5"], Detail::Full);
+        *r.silent.lock().unwrap() = true;
+        r.store.add_ref("old-card", "5", 42);
+        let mut card = decision("c10");
+        card["kind"] = json!("done");
+        card["payload"] = json!({"replyTo": {"cardId": "old-card", "replyId": "r1", "title": "Old", "channel": "telegram", "chatId": "5", "at": now_ms()}});
+        r.relay.send(&[card], None);
+        r.relay.queue.when_idle().await;
+        let sent = r.fake.sent("sendMessage");
+        assert_ne!(sent[0]["disable_notification"], true, "the user is holding the phone");
+    }
+
+    #[tokio::test]
+    async fn a_card_with_no_reply_link_is_sent_as_before() {
+        let r = rig(vec!["5"], Detail::Full);
+        r.store.add_ref("old-card", "5", 42);
+        r.relay.send(&[decision("c11")], None);
+        r.relay.queue.when_idle().await;
+        let sent = r.fake.sent("sendMessage");
+        assert!(sent[0].get("reply_parameters").is_none_or(Value::is_null));
+        assert!(!sent[0]["text"].as_str().unwrap().contains("Replies to"));
     }
 
     #[tokio::test]

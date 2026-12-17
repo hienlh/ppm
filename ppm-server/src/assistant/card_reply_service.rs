@@ -39,9 +39,12 @@ pub async fn answer(s: Server, card: &str, reply: &str, body: &str, outcome: &st
         result_card.map(str::to_owned),
     );
     let out = api::db(s.clone(), move |db| {
-        if store::get(db, &id, &rid)?.is_none() {
+        let Some(old) = store::get(db, &id, &rid)? else {
             return Err(api::bad("No such reply on this card"));
-        }
+        };
+        // A call with no `result_card` keeps the card an earlier one linked (the manager's, or the one PPM filed): it only
+        // ever adds a link, so the same call twice is still no change.
+        let linked = linked.or_else(|| old["resultCard"].as_str().map(str::to_owned));
         let changed = store::answer(
             db,
             &id,
@@ -54,6 +57,11 @@ pub async fn answer(s: Server, card: &str, reply: &str, body: &str, outcome: &st
         Ok(json!({"cardId":id,"reply":store::get(db,&id,&rid)?,"changed":changed}))
     })
     .await?;
+    // A result or a blocker is answered with a card: the one the manager linked is tagged, or PPM files it. Only when this
+    // call changed something, so an identical retry files nothing more.
+    if out["changed"] == true {
+        super::card_owed_answer::reported(&s, card, reply, outcome, body).await;
+    }
     announce(&s, card).await;
     Ok(out)
 }
@@ -112,6 +120,8 @@ pub fn capture(s: &Server, result: &FollowupResult) -> bool {
     } else {
         None
     };
+    // A card already linked to this reply (a `report_reply` with `result_card`, or the one PPM filed) stays linked.
+    let kept_link = current["resultCard"].as_str();
     let (body, outcome) = if result.stopped {
         ("The manager's turn stopped before a result was returned.".to_owned(), "stopped")
     } else if active > 1 {
@@ -149,7 +159,7 @@ pub fn capture(s: &Server, result: &FollowupResult) -> bool {
         reply,
         &body,
         outcome,
-        linked.map(|card| card.id.as_str()),
+        linked.map(|card| card.id.as_str()).or(kept_link),
         jiff::Timestamp::now().as_millisecond(),
     )
     .is_ok()

@@ -4,7 +4,6 @@ installDom();
 const { act } = await import("react");
 const { WaitingWindow } = await import("../../src/web/components/assistant/waiting/waiting-window");
 const { useOpenCardsStore } = await import("../../src/web/stores/assistant-open-cards-store");
-const { flushHeldAnswers } = await import("../../src/web/components/assistant/waiting/waiting-held-answers");
 const { sortedWaitingRows, waitingSections, readWaitingSort, writeWaitingSort } = await import("../../src/web/components/assistant/waiting/waiting-sort");
 const { isSendChord, sendModifier } = await import("../../src/web/components/assistant/waiting/waiting-inbox-model");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
@@ -56,11 +55,11 @@ test("multi-select: the Send answer button carries the chord on its cap and the 
     const cap = view.container.querySelector("[data-waiting-act='send-answers'] kbd");
     expect(cap?.textContent).toBe("Ctrl+↵");
     // the cap is for a desktop with a keyboard: a phone does not show it
-    expect(cap?.className).toContain("max-md:hidden");
+    expect(cap?.className).toContain("@max-[40rem]/win:hidden");
     const hint = view.container.querySelector("[data-waiting-hint]")?.textContent ?? "";
     expect(hint).toContain("send answers");
     expect(hint).toContain("Ctrl");
-  } finally { await view.unmount(); flushHeldAnswers(); }
+  } finally { await view.unmount() }
 });
 
 test("multi-select: Ctrl+Enter sends the ticked answers, from the list and from inside the field; empty or composing does nothing", async () => {
@@ -83,22 +82,20 @@ test("multi-select: Ctrl+Enter sends the ticked answers, from the list and from 
     expect(field).not.toBeNull();
     expect(await press({ ctrlKey: true }, field)).toBe(true);
     expect(toast()).toContain("Answered");
-    expect(toast()).toContain("iOS");
-    expect(toast()).toContain("Web");
-  } finally { await view.unmount(); flushHeldAnswers(); }
+  } finally { await view.unmount() }
   const second = await openMulti();
   try {
     await second.tick(1);
     expect(await second.press({ metaKey: true })).toBe(true);
-    expect(second.toast()).toContain("Android");
-  } finally { await second.view.unmount(); flushHeldAnswers(); }
+    expect(second.toast()).toContain("Answered");
+  } finally { await second.view.unmount() }
   // plain Enter, with the focus on nothing in particular, sends the ticked answers too
   const third = await openMulti();
   try {
     await third.tick(0);
     expect(await third.press({})).toBe(true);
-    expect(third.toast()).toContain("iOS");
-  } finally { await third.view.unmount(); flushHeldAnswers(); }
+    expect(third.toast()).toContain("Answered");
+  } finally { await third.view.unmount() }
 });
 
 // ---- Sort ---------------------------------------------------------------------------------------------------

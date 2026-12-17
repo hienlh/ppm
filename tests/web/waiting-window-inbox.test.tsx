@@ -4,7 +4,6 @@ installDom();
 const { act } = await import("react");
 const { WaitingWindow } = await import("../../src/web/components/assistant/waiting/waiting-window");
 const { useOpenCardsStore } = await import("../../src/web/stores/assistant-open-cards-store");
-const { flushHeldAnswers, undoHeldAnswer } = await import("../../src/web/components/assistant/waiting/waiting-held-answers");
 type Card = import("../../src/shared/assistant-cards").AssistantCard;
 afterAll(uninstallDom);
 
@@ -22,7 +21,7 @@ const cards = [
 
 async function open() {
   // The list follows the store (a resync after "Show everything" must not bring cards back); an answer returns the card as answered.
-  installGlobal("fetch", async () => new Response(JSON.stringify({ ok: true, data: { cards: useOpenCardsStore.getState().cards ?? [], card: { ...cards[1], status: "answered", answer: { by: "user", channel: "ppm", at: Date.now() } } } }), { headers: { "Content-Type": "application/json" } }));
+  installGlobal("fetch", async () => new Response(JSON.stringify({ ok: true, data: { cards: useOpenCardsStore.getState().cards ?? [], card: { ...cards[1], status: "answered", answer: { by: "user", channel: "ppm", at: Date.now(), choice: { id: "merge", label: "Merge now" } } } } }), { headers: { "Content-Type": "application/json" } }));
   useOpenCardsStore.setState({ cards, error: null, departed: null });
   const view = await mount(<WaitingWindow />);
   const detail = () => view.container.querySelector("[data-waiting-detail]")?.getAttribute("data-waiting-detail");
@@ -57,34 +56,32 @@ test("↓/↑ and j/k walk the list in the order it is drawn", async () => {
   } finally { await view.unmount(); }
 });
 
-test("a number answers with that choice, the inbox moves on, and Undo brings the request back", async () => {
+test("a number only selects, Enter sends at once, the card leaves and the next opens, with nothing to undo", async () => {
   const { view, detail, key } = await open();
   try {
     await key("j"); await key("j");
     expect(detail()).toBe("a-ask");
     expect(view.container.querySelectorAll("[data-question-option]").length).toBe(2);
     await key("1");
-    // a number only selects: nothing is held or sent until Enter
+    // a number only selects: nothing is sent until Enter
     expect(view.container.querySelector("[data-waiting-item='a-ask']")).not.toBeNull();
     expect(view.container.querySelector("[data-question-option='0']")?.hasAttribute("data-key-selected")).toBe(true);
     await key("Enter");
-    // held for the undo window: gone from the list, the next request is open, the toast says what was answered
+    await act(async () => { await new Promise(r => setTimeout(r, 20)); });
+    // sent: gone from the list at once, the next request in the walking order is open, the toast says what was answered
     expect(view.container.querySelector("[data-waiting-item='a-ask']")).toBeNull();
     expect(detail()).toBe("a-report");
     const toast = view.container.querySelector("[data-waiting-toast]");
-    expect(toast?.textContent).toContain("Answered “Merge now”");
-    await act(async () => { [...toast!.querySelectorAll("button")].find(b => b.textContent === "Undo")!.click(); });
-    expect(view.container.querySelector("[data-waiting-item='a-ask']")).not.toBeNull();
-    expect(detail()).toBe("a-ask");
-    expect(undoHeldAnswer("a-ask")).toBeNull();
-  } finally { await view.unmount(); flushHeldAnswers(); }
+    expect(toast?.textContent).toBe("Answered “Merge now”");
+    expect(toast?.querySelectorAll("button").length).toBe(0);
+    expect(view.container.textContent).not.toMatch(/Undo|sending in/);
+  } finally { await view.unmount() }
 });
-
 test("E marks a report read; typing in a field does not trigger keys", async () => {
   const requests: string[] = [];
   installGlobal("fetch", async (input: string | URL | Request) => {
     requests.push(String(input));
-    return new Response(JSON.stringify({ ok: true, data: { card: { ...cards[0], status: "dismissed", answer: { by: "user", channel: "ppm", at: Date.now() } } } }), { headers: { "Content-Type": "application/json" } });
+    return new Response(JSON.stringify({ ok: true, data: { card: { ...cards[0], status: "dismissed", answer: { by: "user", channel: "ppm", at: Date.now(), choice: { id: "merge", label: "Merge now" } } } } }), { headers: { "Content-Type": "application/json" } });
   });
   useOpenCardsStore.setState({ cards, error: null, departed: null });
   const view = await mount(<WaitingWindow metadata={{ waitingCard: "a-report", waitingRequest: 1 }} />);
@@ -109,13 +106,13 @@ test("a question is answered in the pinned area (tiles, own words), with one Ope
   const list = [multi, two, one];
   installGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
     if (String(url).includes("/answer")) bodies.push(JSON.parse(String(init?.body ?? "{}")));
-    return new Response(JSON.stringify({ ok: true, data: { cards: list, card: { ...one, status: "answered", answer: { by: "user", channel: "ppm", at: Date.now() } } } }), { headers: { "Content-Type": "application/json" } });
+    return new Response(JSON.stringify({ ok: true, data: { cards: list, card: { ...one, status: "answered", answer: { by: "user", channel: "ppm", at: Date.now(), choice: { id: "merge", label: "Merge now" } } } } }), { headers: { "Content-Type": "application/json" } });
   });
   useOpenCardsStore.setState({ cards: list, error: null, departed: null });
   const view = await mount(<WaitingWindow metadata={{ waitingCard: "b-multi", waitingRequest: 7 }} />);
   const detail = () => view.container.querySelector("[data-waiting-detail]")!;
   const click = async (el: Element | undefined | null) => { await act(async () => { (el as HTMLElement).click(); await new Promise(r => setTimeout(r, 10)); }); };
-  const flush = async () => { await act(async () => { flushHeldAnswers(); await new Promise(r => setTimeout(r, 20)); }); };
+  const flush = async () => { await act(async () => { await new Promise(r => setTimeout(r, 20)); }); };
   try {
     // the old form is gone: no Skip, no Submit, no keys line, no "AI has a question"
     expect(detail().textContent).not.toMatch(/Skip|Submit|AI has a question|press O to type|Enter submit/);
@@ -138,10 +135,9 @@ test("a question is answered in the pinned area (tiles, own words), with one Ope
     expect(view.container.querySelector("[data-waiting-question-count]")?.textContent).toBe("2 selected");
     expect(view.container.querySelectorAll("[data-tile-check='on']").length).toBe(2);
     await click(send());
-    // held for the undo window like a decision: nothing sent yet, the toast says so; leaving sends it
-    expect(bodies).toEqual([]);
-    expect(view.container.querySelector("[data-waiting-toast]")?.textContent).toContain("Answered “Web, Android” · sending in 5 s");
+    // sent at once, as the user chose it: there is no hold and no countdown
     await flush();
+    expect(view.container.textContent).not.toMatch(/Undo|sending in/);
     expect(bodies[0]).toMatchObject({ answersById: { p: ["Web", "Android"] } });
     // two questions: the first tile moves to the second, one send at the end
     bodies.length = 0;
@@ -154,13 +150,15 @@ test("a question is answered in the pinned area (tiles, own words), with one Ope
     await click(send());
     await flush();
     expect(bodies[0]).toMatchObject({ answersById: { a: ["No"], b: ["Red"] } });
-    // one single-choice question: the press answers
+    // one single-choice question: a press only selects, Send answers
     bodies.length = 0;
     await act(async () => { useOpenCardsStore.setState({ cards: [one] }); });
     await click(view.container.querySelector("[data-waiting-item='b-one']"));
     expect(view.container.querySelector("[data-waiting-question-send]")).toBeNull();
     await click(view.container.querySelector("[data-question-option='1']"));
+    await flush();
     expect(bodies).toEqual([]);
+    await click(view.container.querySelector("[data-waiting-act='send-selected']"));
     await flush();
     expect(bodies[0]).toMatchObject({ answersById: { c: ["B"] } });
   } finally { await view.unmount(); }

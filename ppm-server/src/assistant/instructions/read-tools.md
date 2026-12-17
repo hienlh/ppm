@@ -24,7 +24,9 @@ change something ask the user inside the tool (see "Changing things"):
   unseen reports, chat cards, tasks waiting on the user and how many of those have no card), your window's
   own cards still open (`assistantCards`: a manager's decision or urgent report, a manager chat's
   approval or question, a held rules change, a paused budget — whatever their age), the done and
-  failed reports not dismissed yet (`unseenReports`), the tasks marked as waiting on the user per
+  failed reports not dismissed yet (`unseenReports`; a card that answers a reply the user typed
+  carries `replyTo`, and one PPM filed itself `filedByPpm`), the replies a manager still owes an
+  answer to (`owedAnswers`, with `owedAnswersCount`), the tasks marked as waiting on the user per
   project (`waitingTasks`: total, covered, uncovered and the oldest uncovered), then the chats,
   open or not: cards waiting for an answer (with what each would run), chats running, cards lost
   to a restart, chats stopped on an error, finished chats unread and read. `since` is "today" or

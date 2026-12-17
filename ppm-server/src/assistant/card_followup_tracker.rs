@@ -96,6 +96,9 @@ pub struct CardCandidate {
     pub kind: Option<String>,
     /// The card says PPM detected the failure itself (`payload.detected`).
     pub detected: bool,
+    /// PPM filed the card itself, as the answer owed to one reply (`payload.filedByPpm`): it belongs to that reply and to no
+    /// other turn's.
+    pub filed_by_ppm: bool,
 }
 
 impl CardCandidate {
@@ -106,16 +109,18 @@ impl CardCandidate {
             session_id: card["sessionId"].as_str().map(str::to_owned),
             kind: card["kind"].as_str().map(str::to_owned),
             detected: truthy(&card["payload"]["detected"]),
+            filed_by_ppm: truthy(&card["payload"]["filedByPpm"]),
         }
     }
 }
 
 /// Whether a card can be the manager's answer: one it wrote itself with `report_to_assistant`. Not an approval or question
-/// PPM mirrors from the chat, and not a failure PPM detected on its own.
+/// PPM mirrors from the chat, not a failure PPM detected on its own, and not the card PPM files for a reply the manager
+/// left unanswered: that one answers its own reply, never another reply being followed at the same moment.
 pub fn is_answer_card(card: &CardCandidate) -> bool {
     match &card.kind {
         None => true,
-        Some(kind) => REPORT_KINDS.contains(&kind.as_str()) && !card.detected,
+        Some(kind) => REPORT_KINDS.contains(&kind.as_str()) && !card.detected && !card.filed_by_ppm,
     }
 }
 

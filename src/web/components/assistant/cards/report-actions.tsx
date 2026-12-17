@@ -33,7 +33,7 @@ export function ReportActions({ card, onCard = applyAssistantCard }: { card: Ass
   useEffect(() => { if (reply) input.current?.focus(); }, [reply]);
   async function read() {
     setBusy(true); setError(undefined);
-    try { const result = await dismissAssistantCard(card.id, card.payload.rev ?? 0); onCard?.(result.card); windowCard?.onReportDismissed?.(result.card); }
+    try { const result = await dismissAssistantCard(card.id, card.payload.rev ?? 0); onCard?.(result.card); }
     catch (e) { const refusal = cardRefusal(e); setError(refusal.question ?? refusal.error); if (refusal.card) onCard(refusal.card); }
     finally { setBusy(false); }
   }

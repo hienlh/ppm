@@ -257,7 +257,17 @@ impl Deps for LiveTracker {
     }
 
     fn deliver(&self, result: FollowupResult) {
-        if !super::card_reply_service::capture(&self.0,&result) {
+        let captured = super::card_reply_service::capture(&self.0, &result);
+        // The reply took its card out of "Waiting on you", so whatever the manager did, an answer card comes back for it:
+        // the manager's own is linked to the reply, and when it made none PPM files one (`card_owed_answer`). The ledger
+        // has taken the result by now, so the card PPM files is the one the Telegram notice for it points to.
+        let owed = super::card_owed_answer::turn_ended(&self.0, &result);
+        if !captured {
+            let mut result = result;
+            // A stopped turn keeps its own line to a Telegram reply; any other answer is the filed card.
+            if !result.stopped {
+                result.new_cards.extend(owed);
+            }
             deliver_card_followup(&LiveCards(self.0.clone()), result);
         }
     }
@@ -268,6 +278,10 @@ impl Deps for LiveTracker {
 
     fn on_dropped(&self, reply: Dropped) {
         record_dropped_reply(&LiveCards(self.0.clone()), &reply);
+        // A turn that wrote nothing, or a reply nobody answered in 12 hours, is still owed an answer card.
+        if matches!(reply.why, DropReason::NoAnswer | DropReason::Expired) {
+            super::card_owed_answer::gave_up(&self.0, &reply.card_id, &reply.client_message_id, reply.why == DropReason::Expired);
+        }
     }
 
     fn wants_drops(&self) -> bool {

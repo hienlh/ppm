@@ -435,6 +435,14 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
         lines.push(format!("<i>{}</i>", escape_html(provenance)));
     }
     lines.push(format!("<b>{}</b>", clean(&one_line(s(card, "title")), &mut hidden)));
+    // A card that answers a reply typed on an older card, in a chat that has no message of that card to thread under.
+    if let Some(old) = payload["replyingTo"]["title"].as_str().filter(|t| !t.is_empty()) {
+        let old = clean(&one_line(old), &mut hidden);
+        lines.push(match payload["replyingTo"]["url"].as_str().filter(|u| !u.is_empty()) {
+            Some(url) => format!("<i>Replies to: <a href=\"{}\">{old}</a></i>", escape_html(url)),
+            None => format!("<i>Replies to: {old}</i>"),
+        });
+    }
     // A report sent after its task closed (held for the morning, say) says so, at every detail level.
     if let Some(closed) = crate::assistant::card_task_closure::card_task_closed_text(card) {
         lines.push(format!("<i>{}</i>", escape_html(&closed)));

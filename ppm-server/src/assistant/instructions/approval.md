@@ -21,7 +21,11 @@
   (`decisions` and `reports` are the ones "Waiting on you" shows; `chatCards` are the chats' own).
   Start with `assistantCards`: every decision card still open in your window (project, kind,
   title, when it was sent), however old; then `unseenReports`, the done and failed reports the
-  user has not dismissed yet, kept apart from the decisions; then `waitingTasks`, the open tasks
+  user has not dismissed yet, kept apart from the decisions. A card with `replyTo` answers a
+  reply the user typed on an older card (which left "Waiting on you" when they replied); one with
+  `filedByPpm` was filed by PPM because the manager's turn ended without a card of its own.
+  `owedAnswers` lists the replies a manager still owes an answer to (older card, reply, how long
+  ago): say so when one is old, and offer to ask that manager; then `waitingTasks`, the open tasks
   marked as waiting on the user, per project (`uncovered` have no card or decision in front of
   the user; `oldest` names some of them). "Nothing waits on you" is true only when
   `assistantCards`, `unseenReports`, `needsDecision` and `waitingTasks` are all

@@ -36,7 +36,7 @@ export function WaitingChoiceTile({ index, label, description, selected, disable
       <span aria-hidden className={cn("inline-grid h-[18px] min-w-[18px] place-items-center rounded-[5px] border border-b-2 px-1 font-mono text-[10px] font-semibold leading-none", selected ? "border-accent-wash-border text-primary" : "border-border bg-panel text-text-secondary can-hover:group-hover:border-accent-wash-border can-hover:group-hover:text-primary")}>{index + 1}</span>
       <span className="flex min-w-0 flex-1 flex-col gap-px">
         <span className="break-words text-[13px] font-semibold leading-[18px] text-text">{label}</span>
-        {description && <span className="break-words text-[11.5px] leading-4 text-text-secondary max-md:text-[13px] max-md:leading-[18px]">{description}</span>}
+        {description && <span className="break-words text-[11.5px] leading-4 text-text-secondary @max-[40rem]/win:text-[13px] @max-[40rem]/win:leading-[18px]">{description}</span>}
         {children}
       </span>
       {multi

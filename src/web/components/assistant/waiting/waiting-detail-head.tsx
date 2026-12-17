@@ -24,7 +24,7 @@ export function WaitingDetailHead({ card, now = Date.now() }: { card: AssistantC
       <div className="flex flex-wrap items-center gap-1.5">
         <span className={cn("inline-flex h-[22px] items-center gap-1.5 rounded-full px-2 text-[11.5px] font-semibold [&_svg]:size-[13px]", TONE_PILL[look.tone])} data-card-kind-label=""><look.Icon />{look.label}</span>
         {card.projectName && <span className="inline-flex h-[22px] max-w-full items-center truncate rounded-full border border-border-soft px-2 text-[11.5px] font-medium text-text-secondary">{card.projectName}</span>}
-        <span className="ml-auto text-[11.5px] text-text-secondary max-md:ml-0 max-md:w-full" data-waiting-waited="">{waitedLabel(card, now)}</span>
+        <span className="ml-auto text-[11.5px] text-text-secondary @max-[40rem]/win:ml-0 @max-[40rem]/win:w-full" data-waiting-waited="">{waitedLabel(card, now)}</span>
       </div>
       <h2 className="break-words pt-2 text-lg font-semibold leading-[26px] tracking-[-0.01em] text-text [text-wrap:balance]" data-card-title="">{card.title}</h2>
       <p className="text-xs text-text-secondary" data-waiting-from="">{fromLine(card)}</p>

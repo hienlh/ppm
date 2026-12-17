@@ -1,5 +1,4 @@
 import { createContext, useContext, type ReactNode } from "react";
-import type { AssistantCard } from "../../../../shared/assistant-cards";
 
 /**
  * Presentation only: card components retain their existing answer and confirmation logic. The
@@ -10,7 +9,6 @@ import type { AssistantCard } from "../../../../shared/assistant-cards";
 export interface CardWindow {
   reply: ReactNode;
   onBack?: () => void;
-  onReportDismissed?: (card: AssistantCard) => void;
   /** Written once by the window: the card leaves its own head and title out. */
   head?: ReactNode;
   /** The "Answered …" line, lifted over the top edge of the answers. */

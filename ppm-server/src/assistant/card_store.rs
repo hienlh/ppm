@@ -148,7 +148,8 @@ pub fn dismiss_closed(db: &mut Connection, id: &str, now: i64) -> rusqlite::Resu
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(card)=read(&tx,id)? else { return Ok((Moved {ok:false,card:None,waiting_moved:false},false)) };
     if card["status"]=="open" { return Ok((Moved {ok:false,card:Some(card),waiting_moved:false},false)); }
-    let changed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM assistant_card_replies WHERE card_id=?1 AND state!='closed') OR EXISTS(SELECT 1 FROM assistant_reply_outbox o JOIN assistant_card_replies r ON r.id=o.reply_id WHERE r.card_id=?1 AND o.dispatched=0)",[id],|r|r.get(0))?;
+    // The requests it ends are its own and the reply it was filed to answer.
+    let changed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM assistant_card_replies WHERE card_id=?1 AND state!='closed') OR EXISTS(SELECT 1 FROM assistant_reply_outbox o JOIN assistant_card_replies r ON r.id=o.reply_id WHERE r.card_id=?1 AND o.dispatched=0) OR EXISTS(SELECT 1 FROM assistant_card_replies r JOIN assistant_cards a ON a.id=?1 WHERE r.id=json_extract(a.payload_json,'$.replyTo.replyId') AND r.card_id=json_extract(a.payload_json,'$.replyTo.cardId') AND r.state!='closed')",[id],|r|r.get(0))?;
     super::card_reply_requests::close_all(&tx,id,now)?;
     let card=read(&tx,id)?;
     tx.commit()?;

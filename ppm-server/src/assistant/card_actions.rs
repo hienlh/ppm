@@ -8,7 +8,9 @@
 //! - **A choice** works the same on a card that offers several: the button names one option by its id, the server looks
 //!   that option up on the stored card and forwards its id and label.
 //! - **A reply** goes word for word to the card's manager chat. A card that no longer waits, or is older than a day,
-//!   asks first. A decision stays open: asking a question never chooses an option or approves its draft.
+//!   asks first. The reply answers the card whatever its kind, so it leaves "Waiting on you"; the manager answers in a new
+//!   card linked to it, which PPM files when the manager does not (`card_owed_answer.rs`). Asking a question never chooses
+//!   an option or approves a draft: the card that comes back carries the same choices.
 //!   Replies on provider approval/question cards still supersede the provider request.
 //!
 //! The card store, the clock and the forward are injected, so a test replays the pinned TS scenarios against fakes.
@@ -561,6 +563,16 @@ async fn answer_by_press<C: Cards, E: Env, F: Forward>(
         return Err(fail(400, "This card has no manager chat"));
     }
     let id = card["id"].as_str().unwrap_or("");
+    // A press on the card PPM filed for a reply is the same decision as on the card the reply was typed on: the manager is
+    // told which card that was, since it asked the question there.
+    let named;
+    let text = match card["payload"]["answersCard"].as_str() {
+        Some(original) => {
+            named = format!("{text}\n\n(This is my press on PPM's answer card to my earlier reply; the decision was first asked on card {original}.)");
+            named.as_str()
+        }
+        None => text,
+    };
     let mut stored = Map::new();
     stored.insert("by".into(), json!("user"));
     stored.insert("channel".into(), json!(how.actor.channel));
@@ -776,11 +788,12 @@ pub async fn reply_to_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value,
     if stale && !force && !confirm_age {
         return Err(confirm(card));
     }
-    // Questions about a decision do not choose it. Keep its options/OK available on both surfaces;
-    // provider approval/question cards still supersede their outstanding provider request as before.
+    // A reply takes its card out of "Waiting on you", whatever the kind: the manager answers in a new card linked to this one
+    // (PPM files it when the manager does not). A reply to a decision does not choose it: the card that comes back carries
+    // the same choices (`card_owed_answer`). Provider approval/question cards still supersede their outstanding provider
+    // request as before.
     let mut answered = false;
-    if card["status"] == "open" && card["payload"]["answerInPpm"] != "review_in_ppm"
-        && !OK_CARD_KINDS.contains(&card["kind"].as_str().unwrap_or_default()) {
+    if card["status"] == "open" && card["payload"]["answerInPpm"] != "review_in_ppm" {
         let note = format!("You replied {}", actor.where_());
         let moved = cards.transition(id, "answered", Some(json!({"by":"user","channel":actor.channel,"at":now,"note":note,"delivery":"pending"}))).await;
         if moved.ok {
@@ -1164,9 +1177,15 @@ mod tests {
     scenario!(card_actions_trace_press, "press-cards");
     #[tokio::test]
     async fn card_actions_trace_reply() {
+        // v10: a reply answers a decision card too (it used to leave it open), so the trace changed. Regenerate with
+        // `PPM_WRITE_GOLDEN=1 cargo test card_actions_trace_reply` and read the diff against v9 before committing it.
         let got = replay(include_str!("../../../tests/contracts/card-actions-traces/reply-cards.json")).await;
-        let want: Value = serde_json::from_str(include_str!("../../../tests/contracts/card-actions-traces/reply-cards.rust-v9.golden.json")).unwrap();
-        same(&got, &want, "reply-cards v9");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/contracts/card-actions-traces/reply-cards.rust-v10.golden.json");
+        if std::env::var_os("PPM_WRITE_GOLDEN").is_some() {
+            std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&got).unwrap())).unwrap();
+        }
+        let want: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("run once with PPM_WRITE_GOLDEN=1 to write the golden")).unwrap();
+        same(&got, &want, "reply-cards v10");
     }
 
     /// A button that cannot be undone acts only on the second, confirming press, and a press drawn for an older

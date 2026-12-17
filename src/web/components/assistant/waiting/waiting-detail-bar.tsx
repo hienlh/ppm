@@ -5,7 +5,7 @@ import { Kbd } from "./waiting-kbd";
 
 const ICON_BUTTON = cn(ICON_CONTROL_SIZE, "inline-flex shrink-0 items-center justify-center rounded-full text-text-secondary transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text disabled:opacity-35 disabled:can-hover:hover:bg-transparent [&_svg]:size-4");
 // Below `md` Open chat and Dismiss are icons only, so they take the small icon button's size (22px), not a text button's.
-const GHOST = cn(TEXT_BUTTON, "inline-flex shrink-0 items-center whitespace-nowrap max-md:h-[22px] max-md:min-w-[22px] max-md:justify-center max-md:px-0 text-text-secondary transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text disabled:opacity-35");
+const GHOST = cn(TEXT_BUTTON, "inline-flex shrink-0 items-center whitespace-nowrap @max-[40rem]/win:h-[22px] @max-[40rem]/win:min-w-[22px] @max-[40rem]/win:justify-center @max-[40rem]/win:px-0 text-text-secondary transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text disabled:opacity-35");
 
 /**
  * The strip over the open request: Back (a phone only), "2 of 7" with up and down, then Open chat
@@ -21,17 +21,17 @@ export function WaitingDetailBar({ position, total, onPrev, onNext, onBack, onOp
 }) {
   return (
     <div className="flex shrink-0 items-center gap-0.5 border-b border-border-soft px-3 py-2" data-waiting-bar="">
-      <button type="button" className={cn(ICON_BUTTON, "md:hidden")} onClick={onBack} aria-label="Back to the list"><ArrowLeft /></button>
+      <button type="button" className={cn(ICON_BUTTON, "@[40rem]/win:hidden")} onClick={onBack} aria-label="Back to the list"><ArrowLeft /></button>
       <span className="mx-1.5 text-[11.5px] tabular-nums text-text-secondary" data-waiting-position="">{position} of {total}</span>
       <button type="button" className={ICON_BUTTON} onClick={onPrev} disabled={position <= 1} aria-label="Previous request"><ChevronUp /></button>
       <button type="button" className={ICON_BUTTON} onClick={onNext} disabled={position >= total} aria-label="Next request"><ChevronDown /></button>
       <span className="flex-1" />
       <button type="button" className={GHOST} onClick={onOpenChat} disabled={openChatDisabled} aria-label="Open chat" aria-keyshortcuts="O" title="Open manager chat" data-waiting-act="chat">
-        <ExternalLink className="size-3.5" /><span className="max-md:hidden">Open chat</span><Kbd className="max-md:hidden">O</Kbd>
+        <ExternalLink className="size-3.5" /><span className="@max-[40rem]/win:hidden">Open chat</span><Kbd className="@max-[40rem]/win:hidden">O</Kbd>
       </button>
       <button type="button" className={GHOST} onClick={onDismiss} disabled={busy || !dismissable} aria-label="Dismiss" aria-keyshortcuts="X" data-waiting-act="dismiss"
         title={dismissable ? "Dismiss this request" : "This request is answered, not dismissed"}>
-        <X className="size-3.5" /><span className="max-md:hidden">Dismiss</span><Kbd className="max-md:hidden">X</Kbd>
+        <X className="size-3.5" /><span className="@max-[40rem]/win:hidden">Dismiss</span><Kbd className="@max-[40rem]/win:hidden">X</Kbd>
       </button>
     </div>
   );
