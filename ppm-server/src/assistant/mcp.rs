@@ -582,6 +582,7 @@ mod tests {
             "report_withdraw",
             "report_reply",
             "report_update",
+            "report_reply",
             "open_for_user",
             "manager_spec_status",
             "manager_spec_review",

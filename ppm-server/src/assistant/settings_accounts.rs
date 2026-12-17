@@ -26,6 +26,10 @@ fn patch(path: String, body: Value) -> WriteCall {
 fn raised(before: &Value, after: &Value) -> bool {
     after.as_i64().unwrap_or(100) > before.as_i64().unwrap_or(100)
 }
+/// The Codex reserve goes down: more of the week may go to ordinary work.
+fn lowered(before: &Value, after: &Value) -> bool {
+    after.as_i64().unwrap_or(30) < before.as_i64().unwrap_or(30)
+}
 fn cap_spec() -> Spec {
     Spec::Int { min: 1, max: 100, unit: Some("%") }
 }
@@ -110,11 +114,23 @@ pub(crate) fn claude_usage_status(db: &Connection, id: &str) -> String {
     lines.extend(unchecked_lines(&crate::accounts::usage_caps::state_for(db, "claude", &record, chrono::Utc::now().timestamp_millis())));
     lines.join("\n")
 }
-/// Codex: the caps it cannot check, if any.
+/// Codex: the caps it cannot check, and a guard that is on but does nothing for this account's windows.
 fn codex_usage_status(db: &Connection, id: &str) -> String {
     let record = crate::accounts::store::account(db, "codex", id).ok().flatten().unwrap_or(Value::Null);
-    let lines = unchecked_lines(&crate::accounts::usage_caps::state_for(db, "codex", &record, chrono::Utc::now().timestamp_millis()));
+    let mut lines = unchecked_lines(&crate::accounts::usage_caps::state_for(db, "codex", &record, chrono::Utc::now().timestamp_millis()));
+    if let Some(note) = codex_guard_note(db, id, &record) {
+        lines.push(note.to_owned());
+    }
     if lines.is_empty() { "Every usage cap set is checked against the last reading.".into() } else { lines.join("\n") }
+}
+/// The sentence for a Daily guard that is switched on but not applied, from the account's latest reading.
+pub(crate) fn codex_guard_note(db: &Connection, id: &str, record: &Value) -> Option<&'static str> {
+    let latest = crate::accounts::usage_caps::codex_samples(db, id).ok()?.into_iter().next()?;
+    let shape = json!({
+        "session": if latest.session.is_some() { json!({}) } else { Value::Null },
+        "weekly": if latest.weekly.is_some() { json!({}) } else { Value::Null },
+    });
+    crate::accounts::codex_daily_guard::inactive_reason(record, &shape)
 }
 /// What the card says under the bars of an account read from a message's headers.
 pub(crate) const HEADERS_NOTE: &str = "Read from a message's rate-limit headers: this account's token (a 1-year `claude setup-token` token) may not read Anthropic's usage endpoint, so only the 5-hour and weekly windows are known — no Fable or per-model limit, no free limit resets. Each read sends a one-token Haiku message, which spends a little of the account.";
@@ -182,6 +198,28 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
                 .with(move |db| json!(codex_field(db, &r2, "dailyGuardEnabled") != false), move |_, v| patch(format!("/api/codex-accounts/{w2}"), json!({"dailyGuardEnabled": v})))
                 .when(|_, after| after == &json!(false), "when it switches the guard off")
                 .reason("It lets the account be spent past its daily share"),
+        );
+        let (r3, w3) = (id.clone(), id.clone());
+        out.push(
+            Base::direct(format!("accounts.codex.{id}.pace_with_session"), CATEGORY, format!("Accounts → Codex → {name} → Pace the week beside the 5-hour window"), Spec::Boolean)
+                .with(move |db| json!(codex_field(db, &r3, "paceWithSession") == true), move |_, v| patch(format!("/api/codex-accounts/{w3}"), json!({"paceWithSession": v})))
+                .when(|_, after| after == &json!(false), "when it stops pacing the week")
+                .reason("It lets the account be spent past its daily share")
+                .noted("Only matters for an account that reports a 5-hour window beside its weekly one; the Daily guard leaves such an account alone unless this is on."),
+        );
+        let (r4, w4) = (id.clone(), id.clone());
+        out.push(
+            Base::direct(format!("accounts.codex.{id}.reserve_percent"), CATEGORY, format!("Accounts → Codex → {name} → Reserve for images, video and scripts"), Spec::Int { min: 0, max: 100, unit: Some("%") })
+                .with(
+                    move |db| {
+                        let record = crate::accounts::store::account(db, "codex", &r4).ok().flatten().unwrap_or(Value::Null);
+                        json!(crate::accounts::codex_reserve::percent_of(&record))
+                    },
+                    move |_, v| patch(format!("/api/codex-accounts/{w4}"), json!({"codexReserve": {"percent": v}})),
+                )
+                .when(lowered, "when it lowers the reserve")
+                .reason("It lets code, tests and review spend more of the Codex week")
+                .noted("The share of the weekly window kept for work only Codex can do (images, video, screenplay and video scripts). Ordinary work stops at 100 minus this. 0 switches the reserve off."),
         );
         if codex_has_session(db, &id) {
             out.push(cap_entry("codex", &id, &name, "session", "5-hour", format!("/api/codex-accounts/{id}")));
@@ -322,6 +360,50 @@ mod tests {
         assert_eq!((codex.read)(&db), json!("Every usage cap set is checked against the last reading."));
         assert!(entry(&db, "accounts.claude.c-1.cap_weekly").note.is_some());
         assert_eq!((entry(&db, "accounts.claude.c-1.cap_fable").read)(&db), json!(90), "a Fable cap with no Fable figure stays listed");
+    }
+
+    /// A guard that is on but inert for an account with a 5-hour window says so in the usage reading, and the switch
+    /// that fixes it is direct to turn on and asks when it is turned off.
+    #[test]
+    fn an_inert_daily_guard_is_named_and_the_pace_switch_is_tiered() {
+        let db = scratch();
+        crate::antigravity::usage::ensure_snapshots_table(&db).unwrap();
+        db.execute(
+            "INSERT INTO claude_limit_snapshots(provider,account_id,five_hour_util,five_hour_resets_at,weekly_util,weekly_resets_at,recorded_at)
+             VALUES('codex','x-1',0.1,'2026-12-17T05:00:00.000Z',0.3,'2026-12-23T03:32:00.000Z','2026-12-17 01:00:00')",
+            [],
+        )
+        .unwrap();
+        let status = (entry(&db, "accounts.codex.x-1.usage_status").read)(&db);
+        assert!(status.as_str().unwrap().contains("Daily guard is on but not applied"), "{status}");
+        let pace = entry(&db, "accounts.codex.x-1.pace_with_session");
+        assert_eq!((pace.read)(&db), json!(false));
+        assert_eq!((pace.write)(&db, &json!(true)), WriteCall { method: "PATCH", path: "/api/codex-accounts/x-1".into(), body: json!({"paceWithSession":true}) });
+        assert_eq!(change_tier(&pace, &json!(false), &json!(true)), Tier::Direct);
+        assert_eq!(change_tier(&pace, &json!(true), &json!(false)), Tier::Card);
+        db.execute("UPDATE managed_accounts SET metadata='{\"id\":\"x-1\",\"label\":\"Plus\",\"status\":\"active\",\"dailyGuardEnabled\":true,\"paceWithSession\":true}' WHERE id='x-1'", []).unwrap();
+        let status = (entry(&db, "accounts.codex.x-1.usage_status").read)(&db);
+        assert!(!status.as_str().unwrap().contains("not applied"), "{status}");
+        assert_eq!((entry(&db, "accounts.codex.x-1.pace_with_session").read)(&db), json!(true));
+    }
+
+    /// The reserve is 30 until someone says otherwise; raising it is direct, and lowering it or switching it off asks.
+    #[test]
+    fn the_codex_reserve_defaults_to_thirty_and_lowering_it_asks() {
+        let db = scratch();
+        let reserve = entry(&db, "accounts.codex.x-1.reserve_percent");
+        assert_eq!(reserve.label, "Accounts → Codex → Plus → Reserve for images, video and scripts");
+        assert_eq!((reserve.read)(&db), json!(30));
+        assert_eq!(
+            (reserve.write)(&db, &json!(40)),
+            WriteCall { method: "PATCH", path: "/api/codex-accounts/x-1".into(), body: json!({"codexReserve":{"percent":40}}) }
+        );
+        assert_eq!(change_tier(&reserve, &json!(30), &json!(40)), Tier::Direct);
+        assert_eq!(change_tier(&reserve, &json!(30), &json!(20)), Tier::Card);
+        assert_eq!(change_tier(&reserve, &json!(30), &json!(0)), Tier::Card, "switching it off asks");
+        assert!(reserve.note.is_some());
+        db.execute("UPDATE managed_accounts SET metadata='{\"id\":\"x-1\",\"label\":\"Plus\",\"status\":\"active\",\"codexReserve\":{\"percent\":45}}' WHERE id='x-1'", []).unwrap();
+        assert_eq!((entry(&db, "accounts.codex.x-1.reserve_percent").read)(&db), json!(45));
     }
 
     #[test]

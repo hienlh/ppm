@@ -23,7 +23,7 @@ const TOOL_NAME = new RegExp(
 );
 
 export type SessionCollabToolCall =
-  | { tool: typeof CREATE_SESSION_TOOL; title: string; task: string; provider?: string; model?: string; effort?: string; wait: boolean; role?: CreateRole }
+  | { tool: typeof CREATE_SESSION_TOOL; title: string; task: string; provider?: string; model?: string; effort?: string; kind?: string; wait: boolean; role?: CreateRole }
   | { tool: typeof SEND_TO_SESSION_TOOL; sessionId: string; message: string; wait: boolean }
   | { tool: typeof SESSION_STATUS_TOOL; sessionIds: string[] };
 
@@ -54,6 +54,10 @@ export interface SessionCollabToolResult {
   agent?: { title: string };
   /** What did not go through (the role, its rules), as the server told the AI. */
   note?: string;
+  /** What the creator said the work is (media, script, codex-only, code, test, review, ops), for a Codex chat. */
+  kind?: string;
+  /** The work was asked for on Codex and started on Claude instead, because the Codex week is at its reserve. */
+  routed?: { reason: string };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -75,9 +79,10 @@ export function sessionCollabToolCall(toolName: string, input: unknown): Session
     const provider = text(args.provider);
     const model = text(args.model);
     const effort = text(args.effort);
+    const kind = text(args.kind);
     const role = readRole(args.role);
     return { tool, title: text(args.title) ?? "New session", task: typeof args.task === "string" ? args.task : "", wait,
-      ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(role ? { role } : {}) };
+      ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(kind ? { kind } : {}), ...(role ? { role } : {}) };
   }
   if (tool === SEND_TO_SESSION_TOOL) {
     const sessionId = text(args.session_id);
@@ -181,6 +186,8 @@ export function sessionCollabToolResult(output: string): SessionCollabToolResult
     ...(text(parsed.project) ? { project: parsed.project as string } : {}),
     ...(isObj(parsed.agent) && text(parsed.agent.title) ? { agent: { title: parsed.agent.title as string } } : {}),
     ...(text(parsed.note) ? { note: parsed.note as string } : {}),
+    ...(text(parsed.kind) ? { kind: parsed.kind as string } : {}),
+    ...(isObj(parsed.routed) && text(parsed.routed.reason) ? { routed: { reason: parsed.routed.reason as string } } : {}),
   };
   return Object.keys(result).length > 0 ? result : null;
 }

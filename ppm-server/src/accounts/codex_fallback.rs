@@ -29,6 +29,7 @@ pub(crate) fn authorize(db: &Connection, session: &str, id: &str) -> Result<Valu
 }
 pub(crate) async fn select(s: &Server, session: &str, current: &str) -> Result<Value, api::Failure> {
     let session = session.to_owned();
+    let class = { let session = session.clone(); api::db(s.clone(), move |db| Ok(super::chat_work_kind::class_of_session(db, &session))).await? };
     let excluded = api::db(s.clone(), move |db| {
         let project = project(db, &session)?.unwrap_or_default();
         Ok(super::store::all(db, "codex")?.iter().filter(|a| !allowed(db, &project, a))
@@ -37,7 +38,7 @@ pub(crate) async fn select(s: &Server, session: &str, current: &str) -> Result<V
     let mut excluded = excluded;
     let candidates = api::db(s.clone(), |db| super::store::all(db,"codex")).await?;
     let refs: Vec<_> = candidates.iter().filter(|a| a["id"].as_str().is_some_and(|id| !excluded.iter().any(|x|x==id))).collect();
-    excluded.extend(super::codex_accounts::guard_blocked(s,&refs).await.into_iter().map(|b|b.id));
+    excluded.extend(super::codex_accounts::guard_blocked(s,&refs,class).await.into_iter().map(|b|b.id));
     super::codex_accounts::select_excluding(s, Some(current), &excluded).await
 }
 

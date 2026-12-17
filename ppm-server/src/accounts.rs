@@ -17,7 +17,10 @@ pub(crate) mod codex_accounts;
 pub(crate) mod codex_usage_cache;
 pub(crate) mod codex_credit_hold;
 pub(crate) mod codex_fallback;
-mod codex_daily_guard;
+pub(crate) mod codex_daily_guard;
+pub(crate) mod codex_reserve;
+pub(crate) mod codex_reserve_route;
+pub(crate) mod chat_work_kind;
 pub(crate) mod usage_caps;
 pub(crate) mod oauth;
 pub(crate) mod store;
@@ -380,7 +383,8 @@ pub(crate) async fn codex_login_for_listing(s: &Server) -> Result<CodexListingLo
     }
     let usable: Vec<&Value> = servable.iter().copied().filter(|a| refusal(a).is_none()).collect();
     let mut candidates = if usable.is_empty() { servable } else { usable.clone() };
-    let blocked = codex_accounts::guard_blocked(s, &usable).await;
+    // A listing is no work of any kind, so the reserve does not shape which login it reads on.
+    let blocked = codex_accounts::guard_blocked(s, &usable, codex_reserve::WorkClass::UserOwned).await;
     if !blocked.is_empty() {
         if blocked.len() == usable.len() {
             return Ok(CodexListingLogin::None);
@@ -410,10 +414,35 @@ pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Optio
             let quota=codex_accounts::usage_of(&s,&account).await;
             // Let session_login create the incident and choose only an authorized fallback.
             if !codex_credit_hold::reading_current(&account,&quota,chrono::Utc::now().timestamp()) || codex_credit_hold::depletion(&quota).is_some() { None }
-            else { codex_accounts::guard_refusal(&s,&account).await }
+            // The reserve is not judged here: this check cannot move the chat, and `session_login`, which runs at
+            // every turn right after it, either moves an ordinary chat to an account below its line or refuses it.
+            else { codex_accounts::guard_refusal(&s,&account,codex_reserve::WorkClass::UserOwned).await }
         },
         None => None,
     })
+}
+
+/// The heads-up for a chat the user opened whose Codex account is past its reserve line: once a day, never a refusal.
+/// `None` for every other chat, for a chat on no account yet, and after the day's notice.
+pub(crate) async fn codex_reserve_notice(s: Server, session: String) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    let key = session.clone();
+    let account = api::db(s.clone(), move |db| {
+        if chat_work_kind::class_of_session(db, &key) != codex_reserve::WorkClass::UserOwned {
+            return Ok(None);
+        }
+        let id: Option<String> = db
+            .query_row("SELECT account FROM managed_session_accounts WHERE provider='codex' AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)", [&key], |r| r.get(0))
+            .optional()?;
+        match id {
+            Some(id) => store::account(db, "codex", &id),
+            None => Ok(None),
+        }
+    })
+    .await
+    .ok()
+    .flatten()?;
+    codex_accounts::reserve_notice(&s, &account, &session).await
 }
 
 pub(crate) async fn session_login(
@@ -493,6 +522,11 @@ pub(crate) async fn session_login_for(
         // The bound account's own quota check and every guarded or capped account's read run together: one read per
         // account at a time (`usage_of`), so the bound account, when guarded, is read once and both callers share it.
         let record = bound.as_ref().and_then(|id| rows.iter().find(|a| a["id"] == id.as_str()));
+        // What the chat's creator said its work is decides whether the account's reserve holds it back.
+        let class = {
+            let key = session.clone();
+            api::db(s.clone(), move |db| Ok(chat_work_kind::class_of_session(db, &key))).await?
+        };
         let (mut bound_usage, mut blocked) = tokio::join!(
             async {
                 match record {
@@ -500,7 +534,7 @@ pub(crate) async fn session_login_for(
                     None => None,
                 }
             },
-            codex_accounts::guard_blocked(&s, &usable)
+            codex_accounts::guard_blocked(&s, &usable, class)
         );
         if let (Some(account),Some(quota))=(record,&bound_usage) {
             if !codex_credit_hold::reading_current(account,quota,chrono::Utc::now().timestamp()) {
@@ -794,7 +828,8 @@ pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> 
     // A signed-out account is not asked: its usage cannot be read (TS gets `{}`, which is never over a cap). A parked one
     // is, as TS reads it: under its guard it still makes the refusal name the guard.
     let readable: Vec<&Value> = enabled.iter().copied().filter(|a| s.account_codex.refusal(a["id"].as_str().unwrap_or("")) != Some(None)).collect();
-    let blocked = codex_accounts::guard_blocked(&s, &readable).await;
+    // A one-shot request is ordinary work: it stops at the reserve line too.
+    let blocked = codex_accounts::guard_blocked(&s, &readable, codex_reserve::WorkClass::Ordinary).await;
     let chosen = explicit.filter(|id| s.account_codex.refusal(id).is_none() && !blocked.iter().any(|b| &b.id == id));
     let id = match chosen {
         Some(id) => id,
@@ -805,6 +840,8 @@ pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> 
                 let capped: Vec<(String, usage_caps::CapBlock)> = blocked.iter().filter_map(|b| b.cap.clone()).collect();
                 if blocked.is_empty() {
                     PickRefusal::new("NO_ACCOUNT", "No Codex account can take a request right now")
+                } else if let Some(reserve) = blocked.iter().find(|b| b.reserve) {
+                    PickRefusal::new("NO_ACCOUNT", reserve.message.clone())
                 } else if capped.len() == blocked.len() {
                     PickRefusal::new("NO_ACCOUNT", usage_caps::refusal_message("Codex", &capped, chrono::Utc::now().timestamp_millis()))
                 } else {
@@ -888,6 +925,10 @@ pub(crate) fn seed_codex_guarded(s: &Server, id: &str, home: &std::path::Path, g
 }
 
 /// The chats' round-robin cursor (`account_round_robin_last`), which a one-shot pick must leave alone.
+#[cfg(test)]
+#[path = "accounts/codex_reserve_tests.rs"]
+mod codex_reserve_tests;
+
 #[cfg(test)]
 pub(crate) fn round_robin_cursor(s: &Server) -> Option<Value> {
     let db = s._db_anchor.lock().unwrap();

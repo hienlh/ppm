@@ -197,6 +197,25 @@ export function CodexAccountsSection() {
                       </div>
                     ) : null;
                   })()}
+                  {u.session != null && dailyGuardState(u.weekly) && (
+                    <div className="flex min-h-12 items-center justify-between gap-3 rounded-md border border-border/50 bg-surface/40 px-2.5 py-1.5">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-xs font-medium text-text-secondary">Pace the week</div>
+                        <p className="text-[10px] text-text-subtle">
+                          {a.paceWithSession
+                            ? "The Daily guard also holds the week beside this account's 5-hour window."
+                            : "This account has a 5-hour window, so the Daily guard does nothing for it. Turn this on to pace the week as well."}
+                        </p>
+                      </div>
+                      <Switch
+                        checked={!!a.paceWithSession}
+                        onCheckedChange={() => void c.togglePaceWithSession(a.id, !!a.paceWithSession)}
+                        disabled={c.toggling.has(a.id)}
+                        aria-label={a.paceWithSession ? "Stop pacing the week" : "Pace the week beside the 5-hour window"}
+                        className="cursor-pointer shrink-0"
+                      />
+                    </div>
+                  )}
                   {/* Last and pushed down, so the sections of cards side by side line up. */}
                   <div className="mt-auto">
                     <CodexResetCreditButton account={a} usage={u} onDone={(m) => { c.setMsg(m); void c.load(); }} />

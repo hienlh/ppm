@@ -1,4 +1,4 @@
-use super::{codex_daily_guard, store, usage_caps};
+use super::{codex_daily_guard, codex_reserve, store, usage_caps};
 use crate::{api, chat::codex_usage, codex::Client, storage::platform_win, Server};
 use axum::{
     body::Bytes,
@@ -222,6 +222,16 @@ pub(super) async fn patch(
         if let Some(card)=card {crate::assistant::card_store::announce(&s,&card,false,"resolved").await;}
         return Ok(api::ok(account));
     }
+    if let Some(patch) = b.get("codexReserve").cloned() {
+        return api::db(s, move |db| {
+            let mut a = store::account(db, "codex", &id)?
+                .ok_or_else(|| error(StatusCode::NOT_FOUND, "Account not found"))?;
+            codex_reserve::apply_patch(&mut a, &patch).map_err(bad)?;
+            store::update(db, "codex", &a)?;
+            Ok(api::ok(a))
+        })
+        .await;
+    }
     if let Some(patch) = b.get("usageCaps").cloned() {
         return api::db(s, move |db| {
             let mut a = store::account(db, "codex", &id)?
@@ -240,8 +250,10 @@ pub(super) async fn patch(
         ("status", status.clone())
     } else if b["dailyGuardEnabled"].is_boolean() {
         ("dailyGuardEnabled", b["dailyGuardEnabled"].clone())
+    } else if b["paceWithSession"].is_boolean() {
+        ("paceWithSession", b["paceWithSession"].clone())
     } else {
-        return Err(bad("status, dailyGuardEnabled or usageCaps is required"));
+        return Err(bad("status, dailyGuardEnabled, paceWithSession or usageCaps is required"));
     };
     api::db(s, move |db| {
         let mut a = store::account(db, "codex", &id)?
@@ -653,7 +665,17 @@ pub(super) async fn quota(a: &Value) -> Result<Value, api::Failure> {
 /// TS `getCodexAccountUsage`: an account's usage through the shared layer (`getOrFetchUsage`), `{}` when nothing is
 /// known and it cannot be read.
 pub(crate) async fn usage_of(s: &Server, a: &Value) -> Value {
-    super::codex_usage_cache::get_or_fetch(s, a["id"].as_str().unwrap_or_default()).await
+    let id = a["id"].as_str().unwrap_or_default();
+    let usage = super::codex_usage_cache::get_or_fetch(s, id).await;
+    // The reserve's waiver is fixed by the first reading inside the week's last two days, whoever asked for it, so a
+    // week that nobody spent ordinary work in does not decide it late from a figure that others have since raised.
+    let percent = codex_reserve::percent_of(a);
+    let now = s.account_codex.now_ms();
+    if percent > 0 && codex_reserve::latch_value(&usage, percent, now).is_some() {
+        let (latch_id, latch_usage) = (id.to_owned(), usage.clone());
+        let _ = api::db(s.clone(), move |db| Ok(codex_reserve::waived(db, &latch_id, &latch_usage, percent, now))).await;
+    }
+    usage
 }
 /// TS `CodexProvider.getUsage`: the usage a Codex chat shows. The chat's bound account (with no session, the account the
 /// tab claimed), read through the shared layer under the account's own label; with no binding, the account that will
@@ -739,15 +761,18 @@ pub(crate) struct GuardBlock {
     pub id: String,
     pub message: String,
     pub cap: Option<(String, usage_caps::CapBlock)>,
+    /// The account's reserve is why (ordinary work is kept off the share held for images, video and scripts).
+    pub reserve: bool,
 }
 /// TS `dailyGuardBlockedIds`, plus the accounts their own usage caps hold back: in order, the guard named first when
 /// both apply. An account with neither a guard nor a cap is not read.
-pub(crate) async fn guard_blocked(s: &Server, accounts: &[&Value]) -> Vec<GuardBlock> {
+pub(crate) async fn guard_blocked(s: &Server, accounts: &[&Value], class: codex_reserve::WorkClass) -> Vec<GuardBlock> {
     let now = s.account_codex.now_ms();
+    let reserve_applies = |a: &Value| class == codex_reserve::WorkClass::Ordinary && codex_reserve::percent_of(a) > 0;
     let watched: Vec<&Value> = accounts
         .iter()
         .copied()
-        .filter(|a| a["dailyGuardEnabled"] != false || usage_caps::Caps::of(a).any())
+        .filter(|a| a["dailyGuardEnabled"] != false || usage_caps::Caps::of(a).any() || reserve_applies(*a))
         .collect();
     let usages = usages_of(s, &watched).await;
     let caps = cap_blocks(s, &watched).await;
@@ -755,18 +780,33 @@ pub(crate) async fn guard_blocked(s: &Server, accounts: &[&Value]) -> Vec<GuardB
     for ((a, usage), cap) in watched.iter().zip(usages).zip(caps) {
         let id = a["id"].as_str().unwrap_or_default().to_owned();
         if a["dailyGuardEnabled"] != false {
-            if let Some(state) = codex_daily_guard::verdict(&usage, now).filter(|st| st.blocked) {
-                blocked.push(GuardBlock { id, message: codex_daily_guard::message(&state), cap: None });
+            if let Some(state) = codex_daily_guard::verdict(&usage, now, codex_daily_guard::paces_with_session(a)).filter(|st| st.blocked) {
+                blocked.push(GuardBlock { id, message: codex_daily_guard::message(&state), cap: None, reserve: false });
                 continue;
             }
         }
+        // A usage cap is the more specific reason (it protects an account someone lent), so it is named first.
         if let Some(b) = cap {
             let label = usage_caps::label_of(a);
             let message = usage_caps::describe(&label, &b, chrono::Utc::now().timestamp_millis());
-            blocked.push(GuardBlock { id, message, cap: Some((label, b)) });
+            blocked.push(GuardBlock { id, message, cap: Some((label, b)), reserve: false });
+            continue;
+        }
+        if reserve_applies(*a) {
+            if let Some(message) = reserve_refusal(s, &id, a, &usage, class, now).await {
+                blocked.push(GuardBlock { id, message, cap: None, reserve: true });
+            }
         }
     }
     blocked
+}
+/// The reserve's refusal for ordinary work on this account, if its weekly bucket is past the reserve line and the
+/// waiver (decided once, in the week's last two days) does not lift it. Reading the latch is what keeps it.
+async fn reserve_refusal(s: &Server, id: &str, record: &Value, usage: &Value, class: codex_reserve::WorkClass, now: i64) -> Option<String> {
+    let percent = codex_reserve::percent_of(record);
+    let (latch_id, latch_usage) = (id.to_owned(), usage.clone());
+    let waived = api::db(s.clone(), move |db| Ok(codex_reserve::waived(db, &latch_id, &latch_usage, percent, now))).await.unwrap_or(false);
+    codex_reserve::verdict(usage, percent, waived, class, now).filter(|st| st.blocked).map(|st| codex_reserve::message(&st, percent))
 }
 /// What each of `accounts`' usage caps holds back, from the stored readings (which `usage_of` keeps current). An
 /// account held back only by a projection on an old reading is read again first, at most once a minute.
@@ -801,14 +841,51 @@ async fn cap_blocks(s: &Server, accounts: &[&Value]) -> Vec<Option<usage_caps::C
     .await;
     read(records.clone()).await.unwrap_or(first)
 }
-/// TS `dailyGuardError`: the refusal of a turn on a live chat whose account opted into pacing and is over its cap.
-pub(crate) async fn guard_refusal(s: &Server, a: &Value) -> Option<String> {
-    if super::codex_credit_hold::active(a,chrono::Utc::now().timestamp()) { return Some(super::codex_credit_hold::message(a)); }
-    if a["dailyGuardEnabled"] == false {
+/// The once-a-day heads-up for a chat the user opened when its account is past the reserve line: `Some(text)` the
+/// first time on a UTC day, `None` after that. The reserve never holds such a chat back; this only says so.
+pub(crate) async fn reserve_notice(s: &Server, a: &Value, session: &str) -> Option<String> {
+    let percent = codex_reserve::percent_of(a);
+    if percent == 0 {
         return None;
     }
     let usage = usage_of(s, a).await;
-    codex_daily_guard::verdict(&usage, s.account_codex.now_ms()).filter(|st| st.blocked).map(|st| codex_daily_guard::message(&st))
+    let now = s.account_codex.now_ms();
+    let (id, session) = (a["id"].as_str().unwrap_or_default().to_owned(), session.to_owned());
+    api::db(s.clone(), move |db| {
+        let waived = codex_reserve::waived(db, &id, &usage, percent, now);
+        let Some(state) = codex_reserve::verdict(&usage, percent, waived, codex_reserve::WorkClass::Ordinary, now).filter(|st| st.blocked) else {
+            return Ok(None);
+        };
+        let today = chrono::DateTime::from_timestamp_millis(now).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+        let key = format!("codex_reserve_notice/{session}");
+        if crate::basic::settings_store::get(db, &key)?.as_ref().and_then(Value::as_str) == Some(today.as_str()) {
+            return Ok(None);
+        }
+        crate::basic::settings_store::put(db, &key, &json!(today))?;
+        Ok(Some(codex_reserve::notice(&state, percent)))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+/// TS `dailyGuardError`: the refusal of a turn on a live chat whose account opted into pacing and is over its cap.
+pub(crate) async fn guard_refusal(s: &Server, a: &Value, class: codex_reserve::WorkClass) -> Option<String> {
+    if super::codex_credit_hold::active(a,chrono::Utc::now().timestamp()) { return Some(super::codex_credit_hold::message(a)); }
+    let reserve = class == codex_reserve::WorkClass::Ordinary && codex_reserve::percent_of(a) > 0;
+    if a["dailyGuardEnabled"] == false && !reserve {
+        return None;
+    }
+    let usage = usage_of(s, a).await;
+    let now = s.account_codex.now_ms();
+    if a["dailyGuardEnabled"] != false {
+        if let Some(st) = codex_daily_guard::verdict(&usage, now, codex_daily_guard::paces_with_session(a)).filter(|st| st.blocked) {
+            return Some(codex_daily_guard::message(&st));
+        }
+    }
+    if reserve {
+        return reserve_refusal(s, a["id"].as_str().unwrap_or_default(), a, &usage, class, now).await;
+    }
+    None
 }
 /// TS `getAllCodexUsages`: every account's usage through the shared layer, side by side; an account nothing is known of
 /// answers `{}`.

@@ -9,6 +9,7 @@ pub(crate) mod pair_limit;
 pub(crate) use assistant_guards::AssistantSendGuards;
 pub(crate) use create::SpawnSlots;
 pub(crate) mod create;
+mod create_kind;
 pub(crate) mod delegated_entry;
 pub(crate) mod send;
 pub(crate) mod waits;

@@ -91,6 +91,9 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
             {call.tool !== "session_status" && title && <span className="min-w-0 truncate text-text-subtle">{title}</span>}
             {call.tool !== "session_status" && providerId && <ProviderBadge providerId={providerId} />}
             {pick && <span data-collab-pick="" className="shrink-0 truncate text-[10px] text-text-subtle">{pick}</span>}
+            {call.tool === "create_session" && (result?.kind ?? call.kind) && (providerId === "codex" || result?.routed) && (
+              <span data-collab-kind={result?.kind ?? call.kind} className="shrink-0 rounded-full border border-border px-1.5 text-[10px] leading-4 text-text-subtle">{result?.kind ?? call.kind}</span>
+            )}
             {call.tool === "session_status" && result?.sessions && (
               <span className="text-text-subtle">· {result.sessions.length} {result.sessions.length === 1 ? "session" : "sessions"}</span>
             )}
@@ -129,6 +132,9 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
         />
       )}
       {sent && <p className="md:hidden px-2.5 pb-2 text-text-subtle">Sent · awaiting reply. Its answer comes in as a message.</p>}
+      {result?.routed && (
+        <p className="px-2.5 pb-2 text-warning break-words select-text" data-collab-routed="">Asked for on Codex, started on Claude: the Codex week is down to its reserve for images, video and scripts. {result.routed.reason}</p>
+      )}
       {isError && rawText && <p className="px-2.5 pb-2 text-error whitespace-pre-wrap break-words select-text">{rawText}</p>}
       {reply && !reply.replied && <p className="px-2.5 pb-2 text-text-subtle" data-collab-no-reply={reply.reason}>{waitEndedText(reply)}</p>}
       {stopped && (

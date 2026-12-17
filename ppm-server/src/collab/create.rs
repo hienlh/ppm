@@ -410,10 +410,17 @@ where
             crate::chat::session_picks::EFFORT_LEVELS.join(", ")
         )));
     }
+    // What the work is decides whether Codex may take it once the Codex week is down to its reserve (see `routing`).
+    let (declared_kind, kind_reason) = super::create_kind::parse_kind(&args)?;
     let scope = project.clone();
     let req_project = args.get("project").cloned();
     let state = s.clone();
-    let preferred = args.get("provider").cloned();
+    let mut preferred = args.get("provider").cloned();
+    let claude_enabled = provider_available("claude");
+    let routing = super::create_kind::route_for_reserve(&s, &project, &caller, preferred.as_ref(), &declared_kind, claude_enabled).await?;
+    if routing.is_some() {
+        preferred = Some(json!("claude"));
+    }
     let child = uuid::Uuid::new_v4().to_string();
     let reserved = child.clone();
     let requested_role = args.get("role").cloned();
@@ -480,7 +487,8 @@ where
     }).await?;
     // A model or effort asked for is the new chat's own pick, kept from its first turn (as the chat footer's chip does).
     // It must be one the chat's provider offers: refused here, before anything is asked or created, never replaced by a default.
-    let own_model = args["model"].as_str().map(str::trim).map(str::to_owned);
+    // A model named for Codex means nothing to the Claude chat the work was routed to, so it is dropped, not checked.
+    let own_model = if routing.is_some() { None } else { args["model"].as_str().map(str::trim).map(str::to_owned) };
     let own_effort = args["effort"].as_str().map(str::to_owned);
     if own_model.is_some() || own_effort.is_some() {
         if !crate::chat::model_change::provider_has_picks(&provider) {
@@ -495,7 +503,7 @@ where
         }
     }
     let inherited = if is_assistant { json!({}) } else { s.chats.collab_status(&project, &parent.original) };
-    let model = args["model"].as_str().map(str::trim).or_else(|| {
+    let model = own_model.as_deref().or_else(|| {
         if !is_assistant && parent.provider == provider {
             inherited["model"].as_str()
         } else {
@@ -514,6 +522,16 @@ where
             if !is_assistant {
                 card["permissionMode"] = json!(perm_mode);
             }
+        }
+        // The kind is the creator's own word and the chip the user judges it by.
+        if provider == "codex" || routing.is_some() {
+            card["kind"] = json!(declared_kind);
+            if let Some(reason) = &kind_reason {
+                card["kindReason"] = json!(reason);
+            }
+        }
+        if let Some(reason) = &routing {
+            card["routed"] = json!({"from": "codex", "to": "claude", "reason": reason});
         }
         if let Some(creator_mode) = &more_rights {
             card["permissionMode"] = json!(perm_mode);
@@ -554,12 +572,17 @@ where
     let approved_role=role.clone();
     let design_slug_for_tx = design.as_ref().map(|(slug, _)| slug.clone());
     let (tx_model, tx_effort) = (own_model.clone(), own_effort.clone());
+    let (kind_for_tx, kind_reason_for_tx) = (declared_kind.clone(), kind_reason.clone());
     api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,scope,name])?;
         tx.execute("INSERT INTO session_titles(session_id,title) VALUES(?,?)",params![id,name])?;
         tx.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,?)",params![id,mode])?;
-        if codex{tx.execute("INSERT INTO codex_sessions(id) VALUES(?)",[&id])?;}
+        if codex{
+            tx.execute("INSERT INTO codex_sessions(id) VALUES(?)",[&id])?;
+            // What its creator said the work is: the Codex reserve holds ordinary work back and lets the rest through.
+            crate::accounts::chat_work_kind::record(&tx,&id,&kind_for_tx,crate::accounts::chat_work_kind::ORIGIN_AI,kind_reason_for_tx.as_deref())?;
+        }
         // The rows `chat::sessions::create` writes: without them the opener (`open_session_inner`) runs the chat on Claude.
         if matches!(row_provider.as_str(),"antigravity"|"cursor"|"mock"){tx.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?,?)",params![id,row_provider])?;}
         if row_provider=="antigravity"{tx.execute("INSERT INTO antigravity_sessions(id) VALUES(?)",[&id])?;}
@@ -658,6 +681,12 @@ where
     }
     if let Some((slug, _)) = &design {
         result["design"] = json!(slug);
+    }
+    if provider == "codex" {
+        result["kind"] = json!(declared_kind);
+    }
+    if let Some(reason) = &routing {
+        result["routed"] = json!({"from": "codex", "to": "claude", "reason": reason, "note": "The Codex week is down to its reserve for images, video and scripts, so this ordinary work runs on Claude. Say so in your report; do not retry it on Codex."});
     }
     if let Some(role)=role {
         result["agent"]=json!({"title":role.title,"icon":role.icon,"department":role.department,"reportsTo":role.reports_to});
@@ -1367,3 +1396,7 @@ mod tests {
         let _ = server.chats.cancel_by("demo", &child, "ppm");
     }
 }
+
+#[cfg(test)]
+#[path = "create_kind_tests.rs"]
+mod kind_tests;
