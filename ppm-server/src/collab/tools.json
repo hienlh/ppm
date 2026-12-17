@@ -62,7 +62,18 @@
         },
         "model": {
           "type": "string",
-          "description": "The model; the same as yours by default."
+          "description": "The model the new chat runs on, from its first turn and every later one (it becomes the chat's own pick, as if chosen in its model chip, and no change card is shown). Give an id its provider offers (e.g. claude-sonnet-5-5 for Claude); an unknown model is refused, never replaced by a default. The same as yours by default (same provider only). Claude and Codex chats only."
+        },
+        "effort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "description": "The effort level the new chat runs at, kept as its own pick from the first turn like `model`. Optional: the provider's setting by default. Claude and Codex chats only (Haiku takes none)."
         },
         "wait": {
           "type": "boolean",
@@ -70,7 +81,7 @@
         },
         "project": {
           "type": "string",
-          "description": "A session always creates in its own project: leave this out, or give that project's name. The PPM Assistant must name the registered project to open the chat in (see projects_list); its chat starts in the provider's default mode and model, and the user is asked first (not with `role`, which makes an agent at once)."
+          "description": "A session always creates in its own project: leave this out, or give that project's name. The PPM Assistant must name the registered project to open the chat in (see projects_list); its chat starts in the provider's default mode, and on its default model and effort unless you give `model` or `effort`, and the user is asked first (not with `role`, which makes an agent at once)."
         },
         "role": {
           "type": "object",

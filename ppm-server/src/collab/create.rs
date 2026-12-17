@@ -404,6 +404,12 @@ where
     }) {
         return Err(api::bad("`model` must be a model name."));
     }
+    if args.get("effort").is_some_and(|v| crate::chat::session_picks::valid_effort(v).is_none()) {
+        return Err(api::bad(format!(
+            "`effort` must be one of: {}.",
+            crate::chat::session_picks::EFFORT_LEVELS.join(", ")
+        )));
+    }
     let scope = project.clone();
     let req_project = args.get("project").cloned();
     let state = s.clone();
@@ -472,6 +478,22 @@ where
         let slot=Reservation{slots:state.spawn_slots.clone(),project:target_project.clone(),id:reserved,handed_off:false};
         Ok((parent,target_project,provider,perm_mode,mode_source,more_rights,bypass_unallowed,depth,ask,super::collab_setting(&ai,"waitTimeoutMinutes") as u64,design,role,slot))
     }).await?;
+    // A model or effort asked for is the new chat's own pick, kept from its first turn (as the chat footer's chip does).
+    // It must be one the chat's provider offers: refused here, before anything is asked or created, never replaced by a default.
+    let own_model = args["model"].as_str().map(str::trim).map(str::to_owned);
+    let own_effort = args["effort"].as_str().map(str::to_owned);
+    if own_model.is_some() || own_effort.is_some() {
+        if !crate::chat::model_change::provider_has_picks(&provider) {
+            return Err(api::bad(format!(
+                "`model` and `effort` cannot be set for a {provider} chat. PPM changes the model and effort of Claude and Codex chats only; leave them out."
+            )));
+        }
+        if let Some(m) = &own_model {
+            crate::chat::model_change::check_model(&s, &provider, &target_project, m)
+                .await
+                .map_err(api::bad)?;
+        }
+    }
     let inherited = if is_assistant { json!({}) } else { s.chats.collab_status(&project, &parent.original) };
     let model = args["model"].as_str().map(str::trim).or_else(|| {
         if !is_assistant && parent.provider == provider {
@@ -483,9 +505,9 @@ where
     // An agent (`role`) is made without asking, whatever Settings say: the user is told after, on a note card.
     let grant = if (role.is_none() && ask) || bypass_unallowed {
         let mut card = if is_assistant {
-            json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":0,"askedBy":"assistant","projectName":target_project,"permissionMode":perm_mode,"modeSource":mode_source})
+            json!({"kind":"create","title":title,"providerId":provider,"model":model,"effort":own_effort,"task":task,"depth":0,"askedBy":"assistant","projectName":target_project,"permissionMode":perm_mode,"modeSource":mode_source})
         } else {
-            json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":depth})
+            json!({"kind":"create","title":title,"providerId":provider,"model":model,"effort":own_effort,"task":task,"depth":depth})
         };
         if let Some((slug, design_title)) = &design {
             card["design"] = json!({"slug": slug, "title": design_title});
@@ -531,6 +553,7 @@ where
     let row_provider = provider.clone();
     let approved_role=role.clone();
     let design_slug_for_tx = design.as_ref().map(|(slug, _)| slug.clone());
+    let (tx_model, tx_effort) = (own_model.clone(), own_effort.clone());
     api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,scope,name])?;
@@ -552,6 +575,9 @@ where
             tx.execute("INSERT INTO collab_budget(first,second,used,window_start) VALUES(?,?,1,?)",params![pair[0],pair[1],jiff::Timestamp::now().as_millisecond()])?;
         }
         if let Some(role)=approved_role {role.insert(&tx,&scope,&id,&row_provider)?;}
+        // The chat's own picks, written with the chat so its first turn and every later one run on them.
+        if let Some(m)=&tx_model{crate::chat::session_picks::store_model(&tx,&id,m)?;}
+        if let Some(e)=&tx_effort{crate::chat::session_picks::store_effort(&tx,&id,e)?;}
         tx.commit()?;Ok(())
     }).await?;
     if is_assistant {
@@ -624,6 +650,9 @@ where
     super::note_ai_text_read(&s, &project, &parent.original, &[data["sessions"][0].clone()], reply.as_ref());
     let shown_id = data["sessions"][0]["sessionId"].as_str().unwrap_or(&child).to_owned();
     let mut result = json!({"sessionId":shown_id,"title":title,"providerId":provider,"model":model,"status":data["sessions"][0]});
+    if let Some(effort) = &own_effort {
+        result["effort"] = json!(effort);
+    }
     if is_assistant {
         result["project"] = json!(target_project);
     }
@@ -1033,6 +1062,99 @@ mod tests {
         .err()
         .expect("open_for_delivery must reject design chats");
         assert_eq!(ordinary_err.1, "No ordinary project chat for this task");
+    }
+
+    /// ppm/339: `create_session { model, effort }` keeps both as the new chat's own picks, written with the chat, so the first
+    /// turn and every later one run on them and `session_status` shows them as the chat's own. A request with no model
+    /// leaves the picks alone, and one the provider does not offer is refused before anything is created.
+    #[tokio::test]
+    async fn create_session_keeps_the_requested_model_and_effort_as_the_chats_own_picks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let server = crate::test_server(&home);
+        let caller_id = "22222222-2222-4222-8222-222222222222";
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)", [proj.to_str().unwrap()]).unwrap();
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'demo','Parent','2026-12-01T00:00:00.000Z')", [caller_id]).unwrap();
+            db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,'acceptEdits')", [caller_id]).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)",
+                [json!({"session_collab": {"askBeforeCreate": false}}).to_string()],
+            )
+            .unwrap();
+        }
+        let delivered: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let run = |args: Value| {
+            let (server, delivered) = (server.clone(), delivered.clone());
+            async move {
+                call_with_deliver(
+                    server,
+                    "demo".into(),
+                    caller_id.into(),
+                    args,
+                    |p| matches!(p, "claude" | "codex" | "antigravity"),
+                    move |_, _, _, _, _, _, _, model| async move {
+                        delivered.lock().unwrap().push(model);
+                        Ok(())
+                    },
+                )
+                .await
+            }
+        };
+        let chats = || -> i64 {
+            server._db_anchor.lock().unwrap().query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0)).unwrap()
+        };
+        let created_of = |out: &Value| -> Value {
+            assert_ne!(out["isError"], true, "{out}");
+            serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // A model and an effort: the chat's own picks from its first turn.
+        let out = run(json!({"title":"Picked","task":"do it","provider":"claude","model":"claude-sonnet-5-5","effort":"medium"})).await.unwrap();
+        let created = created_of(&out);
+        assert_eq!(created["model"], "claude-sonnet-5-5", "{created}");
+        assert_eq!(created["effort"], "medium", "{created}");
+        let picks = &created["status"]["picks"];
+        assert_eq!(picks["model"], "claude-sonnet-5-5", "{created}");
+        assert_eq!(picks["effort"], "medium", "{created}");
+        assert_eq!((&picks["modelIsChatsOwn"], &picks["effortIsChatsOwn"]), (&json!(true), &json!(true)), "{created}");
+        assert_eq!(delivered.lock().unwrap().last().unwrap().as_deref(), Some("claude-sonnet-5-5"));
+        // What the first turn reads: the chat's stored picks, then the message's.
+        let child = created["sessionId"].as_str().unwrap();
+        let (stored_model, stored_effort) = crate::chat::session_picks::stored(&server._db_anchor.lock().unwrap(), child).unwrap();
+        let mut turn = json!({"type":"message","content":"do it"});
+        crate::chat::session_picks::apply_to_turn(&mut turn, stored_model, stored_effort);
+        assert_eq!((turn["model"].as_str(), turn["effort"].as_str()), (Some("claude-sonnet-5-5"), Some("medium")));
+
+        // Effort alone, a model with a `[1m]` context choice, and no pick at all.
+        let created = created_of(&run(json!({"title":"Effort only","task":"do it","provider":"claude","effort":"low"})).await.unwrap());
+        let picks = &created["status"]["picks"];
+        assert_eq!((&picks["effort"], &picks["effortIsChatsOwn"], &picks["modelIsChatsOwn"]), (&json!("low"), &json!(true), &json!(false)), "{created}");
+        let created = created_of(&run(json!({"title":"Long context","task":"do it","provider":"claude","model":"claude-sonnet-5-5[1m]"})).await.unwrap());
+        assert_eq!(created["status"]["picks"]["model"], "claude-sonnet-5-5[1m]", "{created}");
+        let created = created_of(&run(json!({"title":"Plain","task":"do it","provider":"claude"})).await.unwrap());
+        let picks = &created["status"]["picks"];
+        assert_eq!((&picks["modelIsChatsOwn"], &picks["effortIsChatsOwn"]), (&json!(false), &json!(false)), "{created}");
+        assert_eq!(delivered.lock().unwrap().last().unwrap(), &None);
+        let child = created["sessionId"].as_str().unwrap();
+        assert_eq!(crate::chat::session_picks::stored(&server._db_anchor.lock().unwrap(), child).unwrap(), (None, None));
+
+        // Refused, with nothing created and nothing delivered.
+        let (before_chats, before_delivered) = (chats(), delivered.lock().unwrap().len());
+        for (args, expect) in [
+            (json!({"title":"Bad","task":"x","provider":"claude","model":"claude-nonexistent-9"}), "not a Claude model"),
+            (json!({"title":"Bad","task":"x","provider":"claude","model":"gpt-5"}), "not a Claude model"),
+            (json!({"title":"Bad","task":"x","provider":"claude","effort":"extra"}), "`effort` must be one of"),
+            (json!({"title":"Bad","task":"x","provider":"antigravity","model":"claude-sonnet-5-5"}), "Claude and Codex chats only"),
+        ] {
+            let err = run(args.clone()).await.unwrap_err();
+            assert!(err.1.contains(expect), "{args}: {}", err.1);
+        }
+        assert_eq!((chats(), delivered.lock().unwrap().len()), (before_chats, before_delivered));
     }
 
     /// ppm/67: `create_session { provider: "antigravity" }` made a chat with no provider rows, which the opener runs on Claude,
