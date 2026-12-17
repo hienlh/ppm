@@ -14,7 +14,7 @@ export function Kbd({ children, className, onPrimary = false, readable = false }
   return (
     <kbd aria-hidden={readable ? undefined : true} className={cn(
       "inline-grid h-[18px] min-w-[18px] place-items-center rounded-[5px] border border-b-2 px-1 font-sans text-[10px] font-semibold leading-none",
-      onPrimary ? "border-current/60 bg-transparent text-inherit" : "border-border bg-panel-2 text-text-secondary",
+      onPrimary ? "border-current/60 bg-transparent text-inherit" : "border-border bg-panel text-text-secondary",
       className,
     )}>{children}</kbd>
   );

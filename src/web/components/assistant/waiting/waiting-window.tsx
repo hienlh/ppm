@@ -37,6 +37,9 @@ const WINDOW_CLASS = cn(
   // Dark: text on the accent is the theme's background colour (white is 3.2:1). Light: primary fills are
   // a touch darker than the accent, which takes white text from 4.5:1 to above 5.
   "[.dark_&]:[--accent-fg:var(--bg-solid)] [--waiting-primary:color-mix(in_srgb,var(--accent)_90%,var(--text))] [&_.bg-primary]:bg-[var(--waiting-primary)]",
+  // Two surfaces only: `bg-bg` is the window, `bg-panel` is whatever sits on it (the open row, tiles, fields, the working-chat box).
+  // The shared card parts drawn inside (working chat, draft figure) ask for `bg-panel-2`, which in a dark theme is a third, lighter level.
+  "[&_.bg-panel-2]:bg-panel",
 );
 
 /**

@@ -41,13 +41,13 @@ export function WaitingListPane({ layout = "wide", loaded, error, groups, sort, 
 }) {
   const filtered = project !== null || kind !== null;
   return (
-    <aside className={cn("flex min-h-0 flex-col bg-panel", PANE[layout], layout === "narrow" && hidden && "hidden")} aria-label="Requests" data-waiting-pane={layout}>
+    <aside className={cn("flex min-h-0 flex-col bg-bg", PANE[layout], layout === "narrow" && hidden && "hidden")} aria-label="Requests" data-waiting-pane={layout}>
       <div className="flex shrink-0 flex-col gap-2 px-3 pb-1.5 pt-2.5" data-waiting-filters="">
-        <div role="tablist" aria-label="Kind filters" className="flex gap-0.5 rounded-[9px] bg-surface-hover p-0.5">
+        <div role="tablist" aria-label="Kind filters" className="flex gap-0.5 rounded-[9px] border border-border-soft p-0.5">
           {TYPE_FILTERS.map(t => {
             const on = isExtraKind(kind) ? false : kind === t.kind;
             return <button key={t.id} type="button" role="tab" aria-selected={on} onClick={() => onType(t.kind)}
-              className={cn(TEXT_CONTROL_HEIGHT, "inline-flex flex-1 items-center justify-center gap-1.5 rounded-[7px] text-xs font-medium transition-colors", on ? "bg-panel-2 text-text shadow-[0_0_0_1px_var(--border-soft),0_1px_2px_rgb(0_0_0/0.08)]" : "text-text-secondary can-hover:hover:text-text")}>
+              className={cn(TEXT_CONTROL_HEIGHT, "inline-flex flex-1 items-center justify-center gap-1.5 rounded-[7px] text-xs font-medium transition-colors", on ? "bg-panel text-text shadow-[0_0_0_1px_var(--border),0_1px_2px_rgb(0_0_0/0.06)]" : "text-text-secondary can-hover:hover:text-text")}>
               {t.label}<span className={COUNT}>{typeCounts[t.id]}</span>
             </button>;
           })}
@@ -56,12 +56,12 @@ export function WaitingListPane({ layout = "wide", loaded, error, groups, sort, 
           {[null, ...projects].map(p => {
             const on = project === p;
             return <button key={p ?? "all"} type="button" aria-pressed={on} onClick={() => onProject(on ? null : p)}
-              className={cn(CHIP, on ? "border-accent-wash-border bg-accent-wash text-text" : "border-border-soft text-text-secondary can-hover:hover:border-border can-hover:hover:text-text")}>
+              className={cn(CHIP, on ? "border-border bg-panel text-text" : "border-border-soft text-text-secondary can-hover:hover:border-border can-hover:hover:text-text")}>
               {p ?? "All projects"}{p !== null && <span className={COUNT}>{projectCounts[p] ?? 0}</span>}
             </button>;
           })}
           {kind !== null && isExtraKind(kind) && (
-            <button type="button" aria-pressed onClick={() => onKind(null)} className={cn(CHIP, "border-accent-wash-border bg-accent-wash text-text")} title="Show every kind again">
+            <button type="button" aria-pressed onClick={() => onKind(null)} className={cn(CHIP, "border-border bg-panel text-text")} title="Show every kind again">
               {WAITING_FILTERS[kind]}<span aria-hidden className="text-text-secondary">×</span>
             </button>
           )}
@@ -70,7 +70,7 @@ export function WaitingListPane({ layout = "wide", loaded, error, groups, sort, 
           <label className="inline-flex items-center gap-1.5 text-[11.5px] text-text-secondary">
             Sort
             <select aria-label="Sort requests" value={sort} onChange={e => onSort(e.target.value as WaitingSort)} data-waiting-sort=""
-              className={cn(TEXT_CONTROL_HEIGHT, "rounded-full border border-border-soft bg-panel-2 px-2 text-[11.5px] font-medium text-text")}>
+              className={cn(TEXT_CONTROL_HEIGHT, "rounded-full border border-border-soft bg-panel px-2 text-[11.5px] font-medium text-text")}>
               {WAITING_SORTS.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
             </select>
           </label>
@@ -90,7 +90,7 @@ export function WaitingListPane({ layout = "wide", loaded, error, groups, sort, 
           <div className="flex flex-col items-center gap-2 px-4 py-12 text-[12.5px] text-text-secondary">
             <CheckCircle2 className="size-6 text-success" />
             <p>{filtered ? "Nothing matches these filters." : "Nothing waiting."}</p>
-            {filtered && <button type="button" className={`${TEXT_BUTTON} border border-border bg-panel-2 text-text`} onClick={onReset}>Show everything</button>}
+            {filtered && <button type="button" className={`${TEXT_BUTTON} border border-border bg-panel text-text`} onClick={onReset}>Show everything</button>}
           </div>
         )}
       </div>

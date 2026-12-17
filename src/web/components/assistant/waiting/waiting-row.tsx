@@ -22,7 +22,8 @@ export function WaitingRow({ card, selected, unread, onSelect, now }: {
       data-unread={unread ? "" : undefined}
       className={cn(
         "relative my-px flex w-full items-start gap-2.5 rounded-[10px] py-2 pl-2 pr-2.5 text-left transition-colors can-hover:hover:bg-surface-hover @max-[40rem]/win:py-2.5",
-        selected && "bg-accent-wash can-hover:hover:bg-accent-wash before:absolute before:inset-y-2.5 before:left-0 before:w-[3px] before:rounded-r-[3px] before:bg-primary",
+        // The row being read is the one secondary surface (the same as the answer tiles) with a hairline, not a tint of its own.
+        selected && "bg-panel shadow-[0_0_0_1px_var(--border-soft)] can-hover:hover:bg-panel before:absolute before:inset-y-2.5 before:left-0 before:w-[3px] before:rounded-r-[3px] before:bg-primary",
       )}
     >
       <KindTile look={look} className="mt-px" />

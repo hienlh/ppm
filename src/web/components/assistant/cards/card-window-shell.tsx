@@ -26,7 +26,7 @@ export function CardWindowShell({ card, children, actions, secondary, error }: {
         {card.answer?.note && <p className="text-xs text-error-ink" role="status">{card.answer.note}</p>}
       </div>
     </div>
-    <div className="relative shrink-0 border-t border-border-soft bg-panel px-3 py-3 @[40rem]/win:px-6" data-card-actions="" data-sticky="">
+    <div className="relative shrink-0 border-t border-border-soft bg-bg px-3 py-3 @[40rem]/win:px-6" data-card-actions="" data-sticky="">
       {context?.toast}
       <div className="max-h-[55dvh] space-y-2 overflow-y-auto">
         {context?.hint}

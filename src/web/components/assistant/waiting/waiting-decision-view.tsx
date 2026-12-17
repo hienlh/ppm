@@ -86,7 +86,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
           {card.answer?.note && <p className="rounded-md bg-error/10 px-2.5 py-1.5 text-xs text-error-ink" data-card-notice="">{card.answer.note}</p>}
         </div>
       </div>
-      <div className="relative shrink-0 border-t border-border-soft bg-panel" data-pinned-actions="">
+      <div className="relative shrink-0 border-t border-border-soft bg-bg" data-pinned-actions="">
         {win?.toast}
         <div className="max-h-[55dvh] space-y-2 overflow-y-auto px-3 py-3 @[40rem]/win:px-6">
           {win?.hint}
