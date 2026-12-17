@@ -887,6 +887,7 @@ export function MessageList({
           openSignal={findSignal}
           hasOlder={hasMore}
           onLoadOlder={hasMore ? loadMore : undefined}
+          loading={autoLoadingCompact}
           loadError={compactLoadError}
         />
       )}

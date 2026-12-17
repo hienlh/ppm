@@ -19,7 +19,8 @@ describe("message-list → ChatFindBar wiring (ppm/204)", () => {
     expect(bar).not.toContain("canLoadOlderPage");
   });
 
-  it("tells the bar why a load failed", () => {
+  it("tells the bar what is loading and why a load failed", () => {
+    expect(bar).toContain("loading={autoLoadingCompact}");
     expect(bar).toContain("loadError={compactLoadError}");
   });
 

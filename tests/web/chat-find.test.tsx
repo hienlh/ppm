@@ -137,7 +137,7 @@ describe("<ChatFindBar>", () => {
     const bar = document.querySelector("[data-chat-find-bar]")!;
     // Typing goes straight into the box: the phone opens it from the menu, with no shortcut.
     expect(document.activeElement).toBe(bar.querySelector("input"));
-    expect(bar.textContent).toContain("Searches the messages loaded here.");
+    expect(bar.textContent).toContain("Load earlier messages");
     await click([...bar.querySelectorAll("button")].find((b) => b.textContent === "Load earlier messages")!);
     expect(loads).toBe(1);
   });

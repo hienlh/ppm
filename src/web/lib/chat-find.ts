@@ -18,6 +18,8 @@ const SKIP = "[data-chat-find-bar], script, style, textarea, input";
 export const findTuning = {
   /** The longest a page is waited for after `loadMore` returns: it may return before the page lands. */
   pageWaitMs: 2000,
+  /** The longest a load the transcript started itself is waited for before asking anyway. */
+  loadingWaitMs: 30000,
   /** Pages opened by one Enter before the bar says "Keep searching older". */
   maxPagesPerStep: 10,
 };
