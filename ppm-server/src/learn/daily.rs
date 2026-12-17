@@ -126,6 +126,26 @@ fn card_of_day(db: &Connection, day: &str) -> rusqlite::Result<Option<(String, S
     .optional()
 }
 
+/// How long until the next refresh given the seconds since local midnight (ppm/196): an hour, or until just after
+/// midnight when that comes first, so yesterday's card closes ("Carried to today's card") as the day turns.
+pub(crate) fn refresh_delay_ms(secs_into_day: i64) -> i64 {
+    (24 * 3600 - secs_into_day + 30).min(3600) * 1000
+}
+
+/// Keeps the day's card current on its own clock (it used to ride on the effects job's loop): a minute after start,
+/// then every [`refresh_delay_ms`].
+pub(crate) fn start(s: Server) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        loop {
+            refresh(&s).await;
+            let now = jiff::Zoned::now();
+            let secs = i64::from(now.hour()) * 3600 + i64::from(now.minute()) * 60 + i64::from(now.second());
+            tokio::time::sleep(std::time::Duration::from_millis(refresh_delay_ms(secs) as u64)).await;
+        }
+    });
+}
+
 /// Rebuilds the day's card from what waits now: created, changed, or closed when nothing is left. Off with
 /// `daily_card` off, except that an open card is still closed or kept current so nothing waits unseen.
 pub(crate) async fn refresh(s: &Server) {
@@ -297,6 +317,17 @@ pub(crate) fn for_session(db: &Connection, ids: &[&str]) -> rusqlite::Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ppm/196 (b): the card changes day on its own clock, not on whatever the effects job happens to do.
+    #[test]
+    fn the_card_is_refreshed_every_hour_and_just_after_midnight() {
+        let h = 3600;
+        assert_eq!(refresh_delay_ms(12 * h), 3_600_000, "an ordinary time of day: an hour");
+        assert_eq!(refresh_delay_ms(10), 3_600_000, "just after midnight: the next hour");
+        assert_eq!(refresh_delay_ms(23 * h + 59 * 60), 90_000, "a minute before midnight: 30 s after it");
+        assert_eq!(refresh_delay_ms(23 * h + 30 * 60), 1_830_000, "half an hour before: 30 s after midnight");
+        assert_eq!(refresh_delay_ms(24 * h), 30_000, "at the stroke");
+    }
 
     fn proposed(db: &Connection, cue: &str, session: &str) -> String {
         let lesson = super::super::reflect::Lesson {

@@ -631,6 +631,8 @@ async fn run() -> storage::Result<()> {
     learn::triggers::start((*root).clone());
     // ppm/154 phase C: each lesson's effect measured once a day (SQL only), retire cards when effects are on.
     learn::effects::start((*root).clone());
+    // ppm/196: the day's "Lessons today" card is kept on its own clock (hourly, and just after midnight).
+    learn::daily::start((*root).clone());
     let shutdown_signals = ShutdownSignals::install(&root.home);
     assistant::startup::start((*root).clone());
     // Chats a manager handed work to that stopped where nothing will start them again: told to that manager.
