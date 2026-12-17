@@ -463,6 +463,23 @@ fn read_report_expiry(raw: Option<&Value>, errors: &mut Vec<String>) -> i64 {
     }
 }
 
+/// How alike two card titles must be, in percent, for the duplicate guard to call them one matter: a whole number from
+/// `TITLE_PERCENT_MIN` to `TITLE_PERCENT_MAX`, 25 when not set. The ceiling is what keeps a high number from switching
+/// the guard off without the card that turning it off asks for.
+fn read_title_percent(raw: Option<&Value>, errors: &mut Vec<String>) -> i64 {
+    use super::report_duplicates::{DEFAULT_TITLE_PERCENT, TITLE_PERCENT_MAX, TITLE_PERCENT_MIN};
+    match raw {
+        None | Some(Value::Null) => DEFAULT_TITLE_PERCENT,
+        Some(v) => match v.as_f64().filter(|n| n.fract() == 0.0 && ((TITLE_PERCENT_MIN as f64)..=(TITLE_PERCENT_MAX as f64)).contains(n)) {
+            Some(n) => n as i64,
+            None => {
+                errors.push(format!("duplicate_title_percent must be a whole number from {TITLE_PERCENT_MIN} to {TITLE_PERCENT_MAX}"));
+                DEFAULT_TITLE_PERCENT
+            }
+        },
+    }
+}
+
 fn read_main_session(raw: &Value) -> Value {
     let Some(raw) = record(raw) else { return Value::Null };
     match (raw.get("provider_id").and_then(Value::as_str), raw.get("session_id").and_then(Value::as_str)) {
@@ -548,6 +565,8 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let act_on_own = read_switch(raw, "act_on_own", false, &mut errors);
     let card_button_ai = read_switch(raw, "card_button_ai", true, &mut errors);
     let report_expiry_days = read_report_expiry(raw.get("report_expiry_days"), &mut errors);
+    let duplicate_card_guard = read_switch(raw, "duplicate_card_guard", true, &mut errors);
+    let duplicate_title_percent = read_title_percent(raw.get("duplicate_title_percent"), &mut errors);
 
     let timezone = read_time_zone(raw.get("timezone"), &mut errors);
     let permission_mode = match raw.get("permission_mode") {
@@ -580,6 +599,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
         "rule_changes_need_approval": rule_changes_need_approval, "auto_readonly_commands": auto_readonly,
         "act_on_own": act_on_own, "db_write_connections": db_write, "report_file_dirs": report_dirs,
         "card_button_ai": card_button_ai, "report_expiry_days": report_expiry_days,
+        "duplicate_card_guard": duplicate_card_guard, "duplicate_title_percent": duplicate_title_percent,
     });
     if let Some(v) = raw.get("main_session") {
         value["main_session"] = read_main_session(v);

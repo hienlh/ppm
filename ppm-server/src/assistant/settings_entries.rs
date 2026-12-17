@@ -41,10 +41,10 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out. The rest — instructions,
 /// providers, MCP servers — must always be sent.
-const KEPT_WHEN_UNNAMED: [&str; 18] = [
+const KEPT_WHEN_UNNAMED: [&str; 20] = [
     "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
     "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai",
-    "report_expiry_days",
+    "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent",
 ];
 
 fn row(db: &Connection, key: &str) -> Value {
@@ -372,6 +372,17 @@ fn assistant_rows() -> Vec<Entry> {
             Spec::Int { min: 0, max: super::report_cleanup::REPORT_EXPIRY_DAYS_MAX, unit: Some("days") },
             |s| s["report_expiry_days"].clone(),
             |s, v| s["report_expiry_days"] = v.clone(),
+        ),
+        assistant_row(
+            "duplicate_card_guard", "Make managers say what a card that looks like an open one is", direct, BOOL(),
+            |s| s["duplicate_card_guard"].clone(), |s, v| s["duplicate_card_guard"] = v.clone(),
+        )
+        .when(|_, after| after == &json!(false), "when it stops checking")
+        .reason("It decides whether a manager can pile near-identical cards on you"),
+        assistant_row(
+            "duplicate_title_percent", "How alike two card titles must be to count as one matter (%)", direct,
+            Spec::Int { min: super::report_duplicates::TITLE_PERCENT_MIN, max: super::report_duplicates::TITLE_PERCENT_MAX, unit: Some("%") },
+            |s| s["duplicate_title_percent"].clone(), |s, v| s["duplicate_title_percent"] = v.clone(),
         ),
         assistant_row("instructions", "Instructions", card, text(INSTRUCTIONS_MAX_CHARS), |s| s["instructions"].clone(), |s, v| s["instructions"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.name", "Persona → Name", card, Spec::Text { max_length: 32, multiline: false }, |s| s["persona"]["name"].clone(), |s, v| s["persona"]["name"] = v.clone()).reason(TRUSTED_TEXT),
@@ -900,6 +911,32 @@ mod tests {
         assert_eq!((entry(&db, "assistant.waiting_task_reminders").read)(&db), json!(false));
         let body = (entry(&db, "assistant.waiting_task_reminders").write)(&db, &json!(true)).body;
         assert_eq!(body["waiting_task_reminders"], true);
+    }
+
+    /// The duplicate guard is on until switched off, and switching it off is the change that asks. Its threshold is a
+    /// direct number held to a range whose ceiling cannot be used to switch the guard off.
+    #[test]
+    fn the_duplicate_guard_asks_only_when_switched_off_and_its_threshold_is_bounded() {
+        let db = scratch();
+        let guard = entry(&db, "assistant.duplicate_card_guard");
+        assert_eq!(guard.tier, Tier::Direct);
+        assert_eq!((guard.read)(&db), json!(true), "on unless switched off");
+        assert_eq!(change_tier(&guard, &json!(true), &json!(false)), Tier::Card, "switching it off asks");
+        assert_eq!(change_tier(&guard, &json!(false), &json!(true)), Tier::Direct, "switching it on does not");
+        let percent = entry(&db, "assistant.duplicate_title_percent");
+        assert_eq!(percent.tier, Tier::Direct);
+        assert_eq!((percent.read)(&db), json!(25));
+        for ok in [15, 25, 60] {
+            assert!(check_value(&percent, &json!(ok)).is_ok(), "{ok}");
+        }
+        for bad in [json!(14), json!(61), json!(100), json!(25.5), json!("40")] {
+            assert!(check_value(&percent, &bad).is_err(), "{bad}");
+        }
+        store(&db, "assistant", json!({"instructions":"hi","duplicate_title_percent":40,"duplicate_card_guard":false}));
+        assert_eq!((entry(&db, "assistant.duplicate_title_percent").read)(&db), json!(40));
+        assert_eq!((entry(&db, "assistant.duplicate_card_guard").read)(&db), json!(false));
+        let body = (entry(&db, "assistant.duplicate_title_percent").write)(&db, &json!(30)).body;
+        assert_eq!(body["duplicate_title_percent"], 30);
     }
 
     #[test]

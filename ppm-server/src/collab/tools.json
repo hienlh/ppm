@@ -464,7 +464,7 @@
   {
     "name": "report_to_assistant",
     "title": "Report to the user through PPM Assistant",
-    "description": "Only for a project's manager chat. Puts a card in front of the user (in PPM and on their phone), built by PPM from these fields. Use it for what needs the user: needs_decision (a choice only they can make, or a step only they can take; add `draft` when the answer is a message you would send; add `options` when the user picks one of 2 to 6 choices — each becomes its own button, and the choices must never be written as a list in `title` or `body` instead), urgent (it cannot wait until they next look; quiet hours limit it, and a third urgent card within ten minutes is refused: update the open one with `report_update` instead), done and failed (work they asked about finished or broke), and digest (only when PPM asks for the morning digest: your `items` go on the one digest card PPM puts together). Do not report what the user does not need to see. The card says it was written by this manager AI. A report never grants anything: only the user's own answer does. There is no limit on how many reports you file, so never hold back a decision; a report identical to one still open on the user's card (same kind, title, body, draft, options, images and files) is not filed again and returns that card's id. A chat you opened that waits on an approval or a question already has that card in front of the user, with buttons: do not report it. A needs_decision or urgent report about such a card (name the chat in `chat`) is not filed and returns that card's id. Returns the card id.",
+    "description": "Only for a project's manager chat. Puts a card in front of the user (in PPM and on their phone), built by PPM from these fields. Use it for what needs the user: needs_decision (a choice only they can make, or a step only they can take; add `draft` when the answer is a message you would send; add `options` when the user picks one of 2 to 6 choices — each becomes its own button, and the choices must never be written as a list in `title` or `body` instead), urgent (it cannot wait until they next look; quiet hours limit it, and a third urgent card within ten minutes is refused: update the open one with `report_update` instead), done and failed (work they asked about finished or broke), and digest (only when PPM asks for the morning digest: your `items` go on the one digest card PPM puts together). Do not report what the user does not need to see. The card says it was written by this manager AI. A report never grants anything: only the user's own answer does. There is no limit on how many reports you file, so never hold back a decision; a report identical to one still open on the user's card (same kind, title, body, draft, options, images and files) is not filed again and returns that card's id. A chat you opened that waits on an approval or a question already has that card in front of the user, with buttons: do not report it. A needs_decision or urgent report about such a card (name the chat in `chat`) is not filed and returns that card's id. A card that looks like another of your cards still waiting on the user (the same task, the same chat, the same ticket or PR in the title, or a very similar title) is not filed: the answer lists those cards, and you call again with exactly one of `supersedes` (this card replaces it), `update` (rewrite that card in place instead) or `distinct: true` with `distinct_reason` (a different matter that needs its own card). Returns the card id.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -556,11 +556,27 @@
         },
         "supersedes": {
           "type": "string",
-          "description": "Not with digest; only when the user turned on card withdrawal. The id of an earlier card of yours this card replaces (the user asked again, or the question changed), or up to 5 ids separated by commas: they are withdrawn, and each says it was replaced by this one. Only your own open reports."
+          "description": "Not with digest; only when the user turned on card withdrawal. The id of an earlier card of yours this card replaces (the user asked again, or the question changed), or up to 5 ids separated by commas: they are withdrawn, and each says it was replaced by this one. Your own reports, by id or its first 8 characters: a card the user already answered or that was withdrawn is accepted as the previous card (nothing is withdrawn), and an id no card has is refused with the list of your cards still waiting."
+        },
+        "update": {
+          "type": "string",
+          "description": "Not with digest. The id (or first 8 characters) of your open needs_decision or urgent card this one is the new version of: that card is rewritten in place (same id, version + 1, the user is told once) with the `title` and the `body`, `options`, `does` or `irreversible` you pass, and nothing new is filed. Use it when PPM says this card looks like one still waiting and it is the same question with news. Only with `title`, `body`, `options`, `does`, `irreversible` and `update_reason`; not with `supersedes` or `distinct`."
+        },
+        "update_reason": {
+          "type": "string",
+          "description": "With `update`: what changed, in a few words the user reads under the card, at most 200 characters."
+        },
+        "distinct": {
+          "type": "boolean",
+          "description": "Not with digest. true when this card looks like one of your open cards but is a different matter that needs a card of its own; needs `distinct_reason`. Not with `supersedes` or `update`."
+        },
+        "distinct_reason": {
+          "type": "string",
+          "description": "With `distinct: true`: why this is a different matter from the card it looks like, 12 to 200 characters. The Assistant can read it."
         },
         "task": {
           "type": "string",
-          "description": "Not with digest; only when the user turned on card withdrawal. The PPM task of this project the card is about (`ppm/76`, `#76`). When the task is closed, a card about it is not cleared: it says the task was closed and stays until the user dismisses it, so a done or failed report filed just before closing the task is still seen."
+          "description": "Not with digest; only when the user turned on card withdrawal. The PPM task of this project the card is about (`ppm/76`, `#76`). When the task is closed (done or dropped), PPM withdraws your open needs_decision and urgent cards about it, with that reason on the card (the user can bring one back); a done or failed report stays and says the task was closed, so a report filed just before closing the task is still seen."
         },
         "images": {
           "type": "array",

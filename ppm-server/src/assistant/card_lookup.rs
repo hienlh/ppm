@@ -134,6 +134,11 @@ fn brief(card: &Value, hidden: bool, zone: Option<&str>) -> Value {
     if let Some(answer) = answer_facts(card, hidden, zone) {
         m.insert("answer".into(), answer);
     }
+    // What the manager said this card is to the open cards it looked like (`distinctReason`, or `overridden` when PPM
+    // filed it after refusing twice), so the user can see why two similar cards exist.
+    if !hidden && truthy(&card["payload"]["duplicateCheck"]) {
+        m.insert("duplicateCheck".into(), card["payload"]["duplicateCheck"].clone());
+    }
     Value::Object(m)
 }
 

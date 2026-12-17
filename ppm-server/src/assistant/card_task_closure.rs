@@ -1,14 +1,15 @@
-//! Cards about a task, when the task closes or opens again (card withdrawal on only; `card-task-closure.ts`). A manager
-//! names the task a card is about with `report_to_assistant`'s `task`; then:
+//! Cards about a task, when the task closes or opens again (card withdrawal on only). A manager names the task a card is
+//! about with `report_to_assistant`'s `task`; then:
 //!
-//! - no card about it is closed when the task closes; each only says the task was closed (`taskClosed`), and stays
-//!   until the user dismisses it (or its author withdraws it);
+//! - a card that waits on the user (`needs_decision`, `urgent`) is **withdrawn by PPM when the task closes**, whether it
+//!   closed as done or as dropped, with "Task ppm/76 was closed as done" on the card; the user can bring it back
+//!   (Restore). The user chose this: a decision about a closed task is almost always stale, and a pile of them left
+//!   waiting is what the duplicate guard exists to stop. Before it, such a card stayed because a closed task does not
+//!   mean the question was answered (a merge waiting on the user's OK, say);
 //! - a `done` or `failed` card stays because the user has not read it yet: a manager files its report and closes the
 //!   task a second later, so clearing it on close took nearly every report away unseen (and one held for the morning
-//!   never went out at all);
-//! - a card that waits on the user (`needs_decision`, `urgent`) stays because a closed task does not mean the question
-//!   was answered (a merge waiting on the user's OK, say); the manager's task-close answer lists it;
-//! - the task opening again takes that line away.
+//!   never went out at all). It only says the task was closed (`taskClosed`);
+//! - the task opening again takes that line away; a withdrawn card stays withdrawn.
 //!
 //! Driven by the task store's `tasks:changed` events, which every door sends (the page, the AI's task tools, Telegram).
 use crate::{api, Server};
@@ -33,24 +34,57 @@ fn withdraw_on(db: &Connection) -> rusqlite::Result<bool> {
     Ok(super::report_tools::withdraw_on(&ai))
 }
 
+/// The cards PPM withdraws when their task closes: the ones that wait on the user's answer.
+const WITHDRAWN_ON_CLOSE: [&str; 2] = ["needs_decision", "urgent"];
+
+/// Withdraws one open card because its task closed: answered by PPM, the reason on the card, restorable like any
+/// withdrawal. `None` when the card was no longer open (the user answered a moment ago and wins).
+fn withdraw_for_closed_task(
+    db: &Connection,
+    id: &str,
+    payload: &serde_json::Map<String, Value>,
+    closed_as: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Option<(Value, bool)>> {
+    let reference = payload.get("aboutTask").and_then(|t| t["ref"].as_str()).filter(|r| !r.is_empty()).unwrap_or("the task");
+    let how = closed_as.filter(|c| !c.is_empty()).map(|c| format!(" as {c}")).unwrap_or_default();
+    let reason = format!("Task {reference} was closed{how}");
+    let answer = json!({
+        "by": "ppm", "channel": "ppm", "at": now,
+        "note": format!("{reason}: withdrawn."),
+        "withdrawn": {"reason": reason, "taskClosed": {"closedAs": closed_as, "at": now}},
+    });
+    let tx = db.unchecked_transaction()?;
+    let moved = super::card_store::cas_in(&tx, id, "open", "dismissed", Some(&answer), now)?;
+    tx.commit()?;
+    Ok(if moved.ok { moved.card.map(|card| (card, moved.waiting_moved)) } else { None })
+}
+
 /// Settles the open cards about these tasks after a change to them (`settleTaskCards`); answers the cards it changed, as
-/// they now read.
-pub(crate) fn settle_task_cards(db: &Connection, task_ids: &[String], now: i64) -> rusqlite::Result<Vec<Value>> {
+/// they now read, each with whether the waiting counts moved.
+pub(crate) fn settle_task_cards(db: &Connection, task_ids: &[String], now: i64) -> rusqlite::Result<Vec<(Value, bool)>> {
     if task_ids.is_empty() || !withdraw_on(db)? {
         return Ok(Vec::new());
     }
     let mut changed = Vec::new();
     let mut stmt = db.prepare(
-        "SELECT id, payload_json FROM assistant_cards
+        "SELECT id, kind, payload_json FROM assistant_cards
           WHERE status='open' AND json_valid(payload_json) AND json_extract(payload_json,'$.aboutTask.taskId')=?
           ORDER BY created_at",
     )?;
     for task_id in task_ids {
-        let rows: Vec<(String, String)> = stmt.query_map([task_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<(String, String, String)> =
+            stmt.query_map([task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         // A deleted task says nothing about the question; its cards are left as they were.
         let Some((closed, closed_as)) = task_state(db, task_id)? else { continue };
-        for (card_id, raw) in rows {
+        for (card_id, kind, raw) in rows {
             let Ok(Value::Object(mut payload)) = serde_json::from_str::<Value>(&raw) else { continue };
+            if closed && WITHDRAWN_ON_CLOSE.contains(&kind.as_str()) {
+                if let Some(moved) = withdraw_for_closed_task(db, &card_id, &payload, closed_as.as_deref(), now)? {
+                    changed.push(moved);
+                }
+                continue;
+            }
             let told = payload.get("taskClosed").is_some_and(|v| !v.is_null());
             if closed && !told {
                 payload.insert("taskClosed".into(), json!({"closedAs": closed_as, "at": now}));
@@ -65,7 +99,7 @@ pub(crate) fn settle_task_cards(db: &Connection, task_ids: &[String], now: i64) 
             )?;
             if wrote > 0 {
                 if let Some(card) = super::card_store::read(db, &card_id)? {
-                    changed.push(card);
+                    changed.push((card, false));
                 }
             }
         }
@@ -108,8 +142,8 @@ pub(crate) fn start(s: Server) -> tokio::task::JoinHandle<()> {
             let now = jiff::Timestamp::now().as_millisecond();
             match api::db(s.clone(), move |db| Ok(settle_task_cards(db, &ids, now)?)).await {
                 Ok(cards) => {
-                    for card in cards {
-                        super::card_store::announce(&s, &card, false, "changed").await;
+                    for (card, waiting_moved) in cards {
+                        super::card_store::announce(&s, &card, waiting_moved, "changed").await;
                     }
                 }
                 Err(e) => log_warn!("assistant-cards", "could not settle the cards of changed tasks: {}", e.1),
@@ -152,16 +186,32 @@ mod tests {
         db.query_row("SELECT status FROM assistant_cards WHERE id=?", [id], |r| r.get(0)).unwrap()
     }
 
-    /// `card-withdraw-db.test.ts` (TS 660091e6e): every open card about a closed task stays open and says the task was
-    /// closed, done and failed reports included; opening the task again takes the line away.
+    fn insert_card(db: &Connection, id: &str, kind: &str, status: &str) {
+        db.execute(
+            "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
+             VALUES(?1,?2,'/p','mgr','t','b',?3,?4,'none',1,1)",
+            params![id, kind, json!({"aboutTask":{"taskId":"t1","ref":"ppm/76"}}).to_string(), status],
+        )
+        .unwrap();
+    }
+
+    /// A closed task withdraws the decision card about it, with the reason on the card and a way back; its done and
+    /// failed reports stay and say so; opening the task again takes that line away and brings nothing back.
     #[test]
-    fn a_closed_task_keeps_every_card_and_says_so_until_it_opens_again() {
+    fn a_closed_task_withdraws_its_decision_and_marks_its_reports_until_it_opens_again() {
         let (_dir, db) = db();
         let ids = ["t1".to_owned()];
         db.execute("UPDATE tasks SET status_id='done' WHERE id='t1'", []).unwrap();
         let changed = settle_task_cards(&db, &ids, 5_000).unwrap();
         assert_eq!(changed.len(), 3);
-        for id in ["c-done", "c-failed", "c-decide"] {
+        assert_eq!(status(&db, "c-decide"), "dismissed");
+        let withdrawn = super::super::card_store::read(&db, "c-decide").unwrap().unwrap();
+        assert_eq!(withdrawn["answer"]["by"], "ppm");
+        assert_eq!(withdrawn["answer"]["withdrawn"]["reason"], "Task ppm/76 was closed as done");
+        assert_eq!(withdrawn["answer"]["note"], "Task ppm/76 was closed as done: withdrawn.");
+        assert!(super::super::card_store::restorable(&withdrawn), "the user can bring it back");
+        assert!(changed.iter().any(|(card, waiting_moved)| card["id"] == "c-decide" && *waiting_moved), "it left Waiting on you");
+        for id in ["c-done", "c-failed"] {
             assert_eq!(status(&db, id), "open", "{id}");
             assert_eq!(payload(&db, id)["taskClosed"], json!({"closedAs": "done", "at": 5_000}), "{id}");
         }
@@ -169,9 +219,40 @@ mod tests {
         assert!(settle_task_cards(&db, &ids, 6_000).unwrap().is_empty());
 
         db.execute("UPDATE tasks SET status_id='todo' WHERE id='t1'", []).unwrap();
-        assert_eq!(settle_task_cards(&db, &ids, 7_000).unwrap().len(), 3);
+        assert_eq!(settle_task_cards(&db, &ids, 7_000).unwrap().len(), 2, "only the two reports had a line to lose");
         assert!(payload(&db, "c-done").get("taskClosed").is_none());
         assert_eq!(payload(&db, "c-done")["aboutTask"]["ref"], "ppm/76");
+        assert_eq!(status(&db, "c-decide"), "dismissed", "a withdrawn card stays withdrawn");
+    }
+
+    /// Dropped as well as done, and urgent as well as needs_decision; a card the user already answered is not touched.
+    #[test]
+    fn a_task_closed_as_dropped_withdraws_urgent_cards_too_and_says_how_it_closed() {
+        let (_dir, db) = db();
+        db.execute("INSERT INTO task_statuses(id,project_key,name,base_group,closed_as,position) VALUES('dropped','/p','Dropped','closed','dropped',2)", []).unwrap();
+        db.execute("UPDATE tasks SET status_id='dropped' WHERE id='t1'", []).unwrap();
+        insert_card(&db, "c-urgent", "urgent", "open");
+        insert_card(&db, "c-answered", "needs_decision", "answered");
+        settle_task_cards(&db, &["t1".to_owned()], 5_000).unwrap();
+        for id in ["c-urgent", "c-decide"] {
+            let card = super::super::card_store::read(&db, id).unwrap().unwrap();
+            assert_eq!(card["status"], "dismissed", "{id}");
+            assert_eq!(card["answer"]["withdrawn"]["reason"], "Task ppm/76 was closed as dropped", "{id}");
+        }
+        assert_eq!(status(&db, "c-answered"), "answered");
+        assert_eq!(status(&db, "c-done"), "open");
+    }
+
+    /// A card the user answered between the read and the withdrawal wins: nothing is overwritten.
+    #[test]
+    fn a_card_answered_meanwhile_is_not_withdrawn() {
+        let (_dir, db) = db();
+        db.execute("UPDATE tasks SET status_id='done' WHERE id='t1'", []).unwrap();
+        db.execute("UPDATE assistant_cards SET status='answered' WHERE id='c-decide'", []).unwrap();
+        let payload = payload(&db, "c-decide");
+        let moved = withdraw_for_closed_task(&db, "c-decide", payload.as_object().unwrap(), Some("done"), 5_000).unwrap();
+        assert!(moved.is_none());
+        assert_eq!(status(&db, "c-decide"), "answered");
     }
 
     #[test]
@@ -194,5 +275,6 @@ mod tests {
         db.execute("INSERT INTO settings(key,value) VALUES('ai',?1)", [json!({"ppm_tools":{"report_withdraw":false}}).to_string()]).unwrap();
         assert!(settle_task_cards(&db, &ids, 5_000).unwrap().is_empty());
         assert!(payload(&db, "c-done").get("taskClosed").is_none());
+        assert_eq!(status(&db, "c-decide"), "open", "withdrawal off: the decision stays too");
     }
 }

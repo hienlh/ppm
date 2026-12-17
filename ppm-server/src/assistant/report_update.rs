@@ -9,7 +9,7 @@
 use super::{
     card_store,
     report_tools::{
-        assistant_settings, button_check, clean_card_body, with_note, ButtonCheck, clean_card_title, collapse_ws, field_error, find_card_by_ref,
+        assistant_settings, button_check, clean_card_body, with_note, ButtonCheck, clean_card_title, collapse_ws, field_error, find_card_any_state,
         manager_for_session, owns_card_as_manager, stored_options, CARD_OPTION_DOES_MAX, NOT_A_MANAGER, REPORT_BODY_MAX,
     },
     telegram::card_format::{js_space, prefix, units},
@@ -159,7 +159,7 @@ async fn call_update_inner(s: Server, session_id: String, raw_args: Value) -> Re
         let Some(caller) = manager_for_session(db, &sid)? else {
             return Ok((Found::Refused(NOT_A_MANAGER.into()), assistant));
         };
-        let card = match find_card_by_ref(db, &reference) {
+        let card = match find_card_any_state(db, &reference) {
             Ok(card) => card,
             Err("ambiguous") => return Ok((Found::Refused("Several of your cards start with those characters: pass the whole id.".into()), assistant)),
             Err(_) => return Ok((Found::Refused(format!("No card {} found.", prefix(&reference, 40))), assistant)),
