@@ -134,7 +134,35 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   assert.ok((await confirm.innerText()).includes("This cannot be undone."), "the question says so");
   assert.equal(status(1), "open", "not sent before Yes");
   await shot("asks-once");
-  await confirm.getByRole("button", { name: "Yes, do it" }).click();
+  // the second step has keys: Y confirms, N or Esc cancels, Enter never does (held or not), and a key in the first moments is ignored
+  assert.deepEqual(await confirm.locator("kbd").allInnerTexts(), ["Y", "N"], "the caps are the keys");
+  assert.equal(await confirm.evaluate((el) => document.activeElement === el), true, "focus is on the step, not on a button");
+  await pg.keyboard.press("y"); // within the first 300 ms
+  await pg.waitForTimeout(150);
+  assert.equal(status(1), "open", "an early Y is ignored");
+  await pg.waitForTimeout(400);
+  await pg.keyboard.down("Enter");
+  for (let i = 0; i < 5; i++) await pg.keyboard.down("Enter"); // auto-repeat of a held key
+  await pg.keyboard.up("Enter");
+  await pg.keyboard.press("Enter");
+  await pg.waitForTimeout(300);
+  assert.equal(status(1), "open", "Enter, held or doubled, does not confirm");
+  assert.equal(await confirm.count(), 1, "the step is still there");
+  await pg.keyboard.press("Escape");
+  await waitFor("Esc cancels", async () => (await confirm.count()) === 0);
+  assert.equal(status(1), "open", "cancelled: nothing sent");
+  assert.equal(answer(1), null);
+  assert.equal(await send().evaluate((el) => document.activeElement === el), true, "focus goes back to where it was (Send)");
+  await send().click();
+  await confirm.waitFor();
+  await pg.waitForTimeout(400);
+  await pg.keyboard.press("n");
+  await waitFor("N cancels", async () => (await confirm.count()) === 0);
+  assert.equal(status(1), "open", "N: nothing sent");
+  await send().click();
+  await confirm.waitFor();
+  await pg.waitForTimeout(400);
+  await pg.keyboard.press("y");
   await waitFor("answered", async () => status(1) === "answered");
   const a = answer(1);
   assert.deepEqual(a.choices.map((c) => c.id), ["a", "c"], "every option that was sent, in the card's order");

@@ -9,7 +9,7 @@ import { useMemo, useRef, type RefObject } from "react";
 import { TriangleAlert, Lock } from "@/lib/icons";
 import { answerIsReady, decisionTiles, isTicked, sameAnswer, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
-import { IRREVERSIBLE_QUESTION_PREFIX, multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../shared/assistant-cards";
+import { multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../shared/assistant-cards";
 import { CardText } from "../cards/card-shell";
 import { CardImages } from "../cards/card-images";
 import { CardFiles } from "../cards/card-files";
@@ -21,12 +21,12 @@ import { PreviousCardSection } from "../cards/previous-card-section";
 import { CardReplacesLine, CardTaskClosedLine } from "../cards/card-withdrawal-parts";
 import { useCardWindow } from "../cards/card-window-context";
 import { DecisionReplyField, type ReplyValue } from "../cards/decision-set/decision-reply-field";
-import { SET_BUTTON, toneButtons } from "../cards/decision-set/decision-set-buttons";
 import { WaitingChoiceTile } from "./waiting-choice-tile";
 import { FieldWithHint, enterToSend } from "./waiting-field-hint";
 import { keyCap, REPLY_KEY } from "./waiting-inbox-model";
 import { useKeySelection } from "./waiting-key-selection";
 import { SendSelectedButton } from "./waiting-send-selected-button";
+import { DecisionConfirmStep } from "../cards/decision-set/decision-confirm-step";
 
 const EMPTY_REPLY: ReplyValue = { text: "", images: [] };
 
@@ -138,13 +138,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
                 : "This card is not shown whole here. Answer in words, or open the manager chat."}
             </p>
           )}
-          {confirm && (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2 text-xs" role="alert" data-decision-confirm="">
-              <span className="min-w-0 flex-1">{confirm}</span>
-              <button type="button" className={toneButtons(tone).primary} onClick={onConfirm} disabled={busy}>{confirm.startsWith(IRREVERSIBLE_QUESTION_PREFIX) ? "Yes, do it" : "Send anyway"}</button>
-              {confirm.startsWith(IRREVERSIBLE_QUESTION_PREFIX) && <button type="button" className={SET_BUTTON.plain} onClick={onCancelConfirm} disabled={busy}>Cancel</button>}
-            </div>
-          )}
+          {confirm && <DecisionConfirmStep question={confirm} tone={tone} busy={busy} onConfirm={onConfirm} onCancel={onCancelConfirm} />}
           {!!card.replyRequests?.length && <CardFollowUpThread card={card} />}
           {notice && <p className="text-xs text-error-ink" role="alert" data-decision-notice="">{notice}</p>}
           {win?.reply}

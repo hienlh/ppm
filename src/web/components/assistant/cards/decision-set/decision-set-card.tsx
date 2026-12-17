@@ -9,7 +9,7 @@ import { BellRing, ExternalLink, Lock, TriangleAlert, X } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { QuestionOptionTile, type QuestionTone } from "@/components/chat/question-form-parts";
 import { decisionTiles, isTicked, sameAnswer, toggleOption, type DecisionAnswer } from "@/lib/decision-set/decision-set-model";
-import { IRREVERSIBLE_QUESTION_PREFIX, multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../../shared/assistant-cards";
+import { multiSelectHint, multiSelectLimits, type AssistantCard } from "../../../../../shared/assistant-cards";
 import { CardText, cardTime } from "../card-shell";
 import { CardImages } from "../card-images";
 import { CardFiles } from "../card-files";
@@ -20,7 +20,8 @@ import { CardWorkingChat } from "../card-working-chat";
 import { CardFollowUpThread } from "../card-followup-thread";
 import { PreviousCardSection } from "../previous-card-section";
 import { DecisionReplyField, type ReplyValue } from "./decision-reply-field";
-import { SET_BUTTON, toneButtons } from "./decision-set-buttons";
+import { DecisionConfirmStep } from "./decision-confirm-step";
+import { SET_BUTTON } from "./decision-set-buttons";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
 
 const EMPTY_REPLY: ReplyValue = { text: "", images: [] };
@@ -190,17 +191,7 @@ export function DecisionSetCard({
               : "This card is not shown whole here. Answer in words, or open the manager chat."}
         </p>
       )}
-      {confirm && (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2 text-xs" role="alert" data-decision-confirm="">
-          <span className="min-w-0 flex-1">{confirm}</span>
-          <button type="button" className={toneButtons(tone).primary} onClick={onConfirm} disabled={busy}>
-            {confirm.startsWith(IRREVERSIBLE_QUESTION_PREFIX) ? "Yes, do it" : "Send anyway"}
-          </button>
-          {confirm.startsWith(IRREVERSIBLE_QUESTION_PREFIX) && onCancelConfirm && (
-            <button type="button" className={SET_BUTTON.plain} onClick={onCancelConfirm} disabled={busy}>Cancel</button>
-          )}
-        </div>
-      )}
+      {confirm && <DecisionConfirmStep question={confirm} tone={tone} busy={busy} onConfirm={onConfirm} onCancel={onCancelConfirm} />}
       {card.payload.replyTo && <div className="mx-3.5 mb-3"><PreviousCardSection card={card} /></div>}
       {!!card.replyRequests?.length && <CardFollowUpThread card={card} />}
       {notice && <p className="text-xs text-error-ink" role="alert" data-decision-notice="">{notice}</p>}
