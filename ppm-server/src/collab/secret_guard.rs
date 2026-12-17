@@ -455,11 +455,17 @@ mod tests {
 
     #[test]
     fn findings_do_not_overlap_and_report_character_positions() {
-        // The Bearer value is also a JWT; one finding, at the character (not byte) position.
-        let said = format!("Chào Authorization: Bearer eyJ{}.{}.{}", repeat('h', 12), repeat('p', 12), repeat('s', 20));
+        // A Bearer value that is also a JWT: one finding, the longer one that starts first, at the character (not
+        // byte) position.
+        let said = format!("Chào Authorization: Bearer eyJ{MIXED_36}.eyJ{MIXED_36}.{MIXED_36}");
         let found = find_secrets(&said);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].at, 5);
+        assert_eq!((found[0].kind, found[0].at), ("authorization token", 5));
+        // A JWT of repeated letters is not a token-like Bearer value, so only its own shape is found, where it starts.
+        let flat = format!("Chào Authorization: Bearer eyJ{}.{}.{}", repeat('h', 12), repeat('p', 12), repeat('s', 20));
+        let found = find_secrets(&flat);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].kind, found[0].at), ("JWT", 27));
         assert_eq!(kinds("password=fixture_value_123 and again password=another_secret_9"), ["password assignment", "password assignment"]);
     }
 }
