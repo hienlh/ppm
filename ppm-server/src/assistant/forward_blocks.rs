@@ -635,7 +635,7 @@ mod tests {
             ..Default::default()
         };
         let encoded = encode_user_words("I choose: Fix A, Fix <B> (option ids: fix-a, fix-b)", &words).unwrap();
-        assert!(encoded.contains(r#""choices":[{"id":"fix-a","label":"Fix A"},{"id":"fix-b","label":"Fix <B>"}]"#), "{encoded}");
+        assert!(encoded.contains(r#""choices":[{"id":"fix-a","label":"Fix A"},{"id":"fix-b","label":"Fix \u003cB\u003e"}]"#), "{encoded}");
         assert!(encoded.contains("ticked and sent together"), "{encoded}");
         assert!(!encoded.contains("\"choice\":"), "{encoded}");
         // A set never goes with an OK, a single choice or an id a card could not have.
