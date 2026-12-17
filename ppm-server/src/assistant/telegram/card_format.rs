@@ -35,8 +35,19 @@ pub enum Detail {
 pub enum Op {
     Ok,
     Choose,
+    /// A button on a multi-select card that ticks or unticks its option (the card stays open).
+    Toggle,
+    /// The multi-select card's "Send (N)": sends what is ticked.
+    SendChoices,
     Approve,
     Revert,
+}
+
+/// The tick a toggle button shows, and the text of the Send button for `n` ticked options.
+pub const TICK_ON: &str = "☑";
+pub const TICK_OFF: &str = "☐";
+pub fn send_choices_text(n: usize) -> String {
+    format!("Send ({n})")
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -389,13 +400,13 @@ fn file_lines(files: &[Value], hidden: &mut usize, base: Option<&str>) -> Vec<St
 
 /// The choices, each with what it does, whole: what a button does is never cut (the body is cut first when a card would not
 /// fit one message). One that cannot be undone carries the warning mark and says it asks again.
-fn choice_lines(options: &[Value], hidden: &mut usize, chosen_id: Option<&str>) -> Vec<String> {
+fn choice_lines(options: &[Value], hidden: &mut usize, chosen: &[&str]) -> Vec<String> {
     options
         .iter()
         .enumerate()
         .map(|(i, o)| {
             // The one the user pressed is marked where it is listed, so a mis-tap shows at a glance.
-            let mark = if chosen_id.is_some_and(|c| o["id"].as_str() == Some(c)) {
+            let mark = if o["id"].as_str().is_some_and(|id| chosen.contains(&id)) {
                 "✅ ".to_owned()
             } else if o["irreversible"] == true {
                 format!("{IRREVERSIBLE_MARK} ")
@@ -408,6 +419,21 @@ fn choice_lines(options: &[Value], hidden: &mut usize, chosen_id: Option<&str>) 
             format!("{label}: {}{warn}", clean(&one_line(description), hidden))
         })
         .collect()
+}
+
+/// The line under a multi-select card's options: how many may be ticked.
+pub fn multiple_hint(payload: &Value, count: usize) -> String {
+    let min = payload["min"].as_i64().unwrap_or(1).max(1);
+    let max = payload["max"].as_i64().unwrap_or(count as i64);
+    if min == max {
+        format!("Tick exactly {min}, then press Send.")
+    } else if min <= 1 && max >= count as i64 {
+        "Tick one or more, then press Send.".to_owned()
+    } else if min <= 1 {
+        format!("Tick up to {max}, then press Send.")
+    } else {
+        format!("Tick {min} to {max}, then press Send.")
+    }
 }
 
 /// The text of a choice's button: its number and label, marked when it cannot be undone.
@@ -464,8 +490,19 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
     let options: &[Value] = if decision { payload["options"].as_array().unwrap_or(&empty) } else { &[] };
     if full && !options.is_empty() {
         lines.push(String::new());
-        let chosen = (s(card, "status") == "answered" && card["answer"]["by"] == "user").then(|| card["answer"]["choice"]["id"].as_str()).flatten();
-        lines.extend(choice_lines(options, &mut hidden, chosen));
+        let by_user = s(card, "status") == "answered" && card["answer"]["by"] == "user";
+        // A multi-select card marks every option that was sent.
+        let mut chosen: Vec<&str> = Vec::new();
+        if by_user {
+            match card["answer"]["choices"].as_array() {
+                Some(all) => chosen.extend(all.iter().filter_map(|c| c["id"].as_str())),
+                None => chosen.extend(card["answer"]["choice"]["id"].as_str()),
+            }
+        }
+        lines.extend(choice_lines(options, &mut hidden, &chosen));
+        if payload["multiple"] == true && s(card, "status") == "open" {
+            lines.push(format!("<i>{}</i>", escape_html(&multiple_hint(payload, options.len()))));
+        }
     }
     let pictures = payload["images"].as_array().map_or(0, |a| a.len());
     if full && pictures > 0 {
@@ -495,7 +532,13 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
             }
         }
         if full && !options.is_empty() {
-            if view.ok_offered {
+            if view.ok_offered && payload["multiple"] == true {
+                // Each button ticks its option; "Send (N)" sends the ticked set.
+                for (i, o) in options.iter().enumerate() {
+                    buttons.push(Button { text: format!("{TICK_OFF} {}", choice_button_text(i, o)), op: Op::Toggle, option_id: Some(s(o, "id").to_owned()) });
+                }
+                buttons.push(Button { text: send_choices_text(0), op: Op::SendChoices, option_id: None });
+            } else if view.ok_offered {
                 for (i, o) in options.iter().enumerate() {
                     buttons.push(Button { text: choice_button_text(i, o), op: Op::Choose, option_id: Some(s(o, "id").to_owned()) });
                 }
@@ -587,7 +630,7 @@ pub fn format_manager_card(view: CardView, detail: Detail) -> Formatted {
         }
         return format_manager_card(CardView { card: &without, ..view }, detail);
     }
-    if whole.buttons.iter().any(|b| b.op == Op::Choose) {
+    if whole.buttons.iter().any(|b| matches!(b.op, Op::Choose | Op::Toggle)) {
         for cap in BODY_CAPS {
             let cut = render(view, detail, true, Some(cap));
             if visible_length(&cut.html) <= TELEGRAM_CARD_ROOM {
@@ -790,6 +833,39 @@ mod pressed_tests {
 
     fn opts(detail: Detail, now: i64) -> EndLineOptions<'static> {
         EndLineOptions { detail, zone: Some("Asia/Saigon"), now: Some(now) }
+    }
+
+    /// A multi-select card draws one toggle per option and a "Send (0)" button, says how many may be ticked, and once
+    /// answered marks every option that was sent.
+    #[test]
+    fn a_multi_select_card_draws_toggles_a_send_button_and_marks_every_sent_option() {
+        let mut payload = choices();
+        payload["multiple"] = json!(true);
+        payload["min"] = json!(1);
+        payload["max"] = json!(2);
+        let open = card("open", payload.clone(), Value::Null);
+        let view = |c: &Value| CardView { card: c, ok_offered: true, file_link_base: None };
+        let drawn = format_manager_card(view(&open), Detail::Full);
+        let ops: Vec<(Op, &str)> = drawn.buttons.iter().map(|b| (b.op, b.text.as_str())).collect();
+        assert_eq!(ops, vec![(Op::Toggle, "☐ 1. Ship tonight"), (Op::Toggle, "☐ 2. Wait <review>"), (Op::SendChoices, "Send (0)")]);
+        assert_eq!(drawn.buttons[0].option_id.as_deref(), Some("tonight"));
+        assert!(drawn.html.contains("Tick up to 2") == false && drawn.html.contains("Tick one or more, then press Send."), "{}", drawn.html);
+
+        payload["max"] = json!(1);
+        let exactly_one = card("open", payload.clone(), Value::Null);
+        assert!(format_manager_card(view(&exactly_one), Detail::Full).html.contains("Tick exactly 1, then press Send."));
+
+        // A phone that shows titles only gets no toggles (it cannot see what they are).
+        assert!(format_manager_card(view(&open), Detail::Title).buttons.is_empty());
+
+        // Sent: both options are marked on the card, and the line under it names them all.
+        payload["max"] = json!(2);
+        let sent = card("answered", payload, json!({"by": "user", "channel": "telegram", "at": AT,
+            "choice": {"id": "tonight,wait", "label": "Ship tonight, Wait <review>"},
+            "choices": [{"id": "tonight", "label": "Ship tonight"}, {"id": "wait", "label": "Wait <review>"}]}));
+        let html = format_manager_card(view(&sent), Detail::Full).html;
+        assert_eq!(html.matches("✅ ").count(), 2, "{html}");
+        assert!(card_end_line_with(&sent, &opts(Detail::Full, AT + 60_000)).contains("You chose: Ship tonight, Wait &lt;review&gt;"));
     }
 
     #[test]

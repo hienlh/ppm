@@ -70,6 +70,8 @@ pub struct How {
     pub ok: bool,
     /// The choice the user pressed on a card that offered several (never with `ok`).
     pub choice: Option<(String, String)>,
+    /// The options ticked on a multi-select card and sent together, in the card's order (never with `ok` or `choice`).
+    pub choices: Vec<(String, String)>,
     pub draft_sha256: Option<String>,
     pub draft_to: Option<String>,
     /// The words answer the request the manager chat waits on (a reply to an approval or question card).
@@ -646,6 +648,12 @@ pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &V
     if options.is_empty() {
         return Err(fail(400, "This card offers no choices."));
     }
+    if card["payload"]["multiple"] == true {
+        return choose_several(&card, &options, body, actor, cards, env, forward).await;
+    }
+    if body.get("optionIds").is_some_and(|v| !v.is_null()) {
+        return Err(fail(400, "This card takes one choice, not several."));
+    }
     let Some(option_id) = body["optionId"].as_str() else { return Err(fail(400, "optionId is required")) };
     let Some(option) = options.iter().find(|o| o["id"] == option_id) else { return Err(fail(400, "That is not one of this card's choices.")) };
     let label = option["label"].as_str().unwrap_or("").to_owned();
@@ -656,6 +664,78 @@ pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &V
     let how = How { actor: actor.clone(), choice: Some((option_id.to_owned(), label.clone())), ..How::default() };
     let answer = json!({"choice":{"id":option_id,"label":label},"note":format!("Chose \"{label}\" {}", actor.where_())});
     answer_by_press(&card, answer, &choice_text(&label), how, Via::Forward, cards, env, forward).await
+}
+
+/// The words forwarded for several ticked options: every label, then every id, so the manager reads which buttons they were.
+pub fn choices_text(picked: &[(String, String)]) -> String {
+    let labels: Vec<&str> = picked.iter().map(|(_, l)| l.as_str()).collect();
+    let ids: Vec<&str> = picked.iter().map(|(i, _)| i.as_str()).collect();
+    format!("I choose: {} (option ids: {})", labels.join(", "), ids.join(", "))
+}
+
+/// The user sent the options they ticked on a multi-select card (`optionIds`). The set is checked against the stored card
+/// (each id offered, none twice, between `min` and `max`); labels come from the card, never from the caller. A card whose
+/// ticked options include one that cannot be undone asks once, for the whole set.
+async fn choose_several<C: Cards, E: Env, F: Forward>(
+    card: &Value, options: &[Value], body: &Value, actor: Actor, cards: &C, env: &E, forward: &F,
+) -> Result<Sent, Fail> {
+    if body.get("optionId").is_some_and(|v| !v.is_null()) {
+        return Err(fail(400, "This card takes several choices: send optionIds."));
+    }
+    let Some(sent) = body["optionIds"].as_array() else { return Err(fail(400, "optionIds is required")) };
+    let mut wanted: Vec<&str> = Vec::with_capacity(sent.len());
+    for v in sent {
+        let Some(s) = v.as_str() else { return Err(fail(400, "optionIds is a list of option ids.")) };
+        if wanted.contains(&s) {
+            return Err(fail(400, "An option can be chosen only once."));
+        }
+        wanted.push(s);
+    }
+    if wanted.iter().any(|w| !options.iter().any(|o| o["id"] == *w)) {
+        return Err(fail(400, "That is not one of this card's choices."));
+    }
+    let count = options.len() as i64;
+    let min = card["payload"]["min"].as_i64().unwrap_or(1).max(1);
+    let max = card["payload"]["max"].as_i64().unwrap_or(count).min(count);
+    let n = wanted.len() as i64;
+    if n < min || n > max {
+        let said = if min == max {
+            format!("Choose exactly {min}.")
+        } else if n < min {
+            format!("Choose at least {min}.")
+        } else {
+            format!("Choose at most {max}.")
+        };
+        return Err(Fail { status: 400, error: "choice_count".into(), card: Some(card.clone()), question: Some(said) });
+    }
+    stale_press(card, body)?;
+    // In the card's own order, whatever order the presses came in.
+    let picked_options: Vec<&Value> = options.iter().filter(|o| wanted.iter().any(|w| o["id"] == *w)).collect();
+    let picked: Vec<(String, String)> = picked_options.iter().map(|o| (o["id"].as_str().unwrap_or("").to_owned(), o["label"].as_str().unwrap_or("").to_owned())).collect();
+    let irreversible: Vec<&&Value> = picked_options.iter().filter(|o| o["irreversible"] == true).collect();
+    if !irreversible.is_empty() {
+        let names = irreversible.iter().map(|o| format!("“{}”", one_line(o["label"].as_str().unwrap_or("")))).collect::<Vec<_>>().join(", ");
+        let does = irreversible.iter().filter_map(|o| o["description"].as_str()).map(one_line).collect::<Vec<_>>().join(" ");
+        let does = if does.is_empty() { String::new() } else { format!(" {does}") };
+        if body["confirmed"] != true {
+            return Err(Fail {
+                status: 409,
+                error: CONFIRM_IRREVERSIBLE.into(),
+                card: Some(card.clone()),
+                question: Some(format!("This cannot be undone. {names}:{does}")),
+            });
+        }
+    }
+    let joined_id = picked.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>().join(",");
+    let joined_label = picked.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join(", ");
+    let how = How { actor: actor.clone(), choices: picked.clone(), ..How::default() };
+    let quoted = picked.iter().map(|(_, l)| format!("\"{l}\"")).collect::<Vec<_>>().join(", ");
+    let answer = json!({
+        "choice": {"id": joined_id, "label": joined_label},
+        "choices": picked.iter().map(|(i, l)| json!({"id": i, "label": l})).collect::<Vec<_>>(),
+        "note": format!("Chose {quoted} {}", actor.where_()),
+    });
+    answer_by_press(card, answer, &choices_text(&picked), how, Via::Forward, cards, env, forward).await
 }
 
 /// A reply's `voice`: `Ok(None)` when there is none, `Err` when it is not acceptable. Two sources may claim a reply
@@ -953,6 +1033,11 @@ mod tests {
                 "actor":actor_json(&how.actor),"ok":how.ok,"choice":how.choice.as_ref().map(|(id,label)| json!({"id":id,"label":label})),
                 "draftSha256":how.draft_sha256,"draftTo":how.draft_to,"supersede":how.supersede,"followUp":how.follow_up,
                 "images":images,"voice":how.voice}}));
+            // Only a multi-select press adds a key, so the recorded traces of every other press stay as they were.
+            if !how.choices.is_empty() {
+                let last = state.calls.last_mut().unwrap();
+                last["how"]["choices"] = json!(how.choices.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>());
+            }
             let result = state.results.pop_front().unwrap_or_else(|| {
                 if replies_to_manager(card) {
                     json!({"ok":true,"to":"manager","projectName":"ppm","sessionId":"mgr-1","delivered":"inserted","clientMessageId":"card-fixed"})
@@ -1226,6 +1311,86 @@ mod tests {
         let Err(ok_first) = ok_card(c, &json!({}), actor.clone(), &rig, &rig, &rig).await else { panic!("asks again") };
         assert_eq!(ok_first.question.as_deref(), Some("This cannot be undone. “OK”: Deletes the old bucket now; it cannot be restored."));
         assert!(ok_card(c, &json!({"confirmed":true}), actor, &rig, &rig, &rig).await.is_ok());
+    }
+
+    /// A multi-select card takes a set (`optionIds`): checked against the card's own options and limits, forwarded with
+    /// every label and id, answered once; an irreversible option in the set asks once for the whole set.
+    #[tokio::test]
+    async fn a_multi_select_card_takes_the_ticked_set() {
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(1000)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: Vec::new() })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let insert = |id: &str, payload: Value| {
+            rig.db.lock().unwrap().execute(
+                "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, wake, created_at, updated_at) \
+                 VALUES(?1, 'needs_decision', '/work/ppm', 'mgr-1', 'Which fixes?', '', 'open', ?2, 'none', 100, 100)",
+                rusqlite::params![id, payload.to_string()],
+            ).unwrap();
+        };
+        let multi = |extra: Value| {
+            let mut p = json!({"rev": 1, "multiple": true, "min": 1, "max": 3, "options": [
+                {"id":"a","label":"Fix A","description":"Fixes A now"},
+                {"id":"b","label":"Fix B","description":"Fixes B now"},
+                {"id":"c","label":"Drop C","description":"Deletes C for good","irreversible":true}]});
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        let actor = Actor::telegram("5");
+        let one = "00000000-0000-4000-8000-0000000000a1";
+        insert(one, multi(json!({})));
+
+        // Wrong shapes are refused before the card is touched.
+        for (body, status) in [
+            (json!({"optionId":"a"}), 400),
+            (json!({}), 400),
+            (json!({"optionIds":["a","zzz"]}), 400),
+            (json!({"optionIds":["a","a"]}), 400),
+            (json!({"optionIds":"a"}), 400),
+        ] {
+            let Err(f) = choose_card_option(one, &body, actor.clone(), &rig, &rig, &rig).await else { panic!("{body} must be refused") };
+            assert_eq!(f.status, status, "{body}");
+        }
+        let Err(none) = choose_card_option(one, &json!({"optionIds":[]}), actor.clone(), &rig, &rig, &rig).await else { panic!("min") };
+        assert_eq!((none.error.as_str(), none.question.as_deref()), ("choice_count", Some("Choose at least 1.")));
+        assert_eq!(read(&rig.db.lock().unwrap(), one).unwrap().unwrap()["status"], "open");
+
+        // A set that fits goes through in the card's own order, with the stored labels, once.
+        let sent = choose_card_option(one, &json!({"optionIds":["b","a"],"rev":1}), actor.clone(), &rig, &rig, &rig).await.unwrap();
+        assert_eq!(sent.card["answer"]["choice"], json!({"id":"a,b","label":"Fix A, Fix B"}));
+        assert_eq!(sent.card["answer"]["choices"], json!([{"id":"a","label":"Fix A"},{"id":"b","label":"Fix B"}]));
+        let calls = rig.forwards.lock().unwrap().calls.clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["text"], "I choose: Fix A, Fix B (option ids: a, b)");
+        assert_eq!(calls[0]["how"]["choices"], json!([{"id":"a","label":"Fix A"},{"id":"b","label":"Fix B"}]));
+        assert!(calls[0]["how"]["choice"].is_null());
+        assert!(choose_card_option(one, &json!({"optionIds":["a"]}), actor.clone(), &rig, &rig, &rig).await.is_err(), "answered once");
+
+        // `max` and a stale version are refused; a single-choice card refuses a set.
+        let capped = "00000000-0000-4000-8000-0000000000a2";
+        insert(capped, multi(json!({"min": 2, "max": 2})));
+        let Err(many) = choose_card_option(capped, &json!({"optionIds":["a","b","c"],"confirmed":true}), actor.clone(), &rig, &rig, &rig).await else { panic!("max") };
+        assert_eq!(many.question.as_deref(), Some("Choose exactly 2."));
+        let Err(old) = choose_card_option(capped, &json!({"optionIds":["a","b"],"rev":0}), actor.clone(), &rig, &rig, &rig).await else { panic!("stale") };
+        assert_eq!(old.error, CARD_CHANGED);
+        let plain = "00000000-0000-4000-8000-0000000000a3";
+        insert(plain, json!({"rev":1,"options":[{"id":"a","label":"A","description":"x"},{"id":"b","label":"B","description":"y"}]}));
+        assert!(choose_card_option(plain, &json!({"optionIds":["a","b"]}), actor.clone(), &rig, &rig, &rig).await.is_err());
+
+        // An irreversible option in the set asks once, for the set, then the confirming press sends it.
+        let risky = "00000000-0000-4000-8000-0000000000a4";
+        insert(risky, multi(json!({})));
+        let Err(ask) = choose_card_option(risky, &json!({"optionIds":["a","c"]}), actor.clone(), &rig, &rig, &rig).await else { panic!("asks") };
+        assert_eq!((ask.status, ask.error.as_str()), (409, CONFIRM_IRREVERSIBLE));
+        assert_eq!(ask.question.as_deref(), Some("This cannot be undone. “Drop C”: Deletes C for good"));
+        assert_eq!(read(&rig.db.lock().unwrap(), risky).unwrap().unwrap()["status"], "open");
+        let sent = choose_card_option(risky, &json!({"optionIds":["c","a"],"confirmed":true}), actor, &rig, &rig, &rig).await.unwrap();
+        assert_eq!(sent.card["answer"]["choice"]["id"], "a,c");
     }
 
     #[tokio::test]

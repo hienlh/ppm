@@ -542,6 +542,20 @@
           "type": "boolean",
           "description": "needs_decision and urgent with no `options`: true when the OK touches production or cannot be undone. The OK then shows as a warning and acts only on a second press that repeats `does`."
         },
+        "multiple": {
+          "type": "boolean",
+          "description": "Only with `options` (at least 2): true when the user may pick several of them at once. In PPM the options become tiles that tick on and off with a Send button showing the count; on Telegram each button ticks with a check mark and a \"Send (N)\" button sends them. The set comes back to this chat as their words: \"I choose: A, B (option ids: a, b)\". A `irreversible` option in the set asks once, for the whole set, when they send."
+        },
+        "min": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Only with `multiple: true`: the fewest options that may be sent. Default 1."
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Only with `multiple: true`: the most options that may be sent, at most the number of options (min <= max). Default: all of them."
+        },
         "items": {
           "type": "array",
           "items": {
@@ -712,6 +726,20 @@
         "irreversible": {
           "type": "boolean",
           "description": "A card with no options: whether its OK cannot be undone."
+        },
+        "multiple": {
+          "type": "boolean",
+          "description": "With `options`: true when the user may pick several at once, as in report_to_assistant. A multi-select card stays one unless you pass false."
+        },
+        "min": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "With `multiple: true`: the fewest options that may be sent."
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "With `multiple: true`: the most options that may be sent."
         }
       },
       "required": [

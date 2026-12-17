@@ -676,6 +676,13 @@ impl Relay {
                     rev: Some(card["payload"]["rev"].as_i64().unwrap_or(0)),
                     ..CardPress::default()
                 },
+                Op::Toggle | Op::SendChoices => CardPress {
+                    card_id: id.into(),
+                    op: if b.op == Op::Toggle { "toggle".into() } else { "send_choices".into() },
+                    option_id: b.option_id.clone(),
+                    rev: Some(card["payload"]["rev"].as_i64().unwrap_or(0)),
+                    ..CardPress::default()
+                },
                 Op::Approve | Op::Revert => {
                     let rules_hash = card["payload"]["rulesHash"]
                         .as_str()
@@ -702,7 +709,11 @@ impl Relay {
                 }
             };
             let key = json!({"text": b.text, "callback_data": codes.mint(chat, &group, Action::Card(press))});
-            if b.op == Op::Choose { choices.push(json!([key])) } else { others.push(key) }
+            // The Send button of a multi-select card sits on a row of its own, under the options.
+            match b.op {
+                Op::Choose | Op::Toggle | Op::SendChoices => choices.push(json!([key])),
+                _ => others.push(key),
+            }
         }
         // Reading a report decides nothing: reuse the report read route, never the decision OK route.
         if detail == Detail::Full && card["status"] == "open" && matches!(card["kind"].as_str(), Some("needs_decision" | "urgent")) {
@@ -752,7 +763,7 @@ impl Relay {
         }
         let detail = (self.detail_of)(card);
         let base = self.base_for(card);
-        let presses = format_manager_card(Self::view(card, base.as_deref()), detail).buttons.iter().any(|b| matches!(b.op, Op::Ok | Op::Choose));
+        let presses = format_manager_card(Self::view(card, base.as_deref()), detail).buttons.iter().any(|b| matches!(b.op, Op::Ok | Op::Choose | Op::Toggle | Op::SendChoices));
         if !presses {
             return false;
         }

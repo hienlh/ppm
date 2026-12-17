@@ -51,6 +51,9 @@ pub struct UserWords {
     pub draft_to: Option<String>,
     pub ok: bool,
     pub choice: Option<(String, String)>,
+    /// The options the user ticked on a multi-select card and sent together (`(id, label)` each, in the card's order);
+    /// never together with `choice`.
+    pub choices: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -147,6 +150,10 @@ fn header_line(w: &UserWords, draft_to: Option<&str>) -> String {
     if let Some((id, label)) = &w.choice {
         return format!("{head} It is the user's choice of the option with id {} labelled {} on that card, pressed as the card showed it.", quoted(id), quoted(label));
     }
+    if !w.choices.is_empty() {
+        let list: Vec<String> = w.choices.iter().map(|(id, label)| format!("{} labelled {}", quoted(id), quoted(label))).collect();
+        return format!("{head} It is the user's choice of these options (ids and labels) on that card, ticked and sent together as the card showed them: {}.", list.join("; "));
+    }
     if !w.ok {
         return head;
     }
@@ -184,7 +191,15 @@ pub fn encode_user_words(content: &str, w: &UserWords) -> Result<String, &'stati
             Some((id.clone(), label))
         }
     };
-    let valid = UserWords { draft_to: draft_to.clone(), choice, ..w.clone() };
+    let mut choices = Vec::with_capacity(w.choices.len());
+    for (id, label) in &w.choices {
+        let label = normalize_choice_label(label);
+        if w.ok || w.choice.is_some() || w.card_id.is_none() || !option_id_ok(id) || label.is_empty() {
+            return Err(INVALID);
+        }
+        choices.push((id.clone(), label));
+    }
+    let valid = UserWords { draft_to: draft_to.clone(), choice, choices, ..w.clone() };
     let mut fields: Vec<String> = Vec::new();
     if let Some(c) = &valid.card_id {
         fields.push(format!("\"cardId\":{}", serde_json::to_string(c).unwrap()));
@@ -202,6 +217,14 @@ pub fn encode_user_words(content: &str, w: &UserWords) -> Result<String, &'stati
     }
     if let Some((id, label)) = &valid.choice {
         fields.push(format!("\"choice\":{{\"id\":{},\"label\":{}}}", serde_json::to_string(id).unwrap(), serde_json::to_string(label).unwrap()));
+    }
+    if !valid.choices.is_empty() {
+        let items: Vec<String> = valid
+            .choices
+            .iter()
+            .map(|(id, label)| format!("{{\"id\":{},\"label\":{}}}", serde_json::to_string(id).unwrap(), serde_json::to_string(label).unwrap()))
+            .collect();
+        fields.push(format!("\"choices\":[{}]", items.join(",")));
     }
     let json = format!("{{{}}}", fields.join(","));
     Ok(format!("{content}{USER_WORDS_BLOCK_START}{}\n{}{USER_WORDS_BLOCK_END}", header_line(&valid, draft_to.as_deref()), escape_json(&json)))
@@ -545,6 +568,7 @@ pub fn trace_case(case: &Value) -> Value {
         draft_to: words["draftTo"].as_str().map(str::to_owned),
         ok: words["ok"] == true,
         choice: words["choice"].as_object().map(|c| (c["id"].as_str().unwrap_or("").to_owned(), c["label"].as_str().unwrap_or("").to_owned())),
+        choices: words["choices"].as_array().map(|a| a.iter().map(|c| (c["id"].as_str().unwrap_or("").to_owned(), c["label"].as_str().unwrap_or("").to_owned())).collect()).unwrap_or_default(),
     });
     let context = case["context"].as_object().and_then(|c| {
         card_context_from(c["id"].as_str().unwrap_or(""), c["kind"].as_str().unwrap_or(""), c["title"].as_str().unwrap_or(""), c["body"].as_str().unwrap_or(""), c.get("tasks").unwrap_or(&Value::Null))
@@ -599,6 +623,26 @@ mod tests {
         assert!(p_pos < f_pos, "provenance precedes from-session");
         assert!(out.contains("\"startedBy\":\"ppm\",\"untrusted\":false,\"reason\":\"morning_digest\""));
         assert!(out.contains("\"sessionId\":\"sess-1\",\"providerId\":\"claude\",\"projectName\":\"__assistant__\",\"title\":\"PPM Assistant\",\"sentAt\":\"2026-12-01T08:00:00.000Z\",\"kind\":\"assistant\""));
+    }
+
+    #[test]
+    fn a_set_of_ticked_options_is_encoded_with_every_id_and_label() {
+        let words = UserWords {
+            card_id: Some("0f1e2d3c-4b5a-4968-8776-655443322110".into()),
+            channel: "telegram".into(),
+            at_ms: 1_794_816_000_000,
+            choices: vec![("fix-a".into(), "Fix A".into()), ("fix-b".into(), "Fix <B>".into())],
+            ..Default::default()
+        };
+        let encoded = encode_user_words("I choose: Fix A, Fix <B> (option ids: fix-a, fix-b)", &words).unwrap();
+        assert!(encoded.contains(r#""choices":[{"id":"fix-a","label":"Fix A"},{"id":"fix-b","label":"Fix <B>"}]"#), "{encoded}");
+        assert!(encoded.contains("ticked and sent together"), "{encoded}");
+        assert!(!encoded.contains("\"choice\":"), "{encoded}");
+        // A set never goes with an OK, a single choice or an id a card could not have.
+        assert!(encode_user_words("x", &UserWords { ok: true, ..words.clone() }).is_err());
+        assert!(encode_user_words("x", &UserWords { choice: Some(("a".into(), "A".into())), ..words.clone() }).is_err());
+        assert!(encode_user_words("x", &UserWords { choices: vec![("Bad Id".into(), "A".into())], ..words.clone() }).is_err());
+        assert!(encode_user_words("x", &UserWords { card_id: None, ..words }).is_err());
     }
 
     #[test]

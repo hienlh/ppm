@@ -194,6 +194,12 @@ fn attention_assistant_card(card: &Value) -> Value {
             })
             .collect();
         out["choices"] = Value::Array(choices);
+        // A multi-select card takes a set of its choices, not one.
+        if card["payload"]["multiple"] == true {
+            out["multiple"] = json!(true);
+            out["min"] = card["payload"]["min"].clone();
+            out["max"] = card["payload"]["max"].clone();
+        }
     }
     if let Some(req_id) = card["payload"]["requestId"].as_str().filter(|s| !s.is_empty()) {
         out["requestId"] = json!(req_id);

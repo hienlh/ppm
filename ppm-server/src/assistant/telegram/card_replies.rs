@@ -169,7 +169,13 @@ pub struct CardReplies {
     uploads: Option<PathBuf>,
     /// A reply that only picks a button is answered with the card's buttons, never taken as the answer.
     reoffer: Option<(Pick, Offer)>,
+    /// The options ticked so far on each multi-select card, per chat, in the order they were ticked. Memory only: the
+    /// buttons on the message show it, and a restart that forgets it leaves them showing a set that sends nothing.
+    ticked: Mutex<std::collections::HashMap<(String, String), Vec<String>>>,
 }
+
+/// How many multi-select cards' ticks are kept before the oldest answers are let go.
+const MAX_TICKED_CARDS: usize = 200;
 
 /// Telegram cuts a button's toast at 200 characters.
 const TOAST_MAX: usize = 200;
@@ -214,7 +220,32 @@ fn image_chars(images: &[Value]) -> usize {
 
 impl CardReplies {
     pub fn new(actions: Box<dyn Actions>) -> Self {
-        Self { actions, pending: Mutex::default(), uploads: None, reoffer: None }
+        Self { actions, pending: Mutex::default(), uploads: None, reoffer: None, ticked: Mutex::default() }
+    }
+
+    /// Ticks the option if it is not ticked, unticks it if it is; the set as it is now.
+    pub fn toggle(&self, chat: &str, card_id: &str, option_id: &str) -> Vec<String> {
+        let mut all = self.ticked.lock().unwrap();
+        if all.len() >= MAX_TICKED_CARDS && !all.contains_key(&(chat.to_owned(), card_id.to_owned())) {
+            all.clear();
+        }
+        let set = all.entry((chat.to_owned(), card_id.to_owned())).or_default();
+        match set.iter().position(|o| o == option_id) {
+            Some(i) => {
+                set.remove(i);
+            }
+            None => set.push(option_id.to_owned()),
+        }
+        set.clone()
+    }
+
+    /// What is ticked on the card in this chat.
+    pub fn ticked_on(&self, chat: &str, card_id: &str) -> Vec<String> {
+        self.ticked.lock().unwrap().get(&(chat.to_owned(), card_id.to_owned())).cloned().unwrap_or_default()
+    }
+
+    fn forget_ticks(&self, chat: &str, card_id: &str) {
+        self.ticked.lock().unwrap().remove(&(chat.to_owned(), card_id.to_owned()));
     }
     /// Removes the files of a reply that will not be sent from `uploads`.
     pub fn with_uploads(mut self, uploads: PathBuf) -> Self {
@@ -407,10 +438,15 @@ impl CardReplies {
                 Err(f) if f.error == "already_answered" => "This card was already answered or dismissed.".into(),
                 Err(f) => units_prefix(f.question.as_deref().unwrap_or(&f.error), TOAST_MAX_UNITS),
             },
-            "ok" | "choose" => {
+            "ok" | "choose" | "send_choices" => {
                 // The card is checked again by the action (still open, still offering this choice): a code outlives
                 // nothing but the card's own state.
-                let mut body = if press.op == "ok" { json!({"draftSha256": press.draft_sha256}) } else { json!({"optionId": press.option_id}) };
+                let mut body = match press.op.as_str() {
+                    "ok" => json!({"draftSha256": press.draft_sha256}),
+                    // A multi-select card sends what is ticked now, never what the button was drawn with.
+                    "send_choices" => json!({"optionIds": self.ticked_on(chat, &press.card_id)}),
+                    _ => json!({"optionId": press.option_id}),
+                };
                 if let Some(rev) = press.rev {
                     body["rev"] = json!(rev);
                 }
@@ -440,6 +476,7 @@ impl CardReplies {
                 match result {
                     Ok(sent) => {
                         drop_group();
+                        self.forget_ticks(chat, &press.card_id);
                         let said = if sent.to == "manager" {
                             format!("Sent to the {} manager.", sent.project_name.as_deref().filter(|p| !p.is_empty()).unwrap_or("project"))
                         } else {
@@ -448,7 +485,8 @@ impl CardReplies {
                         pressed_toast(&sent.card, &said)
                     }
                     Err(f) => {
-                        if f.status != 502 {
+                        // Too few or too many ticked: the buttons stay, so the user can tick again.
+                        if f.status != 502 && f.error != "choice_count" {
                             drop_group();
                         }
                         units_prefix(f.question.as_deref().unwrap_or(&f.error), TOAST_MAX_UNITS)

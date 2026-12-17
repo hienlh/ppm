@@ -10,7 +10,7 @@ use super::{
     card_store,
     report_tools::{
         assistant_settings, button_check, clean_card_body, with_note, ButtonCheck, clean_card_title, collapse_ws, field_error, find_card_any_state,
-        manager_for_session, owns_card_as_manager, stored_options, CARD_OPTION_DOES_MAX, NOT_A_MANAGER, REPORT_BODY_MAX,
+        manager_for_session, owns_card_as_manager, stored_multiple, stored_options, CARD_OPTION_DOES_MAX, NOT_A_MANAGER, REPORT_BODY_MAX,
     },
     telegram::card_format::{js_space, prefix, units},
 };
@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 pub const REPORT_UPDATE_TOOL: &str = "report_update";
 pub const UPDATE_REASON_MAX: usize = 200;
 const UPDATABLE_KINDS: [&str; 2] = ["needs_decision", "urgent"];
-const CHANGEABLE: [&str; 5] = ["title", "body", "options", "does", "irreversible"];
+const CHANGEABLE: [&str; 8] = ["title", "body", "options", "does", "irreversible", "multiple", "min", "max"];
 
 /// Why the call is refused before any card is looked at, or `None`.
 pub fn update_args_error(args: &Map<String, Value>) -> Option<String> {
@@ -78,6 +78,13 @@ pub fn merged_report(card: &Value, update: &Map<String, Value>) -> Map<String, V
             })
             .collect();
         args.insert("options".into(), Value::Array(list));
+        // A multi-select card stays one unless the update says otherwise: new options without `multiple` keep the limits only
+        // when `min`/`max` still fit, which `field_error` then checks on the merged card.
+        if payload["multiple"] == true {
+            args.insert("multiple".into(), json!(true));
+            args.insert("min".into(), payload["min"].clone());
+            args.insert("max".into(), payload["max"].clone());
+        }
     } else {
         if let Some(does) = payload["does"].as_str() {
             args.insert("does".into(), json!(does));
@@ -89,6 +96,14 @@ pub fn merged_report(card: &Value, update: &Map<String, Value>) -> Map<String, V
     for key in CHANGEABLE {
         if let Some(v) = update.get(key) {
             args.insert(key.into(), v.clone());
+        }
+    }
+    // Turning `multiple` off drops the limits the card carried (limits the update itself names are left to be refused).
+    if args.get("multiple") != Some(&json!(true)) {
+        for key in ["min", "max"] {
+            if !update.contains_key(key) {
+                args.remove(key);
+            }
         }
     }
     // New options take the place of the OK: what the old OK did no longer applies.
@@ -110,8 +125,16 @@ fn rewritten(card: &Value, merged: &Map<String, Value>, reason: &str, now: i64) 
     payload.remove("options");
     payload.remove("does");
     payload.remove("irreversible");
+    payload.remove("multiple");
+    payload.remove("min");
+    payload.remove("max");
     if let Some(options) = merged.get("options").and_then(Value::as_array) {
         payload.insert("options".into(), Value::Array(stored_options(options.as_slice())));
+        if let Some((min, max)) = stored_multiple(merged, options.len()) {
+            payload.insert("multiple".into(), json!(true));
+            payload.insert("min".into(), json!(min));
+            payload.insert("max".into(), json!(max));
+        }
     } else {
         if let Some(does) = merged.get("does").and_then(Value::as_str) {
             let does = clean_card_body(&collapse_ws(does), CARD_OPTION_DOES_MAX);
@@ -184,7 +207,7 @@ async fn call_update_inner(s: Server, session_id: String, raw_args: Value) -> Re
     if let Some(err) = field_error(&merged) {
         return Ok(text_result(&format!("Not updated: {err}"), true));
     }
-    let buttons_changed = ["options", "does", "irreversible", "title"].iter().any(|k| update.contains_key(*k));
+    let buttons_changed = ["options", "does", "irreversible", "title", "multiple", "min", "max"].iter().any(|k| update.contains_key(*k));
     let mut check_note = None;
     if buttons_changed {
         match button_check(&s, &merged, &project_key, &format!("update\n{}", card["id"].as_str().unwrap_or("")), &assistant).await {

@@ -91,8 +91,17 @@ pub(crate) fn answer_facts(card: &Value, hidden: bool, zone: Option<&str>) -> Op
             return with(vec![("what", json!("choice"))]);
         }
         let id = a["choice"]["id"].as_str().unwrap_or("");
-        let description = choice_description(Some(card), id);
+        // A multi-select card keeps the whole set beside the joined `choice` line.
+        let ticked: Vec<&str> = a["choices"].as_array().map(|all| all.iter().filter_map(|c| c["id"].as_str()).collect()).unwrap_or_default();
+        let description = if ticked.is_empty() {
+            choice_description(Some(card), id)
+        } else {
+            ticked.iter().map(|t| choice_description(Some(card), t)).filter(|d| !d.is_empty()).collect::<Vec<_>>().join("; ")
+        };
         let mut extra = vec![("what", json!("choice")), ("label", a["choice"]["label"].clone()), ("optionId", a["choice"]["id"].clone())];
+        if !ticked.is_empty() {
+            extra.push(("optionIds", json!(ticked)));
+        }
         if !description.is_empty() {
             extra.push(("setsOff", json!(description)));
         }

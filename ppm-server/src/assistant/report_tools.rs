@@ -615,7 +615,57 @@ fn options_error(args: &Map<String, Value>) -> Option<String> {
             ));
         }
     }
+    multiple_error(args, list.len())
+}
+
+/// Why `multiple`, `min` and `max` are refused, or `None`. A multi-select card lets the user tick several options and
+/// send them together: it needs at least two options, and `min <= max <= the option count`.
+fn multiple_error(args: &Map<String, Value>, count: usize) -> Option<String> {
+    let multiple = match args.get("multiple") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Some("`multiple` is true or false.".into()),
+    };
+    if !multiple {
+        if args.contains_key("min") || args.contains_key("max") {
+            return Some("`min` and `max` go only with `multiple: true`.".into());
+        }
+        return None;
+    }
+    if count < 2 {
+        return Some("`multiple: true` needs at least 2 `options`.".into());
+    }
+    let read = |key: &str| -> Result<Option<i64>, String> {
+        match args.get(key) {
+            None => Ok(None),
+            Some(v) => match v.as_i64() {
+                Some(n) if n >= 1 => Ok(Some(n)),
+                _ => Err(format!("`{key}` is a whole number of 1 or more.")),
+            },
+        }
+    };
+    let (min, max) = match (read("min"), read("max")) {
+        (Err(e), _) | (_, Err(e)) => return Some(e),
+        (Ok(min), Ok(max)) => (min.unwrap_or(1), max.unwrap_or(count as i64)),
+    };
+    if max > count as i64 {
+        return Some(format!("`max` is at most the number of options ({count})."));
+    }
+    if min > max {
+        return Some("`min` is at most `max`.".into());
+    }
     None
+}
+
+/// What a multi-select card stores: `multiple`, `min` and `max` filled in (`min` 1, `max` the option count), or nothing.
+/// Already checked by `multiple_error`.
+pub(super) fn stored_multiple(args: &Map<String, Value>, count: usize) -> Option<(i64, i64)> {
+    if args.get("multiple") != Some(&json!(true)) {
+        return None;
+    }
+    let min = args.get("min").and_then(Value::as_i64).unwrap_or(1);
+    let max = args.get("max").and_then(Value::as_i64).unwrap_or(count as i64);
+    Some((min, max))
 }
 
 /// The card's own `does` and `irreversible`: what its OK does. With `options` each option carries its own; with a `draft`
@@ -681,6 +731,9 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         "task",
         "does",
         "irreversible",
+        "multiple",
+        "min",
+        "max",
     ];
     if let Some(extra) = args.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
         return Some(format!("Unknown field `{}`.", prefix(extra, 40)));
@@ -770,6 +823,8 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         if let Some(err) = options_error(args) {
             return Some(err);
         }
+    } else if args.contains_key("multiple") || args.contains_key("min") || args.contains_key("max") {
+        return Some("`multiple`, `min` and `max` go only with `options`.".into());
     }
     // An `update` rewrites a card that already says what its OK does: the rewritten card is checked on its own.
     if !args.contains_key("update") {
@@ -1646,7 +1701,7 @@ async fn call_report_inner(
             .filter(|r| !r.trim_matches(js_space).is_empty())
             .unwrap_or(UPDATE_DEFAULT_REASON);
         update.insert("reason".into(), json!(reason));
-        for key in ["title", "body", "options", "does", "irreversible"] {
+        for key in ["title", "body", "options", "does", "irreversible", "multiple", "min", "max"] {
             if let Some(v) = args.get(key) {
                 update.insert(key.into(), v.clone());
             }
@@ -2168,6 +2223,11 @@ fn execute_report_tx(
     }
     if let Some(ref opts) = options {
         payload.insert("options".into(), Value::Array(opts.clone()));
+        if let Some((min, max)) = stored_multiple(&args, opts.len()) {
+            payload.insert("multiple".into(), json!(true));
+            payload.insert("min".into(), json!(min));
+            payload.insert("max".into(), json!(max));
+        }
     }
     // What the card's OK does (no options): `ok_does_error` made sure a card with neither options nor a draft says it.
     if options.is_none() {
@@ -2811,6 +2871,52 @@ mod tests {
         assert_eq!(ok["payload"]["does"], "Deletes it now; it cannot be restored.");
         assert_eq!(ok["payload"]["irreversible"], true);
         assert_eq!(ok["okOffered"], true);
+    }
+
+    /// `multiple` lets the user send a set of the options: it needs `options`, and `min <= max <= the option count`.
+    #[test]
+    fn a_multi_select_card_checks_its_limits_and_stores_them_filled_in() {
+        let err = |v: Value| field_error(v.as_object().unwrap()).unwrap_or_else(|| "filed".into());
+        let opts = json!([
+            {"id":"a","label":"A","does":"Does A."}, {"id":"b","label":"B","does":"Does B."}, {"id":"c","label":"C","does":"Does C."}]);
+        let card = |extra: Value| {
+            let mut v = json!({"kind":"needs_decision","title":"Which?","options": opts});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v
+        };
+        assert_eq!(err(card(json!({"multiple": true}))), "filed");
+        assert_eq!(err(card(json!({"multiple": true, "min": 2, "max": 3}))), "filed");
+        assert_eq!(err(card(json!({"multiple": false}))), "filed");
+        assert!(err(card(json!({"multiple": "yes"}))).contains("true or false"));
+        assert!(err(card(json!({"multiple": true, "max": 4}))).contains("at most the number of options (3)"));
+        assert!(err(card(json!({"multiple": true, "min": 3, "max": 2}))).contains("`min` is at most `max`"));
+        assert!(err(card(json!({"multiple": true, "min": 4}))).contains("`min` is at most `max`"));
+        assert!(err(card(json!({"multiple": true, "min": 0}))).contains("whole number of 1 or more"));
+        assert!(err(card(json!({"multiple": true, "max": 1.5}))).contains("whole number of 1 or more"));
+        assert!(err(card(json!({"min": 1}))).contains("only with `multiple: true`"));
+        assert!(err(card(json!({"multiple": false, "max": 2}))).contains("only with `multiple: true`"));
+        assert!(err(json!({"kind":"needs_decision","title":"x","does":"Does x.","multiple":true})).contains("only with `options`"));
+
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let mut conn = Connection::open(&db_path).unwrap();
+        let file = |conn: &mut Connection, raw: Value| {
+            let args = normalize_report_args(raw.as_object().unwrap());
+            assert_eq!(field_error(&args), None);
+            let requested = args["kind"].as_str().unwrap().to_owned();
+            let out = execute_report_tx(conn, &home, &caller, &args, &requested, &[], true, None, 1_765_000_000_000, &HashMap::new()).unwrap();
+            assert!(out.ok, "{}", out.body);
+            let id: String = serde_json::from_str::<Value>(&out.body).unwrap()["cardId"].as_str().unwrap().to_owned();
+            card_store::read(conn, &id).unwrap().unwrap()
+        };
+        let stored = file(&mut conn, card(json!({"multiple": true})));
+        assert_eq!((stored["payload"]["multiple"].clone(), stored["payload"]["min"].clone(), stored["payload"]["max"].clone()), (json!(true), json!(1), json!(3)));
+        assert_eq!(stored["okOffered"], true);
+        let limited = file(&mut conn, card(json!({"title":"Pick the two reviewers for Thursday","multiple": true, "min": 2, "max": 2})));
+        assert_eq!((limited["payload"]["min"].clone(), limited["payload"]["max"].clone()), (json!(2), json!(2)));
+        let single = file(&mut conn, card(json!({"title":"Choose a release channel for the beta"})));
+        assert!(single["payload"].get("multiple").is_none() && single["payload"].get("min").is_none());
     }
 
     /// At any hour, a third urgent card within ten minutes is refused and names the card to update; one that

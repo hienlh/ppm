@@ -119,6 +119,7 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
         draft_sha256: if how.ok { how.draft_sha256.clone().filter(|s| !s.is_empty()) } else { None },
         draft_to: if how.ok && how.draft_sha256.as_deref().is_some_and(|s| !s.is_empty()) { how.draft_to.clone().filter(|s| !s.is_empty()) } else { None },
         choice: if how.ok { None } else { how.choice.clone() },
+        choices: if how.ok { Vec::new() } else { how.choices.clone() },
     };
     let card_context = forwarded_card_context(card);
     // Written only now, with every check passed and the chat found: a reply that goes nowhere leaves no file behind, and
@@ -182,7 +183,7 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
     // The manager passing this OK or choice on a decision card to the chat doing the work is not an automatic message:
     // it is let through that pair's limit once (`collab::pair_limit`). Other cards (rules, budget) are not decisions
     // anyone forwards.
-    if (how.ok || how.choice.is_some()) && matches!(kind, "approval" | "question") {
+    if (how.ok || how.choice.is_some() || !how.choices.is_empty()) && matches!(kind, "approval" | "question") {
         crate::collab::pair_limit::note_card_answer(&[&delivered.session_id, &target.session_id], env.now());
     }
     // Where the user wrote from (a PPM tab, a Telegram chat), so a manager's `open_for_user` opens on that device; an
@@ -197,6 +198,9 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
     let mut trace = json!({"cardId":card_id,"channel":actor.channel,"ok":how.ok});
     if let Some((id, _)) = &how.choice {
         trace["choice"] = json!(id);
+    }
+    if !how.choices.is_empty() {
+        trace["choices"] = json!(how.choices.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>());
     }
     if !written.is_empty() {
         trace["imageCount"] = json!(written.len());
@@ -221,6 +225,12 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
             NotedCardAnswer::Ok { draft_to }
         } else if let Some((id, label)) = &how.choice {
             NotedCardAnswer::Choice { id: id.clone(), label: label.clone() }
+        } else if !how.choices.is_empty() {
+            // The note names the whole set in one line: ids and labels joined in the card's order.
+            NotedCardAnswer::Choice {
+                id: how.choices.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", "),
+                label: how.choices.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>().join(", "),
+            }
         } else {
             NotedCardAnswer::Reply { text: text.to_owned(), voice: how.voice.is_some(), images: written.len() }
         };
@@ -462,6 +472,7 @@ mod tests {
             actor,
             ok: h["ok"] == true,
             choice: h["choice"].as_object().map(|c| (c["id"].as_str().unwrap_or("").into(), c["label"].as_str().unwrap_or("").into())),
+            choices: Vec::new(),
             draft_sha256: h["draftSha256"].as_str().map(str::to_owned),
             draft_to: h["draftTo"].as_str().map(str::to_owned),
             supersede: h["supersede"] == true,

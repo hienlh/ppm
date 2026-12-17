@@ -1470,6 +1470,12 @@ impl Inbound {
         // A card's buttons: answered first and quickly, the toast says what happened. The card spends its own codes
         // and rewrites its own message, so nothing is stripped here.
         if let Action::Card(press) = &action {
+            // Ticking an option decides nothing: the card stays open and keeps its codes.
+            if press.op == "toggle" {
+                let toast = self.toggle_choice(chat, press, cq);
+                let _ = client.answer_callback_query(id, Some(&toast)).await;
+                return;
+            }
             let toast = {
                 let (me, chat_s) = (self.clone(), chat.to_owned());
                 let cards = self.deps.cards.clone();
@@ -1645,6 +1651,59 @@ impl Inbound {
         // A typed message shows itself in the chat; a pressed one is said here, above the answer's draft.
         self.reply(chat, suggestion_echo_html(&press.text), None);
         self.deliver(chat, press.text.clone(), Vec::new(), None, Vec::new()).await;
+    }
+
+    /// A tap on one option of a multi-select card: ticks or unticks it, then draws the message's own buttons again with the
+    /// ✓ marks and the count on "Send (N)". The buttons keep their codes (nothing is spent), only their text changes.
+    /// The toast says how many are ticked.
+    fn toggle_choice(&self, chat: &str, press: &CardPress, cq: &Value) -> String {
+        use super::card_format::{send_choices_text, TICK_OFF, TICK_ON};
+        use super::send_queue::{Outcome, Task};
+        let Some(option_id) = press.option_id.as_deref() else { return "This button is no longer valid.".into() };
+        let ticked = self.deps.cards.toggle(chat, &press.card_id, option_id);
+        let Some(message_id) = cq["message"]["message_id"].as_i64() else { return "This button is no longer valid.".into() };
+        let mut rows = cq["message"]["reply_markup"]["inline_keyboard"].as_array().cloned().unwrap_or_default();
+        for row in rows.iter_mut() {
+            let Some(buttons) = row.as_array_mut() else { continue };
+            for button in buttons.iter_mut() {
+                let Take::Ok { action: Action::Card(p), .. } = self.deps.codes.peek(button["callback_data"].as_str(), chat) else { continue };
+                if p.card_id != press.card_id {
+                    continue;
+                }
+                match p.op.as_str() {
+                    "toggle" => {
+                        let on = p.option_id.as_deref().is_some_and(|o| ticked.iter().any(|t| t == o));
+                        let text = button["text"].as_str().unwrap_or("");
+                        let bare = text.strip_prefix(TICK_ON).or_else(|| text.strip_prefix(TICK_OFF)).unwrap_or(text).trim_start();
+                        button["text"] = json!(format!("{} {bare}", if on { TICK_ON } else { TICK_OFF }));
+                    }
+                    "send_choices" => button["text"] = json!(send_choices_text(ticked.len())),
+                    _ => {}
+                }
+            }
+        }
+        let markup = json!({"inline_keyboard": rows});
+        let chat_s = chat.to_owned();
+        let task = Task {
+            key: None,
+            final_: false,
+            label: "tick choice".into(),
+            run: Arc::new(move |client: Arc<Client>| {
+                let (chat, markup) = (chat_s.clone(), markup.clone());
+                Box::pin(async move {
+                    match client.edit_message_reply_markup(&chat, message_id, Some(&markup)).await {
+                        Ok(_) => Outcome::Done,
+                        Err(f) => Outcome::Failed(format!("{} {}", f.error_code.map(|c| c.to_string()).unwrap_or_default(), f.description)),
+                    }
+                })
+            }),
+            on_dropped: None,
+        };
+        self.deps.queue.enqueue(chat, task);
+        match ticked.len() {
+            0 => "Nothing ticked.".into(),
+            n => format!("{n} ticked."),
+        }
     }
 
     fn remove_buttons(&self, chat: &str, message_id: i64) {
@@ -2108,6 +2167,62 @@ pub mod tests {
         // Both were handed on: the reply was answered, the other sent.
         let delivered = r.delivered.lock().unwrap();
         assert!(delivered.contains(&2) && delivered.contains(&3));
+    }
+
+    /// A multi-select card: each tap ticks or unticks its option by editing the message's own keyboard (codes untouched, card
+    /// still open), "Send (N)" counts what is ticked, and the press that sends carries exactly that set.
+    #[tokio::test]
+    async fn a_multi_select_card_ticks_by_editing_its_keyboard_and_sends_the_ticked_set() {
+        let _g = PORTS_LOCK.lock().await;
+        let actions = Arc::new(OneCard(Mutex::default()));
+        struct Shared(Arc<OneCard>);
+        impl super::super::card_replies::Actions for Shared {
+            fn find(&self, c: &str, m: i64) -> BoxFut<Option<Value>> { self.0.find(c, m) }
+            fn get(&self, id: &str) -> BoxFut<Option<Value>> { self.0.get(id) }
+            fn ok(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.ok(id, b, a) }
+            fn choose(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.choose(id, b, a) }
+            fn reply(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.reply(id, b, a) }
+        }
+        let r = rig_full(Arc::new(super::super::voice::NoVoice), Arc::new(CardReplies::new(Box::new(Shared(actions.clone())))));
+        let press_of = |op: &str, option: Option<&str>| CardPress { card_id: "c1".into(), op: op.into(), option_id: option.map(str::to_owned), rev: Some(1), ..CardPress::default() };
+        let mint = |p: CardPress| r.inbound.mint("5", "mcard:c1:5", Action::Card(p));
+        let (a, b, send) = (mint(press_of("toggle", Some("a"))), mint(press_of("toggle", Some("b"))), mint(press_of("send_choices", None)));
+        let keyboard = json!({"inline_keyboard": [
+            [{"text": "☐ 1. First", "callback_data": a}], [{"text": "☐ 2. Second", "callback_data": b}], [{"text": "Send (0)", "callback_data": send}]]});
+        let tap = |update_id: i64, code: &str, markup: &Value| json!({"update_id": update_id, "callback_query": {"id": "q", "data": code, "from": {"id": 5},
+            "message": {"message_id": 77, "chat": {"id": 5, "type": "private"}, "reply_markup": markup}}});
+        let texts = |edit: &Value| -> Vec<String> {
+            edit["reply_markup"]["inline_keyboard"].as_array().unwrap().iter().map(|row| row[0]["text"].as_str().unwrap().to_owned()).collect()
+        };
+
+        r.inbound.dispatch(tap(1, &a, &keyboard));
+        r.settle().await;
+        let edits = r.fake.sent("editMessageReplyMarkup");
+        assert_eq!(texts(&edits[0]), ["☑ 1. First", "☐ 2. Second", "Send (1)"]);
+        // The edit keeps every code: the next tap is drawn from the keyboard as it now stands.
+        let now = edits[0]["reply_markup"].clone();
+        assert_eq!(now["inline_keyboard"][1][0]["callback_data"], keyboard["inline_keyboard"][1][0]["callback_data"]);
+        r.inbound.dispatch(tap(2, &b, &now));
+        r.settle().await;
+        let edits = r.fake.sent("editMessageReplyMarkup");
+        assert_eq!(texts(&edits[1]), ["☑ 1. First", "☑ 2. Second", "Send (2)"]);
+        let now = edits[1]["reply_markup"].clone();
+        r.inbound.dispatch(tap(3, &a, &now));
+        r.settle().await;
+        let edits = r.fake.sent("editMessageReplyMarkup");
+        assert_eq!(texts(&edits[2]), ["☐ 1. First", "☑ 2. Second", "Send (1)"]);
+        r.inbound.dispatch(tap(4, &a, &edits[2]["reply_markup"].clone()));
+        r.settle().await;
+        let toasts: Vec<String> = r.fake.sent("answerCallbackQuery").iter().map(|b| b["text"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(toasts, ["1 ticked.", "2 ticked.", "1 ticked.", "2 ticked."]);
+        assert!(actions.0.lock().unwrap().is_empty(), "ticking decides nothing");
+
+        // Send: the ticked set, in the order it was ticked, goes to the card.
+        let now = r.fake.sent("editMessageReplyMarkup")[3]["reply_markup"].clone();
+        r.inbound.dispatch(tap(5, &send, &now));
+        r.settle().await;
+        assert_eq!(actions.0.lock().unwrap().as_slice(), [r#"ok c1 {"optionIds":["b","a"],"rev":1}"#.to_owned()]);
+        assert_eq!(r.fake.sent("answerCallbackQuery").pop().unwrap()["text"], "Sent to the ppm manager.");
     }
 
     /// A message typed under a card and its reminder without replying reaches the Assistant with both named (13/12:

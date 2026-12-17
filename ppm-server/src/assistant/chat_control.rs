@@ -366,6 +366,7 @@ mod card_withdrawal_tests {
                 draft_to: None,
                 ok: false,
                 choice: None,
+                choices: Vec::new(),
             },
             card_context: None,
             task_refs: Vec::new(),

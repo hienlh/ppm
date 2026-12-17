@@ -601,6 +601,7 @@ impl TelegramTaskMessages {
                 draft_to: None,
                 ok: false,
                 choice: None,
+                choices: Vec::new(),
             },
             card_context: None,
             task_refs: if chat.kind == TaskChatKind::Manager { vec![task_ref] } else { Vec::new() },
