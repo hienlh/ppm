@@ -1,7 +1,7 @@
 /**
  * Which files on a report card offer a view button, and what it says (Read, Play, View, Open). The
  * view itself is an ordinary editor tab (`open-card-file.ts`), so the editor's own viewers draw
- * every kind: pictures, videos and PDFs by the kind PPM sniffed from their bytes, workbooks and
+ * every kind: pictures, videos, audio and PDFs by the kind PPM sniffed from their bytes, workbooks and
  * .docx files read by the server, Markdown, CSV, HTML (its preview sandboxed) and other text in
  * the editor. A file too large for the editor to load is Download only.
  *
@@ -10,7 +10,7 @@
 import type { CardFile } from "../../shared/card-files";
 
 /** What the viewer draws: the media kinds as they are, text as Markdown or as code, or nothing. */
-export type CardFileViewMode = "image" | "video" | "pdf" | "markdown" | "code" | "sheet" | "document" | "none";
+export type CardFileViewMode = "image" | "video" | "audio" | "pdf" | "markdown" | "code" | "sheet" | "document" | "none";
 
 export interface CardFileView {
   mode: CardFileViewMode;

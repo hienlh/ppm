@@ -8,8 +8,8 @@
  * is `other`, downloaded and never shown inline.
  */
 
-/** How a card shows a file: a picture, a video, a PDF, or a download. */
-export type CardFileKind = "image" | "video" | "pdf" | "other";
+/** How a card shows a file: a picture, a video, a player for audio, a PDF, or a download. */
+export type CardFileKind = "image" | "video" | "audio" | "pdf" | "other";
 
 /** One file on a card: PPM's copy, by id, and what it was. */
 export interface CardFile {
@@ -61,12 +61,28 @@ export function cardFileIdFromLocation(pathname: string): string | null {
 /** The types a card previews; everything else is served as `application/octet-stream`. */
 export const PREVIEW_MIME_TYPES = [
   "image/png", "image/jpeg", "image/gif", "image/webp", "video/mp4", "video/webm", "video/quicktime", "application/pdf",
+  "audio/wav", "audio/mpeg", "audio/ogg", "audio/mp4", "audio/flac",
 ] as const;
 
 const startsWith = (b: Uint8Array, sig: readonly number[], at = 0): boolean =>
   b.length >= at + sig.length && sig.every((v, i) => b[at + i] === v);
 const ascii = (b: Uint8Array, at: number, len: number): string =>
   b.length < at + len ? "" : String.fromCharCode(...b.subarray(at, at + len));
+
+/** Audio a card plays (WAV, MP3, FLAC, Ogg Opus/Vorbis/FLAC, M4A), as its MIME type; null otherwise. */
+function sniffAudio(head: Uint8Array): string | null {
+  if (ascii(head, 0, 4) === "RIFF" && ascii(head, 8, 4) === "WAVE") return "audio/wav";
+  if (ascii(head, 0, 3) === "ID3") return "audio/mpeg";
+  // An MPEG audio frame: 11 sync bits, then layer III (MP3). A bare AAC (ADTS) stream is left out.
+  if (head.length >= 2 && head[0] === 0xff && (head[1]! & 0xe0) === 0xe0 && (head[1]! & 0x06) === 0x02) return "audio/mpeg";
+  if (ascii(head, 0, 4) === "fLaC") return "audio/flac";
+  if (ascii(head, 0, 4) === "OggS" && head.length >= 27) {
+    const at = 27 + head[26]!;
+    if (ascii(head, at, 8) === "OpusHead" || ascii(head, at, 7) === "\x01vorbis" || ascii(head, at, 5) === "\x7fFLAC") return "audio/ogg";
+  }
+  if (ascii(head, 4, 4) === "ftyp" && (ascii(head, 8, 4) === "M4A " || ascii(head, 8, 4) === "M4B ")) return "audio/mp4";
+  return null;
+}
 
 /**
  * What the first bytes of a file say it is (at least 16 bytes for a sure answer). SVG and HTML are
@@ -78,14 +94,14 @@ export function sniffCardFile(head: Uint8Array): { kind: CardFileKind; mime: str
   if (ascii(head, 0, 6) === "GIF87a" || ascii(head, 0, 6) === "GIF89a") return { kind: "image", mime: "image/gif" };
   if (ascii(head, 0, 4) === "RIFF" && ascii(head, 8, 4) === "WEBP") return { kind: "image", mime: "image/webp" };
   if (ascii(head, 0, 5) === "%PDF-") return { kind: "pdf", mime: "application/pdf" };
+  const audio = sniffAudio(head);
+  if (audio) return { kind: "audio", mime: audio };
   if (startsWith(head, [0x1a, 0x45, 0xdf, 0xa3])) return { kind: "video", mime: "video/webm" };
   if (ascii(head, 4, 4) === "ftyp") {
     const brand = ascii(head, 8, 4);
     if (brand === "qt  ") return { kind: "video", mime: "video/quicktime" };
     // HEIF/AVIF stills share the box layout; they are pictures no browser previews everywhere.
     if (/^(?:heic|heix|hevc|mif1|msf1|avif|avis)$/.test(brand)) return { kind: "other", mime: "application/octet-stream" };
-    // M4A is audio in the same container.
-    if (brand === "M4A " || brand === "M4B ") return { kind: "other", mime: "application/octet-stream" };
     return { kind: "video", mime: "video/mp4" };
   }
   return { kind: "other", mime: "application/octet-stream" };
@@ -102,8 +118,8 @@ export type TelegramFilePlan =
  * reaches the phone byte for byte, while `sendPhoto` re-encodes a picture as a smaller JPEG and a
  * video sent with `sendVideo` plays in Telegram's player, which may show a lower-quality copy. The
  * user asked for the original quality, so a file is a file. (Audio is the exception, decided from
- * its bytes when it is sent: it goes as audio so it plays with one tap,
- * `assistant-telegram-card-files.ts`.) Over the 50 MB
+ * its bytes when it is sent: it goes as audio, a lone Ogg/Opus clip as a voice note, so it plays
+ * with one tap, `assistant/telegram/media.rs`.) Over the 50 MB
  * upload limit a video is compressed first when ffmpeg is on the host (keeping its resolution);
  * anything else, or a video with no ffmpeg, is too large.
  */

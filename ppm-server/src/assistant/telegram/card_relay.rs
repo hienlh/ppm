@@ -454,7 +454,9 @@ fn media_batch_task(chat: &str, batch: Batch, label: String, reply_slot: Arc<Mut
                                 match tokio::fs::read(&item.path).await {
                                     Ok(bytes) if !bytes.is_empty() => {
                                         let as_ = if as_documents { MediaAs::Document } else { item.as_ };
-                                        had_audio |= as_ == MediaAs::Audio;
+                                        // `sendMediaGroup` has no voice notes: in a group an Ogg/Opus clip is a document.
+                                        let as_ = if as_ == MediaAs::Voice && items.len() > 1 { MediaAs::Document } else { as_ };
+                                        had_audio |= matches!(as_, MediaAs::Audio | MediaAs::Voice);
                                         uploads.push(GroupItem { as_, filename: item.filename.clone(), mime: item.mime.clone(), bytes, caption: Some(item.caption.clone()) });
                                     }
                                     _ => log_info!("telegram", "{label}: a file of a card could not be read any more; left out"),
@@ -464,10 +466,10 @@ fn media_batch_task(chat: &str, batch: Batch, label: String, reply_slot: Arc<Mut
                                 0 => return Outcome::Done,
                                 1 => {
                                     let u = uploads.pop().unwrap();
-                                    if u.as_ == MediaAs::Audio {
-                                        client.send_audio(&chat, u.bytes, &u.filename, &u.mime, u.caption.as_deref(), &opts).await
-                                    } else {
-                                        client.send_document(&chat, u.bytes, &u.filename, &u.mime, u.caption.as_deref(), &opts).await
+                                    match u.as_ {
+                                        MediaAs::Audio => client.send_audio(&chat, u.bytes, &u.filename, &u.mime, u.caption.as_deref(), &opts).await,
+                                        MediaAs::Voice => client.send_voice(&chat, u.bytes, &u.filename, None, u.caption.as_deref(), &opts).await,
+                                        _ => client.send_document(&chat, u.bytes, &u.filename, &u.mime, u.caption.as_deref(), &opts).await,
                                     }
                                 }
                                 _ => client.send_media_group(&chat, uploads, &opts).await,
@@ -509,7 +511,7 @@ fn media_batch_task(chat: &str, batch: Batch, label: String, reply_slot: Arc<Mut
 
 /// A card's file tasks, in the order they are queued (TS `cardFileSends`): one per group of the files
 /// that can go (`media::group_media`: audio together, everything else as documents, which reach the
-/// phone byte for byte), then one message naming those too large. A copy already pruned is left out.
+/// phone byte for byte; a lone Ogg/Opus clip as a voice note), then one message naming those too large. A copy already pruned is left out.
 /// Told the messages a batch of a card's files became, as each is sent.
 type MediaSent = Arc<dyn Fn(&[i64]) + Send + Sync>;
 
@@ -541,9 +543,9 @@ fn card_file_tasks(
         }
         let audio = telegram_audio(&file_head(&path));
         items.push(BatchItem {
-            as_: if audio.is_some() { MediaAs::Audio } else { MediaAs::Document },
+            as_: audio.map_or(MediaAs::Document, |(as_, _)| as_),
             filename: file["name"].as_str().unwrap_or("file").to_owned(),
-            mime: audio.map(str::to_owned).unwrap_or_else(|| file["mime"].as_str().unwrap_or("application/octet-stream").to_owned()),
+            mime: audio.map(|(_, mime)| mime.to_owned()).unwrap_or_else(|| file["mime"].as_str().unwrap_or("application/octet-stream").to_owned()),
             caption: card_file_caption(file, index, total),
             size,
             path,
@@ -1955,6 +1957,39 @@ mod tests {
         assert_eq!(audio.len(), 1);
         assert_eq!((audio[0]["filename"].as_str(), audio[0]["mime"].as_str()), (Some("memo.mp3"), Some("audio/mpeg")));
         assert_eq!(audio[0]["caption"], "📎 memo.mp3 · 8 B");
+    }
+
+    /// ppm/187: a lone WAV goes with `sendAudio` and a lone Ogg/Opus clip as a voice note (`sendVoice`), so
+    /// either plays with one tap; neither as a document.
+    #[tokio::test]
+    async fn a_single_wav_goes_as_audio_and_a_single_opus_clip_as_a_voice_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join("card-files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let mut opus = b"OggS\0\x02".to_vec();
+        opus.resize(26, 0);
+        opus.extend([1, 19]);
+        opus.extend(b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0");
+        let wav = b"RIFF\x24\0\0\0WAVEfmt ".to_vec();
+        let mut r = rig(vec!["5"], Detail::Full);
+        r.relay.home = Some(dir.path().to_path_buf());
+        for (n, (name, bytes)) in [("take.wav", &wav), ("note.ogg", &opus)].into_iter().enumerate() {
+            let id = format!("{:02}", n + 30).repeat(16);
+            std::fs::write(files_dir.join(format!("{id}.bin")), bytes).unwrap();
+            let mut card = decision(&format!("c2{n}"));
+            card["payload"] = json!({"files": [{"id": id, "name": name, "mime": "application/octet-stream", "kind": "audio", "size": bytes.len(), "sha256": "0".repeat(64)}]});
+            r.relay.send(&[card], None);
+        }
+        r.relay.queue.when_idle().await;
+        let audio = r.fake.sent("sendAudio");
+        assert_eq!(audio.len(), 1);
+        assert_eq!((audio[0]["filename"].as_str(), audio[0]["mime"].as_str()), (Some("take.wav"), Some("audio/wav")));
+        let voice = r.fake.sent("sendVoice");
+        assert_eq!(voice.len(), 1);
+        assert_eq!((voice[0]["filename"].as_str(), voice[0]["mime"].as_str()), (Some("note.ogg"), Some("audio/ogg")));
+        assert_eq!(voice[0]["caption"], "📎 note.ogg · 47 B");
+        assert!(voice[0]["reply_parameters"]["message_id"].as_i64().is_some(), "the clip answers the card's message");
+        assert!(r.fake.sent("sendDocument").is_empty());
     }
 
     /// TS 1aad36382: a card of TTS clips (Ogg/Opus) goes as one document group from the start, never

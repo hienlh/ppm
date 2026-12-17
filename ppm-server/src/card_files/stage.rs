@@ -125,6 +125,45 @@ pub struct StagedFiles {
     pub copied: Vec<String>,
 }
 
+/// Where an Ogg stream's first packet starts: after the 27-byte page header and its segment table.
+fn ogg_first_packet(head: &[u8]) -> &[u8] {
+    if !head.starts_with(b"OggS") || head.len() < 27 {
+        return &[];
+    }
+    head.get(27 + usize::from(head[26])..).unwrap_or(&[])
+}
+
+/// An Ogg file whose first stream is Opus: what Telegram's `sendVoice` takes as a voice note.
+pub fn is_ogg_opus(head: &[u8]) -> bool {
+    ogg_first_packet(head).starts_with(b"OpusHead")
+}
+
+/// The audio a card plays in an `<audio>` player, read from the first bytes: WAV, MP3, FLAC, Ogg
+/// (Opus, Vorbis or FLAC inside) and M4A/M4B, as the MIME type it is served as. None for anything else.
+pub fn sniff_audio(head: &[u8]) -> Option<&'static str> {
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if head.starts_with(b"ID3") {
+        return Some("audio/mpeg");
+    }
+    // An MPEG audio frame: 11 sync bits, then layer III (MP3). A bare AAC (ADTS) stream is left out.
+    if head.len() >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0 && (head[1] & 0x06) == 0x02 {
+        return Some("audio/mpeg");
+    }
+    if head.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    let packet = ogg_first_packet(head);
+    if packet.starts_with(b"OpusHead") || packet.starts_with(b"\x01vorbis") || packet.starts_with(b"\x7fFLAC") {
+        return Some("audio/ogg");
+    }
+    if head.len() >= 12 && &head[4..8] == b"ftyp" && matches!(&head[8..12], b"M4A " | b"M4B ") {
+        return Some("audio/mp4");
+    }
+    None
+}
+
 /// Sniffs `(kind, mime)` from the first bytes of a file. HTML and SVG are deliberately `other`.
 pub fn sniff_card_file(head: &[u8]) -> (&'static str, &'static str) {
     if head.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
@@ -142,6 +181,9 @@ pub fn sniff_card_file(head: &[u8]) -> (&'static str, &'static str) {
     if head.starts_with(b"%PDF-") {
         return ("pdf", "application/pdf");
     }
+    if let Some(mime) = sniff_audio(head) {
+        return ("audio", mime);
+    }
     if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
         return ("video", "video/webm");
     }
@@ -152,7 +194,7 @@ pub fn sniff_card_file(head: &[u8]) -> (&'static str, &'static str) {
         }
         if matches!(
             brand,
-            b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" | b"avif" | b"avis" | b"M4A " | b"M4B "
+            b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" | b"avif" | b"avis"
         ) {
             return ("other", "application/octet-stream");
         }
@@ -623,10 +665,7 @@ mod tests {
             sniff_card_file(b"\x00\x00\x00\x18ftypheic"),
             ("other", "application/octet-stream")
         );
-        assert_eq!(
-            sniff_card_file(b"\x00\x00\x00\x18ftypM4A "),
-            ("other", "application/octet-stream")
-        );
+        assert_eq!(sniff_card_file(b"\x00\x00\x00\x18ftypM4A "), ("audio", "audio/mp4"));
         assert_eq!(
             sniff_card_file(b"<html><script>alert(1)</script></html>"),
             ("other", "application/octet-stream")
@@ -635,6 +674,32 @@ mod tests {
             sniff_card_file(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
             ("other", "application/octet-stream")
         );
+    }
+
+    /// An Ogg page with one segment, its first packet starting with `packet`.
+    fn ogg_head(packet: &[u8]) -> Vec<u8> {
+        let mut b = b"OggS\0\x02".to_vec();
+        b.resize(26, 0);
+        b.extend([1, 19]);
+        b.extend(packet);
+        b
+    }
+
+    #[test]
+    fn sniffs_wav_mp3_ogg_m4a_and_flac_as_audio() {
+        assert_eq!(sniff_card_file(b"RIFF\x24\0\0\0WAVEfmt "), ("audio", "audio/wav"));
+        assert_eq!(sniff_card_file(b"ID3\x04\0\0\0\0\0\0"), ("audio", "audio/mpeg"));
+        assert_eq!(sniff_card_file(&[0xff, 0xfb, 0x90, 0x64]), ("audio", "audio/mpeg"));
+        assert_eq!(sniff_card_file(&ogg_head(b"OpusHead\x01\x01")), ("audio", "audio/ogg"));
+        assert_eq!(sniff_card_file(&ogg_head(b"\x01vorbis\0\0")), ("audio", "audio/ogg"));
+        assert_eq!(sniff_card_file(b"\x00\x00\x00\x20ftypM4B \0\0\0\0"), ("audio", "audio/mp4"));
+        assert_eq!(sniff_card_file(b"fLaC\0\0\0\x22"), ("audio", "audio/flac"));
+        assert!(is_ogg_opus(&ogg_head(b"OpusHead\x01\x01")));
+        assert!(!is_ogg_opus(&ogg_head(b"\x01vorbis\0\0")));
+        // Ogg that is not one of those (Theora video), a RIFF that is not WAVE, a bare AAC stream: not played.
+        assert_eq!(sniff_card_file(&ogg_head(b"\x80theora\0")), ("other", "application/octet-stream"));
+        assert_eq!(sniff_card_file(b"RIFF\0\0\0\0AVI LIST"), ("other", "application/octet-stream"));
+        assert_eq!(sniff_card_file(&[0xff, 0xf1, 0x50, 0x80]), ("other", "application/octet-stream"));
     }
 
     #[test]
