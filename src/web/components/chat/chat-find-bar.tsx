@@ -223,6 +223,7 @@ export function ChatFindBar({ root, openSignal, hasOlder, onLoadOlder, loading, 
 
   /** +1 = older (Enter), -1 = newer (Shift+Enter). */
   const step = (d: 1 | -1) => {
+    if (!queryRef.current.trim()) return; // an empty box finds nothing, however much history there is
     const n = rangesRef.current.length;
     const at = indexRef.current;
     cancelRun(); // a run still going would move the view later, away from where this step puts it
@@ -275,7 +276,7 @@ export function ChatFindBar({ root, openSignal, hasOlder, onLoadOlder, loading, 
           {query.trim() ? findCountLabel(index, ranges.length, ranges.length >= MAX_FIND_MATCHES || !!hasOlder) : ""}
         </span>
         {/* Older messages are above, as in Messenger and Telegram: ↑ is older (Enter), ↓ is newer (Shift+Enter). */}
-        <button type="button" className={iconButton} onClick={() => step(1)} disabled={ranges.length === 0 && !(hasOlder && onLoadOlder)} aria-label="Older match" title="Older match (Enter)">
+        <button type="button" className={iconButton} onClick={() => step(1)} disabled={!query.trim() || (ranges.length === 0 && !(hasOlder && onLoadOlder))} aria-label="Older match" title="Older match (Enter)">
           <ChevronUp className="size-3.5" />
         </button>
         <button type="button" className={iconButton} onClick={() => step(-1)} disabled={ranges.length === 0} aria-label="Newer match" title="Newer match (Shift+Enter)">
@@ -291,7 +292,7 @@ export function ChatFindBar({ root, openSignal, hasOlder, onLoadOlder, loading, 
           <button type="button" className="text-primary hover:underline" onClick={() => step(1)}>Keep searching older</button>
         </p>
       )}
-      {hasOlder && onLoadOlder && (
+      {hasOlder && onLoadOlder && older !== "capped" && (
         <p className="text-[11px] text-text-subtle">
           <button type="button" className="text-primary hover:underline" onClick={() => { void onLoadOlder(); }}>Load earlier messages</button>
         </p>

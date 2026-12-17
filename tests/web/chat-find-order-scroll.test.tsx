@@ -399,6 +399,32 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
       expect(loads).toBe(20);
     }, 30000);
 
+    it("does not open older history for an empty box, by Enter or by the up arrow", async () => {
+      let loads = 0;
+      root = transcript(["m1", "m2"]);
+      view = await mount(element({ hasOlder: true, onLoadOlder: () => { loads += 1; } }));
+      const input = document.querySelector<HTMLInputElement>("[data-chat-find-bar] input")!;
+      await wait(200);
+      await key(input);
+      const up = document.querySelector<HTMLButtonElement>("[aria-label='Older match']")!;
+      expect(up.disabled).toBe(true);
+      await act(async () => { up.click(); });
+      await wait(400);
+      expect(loads).toBe(0);
+      expect(bar()).not.toContain("Searching older");
+    });
+
+    it("shows one link at a time: Keep searching older replaces Load earlier messages", async () => {
+      let loads = 0;
+      const input = await open(["m1"], { hasOlder: true, onLoadOlder: () => { loads += 1; } });
+      await key(input);
+      await until(() => loads >= 10, 8000);
+      await wait(300);
+      const names = () => [...document.querySelectorAll("[data-chat-find-bar] button")].map((b) => b.textContent);
+      expect(names()).toContain("Keep searching older");
+      expect(names()).not.toContain("Load earlier messages");
+    }, 30000);
+
     it("no longer claims to search only what is loaded", async () => {
       await open(["m1"], { hasOlder: true, onLoadOlder: () => {} });
       expect(bar()).not.toContain("Searches the messages loaded here");
