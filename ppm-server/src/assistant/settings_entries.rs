@@ -41,10 +41,10 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out. The rest — instructions,
 /// providers, MCP servers — must always be sent.
-const KEPT_WHEN_UNNAMED: [&str; 20] = [
+const KEPT_WHEN_UNNAMED: [&str; 21] = [
     "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
     "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai",
-    "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent",
+    "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget",
 ];
 
 fn row(db: &Connection, key: &str) -> Value {
@@ -384,6 +384,12 @@ fn assistant_rows() -> Vec<Entry> {
             Spec::Int { min: super::report_duplicates::TITLE_PERCENT_MIN, max: super::report_duplicates::TITLE_PERCENT_MAX, unit: Some("%") },
             |s| s["duplicate_title_percent"].clone(), |s, v| s["duplicate_title_percent"] = v.clone(),
         ),
+        assistant_row(
+            "unattended_budget", "Limit what I send to managers on my own (6 an hour, 20 a day)", direct, BOOL(),
+            |s| s["unattended_budget"].clone(), |s, v| s["unattended_budget"] = v.clone(),
+        )
+        .when(|_, after| after == &json!(false), "when it lifts the limit")
+        .reason("It stops a runaway Assistant from flooding manager chats, and pauses it until you write"),
         assistant_row("instructions", "Instructions", card, text(INSTRUCTIONS_MAX_CHARS), |s| s["instructions"].clone(), |s, v| s["instructions"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.name", "Persona → Name", card, Spec::Text { max_length: 32, multiline: false }, |s| s["persona"]["name"].clone(), |s, v| s["persona"]["name"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.soul", "Persona → Personality", card, text(2000), |s| s["persona"]["soul"].clone(), |s, v| s["persona"]["soul"] = v.clone()).reason(TRUSTED_TEXT),
@@ -937,6 +943,23 @@ mod tests {
         assert_eq!((entry(&db, "assistant.duplicate_card_guard").read)(&db), json!(false));
         let body = (entry(&db, "assistant.duplicate_title_percent").write)(&db, &json!(30)).body;
         assert_eq!(body["duplicate_title_percent"], 30);
+    }
+
+    /// The unattended-send budget is on for everyone until someone switches it off; switching it off asks.
+    #[test]
+    fn the_unattended_budget_is_on_by_default_and_lifting_it_asks() {
+        let db = scratch();
+        let budget = entry(&db, "assistant.unattended_budget");
+        assert_eq!(budget.tier, Tier::Direct);
+        assert_eq!((budget.read)(&db), json!(true), "on unless switched off");
+        assert_eq!(change_tier(&budget, &json!(true), &json!(false)), Tier::Card, "lifting the limit asks");
+        assert_eq!(change_tier(&budget, &json!(false), &json!(true)), Tier::Direct, "turning it back on does not");
+        store(&db, "assistant", json!({"instructions":"hi","unattended_budget":false}));
+        assert_eq!((entry(&db, "assistant.unattended_budget").read)(&db), json!(false));
+        assert_eq!(crate::collab::assistant_guards::budget_enforced(&json!({"unattended_budget": false})), false);
+        let body = (entry(&db, "assistant.unattended_budget").write)(&db, &json!(true)).body;
+        assert_eq!(body["unattended_budget"], true);
+        assert_eq!(body["instructions"], "hi", "the rest of the row travels with the change");
     }
 
     #[test]

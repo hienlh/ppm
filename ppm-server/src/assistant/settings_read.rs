@@ -567,6 +567,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let report_expiry_days = read_report_expiry(raw.get("report_expiry_days"), &mut errors);
     let duplicate_card_guard = read_switch(raw, "duplicate_card_guard", true, &mut errors);
     let duplicate_title_percent = read_title_percent(raw.get("duplicate_title_percent"), &mut errors);
+    let unattended_budget = read_switch(raw, "unattended_budget", crate::collab::assistant_guards::UNATTENDED_BUDGET_DEFAULT_ON, &mut errors);
 
     let timezone = read_time_zone(raw.get("timezone"), &mut errors);
     let permission_mode = match raw.get("permission_mode") {
@@ -600,6 +601,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
         "act_on_own": act_on_own, "db_write_connections": db_write, "report_file_dirs": report_dirs,
         "card_button_ai": card_button_ai, "report_expiry_days": report_expiry_days,
         "duplicate_card_guard": duplicate_card_guard, "duplicate_title_percent": duplicate_title_percent,
+        "unattended_budget": unattended_budget,
     });
     if let Some(v) = raw.get("main_session") {
         value["main_session"] = read_main_session(v);

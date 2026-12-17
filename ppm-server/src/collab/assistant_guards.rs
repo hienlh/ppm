@@ -6,9 +6,8 @@
 //!   card; unattended is refused outright, naming what was suspected, where, and a masked excerpt.
 //! - Unattended quiet hours, rolling hourly (6) / daily (20) budgets, per-pair limit, and a
 //!   persisted pause (`assistant_budget_state` settings row) lifted only when the user writes.
-//!   The budgets are switched off (`UNATTENDED_BUDGET_ENFORCED`): nothing below the quiet-hours check counts,
-//!   refuses or pauses a send, and a pause left in the row by an earlier build is ignored. The code stays so the
-//!   switch can be turned back on.
+//!   The budgets apply unless the Assistant setting `unattended_budget` is switched off (`budget_enforced`): off,
+//!   nothing below the quiet-hours check counts, refuses or pauses a send, and a pause left in the row is ignored.
 //!   A send in a turn that carries news from the very manager it writes to (restart news resuming that
 //!   project's cut-off chats, or that manager's own report or late reply) answers that manager, so it is
 //!   neither counted nor refused nor paused by the budgets (`budget_exempt`). Quiet hours are a separate check that
@@ -40,11 +39,17 @@ use std::{
 pub(crate) const BUDGET_STATE_ROW: &str = "assistant_budget_state";
 pub(crate) const UNATTENDED_SENDS_PER_HOUR: usize = 6;
 pub(crate) const UNATTENDED_SENDS_PER_DAY: usize = 20;
-/// The one switch for the whole unattended-send budget (hour, day and per-pair counts, and the pause they cause).
-/// `false` lets every send past it (`reserve_unattended`), whether or not the Assistant was paused before, and no
-/// budget card is filed any more; quiet hours, the duplicate check and the secret check are separate guards. Turned
-/// off on the user's choice (17/12/2026): the Assistant must be able to report to its managers.
-pub(crate) const UNATTENDED_BUDGET_ENFORCED: bool = false;
+/// Whether the unattended-send budget (hour, day and per-pair counts, and the pause they cause) applies when the
+/// Assistant setting `unattended_budget` says nothing: it does. Switching the setting off lets every send past the
+/// budget (`reserve_unattended`), whether or not the Assistant was paused before, and no budget card is filed any
+/// more; quiet hours, the duplicate check and the secret check are separate guards.
+pub(crate) const UNATTENDED_BUDGET_DEFAULT_ON: bool = true;
+
+/// The Assistant settings' `unattended_budget` switch, [`UNATTENDED_BUDGET_DEFAULT_ON`] when it is absent or not a
+/// boolean.
+pub(crate) fn budget_enforced(assistant_settings: &Value) -> bool {
+    assistant_settings["unattended_budget"].as_bool().unwrap_or(UNATTENDED_BUDGET_DEFAULT_ON)
+}
 pub(crate) const DUPLICATE_WINDOW_MS: i64 = 60 * 60_000;
 const HOUR_MS: i64 = 60 * 60_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -200,7 +205,7 @@ impl State {
 }
 
 /// What one unattended send is checked against: quiet hours, whether it answers the manager's own news (exempt), and
-/// whether the budget is enforced at all (`UNATTENDED_BUDGET_ENFORCED`; a field so tests can run both settings).
+/// whether the budget is enforced at all (the `unattended_budget` setting; a field so tests can run both settings).
 #[derive(Clone, Copy)]
 struct Gate {
     quiet: bool,
@@ -387,6 +392,14 @@ pub(crate) fn quiet_now(s: &Server, assistant: &str, manager_project: &str, now_
     in_quiet(now_ms, &quiet, settings["timezone"].as_str())
 }
 
+/// The budget switch as stored now. A database that cannot be opened counts as on: a limit is not lifted by a failure.
+fn budget_setting_on(s: &Server) -> bool {
+    let Ok(db) = crate::storage::open_known(&s.home, Some(s.db_id)) else {
+        return UNATTENDED_BUDGET_DEFAULT_ON;
+    };
+    budget_enforced(&notifications::read(&db, "assistant").unwrap_or(Value::Null))
+}
+
 impl AssistantSendGuards {
     #[cfg(test)]
     pub(crate) fn with_clock(clock: Clock) -> Self {
@@ -539,7 +552,7 @@ impl AssistantSendGuards {
             Gate {
                 quiet,
                 exempt: budget_exempt(s, assistant, manager_project, manager),
-                enforced: UNATTENDED_BUDGET_ENFORCED,
+                enforced: budget_setting_on(s),
             },
             || read_budget_row(s),
             persist_for(s),
@@ -675,6 +688,32 @@ mod tests {
         let cell: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let c = cell.clone();
         (cell, Arc::new(move |s: &str| *c.lock().unwrap() = Some(s.to_owned())))
+    }
+
+    /// The budget is on for an install that never said anything and for a value that is not a switch; the stored
+    /// Assistant setting is what turns it off, and what the sends are gated on.
+    #[test]
+    fn the_budget_is_on_unless_the_assistant_setting_switches_it_off() {
+        assert!(UNATTENDED_BUDGET_DEFAULT_ON);
+        for unset in [Value::Null, json!({}), json!({"unattended_budget": null}), json!({"unattended_budget": "off"}), json!({"unattended_budget": 0})] {
+            assert!(budget_enforced(&unset), "{unset}");
+        }
+        assert!(budget_enforced(&json!({"unattended_budget": true})));
+        assert!(!budget_enforced(&json!({"unattended_budget": false})));
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        assert!(budget_setting_on(&server), "a database with no Assistant row: on");
+        let put = |value: Value| {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('assistant',?1)", [value.to_string()]).unwrap();
+        };
+        put(json!({"instructions": "x"}));
+        assert!(budget_setting_on(&server), "a row that does not name it: on");
+        put(json!({"unattended_budget": false}));
+        assert!(!budget_setting_on(&server), "the user's own choice, stored: off");
+        put(json!({"unattended_budget": true}));
+        assert!(budget_setting_on(&server));
     }
 
     #[test]
