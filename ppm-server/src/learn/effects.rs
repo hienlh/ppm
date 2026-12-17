@@ -534,20 +534,75 @@ pub(crate) async fn run_now(s: &Server) -> Result<(usize, usize), api::Failure> 
     Ok((measured, cards))
 }
 
-/// Runs the job once a day: the first run 5 minutes after start when the last one is a day old, then every 24 hours.
+const HOUR_MS: i64 = 60 * 60 * 1000;
+
+/// What the job's schedule is read from (ppm/196): the newest effect row, when the job last ran (kept in
+/// `learn_state.effectsRanAt` after every attempt, since a run that measures nothing leaves no row), whether that
+/// attempt failed, and when PPM first kept a ledger (the start of the clock on a new database).
+#[derive(Debug, PartialEq)]
+pub(crate) struct EffectsAnchor {
+    pub last_row: Option<i64>,
+    pub ran_at: Option<i64>,
+    pub failed: bool,
+    pub tracked_since: i64,
+}
+
+/// Reads the schedule's anchor (ppm/196).
+pub(crate) fn effects_anchor(db: &Connection, now: i64) -> rusqlite::Result<EffectsAnchor> {
+    let last_row = db.query_row("SELECT max(computed_at) FROM learn_effects", [], |r| r.get::<_, Option<i64>>(0))?;
+    let tracked_since = super::ledger::tracked_since(db, now)?;
+    let state = crate::basic::settings_store::get(db, "learn_state")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    Ok(EffectsAnchor { last_row, ran_at: state["effectsRanAt"].as_i64(), failed: state["effectsFailed"] == true, tracked_since })
+}
+
+/// Stamps an attempt of the job, whether it worked or not. Read, change and write in one go, so the other keys of
+/// `learn_state` (`trackedSince`, `build`) stay.
+pub(crate) fn stamp_effects_run(db: &Connection, now: i64, failed: bool) -> rusqlite::Result<()> {
+    let mut state = crate::basic::settings_store::get(db, "learn_state")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    state["effectsRanAt"] = json!(now);
+    state["effectsFailed"] = json!(failed);
+    crate::basic::settings_store::put(db, "learn_state", &state)
+}
+
+/// Never sooner than this, so a start-up or a stamp that did not stick cannot make the job loop.
+const MIN_DELAY_MS: i64 = 5 * 60 * 1000;
+
+/// How long until the job runs again: a day after its last attempt (an hour after a failed one), counted from the
+/// newest of its last effect row and its stamp, or from when PPM began keeping a ledger when it never ran. A run that
+/// measures nothing leaves no row, so without the stamp this was "5 minutes" for ever.
+pub(crate) fn next_effects_delay_ms(last_row: Option<i64>, ran_at: Option<i64>, failed: bool, tracked_since: i64, now: i64) -> i64 {
+    let anchor = last_row.into_iter().chain(ran_at).max().unwrap_or(tracked_since);
+    (anchor + if failed { HOUR_MS } else { DAY_MS } - now).max(MIN_DELAY_MS)
+}
+
+/// Runs the job once a day (an hour after a failed attempt), the first run a day after PPM began keeping a ledger on
+/// a new database. The day's card is not this loop's business: `daily::start` keeps it.
 pub(crate) fn start(s: Server) {
     tokio::spawn(async move {
         loop {
-            let last = api::db(s.clone(), |db| Ok(db.query_row("SELECT max(computed_at) FROM learn_effects", [], |r| r.get::<_, Option<i64>>(0))?))
-                .await
-                .ok()
-                .flatten();
             let now = jiff::Timestamp::now().as_millisecond();
-            let due = last.map_or(0, |l| l + DAY_MS - now).max(5 * 60 * 1000);
-            tokio::time::sleep(std::time::Duration::from_millis(due as u64)).await;
-            match run_now(&s).await {
-                Ok((n, cards)) => log_info!("learn", "effects: {n} lessons measured, {cards} retire cards"),
-                Err(e) => log_warn!("learn", "effects job failed: {}", e.1),
+            let wait = match api::db(s.clone(), move |db| Ok(effects_anchor(db, now)?)).await {
+                Ok(a) => next_effects_delay_ms(a.last_row, a.ran_at, a.failed, a.tracked_since, now),
+                Err(e) => {
+                    log_warn!("learn", "effects schedule unreadable: {}", e.1);
+                    HOUR_MS
+                }
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+            let failed = match run_now(&s).await {
+                Ok((n, cards)) => {
+                    log_info!("learn", "effects: {n} lessons measured, {cards} retire cards");
+                    false
+                }
+                Err(e) => {
+                    log_warn!("learn", "effects job failed: {}", e.1);
+                    true
+                }
+            };
+            let at = jiff::Timestamp::now().as_millisecond();
+            if let Err(e) = api::db(s.clone(), move |db| Ok(stamp_effects_run(db, at, failed)?)).await {
+                log_warn!("learn", "effects run not stamped: {}", e.1);
+                tokio::time::sleep(std::time::Duration::from_millis(MIN_DELAY_MS as u64)).await;
             }
             // Phase D5: lessons unused for 30 days, archived only with auto-archive on and never on the first pass
             // after an update.
@@ -556,8 +611,6 @@ pub(crate) fn start(s: Server) {
                 Ok(n) => log_info!("learn", "auto-archive: {n} unused lessons archived (Undo in Learning → Changes)"),
                 Err(e) => log_warn!("learn", "archive pass failed: {}", e.1),
             }
-            // The day's card: yesterday's handed over, the unused offers brought up to date.
-            super::daily::refresh(&s).await;
         }
     });
 }
@@ -568,6 +621,50 @@ mod tests {
 
     fn w(runs: i64, bad: i64, corrections: i64) -> Window {
         Window { runs, bad, corrections }
+    }
+
+    /// ppm/196 (b): with no effect row (nothing adopted yet) the job used to come back every 5 minutes for ever.
+    #[test]
+    fn the_job_waits_a_day_after_a_run_that_measured_nothing() {
+        let now = 10 * DAY_MS;
+        let min = 60_000;
+        // Ran a minute ago, left no row: a day from that run, not 5 minutes.
+        assert_eq!(next_effects_delay_ms(None, Some(now - min), false, 0, now), DAY_MS - min);
+        // A new database: nothing ran, nothing was measured, the clock starts when PPM began keeping a ledger.
+        assert_eq!(next_effects_delay_ms(None, None, false, now, now), DAY_MS);
+        assert_eq!(next_effects_delay_ms(None, None, false, now - 3 * HOUR_MS, now), DAY_MS - 3 * HOUR_MS);
+        // The newest of the row and the stamp wins.
+        assert_eq!(next_effects_delay_ms(Some(now - 2 * HOUR_MS), Some(now - HOUR_MS), false, 0, now), DAY_MS - HOUR_MS);
+        assert_eq!(next_effects_delay_ms(Some(now - HOUR_MS), Some(now - 5 * HOUR_MS), false, 0, now), DAY_MS - HOUR_MS);
+        // A failed attempt is tried again in an hour, not in 5 minutes and not in a day.
+        assert_eq!(next_effects_delay_ms(None, Some(now - 10 * min), true, 0, now), HOUR_MS - 10 * min);
+        assert_eq!(next_effects_delay_ms(Some(now - 2 * DAY_MS), Some(now - 10 * min), true, 0, now), HOUR_MS - 10 * min);
+        // Overdue: soon, but never sooner than 5 minutes (a start-up, or a failed stamp, must not make a busy loop).
+        assert_eq!(next_effects_delay_ms(Some(0), None, false, 0, now), 5 * min);
+        assert_eq!(next_effects_delay_ms(None, Some(now - 2 * DAY_MS), true, 0, now), 5 * min);
+    }
+
+    /// The stamp survives a restart, is written together with the rest of `learn_state`, and does not cost it a key.
+    #[test]
+    fn a_run_is_stamped_without_losing_the_rest_of_the_learn_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(tmp.path()).unwrap();
+        crate::basic::settings_store::put(&db, "learn_state", &json!({"trackedSince": 5, "build": "b1"})).unwrap();
+        let a = effects_anchor(&db, 100).unwrap();
+        assert_eq!(a, EffectsAnchor { last_row: None, ran_at: None, failed: false, tracked_since: 5 });
+        stamp_effects_run(&db, 1_000, true).unwrap();
+        let a = effects_anchor(&db, 2_000).unwrap();
+        assert_eq!((a.ran_at, a.failed, a.tracked_since), (Some(1_000), true, 5));
+        stamp_effects_run(&db, 3_000, false).unwrap();
+        let a = effects_anchor(&db, 4_000).unwrap();
+        assert_eq!((a.ran_at, a.failed), (Some(3_000), false));
+        let state = crate::basic::settings_store::get(&db, "learn_state").unwrap().unwrap();
+        assert_eq!((state["trackedSince"].as_i64(), state["build"].as_str()), (Some(5), Some("b1")));
+        // A database with no `learn_state` at all: the stamp makes one, and tracked_since starts at `now`.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let fresh = crate::storage::open(tmp2.path()).unwrap();
+        stamp_effects_run(&fresh, 50, false).unwrap();
+        assert_eq!(effects_anchor(&fresh, 60).unwrap().ran_at, Some(50));
     }
 
     /// The verdict table on synthetic counts.
