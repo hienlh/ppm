@@ -103,7 +103,9 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   assert.ok(await rowCount() <= 4, "the replied card is no longer waiting");
   assert.equal(await detailId(), idOf(3), "the next card in the walking order opens, not the first");
   assert.equal(sql(`SELECT status FROM assistant_cards WHERE id='${idOf(2)}'`), "answered", "the reply answered the card");
-  const replyId = sql(`SELECT id FROM assistant_card_replies WHERE card_id='${idOf(2)}'`);
+  // (the card is answered first and the reply request is written a moment later while the words are handed to the manager)
+  let replyId = null;
+  await waitFor("the reply is recorded", async () => { try { replyId = sql(`SELECT id FROM assistant_card_replies WHERE card_id='${idOf(2)}'`); } catch { replyId = null; } return !!replyId; }, 15000);
   assert.ok(replyId, "the reply is owed an answer");
   await waitFor("the toast says so", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Reply sent"));
   assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "nothing to undo");
