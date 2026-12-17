@@ -2,7 +2,7 @@
 {
   "name": "report_reply",
   "title": "Reply to card",
-  "description": "Return progress, a result or a blocker into the original card the user replied to. Only the current project manager. Pass the card ID and reply_id from PPM context. Identical calls are idempotent. Does not change approval history or reopen old OK buttons. Optional result_card explicitly links a separately filed result.",
+  "description": "Answer a reply the user typed on a card. That card left the user's Waiting list when they replied, so the answer is a card of its own: file it with report_to_assistant and pass its id as result_card, or return a result or a blocker with no card and PPM files one holding your body (title Answer: ..., marked as filed by PPM). Progress files no card. Only the current project manager. Pass the card ID and reply_id from PPM context. Identical calls are idempotent. Does not change approval history or reopen old OK buttons.",
   "inputSchema": {
     "type": "object",
     "properties": {

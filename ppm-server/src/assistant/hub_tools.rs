@@ -198,6 +198,14 @@ fn attention_assistant_card(card: &Value) -> Value {
     if let Some(req_id) = card["payload"]["requestId"].as_str().filter(|s| !s.is_empty()) {
         out["requestId"] = json!(req_id);
     }
+    // A card that answers a reply the user typed on an older card: which card and reply, and that card's title.
+    let link = &card["payload"]["replyTo"];
+    if link["cardId"].is_string() {
+        out["replyTo"] = json!({"cardId": link["cardId"], "replyId": link["replyId"], "title": clean_summary_text(link["title"].as_str().unwrap_or(""), TITLE_CHARS)});
+        if card["payload"]["filedByPpm"] == true {
+            out["filedByPpm"] = json!(true);
+        }
+    }
     out
 }
 
@@ -507,6 +515,17 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
         waiting_counts["tasks"] = json!(tasks_total);
         waiting_counts["tasksWithoutCard"] = json!(tasks_uncovered);
 
+        // Replies the user typed that no manager has answered with a result yet. Their cards left "Waiting on you" when the
+        // reply was sent, so nothing else in this list shows them; PPM files a card itself when a manager's turn ends
+        // without one, and these are the ones still waiting on a manager.
+        let (owed_answers, owed_count) = match super::card_owed_answer::owed(db, project_filter.as_deref(), now_ms, ATTENTION_GROUP_MAX) {
+            Ok(owed) => owed,
+            Err(_) => {
+                notes.push("The reply ledger could not be read: owedAnswers is missing.".into());
+                (Vec::new(), 0)
+            }
+        };
+
         let mut more = Map::new();
         for (name, list) in [
             ("recentlyAnswered", &mut recently_answered),
@@ -534,6 +553,8 @@ pub(crate) async fn call_attention(s: &Server, args: &Value) -> Result<Value, St
             "waitingCounts": waiting_counts,
             "assistantCards": assistant_cards,
             "unseenReports": unseen_reports,
+            "owedAnswers": owed_answers,
+            "owedAnswersCount": owed_count,
             "needsDecision": needs_decision,
             "waitingTasks": waiting_tasks,
             "running": running,

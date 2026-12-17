@@ -197,6 +197,7 @@ pub(crate) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
     let name=project.as_str().unwrap_or("project");
     let kind=string("kind")?;
     let provenance=if payload["detected"]==true || !matches!(kind.as_str(),"needs_decision"|"urgent"|"done"|"failed"|"digest"){None}
+        else if payload["filedByPpm"]==true{Some(super::card_owed_answer::FILED_BY_PPM.to_owned())}
         else if payload["byAssistant"]==true{Some("Written by the PPM Assistant".to_owned())}
         else if kind=="digest" && project.is_null(){Some("Put together by PPM; each item was written by that project's manager AI".to_owned())}
         else if payload["subagent"]==true{Some(format!("From a subagent of the {name} manager"))}

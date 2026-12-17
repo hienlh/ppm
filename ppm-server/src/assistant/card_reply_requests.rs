@@ -166,10 +166,27 @@ pub fn control(db: &Connection, card: &str, reply: &str, action: &str, now: i64)
     db.execute(sql, params![card, reply, now]).map(|n| n > 0)
 }
 
-/// Stop reminders and unsent notifications when a decision is chosen or dismissed.
+/// The reply a card was filed to answer (`payload.replyTo`): the card it was typed on, and its id.
+pub fn linked_reply(db: &Connection, card: &str) -> rusqlite::Result<Option<(String, String)>> {
+    let row: Option<(Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.replyTo.cardId'),json_extract(payload_json,'$.replyTo.replyId') FROM assistant_cards WHERE id=?",
+            [card],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(older, reply)| Some((older?, reply?))))
+}
+
+/// Stop reminders and unsent notifications when a decision is chosen or dismissed. A card that answers a reply ends that
+/// reply too: the user has decided, or read the answer, and nothing more is owed.
 pub fn close_all(db: &Connection, card: &str, now: i64) -> rusqlite::Result<()> {
     db.execute("UPDATE assistant_card_replies SET state='closed',unread=0,updated_at=?2 WHERE card_id=?1 AND state!='closed'", params![card,now])?;
     db.execute("UPDATE assistant_reply_outbox SET dispatched=1 WHERE reply_id IN (SELECT id FROM assistant_card_replies WHERE card_id=?)", [card])?;
+    if let Some((older, reply)) = linked_reply(db, card)? {
+        db.execute("UPDATE assistant_card_replies SET state='closed',unread=0,updated_at=?3 WHERE card_id=?1 AND id=?2 AND state!='closed'", params![older,reply,now])?;
+        db.execute("UPDATE assistant_reply_outbox SET dispatched=1 WHERE reply_id=?", [reply])?;
+    }
     Ok(())
 }
 
