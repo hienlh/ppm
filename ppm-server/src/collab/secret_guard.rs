@@ -53,6 +53,11 @@ static JWT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\beyJ[\w-]{8,}\.[\w-
 static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b([\w.-]*(?:token|secret|passw(?:or)?d|pwd|credential|key)[\w.-]*)(["']?\s*)([:=])(["']?\s*)([^\s"'&,;)}\]\[<>]+)"#).unwrap()
 });
+/// The same shape as `ASSIGN` for the Vietnamese names of a password, a key and a secret code, which hold spaces and
+/// so cannot be part of an English name's word.
+static VI_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(mật khẩu|mat khau|khoá|khóa|mã bí mật)(["']?\s*)([:=])(["']?\s*)([^\s"'&,;)}\]\[<>]+)"#).unwrap()
+});
 static BEARER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:\bauthorization["']?\s*[:=]\s*["']?(?:(?:basic|bearer|digest|token)\s+)?|\bbearer\s+)([^\s"',;\[\]]+)"#).unwrap()
 });
@@ -118,6 +123,18 @@ fn placeholder(v: &str) -> bool {
         || v.chars().all(|c| matches!(c, '*' | 'x' | 'X' | '.' | '-' | '_' | '#') || c.is_ascii_digit())
 }
 
+/// Whether the value after a name is a secret: for a `strong` name written tight (`name=value`) 8 or more characters
+/// (12 or more when only letters), otherwise a long token-like value.
+fn assigned_value(strong: bool, gap_before: &str, gap_after: &str, value: &str) -> bool {
+    let tight = !gap_before.chars().any(char::is_whitespace) && !gap_after.chars().any(char::is_whitespace);
+    let n = value.chars().count();
+    if strong && tight {
+        n >= 8 && (n >= 12 || !value.chars().all(char::is_alphabetic))
+    } else {
+        token_like(value, 16)
+    }
+}
+
 fn describe_shaped(t: &str) -> (&'static str, String) {
     let n = t.chars().count();
     if t.starts_with("-----BEGIN") {
@@ -174,15 +191,25 @@ pub(crate) fn find_secrets(text: &str) -> Vec<SecretFinding> {
             continue;
         }
         let (label, strong, kind) = name_kind(&name.to_lowercase());
-        let tight = !gap_before.chars().any(char::is_whitespace) && !gap_after.chars().any(char::is_whitespace);
-        let n = value.chars().count();
-        let is_value = if strong && tight {
-            n >= 8 && (n >= 12 || !value.chars().all(char::is_alphabetic))
-        } else {
-            token_like(value, 16)
+        if assigned_value(strong, gap_before, gap_after, value) {
+            let excerpt = format!("{label}=…({} chars)", value.chars().count());
+            hits.push(Hit { start: whole.start(), end: whole.end(), kind, excerpt, named: true });
+        }
+    }
+    for c in VI_ASSIGN.captures_iter(text) {
+        let (whole, name, gap_before, gap_after, value) = (c.get(0).unwrap(), c[1].to_lowercase(), &c[2], &c[4], &c[5]);
+        if placeholder(value) {
+            continue;
+        }
+        let kind = match name.as_str() {
+            "mật khẩu" | "mat khau" => "password assignment",
+            "mã bí mật" => "secret assignment",
+            _ => "key assignment",
         };
-        if is_value {
-            hits.push(Hit { start: whole.start(), end: whole.end(), kind, excerpt: format!("{label}=…({n} chars)"), named: true });
+        // All five names are treated like `password` and `secret`: a name with only a word after it passes.
+        if assigned_value(true, gap_before, gap_after, value) {
+            let excerpt = format!("{name}=…({} chars)", value.chars().count());
+            hits.push(Hit { start: whole.start(), end: whole.end(), kind, excerpt, named: true });
         }
     }
     for c in BEARER.captures_iter(text) {
@@ -304,6 +331,8 @@ mod tests {
             "secret = null, token = none, api_key = unset",
             "Có lưu mật khẩu, token, cookie, JWT secret hay API key nào không?",
             "hash mật khẩu và khoá bí mật không được ghi vào event",
+            "mật khẩu: không có trong event, mat khau: required, khoá: không, khóa = none, mã bí mật: rỗng",
+            "Mật khẩu = null, MÃ BÍ MẬT: chưa đặt",
             "Set password=disabled and token=true for the demo, max_tokens=4096, tokens=1000000000.",
             "Use --token=$GITHUB_TOKEN and password=${DB_PASSWORD} and secret=<redacted> and key=[REDACTED].",
             "The PEM private key block starts with -----BEGIN PRIVATE KEY----- and ends with the matching END line.",
@@ -383,6 +412,27 @@ mod tests {
         let many = refusal(&find_secrets(&four));
         assert!(many.contains("and 1 more"), "{many}");
         assert!(many.contains("an AWS access key `AKIA…(20 chars)` at character 0"), "{many}");
+    }
+
+    #[test]
+    fn vietnamese_names_are_assignment_names_with_the_value_rules_of_password_and_secret() {
+        let cases = [
+            ("mật khẩu=Abc12345xyz".to_owned(), "password assignment", "mật khẩu=…(11 chars)"),
+            (format!("mat khau: {MIXED_36}"), "password assignment", "mat khau=…(36 chars)"),
+            ("MẬT KHẨU=Abc12345xyz".to_owned(), "password assignment", "mật khẩu=…(11 chars)"),
+            ("khoá=correcthorsebatterystaple".to_owned(), "key assignment", "khoá=…(25 chars)"),
+            (format!("khóa: {MIXED_36}"), "key assignment", "khóa=…(36 chars)"),
+            ("mã bí mật=real_secret_9".to_owned(), "secret assignment", "mã bí mật=…(13 chars)"),
+        ];
+        for (said, kind, excerpt) in cases {
+            let found = find_secrets(&said);
+            assert_eq!(found.len(), 1, "{said} -> {found:?}");
+            assert_eq!((found[0].kind, found[0].excerpt.as_str()), (kind, excerpt), "{said}");
+        }
+        // The same names with only a word, a mask or a placeholder after them pass.
+        for said in ["mật khẩu: không", "mat khau=required", "khoá=${KHOA}", "khóa: chưa có", "mã bí mật = rỗng", "mật khẩu=********"] {
+            assert!(find_secrets(said).is_empty(), "{said} -> {:?}", find_secrets(said));
+        }
     }
 
     #[test]
