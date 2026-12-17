@@ -296,6 +296,29 @@ async fn an_idle_codex_chat_takes_the_mode_for_its_next_turn() {
     assert_eq!(changed, "next_message");
 }
 
+/// ppm/189: the turn's `idle` goes out first and the chat is warm (a subprocess kept for the next turn) only after it. A mode
+/// picked in that gap found an idle chat that was "not warm" and was dropped: no restart, no "takes effect next message".
+/// The actor is held right after its `idle`, so the gap is there on every run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codex_chat_that_just_showed_idle_still_takes_the_mode_for_its_next_turn() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture("codex").await;
+    let hold = hold_test_after_idle(&f._tmp.path().join("demo"));
+    f.send("hello", "bypassPermissions", "c-1");
+    for _ in 0..600 {
+        if hold.reached.load(SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(hold.reached.load(SeqCst), "the turn never ended: {}", f.chat.state());
+    assert_eq!(f.chat.state()["phase"], "idle", "the gap is after the idle phase");
+    let applied = f.change_mode("default").await;
+    hold.release.store(true, SeqCst);
+    assert_eq!((applied.restart, took(&applied)), ("none", Some((TakesEffect::NextTurn, false))));
+    f.idle().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_before_the_safe_point_ends_the_turn_with_no_continue() {
     let mut f = fixture("codex").await;
