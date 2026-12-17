@@ -117,7 +117,7 @@ function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, bookma
       data-user-message={!isSystemContext ? "true" : undefined}
       style={!isSystemContext ? { borderRadius: "var(--rad) var(--rad) 4px var(--rad)" } : undefined}
       className={cn(
-        "group/user relative px-3 py-2 text-sm border shadow-sm transition-all",
+        "group/user relative min-w-0 px-3 py-2 text-sm border shadow-sm transition-all",
       isSystemContext
         ? "rounded-lg bg-surface/40 border-border/40 text-text-secondary"
         : "max-w-[80%] bg-accent-wash border-accent-wash-border text-text",
@@ -128,6 +128,14 @@ function OwnUserBubble({ content, messageId, parsed, prompt = true, turn, bookma
       {parsed.userWords && (
         <p className="mb-0.5 text-[11px] text-text-subtle" data-user-words={parsed.userWords.channel}>
           {parsed.userWords.choice ? "Your choice" : parsed.userWords.ok ? "Your OK" : "Your words"}, forwarded from a PPM Assistant card {parsed.userWords.channel === "telegram" ? "on Telegram" : "in PPM"}
+        </p>
+      )}
+      {parsed.userWords && parsed.cardContext?.title && (
+        <p
+          className="my-1 border-l-2 border-accent-wash-border pl-2 text-xs font-medium text-text-secondary break-words [overflow-wrap:anywhere] select-text"
+          data-user-words-card-title=""
+        >
+          {parsed.cardContext.title}
         </p>
       )}
       {/* Drawn from the message's own block: no request, and the same size on every render. */}
