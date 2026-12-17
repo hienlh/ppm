@@ -12,7 +12,9 @@ pub(super) fn call(session: &str, args: &Value) -> Value {
     };
     let boxed = step.has_box();
     if let Some(svc) = next_step::live::service() {
-        svc.record(session, step);
+        if let Err(e) = svc.accept(session, step) {
+            return text_result(&format!("Not shown: {e}."), true);
+        }
     }
     text_result(if boxed { "Shown under your answer when this turn ends." } else { "Recap noted; no box, since nothing waits on the user." }, false)
 }

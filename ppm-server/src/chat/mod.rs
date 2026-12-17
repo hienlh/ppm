@@ -15,7 +15,7 @@ pub(crate) mod permission_mode;
 pub mod headless;
 pub mod prepare;
 pub(crate) mod codex_usage;
-mod codex_events;
+pub(crate) mod codex_events;
 pub(crate) mod codex_mcp_approval;
 pub(crate) mod rollout;
 pub(crate) mod codex_history;

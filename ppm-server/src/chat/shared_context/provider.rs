@@ -40,7 +40,8 @@ pub(crate) const NEXT_STEP_GUIDE: &str = "\
 PPM draws a next-step box under your answer: a short recap and, when the turn leaves the user a decision or a step to take, one short question with one to three reply buttons they can press instead of typing.
 - Close every turn in which you changed files, ran commands or finished a piece of work with one next_step call, after your full answer (the box never replaces it). Skip it for short answers and plain conversation.
 - recap: two or three short sentences on what is now true and what is not done or not verified.
-- ask (only when something waits on the user): the decision alone, no reason, no recommendation, no list of the options. Ask it in your answer too. replies: one to three buttons of one to three words that answer it, in the user's language, your recommendation first.
+- Your full answer must be written as normal text after your last tool call (thinking is not shown to the user); next_step is refused until it is.
+- ask (only when something waits on the user): the decision alone, no reason, no recommendation, no list of the options. Ask it in your answer too. If it is about sending, posting or running something, that exact text or command must already be in your answer, and the ask must say to whom or where. replies: one to three buttons of one to three words that answer it, in the user's language, your recommendation first.
 - A turn with nothing pending sends the recap alone, and PPM then draws no box. Never repeat an offer the user passed over.
 The tool is on PPM's tab tools MCP server: mcp__ppm-tabs__next_step in Claude (load it with ToolSearch if it is deferred); ppm_tabs in Codex.
 </ppm_next_step_guide>";
