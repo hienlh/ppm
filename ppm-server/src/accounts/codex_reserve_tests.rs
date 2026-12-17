@@ -1,0 +1,132 @@
+//! The reserve end to end through the pick paths: a new chat, a live chat, a one-shot and the fallback choice.
+use super::*;
+
+/// 2026-12-08 10:00Z, in a week that resets 2026-12-14 (so its last two days begin 2026-12-12 00:00Z).
+const MID_WEEK: i64 = 1_796_724_000_000;
+/// 2026-12-12 06:00Z: six hours into the week's last two days.
+const WINDOW_OPEN: i64 = 1_797_055_200_000;
+
+fn weekly(used: f64) -> Value {
+    json!({"sevenDay":used,"weekly":{"utilization":used,"windowHours":168.0,"resetsAt":"2026-12-14T00:00:00Z"}})
+}
+
+/// One Codex account `c0` with its daily guard off, so only the reserve can hold anything back, at `used` of the week.
+fn server_at(dir: &std::path::Path, now: i64, used: f64) -> Server {
+    let server = crate::test_server(dir);
+    server.account_codex.set_clock(now);
+    seed_codex_guarded(&server, "c0", std::path::Path::new("/homes/c0"), false);
+    server.account_codex.set_quota("c0", weekly(used));
+    server
+}
+
+/// A chat row plus the kind its creator declared (`None`: nothing declared, as for a chat a person opened).
+fn chat(server: &Server, id: &str, kind: Option<(&str, &str)>) {
+    let db = server._db_anchor.lock().unwrap();
+    db.execute("INSERT INTO chat_sessions(id,title,created) VALUES(?1,'t','now')", [id]).unwrap();
+    if let Some((kind, origin)) = kind {
+        chat_work_kind::record(&db, id, kind, origin, None).unwrap();
+    }
+}
+
+const REFUSED: &str = "Codex reserve reached: 75% of the week used.";
+
+#[tokio::test]
+async fn an_ordinary_chat_is_refused_past_the_reserve_line_and_others_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), MID_WEEK, 0.75);
+    chat(&server, "code", Some(("code", "ai")));
+    chat(&server, "media", Some(("media", "ai")));
+    chat(&server, "mine", None);
+    chat(&server, "mine-declared", Some(("code", "user")));
+    let login = |id: &str| session_login(server.clone(), id.to_owned(), "codex");
+    let refused = login("code").await.unwrap_err();
+    assert!(refused.1.starts_with(REFUSED) && refused.1.contains("goes to Claude"), "{}", refused.1);
+    assert_eq!(login("media").await.unwrap(), Some(("c0".into(), "/homes/c0".into())), "reserved work may spend the reserve");
+    assert_eq!(login("mine").await.unwrap(), Some(("c0".into(), "/homes/c0".into())), "a chat the user opened is never blocked");
+    assert_eq!(login("mine-declared").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
+}
+
+#[tokio::test]
+async fn below_the_line_an_ordinary_chat_runs_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), MID_WEEK, 0.69);
+    chat(&server, "code", Some(("code", "ai")));
+    assert_eq!(session_login(server.clone(), "code".into(), "codex").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
+    server.account_codex.set_quota("c0", weekly(0.70));
+    // The chat is bound to c0 now; at the line it lets go and, with no other account, is refused.
+    let refused = session_login(server.clone(), "code".into(), "codex").await.unwrap_err();
+    assert!(refused.1.starts_with("Codex reserve reached: 70%"), "{}", refused.1);
+}
+
+#[tokio::test]
+async fn a_live_turn_is_refused_for_an_ordinary_chat_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), MID_WEEK, 0.75);
+    for id in ["code", "media", "mine"] {
+        chat(&server, id, match id { "code" => Some(("review", "ai")), "media" => Some(("script", "ai")), _ => None });
+        let db = server._db_anchor.lock().unwrap();
+        bind(&db, id, "codex", "c0").unwrap();
+    }
+    let check = |id: &str| codex_turn_guard(server.clone(), id.to_owned());
+    assert!(check("code").await.unwrap().unwrap().starts_with(REFUSED));
+    assert_eq!(check("media").await.unwrap(), None);
+    assert_eq!(check("mine").await.unwrap(), None);
+    assert_eq!(check("unbound").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_one_shot_is_ordinary_work_and_names_the_reserve_when_nothing_else_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), MID_WEEK, 0.75);
+    let refused = codex_one_shot_pick(server.clone(), None).await.unwrap_err();
+    assert_eq!(refused.code, "NO_ACCOUNT");
+    assert!(refused.message.starts_with(REFUSED), "{}", refused.message);
+    server.account_codex.set_quota("c0", weekly(0.5));
+    assert_eq!(codex_one_shot_pick(server.clone(), None).await, Ok(Some(("c0".into(), "/homes/c0".into()))));
+}
+
+#[tokio::test]
+async fn a_percent_of_zero_switches_the_reserve_off_and_a_higher_one_holds_back_sooner() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), MID_WEEK, 0.75);
+    chat(&server, "code", Some(("code", "ai")));
+    let set = |percent: u64| {
+        let db = server._db_anchor.lock().unwrap();
+        let mut a = store::account(&db, "codex", "c0").unwrap().unwrap();
+        codex_reserve::apply_patch(&mut a, &json!({"percent": percent})).unwrap();
+        store::update(&db, "codex", &a).unwrap();
+    };
+    set(0);
+    assert!(session_login(server.clone(), "code".into(), "codex").await.unwrap().is_some());
+    set(40);
+    server.account_codex.set_quota("c0", weekly(0.61));
+    let refused = session_login(server.clone(), "code".into(), "codex").await.unwrap_err();
+    assert!(refused.1.contains("The last 40%"), "{}", refused.1);
+}
+
+/// The waiver is decided once, from the first reading inside the last two days: half the week used then lets ordinary
+/// work spend the rest, and the answer is not taken back when it has.
+#[tokio::test]
+async fn the_waiver_latches_on_the_first_reading_in_the_last_two_days() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), WINDOW_OPEN, 0.5);
+    chat(&server, "code", Some(("code", "ai")));
+    assert!(session_login(server.clone(), "code".into(), "codex").await.unwrap().is_some());
+    server.account_codex.set_quota("c0", weekly(0.95));
+    assert!(session_login(server.clone(), "code".into(), "codex").await.unwrap().is_some(), "still waived at 95%");
+    assert_eq!(codex_turn_guard(server.clone(), "code".into()).await.unwrap(), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), WINDOW_OPEN, 0.8);
+    chat(&server, "code", Some(("code", "ai")));
+    assert!(session_login(server.clone(), "code".into(), "codex").await.is_err(), "20% left when the window opens: not waived");
+}
+
+/// Before the window opens nothing is waived, however little of the week is left.
+#[tokio::test]
+async fn before_the_last_two_days_the_reserve_is_not_waived() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_at(dir.path(), WINDOW_OPEN - 24 * 60 * 60 * 1000, 0.9);
+    chat(&server, "code", Some(("code", "ai")));
+    assert!(session_login(server.clone(), "code".into(), "codex").await.is_err());
+}

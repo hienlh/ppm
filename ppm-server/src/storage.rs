@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -492,6 +492,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS other_chat_providers(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,provider TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_turn_stops(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,stop TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_permission_modes(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS chat_work_kinds(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,kind TEXT NOT NULL,origin TEXT NOT NULL,reason TEXT);
         CREATE TABLE IF NOT EXISTS chat_thinking_budgets(id TEXT PRIMARY KEY,budget INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_model_picks(id TEXT PRIMARY KEY,model TEXT,effort TEXT);
         CREATE TABLE IF NOT EXISTS claude_started_sessions(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE);
@@ -1017,7 +1018,7 @@ mod tests {
             let card=crate::assistant::card_store::read(&db,"repair").unwrap().unwrap();
             assert_eq!(card["status"],"open");
             assert_eq!(card["outbound"],"sent");
-            assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),9);
+            assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),SCHEMA_VERSION);
             // A newly seeded eligible marker at v9 must not cause the migration to run again.
             db.execute("UPDATE assistant_cards SET status='answered',answer_json=?1 WHERE id='repair'",
                 [serde_json::json!({"by":"user","note":"You replied in PPM"}).to_string()]).unwrap();
@@ -1056,6 +1057,12 @@ mod tests {
         upgraded.execute("DELETE FROM tasks WHERE id='t1'", []).unwrap();
         let left: i64 = upgraded.query_row("SELECT count(*) FROM task_wait_nudges", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0, "a reminder row goes with its task");
+        // A database from before the work-kind table gains it, empty, and a chat's row goes with the chat.
+        upgraded.execute("INSERT INTO chat_sessions(id,title,created) VALUES('c1','t','now')", []).unwrap();
+        upgraded.execute("INSERT INTO chat_work_kinds(id,kind,origin) VALUES('c1','code','ai')", []).unwrap();
+        upgraded.execute("DELETE FROM chat_sessions WHERE id='c1'", []).unwrap();
+        let kinds: i64 = upgraded.query_row("SELECT count(*) FROM chat_work_kinds", [], |r| r.get(0)).unwrap();
+        assert_eq!(kinds, 0, "a work-kind row goes with its chat");
     }
 
     #[test]
