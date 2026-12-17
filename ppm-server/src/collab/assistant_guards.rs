@@ -7,7 +7,9 @@
 //!   persisted pause (`assistant_budget_state` settings row) lifted only when the user writes.
 //!   A send in a turn that carries news from the very manager it writes to (restart news resuming that
 //!   project's cut-off chats, or that manager's own report or late reply) answers that manager, so it is
-//!   neither counted nor refused nor paused by the budgets (`budget_exempt`); quiet hours still hold it.
+//!   neither counted nor refused nor paused by the budgets (`budget_exempt`). Quiet hours are a separate check that
+//!   is unchanged: an urgent restart send for the matching project already passes them (`quiet_now`), anything else
+//!   they hold is still held, exempt or not.
 //! - RAII claims (`BodyClaim` and `BudgetClaim`) release automatically on any refusal or failed
 //!   delivery unless `.keep()` is called after delivery succeeds.
 use crate::{
@@ -316,25 +318,38 @@ fn carrying_urgent_restart_for_project(assistant: &str, manager_project: &str) -
 
 /// Whether the unattended turn that carries `restart`, `manager_news` is answering the manager of `manager_project`:
 /// it carries restart news that lists chats of that project (the provenance reason `restart`), or a report card or
-/// late reply from that manager. Such a send is the manager's own conversation continuing, not the Assistant
-/// starting one, so the budget does not meter it.
-pub(crate) fn budget_exempt_in_items(restart: &[WakeItem], manager_news: &[WakeItem], manager_project: &str) -> bool {
+/// late reply that came from the very chat being written to (`is_recipient` says whether a session id, whatever alias
+/// it went by, is that chat). Such a send is the manager's own conversation continuing, not the Assistant starting
+/// one, so the budget does not meter it. News from an earlier manager of the same project does not count: relaying
+/// it to the current one is metered like any other message.
+///
+/// The restart branch and the project check match by project *name* (what the news itself carries). That is
+/// acceptable because project names are unique, so one name never stands for two projects at once.
+pub(crate) fn budget_exempt_in_items(
+    restart: &[WakeItem],
+    manager_news: &[WakeItem],
+    manager_project: &str,
+    is_recipient: &dyn Fn(&str) -> bool,
+) -> bool {
     if manager_project.is_empty() {
         return false;
     }
     !crate::assistant::restart_news::restart_chats_carried(restart, manager_project).is_empty()
-        || manager_news
-            .iter()
-            .any(|item| item.news.as_ref().is_some_and(|n| n["project"] == manager_project))
+        || manager_news.iter().filter_map(|item| item.news.as_ref()).any(|n| {
+            n["project"] == manager_project && n["sessionId"].as_str().is_some_and(|sid| !sid.is_empty() && is_recipient(sid))
+        })
 }
 
-/// [`budget_exempt_in_items`] for the wake turn `assistant` is running now; false outside such a turn.
-fn budget_exempt(assistant: &str, manager_project: &str) -> bool {
+/// [`budget_exempt_in_items`] for the wake turn `assistant` is running now, writing to the manager chat `recipient`;
+/// false outside such a turn. Migrated ids are resolved through the chats (`canonical_of`), after the queue's lock is
+/// released.
+fn budget_exempt(s: &Server, assistant: &str, manager_project: &str, recipient: &str) -> bool {
     let Some(started) = crate::assistant::startup::started() else { return false };
     let restart = started.queue.carried_items(assistant, RESTART_SOURCE_NAME);
     let mut news = started.queue.carried_items(assistant, CARD_WAKE_SOURCE_NAME);
     news.extend(started.queue.carried_items(assistant, LATE_REPLY_SOURCE_NAME));
-    budget_exempt_in_items(&restart, &news, manager_project)
+    let target = s.chats.canonical_of(recipient);
+    budget_exempt_in_items(&restart, &news, manager_project, &|id| s.chats.canonical_of(id) == target)
 }
 
 /// Whether quiet hours currently hold an unattended message from `assistant` to a manager of `manager_project`.
@@ -499,7 +514,7 @@ impl AssistantSendGuards {
             assistant,
             manager,
             pair_limit,
-            (quiet, !UNATTENDED_BUDGET_ENFORCED || budget_exempt(assistant, manager_project)),
+            (quiet, !UNATTENDED_BUDGET_ENFORCED || budget_exempt(s, assistant, manager_project, manager)),
             || read_budget_row(s),
             persist_for(s),
         )
@@ -741,14 +756,14 @@ mod tests {
         }
     }
 
-    fn news_item(kind: &str, project: &str) -> WakeItem {
+    fn news_item(kind: &str, project: &str, session: &str) -> WakeItem {
         WakeItem {
-            key: format!("{kind}-{project}"),
+            key: format!("{kind}-{project}-{session}"),
             at: 1,
             urgent: false,
             cap_exempt: false,
             watch: None,
-            news: Some(json!({"kind":kind,"project":project,"sessionId":"mgr","at":1})),
+            news: Some(json!({"kind":kind,"project":project,"sessionId":session,"at":1})),
         }
     }
 
@@ -809,20 +824,51 @@ mod tests {
     #[test]
     fn restart_news_for_the_managers_project_exempts_only_that_manager() {
         let restart = vec![restart_item("ppm")];
-        assert!(budget_exempt_in_items(&restart, &[], "ppm"));
-        assert!(!budget_exempt_in_items(&restart, &[], "other"));
-        assert!(!budget_exempt_in_items(&restart, &[], ""));
-        assert!(!budget_exempt_in_items(&[], &[], "ppm"));
+        let nobody = |_: &str| false;
+        assert!(budget_exempt_in_items(&restart, &[], "ppm", &nobody));
+        assert!(!budget_exempt_in_items(&restart, &[], "other", &nobody));
+        assert!(!budget_exempt_in_items(&restart, &[], "", &nobody));
+        assert!(!budget_exempt_in_items(&[], &[], "ppm", &nobody));
     }
 
     #[test]
     fn a_managers_own_report_or_late_reply_exempts_the_answer_to_it() {
-        assert!(budget_exempt_in_items(&[], &[news_item("report", "ppm")], "ppm"));
-        assert!(budget_exempt_in_items(&[], &[news_item("late_reply", "ppm")], "ppm"));
-        // News of another project's manager, or a digest (no project), does not.
-        assert!(!budget_exempt_in_items(&[], &[news_item("report", "other")], "ppm"));
-        assert!(!budget_exempt_in_items(&[], &[news_item("report", "")], ""));
-        assert!(!budget_exempt_in_items(&[], &[news_item("report", "")], "ppm"));
+        let m1 = |id: &str| id == "m1";
+        assert!(budget_exempt_in_items(&[], &[news_item("report", "ppm", "m1")], "ppm", &m1));
+        assert!(budget_exempt_in_items(&[], &[news_item("late_reply", "ppm", "m1")], "ppm", &m1));
+        // News of another project's manager, or a digest (no project, no chat), does not.
+        assert!(!budget_exempt_in_items(&[], &[news_item("report", "other", "m1")], "ppm", &m1));
+        assert!(!budget_exempt_in_items(&[], &[news_item("report", "", "")], "", &m1));
+        assert!(!budget_exempt_in_items(&[], &[news_item("report", "", "")], "ppm", &m1));
+        assert!(!budget_exempt_in_items(&[], &[news_item("report", "ppm", "")], "ppm", &|_| true));
+    }
+
+    #[test]
+    fn news_from_an_earlier_manager_of_the_same_project_is_metered() {
+        // M1 filed the report, the project's manager is now M2: the Assistant relaying M1's news to M2 is not an answer.
+        let m2 = |id: &str| id == "m2";
+        assert!(!budget_exempt_in_items(&[], &[news_item("report", "ppm", "m1")], "ppm", &m2));
+        assert!(!budget_exempt_in_items(&[], &[news_item("late_reply", "ppm", "m1")], "ppm", &m2));
+        assert!(budget_exempt_in_items(&[], &[news_item("report", "ppm", "m2")], "ppm", &m2));
+    }
+
+    #[test]
+    fn a_migrated_alias_of_the_same_manager_is_exempt() {
+        // The news names the chat by the id it had (`old-id`); the recipient goes by `m1` now, and `canon` knows both.
+        let canon = |id: &str| if id == "old-id" { "m1".to_owned() } else { id.to_owned() };
+        let target = canon("m1");
+        let is_recipient = |id: &str| canon(id) == target;
+        assert!(budget_exempt_in_items(&[], &[news_item("report", "ppm", "old-id")], "ppm", &is_recipient));
+        assert!(!budget_exempt_in_items(&[], &[news_item("report", "ppm", "someone-else")], "ppm", &is_recipient));
+    }
+
+    #[test]
+    fn an_exempt_send_never_reads_or_writes_the_budget_row() {
+        let (_, clk) = fake_clock(1_000_000);
+        let g = AssistantSendGuards::with_clock(clk);
+        let persist: PersistFn = Arc::new(|_: &str| panic!("an exempt send must not persist the budget"));
+        let claim = g.reserve_gated("a1", "m1", 1, (false, true), || panic!("an exempt send must not load the budget"), persist);
+        assert!(matches!(claim, Ok(None)));
     }
 
     #[test]
