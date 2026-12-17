@@ -52,6 +52,10 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   const known = useKnownSession(targetId);
   const title = result?.title ?? known.title ?? (call.tool === "create_session" ? call.title : undefined);
   const providerId = result?.providerId ?? known.providerId ?? (call.tool === "create_session" ? call.provider : undefined) ?? chat?.providerId;
+  // A create shows the model and effort the new chat was given, so a pick made at creation is seen without a separate card.
+  const pick = call.tool === "create_session"
+    ? [result?.model ?? call.model, result?.effort ?? call.effort].filter((v): v is string => !!v).join(" · ")
+    : "";
   const state = sessionCollabCardState(call, { done, isError, hasOutput: output !== undefined });
   const waiting = state === "waiting";
   const stopped = state === "stopped";
@@ -86,6 +90,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
             <span className="shrink-0">{verb}</span>
             {call.tool !== "session_status" && title && <span className="min-w-0 truncate text-text-subtle">{title}</span>}
             {call.tool !== "session_status" && providerId && <ProviderBadge providerId={providerId} />}
+            {pick && <span data-collab-pick="" className="shrink-0 truncate text-[10px] text-text-subtle">{pick}</span>}
             {call.tool === "session_status" && result?.sessions && (
               <span className="text-text-subtle">· {result.sessions.length} {result.sessions.length === 1 ? "session" : "sessions"}</span>
             )}

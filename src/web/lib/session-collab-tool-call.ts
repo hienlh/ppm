@@ -23,7 +23,7 @@ const TOOL_NAME = new RegExp(
 );
 
 export type SessionCollabToolCall =
-  | { tool: typeof CREATE_SESSION_TOOL; title: string; task: string; provider?: string; model?: string; wait: boolean; role?: CreateRole }
+  | { tool: typeof CREATE_SESSION_TOOL; title: string; task: string; provider?: string; model?: string; effort?: string; wait: boolean; role?: CreateRole }
   | { tool: typeof SEND_TO_SESSION_TOOL; sessionId: string; message: string; wait: boolean }
   | { tool: typeof SESSION_STATUS_TOOL; sessionIds: string[] };
 
@@ -40,6 +40,9 @@ export interface SessionCollabToolResult {
   sessionId?: string;
   title?: string;
   providerId?: string;
+  /** A create: the model the new chat runs on, and the effort when one was asked for. */
+  model?: string;
+  effort?: string;
   delivered?: SessionDelivery;
   status?: SessionStatus;
   reply?: SessionWaitOutcome;
@@ -71,9 +74,10 @@ export function sessionCollabToolCall(toolName: string, input: unknown): Session
   if (tool === CREATE_SESSION_TOOL) {
     const provider = text(args.provider);
     const model = text(args.model);
+    const effort = text(args.effort);
     const role = readRole(args.role);
     return { tool, title: text(args.title) ?? "New session", task: typeof args.task === "string" ? args.task : "", wait,
-      ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(role ? { role } : {}) };
+      ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(role ? { role } : {}) };
   }
   if (tool === SEND_TO_SESSION_TOOL) {
     const sessionId = text(args.session_id);
@@ -168,6 +172,8 @@ export function sessionCollabToolResult(output: string): SessionCollabToolResult
     ...(sessionId ? { sessionId } : {}),
     ...(typeof parsed.title === "string" ? { title: parsed.title } : status ? { title: status.title } : {}),
     ...(providerId ? { providerId } : {}),
+    ...(text(parsed.model) ? { model: parsed.model as string } : {}),
+    ...(text(parsed.effort) ? { effort: parsed.effort as string } : {}),
     ...(typeof parsed.delivered === "string" && DELIVERIES.has(parsed.delivered) ? { delivered: parsed.delivered as SessionDelivery } : {}),
     ...(status ? { status } : {}),
     ...(reply ? { reply } : {}),
