@@ -85,6 +85,12 @@ for line in sys.stdin:
         say("read what you typed")
         result()
         own_turns()
+    elif "@@typed-then-refused@@" in text and not resumed:
+        # The CLI answers for the task first, and is refused before it starts on the message.
+        open(at("no-orphan"), "w").close()
+        init()
+        say("the build failed")
+        refused()
     elif resumed:
         time.sleep(0.2)
         init()
@@ -196,6 +202,12 @@ const NUDGE: &str = crate::basic::turns::CONTINUE_NUDGE;
 /// the 401 that follows restarts the CLI on the new one with no request to Anthropic.
 async fn refused(token: &str) -> Rig {
     let rig = rig_with(FAKE_CLI, message(token, true), |s| crate::accounts::seed_claude_account(s, "acc", "token-old")).await;
+    refuse(&rig).await;
+    rig
+}
+
+/// Waits until the CLI is about to be refused, replaces the account's token and lets it go on.
+async fn refuse(rig: &Rig) {
     let cli = rig._tmp.path().join("cli");
     for _ in 0..1000 {
         if cli.join("ready").exists() {
@@ -206,7 +218,6 @@ async fn refused(token: &str) -> Rig {
     assert!(cli.join("ready").exists(), "the CLI got to its refused request");
     crate::accounts::seed_claude_account(&rig.server, "acc", "token-new");
     std::fs::write(cli.join("go"), "").unwrap();
-    rig
 }
 
 /// The chat's text and turn ends, in order, until nothing came for `quiet`: `text:…`, `done:<numTurns>`, `retry`,
@@ -469,5 +480,36 @@ async fn a_message_typed_before_the_answers_leaves_them_owed() {
         ["text:read what you typed", "done:1", "text:first is in", "done:1", "text:second is in", "done:1"]
     );
     assert_eq!((prompted(&rig, "@@typed-later@@"), starts(&rig)), (1, 1));
+    rig.task.abort();
+}
+
+/// A message typed while an empty delivery is held back, then a 401 in the turn the CLI answers with: the restarted CLI
+/// carries on, and the delivery of the old one neither ends nor puts it away. (What becomes of the typed message is not
+/// this test's.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cli_restarted_with_a_message_on_its_way_owes_no_empty_delivery() {
+    let mut rig = rig_with(FAKE_CLI, message("@@empty-delivery@@", true), |s| {
+        crate::accounts::seed_claude_account(s, "acc", "token-old")
+    })
+    .await;
+    dones(&mut rig, 1).await;
+    settle(700).await;
+    rig.commands.send(message("@@typed-then-refused@@", true)).await.unwrap();
+    // Past the wait: only the message on its way keeps the delivery back.
+    settle(2500).await;
+    refuse(&rig).await;
+    assert_eq!(heard(&mut rig, QUIET).await, ["text:the build failed", "retry", "text:carried on", "done:1"]);
+    assert_eq!(starts(&rig), 2);
+    rig.task.abort();
+}
+
+/// PPM ends the SDK host itself while an empty delivery is held back and another task runs: no error, and the delivery
+/// still ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_ppm_ends_during_an_empty_delivery_ends_it_without_an_error() {
+    let mut rig = rig_with(FAKE_CLI, message("@@empty-delivery-other-exits@@", true), |_| {}).await;
+    set_test_host_ends(&rig._tmp.path().join("demo"));
+    assert_eq!(heard(&mut rig, QUIET).await, ["text:waiting for the build", "done:1", "done:0"]);
+    assert!(!rig.task.is_finished(), "the turn ended without an error");
     rig.task.abort();
 }

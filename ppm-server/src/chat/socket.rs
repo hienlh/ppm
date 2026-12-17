@@ -3261,6 +3261,21 @@ fn test_host_turns(folder: &std::path::Path) -> bool {
 fn test_host_turns(_: &std::path::Path) -> bool {
     false
 }
+/// Chats of one folder whose CLI's exit reads as PPM ending its SDK host on purpose.
+#[cfg(test)]
+static TEST_HOST_ENDS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(test)]
+fn set_test_host_ends(folder: &std::path::Path) {
+    TEST_HOST_ENDS.lock().unwrap().push(folder.to_path_buf());
+}
+#[cfg(test)]
+fn test_host_ends(folder: &std::path::Path) -> bool {
+    TEST_HOST_ENDS.lock().unwrap().iter().any(|f| f == folder)
+}
+#[cfg(not(test))]
+fn test_host_ends(_: &std::path::Path) -> bool {
+    false
+}
 /// TS `LIVE_STREAM_WAIT_MS`: how long an extension's or REST message waits for the chat to take it in. TS waits that long
 /// for a consumer still starting or ending; the actor reads no message while it starts a CLI (up to the 60 s
 /// `initialize`, longer with startup hooks) or does other work between reads.
@@ -6911,7 +6926,7 @@ impl Turn {
                     // failed and nothing was being said, so the turn ends here without a red line. Nor did anything fail when
                     // the CLI goes by itself while PPM only waits to see whether it owes one more turn.
                     Err(_) if (ended && owed_until.is_some() && steered.is_empty() && live_tasks.is_empty())
-                        || ends_without_error(conn.ended_on_purpose(),ended,self.preview.lock().unwrap().background_followup_active)=>{
+                        || ends_without_error(conn.ended_on_purpose() || test_host_ends(&self.cwd),ended,self.preview.lock().unwrap().background_followup_active)=>{
                         if let Some(done)=held_done.take(){self.claude_done(done);}
                         {
                             let mut p=self.preview.lock().unwrap();
