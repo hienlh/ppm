@@ -24,7 +24,7 @@ def send(obj):
 resumed = os.path.exists(at("started"))
 with open(at("started"), "a") as f:
     f.write("x")
-sid, n, owes = "", 0, []
+sid, n, owes, ends_on_typing = "", 0, [], None
 
 def say(t):
     global n
@@ -79,6 +79,9 @@ for line in sys.stdin:
     with open(at("prompts"), "a") as f:
         f.write(json.dumps(text) + "\n")
     if "@@typed-later@@" in text and not resumed:
+        if ends_on_typing:
+            task("task_notification", ends_on_typing, "completed")
+            ends_on_typing = None
         time.sleep(0.6)
         send({"type": "command_lifecycle", "state": "started", "command_uuid": msg.get("uuid", ""), "session_id": sid})
         init()
@@ -152,6 +155,13 @@ for line in sys.stdin:
         owes = ["first is in", "second is in"]
         if "-typed@@" not in text:
             own_turns()
+    elif "@@bg-then-typed@@" in text:
+        # The turn ends with its task running; the task ends just as a message comes in, which the CLI reads first.
+        task("task_started", "bg1")
+        say("started the build")
+        result()
+        owes = ["the build failed"]
+        ends_on_typing = "bg1"
     elif "@@slow-own-turn@@" in text:
         task("task_started", "bg1")
         task("task_notification", "bg1", "completed")
@@ -511,5 +521,17 @@ async fn a_host_ppm_ends_during_an_empty_delivery_ends_it_without_an_error() {
     set_test_host_ends(&rig._tmp.path().join("demo"));
     assert_eq!(heard(&mut rig, QUIET).await, ["text:waiting for the build", "done:1", "done:0"]);
     assert!(!rig.task.is_finished(), "the turn ended without an error");
+    rig.task.abort();
+}
+
+/// The task ends after the turn, as a message comes in that the CLI takes first: the message's turn does not settle the
+/// answer the CLI still owes for the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_that_ends_as_a_message_comes_in_is_still_answered() {
+    let mut rig = rig_with(FAKE_CLI, message("@@bg-then-typed@@", true), |_| {}).await;
+    dones(&mut rig, 1).await;
+    rig.commands.send(message("@@typed-later@@", true)).await.unwrap();
+    assert_eq!(heard(&mut rig, QUIET).await, ["text:read what you typed", "done:1", "text:the build failed", "done:1"]);
+    assert_eq!((prompted(&rig, "@@typed-later@@"), starts(&rig)), (1, 1));
     rig.task.abort();
 }
