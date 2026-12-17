@@ -2,7 +2,8 @@
 //! `assistant-send-guards-live.ts`, and `budgetEventCard` in `assistant-event-cards.ts`):
 //!
 //! - Duplicate-body drop (1 hour per Assistant/manager pair, attended or unattended).
-//! - Secret check (`redact_secrets`): attended shows a card; unattended is refused outright.
+//! - Secret check (`secret_guard`, by the shape of a value, never by the words that name one): attended shows a
+//!   card; unattended is refused outright, naming what was suspected, where, and a masked excerpt.
 //! - Unattended quiet hours, rolling hourly (6) / daily (20) budgets, per-pair limit, and a
 //!   persisted pause (`assistant_budget_state` settings row) lifted only when the user writes.
 //!   The budgets are switched off (`UNATTENDED_BUDGET_ENFORCED`): nothing below the quiet-hours check counts,
@@ -15,6 +16,7 @@
 //!   they hold is still held, exempt or not.
 //! - RAII claims (`BodyClaim` and `BudgetClaim`) release automatically on any refusal or failed
 //!   delivery unless `.keep()` is called after delivery succeeds.
+use super::secret_guard::{find_secrets, SecretFinding};
 use crate::{
     api,
     assistant::{
@@ -50,7 +52,6 @@ const DAY_MS: i64 = 24 * HOUR_MS;
 pub(crate) const QUIET_HOURS_REFUSAL: &str = "Quiet hours: nothing PPM started on its own may reach a manager chat now, so nothing was sent. Report to the user instead; they read it when quiet hours end.";
 pub(crate) const PAUSED_REFUSAL: &str = "Refused: PPM Assistant has paused messaging manager chats on its own until the user replies. Tell the user what you wanted to ask.";
 pub(crate) const DUPLICATE_REFUSAL: &str = "Already sent: the same message went to this manager chat within the last hour, so it was not sent again.";
-pub(crate) const SECRET_REFUSAL: &str = "Refused: the message looks like it holds a secret (a key, a token or a password), and nobody is here to approve it. Tell the user instead, without the secret.";
 pub(crate) const UNATTENDED_MANAGERS_ONLY: &str = "Refused without asking the user: PPM started this turn on its own to report news, so nothing that changes data or needs approval runs in it. Tell the user what you would do and let them ask for it. In such a turn you may only ask a project's manager chat for status.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,29 +85,28 @@ pub(crate) struct ReserveError {
     pub(crate) paused_now: bool,
 }
 
-pub(crate) fn looks_like_secret(raw: &str, ppm_wrote: &[String]) -> bool {
+/// The values in `raw` that look like secrets (`secret_guard`). `ppm_wrote` is text PPM itself put in front of the
+/// Assistant (restart news): a name-and-value stretch quoted from it is not a finding, but a value shaped like a
+/// key or token is one wherever it came from, and so is anything that hides behind a quoted stretch.
+pub(crate) fn secret_findings(raw: &str, ppm_wrote: &[String]) -> Vec<SecretFinding> {
     let text: String = raw.chars().filter(|c| !matches!(c, '\u{1}'..='\u{3}')).collect();
-    if crate::assistant::telegram::redact::redact_secrets(&text).1 == 0 {
-        return false;
+    let found = find_secrets(&text);
+    if found.is_empty() || ppm_wrote.is_empty() {
+        return found;
     }
-    if ppm_wrote.is_empty() {
-        return true;
-    }
-    let matches = crate::assistant::telegram::redact::secret_matches(&text);
-    if matches.is_empty() {
-        return true;
-    }
-    if matches
-        .iter()
-        .any(|m| !m.named || !ppm_wrote.iter().any(|p| p.contains(&m.text)))
-    {
-        return true;
+    let quoted = |f: &SecretFinding| f.named && ppm_wrote.iter().any(|p| p.contains(&f.raw));
+    if found.iter().any(|f| !quoted(f)) {
+        return found.into_iter().filter(|f| !quoted(f)).collect();
     }
     let mut rest = text;
-    for m in &matches {
-        rest = rest.replace(&m.text, " ");
+    for f in &found {
+        rest = rest.replace(&f.raw, " ");
     }
-    crate::assistant::telegram::redact::redact_secrets(&rest).1 > 0
+    find_secrets(&rest)
+}
+
+pub(crate) fn looks_like_secret(raw: &str, ppm_wrote: &[String]) -> bool {
+    !secret_findings(raw, ppm_wrote).is_empty()
 }
 
 fn pair_key(assistant: &str, manager: &str) -> String {
@@ -997,9 +997,37 @@ mod tests {
         assert!(looks_like_secret("Reset password: BE builds the link; also password=real_secret", &wrote));
         // Control-char smuggling inside a secret cannot evade detection.
         assert!(looks_like_secret("pass\u{1}word=real_secret", &wrote));
-        // Wrong project's restart text does not exempt.
+        // A title that only says "password:" holds no secret value, with or without restart text.
         let other = restart_text_carried(&items, "beta");
-        assert!(looks_like_secret("Please resume chat \"Reset password: BE builds the link\"", &other));
+        assert!(!looks_like_secret("Please resume chat \"Reset password: BE builds the link\"", &other));
+    }
+
+    #[test]
+    fn a_quoted_name_and_value_is_exempt_only_for_the_project_whose_restart_news_wrote_it() {
+        use crate::assistant::{restart_news::restart_text_carried, wake::WakeItem};
+
+        let items = vec![WakeItem {
+            key: "restart:100".into(),
+            at: 100,
+            urgent: true,
+            cap_exempt: true,
+            watch: None,
+            news: Some(json!({"kind":"restart","restart":{"restarts":[],"chats":[],"backgroundChats":[
+                {"sessionId":"bg-1","projectName":"alpha","title":"Bg sync",
+                 "tasks":[{"taskId":"t1","description":"sync","command":"curl https://x/?token=demo123456789"}]}
+            ]}})),
+        }];
+        let said = "Stopped command was: curl https://x/?token=demo123456789";
+        let alpha = restart_text_carried(&items, "alpha");
+        assert!(!looks_like_secret(said, &alpha));
+        // The same words from a message about another project's news are a value PPM did not write for it.
+        assert!(looks_like_secret(said, &restart_text_carried(&items, "beta")));
+        assert!(looks_like_secret(said, &[]));
+        // Something else that hides behind the quoted stretch is still found.
+        let sneaky = format!("{said} and sk-{}", "z".repeat(28));
+        let findings = secret_findings(&sneaky, &alpha);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, "API key");
     }
 
     fn sqlite_store() -> (tempfile::NamedTempFile, std::path::PathBuf) {
