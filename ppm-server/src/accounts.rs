@@ -19,6 +19,7 @@ pub(crate) mod codex_credit_hold;
 pub(crate) mod codex_fallback;
 pub(crate) mod codex_daily_guard;
 pub(crate) mod codex_reserve;
+pub(crate) mod codex_reserve_route;
 pub(crate) mod chat_work_kind;
 pub(crate) mod usage_caps;
 pub(crate) mod oauth;
