@@ -1,14 +1,20 @@
 /**
  * Find in chat, Messenger/Telegram style (ppm/204): the first hit is the newest message, Enter steps to
- * older ones (loading earlier pages when the loaded ones run out), Shift+Enter back to newer ones, and a
- * transcript that changes under the bar (streaming, a new message, a page landing) never pulls the
- * reader's scroll back to the current hit — only typing or stepping scrolls.
+ * older ones (loading earlier pages when the loaded ones run out), Shift+Enter back to newer ones, there
+ * is no wrap-around at either end, and a transcript that changes under the bar (streaming, a new
+ * message, a page landing) never pulls the reader's scroll back to the current hit — only typing or
+ * stepping scrolls.
+ *
+ * `hasOlder` is "there is more history to open" (older pages *or* folded compact segments, `hasMore` in
+ * message-list.tsx); `onLoadOlder` is the transcript's own `loadMore` (it holds the reader's place while
+ * a page goes in above), and may resolve before the page is on screen; `loadError` is its failure text.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { act } from "react";
 import { installDom, installGlobal, uninstallDom, mount, type Mounted } from "./helpers/react-dom";
 
 installDom();
+setDefaultTimeout(15000); // the older-history cases wait on paced loads
 installGlobal("MutationObserver", (window as unknown as { MutationObserver: unknown }).MutationObserver);
 afterAll(() => uninstallDom());
 
@@ -26,6 +32,9 @@ function transcript(ids: string[]): HTMLElement {
 }
 const row = (id: string, text: string) => `<div data-msg-id="${id}"><p>${text}</p></div>`;
 const wait = (ms: number) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+async function until(cond: () => boolean, ms = 1500) {
+  for (let t = 0; t < ms && !cond(); t += 25) await wait(25);
+}
 
 describe("findRanges order (ppm/204)", () => {
   afterEach(() => { document.body.innerHTML = ""; });
@@ -64,9 +73,12 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
     delete proto().scrollIntoView;
   });
 
-  async function open(ids: string[], props: { hasOlder?: boolean; onLoadOlder?: () => unknown } = {}) {
+  type Props = { hasOlder?: boolean; onLoadOlder?: () => unknown; loadError?: string | null };
+  const element = (props: Props) => <ChatFindBar root={root} openSignal={1} {...(props as object)} />;
+
+  async function open(ids: string[], props: Props = {}) {
     root = transcript(ids);
-    view = await mount(<ChatFindBar root={root} openSignal={1} {...(props as object)} />);
+    view = await mount(element(props));
     const input = document.querySelector<HTMLInputElement>("[data-chat-find-bar] input")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "needle");
@@ -75,9 +87,10 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
     await wait(160);
     return input;
   }
+  const bar = () => document.querySelector("[data-chat-find-bar]")!.textContent ?? "";
   const count = () => document.querySelector("[data-chat-find-count]")!.textContent;
-  const key = (input: HTMLInputElement, shiftKey = false) =>
-    act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey, bubbles: true })); });
+  const key = (input: HTMLInputElement, k = "Enter", shiftKey = false) =>
+    act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: k, shiftKey, bubbles: true })); });
   /** The message the highlighted "current" match sits in. */
   const current = () => {
     const last = painted.filter((p) => p.name === lib.FIND_CURRENT_HIGHLIGHT).at(-1);
@@ -94,8 +107,26 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
     expect(count()).toBe("2 of 3");
     expect(current()).toBe("m2");
     expect(scrolledTo()).toBe("m2");
-    await key(input, true);
+    await key(input, "Enter", true);
     expect(current()).toBe("m3");
+  });
+
+  it("does not wrap: at the oldest match Enter stays and says so, at the newest Shift+Enter stays", async () => {
+    const input = await open(["m1", "m2", "m3"]);
+    await key(input, "Enter", true);
+    expect(count()).toBe("1 of 3");
+    expect(current()).toBe("m3");
+    expect(bar()).not.toContain("No more results");
+    await key(input);
+    await key(input);
+    expect(count()).toBe("3 of 3");
+    await key(input);
+    expect(count()).toBe("3 of 3");
+    expect(current()).toBe("m1");
+    expect(bar()).toContain("No more results");
+    await key(input, "Enter", true);
+    expect(count()).toBe("2 of 3");
+    expect(bar()).not.toContain("No more results");
   });
 
   it("does not scroll again when the transcript changes under the bar", async () => {
@@ -137,33 +168,132 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
     expect(scrolls).toHaveLength(0);
   });
 
-  it("loads earlier messages when stepping past the oldest loaded match, and goes on to the match found there", async () => {
-    let loads = 0;
-    const input = await open(["m1", "m2"], {
-      hasOlder: true,
-      // Page one holds no match; page two does. A page lands as rows prepended to the transcript.
-      onLoadOlder: async () => {
-        loads += 1;
-        await Promise.resolve();
-        root.insertAdjacentHTML("afterbegin", loads === 1 ? row("p1", "nothing here") : row("p2", "p2 says needle"));
-      },
+  describe("older history", () => {
+    it("loads earlier messages when stepping past the oldest loaded match, and goes on to the match found there", async () => {
+      let loads = 0;
+      const input = await open(["m1", "m2"], {
+        hasOlder: true,
+        // Page one holds no match; page two does. A page lands as rows prepended to the transcript.
+        onLoadOlder: async () => {
+          loads += 1;
+          await Promise.resolve();
+          root.insertAdjacentHTML("afterbegin", loads === 1 ? row("p1", "nothing here") : row("p2", "p2 says needle"));
+        },
+      });
+      await key(input); // m1, the oldest loaded
+      expect(count()).toBe("2 of 2+"); // more history exists, so the total is only what is loaded
+      await key(input); // nothing older loaded, but older pages exist
+      await until(() => current() === "p2");
+      expect(loads).toBe(2);
+      expect(count()).toBe("3 of 3+");
+      expect(scrolledTo()).toBe("p2");
     });
-    await key(input); // m1, the oldest loaded
-    expect(count()).toBe("2 of 2");
-    await key(input); // nothing older loaded, but older pages exist
-    await wait(900);
-    expect(loads).toBe(2);
-    expect(count()).toBe("3 of 3");
-    expect(current()).toBe("p2");
-    expect(scrolledTo()).toBe("p2");
-  });
 
-  it("does not load earlier messages while there are still older matches on screen", async () => {
-    let loads = 0;
-    const input = await open(["m1", "m2", "m3"], { hasOlder: true, onLoadOlder: () => { loads += 1; } });
-    await key(input);
-    await wait(450);
-    expect(loads).toBe(0);
-    expect(count()).toBe("2 of 3");
+    it("does not load earlier messages while there are still older matches on screen", async () => {
+      let loads = 0;
+      const input = await open(["m1", "m2", "m3"], { hasOlder: true, onLoadOlder: () => { loads += 1; } });
+      await key(input);
+      await wait(450);
+      expect(loads).toBe(0);
+      expect(count()).toBe("2 of 3+");
+    });
+
+    it("a page with no match leaves the reader's position alone", async () => {
+      let loads = 0;
+      const input = await open(["m1", "m2"], {
+        hasOlder: true,
+        onLoadOlder: async () => {
+          loads += 1;
+          await Promise.resolve();
+          root.insertAdjacentHTML("afterbegin", row(`p${loads}`, "nothing here"));
+        },
+      });
+      await key(input); // m1
+      root.scrollTop = 500;
+      scrolls.length = 0;
+      await key(input);
+      await until(() => loads >= 3);
+      expect(loads).toBeGreaterThanOrEqual(3);
+      expect(root.scrollTop).toBe(500);
+      expect(scrolls).toHaveLength(0);
+      expect(bar()).toContain("Searching older");
+      await key(input, "Escape");
+    });
+
+    it("does not say there is nothing more while folded or unloaded history is left, and stops after 10 pages per Enter", async () => {
+      let loads = 0;
+      // The loader resolves and nothing lands: a page another load was already fetching, say.
+      const input = await open(["m1"], { hasOlder: true, onLoadOlder: () => { loads += 1; } });
+      await key(input);
+      await until(() => loads >= 10, 8000);
+      await wait(500);
+      expect(loads).toBe(10);
+      expect(bar()).toContain("Keep searching older");
+      expect(bar()).not.toContain("No more results");
+      await key(input); // Enter again goes on, for 10 more
+      await until(() => loads >= 20, 8000);
+      await wait(500);
+      expect(loads).toBe(20);
+    }, 30000);
+
+    it("stops loading when the bar is closed", async () => {
+      let loads = 0;
+      const input = await open(["m1"], { hasOlder: true, onLoadOlder: () => { loads += 1; } });
+      await key(input);
+      await until(() => loads >= 2);
+      expect(loads).toBeGreaterThanOrEqual(2); // it was loading, so stopping is something it did
+      await key(input, "Escape");
+      const at = loads;
+      await wait(800);
+      expect(loads).toBe(at);
+    });
+
+    it("stops loading on Shift+Enter, and when the query changes", async () => {
+      let loads = 0;
+      const input = await open(["m1"], { hasOlder: true, onLoadOlder: () => { loads += 1; } });
+      await key(input);
+      await until(() => loads >= 2);
+      expect(loads).toBeGreaterThanOrEqual(2);
+      await key(input, "Enter", true);
+      let at = loads;
+      await wait(800);
+      expect(loads).toBe(at);
+      await key(input);
+      await until(() => loads >= at + 2);
+      expect(loads).toBeGreaterThanOrEqual(at + 2);
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "needl");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      at = loads;
+      await wait(800);
+      expect(loads).toBeLessThanOrEqual(at + 1); // a call already in flight is not taken back
+      const settled = loads;
+      await wait(500);
+      expect(loads).toBe(settled);
+    });
+
+    it("stops and shows the failure when the page could not be loaded", async () => {
+      let loads = 0;
+      const input = await open(["m1"], { hasOlder: true, onLoadOlder: () => { loads += 1; } });
+      await key(input);
+      await until(() => loads >= 2);
+      expect(loads).toBeGreaterThanOrEqual(2);
+      await act(async () => { await view!.rerender(element({ hasOlder: true, onLoadOlder: () => { loads += 1; }, loadError: "Could not load previous conversation" })); });
+      await wait(100);
+      const at = loads;
+      await wait(800);
+      expect(loads).toBe(at);
+      expect(bar()).toContain("Could not load previous conversation");
+      expect(bar()).not.toContain("Searching older");
+    });
+
+    it("says there is nothing more once the history is all open", async () => {
+      const input = await open(["m1", "m2"], { hasOlder: false });
+      await key(input);
+      await key(input);
+      expect(count()).toBe("2 of 2");
+      expect(bar()).toContain("No more results");
+    });
   });
 });
