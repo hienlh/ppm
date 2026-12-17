@@ -425,6 +425,20 @@ describe("<ChatFindBar> order and scroll (ppm/204)", () => {
       expect(names()).not.toContain("Load earlier messages");
     }, 30000);
 
+    it("keeps a way to load older history when the transcript's own load fails after the pages are used up", async () => {
+      let loads = 0;
+      const load = () => { loads += 1; };
+      const input = await open(["m1"], { hasOlder: true, onLoadOlder: load });
+      await key(input);
+      await until(() => loads >= 10, 8000);
+      await wait(300);
+      await act(async () => { await view!.rerender(element({ hasOlder: true, onLoadOlder: load, loadError: "Could not load previous conversation" })); });
+      const names = [...document.querySelectorAll("[data-chat-find-bar] button")].map((b) => b.textContent);
+      expect(bar()).toContain("Could not load previous conversation");
+      expect(names).toContain("Load earlier messages");
+      expect(names).not.toContain("Keep searching older");
+    }, 30000);
+
     it("no longer claims to search only what is loaded", async () => {
       await open(["m1"], { hasOlder: true, onLoadOlder: () => {} });
       expect(bar()).not.toContain("Searches the messages loaded here");

@@ -292,7 +292,7 @@ export function ChatFindBar({ root, openSignal, hasOlder, onLoadOlder, loading, 
           <button type="button" className="text-primary hover:underline" onClick={() => step(1)}>Keep searching older</button>
         </p>
       )}
-      {hasOlder && onLoadOlder && older !== "capped" && (
+      {hasOlder && onLoadOlder && (older !== "capped" || !!loadError) && (
         <p className="text-[11px] text-text-subtle">
           <button type="button" className="text-primary hover:underline" onClick={() => { void onLoadOlder(); }}>Load earlier messages</button>
         </p>
