@@ -151,7 +151,7 @@ function whereIsAssistant(): { dockId: string | null; floatingId: string | null;
 let focusBeforeShow: HTMLElement | null = null;
 
 /**
- * The rail button, the hidden panel's strip and Ctrl+J. The side panel shows or hides; a grid tab
+ * The status bar's Assistant pill and Ctrl+J. The side panel shows or hides; a grid tab
  * comes forward (or moves into the panel, if that is where the user keeps it); a floating window
  * the user popped out keeps its old behaviour (in front: minimize, else come forward). With
  * `focusComposer` (the keyboard), the cursor lands in the Assistant's message box.

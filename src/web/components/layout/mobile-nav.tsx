@@ -1,6 +1,5 @@
-import { AssistantWaitingCounts } from "@/components/assistant/waiting-counts";
+import { AssistantMobilePill } from "@/components/assistant/assistant-mobile-pill";
 import { isMinimalTab } from "@/lib/minimal-mode";
-import { useAssistantWaitingTotal } from "@/stores/assistant-waiting-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useState, useCallback, useMemo } from "react";
 import {
@@ -44,7 +43,6 @@ interface MobileNavProps { onMenuPress: () => void; onProjectsPress: () => void;
 
 export function MobileNav({ onMenuPress, onProjectsPress }: MobileNavProps) {
   const minimalMode = useSettingsStore((s) => s.minimalMode);
-  const assistantWaiting = useAssistantWaitingTotal(!minimalMode);
   const focusedPanelId = usePanelStore((s) => s.focusedPanelId);
   const panels = usePanelStore((s) => s.panels);
   const grid = usePanelStore((s) => s.grid);
@@ -273,19 +271,10 @@ export function MobileNav({ onMenuPress, onProjectsPress }: MobileNavProps) {
         <div className="flex items-center shrink-0 border-r border-border">
           <button
             onClick={onMenuPress}
-            aria-label={assistantWaiting ? `Open menu · ${assistantWaiting} waiting on you` : "Open menu"}
+            aria-label="Open menu"
             className="relative flex items-center justify-center size-12 shrink-0 text-text-secondary"
           >
             <Menu className="size-5" />
-            {/* What waits on the user in the PPM Assistant: the menu is where its tile is. */}
-            {assistantWaiting > 0 && (
-              <span
-                className="absolute right-1.5 top-2 grid h-4 min-w-4 place-items-center rounded-full bg-surface px-1 text-[10px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--background)]"
-                data-menu-waiting=""
-              >
-                <AssistantWaitingCounts />
-              </span>
-            )}
           </button>
 
           <div className="w-px self-stretch bg-border shrink-0" />
@@ -363,6 +352,9 @@ export function MobileNav({ onMenuPress, onProjectsPress }: MobileNavProps) {
 
         {/* Screen kept awake while a turn runs; in the bar, so it covers no panel. */}
         <WakeLockMobileBadge />
+
+        {/* The one Assistant entry: total and dot, a tap opens the breakdown. Not in minimal mode. */}
+        <AssistantMobilePill enabled={!minimalMode} />
       </div>
 
       {/* Tab switcher sheet — replaces the old scrolling strip */}

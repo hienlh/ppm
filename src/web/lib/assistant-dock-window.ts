@@ -5,7 +5,8 @@
  * window record, its persistence and the window reconcile all stay as they were), but a window
  * whose payload carries `assistantDock: true` is not drawn by the window layer: the app shell
  * draws it as a fixed column on the right (`AssistantSideDock`) and the editor area shrinks
- * beside it. Hidden is the window's own `minimized` state, which leaves a narrow strip behind.
+ * beside it. Hidden is the window's own `minimized` state, which leaves nothing behind: the status bar's
+ * Assistant pill is the entry that shows it again.
  *
  * Kept free of React and of the stores so the window store, the layer, the dock and the tests
  * can all import it without import cycles.
@@ -39,9 +40,6 @@ export const DOCK_WIDTH = {
   /** What the editor area keeps at least, whatever the panel asks for. */
   editorMin: 480,
 } as const;
-
-/** The strip a hidden panel leaves: 36px, room for 24px icon buttons (design guidelines rule 3). */
-export const DOCK_STRIP_WIDTH = 36;
 
 interface WindowLike {
   kind: string;
@@ -121,8 +119,8 @@ export type AssistantToggleAction =
   | "to-side";
 
 /**
- * What Ctrl+J, the rail button and the hidden strip do. One decision for all three, so they can
- * never disagree.
+ * What Ctrl+J and the status bar's Assistant pill do. One decision for both, so they can never
+ * disagree.
  */
 export function decideAssistantToggle(input: {
   mobile: boolean;

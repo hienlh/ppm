@@ -8,16 +8,16 @@ export function findTourTarget(target: string): HTMLElement | undefined {
 }
 
 /**
- * Where the Assistant's side panel (or the strip it leaves when hidden) starts on a desktop, in
- * viewport pixels from the left; null when there is none. The panel is a column beside the editor,
- * so a card pinned to the screen's right edge would sit on top of it and its buttons.
+ * Where the Assistant's side panel starts on a desktop, in viewport pixels from the left; null
+ * when there is none (hidden, it leaves nothing). The panel is a column beside the editor, so a
+ * card pinned to the screen's right edge would sit on top of it and its buttons.
  */
 function useAssistantPanelEdge(mobile: boolean): number | null {
   const [edge, setEdge] = useState<number | null>(null);
   useEffect(() => {
     if (mobile) { setEdge(null); return; }
     const measure = () => {
-      const panel = document.querySelector<HTMLElement>("aside[data-assistant-dock], aside[data-assistant-dock-strip]");
+      const panel = document.querySelector<HTMLElement>("aside[data-assistant-dock]");
       const box = panel?.getBoundingClientRect();
       setEdge(box && box.width > 0 ? Math.round(box.left) : null);
     };

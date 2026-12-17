@@ -65,7 +65,7 @@ try {
       // The left sidebar is not listed: the bar starts at its edge, so it runs the full height by design.
       // Floating windows are not either: a window dragged down keeps a box past the layer, which clips
       // it, so they are checked by what is on top inside the bar (see the drag step below).
-      const sel = "[data-assistant-dock], [data-assistant-dock-strip], [data-window-layer]";
+      const sel = "[data-assistant-dock], [data-window-layer]";
       return [...document.querySelectorAll(sel)]
         .filter((e) => e.getClientRects().length && !e.closest("[data-status-bar]"))
         .map((e) => ({ what: e.getAttribute("aria-label") || e.getAttribute("data-window-kind") || e.tagName, bottom: e.getBoundingClientRect().bottom }))
@@ -94,7 +94,7 @@ try {
     near(bar.right, viewport.width, `${label}: bar reaches the right edge`);
     near(bar.bottom, viewport.height, `${label}: bar sits on the bottom edge`);
     near(bar.height, 26, `${label}: bar height`);
-    const sidebar = await rect(pg, "aside:not([data-assistant-dock]):not([data-assistant-dock-strip])");
+    const sidebar = await rect(pg, "aside:not([data-assistant-dock])");
     near(bar.left, sidebar.right, `${label}: bar starts at the sidebar's edge`, 2);
     await assertAboveBar(pg, label);
     return bar;
@@ -118,11 +118,13 @@ try {
   assert.ok(composerBox <= bar.top, `the composer ends above the bar (${composerBox} <= ${bar.top})`);
   await pg.screenshot({ path: join(out, "desktop-split-side-panel.png") });
 
-  // Hidden (Ctrl+J again), the panel leaves a 36px strip; the bar still runs under it.
+  // Hidden (Ctrl+J again), the panel leaves nothing (the status bar's Assistant pill is the way back);
+  // the bar still runs under the free space.
   await pg.keyboard.press("Control+J");
-  await pg.locator("[data-assistant-dock-strip]").waitFor({ timeout: 15000 });
-  await checkBar("side panel hidden to its strip");
-  await pg.screenshot({ path: join(out, "desktop-side-panel-strip.png") });
+  await pg.locator("[data-assistant-dock]").waitFor({ state: "detached", timeout: 15000 });
+  assert.equal(await pg.locator("[data-assistant-dock-strip]").count(), 0, "no strip is left behind");
+  await checkBar("side panel hidden");
+  await pg.screenshot({ path: join(out, "desktop-side-panel-hidden.png") });
   await pg.keyboard.press("Control+J");
   await pg.locator("[data-assistant-dock]").waitFor({ timeout: 15000 });
 

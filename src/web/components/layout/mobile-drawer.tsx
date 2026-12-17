@@ -1,9 +1,5 @@
-import { AssistantWaitingCounts } from "@/components/assistant/waiting-counts";
 import { useState, useEffect, useMemo, lazy, Suspense } from "react";
 import { X, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Settings, Smartphone, CalendarClock, Users } from "@/lib/icons";
-import { AssistantBotIcon } from "@/components/assistant/assistant-bot-icon";
-import { openAssistant } from "@/components/assistant/open-assistant";
-import { useAssistantWaitingTotal } from "@/stores/assistant-waiting-store";
 import { useShallow } from "zustand/react/shallow";
 import { useProjectStore } from "@/stores/project-store";
 import { useSettingsStore, type SidebarActiveTab } from "@/stores/settings-store";
@@ -67,7 +63,6 @@ interface FooterTileDef {
   badge?: FeatureBadgeId;
   /** A count that wants attention, drawn red on the icon. */
   alert?: number;
-  splitWaiting?: boolean;
   /** What that count is of, read out after the label ("likely bugs"). */
   alertLabel?: string;
   /** A plain count in the accent colour (Schedules: runs in the next 24 h). */
@@ -81,7 +76,7 @@ interface FooterTileDef {
 /** One utility tile in the drawer footer row — icon over a short single-line label, with an
  *  optional feature badge. Uniform size, and short labels ("Cloud", not "Cloud & Share") so
  *  every tile stays on one line at the narrowest phone width. */
-function FooterTile({ icon: Icon, label, badge, alert, splitWaiting, alertLabel, count, dot, testId, onClick }: FooterTileDef) {
+function FooterTile({ icon: Icon, label, badge, alert, alertLabel, count, dot, testId, onClick }: FooterTileDef) {
   return (
     <button
       onClick={onClick}
@@ -96,8 +91,8 @@ function FooterTile({ icon: Icon, label, badge, alert, splitWaiting, alertLabel,
         <Icon className="size-4" />
         <FeatureBadge id={badge} variant="corner" className="-top-2 -right-3" />
         {!!alert && (
-          <span aria-hidden={!splitWaiting} className={`absolute -right-2.5 -top-1.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full ${splitWaiting ? "bg-surface" : "bg-error"} px-[3px] text-[9px] font-semibold leading-none text-white`}>
-            {splitWaiting ? <AssistantWaitingCounts /> : alert > 9 ? "9+" : alert}
+          <span aria-hidden className="absolute -right-2.5 -top-1.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-error px-[3px] text-[9px] font-semibold leading-none text-white">
+            {alert > 9 ? "9+" : alert}
           </span>
         )}
         {!!count && (
@@ -171,7 +166,6 @@ export function MobileDrawer({ isOpen, onClose, initialTab }: MobileDrawerProps)
   }, [minimalMode]);
 
   const likelyBugs = useLogsBadgeCount();
-  const assistantWaiting = useAssistantWaitingTotal();
   // Read only while the drawer is open: the feed polls, and a closed drawer shows nothing.
   const schedules = useSchedulesRailSummary(isOpen && !minimalMode);
   const orgEnabled = useOrgEnabled();
@@ -195,8 +189,6 @@ export function MobileDrawer({ isOpen, onClose, initialTab }: MobileDrawerProps)
     { icon: Cloud, label: "Cloud", onClick: () => setCloudOpen(true) },
     // Also not a sidebar tab — settings open as their own tab here, window on desktop.
     { icon: Settings, label: "Settings", onClick: () => { onClose(); openSettings(); } },
-    // The Assistant as a full-screen tab; the red count is what waits on the user.
-    { icon: AssistantBotIcon, label: "Assistant", badge: "assistant", splitWaiting: true, alert: assistantWaiting, alertLabel: "waiting", onClick: () => { onClose(); openAssistant(); } },
     // The agent team, one level at a time, while the feature is on.
     ...(orgEnabled ? [{ icon: Users, label: "Team", testId: "org-chart", alert: orgNeeds, alertLabel: "waiting", onClick: () => { onClose(); openOrgChart(); } }] : []),
     // Every schedule of every project, as a full-screen tab.

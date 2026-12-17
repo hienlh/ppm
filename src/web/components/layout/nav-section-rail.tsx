@@ -1,11 +1,6 @@
-import { AssistantWaitingCounts } from "@/components/assistant/waiting-counts";
 import { useState, useRef, useEffect, useMemo, memo } from "react";
 import { createPortal } from "react-dom";
 import { Settings, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Smartphone, CalendarClock, Users } from "@/lib/icons";
-import { AssistantBotIcon } from "@/components/assistant/assistant-bot-icon";
-import { toggleAssistant } from "@/components/assistant/open-assistant";
-import { useAssistantWindowShown } from "@/components/assistant/use-assistant-window-shown";
-import { useAssistantWaitingTotal } from "@/stores/assistant-waiting-store";
 import { openExplorer } from "@/components/os-explorer/open-explorer";
 import { useOpenRemoteDesktop } from "@/components/remote-desktop/open-remote-desktop";
 import { useRemoteDesktopAvailable } from "@/components/remote-desktop/use-remote-desktop-available";
@@ -93,11 +88,10 @@ function NavItem({ icon: Icon, label, active, badge, featureBadge, onClick, drag
 }
 
 // Footer utility item: 32×32, 16px icon.
-function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, splitWaiting, count, dot, testId }: {
+function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, count, dot, testId }: {
   icon: React.ElementType; label: string; onClick?: () => void; active?: boolean; featureBadge?: FeatureBadgeId;
   /** A count that wants attention, drawn red in the corner. */
   alert?: number;
-  splitWaiting?: boolean;
   /** A plain count, drawn in the accent colour in the corner (Schedules: runs in the next 24 h). */
   count?: number;
   /** A red dot in the opposite corner: something needs a look (Schedules: a failed or stuck run). */
@@ -119,8 +113,8 @@ function FooterUtil({ icon: Icon, label, onClick, active, featureBadge, alert, s
       <Icon className="size-4" />
       <FeatureBadge id={featureBadge} variant="corner" />
       {!!alert && (
-        <span aria-hidden={!splitWaiting} className={`absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full ${splitWaiting ? "bg-surface" : "bg-error"} px-[3px] text-[9px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--rail)]`}>
-          {splitWaiting ? <AssistantWaitingCounts /> : alert > 9 ? "9+" : alert}
+        <span aria-hidden className="absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-error px-[3px] text-[9px] font-semibold leading-none text-white shadow-[0_0_0_1.5px_var(--rail)]">
+          {alert > 9 ? "9+" : alert}
         </span>
       )}
       {!!count && (
@@ -206,8 +200,6 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
 
   const likelyBugs = useLogsBadgeCount();
   const logsOpen = useWindowStore((s) => Object.values(s.windows).some((w) => w.kind === "logs" && w.state !== "minimized"));
-  const assistantWaiting = useAssistantWaitingTotal(!minimalMode);
-  const assistantShown = useAssistantWindowShown();
   const schedules = useSchedulesRailSummary(!minimalMode);
   const orgEnabled = useOrgEnabled();
   const orgNeeds = useOrgNeeds();
@@ -286,16 +278,6 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
         {androidAvailable && (
           <FooterUtil icon={Smartphone} label="Android" featureBadge="android" onClick={openAndroid} />
         )}
-        {/* The Assistant's window; the red count is what waits on the user, open or not. */}
-        <FooterUtil
-          icon={AssistantBotIcon}
-          label={assistantWaiting ? `PPM Assistant · ${assistantWaiting} waiting` : "PPM Assistant"}
-          alert={assistantWaiting}
-          splitWaiting
-          featureBadge="assistant"
-          active={assistantShown}
-          onClick={() => toggleAssistant()}
-        />
         {/* The agent team chart, only while the feature is on; the red count is chats waiting on the user. */}
         {orgEnabled && (
           <FooterUtil

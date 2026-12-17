@@ -1,6 +1,6 @@
 /**
- * Whether the Assistant's window is on screen (open and not minimized): the rail button reads
- * it to show itself pressed.
+ * Whether the Assistant's window is on screen (open and not minimized): the status bar's Assistant pill
+ * reads it to show itself pressed.
  */
 import { usePanelStore } from "@/stores/panel-store";
 import { windowIdFromPanelId } from "@/stores/panel-utils";

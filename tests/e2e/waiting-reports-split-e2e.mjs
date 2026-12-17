@@ -169,10 +169,17 @@ async function check(pg, name, height) {
 
 const desktop = await page({ viewport: { width: 1440, height: 900 } });
 const shown = await check(desktop, "desktop", 28);
-// The status bar's Assistant item says the same split rather than "7 waiting".
+// The status bar's Assistant pill is one total and one dot (red: an urgent card waits); hovering it
+// shows the same split the chip does.
 const pill = desktop.locator("[data-assistant-status]").first();
-assert.equal(await pill.locator("[data-waiting-decisions]").innerText(), "3");
-assert.equal(await pill.locator("[data-waiting-reports]").innerText(), "4");
+assert.equal(await pill.locator("[data-assistant-entry-total]").innerText(), "7");
+assert.equal(await pill.locator("[data-assistant-entry-dot]").getAttribute("data-assistant-entry-dot"), "red");
+await pill.hover();
+const popover = desktop.locator("[data-assistant-entry-popover]");
+await popover.waitFor({ timeout: 10000 });
+assert.equal(await popover.locator("[data-assistant-entry-row='decisions']").getAttribute("data-count"), "3");
+assert.equal(await popover.locator("[data-assistant-entry-row='reports']").getAttribute("data-count"), "4");
+await desktop.mouse.move(2, 2);
 const phone = await page({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 await check(phone, "phone", 26);
 

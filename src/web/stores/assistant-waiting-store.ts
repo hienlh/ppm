@@ -1,6 +1,6 @@
 /**
- * How many PPM Assistant cards wait on the user, in all and per project: the red count on the rail
- * button, the dock chip, the drawer tile and each manager chip. Fetched once (`GET /waiting`) by
+ * How many PPM Assistant cards wait on the user, in all and per project: the total and dot on the
+ * Assistant pill (status bar, phone nav), the dock chip and each manager chip. Fetched once (`GET /waiting`) by
  * the first reader, then kept current by `assistant:waiting_changed` (re-dispatched as a window
  * event by `useGlobalEvents`) and refetched after a `/ws/global` reconnect. Nothing polls.
  */
@@ -90,15 +90,6 @@ export function waitingSplitText(decisions: number, reports: number, separator =
   if (reports <= 0) return null;
   const reportWords = `${reports} report${reports === 1 ? "" : "s"}`;
   return decisions > 0 ? `${decisions} to decide${separator}${reportWords}` : reportWords;
-}
-
-/** The waiting counts in words for a label: the split, or "N waiting" from a server that sends none. */
-export function useAssistantWaitingWords(): string | null {
-  useEffect(() => ensureAssistantWaiting(), []);
-  const { total, decisions, reports, replies = 0 } = useAssistantWaitingStore();
-  if (!total) return null;
-  const base = (decisions !== undefined && reports !== undefined ? waitingSplitText(decisions, reports) : null) ?? (decisions ? `${decisions} to decide` : null);
-  return replies ? [base, `${replies} waiting for result`].filter(Boolean).join(" \u00b7 ") : (decisions !== undefined && reports !== undefined ? waitingSplitText(decisions, reports) : null) ?? `${total} waiting`;
 }
 
 /** Waiting cards per project name. */
