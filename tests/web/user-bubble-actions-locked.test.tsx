@@ -4,9 +4,10 @@
  * person could not tell whether the buttons existed. They are now drawn dimmed and inert while the turn
  * runs ("Available when the turn ends") and light up when it ends.
  *
- * Mounted through `MessageRows`, which already knows `isStreaming` and is where the lock is decided;
- * `chat-tab.tsx` must hand it the handlers unconditionally, which a source test pins because a
- * 1,900-line component is not mounted here.
+ * The lock is decided in `MessageList` (`actionsLocked` from its own `isStreaming`) and carried down
+ * through `MessageRows`; most tests mount `MessageRows` with `actionsLocked` given, and one mounts
+ * `MessageList` to pin that derivation. `chat-tab.tsx` must hand `MessageList` the handlers
+ * unconditionally, which a source test pins because a 1,900-line component is not mounted here.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -86,8 +87,8 @@ const buttonIn = (c: HTMLElement, id: string, label: "Edit" | "Fork") =>
 const isInert = (b: HTMLButtonElement) => b.disabled || b.getAttribute("aria-disabled") === "true";
 
 const TWO_MESSAGES = [
-  userMsg("u1", "em giao cho session cũ làm"),
-  userMsg("u2", "em ko làm"),
+  userMsg("u1", "First test message"),
+  userMsg("u2", "Second test message"),
 ];
 
 describe("Edit and Fork under a user message", () => {
@@ -145,8 +146,8 @@ describe("Edit and Fork under a user message", () => {
     expect(edit.className).not.toMatch(/opacity-\d+/);
     await click(edit);
     await click(fork);
-    expect(edited).toEqual([["em ko làm", "u1", "u2"]]);
-    expect(forked).toEqual([["em ko làm", "u1"]]);
+    expect(edited).toEqual([["Second test message", "u1", "u2"]]);
+    expect(forked).toEqual([["Second test message", "u1"]]);
   });
 
   it("are not offered at all on a message that is not a prompt the person sent, running or not", async () => {
@@ -259,7 +260,7 @@ describe("<MessageList> wiring", () => {
     await settle();
     expect(isInert(buttonIn(c, "u2", "Edit")!)).toBe(false);
     await click(buttonIn(c, "u2", "Edit"));
-    expect(edited).toEqual([["em ko làm", "u1", "u2"]]);
+    expect(edited).toEqual([["Second test message", "u1", "u2"]]);
   });
 });
 
