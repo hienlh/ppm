@@ -9,8 +9,9 @@
 //!   answered by its end.
 //! - A turn running at the deadline extends it: that turn's end settles the debt either way (a failed end is told as
 //!   the failure).
-//! - Not caught: a background task that ends inside a running turn is counted as answered by that turn's end, though
-//!   the CLI may answer its notification in a turn of its own afterwards.
+//! - A background task that ends inside a running turn is counted as answered by that turn's end, though the CLI may
+//!   answer its notification in a turn of its own afterwards. When PPM has to close that CLI first, the chat itself is
+//!   told what ended (`chat::background_wake`, ppm/371), and that wake opens a debt of its own if it goes unanswered.
 //! - The end of a background task within [`STOP_GRACE_MS`] of the user stopping the chat is not a wake: the stop is
 //!   what ended it, and nothing is owed.
 //! - Once told, further wakes of the chat are not told again until a turn ends.

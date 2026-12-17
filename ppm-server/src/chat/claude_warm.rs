@@ -106,7 +106,8 @@ pub(crate) enum Idle<T = Value> {
     Tick,
     /// The CLI cannot be handed to another turn; the reason is its teardown reason.
     Gone(&'static str),
-    /// A frame the chat shows between turns: the `prompt_suggestion` the CLI writes after a turn's `result`.
+    /// A frame the chat reads between turns: the `prompt_suggestion` the CLI writes after a turn's `result`, or a
+    /// background task's `task_notification`.
     Frame(Value),
 }
 
@@ -120,6 +121,8 @@ pub(crate) async fn idle_wait<T>(parked: &mut Parked, command: impl Future<Outpu
             Err(_) => Idle::Gone("stream_ended"),
             Ok(f) if matches!(f["type"].as_str(), Some("assistant" | "user" | "result" | "stream_event" | "control_request")) => Idle::Gone("idle_output"),
             Ok(f) if f["type"] == "prompt_suggestion" => Idle::Frame(f),
+            // A background task that ends between turns: the chat keeps its end for PPM's own note (ppm/371).
+            Ok(f) if f["type"] == "system" && f["subtype"] == "task_notification" => Idle::Frame(f),
             Ok(_) => Idle::Tick,
         },
         _ = tokio::time::sleep(Duration::from_secs(1)) => Idle::Tick,

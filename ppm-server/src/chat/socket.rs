@@ -2112,6 +2112,9 @@ struct Preview {
     bash_spies: super::bash_output::Spies,
     /// Set once a background task notification arrives after `done` until the follow-up turn ends.
     background_followup_active: bool,
+    /// The background tasks that ended since the last turn a message started (ppm/371): what PPM tells the chat when
+    /// its CLI could not answer them itself (`background_wake`).
+    task_ends: Vec<super::background_wake::TaskEnd>,
     /// Whether this chat owes the user a "Chat completed" (ppm/108).
     done_gate: crate::notifications::chat_notify::DoneGate,
     /// What the CLI's last `init` said of each MCP server, and which refused calls this chat was already told about
@@ -6922,6 +6925,8 @@ impl Turn {
                         if cut_turn{
                             let session=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
                             self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":"error_during_execution"}));
+                            // The CLI was answering a background task's end: PPM tells the chat what it cut (ppm/371).
+                            if notification_turn {self.wake_for_task_ends("released");}
                         }
                         return Ok(());
                     }
@@ -7327,6 +7332,10 @@ impl Turn {
                                 if terminal && p.shells.set_status(task_id,"stopped") {
                                     // TS: the shell's spy ends with its task.
                                     if let Some(tool_use)=p.shells.get(task_id).map(|s|s.tool_use_id.clone()) { p.bash_spies.stop(&tool_use); }
+                                }
+                                // Kept for PPM's own note, should this CLI not get to answer the end itself (ppm/371).
+                                if subtype == "task_notification" && terminal {
+                                    note_task_end(&mut p,&f);
                                 }
                             }
                             send_shells(&self.preview,&self.events,&self.id);
@@ -8020,6 +8029,8 @@ impl Turn {
                         if !notification_turn && f["origin"]["kind"]=="task-notification" && f["num_turns"].as_u64().unwrap_or(0)==0 && answer.is_empty() {
                             continue 'frames;
                         }
+                        // The CLI answered the task ends itself: nothing is left for PPM's own note (ppm/371).
+                        if notification_turn {self.preview.lock().unwrap().task_ends.clear();}
                         notification_turn=false;
                         grace=None;background_request=None;progressed=false;
                         let ended_in_error=std::mem::take(&mut turn_ended_in_error);
@@ -8131,6 +8142,14 @@ impl Turn {
                 }}
             }
         }
+    }
+}
+/// Records the end a terminal `task_notification` reports, with what the shell bar knows of its command (ppm/371).
+fn note_task_end(p:&mut Preview,f:&Value){
+    let task_id=f["task_id"].as_str().unwrap_or("");
+    let (command,known)=p.shells.get(task_id).map(|s|(s.command.clone(),s.output_path.clone())).unzip();
+    if let Some(end)=super::background_wake::task_end_of(f,command.as_deref(),known.as_deref(),jiff::Timestamp::now().as_millisecond()){
+        super::background_wake::note(&mut p.task_ends,end);
     }
 }
 /// The end of a CLI's output is no error when PPM ended its SDK host on purpose and the turn had been answered: only
@@ -8299,6 +8318,8 @@ async fn run(
                     if !preview.turn_client_ids.iter().any(|c| c == id) { preview.turn_client_ids.push(id.to_owned()); }
                 }
                 preview.reset_answer();
+                // Task ends before this message are this turn's to see, or were told already.
+                preview.task_ends.clear();
             }
             {
                 let mut cards=turn.cards.lock().unwrap();
@@ -8465,6 +8486,55 @@ impl Turn {
             end_live_tasks(&self.preview, &self.events, &self.id);
         }
     }
+    /// PPM closed or cut this chat's CLI while it was answering the end of a background task (ppm/371): the chat is told
+    /// itself, with what ended and the last lines of its output, behind any running turn. At most
+    /// `MAX_BACKGROUND_WAKES_PER_HOUR` a chat; past it the wake is only logged and the chat's manager hears of the
+    /// unanswered end through the chat alerts.
+    fn wake_for_task_ends(&self, why: &str) {
+        use super::background_wake as bw;
+        let (ends, session) = {
+            let mut p = self.preview.lock().unwrap();
+            (std::mem::take(&mut p.task_ends), p.canonical.clone().unwrap_or_else(|| self.id.clone()))
+        };
+        let now = jiff::Timestamp::now().as_millisecond();
+        let reason_text = if why == "idle_output" {
+            "your CLI could not answer it: PPM had already set your CLI aside between turns and closed it when it started a turn of its own"
+        } else {
+            "PPM had to close your CLI while it was opening a turn to answer it"
+        };
+        let what: Vec<String> = ends.iter().map(|e| format!("{} {}", e.task_id, e.status)).collect();
+        let reason = if what.is_empty() { format!("background task ended ({why})") } else { format!("background task ended ({why}): {}", what.join(", ")) };
+        if !bw::background_wake_allowed(&bw::recent(), &session, now) {
+            log_warn!("chat", "session={session} background wake skipped: {} a chat per hour already sent", bw::MAX_BACKGROUND_WAKES_PER_HOUR);
+            bw::record(bw::WakeRecord { at: now, session_id: session.clone(), kind: "background", reason, outcome: "skipped: hourly cap".into() });
+            for e in &ends {
+                crate::tasks::child_alerts::background_task_ended(session.clone(), &e.task_id, Some(e.command.as_str()).filter(|c| !c.is_empty()), &e.status);
+            }
+            return;
+        }
+        let text = bw::background_message(&ends, reason_text, bw::read_tail);
+        let (server, project, id) = (self.server.clone(), self.project.clone(), self.id.clone());
+        tokio::spawn(async move {
+            let sent = deliver_system_note(server, project, id, "claude".into(), text).await;
+            // A wake no turn answers is told to the chat's manager, as the memory guard's is.
+            if let (Ok(queued), Some(ports)) = (&sent, crate::assistant::telegram::ports::get()) {
+                let _ = ports.lifecycle.send(crate::assistant::telegram::ports::Lifecycle::Woken {
+                    session_id: session.clone(),
+                    by: crate::assistant::telegram::ports::WokenBy::Background,
+                    detail: format!("PPM told it {}", reason.trim_start_matches("background task ended ")),
+                    queued: *queued,
+                    sent_at: Some(now),
+                });
+            }
+            let outcome = match sent {
+                Ok(true) => "queued".to_owned(),
+                Ok(false) => "delivered".to_owned(),
+                Err(e) => format!("failed: {}", e.1),
+            };
+            log_info!("chat", "session={session} background wake {outcome} ({} task ends)", ends.len());
+            bw::record(bw::WakeRecord { at: now, session_id: session, kind: "background", reason, outcome });
+        });
+    }
     /// The parked CLI goes for `why` and the session's warm state with it, as a TS teardown does: the next turn starts
     /// cold saying why, and its trace opens a new run. `aborted` records it as PPM's stop (`traceAbort`).
     fn release_warm_claude(&mut self, why: &str, aborted: bool) {
@@ -8516,10 +8586,23 @@ impl Turn {
                 use super::claude_warm::Idle;
                 match super::claude_warm::idle_wait(parked, rx.recv(self.queue.is_empty())).await {
                     Idle::Command(cmd) => return cmd,
-                    Idle::Gone(why) => self.release_warm_claude(why, false),
+                    Idle::Gone(why) => {
+                        self.release_warm_claude(why, false);
+                        // A parked CLI writes turn output only when it opened a turn of its own: the answer to a
+                        // background task's end. It went with the CLI, so PPM tells the chat instead (ppm/371).
+                        if why == "idle_output" {
+                            self.wake_for_task_ends(why);
+                        }
+                    }
                     Idle::Tick => self.check_warm_claude(),
                     Idle::Frame(frame) => {
-                        self.native_suggestion(&frame);
+                        if frame["type"] == "system" && frame["subtype"] == "task_notification" {
+                            if is_terminal_task_status(task_status(&frame)) {
+                                note_task_end(&mut self.preview.lock().unwrap(), &frame);
+                            }
+                        } else {
+                            self.native_suggestion(&frame);
+                        }
                         self.check_warm_claude();
                     }
                 }
@@ -15718,6 +15801,9 @@ mod internal_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_suggestion_tests.rs"]
 mod suggestion_tests;
+#[cfg(all(test, unix))]
+#[path = "socket_background_wake_tests.rs"]
+mod background_wake_tests;
 #[cfg(test)]
 #[path = "socket_credit_tests.rs"]
 mod credit_tests;

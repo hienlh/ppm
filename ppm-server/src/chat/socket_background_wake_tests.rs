@@ -1,0 +1,187 @@
+//! ppm/371: a background task that ends a moment before the turn's last message makes the Claude CLI open a follow-up
+//! turn of its own right after the `result`. PPM has parked the CLI by then and closes it as `idle_output`; the chat
+//! must then hear what ended from PPM itself, as a system note with the task, its exit code and its last output lines.
+
+use super::*;
+
+/// Answers `initialize`, takes the prompt, runs `turn`, then stays alive on its input like a parked CLI.
+fn fake_cli(turn: &str) -> String {
+    format!(
+        r#"#!/usr/bin/env python3
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+init = json.loads(sys.stdin.readline())
+send({{"type": "control_response", "response": {{"subtype": "success", "request_id": init["request_id"], "response": {{}}}}}})
+while True:
+    user = json.loads(sys.stdin.readline())
+    if user.get("type") == "user":
+        break
+sid = user["session_id"]
+def assistant(uuid, text):
+    send({{"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": uuid,
+          "message": {{"role": "assistant", "content": [{{"type": "text", "text": text}}]}}}})
+def result():
+    send({{"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "ok"}})
+{turn}
+for _ in sys.stdin:
+    pass
+"#
+    )
+}
+
+struct Rig {
+    _tmp: tempfile::TempDir,
+    preview: Arc<Mutex<Preview>>,
+    /// The command the chat actor took next with its CLI parked.
+    task: tokio::task::JoinHandle<Option<Value>>,
+    _commands: mpsc::Sender<Value>,
+    sid: String,
+    output: std::path::PathBuf,
+}
+
+/// Runs one turn against the script `turn` (`OUT` in it is replaced by the task's output file), then waits for the
+/// chat's next command with the CLI parked, as the chat actor does between turns.
+async fn run_turn(turn: &str) -> Rig {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("demo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let home = tmp.path().join("ppm-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let server = crate::test_server(home);
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy()]).unwrap();
+    let output = tmp.path().join("bg1.output");
+    std::fs::write(&output, "running waiting-window-e2e.mjs\r\n\u{1b}[31mcode: 'ERR_UNSUPPORTED_ESM_URL_SCHEME'\u{1b}[0m\r\n").unwrap();
+    let dir = tmp.path().join("cli");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cli_path = dir.join("fake-claude.py");
+    let script = turn.replace("OUT", &output.to_string_lossy());
+    crate::test_fakes::write_fake(&cli_path, &fake_cli(&script));
+
+    let sid = uuid::Uuid::new_v4().to_string();
+    let (events_tx, _events_rx) = broadcast::channel(256);
+    let state = Arc::new(Mutex::new(json!({"sessionId":sid,"phase":"idle","pendingApproval":null})));
+    let cards: Arc<Mutex<Cards>> = Default::default();
+    let preview: Arc<Mutex<Preview>> = Default::default();
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (wakes_tx, wakes_rx) = mpsc::channel(4);
+    let (deleted_tx, deleted_rx) = tokio::sync::watch::channel(false);
+    let delete_scope = server.chats.begin_scope();
+    let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut turn = Turn {
+        provider: Provider::Claude,
+        acp: None,
+        claude_warm: None,
+        cancel_origin: None,
+        last_error: None,
+        cards: cards.clone(),
+        acks: Default::default(),
+        preview: preview.clone(),
+        project: "demo".into(),
+        server: server.clone(),
+        id: sid.clone(),
+        cwd: proj.clone(),
+        events: events_tx.clone(),
+        state: state.clone(),
+        deleted: deleted.clone(),
+        delete_scope: delete_scope.clone(),
+        started: false,
+        queue: Default::default(),
+        held_cards: Vec::new(),
+        trace: Arc::new(Mutex::new(crate::session_trace::Recorder::new(
+            (*server.home).clone(),
+            sid.clone(),
+            "claude",
+            server.vault.scrubber.clone(),
+            Box::new(Vec::new),
+        ))),
+        bash_spy_tasks: Default::default(),
+    };
+    server.chats.0.lock().unwrap().insert(
+        format!("demo/{sid}"),
+        Handle {
+            server: server.weak.clone(),
+            project_path: proj.clone(),
+            project: "demo".into(),
+            provider: Provider::Claude,
+            wakes: wakes_tx,
+            deleted_signal: deleted_tx,
+            acks: turn.acks.clone(),
+            ack_timeout: std::time::Duration::from_secs(10),
+            cards,
+            tab_results: broadcast::channel(1).0,
+            preview: preview.clone(),
+            commands: cmd_tx.clone(),
+            events: events_tx,
+            state,
+            deleted,
+            delete_scope,
+        },
+    );
+    let mut inbox = CommandInbox::new(cmd_rx, wakes_rx, deleted_rx, turn.acks.clone());
+    let cli = cli_path.as_os_str().to_os_string();
+    let task = tokio::spawn(async move {
+        let msg = json!({"type":"message","content":"go","permissionMode":"bypassPermissions","clientMessageId":uuid::Uuid::new_v4().to_string(),"_fromUserSocket":true});
+        turn.execute_with_cli(msg, false, &mut inbox, cli).await.expect("the turn runs");
+        assert!(turn.claude_warm.is_some(), "the CLI is parked after the turn");
+        turn.next_idle_command(&mut inbox).await
+    });
+    Rig { _tmp: tmp, preview, task, _commands: cmd_tx, sid, output }
+}
+
+/// The task fails before the turn's last message; the CLI then opens its own turn to answer it.
+const RACE: &str = "send({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'session_id': sid})\n\
+send({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'status': 'failed', 'output_file': 'OUT', 'summary': 'Background command \"Run the e2e\" failed with exit code 1', 'session_id': sid})\n\
+assistant('a-1', 'The e2e runs; I will continue when it finishes.')\n\
+result()\n\
+time.sleep(0.3)\n\
+send({'type': 'stream_event', 'session_id': sid, 'event': {'type': 'message_start'}})";
+
+#[tokio::test]
+async fn a_follow_up_the_parked_cli_could_not_answer_reaches_the_chat_from_ppm() {
+    let rig = run_turn(RACE).await;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(20), rig.task).await.expect("a command came").unwrap().expect("not closed");
+    assert_eq!(next["type"], "message", "{next}");
+    assert_eq!(next["_systemTurn"], true, "{next}");
+    assert_eq!(next["priority"], "later", "{next}");
+    let text = next["content"].as_str().unwrap();
+    assert!(text.starts_with("[PPM] This message was written by PPM"), "{text}");
+    assert!(text.contains("failed, exit code 1 (task bg1"), "{text}");
+    assert!(text.contains("code: 'ERR_UNSUPPORTED_ESM_URL_SCHEME'"), "the output tail, ANSI stripped: {text}");
+    assert!(text.contains(&format!("Last lines of {}", rig.output.to_string_lossy())), "{text}");
+    let p = rig.preview.lock().unwrap();
+    assert!(!p.warm, "the CLI that started a turn of its own was closed");
+    assert!(p.task_ends.is_empty(), "the ends were handed to the note");
+    drop(p);
+    let logged = crate::chat::background_wake::recent().into_iter().rev().find(|r| r.session_id == rig.sid);
+    // The log entry is written once the note is handed over; it races the command we just read, so wait briefly.
+    let logged = match logged {
+        Some(l) => l,
+        None => {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            crate::chat::background_wake::recent().into_iter().rev().find(|r| r.session_id == rig.sid).expect("the wake is logged")
+        }
+    };
+    assert_eq!(logged.kind, "background");
+    assert!(logged.reason.contains("bg1 failed"), "{logged:?}");
+}
+
+/// The CLI answers a task that ends after the turn's result itself: PPM keeps reading, sends no note of its own.
+#[tokio::test]
+async fn a_follow_up_the_cli_answers_itself_needs_no_note() {
+    let script = "send({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'session_id': sid})\n\
+assistant('a-1', 'started it')\n\
+result()\n\
+send({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg1', 'tool_use_id': 'toolu_bg', 'status': 'completed', 'output_file': 'OUT', 'summary': 'done (exit code 0)', 'session_id': sid})\n\
+assistant('a-2', 'it finished')\n\
+result()";
+    let rig = run_turn(script).await;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), rig.task).await;
+    assert!(next.is_err(), "nothing was sent to the chat: {next:?}");
+    assert!(rig.preview.lock().unwrap().task_ends.is_empty(), "the CLI's own answer settled the end");
+    assert!(crate::chat::background_wake::recent().iter().all(|r| r.session_id != rig.sid));
+}

@@ -186,6 +186,14 @@ pub(crate) async fn send_memory_wake(
                 waits::WakeWhy::Free => format!("memory came back ({asked} GB free asked)"),
                 waits::WakeWhy::Expired => format!("its memory wait ran out ({asked} GB free asked)"),
             };
+            // Listed by the PPM Assistant's `background_work` tool with PPM's other wakes (ppm/371).
+            crate::chat::background_wake::record(crate::chat::background_wake::WakeRecord {
+                at: sent_at,
+                session_id: canon(&w.session_id),
+                kind: "memory",
+                reason: detail.clone(),
+                outcome: if queued { "queued" } else { "delivered" }.into(),
+            });
             publish(crate::assistant::telegram::ports::Lifecycle::Woken {
                 session_id: canon(&w.session_id),
                 by: crate::assistant::telegram::ports::WokenBy::Memory,
