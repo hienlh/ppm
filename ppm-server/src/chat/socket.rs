@@ -6354,6 +6354,15 @@ impl Turn {
         // The turn is over but the CLI stays up for its background tasks: what waits in the queue goes to it now, as
         // TS's `later` push does (the CLI runs it once its turn ends, whatever runs in the background).
         let mut send_queued = false;
+        // A background task has ended since the CLI was last silent for `OWED_TURN_WAIT`: it may still open a turn to answer
+        // it, which it does within 0.1 s of the turn before. Until then it is not put away (ppm/200: the parked CLI was
+        // closed as `idle_output` and the answer lost). No turn settles it: the CLI may owe one for each task.
+        let mut owed = false;
+        // When that silence is over: counted from the turn's end, whatever frames come meanwhile.
+        let mut owed_until = None::<tokio::time::Instant>;
+        // The `done` of a delivery that ran no turn, held back for as long: the CLI closes the first of two tasks that end
+        // together this way and then opens a turn for the second.
+        let mut held_done = None::<Value>;
         enum GateComplete {
             Bypass {
                 id: String,
@@ -6570,6 +6579,7 @@ impl Turn {
                     // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
                     // again above (or, after output, nothing was), and its turn is the one now running.
                     if let Some((next_id,next))=steered.pop_back(){
+                        owed_until=None;held_done=None;
                         for (id,_) in steered.drain(..){self.take_queued_id(&id);}
                         self.take_queued_id(&next_id);
                         if !progressed{
@@ -6584,6 +6594,12 @@ impl Turn {
                             }
                         }
                     }
+                }
+                _=async {match owed_until {Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await}},if ended && steered.is_empty() && retry_at.is_none()=>{
+                    // Nothing more came. A task still running keeps the CLI up, as at any turn's end.
+                    owed=false;owed_until=None;
+                    if let Some(done)=held_done.take(){self.claude_done(done);}
+                    if live_tasks.is_empty(){break 'frames;}
                 }
                 _=async {match turn_budget {Some((deadline,_))=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
                     let ms=turn_budget.map_or(0,|(_,ms)|ms);
@@ -6625,6 +6641,7 @@ impl Turn {
                     // while the CLI's own follow-up turn has not written yet. TS's `abortQuery` ends that stream and the
                     // work with it, the follow-up unanswered; the next message starts a new CLI.
                     Some("release_idle") if ended || self.preview.lock().unwrap().background_followup_active=>{
+                        if let Some(done)=held_done.take(){self.claude_done(done);}
                         // A turn the CLI opened by itself is cut here: it ends as failed, said in the chat and kept in the
                         // trace before the abort (TS 1161b27fc `announceReleasedMidTurn`), rather than simply vanishing.
                         if self.preview.lock().unwrap().background_followup_active {
@@ -6891,12 +6908,15 @@ impl Turn {
                 frame=conn.receive(),if retry_at.is_none()=>{let f=match frame{
                     Ok(f)=>f,
                     // PPM ended the SDK host itself while the answered turn only waited on its background work: nothing
-                    // failed and nothing was being said, so the turn ends here without a red line.
-                    Err(_) if ends_without_error(conn.ended_on_purpose(),ended,self.preview.lock().unwrap().background_followup_active)=>{
+                    // failed and nothing was being said, so the turn ends here without a red line. Nor did anything fail when
+                    // the CLI goes by itself while PPM only waits to see whether it owes one more turn.
+                    Err(_) if (ended && owed_until.is_some() && steered.is_empty() && live_tasks.is_empty())
+                        || ends_without_error(conn.ended_on_purpose(),ended,self.preview.lock().unwrap().background_followup_active)=>{
+                        if let Some(done)=held_done.take(){self.claude_done(done);}
                         {
                             let mut p=self.preview.lock().unwrap();
                             p.warm=false;
-                            p.teardown_reason=Some("host_ended".into());
+                            p.teardown_reason=Some(if conn.ended_on_purpose(){"host_ended"}else{"stream_ended"}.into());
                             p.running_tasks.clear();
                             p.background_followup_active=false;
                         }
@@ -7019,6 +7039,7 @@ impl Turn {
                                 turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
                                 self.preview.lock().unwrap().origin = Some(turn_origin);
                                 turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;notification_turn=false;
+                                owed_until=None;held_done=None;
                                 if !host_turns{
                                 self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":msg["clientMessageId"]}));
                                 self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":msg["clientMessageId"]}));
@@ -7032,6 +7053,7 @@ impl Turn {
                         let status = task_status(&f);
                         let terminal = is_terminal_task_status(status);
                         note_task_event(&mut live_tasks, subtype, task_id, status);
+                        if terminal {owed=true;}
                         let task_ended = {
                             let mut p = self.preview.lock().unwrap();
                             let changed = note_task_event(&mut p.running_tasks, subtype, task_id, status);
@@ -7074,7 +7096,7 @@ impl Turn {
                                 }
                                 self.emit(json!({"type":"subagent_status","toolUseId":uid,"status":status}));
                             }
-                            if ended {turn=self.open_cli_turn(); ended=false; notification_turn=true;}
+                            if ended {turn=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;}
                         }
                     }
                     // Every live background task, replacing the last list (a level, not an edge): the footer's Tasks tab.
@@ -7094,7 +7116,7 @@ impl Turn {
                         // An `init` with no turn running and nothing of PPM's on its way in is a turn the CLI opens by
                         // itself. A Monitor's event opens one with no `task_notification` before it: taken for no turn at
                         // all, a 401 in it restarted the CLI with nothing to go on with, and the chat stood still (ppm/200).
-                        if ended && steered.is_empty() {turn=self.open_cli_turn(); ended=false; notification_turn=true;}
+                        if ended && steered.is_empty() {turn=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;}
                         let needs_auth:Vec<_>=f["mcp_servers"].as_array().into_iter().flatten()
                             .filter(|entry|entry["status"]=="needs-auth")
                             .filter_map(|entry|entry["name"].as_str()).collect();
@@ -7716,6 +7738,9 @@ impl Turn {
                             continue 'frames;
                         }
                         answer_mark=0;
+                        // One that failed says so now, and one with a message behind it is that message's turn from here.
+                        let hold_done=empty_delivery && steered.is_empty() && f["subtype"]=="success" && f["is_error"]!=true && !turn_ended_in_error;
+                        owed_until=None;held_done=None;
                         notification_turn=false;
                         grace=None;background_request=None;progressed=false;
                         let ended_in_error=std::mem::take(&mut turn_ended_in_error);
@@ -7774,7 +7799,7 @@ impl Turn {
                         if let Some(pct)=context_pct{done["contextWindowPct"]=json!(pct);}
                         // The last top-level assistant message of the turn, as the reference's done names it.
                         if let Some(uuid)=last_assistant_uuid.take(){done["lastMessageUuid"]=json!(uuid);}
-                        self.claude_done(done);
+                        if hold_done {held_done=Some(done);owed=true;} else {self.claude_done(done);}
                         cli_turn_done=true;
                         turn_budget=None;
                         drop(first_slot.take());
@@ -7798,33 +7823,41 @@ impl Turn {
                             p.warm = true;
                             p.background_followup_active = false;
                         }
-                        if !live_tasks.is_empty(){send_queued=self.queue_ready();continue;}
-                        if let Some(spy) = nested_spy.as_mut() {
-                            for child in spy.stop_all() { self.emit(child); }
+                        if !live_tasks.is_empty() && held_done.is_none() {send_queued=self.queue_ready();continue;}
+                        if owed {
+                            owed_until=Some(tokio::time::Instant::now()+OWED_TURN_WAIT);
+                            send_queued=self.queue_ready();
+                            continue;
                         }
-                        self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
-                        if self.preview.lock().unwrap().warm {
-                            // Kept for the next turn, with everything it was started with.
-                            let keep=warm_keep.take().unwrap_or_else(||{
-                                let mut keep=super::claude_warm::Keep::new();
-                                keep.hold(extension_access);keep.hold(spec_access);keep.hold(db_access);keep.hold(design_access);
-                                keep.hold(tab_access);keep.hold(assistant_access);keep.hold(_spawn_guard.take());
-                                keep
-                            });
-                            let ttl=warm_window.ttl(provider,login.token.as_deref());
-                            // Kept in the mode it is in now, which a live change may have moved.
-                            let mut retry_args=retry_args;
-                            super::live_mode::set_mode_arg(&mut retry_args,&live.cli());
-                            let mut parked=super::claude_warm::Parked::new(conn,keep,warm_print.digest(login.token.as_deref()),retry_args,warm_window.started,ttl);
-                            parked.live=Some(live.clone());
-                            self.park_warm_claude(parked);
-                            return Ok(());
-                        }
-                        let _=conn.finish().await;return Ok(())},
+                        break 'frames;},
                     _=>{}
                 }}
             }
         }
+        // The CLI is done: its last turn ended and it owes none.
+        if let Some(spy) = nested_spy.as_mut() {
+            for child in spy.stop_all() { self.emit(child); }
+        }
+        self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
+        if self.preview.lock().unwrap().warm {
+            // Kept for the next turn, with everything it was started with.
+            let keep=warm_keep.take().unwrap_or_else(||{
+                let mut keep=super::claude_warm::Keep::new();
+                keep.hold(extension_access);keep.hold(spec_access);keep.hold(db_access);keep.hold(design_access);
+                keep.hold(tab_access);keep.hold(assistant_access);keep.hold(_spawn_guard.take());
+                keep
+            });
+            let ttl=warm_window.ttl(provider,login.token.as_deref());
+            // Kept in the mode it is in now, which a live change may have moved.
+            let mut retry_args=retry_args;
+            super::live_mode::set_mode_arg(&mut retry_args,&live.cli());
+            let mut parked=super::claude_warm::Parked::new(conn,keep,warm_print.digest(login.token.as_deref()),retry_args,warm_window.started,ttl);
+            parked.live=Some(live.clone());
+            self.park_warm_claude(parked);
+            return Ok(());
+        }
+        let _=conn.finish().await;
+        Ok(())
     }
 }
 /// What the chat is told when PPM ends a Claude CLI while a turn it opened by itself still ran (TS 1161b27fc).
@@ -7848,6 +7881,10 @@ fn rebuild_push(progressed:bool,ended:bool,cli_opened_turn:bool)->RebuildPush{
     else if ended{RebuildPush::Nothing}
     else{RebuildPush::Prompt}
 }
+
+/// How long a Claude CLI whose background work ended is read on after a turn's end before it is put away. Every turn seen
+/// on the live PPM came within 0.1 s (29 of them, 2026-12-09 to 12-17).
+const OWED_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The end of a CLI's output is no error when PPM ended its SDK host on purpose and the turn had been answered: only
 /// background work, or the CLI's own follow-up turn that has not written yet, was left to read.
