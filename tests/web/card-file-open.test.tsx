@@ -164,7 +164,8 @@ describe("a card-opened Markdown tab loads nothing the attachment names", () => 
   async function preview(held: boolean) {
     const { MarkdownPreview } = await import("../../src/web/components/editor/markdown-preview");
     view = await mount(createElement(MarkdownPreview, { content: MD, held, ready: false }));
-    for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+    // The renderer is a lazy chunk: wait for its first element rather than a fixed time.
+    for (let i = 0; i < 200 && !view.container.querySelector("h1"); i++) await act(async () => { await new Promise((r) => setTimeout(r, 15)); });
     return view.container;
   }
   const evilImages = (root: Element) => [...root.querySelectorAll("img")].filter((i) => (i.getAttribute("src") ?? "").includes("evil.example"));
