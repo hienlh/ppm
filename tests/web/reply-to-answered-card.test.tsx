@@ -218,7 +218,7 @@ test("a decision answered elsewhere while the user typed: Send reply asks, Send 
     // the question is on the card, with a button (never a dead end); the card is still there to press it on
     const confirm = $("[data-decision-confirm]");
     expect(confirm?.textContent).toContain(QUESTION);
-    const button = [...(confirm?.querySelectorAll("button") ?? [])].find(b => b.textContent === "Send anyway");
+    const button = [...(confirm?.querySelectorAll("button") ?? [])].find(b => b.textContent?.startsWith("Send anyway"));
     expect(button).toBeDefined();
     await act(async () => { button!.click(); await new Promise(r => setTimeout(r, 30)); });
     expect(replies().length).toBe(2);

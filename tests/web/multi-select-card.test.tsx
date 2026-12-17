@@ -142,7 +142,7 @@ test("the inbox: a set holding a choice that cannot be undone asks once, and Yes
     await act(async () => { ($("[data-waiting-act='send-answers']") as HTMLElement).click(); await new Promise(r => setTimeout(r, 30)); });
     const asked = $("[data-decision-confirm]");
     expect(asked?.textContent).toContain("This cannot be undone.");
-    const yes = [...(asked?.querySelectorAll("button") ?? [])].find(b => b.textContent === "Yes, do it");
+    const yes = [...(asked?.querySelectorAll("button") ?? [])].find(b => b.textContent?.startsWith("Yes, do it"));
     expect(yes).toBeDefined();
     await act(async () => { yes!.click(); await new Promise(r => setTimeout(r, 30)); });
     const presses = seen.filter(s => s.url.includes("/choose"));
@@ -169,7 +169,7 @@ test("a card in the chat: tiles tick, Send (N) sends the set, and a risky set as
     await act(async () => { send().click(); });
     expect($("[data-card-confirm]")?.textContent).toContain("Drop C");
     expect(seen.filter(s => s.url.includes("/choose")).length).toBe(1);
-    const yes = [...($("[data-card-confirm]")?.querySelectorAll("button") ?? [])].find(b => b.textContent === "Yes, do it")!;
+    const yes = [...($("[data-card-confirm]")?.querySelectorAll("button") ?? [])].find(b => b.textContent?.startsWith("Yes, do it"))!;
     await act(async () => { yes.click(); await new Promise(r => setTimeout(r, 30)); });
     const presses = seen.filter(s => s.url.includes("/choose"));
     expect(presses.length).toBe(2);

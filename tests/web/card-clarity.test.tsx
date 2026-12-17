@@ -47,12 +47,12 @@ it("an irreversible choice asks again with what it does; a plain one answers at 
   expect(pressed).toEqual([]);
   const ask = c.querySelector("[data-card-confirm]")!;
   expect(ask.textContent).toContain("This cannot be undone. “Restore 1.4”: Puts 1.4 back now; the site is down about 30 minutes.");
-  const cancel = [...ask.querySelectorAll("button")].find((b) => b.textContent === "Cancel")!;
+  const cancel = [...ask.querySelectorAll("button")].find((b) => b.textContent?.startsWith("Cancel"))!;
   await click(cancel);
   expect(c.querySelector("[data-card-confirm]")).toBeNull();
   expect(pressed).toEqual([]);
   await click(back);
-  const yes = [...c.querySelectorAll("[data-card-confirm] button")].find((b) => b.textContent === "Yes, do it")!;
+  const yes = [...c.querySelectorAll("[data-card-confirm] button")].find((b) => b.textContent?.startsWith("Yes, do it"))!;
   await click(yes);
   expect(pressed).toEqual([["back", true]]);
   await click(c.querySelector("[data-card-choice='wait']"));
