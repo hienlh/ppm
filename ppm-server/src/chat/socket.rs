@@ -5611,6 +5611,15 @@ impl Turn {
     fn note_turn_without_message(&self) {
         self.preview.lock().unwrap().taken = Some(format!("{TAKEN_WITHOUT_MESSAGE}{}", uuid::Uuid::new_v4()));
     }
+    /// The Claude CLI opened a turn by itself after the last one ended; returns the new turn's id. The chat runs again from
+    /// here, before anything is written, so a "Chat completed" still waiting out its delay is void.
+    fn open_cli_turn(&self) -> String {
+        self.note_turn_without_message();
+        let mut p = self.preview.lock().unwrap();
+        p.background_followup_active = true;
+        p.done_gate.ran();
+        uuid::Uuid::new_v4().to_string()
+    }
     /// The approval request as the reference's provider yields it, into the trace before PPM decides it.
     fn trace_approval_request(&self, event: &Value) {
         if event["hardLimits"].as_array().is_some_and(|l| !l.is_empty()) {
@@ -6299,11 +6308,13 @@ impl Turn {
         let mut trace_turn_started=(!host_turns).then(||json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":client}));
         let mut last_assistant_uuid=None::<String>;
         let mut answer=String::new();let mut tools=Vec::new();
+        // How much of `answer` a CLI that was since replaced wrote: what the running one adds is past it.
+        let mut answer_mark=0usize;
         // An API error the CLI closed with a `success` result still ended the turn in error (TS `turnEndedInError`):
         // the result then reads `error_during_execution`. Reset at every result, so a steered turn starts clean.
         let mut turn_ended_in_error=false;
-        // The running turn was opened by a background task's notification (an ended turn the CLI carries on with),
-        // not by a prompt: its result is that turn's end, even an empty one.
+        // The running turn was opened by the CLI itself (a background task's notification, a Monitor's event), not by a
+        // prompt: its result is that turn's end, even an empty one.
         let mut notification_turn=false;
         let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
         struct PendingClaudeApproval {
@@ -6547,6 +6558,7 @@ impl Turn {
                     // The new CLI runs a real turn now (the prompt again, or the nudge to carry on), so an empty
                     // task-notification result it writes first is an orphan's, whatever turn the old CLI was in.
                     notification_turn=false;
+                    answer_mark=answer.len();
                     // Once an assistant message is in the transcript, sending the prompt again would
                     // start the turn over, so the CLI is asked to carry on instead.
                     if host_turns{super::prompt_turn_binder::forget(&self.id);if resend==RebuildPush::Prompt{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&last_frame),Some(&last_client));}}
@@ -7062,7 +7074,7 @@ impl Turn {
                                 }
                                 self.emit(json!({"type":"subagent_status","toolUseId":uid,"status":status}));
                             }
-                            if ended {self.note_turn_without_message(); turn=uuid::Uuid::new_v4().to_string(); ended=false; notification_turn=true;}
+                            if ended {turn=self.open_cli_turn(); ended=false; notification_turn=true;}
                         }
                     }
                     // Every live background task, replacing the last list (a level, not an edge): the footer's Tasks tab.
@@ -7079,6 +7091,10 @@ impl Turn {
                         self.emit(json!({"type":"system","subtype":"compact_done"}));
                     }
                     Some("system") if f["subtype"]=="init"=>{
+                        // An `init` with no turn running and nothing of PPM's on its way in is a turn the CLI opens by
+                        // itself. A Monitor's event opens one with no `task_notification` before it: taken for no turn at
+                        // all, a 401 in it restarted the CLI with nothing to go on with, and the chat stood still (ppm/200).
+                        if ended && steered.is_empty() {turn=self.open_cli_turn(); ended=false; notification_turn=true;}
                         let needs_auth:Vec<_>=f["mcp_servers"].as_array().into_iter().flatten()
                             .filter(|entry|entry["status"]=="needs-auth")
                             .filter_map(|entry|entry["name"].as_str()).collect();
@@ -7693,10 +7709,13 @@ impl Turn {
                         // background delivery that ran no turn with a result of its own, above all the orphaned tasks a
                         // resumed CLI reports before it reads the prompt. Taken as the end of the user's turn, it sent
                         // `done` with 0 turns, parked the CLI mid-answer and the answer was lost (ppm/62: a "Token
-                        // refreshed" retry of a chat whose background shell died with the old CLI).
-                        if !notification_turn && f["origin"]["kind"]=="task-notification" && f["num_turns"].as_u64().unwrap_or(0)==0 && answer.is_empty() {
+                        // refreshed" retry of a chat whose background shell died with the old CLI). Text from before such
+                        // a restart is the old CLI's: TS clears it, PPM keeps it for the recovery record and looks past it.
+                        let empty_delivery=f["origin"]["kind"]=="task-notification" && f["num_turns"].as_u64().unwrap_or(0)==0 && answer.len()==answer_mark;
+                        if !notification_turn && empty_delivery {
                             continue 'frames;
                         }
+                        answer_mark=0;
                         notification_turn=false;
                         grace=None;background_request=None;progressed=false;
                         let ended_in_error=std::mem::take(&mut turn_ended_in_error);
@@ -15378,6 +15397,10 @@ mod suggestion_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_notify_done_tests.rs"]
 mod notify_done_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_own_turn_tests.rs"]
+mod own_turn_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_send_now_tests.rs"]

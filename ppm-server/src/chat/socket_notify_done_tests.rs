@@ -51,16 +51,16 @@ for line in sys.stdin:
         result()
 "#;
 
-struct Rig {
-    _tmp: tempfile::TempDir,
-    server: Server,
-    sid: String,
-    events: broadcast::Receiver<Value>,
-    commands: mpsc::Sender<Value>,
-    task: tokio::task::JoinHandle<()>,
+pub(super) struct Rig {
+    pub(super) _tmp: tempfile::TempDir,
+    pub(super) server: Server,
+    pub(super) sid: String,
+    pub(super) events: broadcast::Receiver<Value>,
+    pub(super) commands: mpsc::Sender<Value>,
+    pub(super) task: tokio::task::JoinHandle<()>,
 }
 
-fn message(token: &str, user: bool) -> Value {
+pub(super) fn message(token: &str, user: bool) -> Value {
     let mut msg = json!({"type":"message","content":format!("please {token}"),"permissionMode":"bypassPermissions",
         "clientMessageId":uuid::Uuid::new_v4().to_string()});
     if user {
@@ -74,6 +74,11 @@ fn message(token: &str, user: bool) -> Value {
 
 /// Runs `first` as the chat's first turn, then every message sent on `commands` as a turn of its own, as the actor does.
 async fn rig(first: Value) -> Rig {
+    rig_with(FAKE_CLI, first, |_| {}).await
+}
+
+/// [`rig`] with a CLI script of the caller's (at `cli/fake-claude.py` in the rig's folder) and a server `seed`ed first.
+pub(super) async fn rig_with(script: &str, first: Value, seed: impl FnOnce(&Server)) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("demo");
     std::fs::create_dir_all(&proj).unwrap();
@@ -83,10 +88,11 @@ async fn rig(first: Value) -> Rig {
     let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
     db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [proj.to_string_lossy()]).unwrap();
     crate::notifications::write(&db, "notifications", &json!({"delay_seconds": 1})).unwrap();
+    seed(&server);
     let dir = tmp.path().join("cli");
     std::fs::create_dir_all(&dir).unwrap();
     let cli_path = dir.join("fake-claude.py");
-    crate::test_fake_script::write_fake_script(&cli_path, &FAKE_CLI);
+    crate::test_fake_script::write_fake_script(&cli_path, script);
 
     let sid = uuid::Uuid::new_v4().to_string();
     let (events_tx, events_rx) = broadcast::channel(512);
@@ -156,6 +162,8 @@ async fn rig(first: Value) -> Rig {
         while let Some(cmd) = turn.next_idle_command(&mut inbox).await {
             if cmd["type"] == "message" {
                 turn.execute_with_cli(cmd, false, &mut inbox, cli.clone()).await.expect("the turn runs");
+            } else if cmd["type"] == "release_idle" {
+                turn.drop_warm_claude("release_idle");
             }
         }
     });
@@ -163,7 +171,7 @@ async fn rig(first: Value) -> Rig {
 }
 
 /// Waits for `n` more turn ends.
-async fn dones(rig: &mut Rig, n: usize) {
+pub(super) async fn dones(rig: &mut Rig, n: usize) {
     let mut seen = 0;
     while seen < n {
         let ev = tokio::time::timeout(std::time::Duration::from_secs(20), rig.events.recv())
@@ -177,13 +185,13 @@ async fn dones(rig: &mut Rig, n: usize) {
 }
 
 /// "Chat completed" notifications recorded for the chat (every one goes into the feed before any channel).
-fn sent(rig: &Rig) -> usize {
+pub(super) fn sent(rig: &Rig) -> usize {
     let db = crate::storage::open_known(&rig.server.home, Some(rig.server.db_id)).unwrap();
     let feed = crate::notifications::feed::list(&db, Some(50.0), None).unwrap();
     feed["rows"].as_array().unwrap().iter().filter(|r| r["sessionId"] == rig.sid.as_str()).count()
 }
 
-async fn settle(ms: u64) {
+pub(super) async fn settle(ms: u64) {
     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
 }
 
