@@ -1177,9 +1177,15 @@ mod tests {
     scenario!(card_actions_trace_press, "press-cards");
     #[tokio::test]
     async fn card_actions_trace_reply() {
+        // v10: a reply answers a decision card too (it used to leave it open), so the trace changed. Regenerate with
+        // `PPM_WRITE_GOLDEN=1 cargo test card_actions_trace_reply` and read the diff against v9 before committing it.
         let got = replay(include_str!("../../../tests/contracts/card-actions-traces/reply-cards.json")).await;
-        let want: Value = serde_json::from_str(include_str!("../../../tests/contracts/card-actions-traces/reply-cards.rust-v9.golden.json")).unwrap();
-        same(&got, &want, "reply-cards v9");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/contracts/card-actions-traces/reply-cards.rust-v10.golden.json");
+        if std::env::var_os("PPM_WRITE_GOLDEN").is_some() {
+            std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&got).unwrap())).unwrap();
+        }
+        let want: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("run once with PPM_WRITE_GOLDEN=1 to write the golden")).unwrap();
+        same(&got, &want, "reply-cards v10");
     }
 
     /// A button that cannot be undone acts only on the second, confirming press, and a press drawn for an older
