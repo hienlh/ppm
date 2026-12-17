@@ -46,9 +46,7 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
   const [data, setData] = useState<SuggestionSettingsResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [models, setModels] = useState<ModelOption[]>([]);
-  const [loadedKey, setLoadedKey] = useState<string | null>(null);
-  const [modelsLoading, setModelsLoading] = useState(false);
+  const [loadedModels, setLoadedModels] = useState<{ key: string; list: ModelOption[] } | null>(null);
   const [switchingProvider, setSwitchingProvider] = useState(false);
   // Bumped on every load and save, so the uncontrolled inputs show what the server now holds.
   const [revision, setRevision] = useState(0);
@@ -65,24 +63,16 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
   const providerRegistered = !!currentProvider && providers.some((p) => p.id === currentProvider);
   const modelsKey = currentProvider ? `${currentProvider}:${providerRegistered ? "1" : "0"}` : null;
 
+  const loadedKey = loadedModels?.key ?? null;
   useEffect(() => {
     if (!currentProvider || !modelsKey || loadedKey === modelsKey) return;
     let active = true;
-    setModels([]);
-    setModelsLoading(true);
     fetchProviderModels(currentProvider)
       .then((list) => {
-        if (!active) return;
-        setModels(list);
-        setLoadedKey(modelsKey);
+        if (active) setLoadedModels({ key: modelsKey, list });
       })
       .catch(() => {
-        if (!active) return;
-        setModels([]);
-        setLoadedKey(modelsKey);
-      })
-      .finally(() => {
-        if (active) setModelsLoading(false);
+        if (active) setLoadedModels({ key: modelsKey, list: [] });
       });
     return () => { active = false; };
   }, [currentProvider, modelsKey, loadedKey]);
@@ -121,8 +111,11 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
         : { provider: nextProvider };
       const saved = parseResponse(await api.put<unknown>(NEXT_MESSAGE_SUGGESTIONS_PATH, patch));
       const nextRegistered = providers.some((p) => p.id === nextProvider);
-      setModels(nextModels);
-      setLoadedKey(saved.settings.provider === nextProvider ? `${nextProvider}:${nextRegistered ? "1" : "0"}` : null);
+      setLoadedModels(
+        saved.settings.provider === nextProvider
+          ? { key: `${nextProvider}:${nextRegistered ? "1" : "0"}`, list: nextModels }
+          : null,
+      );
       setData(saved);
     } catch (e) {
       setError((e as Error).message);
@@ -158,7 +151,8 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
   const s = data.settings;
   // The saved provider stays choosable even when chat cannot reach it right now.
   const providerOptions = providers.some((p) => p.id === s.provider) ? providers : [...providers, { id: s.provider, name: s.provider }];
-  const isLoadingModels = switchingProvider || modelsLoading || loadedKey !== modelsKey;
+  const isLoadingModels = switchingProvider || loadedKey !== modelsKey;
+  const models = loadedKey === modelsKey ? (loadedModels?.list ?? []) : [];
   // A saved model missing from the provider's list (custom, retired, or load failed) stays selected.
   const modelOptions = isLoadingModels
     ? []

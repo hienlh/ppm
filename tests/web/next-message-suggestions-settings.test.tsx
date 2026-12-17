@@ -311,4 +311,44 @@ describe("NextMessageSuggestionsSettings model select", () => {
       await view.unmount();
     }
   });
+
+  it("enables the model select with Codex's default when switching while Claude's model fetch is still pending, both before and after Claude resolves", async () => {
+    let releaseClaude!: (res: Response) => void;
+    const pendingClaude = new Promise<Response>((resolve) => { releaseClaude = resolve; });
+    const srv = mockServer({
+      initial: { provider: "claude", model: "claude-haiku-5-5" },
+      modelsByProvider: { claude: () => pendingClaude },
+    });
+
+    const view = await renderSettings();
+    try {
+      await settle();
+      const providerTrigger = view.container.querySelector("#ai-suggestions-provider") as HTMLButtonElement;
+      const modelTrigger = view.container.querySelector("#ai-suggestions-model") as HTMLButtonElement;
+
+      // Claude's model fetch is still pending
+      expect(modelTrigger.disabled).toBe(true);
+      expect(modelTrigger.textContent).toContain("Loading models...");
+
+      // Switch to Codex while Claude's GET is still hanging
+      await chooseOption(providerTrigger, "Codex");
+
+      // Before Claude resolves: saved cleanly, model select is enabled with Codex's default
+      expect(srv.puts).toEqual([{ provider: "codex", model: "gpt-6.2-sol" }]);
+      expect(modelTrigger.disabled).toBe(false);
+      expect(modelTrigger.textContent).not.toContain("Loading models...");
+      expect(modelTrigger.textContent).toContain("GPT-6.2-Sol");
+
+      // Now the stale Claude GET resolves late: must stay enabled with Codex's default & list
+      await act(async () => { releaseClaude(envelope(CLAUDE_MODELS)); });
+      await settle();
+
+      expect(modelTrigger.disabled).toBe(false);
+      expect(modelTrigger.textContent).toContain("GPT-6.2-Sol");
+      const options = await openSelect(modelTrigger);
+      expect(options.map((o) => o.textContent?.trim())).toEqual(["GPT-6.2-Astra", "GPT-6.2-Sol"]);
+    } finally {
+      await view.unmount();
+    }
+  });
 });
