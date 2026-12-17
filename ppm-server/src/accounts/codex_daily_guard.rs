@@ -47,13 +47,32 @@ pub(crate) fn message(state: &DailyGuardState) -> String {
     )
 }
 
-/// The guard's verdict on one account's usage (`quota`'s shape). Pacing is for plans that only expose the weekly
-/// bucket: a Plus account's separate five-hour window is already the short-term control and must not gain this row.
-pub(crate) fn verdict(quota: &Value, now_ms: i64) -> Option<DailyGuardState> {
-    if !quota["session"].is_null() {
+/// The guard's verdict on one account's usage (`quota`'s shape). By default pacing is for plans that only expose the
+/// weekly bucket: a Plus account's separate five-hour window is already the short-term control and must not gain this
+/// row. An account whose record sets `paceWithSession` paces its week even beside a five-hour window, because that
+/// window protects an afternoon, not the week.
+pub(crate) fn verdict(quota: &Value, now_ms: i64, pace_with_session: bool) -> Option<DailyGuardState> {
+    if !pace_with_session && !quota["session"].is_null() {
         return None;
     }
     state(&quota["weekly"], now_ms)
+}
+
+/// Whether the account's record asks the guard to pace the week even when the account also reports a five-hour window.
+pub(crate) fn paces_with_session(record: &Value) -> bool {
+    record["paceWithSession"] == true
+}
+
+/// Why a guard that is switched on does nothing for this reading: the account reports a five-hour window and has not
+/// asked to be paced beside it. `None` when the guard is off, applies, or has no weekly reading to pace.
+pub(crate) fn inactive_reason(record: &Value, quota: &Value) -> Option<&'static str> {
+    if record["dailyGuardEnabled"] == false || paces_with_session(record) {
+        return None;
+    }
+    if !quota["session"].is_null() && !quota["weekly"].is_null() {
+        return Some("Daily guard is on but not applied: this account reports a 5-hour window, which the guard leaves alone. Turn on \"Pace the week beside the 5-hour window\" to apply it.");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -105,9 +124,45 @@ mod tests {
     fn a_plan_with_a_five_hour_window_is_not_paced() {
         let now = at("2026-12-07T10:00:00Z");
         let weekly_only = json!({"weekly":weekly("2026-12-14T00:00:00Z", 1.0)});
-        assert!(verdict(&weekly_only, now).unwrap().blocked);
+        assert!(verdict(&weekly_only, now, false).unwrap().blocked);
         let plus = json!({"session":{"utilization":0.1,"windowHours":5.0},"weekly":weekly("2026-12-14T00:00:00Z", 1.0)});
-        assert!(verdict(&plus, now).is_none());
+        assert!(verdict(&plus, now, false).is_none());
+    }
+
+    /// `paceWithSession` makes the guard hold the week beside a five-hour window, with the same cap table.
+    #[test]
+    fn pacing_with_a_session_window_applies_the_same_cap_table() {
+        let monday = at("2026-12-07T10:00:00Z");
+        let two_windows = |used: f64| json!({"session":{"utilization":0.1,"windowHours":5.0},"weekly":weekly("2026-12-14T00:00:00Z", used)});
+        let blocked = verdict(&two_windows(0.3), monday, true).unwrap();
+        assert_eq!((blocked.day, blocked.cap, blocked.blocked), (1, 0.2, true));
+        assert!(!verdict(&two_windows(0.1), monday, true).unwrap().blocked);
+        let friday = at("2026-12-11T10:00:00Z");
+        assert!(!verdict(&two_windows(0.99), friday, true).unwrap().blocked);
+        // A weekly-only account is paced the same with or without the flag.
+        let weekly_only = json!({"weekly":weekly("2026-12-14T00:00:00Z", 0.3)});
+        assert_eq!(verdict(&weekly_only, monday, true).unwrap().blocked, verdict(&weekly_only, monday, false).unwrap().blocked);
+    }
+
+    #[test]
+    fn the_flag_is_read_from_the_record_and_missing_means_off() {
+        assert!(!paces_with_session(&json!({})));
+        assert!(!paces_with_session(&json!({"paceWithSession":false})));
+        assert!(paces_with_session(&json!({"paceWithSession":true})));
+    }
+
+    /// The notice appears only when the guard is on, the account has both windows and the flag is off.
+    #[test]
+    fn an_inert_guard_is_named_and_an_active_or_off_one_is_not() {
+        let both = json!({"session":{"utilization":0.1},"weekly":weekly("2026-12-14T00:00:00Z", 0.3)});
+        let weekly_only = json!({"weekly":weekly("2026-12-14T00:00:00Z", 0.3)});
+        let on = json!({"dailyGuardEnabled":true});
+        assert!(inactive_reason(&on, &both).unwrap().contains("not applied"));
+        assert!(inactive_reason(&json!({}), &both).is_some(), "a record with no field counts as on");
+        assert!(inactive_reason(&on, &weekly_only).is_none());
+        assert!(inactive_reason(&json!({"dailyGuardEnabled":false}), &both).is_none());
+        assert!(inactive_reason(&json!({"dailyGuardEnabled":true,"paceWithSession":true}), &both).is_none());
+        assert!(inactive_reason(&on, &json!({"session":{"utilization":0.1}})).is_none(), "nothing weekly to pace");
     }
 
     #[test]

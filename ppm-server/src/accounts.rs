@@ -17,7 +17,7 @@ pub(crate) mod codex_accounts;
 pub(crate) mod codex_usage_cache;
 pub(crate) mod codex_credit_hold;
 pub(crate) mod codex_fallback;
-mod codex_daily_guard;
+pub(crate) mod codex_daily_guard;
 pub(crate) mod usage_caps;
 pub(crate) mod oauth;
 pub(crate) mod store;

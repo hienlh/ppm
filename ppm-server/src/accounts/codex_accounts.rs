@@ -240,8 +240,10 @@ pub(super) async fn patch(
         ("status", status.clone())
     } else if b["dailyGuardEnabled"].is_boolean() {
         ("dailyGuardEnabled", b["dailyGuardEnabled"].clone())
+    } else if b["paceWithSession"].is_boolean() {
+        ("paceWithSession", b["paceWithSession"].clone())
     } else {
-        return Err(bad("status, dailyGuardEnabled or usageCaps is required"));
+        return Err(bad("status, dailyGuardEnabled, paceWithSession or usageCaps is required"));
     };
     api::db(s, move |db| {
         let mut a = store::account(db, "codex", &id)?
@@ -755,7 +757,7 @@ pub(crate) async fn guard_blocked(s: &Server, accounts: &[&Value]) -> Vec<GuardB
     for ((a, usage), cap) in watched.iter().zip(usages).zip(caps) {
         let id = a["id"].as_str().unwrap_or_default().to_owned();
         if a["dailyGuardEnabled"] != false {
-            if let Some(state) = codex_daily_guard::verdict(&usage, now).filter(|st| st.blocked) {
+            if let Some(state) = codex_daily_guard::verdict(&usage, now, codex_daily_guard::paces_with_session(a)).filter(|st| st.blocked) {
                 blocked.push(GuardBlock { id, message: codex_daily_guard::message(&state), cap: None });
                 continue;
             }
@@ -808,7 +810,7 @@ pub(crate) async fn guard_refusal(s: &Server, a: &Value) -> Option<String> {
         return None;
     }
     let usage = usage_of(s, a).await;
-    codex_daily_guard::verdict(&usage, s.account_codex.now_ms()).filter(|st| st.blocked).map(|st| codex_daily_guard::message(&st))
+    codex_daily_guard::verdict(&usage, s.account_codex.now_ms(), codex_daily_guard::paces_with_session(a)).filter(|st| st.blocked).map(|st| codex_daily_guard::message(&st))
 }
 /// TS `getAllCodexUsages`: every account's usage through the shared layer, side by side; an account nothing is known of
 /// answers `{}`.
