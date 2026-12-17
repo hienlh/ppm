@@ -53,7 +53,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
   const readyReply = answer?.kind === "reply" && answerIsReady(card, answer) ? answer : null;
   return (
     <div className="@container/set flex h-full min-h-0 flex-col bg-bg" data-decision-card={card.id} data-assistant-card={card.kind} data-card-status={card.status}>
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 md:px-6 md:pt-[18px]" data-waiting-scroll="">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 @[40rem]/win:px-6 @[40rem]/win:pt-[18px]" data-waiting-scroll="">
         <div className="space-y-2.5">
           {win?.head}
           {card.body && <CardText text={card.body} fold={false} projectName={card.projectName} className="max-w-[68ch] text-text-secondary" />}
@@ -71,7 +71,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
       </div>
       <div className="relative shrink-0 border-t border-border-soft bg-panel" data-pinned-actions="">
         {win?.toast}
-        <div className="max-h-[55dvh] space-y-2 overflow-y-auto px-3 py-3 md:px-6">
+        <div className="max-h-[55dvh] space-y-2 overflow-y-auto px-3 py-3 @[40rem]/win:px-6">
           {win?.hint}
           {tiles.length > 0 && <p className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-text-secondary">{tiles.length > 1 ? "Choose one" : "Your answer"}</p>}
           {tiles.length > 0 && (

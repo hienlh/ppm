@@ -15,7 +15,7 @@ export function CardWindowShell({ card, children, actions, secondary, error }: {
 }) {
   const context = useCardWindow();
   return <article className="@container/set flex h-full min-h-0 flex-col bg-bg" data-assistant-card={card.kind} data-card-status={card.status}>
-    <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 md:px-6 md:pt-[18px]" data-waiting-scroll="">
+    <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 @[40rem]/win:px-6 @[40rem]/win:pt-[18px]" data-waiting-scroll="">
       <div className="space-y-2.5">
         {context?.head}
         {children}
@@ -24,7 +24,7 @@ export function CardWindowShell({ card, children, actions, secondary, error }: {
         {card.answer?.note && <p className="text-xs text-error-ink" role="status">{card.answer.note}</p>}
       </div>
     </div>
-    <div className="relative shrink-0 border-t border-border-soft bg-panel px-3 py-3 md:px-6" data-card-actions="" data-sticky="">
+    <div className="relative shrink-0 border-t border-border-soft bg-panel px-3 py-3 @[40rem]/win:px-6" data-card-actions="" data-sticky="">
       {context?.toast}
       <div className="max-h-[55dvh] space-y-2 overflow-y-auto">
         {context?.hint}

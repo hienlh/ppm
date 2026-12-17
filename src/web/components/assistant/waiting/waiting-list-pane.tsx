@@ -4,6 +4,7 @@ import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { WaitingDismissReports } from "./waiting-dismiss-reports";
 import { WaitingRow } from "./waiting-row";
+import type { WaitingLayout } from "./waiting-layout";
 import { WAITING_SORTS, type WaitingSort } from "./waiting-sort";
 import { Kbd } from "./waiting-kbd";
 import { WAITING_FILTERS, type WaitingKind } from "./window-model";
@@ -19,7 +20,18 @@ const COUNT = "text-[10.5px] font-medium tabular-nums text-text-secondary";
  * requests in groups. On a phone it is a screen of its own; on a desktop it is 340px beside the
  * detail, with the keys it answers to written under the list.
  */
-export function WaitingListPane({ loaded, error, groups, sort, onSort, total, project, kind, projects, projectCounts, typeCounts, currentId, unread, now, hidden, onType, onProject, onKind, onSelect, onReset, onRetry }: {
+/**
+ * The pane's box by the window's layout (waiting-layout.ts): the whole width in a narrow window (a screen of its own),
+ * 340px beside the request in a wide one, and in a medium one the full list opens over the request from its rail.
+ */
+const PANE: Record<WaitingLayout, string> = {
+  narrow: "w-full",
+  wide: "w-[340px] shrink-0 border-r border-border-soft",
+  medium: "absolute inset-y-0 left-0 z-30 w-[min(340px,100%)] border-r border-border-soft shadow-xl",
+};
+
+export function WaitingListPane({ layout = "wide", loaded, error, groups, sort, onSort, total, project, kind, projects, projectCounts, typeCounts, currentId, unread, now, hidden, onType, onProject, onKind, onSelect, onReset, onRetry }: {
+  layout?: WaitingLayout;
   loaded: boolean; error?: string | null; groups: WaitingGroup[]; sort: WaitingSort; onSort: (sort: WaitingSort) => void; total: number;
   project: string | null; kind: WaitingKind | null; projects: string[];
   projectCounts: Record<string, number>; typeCounts: Record<(typeof TYPE_FILTERS)[number]["id"], number>;
@@ -29,7 +41,7 @@ export function WaitingListPane({ loaded, error, groups, sort, onSort, total, pr
 }) {
   const filtered = project !== null || kind !== null;
   return (
-    <aside className={cn("flex min-h-0 w-full flex-col bg-panel md:w-[340px] md:shrink-0 md:border-r md:border-border-soft", hidden && "max-md:hidden")} aria-label="Requests">
+    <aside className={cn("flex min-h-0 flex-col bg-panel", PANE[layout], layout === "narrow" && hidden && "hidden")} aria-label="Requests" data-waiting-pane={layout}>
       <div className="flex shrink-0 flex-col gap-2 px-3 pb-1.5 pt-2.5" data-waiting-filters="">
         <div role="tablist" aria-label="Kind filters" className="flex gap-0.5 rounded-[9px] bg-surface-hover p-0.5">
           {TYPE_FILTERS.map(t => {
@@ -82,7 +94,7 @@ export function WaitingListPane({ loaded, error, groups, sort, onSort, total, pr
           </div>
         )}
       </div>
-      <p className="hidden shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 border-t border-border-soft px-3.5 py-2 text-[11px] text-text-secondary md:flex" data-waiting-hint="">
+      <p className="hidden shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 border-t border-border-soft px-3.5 py-2 text-[11px] text-text-secondary @[40rem]/win:flex" data-waiting-hint="">
         {HINTS.map(([keys, label]) => <span key={label} className="inline-flex items-center gap-1 whitespace-nowrap">{keys.map((k, i) => <span key={k} className="inline-flex items-center gap-1">{i > 0 && keys[0] === "1" && "–"}<Kbd readable>{k}</Kbd></span>)}{label}</span>)}
       </p>
     </aside>

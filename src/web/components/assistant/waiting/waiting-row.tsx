@@ -21,13 +21,13 @@ export function WaitingRow({ card, selected, unread, onSelect, now }: {
       data-waiting-item={card.id}
       data-unread={unread ? "" : undefined}
       className={cn(
-        "relative my-px flex w-full items-start gap-2.5 rounded-[10px] py-2 pl-2 pr-2.5 text-left transition-colors can-hover:hover:bg-surface-hover max-md:py-2.5",
+        "relative my-px flex w-full items-start gap-2.5 rounded-[10px] py-2 pl-2 pr-2.5 text-left transition-colors can-hover:hover:bg-surface-hover @max-[40rem]/win:py-2.5",
         selected && "bg-accent-wash can-hover:hover:bg-accent-wash before:absolute before:inset-y-2.5 before:left-0 before:w-[3px] before:rounded-r-[3px] before:bg-primary",
       )}
     >
       <KindTile look={look} className="mt-px" />
       <span className="flex min-w-0 flex-1 flex-col gap-[3px]">
-        <span className={cn("line-clamp-2 break-words text-[13px] leading-[18px] max-md:text-sm max-md:leading-[19px]", unread || selected ? "font-semibold text-text" : "font-medium text-text-secondary")}>{card.title}</span>
+        <span className={cn("line-clamp-2 break-words text-[13px] leading-[18px] @max-[40rem]/win:text-sm @max-[40rem]/win:leading-[19px]", unread || selected ? "font-semibold text-text" : "font-medium text-text-secondary")}>{card.title}</span>
         <span className="flex items-center gap-1.5 whitespace-nowrap text-[11.5px] leading-4 text-text-secondary">
           <span className="min-w-0 truncate">{card.projectName ?? "PPM"}</span>
           <i aria-hidden className="size-[3px] shrink-0 rounded-full bg-current" />
