@@ -48,10 +48,27 @@ No model is called: the grade comes from what the session trace (`session_trace.
 | `rough` | corrected by the next message, an approval denied, any `error` event, 3 or more tool errors, or a spec check whose tests did not load, found none or timed out |
 | `clean` | anything else |
 
-A **correction** is the person's next message (typed in PPM or sent from Telegram) within 30 minutes that reads as one:
-it starts with words like "no,", "wrong", "sai", "không phải", "làm lại", "I told you", or contains "that's wrong",
-"sai rồi", "hiểu sai"… Openings that only look like one ("no problem", "không sao", "stop the server") do not count.
-Word lists only (`is_correction` in `learn/scorecard.rs`), so it errs on the side of missing one.
+A **correction** is a message the person types (in PPM or on Telegram) that reads as one, within 30 minutes of the
+turn it is about. Typed while a turn is still running (queued or pushed into it) it is about that running turn, and
+only that one; typed after a turn ended it is about the turn that just ended. A message from another chat, a schedule
+or PPM itself never counts. It starts with words like "no,", "wrong", "sai rồi", "không phải", "ko đúng", "ủa sao em…",
+"làm lại", "I told you", or contains "that's wrong", "đã bảo", "đâu phải", "nói nhầm", "overthinking"… Bare "sai" does
+not count ("sai đệ làm" is an order). Openings that only look like one ("no problem", "không sao", "stop the server") do
+not count, nor does automated text (`[Tự động …`), a link, a TL;DR or a Markdown document (`# Heading`; "#204 ko đúng"
+is read). A message over 400 characters is a short line in front of something pasted, or a paste: only its first line
+counts, and only when that is under 80 characters; a correction written after a long paste is missed on purpose.
+Word lists only (`is_correction` in `learn/scorecard.rs`), so it errs on the side of missing one. Measured on 2,458 real
+messages of one week (hand-labelled): many corrections are implicit ("Anh có rút ra cắm lại đâu") and no word list
+reads them; on a held-out sample the lists found none of four. The gain is structural: messages typed mid-turn (half
+of the corrections) are now judged at all.
+
+A **tool error** is a tool result flagged as an error, except a shell result `Exit code N` (Claude's Bash form) that is
+the program's answer: `grep`/`rg`/`diff`/`cmp`/`test`/`[` with exit 1 (no match, differs, false), a test runner
+(`cargo test`/`nextest`, `bun test`, `pytest`, `jest`, `vitest`, `go test`, `npm|yarn|pnpm test`) with any exit, or
+`systemctl is-active|is-enabled|is-failed`. The program is the last one of the line (bash returns a pipeline's last
+status); in a `&&` chain every earlier link must be harmless (`cd`, `echo`, `export`, `sleep`, an assignment) or an
+answer itself, since a failed link stops the chain. `pipefail` or `set -e` anywhere in the line, and exit 124 and up
+(timeout, command not found or not runnable, signal), always count.
 
 A Codex turn that fails sends an `error` and then a `success` `done` (as TS's mapper does), so it grades **rough** ("1 error").
 
@@ -109,7 +126,7 @@ and a lesson for rules is in force only once that rules change is approved too.
 
 ### When a review runs
 
-A finished turn qualifies when it is rough or failed **and** a person sent it (from PPM or Telegram) or it was a spec
+A finished turn qualifies when it is rough or failed **and** a person sent it (from PPM or Telegram), another chat sent it (origin `session`: a project manager, a session tool), or it was a spec
 run. It is queued per chat and reviewed once the chat has been idle `PPM_RS_LEARN_IDLE_MS` (10 minutes); a chat that
 runs or shows a card meanwhile waits again. Before the call, in order:
 
@@ -233,7 +250,10 @@ or is never used, a card asks the person whether to remove it. Nothing is remove
   After **Keep**, a lesson is asked about again only when the verdict or the numbers its card was raised on (both
   windows, kept in `payload.retire.basis`) have changed: new runs in an after window that was not yet full. Once the
   after window has its 20 runs those numbers never move, so Keep on a settled verdict holds like Lock.
-- The job runs 5 minutes after start when the last run is a day old, then every 24 hours. It measures whatever the
+- The job runs a day after its last attempt (an hour after a failed one; never sooner than 5 minutes), counted from the
+  newest of its last effect row and `learn_state.effectsRanAt`, which every attempt stamps. On a new database the first run
+  is a day after PPM began keeping a ledger. The day's card is refreshed on its own clock (`daily::start`: hourly and just
+  after local midnight). It measures whatever the
   switch says; with `effects` off it sends no cards. One job runs at a time (the daily run and Measure now share a
   lock), so the cards it counts against the week's three include every card the other one raised.
 - Remove takes the lesson out of force (`retired`) in one statement that also checks the lock before anything is

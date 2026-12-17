@@ -1,5 +1,5 @@
 //! When a review runs by itself (ppm/154 phase B): a run graded rough or failed that a person started (from PPM or
-//! Telegram), or a spec task's, is held for its chat; every later turn of that chat pushes the review back, so it runs
+//! Telegram) or by another chat (`session`), or a spec task's, is held for its chat; every later turn of that chat pushes the review back, so it runs
 //! once the chat has been quiet for `idle_ms` and a correction sent after the run is part of what is reviewed. Held in
 //! memory only: a restart drops the reviews waiting, which costs a lesson at most.
 
@@ -32,7 +32,7 @@ static QUEUE: std::sync::LazyLock<Queue> = std::sync::LazyLock::new(Queue::defau
 /// Whether this run is one a review may learn from.
 pub(crate) fn qualifies(run: &Value) -> bool {
     matches!(run["grade"].as_str(), Some("rough" | "failed"))
-        && (matches!(run["origin"].as_str(), Some("ws" | "telegram")) || run["spec"].is_object())
+        && (matches!(run["origin"].as_str(), Some("ws" | "telegram" | "session")) || run["spec"].is_object())
 }
 
 impl Queue {
@@ -113,12 +113,19 @@ mod tests {
         assert!(qualifies(&json!({"grade": "rough", "origin": "ws"})));
         assert!(qualifies(&json!({"grade": "failed", "origin": "telegram"})));
         assert!(qualifies(&json!({"grade": "rough", "origin": "schedule", "spec": {"slug": "x"}})), "a spec task's run");
+        // ppm/196: a turn another chat sent (the project manager, a session tool) is how most work is handed out.
+        assert!(qualifies(&json!({"grade": "rough", "origin": "session"})));
+        assert!(qualifies(&json!({"grade": "failed", "origin": "session"})));
         for skipped in [
             json!({"grade": "clean", "origin": "ws"}),
+            json!({"grade": "clean", "origin": "session"}),
             json!({"grade": "cancelled", "origin": "ws"}),
+            json!({"grade": "cancelled", "origin": "session"}),
             json!({"grade": "rough", "origin": "schedule"}),
+            json!({"grade": "rough", "origin": "scheduler"}),
+            json!({"grade": "rough", "origin": "watch"}),
+            json!({"grade": "rough", "origin": "ppm_ui"}),
             json!({"grade": "rough", "origin": "extension"}),
-            json!({"grade": "rough", "origin": "session"}),
         ] {
             assert!(!qualifies(&skipped), "{skipped}");
         }
