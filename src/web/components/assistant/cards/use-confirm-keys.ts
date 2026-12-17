@@ -7,8 +7,13 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { confirmKeyAction, isTypingTarget } from "@/lib/confirm-keys";
 
-export function useConfirmKeys({ boxRef, onConfirm, onCancel, buttons = 2, onPress }: {
+export function useConfirmKeys({ boxRef, onConfirm, onCancel, buttons = 2, onPress, returnFocusRef }: {
   boxRef: RefObject<HTMLElement | null>;
+  /**
+   * Where focus goes when the step closes, when the element that had it at the opening is gone or was not one (a button that is
+   * disabled while its request runs loses the focus before the question comes back): the button that opened the step.
+   */
+  returnFocusRef?: RefObject<HTMLElement | null>;
   /** Omitted while the step cannot be answered (an answer is on its way): its key is left alone. */
   onConfirm?: () => void;
   /** Omitted for a step with nothing to cancel. */
@@ -42,7 +47,9 @@ export function useConfirmKeys({ boxRef, onConfirm, onCancel, buttons = 2, onPre
       window.removeEventListener("keydown", onKeyDown, true);
       const active = document.activeElement;
       // Back to where the user was, unless they moved on to something else in the meantime.
-      if (before?.isConnected && (!active || active === document.body || boxRef.current?.contains(active) || active === boxRef.current)) before.focus({ preventScroll: true });
+      if (active && active !== document.body && !boxRef.current?.contains(active) && active !== boxRef.current) return;
+      const target = before && before !== document.body && before.isConnected ? before : returnFocusRef?.current;
+      if (target?.isConnected) target.focus({ preventScroll: true });
     };
   }, [boxRef]);
 }

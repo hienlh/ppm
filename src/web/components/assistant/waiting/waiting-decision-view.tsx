@@ -138,7 +138,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
                 : "This card is not shown whole here. Answer in words, or open the manager chat."}
             </p>
           )}
-          {confirm && <DecisionConfirmStep question={confirm} tone={tone} busy={busy} onConfirm={onConfirm} onCancel={onCancelConfirm} />}
+          {confirm && <DecisionConfirmStep question={confirm} tone={tone} busy={busy} onConfirm={onConfirm} onCancel={onCancelConfirm} returnFocusRef={sendRef} />}
           {!!card.replyRequests?.length && <CardFollowUpThread card={card} />}
           {notice && <p className="text-xs text-error-ink" role="alert" data-decision-notice="">{notice}</p>}
           {win?.reply}
