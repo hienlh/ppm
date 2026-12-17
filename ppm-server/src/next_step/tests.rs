@@ -543,3 +543,83 @@ async fn a_rename_keeps_the_turns_state() {
     assert!(!h.svc.answered("s-2"));
     assert!(h.svc.answered(SID));
 }
+
+// ---- the tool names each provider really emits (ppm/191, the gate's review)
+
+/// What a Codex `item/started` of an MCP call emits: `tool: "MCP"`, the real name in `input.tool`.
+fn codex_mcp(server: &str, tool: &str) -> Lifecycle {
+    let item = json!({"id": format!("i-{tool}"), "type": "mcpToolCall", "server": server, "tool": tool, "arguments": {}});
+    let event = crate::chat::codex_events::item_event("item/started", &item).expect("a tool_use event");
+    assert_eq!(event["tool"], "MCP");
+    Lifecycle::Stream { session_id: SID.into(), event }
+}
+
+fn codex_command(command: &str) -> Lifecycle {
+    let item = json!({"id": "i-cmd", "type": "commandExecution", "command": command});
+    Lifecycle::Stream { session_id: SID.into(), event: crate::chat::codex_events::item_event("item/started", &item).unwrap() }
+}
+
+/// What Antigravity's ACP stream emits for a tool call, through its own mapper.
+fn agy(call: Value) -> Lifecycle {
+    let mut update = json!({"sessionUpdate": "tool_call", "toolCallId": "c-1"});
+    for (k, v) in call.as_object().unwrap() {
+        update[k] = v.clone();
+    }
+    let mut state = crate::antigravity::acp::AcpToolState::default();
+    let mut events = crate::antigravity::acp::map_acp_update(&update, &mut state);
+    assert_eq!(events.len(), 1);
+    Lifecycle::Stream { session_id: SID.into(), event: events.remove(0) }
+}
+
+#[tokio::test]
+async fn codex_keeps_the_answer_over_journal_append_and_the_boxs_own_call_and_a_slack_read_makes_it_stale() {
+    let h = harness(fallback_on(), None);
+    run(&h, &[started(), codex_command("cargo build"), text("Built it."), codex_mcp("ppm_tabs", "journal_append"), codex_mcp("ppm_tabs", "next_step")]).await;
+    h.svc.accept(SID, boxed()).unwrap();
+
+    // The 17/12 shape on Codex: reads after the text make it stale, and so does a reader of PPM's own.
+    for (server, tool) in [("slack", "conversations_history"), ("ppm_tabs", "memory_read"), ("ppm_tabs", "journal_read"), ("ppm_sessions", "session_status")] {
+        let h = harness(fallback_on(), None);
+        run(&h, &[started(), text("Early words."), codex_mcp(server, tool), codex_mcp("ppm_tabs", "next_step")]).await;
+        assert!(h.svc.accept(SID, boxed()).is_err(), "{server}:{tool} reads something the answer must report");
+        run(&h, &[text("Here is the draft: …")]).await;
+        // The retry: the call's own tool_use event comes again, and the new text still counts.
+        run(&h, &[codex_mcp("ppm_tabs", "next_step")]).await;
+        h.svc.accept(SID, boxed()).unwrap_or_else(|e| panic!("retry after {server}:{tool}: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn a_codex_mcp_call_with_no_name_is_a_real_tool() {
+    let h = harness(fallback_on(), None);
+    let mut nameless = codex_mcp("ppm_tabs", "journal_append");
+    if let Lifecycle::Stream { event, .. } = &mut nameless {
+        event["input"] = json!({"server": "ppm_tabs"});
+    }
+    run(&h, &[started(), text("Done."), nameless]).await;
+    assert!(h.svc.accept(SID, boxed()).is_err());
+}
+
+#[tokio::test]
+async fn antigravity_names_are_read_in_both_shapes() {
+    // `mcp_<server>_<tool>` directly.
+    let h = harness(fallback_on(), None);
+    run(&h, &[started(), agy(json!({"name": "run_command", "args": {"CommandLine": "ls"}})), text("Listed."), agy(json!({"name": "mcp_ppm-tabs_journal_append", "args": {}})), agy(json!({"name": "mcp_ppm-tabs_next_step", "args": {}}))]).await;
+    h.svc.accept(SID, boxed()).unwrap();
+
+    // `call_mcp_tool` with the server and tool as JSON strings.
+    let h = harness(fallback_on(), None);
+    let wrapped = |tool: &str| agy(json!({"name": "call_mcp_tool", "args": {"ServerName": "\"ppm-tabs\"", "ToolName": format!("\"{tool}\""), "Arguments": "{}"}}));
+    run(&h, &[started(), text("Early words."), wrapped("memory_read"), wrapped("next_step")]).await;
+    assert!(h.svc.accept(SID, boxed()).is_err(), "memory_read reads something the answer must report");
+    run(&h, &[text("Here is the answer.")]).await;
+    run(&h, &[wrapped("journal_append"), wrapped("next_step")]).await;
+    h.svc.accept(SID, boxed()).unwrap();
+
+    // Unknown or unnamed tools count as real work, except this box's own call under any name.
+    let h = harness(fallback_on(), None);
+    run(&h, &[started(), text("Early words."), agy(json!({"title": "Edit the file"})), agy(json!({"name": "mcp_some-server_next_step", "args": {}}))]).await;
+    assert!(h.svc.accept(SID, boxed()).is_err());
+    run(&h, &[text("Now the answer."), agy(json!({"name": "mcp_some-server_next_step", "args": {}}))]).await;
+    h.svc.accept(SID, boxed()).unwrap();
+}
