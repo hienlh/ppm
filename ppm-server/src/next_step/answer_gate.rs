@@ -13,46 +13,65 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Tools whose call only records something and says nothing the answer must report. Using one after the answer does not
-/// make the answer stale; a tool outside this list (a build, a search, a Slack read…) does. Compared by bare name, so
+/// Tools whose call only records or notifies and reports nothing the answer must describe, and which an AI routinely
+/// calls after answering. Using one after the answer does not make the answer stale; any other tool (a build, a search,
+/// a Slack read…) does. Tools that read (memory_read/search, journal_read, work_stats, task lists, session_status) are
+/// not here: what they return can be the content the answer is about. Compared by bare name, so
 /// `mcp__ppm-tabs__journal_append`, `ppm_tabs:journal_append` and `journal_append` are the same tool.
 const BOOKKEEPING_TOOLS: &[&str] = &[
     // This box, and loading its schema.
     "next_step",
     "ToolSearch",
     // The notebook and the journal.
-    "memory_search",
-    "memory_read",
     "memory_write",
     "memory_forget",
     "journal_append",
-    "journal_read",
     "journal_write_section",
-    "work_stats",
     // Task lists: Claude's own to-do tools and PPM Tasks.
     "TodoWrite",
     "TaskCreate",
-    "TaskGet",
-    "TaskList",
     "TaskUpdate",
     "ppm_task_create",
-    "ppm_task_get",
-    "ppm_task_list",
     "ppm_task_update",
     "ppm_task_close",
     "ppm_task_reorder",
     "ppm_task_undo",
-    "ppm_task_project",
     "ppm_task_project_update",
     // Telling other chats.
     "report_to_assistant",
     "send_to_session",
-    "session_status",
 ];
 
+/// The tool's own name, whatever the provider wraps around it: `mcp__ppm-tabs__journal_append` (Claude),
+/// `ppm_tabs:journal_append`, `mcp_ppm-tabs_journal_append` (Antigravity, the server has no underscore) or bare.
 fn bare_tool_name(tool: &str) -> &str {
     let name = tool.rsplit(':').next().unwrap_or(tool);
-    name.rsplit("__").next().unwrap_or(name)
+    let name = name.rsplit("__").next().unwrap_or(name);
+    match name.strip_prefix("mcp_").and_then(|rest| rest.split_once('_')) {
+        Some((_, tool)) => tool,
+        None => name,
+    }
+}
+
+/// A value Antigravity passes as a JSON string (`"\"memory_read\""`), unquoted.
+fn unquoted(s: &str) -> &str {
+    s.trim().trim_matches('"')
+}
+
+/// The tool a `tool_use` event calls. Two providers wrap MCP calls in a generic tool: Codex reports every one as
+/// `tool: "MCP"` with the name in `input.tool` (`chat/codex_events.rs`), Antigravity may report `call_mcp_tool` with the
+/// name in `input.ToolName` (`antigravity/history.rs`). A wrapper with no name is no known tool.
+fn called_tool(event: &Value) -> Option<&str> {
+    match event["tool"].as_str()? {
+        "MCP" => event["input"]["tool"].as_str(),
+        "call_mcp_tool" => event["input"]["ToolName"].as_str().map(unquoted),
+        tool => Some(tool),
+    }
+}
+
+fn is_bookkeeping(tool: &str) -> bool {
+    // This box's own call must never count as work whatever name a provider gives it: the refusal would be permanent.
+    tool.ends_with("next_step") || BOOKKEEPING_TOOLS.contains(&bare_tool_name(tool))
 }
 
 fn top_level(event: &Value) -> bool {
@@ -78,7 +97,7 @@ impl AnswerGate {
                 }
             }
             Some("tool_use") if top_level(event) => {
-                let bookkeeping = event["tool"].as_str().is_some_and(|t| BOOKKEEPING_TOOLS.contains(&bare_tool_name(t)));
+                let bookkeeping = called_tool(event).is_some_and(is_bookkeeping);
                 if !bookkeeping {
                     if let Some(answered) = self.answered.get_mut(session_id) {
                         *answered = false;
