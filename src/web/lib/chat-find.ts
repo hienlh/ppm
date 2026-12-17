@@ -1,7 +1,8 @@
 /**
  * Find in chat (ppm/152, Claude Code 2.1.346's "Find in session"): every match of a query in the
  * text a chat has drawn, marked with the CSS Custom Highlight API so React's DOM is never touched.
- * Only what is rendered is searched: older pages not loaded yet, and folded tool output, are not.
+ * Matches are listed newest first (ppm/204). Only what is rendered is searched: older pages not loaded
+ * yet, and folded tool output, are not — the bar opens older pages itself while stepping.
  */
 
 /** At most this many matches are marked: a one-letter query in a long chat would mark thousands. */
@@ -13,7 +14,20 @@ export const FIND_CURRENT_HIGHLIGHT = "ppm-chat-find-current";
 /** Never searched: the find bar itself, and anything a person types into. */
 const SKIP = "[data-chat-find-bar], script, style, textarea, input";
 
-/** Every match of `query` in the text under `root`, case-insensitive, in document order. */
+/** How the loop that opens older history while stepping paces itself (a test shortens the wait). */
+export const findTuning = {
+  /** The longest a page is waited for after `loadMore` returns: it may return before the page lands. */
+  pageWaitMs: 2000,
+  /** Pages opened by one Enter before the bar says "Keep searching older". */
+  maxPagesPerStep: 10,
+};
+
+/** The id of the first message row drawn: it changes when a page of older history lands above it. */
+export function topRowId(root: Element): string | null {
+  return root.querySelector("[data-msg-id]")?.getAttribute("data-msg-id") ?? null;
+}
+
+/** Every match of `query` in the text under `root`, case-insensitive, newest (last in the document) first. */
 export function findRanges(root: Element, query: string, max = MAX_FIND_MATCHES): Range[] {
   const needle = query.toLocaleLowerCase();
   if (!needle.trim()) return [];
@@ -29,25 +43,28 @@ export function findRanges(root: Element, query: string, max = MAX_FIND_MATCHES)
   };
   const walker = doc.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
   const out: Range[] = [];
-  for (let node = walker.nextNode(); node && out.length < max; node = walker.nextNode()) {
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const text = node.nodeValue ?? "";
     if (text.length < needle.length || isSkipped(node.parentElement)) continue;
     const hay = text.toLocaleLowerCase();
-    for (let at = hay.indexOf(needle); at >= 0 && out.length < max; at = hay.indexOf(needle, at + needle.length)) {
+    for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + needle.length)) {
       const range = doc.createRange();
       range.setStart(node, at);
       range.setEnd(node, at + needle.length);
       out.push(range);
     }
+    // Keep the newest `max` (the cap drops the oldest), without holding every match of a one-letter query.
+    if (out.length > max * 2) out.splice(0, out.length - max);
   }
-  return out;
+  if (out.length > max) out.splice(0, out.length - max);
+  return out.reverse();
 }
 
-/** The next index after a step, wrapping at both ends. */
+/** The next index after a step (+1 = older, -1 = newer); it stops at both ends, it does not wrap. */
 export function stepIndex(index: number, count: number, delta: 1 | -1): number {
   if (count === 0) return -1;
-  if (index < 0) return delta > 0 ? 0 : count - 1;
-  return (index + delta + count) % count;
+  if (index < 0) return 0;
+  return Math.min(count - 1, Math.max(0, index + delta));
 }
 
 /** "3 of 12", "No results", or "2,000+ matches" when the cap was hit. */
