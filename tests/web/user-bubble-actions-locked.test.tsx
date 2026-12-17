@@ -13,10 +13,15 @@ import { readFileSync } from "node:fs";
 import { installDom, installGlobal, uninstallDom, mount, click, type Mounted } from "./helpers/react-dom.tsx";
 
 installDom();
+// Radix's focus scope, inside every dialog, watches its content with one.
+installGlobal("MutationObserver", window.MutationObserver);
 afterAll(uninstallDom);
 
 const { act } = await import("react");
 const { MessageRows } = await import("../../src/web/components/chat/message-rows.tsx");
+const { MessageList } = await import("../../src/web/components/chat/message-list.tsx");
+const { SessionChangesContext } = await import("../../src/web/components/chat/session-changes-context.tsx");
+const { sessionTurns } = await import("../../src/web/lib/session-turns.ts");
 const { useSessionTurnsStore } = await import("../../src/web/stores/session-turns-store.ts");
 const { useTurnBindingStore } = await import("../../src/web/stores/turn-binding-store.ts");
 type ChatMessage = import("../../src/types/chat.ts").ChatMessage;
@@ -57,6 +62,7 @@ function rowsFor(rows: ChatMessage[], isStreaming: boolean) {
       userOrdinals={rows.map((m) => (m.role === "user" ? 1 : 0))}
       userOrdinalOffset={0}
       isStreaming={isStreaming}
+      actionsLocked={isStreaming}
       projectName="demo"
       sessionId="s-209"
       providerId="claude"
@@ -169,6 +175,91 @@ describe("Edit and Fork under a user message", () => {
     }
     // Every button of the row is a direct child of the one wrapping row.
     expect(buttonIn(c, "u1", "Fork")!.parentElement).toBe(row);
+  });
+});
+
+/** A user message whose turn called a tool, so "Rewind code" (and, with a fork handler, "Rewind and fork") is offered. */
+const WITH_EDIT = [
+  userMsg("u1", "change a.ts"),
+  { ...assistantMsg("a1", ""), events: [{ type: "tool_use" as const, tool: "Edit", input: {}, toolUseId: "t1" }] } as ChatMessage,
+];
+const PREVIEW = { files: [{ path: "/work/demo/a.ts", version: "va", action: "edit", changes: 1, added: 1, removed: 0, skipped: [] }] };
+const byText = (root: ParentNode, text: string) =>
+  [...root.querySelectorAll<HTMLElement>("button")].find((b) => b.textContent?.includes(text)) ?? null;
+const rewindDialog = () => document.querySelector<HTMLElement>("[data-testid=rewind-code-dialog]");
+
+async function renderWithRewind(isStreaming: boolean) {
+  installGlobal("fetch", async () => new Response(JSON.stringify({ ok: true, data: PREVIEW }), { headers: { "Content-Type": "application/json" } }));
+  useSessionTurnsStore.getState().publish("s-209", sessionTurns(WITH_EDIT), true);
+  const el = (locked: boolean) => (
+    <SessionChangesContext.Provider value={{ projectName: "demo", sessionId: "s-209", files: [], refresh: () => {}, openReview: () => {} }}>
+      {rowsFor(WITH_EDIT, locked)}
+    </SessionChangesContext.Provider>
+  );
+  view = await mount(el(isStreaming));
+  await settle();
+  return { container: view.container, setStreaming: async (v: boolean) => { await view!.rerender(el(v)); await settle(); } };
+}
+
+describe("Rewind and fork", () => {
+  it("is offered in the rewind dialog while the chat is idle", async () => {
+    const { container } = await renderWithRewind(false);
+    await click(byText(rowOf(container, "u1"), "Rewind code"));
+    await settle();
+    expect(rewindDialog()).not.toBeNull();
+    expect(byText(rewindDialog()!, "Rewind and fork")).not.toBeNull();
+  });
+
+  it("is left out of the dialog while a turn runs, though plain Rewind code stays", async () => {
+    const { container } = await renderWithRewind(true);
+    await click(byText(rowOf(container, "u1"), "Rewind code"));
+    await settle();
+    expect(rewindDialog()).not.toBeNull();
+    expect(byText(rewindDialog()!, "Rewind code")).not.toBeNull();
+    expect(byText(rewindDialog()!, "Rewind and fork")).toBeNull();
+  });
+
+  it("disappears from a dialog already open when a turn starts, and returns when it ends", async () => {
+    const { container, setStreaming } = await renderWithRewind(false);
+    await click(byText(rowOf(container, "u1"), "Rewind code"));
+    await settle();
+    expect(byText(rewindDialog()!, "Rewind and fork")).not.toBeNull();
+    await setStreaming(true);
+    expect(byText(rewindDialog()!, "Rewind and fork")).toBeNull();
+    await setStreaming(false);
+    expect(byText(rewindDialog()!, "Rewind and fork")).not.toBeNull();
+  });
+});
+
+describe("<MessageList> wiring", () => {
+  const list = (isStreaming: boolean) => (
+    <MessageList
+      messages={TWO_MESSAGES}
+      pendingApproval={null}
+      onApprovalResponse={() => {}}
+      isStreaming={isStreaming}
+      projectName="demo"
+      sessionId="s-209"
+      providerId="claude"
+      onFork={(content, id) => { forked.push([content, id]); }}
+      onEdit={(content, id, own) => { edited.push([content, id, own]); }}
+    />
+  );
+
+  it("dims Edit and Fork from its own isStreaming, and lights them up when the turn ends", async () => {
+    view = await mount(list(true));
+    await settle();
+    const c = view.container;
+    expect(isInert(buttonIn(c, "u2", "Edit")!)).toBe(true);
+    expect(buttonIn(c, "u2", "Fork")!.title).toBe(LOCKED_TITLE);
+    await click(buttonIn(c, "u2", "Edit"));
+    expect(edited).toEqual([]);
+
+    await view.rerender(list(false));
+    await settle();
+    expect(isInert(buttonIn(c, "u2", "Edit")!)).toBe(false);
+    await click(buttonIn(c, "u2", "Edit"));
+    expect(edited).toEqual([["em ko làm", "u1", "u2"]]);
   });
 });
 

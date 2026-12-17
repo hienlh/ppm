@@ -44,7 +44,7 @@ function turnBookmarkMessage(
   };
 }
 
-export const MessageBubble = memo(function MessageBubble({ message, isStreaming, turnRunning, voiceAnswer, isLastAssistantInTurn, turnCopyText, turnChanges, turn, showTurnBookmark, turnBookmarkOwner, turnBookmarkText, onJumpToEdit, projectName, onFork, onEdit, isEditing, onDismiss, prevMsgId, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled, bashPartialOutput, onReply, replyTarget, onJumpToReply, replyAvailable, listenVoicePath }: {
+export const MessageBubble = memo(function MessageBubble({ message, isStreaming, turnRunning, voiceAnswer, isLastAssistantInTurn, turnCopyText, turnChanges, turn, showTurnBookmark, turnBookmarkOwner, turnBookmarkText, onJumpToEdit, projectName, onFork, onEdit, actionsLocked, isEditing, onDismiss, prevMsgId, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled, bashPartialOutput, onReply, replyTarget, onJumpToReply, replyAvailable, listenVoicePath }: {
   onReply?: (message: ChatMessage) => void;
   /** Assistant only: the recording of the voice message this answer replies to, for Listen. */
   listenVoicePath?: string;
@@ -72,6 +72,8 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
   onJumpToEdit?: (editRef: string) => void;
   onFork?: (content: string, messageId: string | undefined) => void;
   onEdit?: (content: string, messageId: string | undefined, ownMsgId?: string) => void;
+  /** A turn is running: a user message's Edit and Fork are dimmed. (Not `isStreaming`, which is about this message.) */
+  actionsLocked?: boolean;
   isEditing?: boolean;
   onDismiss?: (messageId: string) => void;
   prevMsgId?: string;
@@ -102,6 +104,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
         replyAvailable={replyAvailable}
         onFork={handleFork}
         onEdit={handleEdit}
+        actionsLocked={actionsLocked}
         isEditing={isEditing}
         sessionId={sessionId}
         providerId={providerId}

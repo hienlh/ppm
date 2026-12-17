@@ -833,6 +833,7 @@ export function MessageList({
             onJumpToEdit={handleJumpToEdit}
             onFork={onFork ? handleFork : undefined}
             onEdit={onEdit ? handleEdit : undefined}
+            actionsLocked={isStreaming}
             onDismiss={onDismissMessage ? handleDismiss : undefined}
             onNavigateVersion={onNavigateVersion}
             bashPartialOutput={bashPartialOutput}
