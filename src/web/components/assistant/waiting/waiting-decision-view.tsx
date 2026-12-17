@@ -17,6 +17,7 @@ import { CardDraft } from "../cards/card-draft";
 import { CardHandedOffTasks } from "../cards/card-task-items";
 import { CardWorkingChat } from "../cards/card-working-chat";
 import { CardFollowUpThread } from "../cards/card-followup-thread";
+import { PreviousCardSection } from "../cards/previous-card-section";
 import { CardReplacesLine, CardTaskClosedLine } from "../cards/card-withdrawal-parts";
 import { useCardWindow } from "../cards/card-window-context";
 import { DecisionReplyField, type ReplyValue } from "../cards/decision-set/decision-reply-field";
@@ -71,6 +72,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
           <CardWorkingChat card={card} />
           <CardReplacesLine card={card} />
           <CardTaskClosedLine card={card} />
+          <PreviousCardSection card={card} />
           {card.payload.urgentCapped && <p className="text-xs text-text-secondary">Held for the morning: this manager already raised its urgent reports tonight.</p>}
           {/* Why a card that was answered waits again (the answer never reached the manager chat). */}
           {card.answer?.note && <p className="rounded-md bg-error/10 px-2.5 py-1.5 text-xs text-error-ink" data-card-notice="">{card.answer.note}</p>}

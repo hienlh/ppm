@@ -25,6 +25,7 @@ import { cardWithdrawal, dismissedInBulk, type AssistantCard } from "../../../..
 import { CardMenu } from "./card-menu";
 import { CardReplacesLine, CardTaskClosedLine, WithdrawnCardActions } from "./card-withdrawal-parts";
 import { CardFollowUpThread } from "./card-followup-thread";
+import { PreviousCardSection } from "./previous-card-section";
 import { CardWorkingChat } from "./card-working-chat";
 import { MarkdownRenderer } from "@/components/shared/markdown-renderer";
 
@@ -239,6 +240,8 @@ export function CardShell({ card, look, children, actions, secondary, error, met
           <CardTaskClosedLine card={card} />
         </div>
       )}
+      {/* A card that answers a reply typed on an older card: that card, one press away. */}
+      {card.payload.replyTo && <div className="mx-3.5 mb-3"><PreviousCardSection card={card} /></div>}
       {/* Each reply the user gave on this card, with the manager's answer under it, in order. */}
       <CardFollowUpThread card={card} />
       {/* Why a card that was answered waits again (the answer never reached the manager chat). */}

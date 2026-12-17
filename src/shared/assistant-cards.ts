@@ -232,7 +232,24 @@ export const GLOSSARY_SCOPE = "glossary";
 /** The `rulesScope.kind` of a held edit of a project's rules for child chats (`.ppm/child.md`). */
 export const CHILD_RULES_SCOPE = "child_rules";
 
+/** The reply a card answers: the older card the user typed it on, which reply, and what was needed to show it before loading. */
+export interface CardReplyTo {
+  cardId: string;
+  replyId: string;
+  title?: string;
+  /** When the user replied (ms). */
+  at?: number;
+  channel?: "telegram";
+  chatId?: string;
+}
+
 export interface AssistantCardPayload {
+  /** Cards that answer a reply the user typed on an older card (the manager's own, or the one PPM filed). */
+  replyTo?: CardReplyTo;
+  /** PPM filed this card itself, because the manager's turn ended without one for the reply. */
+  filedByPpm?: boolean;
+  /** A decision PPM filed for a reply: the card the choices were first asked on. */
+  answersCard?: string;
   /** Report cards: the manager's draft. */
   draft?: CardDraft;
   /**

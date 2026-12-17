@@ -18,6 +18,7 @@ import { CardDraft } from "../card-draft";
 import { CardHandedOffTasks, TaskCodeText } from "../card-task-items";
 import { CardWorkingChat } from "../card-working-chat";
 import { CardFollowUpThread } from "../card-followup-thread";
+import { PreviousCardSection } from "../previous-card-section";
 import { DecisionReplyField, type ReplyValue } from "./decision-reply-field";
 import { SET_BUTTON, toneButtons } from "./decision-set-buttons";
 import { cardVoiceTarget } from "@/hooks/use-card-voice-reply";
@@ -194,6 +195,7 @@ export function DecisionSetCard({
           )}
         </div>
       )}
+      {card.payload.replyTo && <div className="mx-3.5 mb-3"><PreviousCardSection card={card} /></div>}
       {!!card.replyRequests?.length && <CardFollowUpThread card={card} />}
       {notice && <p className="text-xs text-error-ink" role="alert" data-decision-notice="">{notice}</p>}
       </div>

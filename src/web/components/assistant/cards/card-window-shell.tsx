@@ -3,6 +3,7 @@ import type { CardLook } from "./card-shell";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { useCardWindow } from "./card-window-context";
 import { CardFollowUpThread } from "./card-followup-thread";
+import { PreviousCardSection } from "./previous-card-section";
 import { CardReplacesLine, CardTaskClosedLine } from "./card-withdrawal-parts";
 
 /**
@@ -20,6 +21,7 @@ export function CardWindowShell({ card, children, actions, secondary, error }: {
         {context?.head}
         {children}
         <CardReplacesLine card={card} /><CardTaskClosedLine card={card} />
+        <PreviousCardSection card={card} />
         <CardFollowUpThread card={card} />
         {card.answer?.note && <p className="text-xs text-error-ink" role="status">{card.answer.note}</p>}
       </div>
