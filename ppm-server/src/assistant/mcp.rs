@@ -581,6 +581,7 @@ mod tests {
             "report_to_assistant",
             "report_withdraw",
             "report_update",
+            "report_reply",
             "open_for_user",
             "manager_spec_status",
             "manager_spec_review",
