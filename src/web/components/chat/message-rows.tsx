@@ -69,6 +69,8 @@ export interface MessageRowsProps {
   onJumpToEdit?: (editRef: string) => void;
   onFork?: (content: string, messageId: string | undefined) => void;
   onEdit?: (content: string, messageId: string | undefined, ownMsgId?: string) => void;
+  /** A turn is running: Edit and Fork under a user message are dimmed and do nothing. */
+  actionsLocked?: boolean;
   onDismiss?: (messageId: string) => void;
   onNavigateVersion?: (sessionId: string) => void;
   bashPartialOutput?: React.RefObject<Map<string, BashPartialEntry>>;
@@ -194,7 +196,7 @@ export function turnBookmarkPlan(
 export function MessageRows({
   rows, userOrdinals, userOrdinalOffset, versionMap, editingMsgId, turnChanges, rollupTurns, isStreaming,
   projectName, sessionId, providerId, historyPredecessorId, onReply, onJumpToReply, onJumpToEdit,
-  onFork, onEdit, onDismiss, onNavigateVersion, bashPartialOutput, hidden, before,
+  onFork, onEdit, actionsLocked, onDismiss, onNavigateVersion, bashPartialOutput, hidden, before,
 }: MessageRowsProps) {
   const starts = turnStarts(rows);
   const sessionTurns = useSessionTurnsStore((s) => (sessionId ? s.bySession[sessionId]?.turns : undefined));
@@ -289,6 +291,7 @@ export function MessageRows({
                 projectName={projectName}
                 onFork={msg.role === "user" ? onFork : undefined}
                 onEdit={msg.role === "user" ? onEdit : undefined}
+                actionsLocked={msg.role === "user" ? actionsLocked : undefined}
                 isEditing={isEditing}
                 onDismiss={msg.role === "system" ? onDismiss : undefined}
                 prevMsgId={prevMsg ? prevMsg.sdkUuid ?? prevMsg.id : historyPredecessorId ?? undefined}
