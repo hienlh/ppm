@@ -16,7 +16,7 @@ use crate::{
     Server,
 };
 use alert::{low_memory_message, next_alert_level, AlertLevel, GrowthChatInfo, LowMemoryFacts};
-use config::{below_free_gb, memory_guard_settings, DEFAULT_MEMORY_WARN_FREE_GB};
+use config::{below_free_gb, memory_guard_settings, note_machine_limit_mb, scaled_floors_gb};
 use idle_release::pressure_of;
 use pulse::{
     build_pulse_sample, fastest_growth, prune_pulses, summarize_descendants, write_pulse,
@@ -52,6 +52,10 @@ impl MemoryGuard {
         self.recent.push_back(sample.clone());
         while self.recent.len() > MAX_SAMPLES {
             self.recent.pop_front();
+        }
+        // The floors the user has not set scale with the machine, so its size is noted before they are read.
+        if let Some(c) = &sample.commit {
+            note_machine_limit_mb(c.limit_mb);
         }
         let settings = api::db(server.clone(), |db| {
             let raw: Option<String> = db
@@ -321,7 +325,7 @@ pub fn start(server: Server) {
                 next_delay_ms = match override_ms {
                     Some(ms) => ms,
                     None => {
-                        if commit.is_some_and(|c| below_free_gb(c.free_mb, DEFAULT_MEMORY_WARN_FREE_GB)) {
+                        if commit.is_some_and(|c| below_free_gb(c.free_mb, scaled_floors_gb(Some(c.limit_mb)).0)) {
                             LOW_MEMORY_INTERVAL_MS
                         } else {
                             WATCH_INTERVAL_MS
