@@ -40,10 +40,12 @@ describe("findRanges", () => {
 });
 
 describe("stepIndex and findCountLabel", () => {
-  it("wraps at both ends", () => {
-    expect(lib.stepIndex(2, 3, 1)).toBe(0);
-    expect(lib.stepIndex(0, 3, -1)).toBe(2);
-    expect(lib.stepIndex(-1, 3, -1)).toBe(2);
+  it("stops at both ends instead of wrapping (ppm/204)", () => {
+    expect(lib.stepIndex(2, 3, 1)).toBe(2);
+    expect(lib.stepIndex(0, 3, -1)).toBe(0);
+    expect(lib.stepIndex(1, 3, 1)).toBe(2);
+    expect(lib.stepIndex(1, 3, -1)).toBe(0);
+    expect(lib.stepIndex(-1, 3, 1)).toBe(0);
     expect(lib.stepIndex(0, 0, 1)).toBe(-1);
   });
   it("says where it is", () => {
@@ -99,8 +101,10 @@ describe("<ChatFindBar>", () => {
     await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
     expect(count()).toBe("2 of 3");
     await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true })); });
+    expect(count()).toBe("1 of 3");
+    // No wrap-around at the newest match (ppm/204).
     await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true })); });
-    expect(count()).toBe("3 of 3");
+    expect(count()).toBe("1 of 3");
     await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
     expect(document.querySelector("[data-chat-find-bar]")).toBeNull();
   });
