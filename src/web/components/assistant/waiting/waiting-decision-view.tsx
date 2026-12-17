@@ -24,6 +24,7 @@ import { DecisionReplyField, type ReplyValue } from "../cards/decision-set/decis
 import { SET_BUTTON, toneButtons } from "../cards/decision-set/decision-set-buttons";
 import { WaitingChoiceTile } from "./waiting-choice-tile";
 import { FieldWithHint, enterToSend } from "./waiting-field-hint";
+import { keyCap, REPLY_KEY } from "./waiting-inbox-model";
 import { useKeySelection } from "./waiting-key-selection";
 import { SendSelectedButton } from "./waiting-send-selected-button";
 
@@ -114,6 +115,7 @@ export function WaitingDecisionView({ card, answer, replyRef, busy, notice, conf
             // A recording made on one card never carries over to the next.
             key={card.id}
             voiceTarget={voiceTarget}
+            cap={keyCap(REPLY_KEY)}
             onSendNow={next => { const a = asAnswer(next); if (a) onSendNow(a); }}
             tone={tone}
             value={reply}

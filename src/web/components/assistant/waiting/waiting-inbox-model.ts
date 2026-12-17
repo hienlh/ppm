@@ -105,6 +105,26 @@ export type ShortcutAction =
 /** One letter per button, none of them ↑↓ j k, E, R, a digit or Esc: A approve/allow, D decline, C ask for changes, X dismiss, O open chat. */
 export const ACT_KEYS: Record<string, KeyedAct> = { a: "approve", d: "decline", c: "changes", x: "dismiss", o: "chat" };
 
+/** The key that marks a report read, and the key that goes to the reply field. */
+export const READ_KEY = "e";
+export const REPLY_KEY = "r";
+
+/**
+ * What a key is drawn as on a key cap: a letter in capitals. Every cap in the inbox is made with this from the same constant
+ * `waitingShortcut` listens for, so the label and the handler cannot name different keys.
+ */
+export const keyCap = (key: string): string => (key.length === 1 ? key.toUpperCase() : key);
+
+/** The key that presses the button for `act`, as `waitingShortcut` listens for it. */
+export function actKey(act: KeyedAct): string {
+  const found = Object.entries(ACT_KEYS).find(([, a]) => a === act);
+  if (!found) throw new Error(`no key presses ${act}`);
+  return found[0];
+}
+
+/** The key cap of the button for `act`. */
+export const actCap = (act: KeyedAct): string => keyCap(actKey(act));
+
 export interface ShortcutKey { key: string; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; inField: boolean }
 export interface ShortcutContext { hasCurrent: boolean; isReport: boolean; choices: number }
 
@@ -118,8 +138,8 @@ export function waitingShortcut(e: ShortcutKey, ctx: ShortcutContext): ShortcutA
   if (key === "arrowdown" || key === "j") return { type: "move", by: 1 };
   if (key === "arrowup" || key === "k") return { type: "move", by: -1 };
   if (/^[1-9]$/.test(key)) return Number(key) <= ctx.choices ? { type: "choose", index: Number(key) - 1 } : null;
-  if (key === "e") return ctx.isReport ? { type: "read" } : null;
-  if (key === "r") return { type: "reply" };
+  if (key === READ_KEY) return ctx.isReport ? { type: "read" } : null;
+  if (key === REPLY_KEY) return { type: "reply" };
   if (Object.hasOwn(ACT_KEYS, key)) return { type: "act", act: ACT_KEYS[key]! };
   return null;
 }

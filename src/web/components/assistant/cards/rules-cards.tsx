@@ -22,6 +22,7 @@ import { useCardWindow } from "./card-window-context";
 import { useCardReplyHost } from "./card-reply-host";
 import { ChangeLine, type Change } from "./rules-change-line";
 import { openRulesChangeScreen, RulesChangeFull, useRulesChangeReview, type LoadedRulesChange } from "./rules-change-review";
+import { actCap } from "../waiting/waiting-inbox-model";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
 
@@ -155,7 +156,7 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
       actions={(
         <>
           {canApprove || review.loading ? (
-            <CardButton act="approve" keyHint="A" variant="primary" disabled={busy || !hash || !canApprove} onClick={() => decide("approve")}>
+            <CardButton act="approve" keyHint={actCap("approve")} variant="primary" disabled={busy || !hash || !canApprove} onClick={() => decide("approve")}>
               {review.loading ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}Approve change
             </CardButton>
           ) : (
@@ -165,11 +166,11 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
           )}
           {/* In the inbox the change can also be sent back: the words go to the card's chat and the rules stay as they are. */}
           {windowCard && (
-            <CardButton act="changes" keyHint="C" disabled={!card.sessionId} onClick={() => replyTo(card)}>
+            <CardButton act="changes" keyHint={actCap("changes")} disabled={!card.sessionId} onClick={() => replyTo(card)}>
               <MessageCircle className="size-3.5" />Ask for changes
             </CardButton>
           )}
-          <CardButton act="decline" keyHint="D" variant="danger" disabled={busy || !hash} onClick={() => decide("revert")}>
+          <CardButton act="decline" keyHint={actCap("decline")} variant="danger" disabled={busy || !hash} onClick={() => decide("revert")}>
             <Undo2 className="size-3.5" />Revert
           </CardButton>
         </>

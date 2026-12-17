@@ -15,7 +15,7 @@ import { FieldWithHint, enterToSend } from "./waiting-field-hint";
 import { Kbd } from "./waiting-kbd";
 import { setKeySelection, useKeySelection } from "./waiting-key-selection";
 import { SendSelectedButton } from "./waiting-send-selected-button";
-import { sendModifier } from "./waiting-inbox-model";
+import { keyCap, REPLY_KEY, sendModifier } from "./waiting-inbox-model";
 import {
   EMPTY_ANSWERS, answeredCount, answersAtOnce, finalAnswer, isAnswered, nextUnanswered, pickOption, toAnswersById, typeAnswer,
 } from "./waiting-question-model";
@@ -90,6 +90,7 @@ export function WaitingQuestionForm({ questions, busy, voiceTarget, onSubmit }: 
         <FieldWithHint>
         <DecisionReplyField
           key={active}
+          cap={keyCap(REPLY_KEY)}
           voiceTarget={voiceTarget}
           onSendNow={next => commitWords(next.text)}
           tone="decision"

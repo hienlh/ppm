@@ -2,6 +2,7 @@ import { ArrowLeft, ChevronDown, ChevronUp, ExternalLink, X } from "@/lib/icons"
 import { cn } from "@/lib/utils";
 import { ICON_CONTROL_SIZE, TEXT_BUTTON } from "@/lib/control-size";
 import { Kbd } from "./waiting-kbd";
+import { actCap } from "./waiting-inbox-model";
 
 const ICON_BUTTON = cn(ICON_CONTROL_SIZE, "inline-flex shrink-0 items-center justify-center rounded-full text-text-secondary transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text disabled:opacity-35 disabled:can-hover:hover:bg-transparent [&_svg]:size-4");
 // Below `md` Open chat and Dismiss are icons only, so they take the small icon button's size (22px), not a text button's.
@@ -26,12 +27,12 @@ export function WaitingDetailBar({ position, total, onPrev, onNext, onBack, onOp
       <button type="button" className={ICON_BUTTON} onClick={onPrev} disabled={position <= 1} aria-label="Previous request"><ChevronUp /></button>
       <button type="button" className={ICON_BUTTON} onClick={onNext} disabled={position >= total} aria-label="Next request"><ChevronDown /></button>
       <span className="flex-1" />
-      <button type="button" className={GHOST} onClick={onOpenChat} disabled={openChatDisabled} aria-label="Open chat" aria-keyshortcuts="O" title="Open manager chat" data-waiting-act="chat">
-        <ExternalLink className="size-3.5" /><span className="@max-[40rem]/win:hidden">Open chat</span><Kbd className="@max-[40rem]/win:hidden">O</Kbd>
+      <button type="button" className={GHOST} onClick={onOpenChat} disabled={openChatDisabled} aria-label="Open chat" aria-keyshortcuts={actCap("chat")} title="Open manager chat" data-waiting-act="chat">
+        <ExternalLink className="size-3.5" /><span className="@max-[40rem]/win:hidden">Open chat</span><Kbd className="@max-[40rem]/win:hidden">{actCap("chat")}</Kbd>
       </button>
-      <button type="button" className={GHOST} onClick={onDismiss} disabled={busy || !dismissable} aria-label="Dismiss" aria-keyshortcuts="X" data-waiting-act="dismiss"
+      <button type="button" className={GHOST} onClick={onDismiss} disabled={busy || !dismissable} aria-label="Dismiss" aria-keyshortcuts={actCap("dismiss")} data-waiting-act="dismiss"
         title={dismissable ? "Dismiss this request" : "This request is answered, not dismissed"}>
-        <X className="size-3.5" /><span className="@max-[40rem]/win:hidden">Dismiss</span><Kbd className="@max-[40rem]/win:hidden">X</Kbd>
+        <X className="size-3.5" /><span className="@max-[40rem]/win:hidden">Dismiss</span><Kbd className="@max-[40rem]/win:hidden">{actCap("dismiss")}</Kbd>
       </button>
     </div>
   );

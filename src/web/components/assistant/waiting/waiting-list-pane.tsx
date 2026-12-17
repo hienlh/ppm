@@ -8,11 +8,11 @@ import type { WaitingLayout } from "./waiting-layout";
 import { WAITING_SORTS, type WaitingSort } from "./waiting-sort";
 import { Kbd } from "./waiting-kbd";
 import { WAITING_FILTERS, type WaitingKind } from "./window-model";
-import { isExtraKind, sendModifier, TYPE_FILTERS, type WaitingGroup } from "./waiting-inbox-model";
+import { actCap, isExtraKind, keyCap, READ_KEY, REPLY_KEY, sendModifier, TYPE_FILTERS, type WaitingGroup } from "./waiting-inbox-model";
 
 const CHIP = `${TEXT_CONTROL_HEIGHT} inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors`;
 /** The keys the inbox answers to, as the foot of the list shows them (the mapping is `waitingShortcut`'s). */
-const HINTS: ReadonlyArray<readonly [string[], string]> = [[["↑", "↓"], "move"], [["1", "9"], "choose"], [["A"], "approve"], [["D"], "deny"], [["↵"], "send it"], [["Esc"], "cancel"], [["E"], "read"], [["R"], "reply"], [["C"], "changes"], [["X"], "dismiss"], [["O"], "chat"], [[`${sendModifier()}`, "↵"], "send answers"]];
+export const WAITING_HINTS: ReadonlyArray<readonly [string[], string]> = [[["↑", "↓"], "move"], [["1", "9"], "choose"], [[actCap("approve")], "approve"], [[actCap("decline")], "deny"], [["↵"], "send it"], [["Esc"], "cancel"], [[keyCap(READ_KEY)], "read"], [[keyCap(REPLY_KEY)], "reply"], [[actCap("changes")], "changes"], [[actCap("dismiss")], "dismiss"], [[actCap("chat")], "chat"], [[`${sendModifier()}`, "↵"], "send answers"]];
 const COUNT = "text-[10.5px] font-medium tabular-nums text-text-secondary";
 
 /**
@@ -95,7 +95,7 @@ export function WaitingListPane({ layout = "wide", loaded, error, groups, sort, 
         )}
       </div>
       <p className="hidden shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 border-t border-border-soft px-3.5 py-2 text-[11px] text-text-secondary @[40rem]/win:flex" data-waiting-hint="">
-        {HINTS.map(([keys, label]) => <span key={label} className="inline-flex items-center gap-1 whitespace-nowrap">{keys.map((k, i) => <span key={k} className="inline-flex items-center gap-1">{i > 0 && keys[0] === "1" && "–"}<Kbd readable>{k}</Kbd></span>)}{label}</span>)}
+        {WAITING_HINTS.map(([keys, label]) => <span key={label} className="inline-flex items-center gap-1 whitespace-nowrap">{keys.map((k, i) => <span key={k} className="inline-flex items-center gap-1">{i > 0 && keys[0] === "1" && "–"}<Kbd readable>{k}</Kbd></span>)}{label}</span>)}
       </p>
     </aside>
   );

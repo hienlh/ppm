@@ -28,6 +28,7 @@ import { useCardWindow } from "./card-window-context";
 import { WaitingQuestionForm } from "../waiting/waiting-question-form";
 import { sendQuestionAnswer } from "../waiting/waiting-answer-send";
 import { ApprovalActionsStickyContext, CappedBlock } from "@/components/chat/approval-card-long-content";
+import { actCap } from "../waiting/waiting-inbox-model";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
 type Question = NonNullable<AssistantCard["payload"]["questions"]>[number];
@@ -129,11 +130,11 @@ export function ApprovalMirrorCard({ card, onCard }: Props) {
       actions={queued ? undefined : (
         <>
           {complete && (
-            <CardButton act="approve" keyHint="A" variant="primary" disabled={busy} onClick={() => void run(() => answerAssistantCard(card.id, { decision: "allow" }))}>
+            <CardButton act="approve" keyHint={actCap("approve")} variant="primary" disabled={busy} onClick={() => void run(() => answerAssistantCard(card.id, { decision: "allow" }))}>
               <Check className="size-3.5" />Allow
             </CardButton>
           )}
-          <CardButton act="decline" keyHint="D" variant="danger" disabled={busy} onClick={() => void run(() => answerAssistantCard(card.id, { decision: "deny" }))}>
+          <CardButton act="decline" keyHint={actCap("decline")} variant="danger" disabled={busy} onClick={() => void run(() => answerAssistantCard(card.id, { decision: "deny" }))}>
             <X className="size-3.5" />Deny
           </CardButton>
         </>

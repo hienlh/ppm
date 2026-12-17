@@ -10,6 +10,7 @@ import { DecisionReplyField, type ReplyValue } from "./decision-set/decision-rep
 import { decisionSendApi } from "./decision-set/decision-send-api";
 import { CardButton } from "./card-shell";
 import { useCardWindow } from "./card-window-context";
+import { keyCap, READ_KEY, REPLY_KEY } from "../waiting/waiting-inbox-model";
 
 /** What a report reply asks before it goes: the server's question, and whether "Send anyway" forces the words through. */
 interface Confirmation { question: string; force: boolean }
@@ -57,19 +58,19 @@ export function ReportActions({ card, onCard = applyAssistantCard }: { card: Ass
     if (outcome.status !== "sent") setError(outcome.message);
   }
   // In the inbox Enter sends, Shift+Enter is a new line and Esc (the window's) leaves the field; elsewhere Enter stays a new line.
-  const field = <DecisionReplyField value={value} onChange={next => { setValue(next); setConfirmation(undefined); }} tone="decision" focused onFocus={() => {}} inputRef={input}
+  const field = <DecisionReplyField cap={windowCard ? keyCap(REPLY_KEY) : undefined} value={value} onChange={next => { setValue(next); setConfirmation(undefined); }} tone="decision" focused onFocus={() => {}} inputRef={input}
     onKeyDown={windowCard ? enterToSend(() => void send(value, confirmation), value.text.trim().length > 0 || value.images.length > 0) : () => {}}
     placeholder="Your words go to the manager chat as written…" disabled={busy} voiceTarget={cardVoiceTarget(card)} onSendNow={next => void send(next)} />;
   return <div className="w-full space-y-2" data-report-actions="">
     {reply && (windowCard ? <FieldWithHint>{field}</FieldWithHint> : field)}    {error && <p role="alert" className="text-xs text-error-ink">{error}</p>}
     {confirmation && <p role="alert" className="text-xs text-warning-ink" data-report-confirm="">{confirmation.question}</p>}
     <div className="flex items-center gap-2 [&>button]:!w-auto">
-      <CardButton act="read" keyHint="E" variant="primary" disabled={busy} onClick={() => void read()}>
+      <CardButton act="read" keyHint={keyCap(READ_KEY)} variant="primary" disabled={busy} onClick={() => void read()}>
         {windowCard && <Check className="size-3.5" />}{windowCard ? "Mark as read" : "OK (read)"}
       </CardButton>
       {reply
         ? <><CardButton act="send" disabled={busy || (!value.text.trim() && !value.images.length)} onClick={() => void send(value, confirmation)}>{confirmation ? "Send anyway" : "Send reply"}</CardButton><CardButton variant="ghost" disabled={busy} onClick={() => setReply(false)}>Cancel</CardButton></>
-        : <CardButton act="reply" keyHint="R" disabled={busy || !card.sessionId} onClick={() => setReply(true)}>{windowCard && <Reply className="size-3.5" />}Reply</CardButton>}
+        : <CardButton act="reply" keyHint={keyCap(REPLY_KEY)} disabled={busy || !card.sessionId} onClick={() => setReply(true)}>{windowCard && <Reply className="size-3.5" />}Reply</CardButton>}
     </div>
   </div>;
 }

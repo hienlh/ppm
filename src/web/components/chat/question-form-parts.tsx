@@ -184,8 +184,10 @@ export function QuestionOptionTile({ index, label, description, selected, focuse
 }
 
 /** The dashed "Other" row: an answer in the user's own words. */
-export function QuestionOtherRow({ focused, filled, tone, children }: {
+export function QuestionOtherRow({ focused, filled, tone, children, cap = "O" }: {
   focused: boolean;
+  /** The key that goes to this row, written on its badge: "O" in the question card and the decision set; the inbox passes its own. */
+  cap?: string;
   /** Something is typed (or attached): the row reads as the chosen answer. */
   filled?: boolean;
   tone: QuestionTone;
@@ -205,7 +207,7 @@ export function QuestionOtherRow({ focused, filled, tone, children }: {
         "flex items-center justify-center w-4.5 h-4.5 rounded text-[10px] font-semibold shrink-0 mt-px",
         filled ? t.badgeOn : "bg-surface-elevated text-text-secondary",
       )}>
-        O
+        {cap}
       </span>
       {children}
     </div>

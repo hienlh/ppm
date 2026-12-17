@@ -58,7 +58,7 @@ async function readPicture(picked: File): Promise<ReplyImage | string> {
   return { id: randomId(), name: file.name || "pasted image", data, mediaType: scaled.file.type };
 }
 
-export function DecisionReplyField({ value, onChange, tone, focused, onFocus, inputRef, onKeyDown, placeholder, disabled, voiceTarget, onSendNow, onSend, sendDisabled, attach = true }: {
+export function DecisionReplyField({ value, onChange, tone, focused, onFocus, inputRef, onKeyDown, placeholder, disabled, voiceTarget, onSendNow, onSend, sendDisabled, attach = true, cap }: {
   value: ReplyValue;
   onChange: (next: ReplyValue) => void;
   tone: QuestionTone;
@@ -77,6 +77,8 @@ export function DecisionReplyField({ value, onChange, tone, focused, onFocus, in
   sendDisabled?: boolean;
   /** False where the answer cannot carry pictures (a question's answer is words): no paperclip. */
   attach?: boolean;
+  /** The key that focuses this field, on the row's badge. Left out: "O", the decision set's key. */
+  cap?: string;
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -109,7 +111,7 @@ export function DecisionReplyField({ value, onChange, tone, focused, onFocus, in
 
   const filled = value.text.trim().length > 0 || value.images.length > 0;
   const field = (mic: ReactNode, area: ReactNode) => (
-    <QuestionOtherRow tone={tone} focused={focused} filled={filled}>
+    <QuestionOtherRow tone={tone} focused={focused} filled={filled} cap={cap}>
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
         {value.voice && (
           <HeldVoiceChip held={value.voice} projectName={voiceTarget?.projectName ?? null} disabled={disabled} onDrop={() => onChange({ text: value.text, images: value.images })} />
