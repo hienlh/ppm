@@ -1,0 +1,154 @@
+/**
+ * Open on a report card's file opens PPM's ordinary editor tab with the path the server picks
+ * (`POST /api/card-files/<id>/open`): the project file, or PPM's copy by its absolute path as a
+ * file outside any project. No tab type of its own, nothing read through the card-file bytes route.
+ */
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { createElement } from "react";
+import { act } from "react";
+import { installDom, uninstallDom, mount, click, type Mounted } from "./helpers/react-dom";
+
+installDom();
+afterAll(uninstallDom);
+
+const { CardFiles } = await import("../../src/web/components/assistant/cards/card-files");
+const { openCardFile } = await import("../../src/web/components/assistant/cards/open-card-file");
+const { cardFileView } = await import("../../src/web/lib/card-file-view");
+const { usePanelStore } = await import("../../src/web/stores/panel-store");
+const { useProjectStore } = await import("../../src/web/stores/project-store");
+const { toast } = await import("sonner");
+const { DOCK_PANEL_ID } = await import("../../src/web/stores/panel-utils");
+const { parseUrlState } = await import("../../src/web/hooks/use-url-sync");
+type CardFile = import("../../src/shared/card-files").CardFile;
+type Panel = import("../../src/web/stores/panel-utils").Panel;
+
+const ID = "a".repeat(32);
+const other = (name: string, size = 900, id = ID): CardFile =>
+  ({ id, name, size, kind: "other", mime: "application/octet-stream", sha256: "0".repeat(64) });
+
+let target: { filePath: string; projectName: string | null };
+let asked: string[];
+let view: Mounted | null = null;
+const realFetch = globalThis.fetch;
+const emptyPanel = (id: string): Panel => ({ id, tabs: [], activeTabId: null, tabHistory: [] });
+
+beforeEach(() => {
+  target = { filePath: "plans/hal-setup-guide.md", projectName: "nxsys" };
+  asked = [];
+  localStorage.setItem("ppm-auth-token", "tok");
+  usePanelStore.setState({
+    panels: { "panel-A": emptyPanel("panel-A"), [DOCK_PANEL_ID]: emptyPanel(DOCK_PANEL_ID) },
+    grid: [["panel-A"]], focusedPanelId: "panel-A", currentProject: "nxsys",
+    projectGrids: {}, projectFocused: {}, dock: { visible: false, height: 30 }, projectDock: {},
+  });
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    asked.push(`${init?.method ?? "GET"} ${url}`);
+    if (url.endsWith("/open") && init?.method === "POST") return Response.json({ ok: true, data: target });
+    return new Response("bytes");
+  }) as typeof fetch;
+});
+afterEach(async () => {
+  await view?.unmount();
+  view = null;
+  globalThis.fetch = realFetch;
+});
+
+const flush = () => act(async () => { for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0)); });
+const q = <T extends Element>(sel: string) => view!.container.querySelector<T>(sel);
+const allTabs = () => Object.values(usePanelStore.getState().panels).flatMap((p) => p.tabs);
+
+describe("which card files offer Open", () => {
+  it("everything the editor can show, and Download only for a binary or a file too large to load", () => {
+    const mode = (f: CardFile) => cardFileView(f).mode;
+    expect(mode(other("report.html"))).toBe("code");
+    expect(mode(other("notes.md"))).toBe("markdown");
+    expect(mode(other("budget.xlsx"))).toBe("sheet");
+    expect(mode(other("brief.docx"))).toBe("document");
+    expect(mode(other("build.zip"))).toBe("none");
+    expect(mode(other("dump.log", 40 * 1024 * 1024))).toBe("none");
+  });
+
+  it("shows the button on a viewable row and leaves a binary with Download alone", async () => {
+    view = await mount(createElement(CardFiles, { files: [
+      other("report.html", 29 * 1024, "b".repeat(32)),
+      other("budget.xlsx", 4000, "c".repeat(32)),
+      other("build.zip", 90, "d".repeat(32)),
+    ] }));
+    const rows = [...view.container.querySelectorAll("[data-card-file]")];
+    expect(rows.map((r) => r.querySelector("[data-card-file-open]")?.textContent ?? null)).toEqual(["Open", "Open", null]);
+    expect(rows.every((r) => r.querySelector("[data-card-file-download]"))).toBe(true);
+    expect(q<HTMLAnchorElement>("[data-card-file-download]")!.getAttribute("href")).toBe(`/api/card-files/${"b".repeat(32)}?download=1&token=tok`);
+  });
+});
+
+describe("Open opens an ordinary editor tab", () => {
+  it("on the project's own file when it is still there, once however often it is pressed", async () => {
+    view = await mount(createElement(CardFiles, { files: [other("hal-setup-guide.md")] }));
+    await click(q("[data-card-file-open]"));
+    await flush();
+    await click(q("[data-card-file-open]"));
+    await flush();
+    expect(asked).toEqual([`POST /api/card-files/${ID}/open`, `POST /api/card-files/${ID}/open`]);
+    const tabs = allTabs();
+    expect(tabs.map((t) => [t.type, t.title, t.projectId])).toEqual([["editor", "hal-setup-guide.md", "nxsys"]]);
+    expect(tabs[0]!.metadata).toMatchObject({ filePath: "plans/hal-setup-guide.md", projectName: "nxsys" });
+  });
+
+  it("on PPM's copy by its absolute path, as a file outside any project (an HTML report)", async () => {
+    target = { filePath: "/home/u/.ppm/uploads/card-files/abc/report.html", projectName: null };
+    view = await mount(createElement(CardFiles, { files: [other("report.html", 29 * 1024)] }));
+    await click(q("[data-card-file-open]"));
+    await flush();
+    const [tab] = allTabs();
+    expect([tab!.type, tab!.title, tab!.projectId]).toEqual(["editor", "report.html", null]);
+    expect(tab!.metadata).toMatchObject({ filePath: "/home/u/.ppm/uploads/card-files/abc/report.html" });
+    expect(tab!.metadata?.projectName).toBeUndefined();
+    // The card's own bytes route serves Download and thumbnails, never what the tab reads.
+    expect(asked.some((a) => a.startsWith("GET /api/card-files/"))).toBe(false);
+  });
+
+  it("creates no tab of the removed card-file type", async () => {
+    view = await mount(createElement(CardFiles, { files: [other("hal-setup-guide.md")] }));
+    await click(q("[data-card-file-open]"));
+    await flush();
+    expect(allTabs().some((t) => (t.type as string) === "card-file")).toBe(false);
+  });
+
+  it("switches to the file's project first, where its tab is shown", async () => {
+    const switched: string[] = [];
+    const realSwitch = usePanelStore.getState().switchProject;
+    const realSetActive = useProjectStore.getState().setActiveProject;
+    usePanelStore.setState({ currentProject: "other", switchProject: ((name: string) => { switched.push(name); usePanelStore.setState({ currentProject: name }); }) as typeof realSwitch });
+    useProjectStore.setState({ projects: [{ name: "nxsys", path: "/w/nxsys" }] as never, setActiveProject: (() => {}) as typeof realSetActive });
+    try {
+      expect(await openCardFile({ id: ID })).not.toBe("");
+      expect(switched).toEqual(["nxsys"]);
+      expect(allTabs().map((t) => t.projectId)).toEqual(["nxsys"]);
+    } finally {
+      usePanelStore.setState({ switchProject: realSwitch });
+      useProjectStore.setState({ projects: [], setActiveProject: realSetActive });
+    }
+  });
+
+  it("says why when the file can no longer be opened, and opens nothing", async () => {
+    const said: string[] = [];
+    const realError = toast.error;
+    toast.error = ((m: string) => { said.push(m); return 0; }) as typeof toast.error;
+    globalThis.fetch = (async () => Response.json({ ok: false, error: "This file is no longer kept (files stay 30 days)" }, { status: 404 })) as unknown as typeof fetch;
+    try {
+      expect(await openCardFile({ id: ID })).toBe("");
+      expect(said).toEqual(["This file is no longer kept (files stay 30 days)"]);
+      expect(allTabs()).toHaveLength(0);
+    } finally {
+      toast.error = realError;
+    }
+  });
+
+  it("is what a /card-file/<id> address asks for", () => {
+    const at = (path: string) => { window.history.replaceState(null, "", path); return parseUrlState(); };
+    expect(at(`/card-file/${ID}`).cardFileId).toBe(ID);
+    expect(at("/card-file/not-an-id").cardFileId ?? null).toBeNull();
+    window.history.replaceState(null, "", "/");
+  });
+});

@@ -1,9 +1,9 @@
 /**
  * Which files on a report card offer a view button, and what it says (Read, Play, View, Open). The
- * view itself is a read-only viewer tab that reads the file by its id (`open-card-file.ts`,
- * `components/card-file/card-file-tab.tsx`): pictures and videos by the kind PPM sniffed from their
- * bytes, Markdown rendered, other text as it is, and a PDF in the browser's own viewer. Workbooks,
- * documents and a file too large to read into the page are Download only.
+ * view itself is an ordinary editor tab (`open-card-file.ts`), so the editor's own viewers draw
+ * every kind: pictures, videos and PDFs by the kind PPM sniffed from their bytes, workbooks and
+ * .docx files, Markdown, CSV, HTML (its preview sandboxed) and other text. A file too large for the
+ * editor to load is Download only.
  *
  * Kept free of React and stores so it runs under `bun:test`.
  */
@@ -88,16 +88,6 @@ export function cardFileView(file: Pick<CardFile, "kind" | "name" | "size">): Ca
   else return { mode: "none" };
   return file.size > CARD_TEXT_PREVIEW_MAX_BYTES ? { mode: "none", tooLarge: true } : view;
 }
-
-/**
- * Whether the card-file viewer can draw this mode itself (`card-file-tab.tsx`): pictures, video,
- * Markdown and text; a PDF is handed to the browser's own viewer. Workbooks and documents need the
- * server to read them by path, which a card file never does, so those are Download only.
- */
-export const isViewableInPpm = (mode: CardFileViewMode): boolean => mode === "image" || mode === "video" || mode === "markdown" || mode === "code";
-
-/** Whether the card offers an Open button: what the viewer draws, plus a PDF (browser viewer). */
-export const offersOpen = (mode: CardFileViewMode): boolean => isViewableInPpm(mode) || mode === "pdf";
 
 /** The word on the card's button that opens the view. */
 export function cardFileOpenLabel(mode: CardFileViewMode): string {

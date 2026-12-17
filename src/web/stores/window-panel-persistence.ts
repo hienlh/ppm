@@ -69,8 +69,6 @@ const POPPABLE_TAB_TYPES: Record<TabType, boolean> = {
   "org-rules": true,
   // A journal is a list of days and a page: it reads as well in a window as in the grid.
   journal: true,
-  // A card file is one read-only page: it reads as well in a window as in the grid.
-  "card-file": true,
 };
 
 export function isPoppableTabType(type: unknown): type is TabType {

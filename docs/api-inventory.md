@@ -224,7 +224,7 @@ Reference: local/test at b22b8718a85105537545ea20077409a2586a75a9. HTTP counts a
 | Method | Mounted path | Handler | UI path evidence |
 |---|---|---|---|
 | GET | `/api/card-files/:id` | card-files:42 | — |
-| GET | `/api/card-files/:id/info` | card-files:27 | components/assistant/cards/card-file-viewer.tsx |
+| GET | `/api/card-files/:id/info` | card-files:27 | — |
 
 ## chat
 
