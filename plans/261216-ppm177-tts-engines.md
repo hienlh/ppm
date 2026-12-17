@@ -49,8 +49,9 @@ Bằng chứng giai đoạn 1 nằm ở `~/.cache/p177/README.md`: mẫu nghe, s
 | `sample_rate` | 44100 (Supertonic, Korva), 48000 (VieNeu, Zero) |
 | `license` | `{id, name, url, kind: OpenRail \| Apache2 \| Mit, notice, caveats[]}`. `RESTRICTIONS` chỉ áp cho OpenRAIL |
 | `components` | Danh sách id thành phần (§1.2) |
-| `needs_mb` | RAM trống cần có: Supertonic 600 (như hiện nay), Korva 1000, VieNeu int8 1100, fp32 1700, Zero 1800 |
-| `timeout_factor` | Supertonic và Korva: 1 (đúng `synth_timeout` hiện nay). VieNeu và Zero: 3 (§1.4) |
+| `needs_mb` | RAM trống cần có: Supertonic 600 (như hiện nay), Korva 900 (RSS đỉnh đo được 739 MB với mẩu 1.198 ký tự, 8 hay 16 bước như nhau, trên 9950X), VieNeu int8 1100, fp32 1700, Zero 1800 |
+| `timeout_factor` | Supertonic: 1 (đúng `synth_timeout` hiện nay). Korva: 2 (graph fp32; số đo ở §1.4). VieNeu và Zero: 3 (§1.4) |
+| `high_steps` | Số bước khi Quality là High: Supertonic 8, Korva 16 (§5). Fast là 5 cho mọi model. VieNeu và Zero không dùng |
 
 ### 1.2 Thành phần dùng chung, cài và gỡ
 
@@ -121,7 +122,7 @@ Riêng `sherpa-lib` và `supertonic-3` giữ nguyên đường dẫn cũ (`<home
 
 - **Row `voice_reply`** thêm `model`, mặc định `supertonic-3`. Row cũ (không có `model`) đọc ra đúng như hôm nay.
 - **`sid`** là chỉ số giọng **của `model`**; `normalize` giới hạn theo số giọng của model đó, ngoài khoảng thì lấy `default_voice` của model đó.
-- `quality` chỉ áp cho Supertonic/Korva. `speed` chỉ áp cho Supertonic/Korva, Settings ghi chú điều này. VieNeu và Zero bỏ qua cả hai.
+- `quality` chỉ áp cho Supertonic/Korva: High là `high_steps` của model thật sự đọc (Supertonic 8, Korva 16), Fast là 5. Mẩu nào Supertonic 3 đọc thay Korva thì đọc 8 bước. `speed` chỉ áp cho Supertonic/Korva, Settings ghi chú điều này. VieNeu và Zero bỏ qua cả hai.
 - **`POST /install`:**
   - Không có `model` (client cũ gửi `{acceptLicense:true}`): coi là `supertonic-3`. Bản đồng ý chỉ tính cho model được cài; mỗi model phải có `acceptLicense` riêng.
   - `license-accepted.json` thành map `{modelId: {license, at}}`. Đọc được dạng cũ (một object) và coi đó là đồng ý cho `supertonic-3`.
@@ -142,7 +143,11 @@ Riêng `sherpa-lib` và `supertonic-3` giữ nguyên đường dẫn cũ (`<home
   - `engine:"vieneu"` mang `common_dir`, `graphs_dir`, `codec_dir`, `dict_path`, `voice`, `threads`, `seed?`, `stream`. Zero tương tự.
   - Đường dẫn thành phần được truyền vào từng cái một, nên probe lúc cài dùng được thư mục stage (§1.2).
 - **Timeout:**
-  - Supertonic và Korva: `synth_timeout(chars)` **giữ nguyên** (4.000 ký tự = 210 s; test `audio.rs:335` giữ nguyên).
+  - Supertonic: `synth_timeout(chars)` **giữ nguyên** (4.000 ký tự = 210 s; test `audio.rs:335` giữ nguyên).
+  - Korva: mỗi mẩu chờ `synth_timeout(chars) × 2`; probe lúc cài và preview (nút Listen trong Settings) chờ cố định `SYNTH_TIMEOUT` 90 s × 2 = 180 s. Graph của Korva là fp32, nặng hơn bản int8 của Supertonic 3.
+    - Đo 17/12 trên 9950X ở 16 bước (High), log `~/.cache/p177/k1/logs/k1b-timeout.log`. Đủ CPU: 3.999 ký tự mất 20,6 s, tức 5% giới hạn 420 s (8 bước: 11,6 s). Chỉ còn một nhân (`CPUQuota=100%`): 3.999 ký tự 90 s (21%). Còn nửa nhân (`CPUQuota=50%`): 1.199 ký tự 62 s (32% của 196 s), 2.499 ký tự 128 s (43% của 300 s).
+    - 16 bước chậm hơn 8 bước khoảng 1,7 lần; hệ số 2 vẫn đủ nên giữ nguyên.
+  - `needs_mb` là RAM trống tối thiểu để bắt đầu đọc, không phải RSS. Với Korva, 900 MB phủ RSS đỉnh 739 MB; ngưỡng chung 2048 MB của `commit_exhausted` vẫn lớn hơn. Korva dùng engine Supertonic nên scope của nó không có `MemoryMax`.
   - VieNeu/Zero: `synth_timeout(chars) × timeout_factor (3)`. Mẩu 1.200 ký tự được (90 + 8) × 3 = 294 s (`audio.rs`: 90 s + 40 ms cho mỗi ký tự quá 1.000). Ở 9950X mẩu đó cần ~50 s; hệ số 3 chừa chỗ cho máy yếu.
 - **Giới hạn tài nguyên** (chỉ với engine mới; Supertonic giữ nguyên lệnh hiện nay):
   - `runner.rs` thêm `-p MemoryMax=<needs_mb × 1,5>M -p CPUWeight=50` vào scope.
@@ -335,7 +340,7 @@ Tham chiếu là `vieneu==3.8.7` + `sea-g2p 0.11.0` + `tokenizers 0.22.2` (venv 
   - `unicode_indexer.json` → `.bin` (int32 LE);
   - 10 file `voice_styles/*.json` → `voice.bin` (6 số int64 `[10,50,256,10,8,16]`, rồi ttl f32, rồi dp f32, theo thứ tự tên);
   - mỗi model có danh sách tên file riêng (các graph của Korva là fp32).
-- 10 giọng; `quality` 8/5 bước; đo xem 16 bước có đáng không.
+- 10 giọng; `quality` 16/5 bước. Anh chọn 16 sau khi nghe mẫu 5, 8 và 16 bước (thẻ 6f36ea40, 17/12). Supertonic 3 đọc thay (câu không phải vi/en) thì vẫn 8 bước.
 - **Dùng chung với VieNeu:** catalog, thành phần, cài/gỡ, lease, `resolve`, settings, thẻ giấy phép, UI.
 - **Test:** chuyển định dạng khớp từng byte với bản Python; probe; nghe kiểm 6 câu.
 

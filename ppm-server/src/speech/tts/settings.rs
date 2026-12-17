@@ -20,9 +20,10 @@ pub(crate) fn host_reads_every_reply(config: &Value) -> bool {
     config["engine"] == "host"
 }
 
-/// `high` = 8 flow-matching steps (~7 s per 30 s of speech), `fast` = 5 (~3.6 s).
-pub(crate) fn steps(config: &Value) -> i32 {
-    if config["quality"] == "fast" { 5 } else { 8 }
+/// Flow-matching steps for `model`, the model that actually reads (a fallback reads at its own): `high` = the model's
+/// [`super::catalog::ModelSpec::high_steps`] (Supertonic 3: 8, ~7 s per 30 s of speech), `fast` = 5 (~3.6 s).
+pub(crate) fn steps(config: &Value, model: &super::catalog::ModelSpec) -> i32 {
+    if config["quality"] == "fast" { 5 } else { model.high_steps }
 }
 
 /// JS `Math.round` (halves toward +∞).
@@ -109,8 +110,11 @@ mod tests {
         assert_eq!(normalize(&json!({"sid": 2.5, "speed": 0.1, "enabled": "yes"}))["sid"], 0);
         assert_eq!(normalize(&json!({"speed": 0.1}))["speed"], 0.8);
         assert_eq!(normalize(&json!({"speed": 1.005}))["speed"], 1.0);
-        assert_eq!(steps(&json!({"quality": "fast"})), 5);
-        assert_eq!(steps(&json!({})), 8);
+        use super::super::catalog::{KORVA, SUPERTONIC, VIENEU_TURBO};
+        assert_eq!(steps(&json!({"quality": "fast"}), &SUPERTONIC), 5);
+        assert_eq!(steps(&json!({}), &SUPERTONIC), 8);
+        assert_eq!((steps(&json!({}), &KORVA), steps(&json!({"quality": "fast"}), &KORVA)), (16, 5), "KorvaTTS: 16/5 (ppm/177)");
+        assert_eq!(steps(&json!({}), &VIENEU_TURBO), 8);
         // Supertonic 3 is never written as `model`, and a model the catalog does not know reads as it.
         assert_eq!(normalize(&json!({"model": "supertonic-3", "sid": 9})), json!({"when": "voice", "engine": "browser", "sid": 9, "speed": 1.0, "quality": "high"}));
         assert_eq!(normalize(&json!({"model": "vieneu-v9", "sid": 24})), json!({"when": "voice", "engine": "browser", "sid": 0, "speed": 1.0, "quality": "high"}));

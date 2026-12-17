@@ -199,7 +199,7 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
             })
             .collect(),
     );
-    let (speed, steps) = (settings["speed"].as_f64().unwrap_or(1.0), crate::speech::tts::settings::steps(&settings));
+    let speed = settings["speed"].as_f64().unwrap_or(1.0);
     let first_audio_ms = Arc::new(std::sync::OnceLock::<u128>::new());
     let first = first_audio_ms.clone();
     let on_chunk: crate::speech::tts::runner::OnChunk = Box::new(move |pcm, sample_rate| {
@@ -218,6 +218,8 @@ async fn read_aloud(s: &Server, job: &Job, seams: Seams, sink: Sink) -> Result<E
     let installed = tokio::task::spawn_blocking(move || install::installed_models(&home)).await.unwrap_or_default();
     let reads = choice::resolve(&settings, &installed, &spoken.lang, crate::speech::tts::catalog::vnni_supported()).map_err(Failed::Refused)?;
     let sid = reads.sid;
+    // At the model that reads, which a fallback changes: Supertonic 3 standing in for KorvaTTS reads at its own 8.
+    let steps = crate::speech::tts::settings::steps(&settings, reads.model);
     let mut reading = audio::Reading::start(&s.home, reads.model, audio_opts, Some(on_chunk)).await.map_err(Failed::NotRead)?;
     // Leased from here on; a Remove that ran between the lookup and the lease is caught here.
     let home = s.home.clone();
@@ -337,6 +339,59 @@ mod tests {
         for leaked in ["sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123", "ann@example.com", "/home/ann"] {
             assert!(!prompt.contains(leaked), "{leaked} reached Haiku: {prompt}");
         }
+    }
+
+    /// Reads one answer with KorvaTTS chosen at Quality High, Supertonic 3 installed beside it, and Haiku saying the
+    /// answer is in `lang`: the speech process's requests, as sent.
+    async fn read_with_korva_chosen(lang: &str) -> Vec<serde_json::Value> {
+        use crate::speech::tts::catalog;
+        let _serial = crate::speech::tts::runner::TEST_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path().join("home"));
+        install::fake_install(&s.home);
+        // KorvaTTS's files at their pinned sizes, and the two the install converts at theirs.
+        let korva = catalog::component_dir(&s.home, catalog::KORVA_ONNX_ID);
+        std::fs::create_dir_all(&korva).unwrap();
+        let sized = catalog::component_files(catalog::KORVA_ONNX_ID).unwrap().into_iter().map(|f| (f.name, f.bytes));
+        for (name, bytes) in sized.chain([("unicode_indexer.bin".to_owned(), 262_144), ("voice.bin".to_owned(), 517_168)]) {
+            std::fs::File::create(korva.join(name)).unwrap().set_len(bytes).unwrap();
+        }
+        assert_eq!(install::installed_models(&s.home).iter().map(|m| m.id).collect::<Vec<_>>(), ["supertonic-3", "korva-tts"]);
+        api::db(s.clone(), |db| Ok(crate::speech::tts::settings::update(db, &crate::speech::tts::settings::patch_of(&serde_json::json!({"model": "korva-tts", "quality": "high"})))?)).await.unwrap();
+        let log = dir.path().join("said.log");
+        let script = dir.path().join("synth.sh");
+        crate::test_fake_script::write_fake_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nreq=$(cat)\nprintf '%s\\n' \"$req\" >> '{log}'\n\
+                 echo '{{\"chunk\":\"BwAHAA==\",\"sr\":1000,\"atMs\":1}}'\n\
+                 echo '{{\"ok\":true,\"durationSec\":1,\"sampleRate\":1000,\"loadMs\":1,\"synthMs\":2}}'\n",
+                log = log.display()
+            ),
+        );
+        let said = format!(r#"{{"lang":"{lang}","spoken":"SPOKEN."}}"#);
+        let seams = Seams {
+            audio: AudioOptions { synth_command: Some(vec![script.into_os_string()]), ffmpeg: Some(None), skip_memory_check: true, memory_low: None },
+            ask: Some(Arc::new(move |_, _| Ok(said.clone()))),
+        };
+        let answer = "Version 2 shipped today.";
+        let job = Job { session_id: uuid::Uuid::new_v4().to_string(), answer: answer.into(), keys: events::keys_of(answer, None, None), source: "ws", anchor: None, requested: true };
+        let (stream, _) = start(&s, job, seams);
+        let _ = stream.wait().await;
+        std::fs::read_to_string(&log).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn korva_reads_at_16_steps_and_supertonic_standing_in_for_it_at_its_own_8() {
+        let korva = read_with_korva_chosen("vi").await;
+        assert_eq!(korva.len(), 1, "{korva:?}");
+        assert!(korva[0]["modelDir"].as_str().unwrap().ends_with("korva-onnx"), "{}", korva[0]);
+        assert_eq!(korva[0]["steps"], 16, "KorvaTTS at High (ppm/177)");
+        // Japanese is not KorvaTTS's, so Supertonic 3 reads it, at the steps Supertonic 3 takes.
+        let fallback = read_with_korva_chosen("ja").await;
+        assert_eq!(fallback.len(), 1, "{fallback:?}");
+        assert!(!fallback[0]["modelDir"].as_str().unwrap().ends_with("korva-onnx"), "{}", fallback[0]);
+        assert_eq!(fallback[0]["steps"], 8);
     }
 
     /// Reads a three-piece answer (11 "Alpha" sentences, 44 "Bravo", 10 "Delta": exactly the opening, the middle and
