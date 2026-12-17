@@ -1,4 +1,5 @@
 pub(crate) mod assistant_guards;
+pub(crate) mod secret_guard;
 pub(crate) mod org_tools;
 pub(crate) mod org_member_add;
 pub(crate) mod schedules;

@@ -343,9 +343,10 @@ async fn call_inner(
     if is_assistant {
         if is_manager {
             let restart_text = restart_news_text_for(&from.id, &to.project);
-            let secret = assistant_guards::looks_like_secret(message, &restart_text);
+            let findings = assistant_guards::secret_findings(message, &restart_text);
+            let secret = !findings.is_empty();
             if secret && unattended {
-                return Ok(text_result(assistant_guards::SECRET_REFUSAL, true));
+                return Ok(text_result(&super::secret_guard::refusal(&findings), true));
             }
             let Some(body_claim) = s.collab_send_guards.claim_body(&from.id, &to.id, message) else {
                 return Ok(text_result(assistant_guards::DUPLICATE_REFUSAL, true));
