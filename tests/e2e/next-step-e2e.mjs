@@ -42,7 +42,7 @@ const fake = spawn("bun", ["-e", `
   const a=startBashScriptApi();
   const side=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(req.method==="POST"){a.nextReplies.push(await req.json());return Response.json({ok:true});}
-    return Response.json({prompts:a.prompts,systems:a.requests.map((r)=>r.system)});
+    return Response.json({prompts:a.prompts,systems:a.requests.map((r)=>r.system),results:a.requests.flatMap((r)=>r.results.map((x)=>x.text))});
   }});
   console.log(a.url+" "+side.url.href);`], { stdio: ["ignore", "pipe", "inherit"] });
 children.push(fake);
@@ -57,7 +57,7 @@ const queueReply = (match, text) => fetch(sideUrl, { method: "POST", body: JSON.
 const env = {
   HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), SHELL: "/bin/bash", LANG: "C.UTF-8",
   PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(":"),
-  PPM_RS_CLAUDE_CLI: need("CLAUDE_CLI"),
+  PPM_RS_CLAUDE_CLI: need("CLAUDE_CLI"), ...(process.env.PPM_LOG_LEVEL && { PPM_LOG_LEVEL: process.env.PPM_LOG_LEVEL }),
   ANTHROPIC_BASE_URL: apiUrl, ANTHROPIC_API_KEY: "fixture-only-key", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 };
 const server = spawn(join(bin, "ppm-server"), [], { cwd: out, env, stdio: ["ignore", "inherit", "inherit"] });
@@ -146,7 +146,10 @@ const boxOf = (pg) => pg.locator('[data-testid="next-step-box"]');
 const shot = (page, name) => page.screenshot({ path: join(out, name), style: "[data-sonner-toaster]{display:none !important}" });
 const replies = async (pg) => (await boxOf(pg).locator("[data-next-step-reply] span").allTextContents()).map((s) => s.trim());
 const lastPrompt = async () => (await side()).prompts.filter((p) => !p.includes("Fill the next-step box") && !p.includes("Decide for this one call.")).at(-1) ?? "";
-const script = (step, answer) => `TABTOOL: ${JSON.stringify([["next_step", step]])}\n${answer.split("\n").map((l) => "ECHO: " + l).join("\n")}`;
+// A real answer is written before the closing next_step call (it is refused otherwise, ppm/191): LEAD is that text, said
+// in the same message as the call.
+const lines = (kind, text) => text.split("\n").map((l) => kind + ": " + l).join("\n");
+const script = (step, answer) => `TABTOOL: ${JSON.stringify([["next_step", step]])}\n${lines("LEAD", answer)}\n${lines("ECHO", answer)}`;
 const STEP = { recap: "Fixed the parser; the unit tests pass.", ask: "Commit the fix?", replies: ["Commit", "Not yet"] };
 
 // 1. The tool's box, then Ctrl+Enter.
@@ -220,7 +223,7 @@ console.log("PASS Ctrl+Enter with a draft");
 // box both show under the last answer, one above the other, on a desktop and on a phone.
 await waitFor("the turn ended", async () => !(await pg.locator('[aria-label="Stop response"]').isVisible().catch(() => false)));
 const bad = { recap: "" };
-await typeAndSend(pg, `TABTOOL: ${JSON.stringify([["next_step", bad], ["next_step", bad], ["next_step", bad], ["next_step", { recap: "Tried three times.", ask: "Retry with logs?", replies: ["Retry", "Leave it"] }]])}\nECHO: That took a few tries.\nECHO: Retry with logs?`);
+await typeAndSend(pg, `TABTOOL: ${JSON.stringify([["next_step", bad], ["next_step", bad], ["next_step", bad], ["next_step", { recap: "Tried three times.", ask: "Retry with logs?", replies: ["Retry", "Leave it"] }]])}\nLEAD: That took a few tries.\nLEAD: Retry with logs?\nECHO: That took a few tries.\nECHO: Retry with logs?`);
 const outcome = (page) => page.locator('[data-testid="run-outcome-line"]:visible');
 await waitFor("the box shows", async () => (await replies(pg)).join("|") === "Retry|Leave it");
 await waitFor("the run-outcome line shows", async () => (await outcome(pg).count()) === 1);
@@ -236,6 +239,16 @@ assert.ok(await apart(phone2), "the line and the box do not overlap on a phone")
 assert.ok(await phone2.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "nothing overflows the phone");
 await shot(phone2, "phone-box-with-run-outcome.png");
 console.log("PASS run-outcome line beside the box");
+
+// 7. A box asked for before the answer is written is refused, and the AI's second call, once its answer is in the chat,
+// shows it (ppm/191): the first call has no text after the turn's last tool call, the second has (LEAD).
+await waitFor("the turn ended", async () => !(await pg.locator('[aria-label="Stop response"]').isVisible().catch(() => false)));
+const refusedStep = { recap: "Drafted the message; nothing sent.", ask: "Send it to Alden?", replies: ["Send", "Not yet"] };
+await typeAndSend(pg, `TABTOOL: ${JSON.stringify([["next_step", refusedStep], ["next_step", refusedStep]])}\nLEAD: Here is the draft: hi Alden, can I take the draft part?\nECHO: Here is the draft: hi Alden, can I take the draft part?`);
+await waitFor("the box shows after the second call", async () => (await replies(pg)).join("|") === "Send|Not yet");
+assert.ok((await side()).results.some((r) => r.includes("Write your full answer now as normal text")), "the first call was refused with the reason");
+assert.ok((await side()).results.some((r) => r.includes("Shown under your answer when this turn ends")), "the second call was accepted");
+console.log("PASS refused until the answer is written");
 
 await browser.close();
 stop();

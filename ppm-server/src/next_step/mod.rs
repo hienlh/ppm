@@ -14,6 +14,7 @@
 use crate::suggestions::{utf16_len, DAILY_BUDGET_USD};
 use serde_json::{json, Map, Value};
 
+mod answer_gate;
 pub(crate) mod live;
 pub(crate) mod prompt;
 pub(crate) mod service;

@@ -6,6 +6,7 @@
 //! - A turn that ended without the call, on a question, a turn a person typed and nothing else waiting on them (the
 //!   suggestions' gate) → the fallback one-shot fills the box, within its own daily cap.
 //! - A person's message, a new turn or a rename moves or withdraws it.
+use super::answer_gate::AnswerGate;
 use super::prompt::{build_prompt, parse_answer, SYSTEM_PROMPT};
 use super::{ends_with_question, FallbackSettings, Step};
 use crate::assistant::telegram::ports::{BoxFut, Lifecycle, Outcome};
@@ -21,6 +22,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 
 pub(crate) const ONE_SHOT_TIMEOUT_MS: u64 = 20_000;
+
+/// What the AI is told when it asks for a box before writing its answer.
+const ANSWER_FIRST: &str = "your turn has no answer text after its last tool call, and the box's question points at that answer. Write your full answer now as normal text, including any draft, message or command the question refers to (thinking is not shown to the user), then call next_step again";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shown {
@@ -78,6 +82,8 @@ struct Inner {
     inflight: HashMap<String, watch::Sender<bool>>,
     last_skip: HashMap<String, Skip>,
     enabled_cache: Option<(i64, bool)>,
+    /// Whether each running turn has written its answer since its last real tool call (`answer_gate.rs`).
+    gate: AnswerGate,
 }
 
 pub(crate) struct Service {
@@ -101,6 +107,7 @@ impl Service {
                 inflight: HashMap::new(),
                 last_skip: HashMap::new(),
                 enabled_cache: None,
+                gate: AnswerGate::default(),
             }),
             news: broadcast::channel(64).0,
         })
@@ -122,6 +129,23 @@ impl Service {
     /// The chat's AI called `next_step`: the running turn's box, shown when the turn ends. A later call replaces it.
     pub(crate) fn record(&self, session_id: &str, step: Step) {
         self.inner.lock().unwrap().pending.insert(session_id.to_owned(), step);
+    }
+
+    /// Whether the running turn has put its answer into the chat as text since its last real tool call. `false` means a
+    /// box would point at words nobody wrote; a turn this service did not see start counts as answered.
+    pub(crate) fn answered(&self, session_id: &str) -> bool {
+        self.inner.lock().unwrap().gate.answered(session_id)
+    }
+
+    /// The chat's AI called `next_step`: the box it asked for, or the reason it is refused so the AI can fix it and call
+    /// again. A box needs the turn's answer in the chat first; a recap alone draws nothing and needs no answer.
+    pub(crate) fn accept(&self, session_id: &str, step: Step) -> Result<(), String> {
+        if step.has_box() && !self.answered(session_id) {
+            log_warn!("next-step", "session={session_id} box refused: no answer text since the turn's last tool call");
+            return Err(ANSWER_FIRST.to_owned());
+        }
+        self.record(session_id, step);
+        Ok(())
     }
 
     fn skip(&self, session_id: &str, reason: Skip) {
@@ -154,6 +178,7 @@ impl Service {
                 self.withdraw(session_id);
             }
             Lifecycle::Stream { session_id, event } => {
+                self.inner.lock().unwrap().gate.event(session_id, event);
                 if self.fallback_on().await {
                     let now = self.deps.now();
                     self.inner.lock().unwrap().buffer.stream_event(session_id, event, now);
@@ -165,6 +190,7 @@ impl Service {
             }
             Lifecycle::TurnEnded { session_id, outcome, cancelled_by, turn_still_running, origin, .. } => {
                 if !*turn_still_running {
+                    self.inner.lock().unwrap().gate.turn_ended(session_id);
                     self.turn_ended(session_id, outcome.clone(), cancelled_by.is_some(), origin.clone()).await;
                 }
             }
@@ -395,6 +421,7 @@ impl Service {
     fn renamed(&self, old_id: &str, new_id: &str) {
         let mut inner = self.inner.lock().unwrap();
         inner.buffer.rename(old_id, new_id);
+        inner.gate.rename(old_id, new_id);
         if let Some(step) = inner.pending.remove(old_id) {
             inner.pending.insert(new_id.to_owned(), step);
         }
