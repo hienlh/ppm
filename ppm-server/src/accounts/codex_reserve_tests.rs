@@ -10,12 +10,27 @@ fn weekly(used: f64) -> Value {
     json!({"sevenDay":used,"weekly":{"utilization":used,"windowHours":168.0,"resetsAt":"2026-12-14T00:00:00Z"}})
 }
 
-/// One Codex account `c0` with its daily guard off, so only the reserve can hold anything back, at `used` of the week.
-fn server_at(dir: &std::path::Path, now: i64, used: f64) -> Server {
+/// One Codex account `c0` with its daily guard off and no reserve set (the default), at `used` of the week.
+fn server_without_reserve(dir: &std::path::Path, now: i64, used: f64) -> Server {
     let server = crate::test_server(dir);
     server.account_codex.set_clock(now);
     seed_codex_guarded(&server, "c0", std::path::Path::new("/homes/c0"), false);
     server.account_codex.set_quota("c0", weekly(used));
+    server
+}
+
+/// Sets account `account`'s reserve the way the user's own setting does.
+fn set_reserve(server: &Server, account: &str, percent: u64) {
+    let db = server._db_anchor.lock().unwrap();
+    let mut a = store::account(&db, "codex", account).unwrap().unwrap();
+    codex_reserve::apply_patch(&mut a, &json!({"percent": percent})).unwrap();
+    store::update(&db, "codex", &a).unwrap();
+}
+
+/// `server_without_reserve` with a 30% reserve on `c0`, so only the reserve can hold anything back.
+fn server_at(dir: &std::path::Path, now: i64, used: f64) -> Server {
+    let server = server_without_reserve(dir, now, used);
+    set_reserve(&server, "c0", 30);
     server
 }
 
@@ -29,6 +44,63 @@ fn chat(server: &Server, id: &str, kind: Option<(&str, &str)>) {
 }
 
 const REFUSED: &str = "Codex reserve reached: 75% of the week used.";
+
+/// Nobody set a reserve: however much of the week is used, no chat is refused, moved off its account, rerouted, or
+/// told anything about a reserve, whatever kind of work it declared.
+#[tokio::test]
+async fn with_no_reserve_set_nothing_is_refused_moved_or_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_without_reserve(dir.path(), MID_WEEK, 0.99);
+    seed_codex_guarded(&server, "c1", std::path::Path::new("/homes/c1"), false);
+    server.account_codex.set_quota("c1", weekly(0.10));
+    for (id, kind) in [("code", Some(("code", "ai"))), ("ops", Some(("ops", "ai"))), ("media", Some(("media", "ai"))), ("mine", None)] {
+        chat(&server, id, kind);
+        let db = server._db_anchor.lock().unwrap();
+        bind(&db, id, "codex", "c0").unwrap();
+    }
+    let login = |id: &str| session_login(server.clone(), id.to_owned(), "codex");
+    for id in ["code", "ops", "media", "mine"] {
+        assert_eq!(login(id).await.unwrap(), Some(("c0".into(), "/homes/c0".into())), "{id} stays on its account");
+        assert_eq!(codex_turn_guard(server.clone(), id.to_owned()).await.unwrap(), None, "{id}: the live turn check is silent");
+        assert_eq!(codex_reserve_notice(server.clone(), id.to_owned()).await, None, "{id}: no notice about a reserve");
+    }
+    // A new chat and a one-shot, choosing among the accounts, may use the account that is nearly full.
+    server.account_codex.set_quota("c1", weekly(0.99));
+    chat(&server, "fresh", Some(("code", "ai")));
+    assert!(session_login(server.clone(), "fresh".into(), "codex").await.unwrap().is_some());
+    assert!(codex_one_shot_pick(server.clone(), None).await.unwrap().is_some());
+    assert!(!codex_reserve::any_account_has_one(&server._db_anchor.lock().unwrap()));
+}
+
+/// Setting a reserve on one account turns it on for that account only.
+#[tokio::test]
+async fn a_reserve_on_one_account_holds_back_only_that_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_without_reserve(dir.path(), MID_WEEK, 0.75);
+    seed_codex_guarded(&server, "c1", std::path::Path::new("/homes/c1"), false);
+    server.account_codex.set_quota("c1", weekly(0.75));
+    chat(&server, "on-c0", Some(("code", "ai")));
+    chat(&server, "on-c1", Some(("code", "ai")));
+    {
+        let db = server._db_anchor.lock().unwrap();
+        bind(&db, "on-c0", "codex", "c0").unwrap();
+        bind(&db, "on-c1", "codex", "c1").unwrap();
+    }
+    set_reserve(&server, "c0", 30);
+    assert!(codex_reserve::any_account_has_one(&server._db_anchor.lock().unwrap()));
+    let on_c1 = Some(("c1".to_owned(), "/homes/c1".to_owned()));
+    // c0 has a reserve and is past its line, so its ordinary chat moves to c1, which has none; c1's own chat stays.
+    assert_eq!(session_login(server.clone(), "on-c0".into(), "codex").await.unwrap(), on_c1);
+    assert_eq!(session_login(server.clone(), "on-c1".into(), "codex").await.unwrap(), on_c1);
+    // With a reserve on c1 as well, both are past their line and there is nowhere to go: refused.
+    set_reserve(&server, "c1", 30);
+    assert!(session_login(server.clone(), "on-c1".into(), "codex").await.is_err());
+    // A patch of 0 puts one account back off, and the chat is not held back any more.
+    set_reserve(&server, "c1", 0);
+    assert_eq!(session_login(server.clone(), "on-c1".into(), "codex").await.unwrap(), on_c1);
+    set_reserve(&server, "c0", 0);
+    assert!(!codex_reserve::any_account_has_one(&server._db_anchor.lock().unwrap()));
+}
 
 #[tokio::test]
 async fn an_ordinary_chat_is_refused_past_the_reserve_line_and_others_are_not() {

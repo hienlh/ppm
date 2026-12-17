@@ -12,8 +12,9 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-/// The share of the weekly window kept for reserved work when an account does not say otherwise.
-pub(crate) const DEFAULT_PERCENT: u8 = 30;
+/// The share of the weekly window kept for reserved work when an account does not say otherwise: none. A reserve is a
+/// choice one person makes about their own week, so nothing is held back, moved or refused until an account sets one.
+pub(crate) const DEFAULT_PERCENT: u8 = 0;
 /// How long before the reset the waiver is decided.
 pub(crate) const WAIVE_DAYS: i64 = 2;
 /// A reset time this close to another names the same week (readings give it to the millisecond, but not always the
@@ -34,9 +35,14 @@ pub(crate) enum WorkClass {
 }
 
 /// The reserve a record asks for, in whole percent of the week. `0` switches it off. A missing or bad value is the
-/// default, so an account nobody configured is protected.
+/// default (off), so an account nobody configured is never held back.
 pub(crate) fn percent_of(record: &Value) -> u8 {
     record["codexReserve"]["percent"].as_u64().filter(|v| *v <= 100).map_or(DEFAULT_PERCENT, |v| v as u8)
+}
+
+/// Whether any Codex account has a reserve set, i.e. whether PPM is keeping part of a Codex week for anything.
+pub(crate) fn any_account_has_one(db: &Connection) -> bool {
+    super::store::all(db, "codex").is_ok_and(|all| all.iter().any(|a| percent_of(a) > 0))
 }
 
 /// Merges `{"percent": 40}` into the record's `codexReserve`.
@@ -174,10 +180,16 @@ mod tests {
 
     #[test]
     fn the_percent_comes_from_the_record_and_zero_switches_it_off() {
-        assert_eq!(percent_of(&json!({})), 30);
+        assert_eq!(percent_of(&json!({})), 0, "an account nobody configured has no reserve");
+        assert_eq!(percent_of(&json!({"codexReserve":{}})), 0);
         assert_eq!(percent_of(&json!({"codexReserve":{"percent":40}})), 40);
+        assert_eq!(percent_of(&json!({"codexReserve":{"percent":30}})), 30);
         assert_eq!(percent_of(&json!({"codexReserve":{"percent":0}})), 0);
-        assert_eq!(percent_of(&json!({"codexReserve":{"percent":250}})), 30, "an out-of-range value is the default");
+        assert_eq!(percent_of(&json!({"codexReserve":{"percent":250}})), 0, "an out-of-range value is the default: off");
+        // Off means no verdict at all, so nothing downstream can hold work back or move it.
+        for class in [WorkClass::Ordinary, WorkClass::Reserved, WorkClass::UserOwned] {
+            assert!(verdict(&week(0.99), percent_of(&json!({})), false, class, at(MID)).is_none());
+        }
         assert!(verdict(&week(0.99), 0, false, WorkClass::Ordinary, at(MID)).is_none());
         let at_40 = verdict(&week(0.61), 40, false, WorkClass::Ordinary, at(MID)).unwrap();
         assert!(at_40.blocked && (at_40.line - 0.6).abs() < 1e-9);

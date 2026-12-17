@@ -10,9 +10,15 @@ fn weekly(used: f64) -> Value {
     json!({"sevenDay":used,"weekly":{"utilization":used,"windowHours":168.0,"resetsAt":"2026-12-14T00:00:00Z"}})
 }
 
-/// A project with a parent chat (`parent_provider`), asking before nothing, and a Codex account `c0` used at `used` of
-/// its week with its daily guard off, so only the reserve can hold work back.
+/// `world_with` and a 30% reserve on `c0`, as the user's own setting gives it.
 fn world(dir: &std::path::Path, parent_provider: &str, used: f64) -> Server {
+    world_with(dir, parent_provider, used, Some(30))
+}
+
+/// A project with a parent chat (`parent_provider`), asking before nothing, and a Codex account `c0` used at `used` of
+/// its week with its daily guard off, so only the reserve can hold work back. `reserve` is the account's reserve
+/// percent; `None` leaves it at the default.
+fn world_with(dir: &std::path::Path, parent_provider: &str, used: f64, reserve: Option<u64>) -> Server {
     let home = dir.join("home");
     let proj = dir.join("proj");
     std::fs::create_dir_all(&home).unwrap();
@@ -22,6 +28,11 @@ fn world(dir: &std::path::Path, parent_provider: &str, used: f64) -> Server {
     crate::accounts::seed_codex_guarded(&server, "c0", std::path::Path::new("/homes/c0"), false);
     server.account_codex.set_quota("c0", weekly(used));
     let db = server._db_anchor.lock().unwrap();
+    if let Some(percent) = reserve {
+        let mut account = crate::accounts::store::account(&db, "codex", "c0").unwrap().unwrap();
+        crate::accounts::codex_reserve::apply_patch(&mut account, &json!({"percent": percent})).unwrap();
+        crate::accounts::store::update(&db, "codex", &account).unwrap();
+    }
     db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)", [proj.to_str().unwrap()]).unwrap();
     db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'demo','Parent','2026-12-01T00:00:00.000Z')", [CALLER]).unwrap();
     db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,'acceptEdits')", [CALLER]).unwrap();
@@ -67,6 +78,28 @@ async fn ordinary_work_asked_for_on_codex_runs_on_claude_once_the_week_is_at_the
     let db = server._db_anchor.lock().unwrap();
     let rows: i64 = db.query_row("SELECT count(*) FROM codex_sessions WHERE id=?", [child], |r| r.get(0)).unwrap();
     assert_eq!(rows, 0);
+}
+
+/// No reserve set (the default): ordinary work asked for on Codex starts on Codex however full the week is, is not
+/// rerouted and not refused, and still keeps the kind it declared.
+#[tokio::test]
+async fn with_no_reserve_set_ordinary_work_stays_on_codex_at_any_use_of_the_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = world_with(dir.path(), "claude", 0.99, None);
+    let created = create(&server, json!({"title":"Fix it","task":"fix the bug","provider":"codex","kind":"code"})).await.unwrap();
+    assert_eq!(created["providerId"], "codex", "{created}");
+    assert!(created.get("routed").is_none(), "{created}");
+    assert_eq!(kind_row(&server, created["sessionId"].as_str().unwrap()).unwrap().0, "code");
+    let dir_inherited = tempfile::tempdir().unwrap();
+    let inherited = world_with(dir_inherited.path(), "codex", 0.99, None);
+    let created = create(&inherited, json!({"title":"Anything","task":"do it"})).await.unwrap();
+    assert_eq!(created["providerId"], "codex", "{created}");
+    assert!(created.get("routed").is_none());
+    // The same week with a reserve set on the account is held back as before.
+    let dir = tempfile::tempdir().unwrap();
+    let held = world_with(dir.path(), "claude", 0.99, Some(30));
+    let created = create(&held, json!({"title":"Fix it","task":"fix the bug","provider":"codex","kind":"code"})).await.unwrap();
+    assert_eq!(created["providerId"], "claude", "{created}");
 }
 
 #[tokio::test]

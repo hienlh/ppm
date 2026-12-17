@@ -44,7 +44,7 @@ pub(crate) async fn status(s: &Server) -> Result<String, String> {
             let state = codex_reserve::verdict(&quota, reserve_percent, waived == Some(true), codex_reserve::WorkClass::Ordinary, now);
             let why_not = match (&state, reserve_percent) {
                 (Some(_), _) => None,
-                (None, 0) => Some("the reserve is switched off for this account"),
+                (None, 0) => Some("no reserve is set for this account"),
                 (None, _) => Some("the last reading has no weekly window that is still running"),
             };
             let guard = codex_daily_guard::verdict(&quota, now, codex_daily_guard::paces_with_session(&a));
@@ -95,9 +95,10 @@ pub(crate) async fn status(s: &Server) -> Result<String, String> {
             "chatsThatDeclaredAKind": chats,
             "notes": [
                 "Figures come from PPM's last stored reading of each account, not a fresh one.",
-                "A kind is what the chat's creator said its work is; PPM cannot check it. The reason and title are left out on purpose: read them in the chat. media, script and codex-only may spend the reserve; code, test, review and ops may not.",
+                "A reserve exists only on an account whose reserve percent is above 0 (the default is 0: no reserve, nothing held back or moved).",
+                "A kind is what the chat's creator said its work is; PPM cannot check it. The reason and title are left out on purpose: read them in the chat. Where an account has a reserve, media, script and codex-only may spend it; code, test, review and ops may not.",
                 "A chat a person opened has no kind and is never held back by the reserve.",
-                "Change the reserve with the account setting accounts.codex.<id>.reserve_percent (lowering it asks the user on a card)."
+                "Set or change the reserve with the account setting accounts.codex.<id>.reserve_percent (raising it is direct, lowering it asks the user on a card)."
             ],
         }))
     })
@@ -176,10 +177,36 @@ mod tests {
         (text, value)
     }
 
+    /// Gives account `c0` a reserve, as the user's own setting does; `world` leaves it at the default.
+    fn set_reserve(server: &Server, percent: u64) {
+        let db = server._db_anchor.lock().unwrap();
+        let mut a = crate::accounts::store::account(&db, "codex", "c0").unwrap().unwrap();
+        crate::accounts::codex_reserve::apply_patch(&mut a, &json!({"percent": percent})).unwrap();
+        crate::accounts::store::update(&db, "codex", &a).unwrap();
+    }
+
+    /// An account nobody gave a reserve has none, however much of the week is used: nothing is held back.
+    #[tokio::test]
+    async fn an_account_with_no_reserve_set_is_never_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = world(dir.path(), 0.95);
+        let (_, v) = status_json(&server).await;
+        let reserve = &v["accounts"][0]["reserve"];
+        assert_eq!(reserve["percent"], 0);
+        assert_eq!(reserve["applies"], false);
+        assert!(reserve["whyNotApplied"].as_str().unwrap().contains("no reserve is set"), "{reserve}");
+        assert!(reserve["ordinaryWorkBlockedNow"].is_null());
+        set_reserve(&server, 30);
+        let (_, v) = status_json(&server).await;
+        assert_eq!(v["accounts"][0]["reserve"]["applies"], true, "the setting turns it on for that account");
+        assert_eq!(v["accounts"][0]["reserve"]["ordinaryWorkBlockedNow"], true);
+    }
+
     #[tokio::test]
     async fn the_status_agrees_with_the_picks_and_brings_no_text_a_chat_wrote() {
         let dir = tempfile::tempdir().unwrap();
         let server = world(dir.path(), 0.75);
+        set_reserve(&server, 30);
         let (text, v) = status_json(&server).await;
         let account = &v["accounts"][0];
         assert_eq!(account["weeklyUsedPercent"], 75);
@@ -198,18 +225,14 @@ mod tests {
     async fn below_the_line_it_is_not_blocked_and_a_switched_off_reserve_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let server = world(dir.path(), 0.50);
+        set_reserve(&server, 30);
         let (_, v) = status_json(&server).await;
         assert_eq!(v["accounts"][0]["reserve"]["ordinaryWorkBlockedNow"], false);
-        {
-            let db = server._db_anchor.lock().unwrap();
-            let mut a = crate::accounts::store::account(&db, "codex", "c0").unwrap().unwrap();
-            crate::accounts::codex_reserve::apply_patch(&mut a, &json!({"percent": 0})).unwrap();
-            crate::accounts::store::update(&db, "codex", &a).unwrap();
-        }
+        set_reserve(&server, 0);
         let (_, v) = status_json(&server).await;
         let reserve = &v["accounts"][0]["reserve"];
         assert_eq!(reserve["applies"], false);
-        assert!(reserve["whyNotApplied"].as_str().unwrap().contains("switched off"), "{reserve}");
+        assert!(reserve["whyNotApplied"].as_str().unwrap().contains("no reserve is set"), "{reserve}");
         assert!(reserve["ordinaryWorkBlockedNow"].is_null());
     }
 

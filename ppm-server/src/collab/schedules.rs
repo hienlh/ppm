@@ -654,11 +654,12 @@ async fn create(s: Server, token_session: String, args: Map<String, Value>) -> R
         let created = store::get(db, id)?.unwrap();
         let title = stored_chat_title(db, &chat.session_id);
         let class = crate::accounts::chat_work_kind::class_of_session(db, &chat.session_id);
-        Ok(Ok((created, chat, title, class)))
+        let reserve_set = crate::accounts::codex_reserve::any_account_has_one(db);
+        Ok(Ok((created, chat, title, class, reserve_set)))
     })
     .await?;
 
-    let (created, chat, title, class) = match res {
+    let (created, chat, title, class, reserve_set) = match res {
         Ok(v) => v,
         Err(msg) => return Ok(fail(&msg)),
     };
@@ -675,7 +676,7 @@ async fn create(s: Server, token_session: String, args: Map<String, Value>) -> R
         "note".into(),
         json!("PPM stores this schedule: it survives restarts of PPM and of this chat. At each fire the prompt arrives in this chat as a message, once the chat is idle. Delete it with session_schedule_delete and this id."),
     );
-    if let Some(notice) = codex_wake_notice(&chat.provider, class, created["cron_expr"].as_str().unwrap_or("")) {
+    if let Some(notice) = codex_wake_notice(&chat.provider, class, reserve_set, created["cron_expr"].as_str().unwrap_or("")) {
         out.insert("codexNotice".into(), json!(notice));
     }
     Ok(json_result(&Value::Object(out), false))
@@ -1424,10 +1425,11 @@ pub(crate) fn short_period_minutes(cron: &str) -> Option<u64> {
 }
 
 /// What a schedule that wakes a chat often costs when the chat runs on Codex for ordinary work: every wake is a whole
-/// turn that rereads the chat's context from the Codex week. A chat a person opened is left alone.
-pub(crate) fn codex_wake_notice(provider: &str, class: crate::accounts::codex_reserve::WorkClass, cron: &str) -> Option<String> {
+/// turn that rereads the chat's context from the Codex week. A chat a person opened is left alone, and so is every
+/// chat while no Codex account has a reserve (`reserve_set`): the week is then not being kept for anything.
+pub(crate) fn codex_wake_notice(provider: &str, class: crate::accounts::codex_reserve::WorkClass, reserve_set: bool, cron: &str) -> Option<String> {
     use crate::accounts::codex_reserve::WorkClass;
-    if provider != "codex" || class != WorkClass::Ordinary {
+    if !reserve_set || provider != "codex" || class != WorkClass::Ordinary {
         return None;
     }
     let minutes = short_period_minutes(cron).filter(|m| *m < 30)?;
@@ -1456,12 +1458,18 @@ mod wake_notice_tests {
     #[test]
     fn only_a_busy_schedule_on_an_ordinary_codex_chat_is_noticed() {
         let ordinary = WorkClass::Ordinary;
-        assert!(codex_wake_notice("codex", ordinary, "*/5 * * * *").unwrap().contains("every 5 minutes"));
-        assert!(codex_wake_notice("codex", ordinary, "* * * * *").unwrap().contains("every minute"));
-        assert!(codex_wake_notice("codex", ordinary, "*/30 * * * *").is_none(), "every half hour is not busy");
-        assert!(codex_wake_notice("codex", ordinary, "0 9 * * *").is_none());
-        assert!(codex_wake_notice("claude", ordinary, "*/5 * * * *").is_none());
-        assert!(codex_wake_notice("codex", WorkClass::Reserved, "*/5 * * * *").is_none());
-        assert!(codex_wake_notice("codex", WorkClass::UserOwned, "*/5 * * * *").is_none());
+        assert!(codex_wake_notice("codex", ordinary, true, "*/5 * * * *").unwrap().contains("every 5 minutes"));
+        assert!(codex_wake_notice("codex", ordinary, true, "* * * * *").unwrap().contains("every minute"));
+        assert!(codex_wake_notice("codex", ordinary, true, "*/30 * * * *").is_none(), "every half hour is not busy");
+        assert!(codex_wake_notice("codex", ordinary, true, "0 9 * * *").is_none());
+        assert!(codex_wake_notice("claude", ordinary, true, "*/5 * * * *").is_none());
+        assert!(codex_wake_notice("codex", WorkClass::Reserved, true, "*/5 * * * *").is_none());
+        assert!(codex_wake_notice("codex", WorkClass::UserOwned, true, "*/5 * * * *").is_none());
+    }
+
+    #[test]
+    fn with_no_reserve_set_anywhere_nothing_is_noticed() {
+        assert!(codex_wake_notice("codex", WorkClass::Ordinary, false, "*/5 * * * *").is_none());
+        assert!(codex_wake_notice("codex", WorkClass::Ordinary, false, "* * * * *").is_none());
     }
 }

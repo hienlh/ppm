@@ -28,7 +28,8 @@ fn raised(before: &Value, after: &Value) -> bool {
 }
 /// The Codex reserve goes down: more of the week may go to ordinary work.
 fn lowered(before: &Value, after: &Value) -> bool {
-    after.as_i64().unwrap_or(30) < before.as_i64().unwrap_or(30)
+    let off = i64::from(crate::accounts::codex_reserve::DEFAULT_PERCENT);
+    after.as_i64().unwrap_or(off) < before.as_i64().unwrap_or(off)
 }
 fn cap_spec() -> Spec {
     Spec::Int { min: 1, max: 100, unit: Some("%") }
@@ -219,7 +220,7 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
                 )
                 .when(lowered, "when it lowers the reserve")
                 .reason("It lets code, tests and review spend more of the Codex week")
-                .noted("The share of the weekly window kept for work only Codex can do (images, video, screenplay and video scripts). Ordinary work stops at 100 minus this. 0 switches the reserve off."),
+                .noted("The share of the weekly window kept for work only Codex can do (images, video, screenplay and video scripts). Ordinary work stops at 100 minus this. 0, the default, means no reserve: nothing is held back or moved."),
         );
         if codex_has_session(db, &id) {
             out.push(cap_entry("codex", &id, &name, "session", "5-hour", format!("/api/codex-accounts/{id}")));
@@ -387,17 +388,18 @@ mod tests {
         assert_eq!((entry(&db, "accounts.codex.x-1.pace_with_session").read)(&db), json!(true));
     }
 
-    /// The reserve is 30 until someone says otherwise; raising it is direct, and lowering it or switching it off asks.
+    /// There is no reserve until someone sets one: setting or raising it is direct, and lowering it or switching it off asks.
     #[test]
-    fn the_codex_reserve_defaults_to_thirty_and_lowering_it_asks() {
+    fn the_codex_reserve_is_off_by_default_and_lowering_it_asks() {
         let db = scratch();
         let reserve = entry(&db, "accounts.codex.x-1.reserve_percent");
         assert_eq!(reserve.label, "Accounts → Codex → Plus → Reserve for images, video and scripts");
-        assert_eq!((reserve.read)(&db), json!(30));
+        assert_eq!((reserve.read)(&db), json!(0), "an account nobody configured has no reserve");
         assert_eq!(
-            (reserve.write)(&db, &json!(40)),
-            WriteCall { method: "PATCH", path: "/api/codex-accounts/x-1".into(), body: json!({"codexReserve":{"percent":40}}) }
+            (reserve.write)(&db, &json!(30)),
+            WriteCall { method: "PATCH", path: "/api/codex-accounts/x-1".into(), body: json!({"codexReserve":{"percent":30}}) }
         );
+        assert_eq!(change_tier(&reserve, &json!(0), &json!(30)), Tier::Direct, "turning it on is direct");
         assert_eq!(change_tier(&reserve, &json!(30), &json!(40)), Tier::Direct);
         assert_eq!(change_tier(&reserve, &json!(30), &json!(20)), Tier::Card);
         assert_eq!(change_tier(&reserve, &json!(30), &json!(0)), Tier::Card, "switching it off asks");

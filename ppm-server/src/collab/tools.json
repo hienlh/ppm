@@ -78,7 +78,7 @@
         "kind": {
           "type": "string",
           "enum": ["media", "script", "codex-only", "code", "test", "review", "ops"],
-          "description": "What the work is. It matters when the work runs on Codex: PPM keeps a share of each Codex week (30% unless the user changed it) for work only Codex can do. `media` (images, video), `script` (screenplay or video scripts) and `codex-only` (something Codex alone can do here; needs `kindReason`) may spend that share. `code`, `test`, `review` and `ops` (including ops scripts) may not: once the week is down to the reserve, ordinary work asked for on Codex is started on Claude instead (the result says `routed`), or refused when no Claude account can take it. Leave it out and the work counts as `code` (`media` for a Design chat). The user sees the kind on the card; name it truthfully."
+          "description": "What the work is. It matters when the work runs on Codex: Only when the user has set a reserve on a Codex account (none by default), PPM keeps that share of its week for work only Codex can do. `media` (images, video), `script` (screenplay or video scripts) and `codex-only` (something Codex alone can do here; needs `kindReason`) may spend that share. `code`, `test`, `review` and `ops` (including ops scripts) may not: with such a reserve, once the week is down to it, ordinary work asked for on Codex is started on Claude instead (the result says `routed`), or refused when no Claude account can take it. Leave it out and the work counts as `code` (`media` for a Design chat). The user sees the kind on the card; name it truthfully."
         },
         "kindReason": {
           "type": "string",
