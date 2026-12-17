@@ -132,7 +132,8 @@ for (const theme of ["light", "dark"]) {
     const open = async (n) => {
       if (layout === "narrow" && await win.getByRole("button", { name: "Back to the list" }).isVisible().catch(() => false)) await win.getByRole("button", { name: "Back to the list" }).click();
       if (layout === "medium") { if (!(await win.locator("[data-waiting-pane]").count())) await win.locator("[data-waiting-rail-toggle]").click(); }
-      await win.locator(`[data-waiting-item="${idOf(n)}"]`).first().click();
+      // medium: the full list is open over the collapsed rail, so the row to press is the one in the list
+      await win.locator(`${layout === "medium" ? "[data-waiting-pane] " : ""}[data-waiting-item="${idOf(n)}"]`).first().click();
       await waitFor("detail " + n, async () => (await win.locator("[data-waiting-detail]").getAttribute("data-waiting-detail")) === idOf(n));
     };
     // what each layout draws

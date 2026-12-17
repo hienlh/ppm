@@ -279,7 +279,8 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
       assert.match(await viewer.locator("h1").first().innerText(), /help-centre-answers-full\.md/);
       assert.equal(await viewer.locator("[data-card-file-viewer-body] h1").first().innerText(), "Help-centre answers", "Markdown is rendered from the route's bytes");
       assert.match(await viewer.innerText(), /read only/);
-      pg.off("request", record);
+  
+    pg.off("request", record);
       const cardAsked = asked.filter((a) => a.includes("/api/card-files/"));
       assert.ok(cardAsked.length >= 2, "the viewer asked the card-file routes: " + asked.join(", "));
       assert.ok(cardAsked.every((a) => a.startsWith("GET ")), "only reads: " + cardAsked.join(", "));
@@ -325,15 +326,19 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL - 1);
   await shot("toast-read");
   assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "marking a report read offers no Undo");
+  await pg.waitForTimeout(1500); // let the window's own refresh for the dismissal land before the card is brought back behind its back
   assert.equal((await call("POST", `/api/assistant/cards/${idOf(8)}/restore`))[0], 200, "the report is brought back for the steps below");
   await waitFor("the report is back", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
+  await pg.waitForTimeout(1200);
   // ---- dismiss a report from the bar: the same
   await openRow(7);
   await win.locator("[data-waiting-bar]").getByRole("button", { name: "Dismiss" }).click();
   await waitFor("report dismissed toast", async () => (await pg.locator("[data-waiting-toast]").innerText().catch(() => "")).includes("Marked as read"));
   assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "dismissing a report offers no Undo");
+  await pg.waitForTimeout(1500); // let the window's own refresh for the dismissal land before the card is brought back behind its back
   assert.equal((await call("POST", `/api/assistant/cards/${idOf(7)}/restore`))[0], 200);
   await waitFor("the report is back", async () => (await win.locator("[data-waiting-item]").count()) === TOTAL);
+  await pg.waitForTimeout(1200);
   // ---- answer: a tile (or its digit) only selects; Send (or Enter) sends at once; the request leaves and the next one opens, with no Undo
   await openRow(1);
   const choose = (await detail.locator("[data-question-option]").count()) === 2;
@@ -343,7 +348,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await waitFor("the choice is selected", async () => (await win.locator("[data-key-selected]").count()) === 1);
   await pg.waitForTimeout(600);
   assert.equal(early.length, 0, "a press or a digit only selects");
-  assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL, "the request is still there");
+  assert.equal(await win.locator("[data-waiting-item]").count(), TOTAL, "the request is still there: " + (await win.locator("[data-waiting-item]").evaluateAll((els) => els.map((e) => e.getAttribute("data-waiting-item").slice(-3)))).join(","));
   const sendSelected = detail.locator("[data-waiting-act='send-selected']");
   near(await h(sendSelected), phone ? 26 : 28, "Send is a text button");
   await audit(sendSelected, "Send selected");
@@ -447,7 +452,8 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   assert.equal(await send.isDisabled(), true, "nothing to send yet");
   assert.equal(await detail.locator("[data-waiting-question-count]").innerText(), "0 selected");
   if (!phone) {
-    // the chord does nothing while nothing is ticked
+    // the chord does nothing while nothing is ticked (the toast of the answer just sent has to be gone first: it lasts five seconds)
+    await waitFor("the earlier toast is gone", async () => (await pg.locator("[data-waiting-toast]").count()) === 0, 9000);
     await pg.keyboard.press("Control+Enter");
     await pg.waitForTimeout(300);
     assert.equal(answers.length, 1, "Ctrl+Enter with nothing ticked sends nothing more");
@@ -513,12 +519,14 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   //      the keys work again afterwards, and a key hint shows beside the field on a desktop (never on a phone)
   const replyRequests = []; pg.on("request", (r) => { if (r.url().includes("/reply") && r.method() === "POST") replyRequests.push(r.postDataJSON()); });
   const FIELD_KINDS = [
-    { name: "decision", n: 2, open: async () => {}, field: "[data-decision-reply]", sent: async (before) => { await waitFor("decision reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
-    { name: "question", n: 5, open: async () => {}, field: "[data-decision-reply]", sent: async () => { const n = answers.length; await waitFor("question answer sent", async () => answers.length > n && answers.at(-1)?.answersById?.cover?.[0] === "hello world"); } },
-    { name: "report reply", n: 8, open: async () => { await detail.getByRole("button", { name: /^Reply/ }).click(); }, field: "[data-decision-reply]", sent: async (before) => { await waitFor("report reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
+    // First: the rules card is not touched yet. Once a reply has started a manager turn on its project (beta), that manager may propose its rules again, which replaces this card.
     { name: "rules ask for changes", n: 6, open: async () => { await detail.getByRole("button", { name: /^Ask for changes/ }).click(); }, field: "[data-card-reply-bar] textarea", sent: async (before) => { await waitFor("rules reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
+    { name: "decision", n: 2, open: async () => {}, field: "[data-decision-reply]", sent: async (before) => { await waitFor("decision reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
+    { name: "question", n: 5, open: async () => {}, field: "[data-decision-reply]", sent: async () => { await waitFor("question answer sent", async () => answers.some((a) => a.answersById?.cover?.[0] === "hello world")); } },
+    { name: "report reply", n: 8, open: async () => { await detail.getByRole("button", { name: /^Reply/ }).click(); }, field: "[data-decision-reply]", sent: async (before) => { await waitFor("report reply sent", async () => replyRequests.length === before + 1); assert.equal(replyRequests.at(-1).text.trim(), "hello world"); } },
   ];
   for (const f of FIELD_KINDS) {
+    console.log("field kind", f.name, "rows:", (await win.locator("[data-waiting-item]").evaluateAll((els) => els.map((e) => e.getAttribute("data-waiting-item").slice(-3)))).join(","), "requests so far:", replyRequests.length, "answers:", answers.length, "| card 6:", sql(`SELECT status || ' ' || coalesce(answer_json,'') FROM assistant_cards WHERE id='${idOf(6)}'`), "| other cards:", sql(`SELECT group_concat(kind || ':' || status || ':' || title, ' / ') FROM assistant_cards WHERE id NOT LIKE '00000000-%'`));
     await openRow(f.n);
     await f.open();
     const field = detail.locator(f.field);
@@ -643,19 +651,6 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     // (the seeded question card has no live request behind it, so the server may refuse it: what matters here is that the POST goes out after Enter, with the chosen answer)
     assert.deepEqual(answer.request().postDataJSON().answersById, { week: ["Week 2"] });
 
-    // a press with the mouse or a touch only selects too; Send (which takes the focus) sends it
-    await openRow(2);
-    await detail.locator('[data-question-option="1"]').click();
-    await expectMarked(["1"], "a press selects");
-    const beforePress = sentPaths.length; await pg.waitForTimeout(500);
-    assert.equal(sentPaths.length, beforePress, "a press sends nothing");
-    const sendPressed = detail.locator("[data-waiting-act='send-selected']");
-    await sendPressed.waitFor();
-    assert.equal(await pg.evaluate(() => document.activeElement?.getAttribute("data-waiting-act")), "send-selected", "Send has the focus, so Enter sends too");
-    const chosenNow = pg.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/choose"), { timeout: 15000 });
-    await sendPressed.click();
-    assert.equal((await chosenNow).request().postDataJSON().optionId, "cedar");
-
     // the approval: A selects Allow, D moves to Deny, Esc drops it, A then Enter sends Allow
     await openRow(4);
     await pg.keyboard.press("a");
@@ -682,6 +677,19 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
     const decision = await decidedNow;
     assert.equal(decision.request().postDataJSON().action, "approve"); assert.equal(decision.status(), 200);
     await waitFor("the rules card leaves", async () => (await win.locator(`[data-waiting-item="${idOf(6)}"]`).count()) === 0);
+    // a press with the mouse or a touch only selects too; Send (which takes the focus) sends it. Last in this section: it starts a manager turn on beta, which can re-propose the rules card above.
+    await openRow(2);
+    await detail.locator('[data-question-option="1"]').click();
+    await expectMarked(["1"], "a press selects");
+    const beforePress = sentPaths.length; await pg.waitForTimeout(500);
+    assert.equal(sentPaths.length, beforePress, "a press sends nothing");
+    const sendPressed = detail.locator("[data-waiting-act='send-selected']");
+    await sendPressed.waitFor();
+    assert.equal(await pg.evaluate(() => document.activeElement?.getAttribute("data-waiting-act")), "send-selected", "Send has the focus, so Enter sends too");
+    const chosenNow = pg.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/choose"), { timeout: 15000 });
+    await sendPressed.click();
+    assert.equal((await chosenNow).request().postDataJSON().optionId, "cedar");
+
     pg.off("request", record);
   }
 
@@ -743,7 +751,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
   await ctx.close();
 }
 assert.deepEqual(errors, []);
-console.log("PASS waiting-window: desktop + phone, dark + light, every kind (decision, approval, question, rules, report, report with files), answer + Undo, dismiss + Undo, mark read + Undo, keys, filters, empty");
+console.log("PASS waiting-window: desktop + phone, dark + light, every kind (decision, approval, question, rules, report, report with files), answer by select-then-send, dismiss, mark read (no Undo anywhere), keys, filters, empty");
 } finally {
   if (browser) await browser.close();
   try { server.kill(); } catch { /* gone */ }

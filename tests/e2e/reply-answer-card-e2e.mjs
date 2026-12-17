@@ -108,26 +108,31 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   assert.equal(await pg.locator("[data-waiting-toast]").getByRole("button", { name: "Undo" }).count(), 0, "nothing to undo");
   await shot("reply-sent");
 
-  // ---- the answer card arrives (PPM filed it for the manager) while C is being read: C stays, scrolled where it was
+  // ---- the scratch server has no model behind its manager chat, so the turn the reply opened ends with nothing written: PPM files the
+  //      answer itself (the guarantee). It arrives while C is being read: C stays, scrolled where it was.
   const scroller = win.locator("[data-waiting-detail] [data-waiting-scroll]").first();
+  await pg.waitForTimeout(400); // a request opens at its top a frame after it is chosen; only then is the position the reader's own
   await scroller.evaluate((e) => { e.scrollTop = 300; });
   const before = await scroller.evaluate((e) => e.scrollTop);
   assert.ok(before > 0, "C scrolls");
-  const answerId = idOf(9), at = Date.now();
-  const replyTo = { cardId: idOf(2), replyId, title: "B second", at };
-  // A row written straight into the database is not announced; a restore is, so the card is written as withdrawn and restored,
-  // which reaches the open window the way a card the server files does.
-  const hidden = JSON.stringify({ by: "manager", channel: "chat", at, note: "Withdrawn", withdrawn: { reason: "x" } });
-  sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,answer_json,created_at,updated_at) VALUES('${answerId}','done','${esc(project)}','${manager}','Answer: B second','Yes, take the first.','${esc(JSON.stringify({ filedByPpm: true, replyTo }))}','dismissed','${esc(hidden)}',${at},${at})`);
-  assert.equal((await call("POST", `/api/assistant/cards/${answerId}/restore`))[0], 200);
+  const filedQuery = `SELECT id FROM assistant_cards WHERE json_extract(payload_json,'$.filedByPpm')=1 AND json_extract(payload_json,'$.replyTo.replyId')='${replyId}'`;
+  let answerId = null;
+  await waitFor("PPM files the answer the manager did not write", async () => { try { answerId = sql(filedQuery); } catch { answerId = null; } return !!answerId; }, 120000);
   await waitFor("the answer card is listed", async () => (await win.locator(`[data-waiting-item="${answerId}"]`).count()) === 1);
-  assert.equal(await rowCount(), 4);
+  assert.equal(sql(`SELECT count(*) FROM assistant_cards WHERE json_extract(payload_json,'$.replyTo.replyId')='${replyId}'`), 1, "exactly one card answers the reply");
+  assert.equal(sql(`SELECT kind FROM assistant_cards WHERE id='${answerId}'`), "needs_decision", "B was a decision, so it comes back as one");
+  assert.equal(sql(`SELECT json_array_length(json_extract(payload_json,'$.options')) FROM assistant_cards WHERE id='${answerId}'`), 2, "with the same choices");
+  assert.equal(sql(`SELECT json_extract(payload_json,'$.answersCard') FROM assistant_cards WHERE id='${answerId}'`), idOf(2));
+  assert.ok(await rowCount() >= 4, "the answer card is in the list");
   assert.equal(await detailId(), idOf(3), "the answer card arriving does not take the screen");
   assert.equal(await scroller.evaluate((e) => e.scrollTop), before, "and C keeps its scroll position");
+  await shot("answer-card-arrived");
 
   // ---- open it: "Previous card" is closed; opened it shows the older card and the user's words, read only
-  await open(9);
-  const section = win.locator("[data-previous-card]");
+  if (phone && await win.getByRole("button", { name: "Back to the list" }).isVisible().catch(() => false)) await win.getByRole("button", { name: "Back to the list" }).click();
+  await win.locator(`[data-waiting-item="${answerId}"]`).first().click();
+  await waitFor("detail answer card", async () => (await detailId()) === answerId);
+  assert.ok((await win.locator("[data-waiting-detail]").innerText()).includes("Filed by PPM for the manager"), "it says who filed it");  const section = win.locator("[data-previous-card]");
   await section.waitFor();
   assert.equal(await section.getAttribute("data-previous-card-open"), null, "closed until pressed");
   await shot("answer-card");
@@ -146,8 +151,10 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
 
   // ---- a card arriving while reading never moves the screen: C open, a new card lands, scrollTop unchanged
   await open(3);
+  await pg.waitForTimeout(400); // a request opens at its top a frame after it is chosen; only then is the position the reader's own
   await scroller.evaluate((e) => { e.scrollTop = 300; });
   const mark = await scroller.evaluate((e) => e.scrollTop);
+  assert.ok(mark > 0, "C scrolls");
   // an urgent card its manager had withdrawn is restored: announced live, and it sorts to the top of the list
   const withdrawn = JSON.stringify({ by: "manager", channel: "chat", at: Date.now(), note: "Withdrawn", withdrawn: { reason: "x" } });
   sql(`INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,answer_json,created_at,updated_at) VALUES('${idOf(8)}','urgent','${esc(project)}','${manager}','Urgent late','x','${esc(JSON.stringify({ options: OPTIONS, rev: 1 }))}','dismissed','${esc(withdrawn)}',${Date.now()},${Date.now()})`);
