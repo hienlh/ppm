@@ -166,5 +166,7 @@ for (const theme of ["dark", "light"]) for (const [device, width, height] of [["
 assert.deepEqual(errors, [], "no page errors");
 console.log("PASS miu-inline-waiting-cards: desktop + phone, dark + light: row appears, dot raises and clears, button opens the card, answers and outside changes finish the row");
 } finally {
-  await browser?.close();
+  if (browser) await browser.close();
+  // The scratch server is a child process: left running it keeps this script alive after the last check.
+  try { server.kill(); } catch { /* gone */ }
 }
