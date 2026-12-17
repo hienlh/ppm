@@ -164,6 +164,9 @@ fn what_a_new_card_is_never_compared_with() {
     assert!(!is_candidate(&closed), "ppm/364: the card a reply answered is closed, so its answer card is not held against it");
     assert!(!is_candidate(&card("c2", "needs_decision", "Merge the release PRs", json!({"byAssistant": true}))), "the Assistant's own card");
     assert!(!is_candidate(&card("c3", "needs_decision", "Merge the release PRs", json!({"filedByPpm": true, "replyTo": {"cardId": "x", "replyId": "r"}}))), "an answer card PPM filed");
+    for answer_card in [json!({"replyTo": {"cardId": "x", "replyId": "r"}}), json!({"answersCard": "x"})] {
+        assert!(!is_candidate(&card("c4", "needs_decision", "Merge the release PRs", answer_card.clone())), "the manager's answer to a reply: {answer_card}");
+    }
 }
 
 #[test]

@@ -170,12 +170,17 @@ pub fn related(new: &NewCard<'_>, other: &Value, threshold: f64) -> Option<Why> 
     (share >= threshold).then(|| Why::Title((share * 100.0).round() as u32))
 }
 
-/// Whether an open card can be what a new one duplicates: the manager's own report, not answered, not PPM's.
+/// Whether an open card can be what a new one duplicates: the manager's own report, not answered, not PPM's, and not
+/// an answer to a user's reply (`replyTo` / `answersCard`, which ppm/364 puts on the card that answers a reply: it
+/// continues a conversation about the card the reply answered, it does not repeat another card).
 pub fn is_candidate(card: &Value) -> bool {
+    let payload = &card["payload"];
     card["status"] == "open"
         && card["answer"].is_null()
-        && card["payload"]["byAssistant"] != true
-        && card["payload"]["filedByPpm"] != true
+        && payload["byAssistant"] != true
+        && payload["filedByPpm"] != true
+        && payload["replyTo"].is_null()
+        && payload["answersCard"].is_null()
 }
 
 /// The cards that look like `new`, strongest reason first and the newest first among equals.
