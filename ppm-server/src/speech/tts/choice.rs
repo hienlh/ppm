@@ -131,6 +131,7 @@ pub(crate) mod tests {
         files: &super::super::catalog::SUPERTONIC_FILES,
         needs_mb: 1_000,
         timeout_factor: 3,
+        high_steps: 8,
         needs_vnni: false,
         cpu_note: "",
     };

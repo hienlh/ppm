@@ -170,6 +170,9 @@ pub(crate) struct ModelSpec {
     pub needs_mb: i64,
     /// How many times [`crate::speech::voice_reply::audio::synth_timeout`] a piece may take.
     pub timeout_factor: u32,
+    /// Flow-matching steps at Quality "High" ([`super::settings::steps`]; Fast is 5 for every model). Only the
+    /// Supertonic engine reads it; VieNeu has no such setting.
+    pub high_steps: i32,
     /// Reads only on a CPU with AVX-VNNI or AVX-512 VNNI ([`vnni_supported`]): VieNeu's int8 graphs, measured only
     /// there. Elsewhere it is neither installed nor read with ([`for_cpu`]).
     pub needs_vnni: bool,
@@ -199,6 +202,7 @@ pub(crate) const SUPERTONIC: ModelSpec = ModelSpec {
     files: &SUPERTONIC_FILES,
     needs_mb: 600,
     timeout_factor: 1,
+    high_steps: 8,
     needs_vnni: false,
     cpu_note: "Runs on any CPU; needs about 0.6 GB of free memory while reading.",
 };
@@ -260,6 +264,7 @@ pub(crate) const VIENEU_TURBO: ModelSpec = ModelSpec {
     files: &SUPERTONIC_FILES,
     needs_mb: 1_700,
     timeout_factor: 3,
+    high_steps: 8,
     needs_vnni: false,
     cpu_note: "Runs on any 64-bit CPU; needs about 1.7 GB of free memory while reading.",
 };
@@ -335,6 +340,9 @@ pub(crate) const KORVA: ModelSpec = ModelSpec {
     needs_mb: 900,
     // fp32 graphs, three times Supertonic 3's int8: more time on a slow CPU.
     timeout_factor: 2,
+    // Chosen after listening to 5, 8 and 16 steps (ppm/177): ~1.7 times as long as 8, still 21% of the timeout for
+    // 4,000 characters on one core (plan §1.4).
+    high_steps: 16,
     needs_vnni: false,
     cpu_note: "Runs on any CPU; needs about 0.9 GB of free memory while reading.",
 };
