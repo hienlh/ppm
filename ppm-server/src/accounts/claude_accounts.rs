@@ -74,6 +74,53 @@ fn round_robin(order: &[Value], last: Option<&Value>, candidates: &[Value]) -> u
     candidates.iter().position(|a| at(&a["id"]) > last).unwrap_or(0)
 }
 
+/// The accounts a pick may look at: switched on, or cooling down with the cooldown over (or cooldown parking off).
+fn eligible(mut rows: Vec<Value>, cooldown: bool, now: i64) -> Vec<Value> {
+    rows.retain(|a| a["status"]=="active" || (a["status"]=="cooldown" && (!cooldown || a["cooldownUntil"].as_i64().unwrap_or(0)<=now)));
+    rows
+}
+
+/// Splits the accounts a pick could hand out into those it can rank (with whether each has room) and those with no
+/// usage reading yet (`unknown`). Nothing here writes: `choose` and `has_room` share it, so they cannot disagree.
+fn candidates(db: &rusqlite::Connection, home: &std::path::Path, rows: Vec<Value>, strategy: &str, now: i64, fable: bool) -> Result<(Vec<(Value, bool, f64)>, Vec<Value>), api::Failure> {
+    let mut ranked=Vec::new();
+    let mut unknown=Vec::new();
+    for a in rows{
+            let id=a["id"].as_str().unwrap_or_default();
+            if settings_store::get(db,&format!("claude_limit_until/{id}"))?.and_then(|v|v.as_i64()).unwrap_or(0)>now{continue}
+            if a["reauthRequired"]==true{continue}
+            if a["expiresAt"].as_i64().is_some_and(|t|t<now) && store::tokens(db,home,"claude",id)?.is_some_and(|v|v["refreshToken"].as_str().is_none_or(str::is_empty)){continue}
+            // An account at its own usage cap is never handed out, not even as the fallback when nothing has room.
+            if super::usage_caps::block_for(db,"claude",&a,now*1000,fable).is_some(){continue}
+            let u=super::claude_usage::latest(db,id)?;
+            let oauth=store::tokens(db,home,"claude",id)?.is_some_and(|t| t["accessToken"].as_str().is_some_and(|t| t.starts_with("sk-ant-oat")));
+            if strategy=="lowest-usage" && oauth && !usage_known(&u) { unknown.push(a); continue }
+            let short=u["session"]["utilization"].as_f64().unwrap_or(if strategy=="lowest-usage" && oauth {1.} else {0.});
+            let long=u["weekly"]["utilization"].as_f64().unwrap_or(if strategy=="lowest-usage" && oauth {1.} else {0.});
+            let hours=u["weekly"]["resetsAt"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(168.,|t|(t.timestamp()-now) as f64/3600.);
+            ranked.push((a, short<0.95 && long<1., 0.35*(1.-short)+0.325*((1.-long)/(hours/168.).max(0.05)).min(2.)));
+        }
+    Ok((ranked,unknown))
+}
+
+/// Whether a Claude account could take a request now: one with room in its 5-hour and weekly windows, or one whose
+/// usage PPM has not read yet. It changes nothing (no cooldown is cleared, the round-robin cursor stays where it is),
+/// so a caller may ask it before deciding, as a pick that consumes the rotation may not. An unreadable store counts as
+/// room: a failed look must not refuse work.
+pub(crate) async fn has_room(s: Server, fable: bool) -> bool {
+    let home = s.home.clone();
+    api::db(s, move |db| {
+        let now=chrono::Utc::now().timestamp();
+        let cooldown=settings_store::get(db,"account_cooldown_enabled")?==Some(json!(true));
+        let rows=eligible(store::all(db,"claude")?,cooldown,now);
+        let strategy=settings_store::get(db,"account_strategy")?.unwrap_or(json!("round-robin"));
+        let (ranked,unknown)=candidates(db,&home,rows,strategy.as_str().unwrap_or("round-robin"),now,fable)?;
+        Ok(ranked.iter().any(|(_,room,_)|*room) || !unknown.is_empty())
+    })
+    .await
+    .unwrap_or(true)
+}
+
 /// `fable`: the turn runs on a Fable model, so each account's Fable cap counts too.
 async fn choose(s: Server, consume: bool, exclude: Vec<String>, fable: bool) -> api::Reply {
     let home = s.home.clone();
@@ -82,28 +129,12 @@ async fn choose(s: Server, consume: bool, exclude: Vec<String>, fable: bool) -> 
         if consume { clear_expired_cooldowns(db, &home, &counts)?; }
         let now=chrono::Utc::now().timestamp();
         let cooldown=settings_store::get(db,"account_cooldown_enabled")?==Some(json!(true));
-        let mut rows=store::all(db,"claude")?;
-        let order:Vec<Value>=rows.iter().map(|a|a["id"].clone()).collect();
-        rows.retain(|a| a["status"]=="active" || (a["status"]=="cooldown" && (!cooldown || a["cooldownUntil"].as_i64().unwrap_or(0)<=now)));
+        let all=store::all(db,"claude")?;
+        let order:Vec<Value>=all.iter().map(|a|a["id"].clone()).collect();
+        let mut rows=eligible(all,cooldown,now);
         rows.retain(|a| !exclude.iter().any(|id| a["id"]==id.as_str()));
         let strategy=settings_store::get(db,"account_strategy")?.unwrap_or(json!("round-robin"));
-        let mut ranked=Vec::new();
-        let mut unknown=Vec::new();
-        for a in rows{
-            let id=a["id"].as_str().unwrap_or_default();
-            if settings_store::get(db,&format!("claude_limit_until/{id}"))?.and_then(|v|v.as_i64()).unwrap_or(0)>now{continue}
-            if a["reauthRequired"]==true{continue}
-            if a["expiresAt"].as_i64().is_some_and(|t|t<now) && store::tokens(db,&home,"claude",id)?.is_some_and(|v|v["refreshToken"].as_str().is_none_or(str::is_empty)){continue}
-            // An account at its own usage cap is never handed out, not even as the fallback when nothing has room.
-            if super::usage_caps::block_for(db,"claude",&a,now*1000,fable).is_some(){continue}
-            let u=super::claude_usage::latest(db,id)?;
-            let oauth=store::tokens(db,&home,"claude",id)?.is_some_and(|t| t["accessToken"].as_str().is_some_and(|t| t.starts_with("sk-ant-oat")));
-            if strategy=="lowest-usage" && oauth && !usage_known(&u) { unknown.push(a); continue }
-            let short=u["session"]["utilization"].as_f64().unwrap_or(if strategy=="lowest-usage" && oauth {1.} else {0.});
-            let long=u["weekly"]["utilization"].as_f64().unwrap_or(if strategy=="lowest-usage" && oauth {1.} else {0.});
-            let hours=u["weekly"]["resetsAt"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(168.,|t|(t.timestamp()-now) as f64/3600.);
-            ranked.push((a, short<0.95 && long<1., 0.35*(1.-short)+0.325*((1.-long)/(hours/168.).max(0.05)).min(2.)));
-        }
+        let (mut ranked,unknown)=candidates(db,&home,rows,strategy.as_str().unwrap_or("round-robin"),now,fable)?;
         let room=ranked.iter().any(|(_,room,_)|*room);
         if room {ranked.retain(|(_,room,_)|*room)}
         let cursor=settings_store::get(db,"account_round_robin_last")?;

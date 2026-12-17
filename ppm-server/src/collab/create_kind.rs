@@ -44,8 +44,13 @@ pub(super) async fn route_for_reserve(
     caller: &str,
     preferred: Option<&Value>,
     declared: &str,
+    claude_enabled: bool,
 ) -> Result<Option<String>, Failure> {
     if chat_work_kind::is_reserved(declared) {
+        return Ok(None);
+    }
+    // A `provider` that is not text is the create's own error to report, not something to route around.
+    if preferred.is_some_and(|p| !p.is_string()) {
         return Ok(None);
     }
     let asks_codex = match preferred.and_then(Value::as_str) {
@@ -63,7 +68,7 @@ pub(super) async fn route_for_reserve(
     if !asks_codex {
         return Ok(None);
     }
-    match codex_reserve_route::for_ordinary_work(s).await {
+    match codex_reserve_route::for_ordinary_work(s, claude_enabled).await {
         Route::Stay => Ok(None),
         Route::Claude { reason } => Ok(Some(reason)),
         Route::Refuse { reason } => Err(api::bad(reason)),

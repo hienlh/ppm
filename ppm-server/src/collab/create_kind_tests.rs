@@ -117,12 +117,48 @@ async fn a_claude_chat_is_never_touched_by_the_reserve() {
     assert!(created.get("routed").is_none());
 }
 
-/// No Claude account can be picked and the reserve holds Codex back: the chat is not created, in words that name both.
+fn chats_created(server: &Server) -> i64 {
+    server._db_anchor.lock().unwrap().query_row("SELECT count(*) FROM chat_sessions WHERE id<>?", [CALLER], |r| r.get(0)).unwrap()
+}
+
+/// Every Claude account is used up (96% of its 5-hour window): a Claude chat would fail on its first turn, so the work
+/// is not created there. The look at Claude moves nothing in its rotation.
 #[tokio::test]
-async fn it_is_refused_when_claude_cannot_take_it_either() {
+async fn it_is_refused_when_every_claude_account_is_used_up() {
     let dir = tempfile::tempdir().unwrap();
     let server = world(dir.path(), "claude", 0.75);
-    // A Claude account exists but is switched off, so none can be picked (one that is merely used up still is).
+    crate::accounts::seed_claude_account(&server, "a1", "token");
+    crate::accounts::seed_claude_usage(&server, "a1", 0.97, 0.5);
+    let cursor = crate::accounts::round_robin_cursor(&server);
+    let err = create(&server, json!({"title":"Fix it","task":"fix the bug","provider":"codex","kind":"test"})).await.unwrap_err();
+    assert!(err.1.contains("Codex reserve reached") && err.1.contains("No Claude account can take it either"), "{}", err.1);
+    assert_eq!(chats_created(&server), 0, "nothing was created");
+    assert_eq!(crate::accounts::round_robin_cursor(&server), cursor, "the look consumed no rotation");
+    // Work that may spend the reserve never asks Claude at all.
+    let created = create(&server, json!({"title":"Pictures","task":"draw","provider":"codex","kind":"media"})).await.unwrap();
+    assert_eq!(created["providerId"], "codex");
+}
+
+/// With room on one Claude account the work goes there, and an account no one has read yet counts as room.
+#[tokio::test]
+async fn it_goes_to_claude_when_an_account_has_room_or_has_not_been_read() {
+    for usage in [Some((0.40, 0.30)), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = world(dir.path(), "claude", 0.75);
+        crate::accounts::seed_claude_account(&server, "a1", "token");
+        if let Some((five_hour, weekly)) = usage {
+            crate::accounts::seed_claude_usage(&server, "a1", five_hour, weekly);
+        }
+        let created = create(&server, json!({"title":"Fix it","task":"fix the bug","provider":"codex","kind":"code"})).await.unwrap();
+        assert_eq!(created["providerId"], "claude", "{usage:?}: {created}");
+    }
+}
+
+/// A disabled Claude account cannot take the work either; the same refusal.
+#[tokio::test]
+async fn it_is_refused_when_the_only_claude_account_is_switched_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = world(dir.path(), "claude", 0.75);
     crate::accounts::seed_claude_account(&server, "a1", "token");
     server
         ._db_anchor
@@ -130,14 +166,54 @@ async fn it_is_refused_when_claude_cannot_take_it_either() {
         .unwrap()
         .execute("UPDATE managed_accounts SET metadata=json_set(metadata,'$.status','disabled') WHERE provider='claude' AND id='a1'", [])
         .unwrap();
-    let before: i64 = server._db_anchor.lock().unwrap().query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0)).unwrap();
     let err = create(&server, json!({"title":"Fix it","task":"fix the bug","provider":"codex","kind":"test"})).await.unwrap_err();
+    assert!(err.1.contains("No Claude account can take it either"), "{}", err.1);
+}
+
+/// Claude is not an enabled provider: the answer is the reserve's refusal, not "`provider` must be claude, codex...".
+#[tokio::test]
+async fn it_is_refused_in_the_reserves_words_when_claude_is_not_an_enabled_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = world(dir.path(), "codex", 0.75);
+    let err = call_with_deliver(
+        server.clone(),
+        "demo".into(),
+        CALLER.into(),
+        json!({"title":"Fix it","task":"fix the bug","kind":"code"}),
+        |p: &str| matches!(p, "codex" | "antigravity"),
+        |_, _, _, _, _, _, _, _| async { Ok(()) },
+    )
+    .await
+    .unwrap_err();
     assert!(err.1.contains("Codex reserve reached") && err.1.contains("No Claude account can take it either"), "{}", err.1);
-    let after: i64 = server._db_anchor.lock().unwrap().query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0)).unwrap();
-    assert_eq!(before, after, "nothing was created");
-    // The same refusal never touches work that may spend the reserve.
-    let created = create(&server, json!({"title":"Pictures","task":"draw","provider":"codex","kind":"media"})).await.unwrap();
-    assert_eq!(created["providerId"], "codex");
+}
+
+/// A `provider` that is not text is refused as such, even when the work would otherwise have been routed.
+#[tokio::test]
+async fn a_provider_that_is_not_text_is_not_routed_around() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = world(dir.path(), "codex", 0.75);
+    let err = create(&server, json!({"title":"Fix it","task":"t","provider":5,"kind":"code"})).await.unwrap_err();
+    assert!(err.1.contains("`provider` must be"), "{}", err.1);
+    assert_eq!(chats_created(&server), 0);
+}
+
+/// A Codex account under a credit hold is not somewhere a new chat could run, so it does not keep the route on Codex.
+#[tokio::test]
+async fn an_account_under_a_credit_hold_does_not_keep_the_work_on_codex() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = world(dir.path(), "claude", 0.75);
+    crate::accounts::seed_codex_guarded(&server, "c1", std::path::Path::new("/homes/c1"), false);
+    server.account_codex.set_quota("c1", weekly(0.10));
+    {
+        let db = server._db_anchor.lock().unwrap();
+        let mut held = crate::accounts::store::account(&db, "codex", "c1").unwrap().unwrap();
+        held["creditHold"] = json!({"reason":"workspace credits depleted","until": 4_102_444_800i64, "incidentId": "none"});
+        crate::accounts::store::update(&db, "codex", &held).unwrap();
+    }
+    // c0 is at the line, c1 has room but is held: nothing can take ordinary Codex work, so it goes to Claude.
+    let created = create(&server, json!({"title":"Fix it","task":"fix the bug","provider":"codex","kind":"code"})).await.unwrap();
+    assert_eq!(created["providerId"], "claude", "{created}");
 }
 
 #[tokio::test]

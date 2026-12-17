@@ -416,7 +416,8 @@ where
     let req_project = args.get("project").cloned();
     let state = s.clone();
     let mut preferred = args.get("provider").cloned();
-    let routing = super::create_kind::route_for_reserve(&s, &project, &caller, preferred.as_ref(), &declared_kind).await?;
+    let claude_enabled = provider_available("claude");
+    let routing = super::create_kind::route_for_reserve(&s, &project, &caller, preferred.as_ref(), &declared_kind, claude_enabled).await?;
     if routing.is_some() {
         preferred = Some(json!("claude"));
     }
