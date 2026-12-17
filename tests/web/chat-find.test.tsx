@@ -27,10 +27,10 @@ function transcript(): HTMLElement {
 
 describe("findRanges", () => {
   afterEach(() => { document.body.innerHTML = ""; });
-  it("finds every match, case-insensitive, outside text fields", () => {
+  it("finds every match, case-insensitive, outside text fields, newest first (ppm/204)", () => {
     const root = transcript();
     const r = lib.findRanges(root, "alpha");
-    expect(r.map((x) => x.toString())).toEqual(["Alpha", "ALPHA", "alpha"]);
+    expect(r.map((x) => x.toString())).toEqual(["alpha", "ALPHA", "Alpha"]);
   });
   it("finds nothing for a blank query, and stops at the cap", () => {
     const root = transcript();
