@@ -363,7 +363,7 @@ async fn call_inner(
                     &to.project,
                     limit.max(0) as usize,
                 ) {
-                    Ok(budget_claim) => manager_budget_claim = Some(budget_claim),
+                    Ok(budget_claim) => manager_budget_claim = budget_claim,
                     Err(err) => {
                         if let (true, Some(reason)) = (err.paused_now, err.reason) {
                             assistant_guards::record_budget_card(&s, &from.id, reason).await;

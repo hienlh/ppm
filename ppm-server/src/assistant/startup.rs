@@ -473,9 +473,12 @@ impl CardWakeSource {
     }
 }
 
+/// The wake queue name of [`CardWakeSource`].
+pub(crate) const CARD_WAKE_SOURCE_NAME: &str = "cards";
+
 impl WakeSource for CardWakeSource {
     fn name(&self) -> &'static str {
-        "cards"
+        CARD_WAKE_SOURCE_NAME
     }
     fn sessions(&self) -> Vec<String> {
         if self.pending_rows().is_empty() {

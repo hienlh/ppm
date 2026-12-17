@@ -93,9 +93,12 @@ impl LateReplySource {
     }
 }
 
+/// The wake queue name of [`LateReplySource`].
+pub(crate) const LATE_REPLY_SOURCE_NAME: &str = "late-replies";
+
 impl WakeSource for LateReplySource {
     fn name(&self) -> &'static str {
-        "late-replies"
+        LATE_REPLY_SOURCE_NAME
     }
 
     fn sessions(&self) -> Vec<String> {

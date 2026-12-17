@@ -5,6 +5,9 @@
 //! - Secret check (`redact_secrets`): attended shows a card; unattended is refused outright.
 //! - Unattended quiet hours, rolling hourly (6) / daily (20) budgets, per-pair limit, and a
 //!   persisted pause (`assistant_budget_state` settings row) lifted only when the user writes.
+//!   A send in a turn that carries news from the very manager it writes to (restart news resuming that
+//!   project's cut-off chats, or that manager's own report or late reply) answers that manager, so it is
+//!   neither counted nor refused nor paused by the budgets (`budget_exempt`); quiet hours still hold it.
 //! - RAII claims (`BodyClaim` and `BudgetClaim`) release automatically on any refusal or failed
 //!   delivery unless `.keep()` is called after delivery succeeds.
 use crate::{
@@ -12,7 +15,10 @@ use crate::{
     assistant::{
         card_store,
         quiet_hours::{in_quiet, Quiet},
+        manager_signals::LATE_REPLY_SOURCE_NAME,
         restart_news::RESTART_SOURCE_NAME,
+        startup::CARD_WAKE_SOURCE_NAME,
+        wake::WakeItem,
     },
     notifications, Server,
 };
@@ -27,6 +33,10 @@ use std::{
 pub(crate) const BUDGET_STATE_ROW: &str = "assistant_budget_state";
 pub(crate) const UNATTENDED_SENDS_PER_HOUR: usize = 6;
 pub(crate) const UNATTENDED_SENDS_PER_DAY: usize = 20;
+/// The one switch for the whole unattended-send budget (hour, day and per-pair counts, and the pause they cause).
+/// `false` lets every send past it (`reserve_unattended`); quiet hours, the duplicate check and the secret check are
+/// separate guards.
+pub(crate) const UNATTENDED_BUDGET_ENFORCED: bool = true;
 pub(crate) const DUPLICATE_WINDOW_MS: i64 = 60 * 60_000;
 const HOUR_MS: i64 = 60 * 60_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -304,6 +314,29 @@ fn carrying_urgent_restart_for_project(assistant: &str, manager_project: &str) -
     carrying_urgent_restart_in_items(&items, manager_project)
 }
 
+/// Whether the unattended turn that carries `restart`, `manager_news` is answering the manager of `manager_project`:
+/// it carries restart news that lists chats of that project (the provenance reason `restart`), or a report card or
+/// late reply from that manager. Such a send is the manager's own conversation continuing, not the Assistant
+/// starting one, so the budget does not meter it.
+pub(crate) fn budget_exempt_in_items(restart: &[WakeItem], manager_news: &[WakeItem], manager_project: &str) -> bool {
+    if manager_project.is_empty() {
+        return false;
+    }
+    !crate::assistant::restart_news::restart_chats_carried(restart, manager_project).is_empty()
+        || manager_news
+            .iter()
+            .any(|item| item.news.as_ref().is_some_and(|n| n["project"] == manager_project))
+}
+
+/// [`budget_exempt_in_items`] for the wake turn `assistant` is running now; false outside such a turn.
+fn budget_exempt(assistant: &str, manager_project: &str) -> bool {
+    let Some(started) = crate::assistant::startup::started() else { return false };
+    let restart = started.queue.carried_items(assistant, RESTART_SOURCE_NAME);
+    let mut news = started.queue.carried_items(assistant, CARD_WAKE_SOURCE_NAME);
+    news.extend(started.queue.carried_items(assistant, LATE_REPLY_SOURCE_NAME));
+    budget_exempt_in_items(&restart, &news, manager_project)
+}
+
 /// Whether quiet hours currently hold an unattended message from `assistant` to a manager of `manager_project`.
 /// Fails closed (`true`) if settings cannot be read, matching TS `assistant-send-guards.ts`.
 pub(crate) fn quiet_now(s: &Server, assistant: &str, manager_project: &str, now_ms: i64) -> bool {
@@ -345,6 +378,30 @@ impl AssistantSendGuards {
             at: now,
             kept: false,
         })
+    }
+
+    /// The budget gate of one unattended send: quiet hours first (always), then nothing for an `exempt` send
+    /// (`Ok(None)`: no claim, nothing counted, no pause consulted), else the counted reservation.
+    fn reserve_gated(
+        &self,
+        assistant: &str,
+        manager: &str,
+        pair_limit: usize,
+        (quiet, exempt): (bool, bool),
+        load: impl FnOnce() -> Option<String>,
+        persist: PersistFn,
+    ) -> Result<Option<BudgetClaim>, ReserveError> {
+        if quiet {
+            return Err(ReserveError {
+                reason: None,
+                message: QUIET_HOURS_REFUSAL.into(),
+                paused_now: false,
+            });
+        }
+        if exempt {
+            return Ok(None);
+        }
+        self.reserve_with(assistant, manager, pair_limit, false, load, persist).map(Some)
     }
 
     fn reserve_with(
@@ -435,14 +492,14 @@ impl AssistantSendGuards {
         manager: &str,
         manager_project: &str,
         pair_limit: usize,
-    ) -> Result<BudgetClaim, ReserveError> {
+    ) -> Result<Option<BudgetClaim>, ReserveError> {
         let now = (self.clock)();
         let quiet = quiet_now(s, assistant, manager_project, now);
-        self.reserve_with(
+        self.reserve_gated(
             assistant,
             manager,
             pair_limit,
-            quiet,
+            (quiet, !UNATTENDED_BUDGET_ENFORCED || budget_exempt(assistant, manager_project)),
             || read_budget_row(s),
             persist_for(s),
         )
@@ -669,6 +726,117 @@ mod tests {
         assert_eq!(day_hit.reason, Some(BudgetHit::Day));
         assert!(day_hit.paused_now);
         assert!(day_hit.message.contains("its 20 messages a day"));
+    }
+
+    fn restart_item(project: &str) -> WakeItem {
+        WakeItem {
+            key: "restart:1".into(),
+            at: 1,
+            urgent: true,
+            cap_exempt: true,
+            watch: None,
+            news: Some(json!({"kind":"restart","restart":{"restarts":[],"chats":[
+                {"sessionId":"cut-1","projectName":project,"title":"Cut"}
+            ],"backgroundChats":[]}})),
+        }
+    }
+
+    fn news_item(kind: &str, project: &str) -> WakeItem {
+        WakeItem {
+            key: format!("{kind}-{project}"),
+            at: 1,
+            urgent: false,
+            cap_exempt: false,
+            watch: None,
+            news: Some(json!({"kind":kind,"project":project,"sessionId":"mgr","at":1})),
+        }
+    }
+
+    fn spend_daily_limit(g: &AssistantSendGuards, t: &Arc<AtomicI64>, persist: &PersistFn) {
+        for i in 0..UNATTENDED_SENDS_PER_DAY {
+            if i > 0 && i % UNATTENDED_SENDS_PER_HOUR == 0 {
+                t.fetch_add(HOUR_MS + 1_000, Ordering::SeqCst);
+            }
+            g.reserve_gated("a1", "m1", 50, (false, false), || None, persist.clone()).unwrap().unwrap().keep();
+        }
+    }
+
+    #[test]
+    fn exempt_send_after_twenty_others_is_not_refused_counted_or_paused() {
+        let (t, clk) = fake_clock(100_000_000);
+        let (saved, persist) = store();
+        let g = AssistantSendGuards::with_clock(clk);
+        spend_daily_limit(&g, &t, &persist);
+        t.fetch_add(HOUR_MS + 1_000, Ordering::SeqCst);
+        let before = saved.lock().unwrap().clone();
+        for _ in 0..5 {
+            let claim = g.reserve_gated("a1", "m1", 50, (false, true), || None, persist.clone());
+            assert!(matches!(claim, Ok(None)), "exempt send must pass without a claim");
+        }
+        assert_eq!(*saved.lock().unwrap(), before, "an exempt send writes nothing to the budget row");
+        // It was not paused by them, and the 21st ordinary send still hits the daily limit and pauses.
+        let hit = g.reserve_gated("a1", "m1", 50, (false, false), || None, persist.clone()).err().unwrap();
+        assert_eq!(hit.reason, Some(BudgetHit::Day));
+        assert!(hit.paused_now);
+    }
+
+    #[test]
+    fn exempt_send_goes_through_while_paused_but_ordinary_one_is_still_refused_until_the_user_writes() {
+        let (_, clk) = fake_clock(10_000_000);
+        let (_, persist) = store();
+        let g = AssistantSendGuards::with_clock(clk);
+        g.reserve_gated("a1", "m1", 1, (false, false), || None, persist.clone()).unwrap().unwrap().keep();
+        let hit = g.reserve_gated("a1", "m1", 1, (false, false), || None, persist.clone()).err().unwrap();
+        assert!(hit.paused_now);
+        assert!(matches!(g.reserve_gated("a1", "m1", 1, (false, true), || None, persist.clone()), Ok(None)));
+        let still = g.reserve_gated("a1", "m1", 1, (false, false), || None, persist.clone()).err().unwrap();
+        assert_eq!(still.message, PAUSED_REFUSAL);
+        // The user's reply clears the pause as before.
+        assert_eq!(g.user_wrote_with(&["a1"], || None, persist.clone()), vec!["a1".to_owned()]);
+        g.reserve_gated("a1", "m1", 1, (false, false), || None, persist).unwrap().unwrap().keep();
+    }
+
+    #[test]
+    fn quiet_hours_still_hold_an_exempt_send() {
+        let (_, clk) = fake_clock(1_000_000);
+        let (saved, persist) = store();
+        let g = AssistantSendGuards::with_clock(clk);
+        let err = g.reserve_gated("a1", "m1", 2, (true, true), || None, persist).err().unwrap();
+        assert_eq!(err.message, QUIET_HOURS_REFUSAL);
+        assert!(saved.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn restart_news_for_the_managers_project_exempts_only_that_manager() {
+        let restart = vec![restart_item("ppm")];
+        assert!(budget_exempt_in_items(&restart, &[], "ppm"));
+        assert!(!budget_exempt_in_items(&restart, &[], "other"));
+        assert!(!budget_exempt_in_items(&restart, &[], ""));
+        assert!(!budget_exempt_in_items(&[], &[], "ppm"));
+    }
+
+    #[test]
+    fn a_managers_own_report_or_late_reply_exempts_the_answer_to_it() {
+        assert!(budget_exempt_in_items(&[], &[news_item("report", "ppm")], "ppm"));
+        assert!(budget_exempt_in_items(&[], &[news_item("late_reply", "ppm")], "ppm"));
+        // News of another project's manager, or a digest (no project), does not.
+        assert!(!budget_exempt_in_items(&[], &[news_item("report", "other")], "ppm"));
+        assert!(!budget_exempt_in_items(&[], &[news_item("report", "")], ""));
+        assert!(!budget_exempt_in_items(&[], &[news_item("report", "")], "ppm"));
+    }
+
+    #[test]
+    fn ordinary_sends_are_still_metered_to_the_hourly_limit() {
+        let (_, clk) = fake_clock(1_000);
+        let (_, persist) = store();
+        let g = AssistantSendGuards::with_clock(clk);
+        for _ in 0..UNATTENDED_SENDS_PER_HOUR {
+            g.reserve_gated("a1", "m1", 50, (false, false), || None, persist.clone()).unwrap().unwrap().keep();
+        }
+        assert_eq!(
+            g.reserve_gated("a1", "m1", 50, (false, false), || None, persist).err().unwrap().reason,
+            Some(BudgetHit::Hour)
+        );
     }
 
     #[test]
