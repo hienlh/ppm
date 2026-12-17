@@ -97,6 +97,8 @@ const OWN_TOOLS_WITHOUT_OUTSIDE_TEXT: &[&str] = &[
     "ppm_status",
     "system_resources",
     "jira_config_get",
+    "codex_quota_status",
+    "codex_usage_curve",
     "settings_install",
     "settings_install_status",
     "settings_run",

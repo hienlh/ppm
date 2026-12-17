@@ -26,6 +26,10 @@ fn patch(path: String, body: Value) -> WriteCall {
 fn raised(before: &Value, after: &Value) -> bool {
     after.as_i64().unwrap_or(100) > before.as_i64().unwrap_or(100)
 }
+/// The Codex reserve goes down: more of the week may go to ordinary work.
+fn lowered(before: &Value, after: &Value) -> bool {
+    after.as_i64().unwrap_or(30) < before.as_i64().unwrap_or(30)
+}
 fn cap_spec() -> Spec {
     Spec::Int { min: 1, max: 100, unit: Some("%") }
 }
@@ -203,6 +207,20 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
                 .reason("It lets the account be spent past its daily share")
                 .noted("Only matters for an account that reports a 5-hour window beside its weekly one; the Daily guard leaves such an account alone unless this is on."),
         );
+        let (r4, w4) = (id.clone(), id.clone());
+        out.push(
+            Base::direct(format!("accounts.codex.{id}.reserve_percent"), CATEGORY, format!("Accounts → Codex → {name} → Reserve for images, video and scripts"), Spec::Int { min: 0, max: 100, unit: Some("%") })
+                .with(
+                    move |db| {
+                        let record = crate::accounts::store::account(db, "codex", &r4).ok().flatten().unwrap_or(Value::Null);
+                        json!(crate::accounts::codex_reserve::percent_of(&record))
+                    },
+                    move |_, v| patch(format!("/api/codex-accounts/{w4}"), json!({"codexReserve": {"percent": v}})),
+                )
+                .when(lowered, "when it lowers the reserve")
+                .reason("It lets code, tests and review spend more of the Codex week")
+                .noted("The share of the weekly window kept for work only Codex can do (images, video, screenplay and video scripts). Ordinary work stops at 100 minus this. 0 switches the reserve off."),
+        );
         if codex_has_session(db, &id) {
             out.push(cap_entry("codex", &id, &name, "session", "5-hour", format!("/api/codex-accounts/{id}")));
         }
@@ -367,6 +385,25 @@ mod tests {
         let status = (entry(&db, "accounts.codex.x-1.usage_status").read)(&db);
         assert!(!status.as_str().unwrap().contains("not applied"), "{status}");
         assert_eq!((entry(&db, "accounts.codex.x-1.pace_with_session").read)(&db), json!(true));
+    }
+
+    /// The reserve is 30 until someone says otherwise; raising it is direct, and lowering it or switching it off asks.
+    #[test]
+    fn the_codex_reserve_defaults_to_thirty_and_lowering_it_asks() {
+        let db = scratch();
+        let reserve = entry(&db, "accounts.codex.x-1.reserve_percent");
+        assert_eq!(reserve.label, "Accounts → Codex → Plus → Reserve for images, video and scripts");
+        assert_eq!((reserve.read)(&db), json!(30));
+        assert_eq!(
+            (reserve.write)(&db, &json!(40)),
+            WriteCall { method: "PATCH", path: "/api/codex-accounts/x-1".into(), body: json!({"codexReserve":{"percent":40}}) }
+        );
+        assert_eq!(change_tier(&reserve, &json!(30), &json!(40)), Tier::Direct);
+        assert_eq!(change_tier(&reserve, &json!(30), &json!(20)), Tier::Card);
+        assert_eq!(change_tier(&reserve, &json!(30), &json!(0)), Tier::Card, "switching it off asks");
+        assert!(reserve.note.is_some());
+        db.execute("UPDATE managed_accounts SET metadata='{\"id\":\"x-1\",\"label\":\"Plus\",\"status\":\"active\",\"codexReserve\":{\"percent\":45}}' WHERE id='x-1'", []).unwrap();
+        assert_eq!((entry(&db, "accounts.codex.x-1.reserve_percent").read)(&db), json!(45));
     }
 
     #[test]

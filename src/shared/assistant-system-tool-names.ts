@@ -9,7 +9,10 @@ export const PPM_LOGS_SEARCH_TOOL = "ppm_logs_search";
 export const PPM_MEMORY_REPORT_TOOL = "ppm_memory_report";
 export const SYSTEM_RESOURCES_TOOL = "system_resources";
 export const JIRA_CONFIG_GET_TOOL = "jira_config_get";
+export const CODEX_QUOTA_STATUS_TOOL = "codex_quota_status";
+export const CODEX_USAGE_CURVE_TOOL = "codex_usage_curve";
 
 export const SYSTEM_TOOLS = [
   PPM_STATUS_TOOL, PPM_LOGS_SEARCH_TOOL, PPM_MEMORY_REPORT_TOOL, SYSTEM_RESOURCES_TOOL, JIRA_CONFIG_GET_TOOL,
+  CODEX_QUOTA_STATUS_TOOL, CODEX_USAGE_CURVE_TOOL,
 ] as const;

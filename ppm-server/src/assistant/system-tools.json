@@ -23,7 +23,17 @@
       "properties": {
         "source": {
           "type": "string",
-          "enum": ["all", "ai", "shell", "server", "ext", "files", "auto", "tunnel", "browser"],
+          "enum": [
+            "all",
+            "ai",
+            "shell",
+            "server",
+            "ext",
+            "files",
+            "auto",
+            "tunnel",
+            "browser"
+          ],
           "description": "Which area's lines (default all)."
         },
         "from": {
@@ -45,7 +55,12 @@
         },
         "level": {
           "type": "string",
-          "enum": ["error", "warn", "info", "debug"],
+          "enum": [
+            "error",
+            "warn",
+            "info",
+            "debug"
+          ],
           "description": "Lowest level to include (default info)."
         },
         "limit": {
@@ -80,7 +95,10 @@
         },
         "role": {
           "type": "string",
-          "enum": ["server", "supervisor"],
+          "enum": [
+            "server",
+            "supervisor"
+          ],
           "description": "Whose samples (default server)."
         }
       },
@@ -107,7 +125,10 @@
         },
         "sortBy": {
           "type": "string",
-          "enum": ["private", "workingSet"],
+          "enum": [
+            "private",
+            "workingSet"
+          ],
           "description": "private: committed private bytes (Windows; elsewhere resident memory). workingSet: resident memory. Default private."
         }
       },
@@ -141,6 +162,47 @@
     "annotations": {
       "readOnlyHint": true,
       "openWorldHint": true
+    }
+  },
+  {
+    "name": "codex_quota_status",
+    "title": "Where the Codex week stands",
+    "description": "Each Codex account's week against its reserve and daily guard, from PPM's last stored reading: percent of the week used, when it resets, how far ordinary work (code, tests, review, ops) may spend (the reserve keeps the last share, 30% by default, for images, video and scripts), whether the reserve is waived this week, and whether the Daily guard is applied or on but inert for that account. Also lists the chats that declared a kind of work in the last 7 days (kind, who declared it, why). A kind is the creator's own word and PPM cannot check it. Change the reserve with settings_set on accounts.codex.<id>.reserve_percent. Asks nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "codex_usage_curve",
+    "title": "A Codex account's weekly curve",
+    "description": "An account's stored weekly (and 5-hour, when it has one) utilization readings, oldest first, thinned to at most 60 points. Without `account` it reads the first Codex account; `account` is an id or the start of one. `hours` is how far back (1 to 168, default 168). Use it with the chats' start times to see which work spent the week. Stored readings only: an unchanged stretch is one reading. Asks nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string",
+          "description": "The account's id, or its first characters."
+        },
+        "hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168,
+          "description": "How far back, in hours (default 168)."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
     }
   }
 ]

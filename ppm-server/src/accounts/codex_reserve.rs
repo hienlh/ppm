@@ -94,6 +94,12 @@ fn stored_latch(db: &Connection, id: &str, ends_ms: i64) -> Option<bool> {
     ((at - ends_ms).abs() <= SAME_WEEK_MS).then(|| v["waived"].as_bool()).flatten()
 }
 
+/// The stored latch for the account's current week, without deciding anything: what a status read may show.
+pub(crate) fn stored_waiver(db: &Connection, id: &str, quota: &Value, now_ms: i64) -> Option<bool> {
+    let (_, ends) = weekly(quota, now_ms)?;
+    stored_latch(db, id, ends)
+}
+
 /// Reads the latch, deciding and keeping it from this reading when the waiver window has opened and none is stored
 /// for this week. Before the window opens the reserve is not waived. Called with every reading of the account and
 /// before every verdict, so the value is fixed by the first reading inside the window.

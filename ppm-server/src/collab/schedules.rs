@@ -653,11 +653,12 @@ async fn create(s: Server, token_session: String, args: Map<String, Value>) -> R
         };
         let created = store::get(db, id)?.unwrap();
         let title = stored_chat_title(db, &chat.session_id);
-        Ok(Ok((created, chat, title)))
+        let class = crate::accounts::chat_work_kind::class_of_session(db, &chat.session_id);
+        Ok(Ok((created, chat, title, class)))
     })
     .await?;
 
-    let (created, chat, title) = match res {
+    let (created, chat, title, class) = match res {
         Ok(v) => v,
         Err(msg) => return Ok(fail(&msg)),
     };
@@ -674,6 +675,9 @@ async fn create(s: Server, token_session: String, args: Map<String, Value>) -> R
         "note".into(),
         json!("PPM stores this schedule: it survives restarts of PPM and of this chat. At each fire the prompt arrives in this chat as a message, once the chat is idle. Delete it with session_schedule_delete and this id."),
     );
+    if let Some(notice) = codex_wake_notice(&chat.provider, class, created["cron_expr"].as_str().unwrap_or("")) {
+        out.insert("codexNotice".into(), json!(notice));
+    }
     Ok(json_result(&Value::Object(out), false))
 }
 
@@ -1393,5 +1397,71 @@ mod tests {
         assert_eq!(count(s.clone()).await, before + 1);
         let told = commands.try_recv().expect("the chat is told the card went stale");
         assert!(told["content"].as_str().unwrap().contains("no longer matches what the card showed"), "{told}");
+    }
+}
+
+/// How often a plain minute-step cron fires, in minutes (`0` for a seconds step); `None` for anything that is not a
+/// short repeat: a fixed time, a step of hours, a day or month pattern.
+pub(crate) fn short_period_minutes(cron: &str) -> Option<u64> {
+    let f: Vec<&str> = cron.split_whitespace().collect();
+    let (sec, rest) = match f.len() {
+        6 => (Some(f[0]), &f[1..]),
+        5 => (None, &f[..]),
+        _ => return None,
+    };
+    if rest[1] != "*" || rest[2..].iter().any(|x| *x != "*") {
+        return None;
+    }
+    if let Some(sec) = sec {
+        if (sec == "*" || cron_step(sec, 60).is_some()) && rest[0] == "*" {
+            return Some(0);
+        }
+    }
+    if rest[0] == "*" {
+        return Some(1);
+    }
+    cron_step(rest[0], 60)
+}
+
+/// What a schedule that wakes a chat often costs when the chat runs on Codex for ordinary work: every wake is a whole
+/// turn that rereads the chat's context from the Codex week. A chat a person opened is left alone.
+pub(crate) fn codex_wake_notice(provider: &str, class: crate::accounts::codex_reserve::WorkClass, cron: &str) -> Option<String> {
+    use crate::accounts::codex_reserve::WorkClass;
+    if provider != "codex" || class != WorkClass::Ordinary {
+        return None;
+    }
+    let minutes = short_period_minutes(cron).filter(|m| *m < 30)?;
+    let every = if minutes == 0 { "every few seconds".to_owned() } else if minutes == 1 { "every minute".to_owned() } else { format!("every {minutes} minutes") };
+    Some(format!("This chat runs on Codex and this schedule wakes it {every}. Each wake is a whole turn that rereads the chat's context from the Codex week, and the week is shared with work only Codex can do. Poll from a Claude chat (a Haiku one is cheapest) and wake this chat only when there is something to do."))
+}
+
+#[cfg(test)]
+mod wake_notice_tests {
+    use super::*;
+    use crate::accounts::codex_reserve::WorkClass;
+
+    #[test]
+    fn a_plain_minute_step_is_a_short_period_and_nothing_else_is() {
+        assert_eq!(short_period_minutes("*/5 * * * *"), Some(5));
+        assert_eq!(short_period_minutes("* * * * *"), Some(1));
+        assert_eq!(short_period_minutes("*/30 * * * *"), Some(30));
+        assert_eq!(short_period_minutes("0 */5 * * * *"), Some(5), "six fields: the first is seconds");
+        assert_eq!(short_period_minutes("*/10 * * * * *"), Some(0), "every ten seconds");
+        assert_eq!(short_period_minutes("0 0 * * * *"), None, "hourly");
+        assert_eq!(short_period_minutes("0 9 * * 1"), None);
+        assert_eq!(short_period_minutes("*/5 9 * * *"), None, "only during an hour: not a steady cycle");
+        assert_eq!(short_period_minutes("not a cron"), None);
+    }
+
+    #[test]
+    fn only_a_busy_schedule_on_an_ordinary_codex_chat_is_noticed() {
+        let ordinary = WorkClass::Ordinary;
+        assert!(codex_wake_notice("codex", ordinary, "*/5 * * * *").unwrap().contains("every 5 minutes"));
+        assert!(codex_wake_notice("codex", ordinary, "* * * * *").unwrap().contains("every minute"));
+        assert!(codex_wake_notice("codex", ordinary, "*/30 * * * *").is_none(), "every half hour is not busy");
+        assert!(codex_wake_notice("codex", ordinary, "0 9 * * *").is_none());
+        assert!(codex_wake_notice("claude", ordinary, "*/5 * * * *").is_none());
+        assert!(codex_wake_notice("codex", WorkClass::Reserved, "*/5 * * * *").is_none());
+        assert!(codex_wake_notice("codex", WorkClass::UserOwned, "*/5 * * * *").is_none());
     }
 }

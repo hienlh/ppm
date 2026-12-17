@@ -97,6 +97,8 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-assistant__ppm_memory_report",
         "mcp__ppm-assistant__system_resources",
         "mcp__ppm-assistant__jira_config_get",
+        "mcp__ppm-assistant__codex_quota_status",
+        "mcp__ppm-assistant__codex_usage_curve",
         // PROJECT_TOOLS
         "mcp__ppm-assistant__project_update",
         "mcp__ppm-assistant__project_remove",

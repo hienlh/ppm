@@ -1,7 +1,7 @@
 //! System, logs, memory diagnostics, host resources, and Jira config read tools on
 //! `/api/assistant-mcp` (`assistant-system-*.ts` + `assistant-jira-config-tool.ts`, pin `b22b8718`).
 //!
-//! All 5 tools are read-only and never ask the user; every answer is held under 32 KiB
+//! All 7 tools are read-only and never ask the user; every answer is held under 32 KiB
 //! (`SYSTEM_TOOL_MAX_BYTES`). Process lists read `/proc/<pid>/stat` only — never `cmdline` or
 //! `environ`. Jira tests never expose stored tokens or Jira's raw response body.
 use super::family::{clip, int_arg, js_number, pretty1, slice16, utf16_len};
@@ -28,6 +28,8 @@ pub(crate) const TOOLS: &[&str] = &[
     "ppm_memory_report",
     "system_resources",
     "jira_config_get",
+    "codex_quota_status",
+    "codex_usage_curve",
 ];
 
 pub(crate) const SYSTEM_TOOL_MAX_BYTES: usize = 32 * 1024;
@@ -219,6 +221,8 @@ pub(crate) async fn call(s: &Server, session: &str, name: &str, args: &Value) ->
         "ppm_memory_report" => ppm_memory_report(s, &args).await,
         "system_resources" => system_resources(&args).await,
         "jira_config_get" => jira_config_get(s, session, &args).await,
+        "codex_quota_status" => super::codex_quota_tools::status(s).await,
+        "codex_usage_curve" => super::codex_quota_tools::curve(s, &args).await,
         _ => Err(format!("Unknown system tool: {name}")),
     }
 }
