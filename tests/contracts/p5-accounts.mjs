@@ -51,8 +51,9 @@ async function lifecycle(call) {
   const names=new Map();
   function normal(value) {
     if(Array.isArray(value)) return value.map(normal);
-    // The Claude and Antigravity Daily guard (ppm/232) is ppm-rs only; `docs/deviations.md` records it.
-    if(value && typeof value==="object") return Object.fromEntries(Object.entries(value).filter(([key]) => !["dailyGuardEnabled","dailyGuard"].includes(key)).map(([key,v]) => [key,key==="createdAt" && Number.isInteger(v) ? "timestamp" : normal(v)]));
+    // ppm-rs only, each recorded in `docs/deviations.md`: the Claude and Antigravity Daily guard (ppm/232), and the fields
+    // 0.28.0-beta.2 added to an account (usage caps ppm/273, duplicate login and usage cooldown ppm/327).
+    if(value && typeof value==="object") return Object.fromEntries(Object.entries(value).filter(([key]) => !["dailyGuardEnabled","dailyGuard","capState","sameAccountAs","usageCooldownSeconds"].includes(key)).map(([key,v]) => [key,key==="createdAt" && Number.isInteger(v) ? "timestamp" : normal(v)]));
     return names.get(value) ?? value;
   }
   for(const name of ["alice","bob"]){
