@@ -15,6 +15,7 @@ import { api } from "@/lib/api-client";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import type { ConsoleHostOpenPath, ConsoleHostOverview } from "../../../shared/console-host";
 import { RestartMachineDialog } from "../console-host/console-host-machine-dialogs";
+import { RemoteDesktopAdminUnlockRow } from "./remote-desktop-admin-unlock-row";
 
 const PATH_LABEL: Record<ConsoleHostOpenPath, string> = {
   direct: "Tailscale (in PPM)",
@@ -91,9 +92,9 @@ export function ConsoleHostSettingsSection() {
         <h3 className="text-sm font-medium">Sign-in and lock screen service</h3>
         <p className="text-xs text-muted-foreground leading-relaxed">
           A Windows service that lets Remote Desktop show and use the sign-in screen, the lock screen and
-          administrator prompts. Remote Desktop picks the way in by itself: Tailscale when this device has it,
-          otherwise through PPM. Through PPM it works with your own account's rights: the sign-in and lock
-          screens, administrator prompts and Ctrl+Alt+Del need Tailscale or the service's own address.
+          administrator prompts. Remote Desktop itself opens at once with your own account's rights, from anywhere
+          PPM is reachable. The admin screens (sign-in, lock, administrator prompts, Ctrl+Alt+Del) open through this
+          service, from a device on your Tailscale.
         </p>
       </div>
 
@@ -190,6 +191,10 @@ export function ConsoleHostSettingsSection() {
         <dt className="text-muted-foreground">Old path needed</dt>
         <dd data-testid="console-host-fallbacks">{status.paths.fallbacks} time{status.paths.fallbacks === 1 ? "" : "s"}</dd>
       </dl>
+
+      {status.service === "on" && status.adminUnlock && (
+        <RemoteDesktopAdminUnlockRow state={status.adminUnlock} onChanged={() => void load()} />
+      )}
 
       {status.supported && (
         <div className="rounded-md bg-muted px-4 py-3 text-xs leading-relaxed">

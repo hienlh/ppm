@@ -87,11 +87,13 @@ export interface ConsoleHostSessionControlsProps {
   onControlBlocked?: () => void;
   /** "Add a device" (a relay code with its QR code); absent when this session may not give one. */
   onAddDevice?: () => void;
+  /** Set when this session was opened with no passkey: "Signed in as this Tailscale device (<name>)". */
+  signedInNote?: string;
 }
 
 /** The row of controls, laid out by its parent (the viewer's strip above the picture). */
 export function ConsoleHostSessionControls({
-  path, surface, controlEnabled, onSetControl, onSas, compact, onApproveAction, controlHint, onControlBlocked, onLock, onAddDevice,
+  path, surface, controlEnabled, onSetControl, onSas, compact, onApproveAction, controlHint, onControlBlocked, onLock, onAddDevice, signedInNote,
 }: ConsoleHostSessionControlsProps) {
   const [fullscreen, setFullscreen] = useState(false);
   useEffect(() => {
@@ -109,6 +111,15 @@ export function ConsoleHostSessionControls({
       >
         {SURFACE_LABEL[surface]} · {path === "direct" ? "Tailscale" : path === "tunnel" ? "Own address" : "Through PPM"}
       </span>
+      {signedInNote && (
+        <span
+          className={cn("inline-flex h-7 items-center truncate rounded-full bg-white/10 px-2.5 text-[11.5px] text-white max-md:h-[26px] max-md:px-[5px]", compact ? "max-w-[11.5rem]" : "max-w-[22rem]")}
+          title={signedInNote}
+          data-testid="console-host-signed-in-device"
+        >
+          {signedInNote}
+        </span>
+      )}
       <Button
         variant={controlEnabled ? "default" : "secondary"}
         className={cn(TEXT_BUTTON, controlHint && "opacity-50")}

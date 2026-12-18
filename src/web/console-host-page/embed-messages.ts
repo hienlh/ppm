@@ -3,15 +3,16 @@
  *
  * - frame → parent: `ready` once the viewer has loaded, so PPM knows the direct path works;
  *   `ppm-file-drop` / `ppm-file-pull` when the user sends a file to PPM or asks for one.
- * - parent → frame: `fit` (the box size) and nothing else. The frame takes no other instruction
- *   from the page around it: everything that acts on the machine is pressed inside the frame.
+ * - parent → frame: `fit` (the box size) and, from the admin door only, `intent` (the person just asked for
+ *   admin screens: sign in with no passkey when offered, Control on). Nothing else: everything that acts on
+ *   the machine is pressed inside the frame.
  *
  * The values and shapes are PPM's own (`src/shared/console-host.ts`), so the two sides cannot
  * drift apart.
  */
 import {
   CONSOLE_HOST_FILE_DROP_MESSAGE, CONSOLE_HOST_FILE_PULL_MESSAGE, CONSOLE_HOST_FRAME_MESSAGE,
-  type ConsoleHostFrameFit,
+  type ConsoleHostFrameFit, type ConsoleHostFrameIntent,
 } from "../../shared/console-host";
 
 export const CONSOLE_HOST_MESSAGE_TYPE = CONSOLE_HOST_FRAME_MESSAGE;
@@ -27,6 +28,14 @@ export function parseParentMessage(ev: { source: unknown; data: unknown }, paren
   if (d.type !== CONSOLE_HOST_MESSAGE_TYPE || d.event !== "fit") return null;
   if (typeof d.width !== "number" || typeof d.height !== "number" || !Number.isFinite(d.width) || !Number.isFinite(d.height)) return null;
   return { type: CONSOLE_HOST_MESSAGE_TYPE, event: "fit", width: d.width, height: d.height };
+}
+
+/** An `intent` from the frame's own parent: the person asked for admin screens. Nothing else rides on it. */
+export function parseParentIntent(ev: { source: unknown; data: unknown }, parent: unknown): ConsoleHostFrameIntent | null {
+  if (ev.source !== parent || typeof ev.data !== "object" || ev.data === null) return null;
+  const d = ev.data as Record<string, unknown>;
+  if (d.type !== CONSOLE_HOST_MESSAGE_TYPE || d.event !== "intent" || d.admin !== true) return null;
+  return { type: CONSOLE_HOST_MESSAGE_TYPE, event: "intent", admin: true };
 }
 
 /** The origin the frame is embedded in, which is where its messages go — never `*`. */

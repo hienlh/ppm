@@ -6,7 +6,8 @@
  */
 import { useRef, useState } from "react";
 import { toast } from "sonner";
-import { BookOpen, CalendarClock, ClipboardList, History, ListTodo, Loader2, Palette, Search, Send, ShieldCheck, Sparkles, Users, Wrench } from "@/lib/icons";
+import { BookOpen, CalendarClock, ClipboardList, History, ListTodo, Loader2, Palette, Search, Send, ShieldCheck, Sparkles, Undo2, Users, Wrench } from "@/lib/icons";
+import { api } from "@/lib/api-client";
 import { openJournal } from "@/lib/journal/open-journal";
 import { cn } from "@/lib/utils";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
@@ -57,11 +58,12 @@ export function PpmToolLinks({ summary, projectName }: { summary: PpmToolSummary
   const chat = useAgentSessionContext();
   const project = chat?.projectName || projectName || "";
   const journalProject = summary.journal ? summary.journal.project ?? (isAssistantProject(project) ? "" : project) : "";
-  if (!summary.task && !summary.session && !journalProject) return null;
+  if (!summary.task && !summary.session && !journalProject && !summary.undo) return null;
   return (
     <span className="flex shrink-0 items-center gap-1 pr-1">
       {summary.task && <TaskCodeButton code={summary.task} project={project} />}
       {summary.journal && journalProject && <OpenJournalButton project={journalProject} day={summary.journal.day} />}
+      {summary.undo && <UndoAdminUnlockButton mode={summary.undo.mode} />}
       {summary.session && <OpenChatButton session={summary.session} project={project} chatProviderId={chat?.providerId} />}
     </span>
   );
@@ -71,6 +73,27 @@ const LINK_BUTTON = cn(
   "inline-flex min-h-0! min-w-0 max-w-[10rem] items-center gap-1 rounded-md px-2 text-primary font-medium transition-colors can-hover:hover:bg-accent-wash",
   TEXT_CONTROL_HEIGHT,
 );
+
+/** Puts Remote Desktop's admin-unlock mode back, after the Assistant changed it. The person's own press. */
+function UndoAdminUnlockButton({ mode }: { mode: "passkey" | "tailscale-device" }) {
+  const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+  if (state === "done") return <span className="shrink-0 px-2 text-text-subtle" data-testid="admin-unlock-undone">Undone</span>;
+  const undo = async () => {
+    setState("busy");
+    try {
+      await api.put("/api/console-host/admin-unlock", { mode });
+      setState("done");
+    } catch (e) {
+      setState("idle");
+      toast.error("Not undone", { description: e instanceof Error ? e.message : String(e) });
+    }
+  };
+  return (
+    <button type="button" disabled={state === "busy"} onClick={() => void undo()} data-testid="admin-unlock-undo" className={LINK_BUTTON}>
+      {state === "busy" ? <Loader2 className="size-3 animate-spin" /> : <Undo2 className="size-3" />} Undo
+    </button>
+  );
+}
 
 /** A task's code as a button: the task's quick view, as a task chip opens it. */
 function TaskCodeButton({ code, project }: { code: string; project: string }) {

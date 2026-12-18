@@ -53,6 +53,7 @@ export function useConsoleHostPath(
         pageSecure: window.isSecureContext,
         stableHost: isStablePasskeyHost(window.location.hostname),
         relayEnabled: status.relayEnabled,
+        relayCapped: status.relayRights === "user",
       });
       setState({ phase: "decided", status, frameUrl: directReady ? frameUrl : null, choice });
     };

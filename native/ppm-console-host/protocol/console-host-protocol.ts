@@ -70,6 +70,9 @@ export interface HelloMsg { t: "hello"; v: 1; path: Path; clientEph: B64u; recla
 
 export type ViewerPreSessionMsg =
   | { t: "auth"; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u }
+  /** Direct only, and only when `challenge.tailscaleDevice` is true: sign in as the owner's own Tailscale device,
+   *  no passkey (PROTOCOL.md section 2.5). Anywhere else: `bye{protocol}`, counted as a failed sign-in. */
+  | { t: "auth-tailscale" }
   | { t: "enroll-begin"; codeProof: B64u; rpId?: string; origin?: string }
   | { t: "enroll-finish"; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; alg: -7 | -8; publicKey: B64u; name?: string }
   | { t: "resume"; ticketId: B64u; proof: B64u };
@@ -123,7 +126,7 @@ export type ByeReason =
 export type ReclaimOffer = "disconnected" | "remote" | "none";
 
 export type SurfaceKind = "desktop" | "login" | "lock" | "uac" | "cad" | "elevated" | "secure" | "unknown";
-/** `needs-direct`: a capped session (the tunnel door with the signed-in user's rights) on a sensitive surface or an admin window (act on it over the direct path or the relay). `needs-confirm`: only when `caps.confirm` is true. */
+/** `needs-direct`: a capped session (the relay, or the tunnel door with the signed-in user's rights) on a sensitive surface or an admin window (act on it over the direct path). `needs-confirm`: only when `caps.confirm` is true. */
 export type BlockedReason = "needs-confirm" | "needs-direct" | "view-only" | "rate-limited" | "not-desktop" | "unsupported";
 
 export interface ConsoleDisplay {
@@ -147,11 +150,21 @@ export interface ConsoleCaps {
   /** The pictures can carry the host's mouse pointer, switched by `cursor{on}`. `false` means a `cursor` message is answered `blocked{unsupported}`. */
   cursor: boolean;
   enrollCode: boolean;
-  /** Whether this service offers per-action passkey confirmations. `false` on every current service: the relay has full rights, and a capped tunnel session never acts on sensitive surfaces (`blocked{needs-direct}`). */
+  /** Whether this service offers per-action passkey confirmations. `false` on every current service: a capped session (the relay, the tunnel door by default) never acts on sensitive surfaces (`blocked{needs-direct}`). */
   confirm: boolean;
   /** `lock` is offered. A capped session (`session.capped`) is answered `blocked{needs-direct}` all the same. */
   lock: boolean;
 }
+
+/** How a session was opened: a passkey (every door), or the owner's own Tailscale device with no passkey (direct only, PROTOCOL.md section 2.5). */
+export type SessionAuth = "passkey" | "tailscale-device";
+
+/** The admin-unlock mode: `passkey` (default) or `tailscale-device` (PROTOCOL.md section 2.5). */
+export type AdminUnlockMode = "passkey" | "tailscale-device";
+
+/** `ceiling`: what an administrator allowed (`config.json`, elevated installer only). `preference`: what the user chose
+ *  (control pipe). `effective`: `tailscale-device` only when both say so. */
+export interface AdminUnlockState { ceiling: AdminUnlockMode; preference: AdminUnlockMode; effective: AdminUnlockMode }
 
 export interface QualityState { tier?: QualityTier; percent?: number; fps: number }
 
@@ -167,6 +180,9 @@ export interface ChallengeMsg {
   origin: string | null;
   active: boolean;
   coreVersion: string;
+  /** Direct only, present only when true: this connection may answer with `auth-tailscale` (the owner's own untagged
+   *  Tailscale device, and both the administrator's ceiling and the preference are `tailscale-device`). */
+  tailscaleDevice?: true;
 }
 
 export interface ByeMsg { t: "bye"; reason: ByeReason; reclaim?: ReclaimOffer }
@@ -175,9 +191,13 @@ export interface SessionMsg {
   t: "session";
   sessionId: B64u;
   path: Path;
-  /** The first 8 characters of the id of the passkey that opened this session, as the service's log and its admin passkey list show it. Not a secret; for telling the user which passkey this device uses. */
-  passkeyId: string;
-  /** True when this session acts with the signed-in user's rights only: the tunnel door unless an administrator gave it full rights. False on the direct path and the relay, which reach every surface (PROTOCOL.md section 3). */
+  /** The first 8 characters of the id of the passkey that opened this session, as the service's log and its admin passkey list show it. Not a secret; for telling the user which passkey this device uses. `null` for a session opened by `auth-tailscale`. */
+  passkeyId: string | null;
+  /** How the session was opened. Absent from services older than ppm/382, meaning `passkey`. */
+  auth?: SessionAuth;
+  /** The Tailscale device name of a `tailscale-device` session; `null` otherwise. Absent from older services. */
+  device?: string | null;
+  /** True when this session acts with the signed-in user's rights only: the relay (since ppm/382), and the tunnel door unless an administrator gave it full rights. False on the direct path, which reaches every surface (PROTOCOL.md section 3). Older services sent false on the relay. */
   capped: boolean;
   control: boolean;
   displays: ConsoleDisplay[];
@@ -243,7 +263,12 @@ export interface AudioHeader { codec: typeof AUDIO_CODEC_OPUS; channels: number;
 export const CONTROL_PIPE = "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\ppm-console-host-control";
 export const RELAY_PIPE = "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\ppm-console-host-relay";
 
-export type ControlRequest = { cmd: "hello" } | { cmd: "status" } | { cmd: "off" };
+export type ControlRequest =
+  | { cmd: "hello" }
+  | { cmd: "status" }
+  | { cmd: "off" }
+  /** Set the preference; the service clamps it to the administrator's ceiling and never changes the ceiling. */
+  | { cmd: "admin-unlock"; mode: AdminUnlockMode };
 
 export type ControlResponse =
   | { ok: false; error: string }
@@ -254,10 +279,17 @@ export type ControlResponse =
       expiresAt: number | null;
       runEndsAt: number | null;
       direct: { listening: boolean; url: string | null };
-      relay: { enabled: boolean; pipe: string };
-      session: { path: Path; since: number } | null;
+      /** `rights: "user"` from services with ppm/382 (the relay is capped); absent from older ones, whose relay had full rights. */
+      relay: { enabled: boolean; pipe: string; rights?: "user" };
+      /** `auth` is absent from services older than ppm/382. */
+      session: { path: Path; since: number; auth?: SessionAuth } | null;
       /** The tunnel door when an administrator set one up: `user` rights unless given `full`. */
       tunnel: { hostname: string; rights: "user" | "full" } | null;
       lockout: { direct: boolean; relay: boolean; tunnel: boolean };
+      passkeys?: { direct: number; relay: number; tunnel: number };
+      /** Absent from services older than ppm/382: treat as passkey only. */
+      adminUnlock?: AdminUnlockState;
     }
+  /** Answer to `admin-unlock`. `endedSession`: a session opened without a passkey ended because `effective` became `passkey`. */
+  | { ok: true; adminUnlock: AdminUnlockState; endedSession: boolean }
   | { ok: true };

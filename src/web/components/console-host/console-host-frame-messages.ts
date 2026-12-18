@@ -6,6 +6,7 @@ import {
   CONSOLE_HOST_EMBED_PATH,
   CONSOLE_HOST_FRAME_MESSAGE,
   type ConsoleHostFrameFit,
+  type ConsoleHostFrameIntent,
 } from "../../../shared/console-host";
 
 /**
@@ -24,6 +25,10 @@ export function isFrameReady(
 
 export function fitMessage(width: number, height: number): ConsoleHostFrameFit {
   return { type: CONSOLE_HOST_FRAME_MESSAGE, event: "fit", width: Math.max(0, Math.round(width)), height: Math.max(0, Math.round(height)) };
+}
+
+export function intentMessage(): ConsoleHostFrameIntent {
+  return { type: CONSOLE_HOST_FRAME_MESSAGE, event: "intent", admin: true };
 }
 
 export function embedUrl(origin: string): string {

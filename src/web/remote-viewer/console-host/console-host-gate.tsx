@@ -84,6 +84,10 @@ export interface ConsoleHostGateProps {
   detail: string | null;
   path: Path;
   onScan: () => Promise<void>;
+  /** The service lets this device in with no passkey (the Tailscale address, the owner's own device, both switches on). */
+  deviceOffered?: boolean;
+  /** Sign in as this Tailscale device: no scan. */
+  onSignInAsDevice?: () => Promise<void>;
   onEnroll: (code: string, deviceName?: string) => Promise<void>;
   onReconnect: () => void;
   /** Offer the scan before enrolment when there is no pin: the viewer is inside another page. */
@@ -112,7 +116,7 @@ export function offersTailscaleLink(path: Path, state: TransportState, detail: s
   return state === "needs-enroll" || state === "key-changed";
 }
 
-export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onReconnect, preferScan, tailscaleOrigin, reclaimOffer = null, reclaiming = false, onReclaim }: ConsoleHostGateProps) {
+export function ConsoleHostGate({ state, detail, path, onScan, deviceOffered = false, onSignInAsDevice, onEnroll, onReconnect, preferScan, tailscaleOrigin, reclaimOffer = null, reclaiming = false, onReclaim }: ConsoleHostGateProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmingReclaim, setConfirmingReclaim] = useState(false);
@@ -137,6 +141,17 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
           <p className="text-muted-foreground" data-testid="console-host-reclaim-pending">
             Your session comes back to the machine's screen once you sign in here.
           </p>
+        )}
+        {deviceOffered && onSignInAsDevice && (state === "ready-to-scan" || state === "needs-enroll") && (
+          <div className="flex flex-col gap-2" data-testid="console-host-device-signin">
+            <Status icon={<Monitor className="size-5" />} title="Open admin screens from this Tailscale device" />
+            <p className="text-muted-foreground">
+              This machine lets your own Tailscale devices in without a passkey. Only a device signed in to your Tailscale account can use it.
+            </p>
+            <Button className={cn(TEXT_BUTTON, "self-start")} disabled={busy} onClick={() => void run(onSignInAsDevice)} data-testid="console-host-signin-device">
+              <Monitor className="size-3.5" /> Open admin screens
+            </Button>
+          </div>
         )}
         {state === "ready-to-scan" && (
           <>

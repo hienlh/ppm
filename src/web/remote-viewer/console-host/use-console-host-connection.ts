@@ -86,6 +86,10 @@ export interface ConsoleHostState {
   setControlEnabled: (on: boolean) => void;
   lastBlocked: ConsoleBlocked | null;
   scan: () => Promise<void>;
+  /** The service lets this device in with no passkey (Tailscale address, own device, both switches on). */
+  deviceSignInOffered: boolean;
+  /** Sign in as this Tailscale device: no scan. */
+  signInAsDevice: () => Promise<void>;
   enroll: (code: string, deviceName?: string) => Promise<void>;
   sas: () => void;
   reconnect: () => void;
@@ -127,6 +131,7 @@ export function useConsoleHostConnection(
 ): { connection: RemoteViewerConnection; console: ConsoleHostState } {
   const [transportState, setTransportState] = useState<TransportState>("closed");
   const [detail, setDetail] = useState<string | null>(null);
+  const [deviceSignInOffered, setDeviceSignInOffered] = useState(false);
   const [reclaimInfo, setReclaimInfo] = useState<{ offer: ReclaimOffer | null; active: boolean }>({ offer: null, active: false });
   const [session, setSession] = useState<SessionMsg | null>(null);
   const [surface, setSurface] = useState<SurfaceKind>("unknown");
@@ -325,6 +330,7 @@ export function useConsoleHostConnection(
           setTransportState(s);
           setDetail(d ?? null);
           setReclaimInfo({ offer: t.reclaimOffer, active: t.isReclaiming });
+          setDeviceSignInOffered(t.deviceSignInOffered);
         },
         onSession: (s) => {
           dropHeldEnrolCode();
@@ -492,6 +498,8 @@ export function useConsoleHostConnection(
     setControlEnabled: (on: boolean) => send({ t: "control", enabled: on }),
     lastBlocked,
     scan: () => transportRef.current?.scan() ?? Promise.reject(new Error("not connected")),
+    deviceSignInOffered,
+    signInAsDevice: () => transportRef.current?.signInAsDevice() ?? Promise.reject(new Error("not connected")),
     reclaimOffer: reclaimInfo.offer,
     reclaiming: reclaimInfo.active,
     reclaim: () => transportRef.current?.reclaim() ?? Promise.reject(new Error("not connected")),

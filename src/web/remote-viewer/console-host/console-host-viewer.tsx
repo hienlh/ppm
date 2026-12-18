@@ -65,6 +65,11 @@ export interface ConsoleHostViewerProps {
   onSurface?: (kind: SurfaceKind) => void;
 }
 
+/** What the strip says about a session opened with no passkey. The name is the service's own record of the device. */
+export function deviceNote(name: string | null | undefined): string {
+  return name ? `Signed in as this Tailscale device (${name})` : "Signed in as this Tailscale device";
+}
+
 export function ConsoleHostViewer({
   url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes, belowBar = false, addDeviceOrigin,
   startWithControl = false, onSurface,
@@ -88,6 +93,17 @@ export function ConsoleHostViewer({
     controlAsked.current = true;
     setControlRef.current(true);
   }, [ch.transportState, startWithControl]);
+  // The person just asked for admin screens (`startWithControl`) and the service lets this device in with no
+  // passkey: sign in at once, once, so Unlock stays one tap. A failure shows on the gate, which keeps its button.
+  const deviceTried = useRef(false);
+  const signInRef = useRef(ch.signInAsDevice);
+  signInRef.current = ch.signInAsDevice;
+  useEffect(() => {
+    if (ch.transportState === "session") { deviceTried.current = false; return; }
+    if (!startWithControl || !ch.deviceSignInOffered || deviceTried.current) return;
+    deviceTried.current = true;
+    void signInRef.current().catch(() => { /* the gate shows the reason and its button */ });
+  }, [ch.transportState, ch.deviceSignInOffered, startWithControl]);
   const onSurfaceRef = useRef(onSurface);
   onSurfaceRef.current = onSurface;
   useEffect(() => {
@@ -143,7 +159,8 @@ export function ConsoleHostViewer({
     cursorToggle: (caps as { cursor?: boolean } | undefined)?.cursor === true,
     clipboardFix: null,
     statsExtra: consoleStatsExtra(ch.stats, ch.rttMs),
-    menuNote: ch.passkeyId ? `This device's passkey: ${ch.passkeyId}` : null,
+    menuNote: ch.session?.auth === "tailscale-device" ? deviceNote(ch.session.device)
+      : ch.passkeyId ? `This device's passkey: ${ch.passkeyId}` : null,
     // Also in the menu, under the same name as the strip's button.
     menuActions: addDevice
       ? [{ id: "relay-code", label: ADD_DEVICE_LABEL, icon: <MonitorSmartphone className="size-3.5" />, onSelect: addDevice }]
@@ -158,6 +175,8 @@ export function ConsoleHostViewer({
           detail={ch.detail}
           path={path}
           onScan={ch.scan}
+          deviceOffered={ch.deviceSignInOffered}
+          onSignInAsDevice={ch.signInAsDevice}
           onEnroll={ch.enroll}
           onReconnect={ch.reconnect}
           reclaimOffer={ch.reclaimOffer}
@@ -193,6 +212,7 @@ export function ConsoleHostViewer({
       controlHint={cappedControlHint(capped, ch.surface)}
       onControlBlocked={() => setEscape({ kind: escapeReasonFor(ch.surface), at: Date.now() })}
       onAddDevice={addDevice}
+      signedInNote={ch.session?.auth === "tailscale-device" ? deviceNote(ch.session.device) : undefined}
     />
   );
   const fileButtons = files ? <ConsoleHostFileButtons {...files} compact={mobile} /> : null;

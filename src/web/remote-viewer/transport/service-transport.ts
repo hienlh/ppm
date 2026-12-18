@@ -305,6 +305,39 @@ export class ServiceTransport {
   }
 
   /**
+   * Whether the service offers this connection the sign-in with no passkey (`challenge.tailscaleDevice`,
+   * PROTOCOL.md section 2.5): the Tailscale address only, from one of the owner's own devices, with both the
+   * administrator's ceiling and the owner's preference on. It is the service's to say, never this page's.
+   */
+  get deviceSignInOffered(): boolean {
+    return this.opts.path === "direct" && this.challenge?.tailscaleDevice === true
+      && (this.state === "ready-to-scan" || this.state === "needs-enroll");
+  }
+
+  /**
+   * Signs in as this Tailscale device: no WebAuthn call and no scan. The service's key was proved over this
+   * connection's transcript (`onChallenge`) and, when this page holds a pin, matches it; with no pin, the TLS
+   * certificate of the service's own address is what vouches for it, which is all this sign-in relies on.
+   */
+  async signInAsDevice(): Promise<void> {
+    if (this.opts.path !== "direct") throw new Error("Only the Tailscale address can sign in as a device.");
+    if (this.state !== "ready-to-scan" && this.state !== "needs-enroll") throw new Error("not ready to sign in");
+    if (!this.th || !this.challenge || this.now() - this.challengeAt > CHALLENGE_FRESH_MS) {
+      await this.freshChallenge();
+      if ((this.state !== "ready-to-scan" && this.state !== "needs-enroll") || !this.th || !this.challenge) {
+        throw new Error("The machine is not ready. Try again.");
+      }
+    }
+    if (this.challenge.tailscaleDevice !== true) {
+      const why = "This machine does not let this device in without a passkey. Scan your fingerprint instead.";
+      this.setState(this.state, why);
+      throw new Error(why);
+    }
+    this.setState("authenticating");
+    await this.sendPre({ t: "auth-tailscale" });
+  }
+
+  /**
    * Brings this user's Windows session back to the machine's screen (relay only), after the person
    * confirmed it. Call from a real tap: it opens a fresh connection whose hello announces the
    * reclaim and, when this page holds a pin, scans within the same tap. Without one, the gate shows

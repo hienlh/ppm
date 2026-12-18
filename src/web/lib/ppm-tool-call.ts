@@ -19,6 +19,7 @@ import { journalToolSummary } from "./ppm-tool-summaries-journal";
 import { managerSpecToolSummary } from "./ppm-tool-summaries-manager-specs";
 import { tabsToolSummary } from "./ppm-tool-summaries-tabs";
 import { logsToolSummary } from "./ppm-tool-summaries-logs";
+import { remoteDesktopToolSummary } from "./ppm-tool-summaries-remote-desktop";
 import { tabToolResultText } from "./tab-tool-call";
 import { isObj, jsonAnswer, oneLine, str, type Args, type PpmToolContext, type PpmToolSummary } from "./ppm-tool-summary-types";
 
@@ -91,7 +92,7 @@ export const PPM_TOOLS_NAMED_ONLY: Readonly<Record<string, string>> = {
 /** Whether a PPM tool has a line of its own read from its input and output. */
 export function ppmToolHasOwnLine(tool: string): boolean {
   const ctx: PpmToolContext = { tool, args: {}, text: "", isError: false, ok: false };
-  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx)) !== null;
+  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? remoteDesktopToolSummary(ctx)) !== null;
 }
 
 /** Where the call stands. */
@@ -114,7 +115,7 @@ export function ppmToolSummary(toolName: string, input: unknown, state: PpmToolS
     const ctx: PpmToolContext = {
       tool: name.tool, args: ppmToolArgs(input), text, isError: state.isError, ok: state.output !== undefined && !state.isError,
     };
-    return taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? genericSummary(ctx);
+    return taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? genericSummary(ctx);
   } catch {
     return { label: humanizeToolName(name.tool) };
   }

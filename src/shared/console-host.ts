@@ -23,6 +23,12 @@ export const CONSOLE_HOST_FRAME_MESSAGE = "ppm-console-host";
 export interface ConsoleHostFrameReady { type: typeof CONSOLE_HOST_FRAME_MESSAGE; event: "ready" }
 /** PPM → frame: the box's size in CSS pixels. The only message the frame accepts. */
 export interface ConsoleHostFrameFit { type: typeof CONSOLE_HOST_FRAME_MESSAGE; event: "fit"; width: number; height: number }
+/**
+ * PPM → frame, sent only by the admin door once the frame said `ready`: the person just pressed "Unlock admin
+ * screens". The frame then signs in with no passkey when the service offers it, and turns Control on once the
+ * session opens. It changes nothing else: every other instruction from the page around it is still ignored.
+ */
+export interface ConsoleHostFrameIntent { type: typeof CONSOLE_HOST_FRAME_MESSAGE; event: "intent"; admin: true }
 /** Frame → PPM: files the person dropped or picked, to save in this machine's Downloads (`files: File[]`). */
 export const CONSOLE_HOST_FILE_DROP_MESSAGE = "ppm-file-drop";
 /** Frame → PPM: the person asked for the files copied on this machine. */
@@ -59,6 +65,17 @@ export const RELAY_CLOSE = {
 /** How the service answered the control pipe. `absent` = no pipe, i.e. not installed or stopped. */
 export type ConsoleHostServiceState = "absent" | "off" | "on" | "error";
 
+/** How admin screens (sign-in, lock, administrator prompts) open: a passkey scan, or the owner's own Tailscale devices. */
+export type AdminUnlockMode = "passkey" | "tailscale-device";
+/**
+ * `ceiling`: what an administrator allowed on the machine (`update.ps1 -AdminUnlock`), which PPM cannot change.
+ * `preference`: what the signed-in user chose (`PUT /api/console-host/admin-unlock`).
+ * `effective`: `tailscale-device` only when both say so.
+ */
+export interface AdminUnlockState { ceiling: AdminUnlockMode; preference: AdminUnlockMode; effective: AdminUnlockMode }
+/** What an administrator runs on the machine to allow the owner's own Tailscale devices. */
+export const ADMIN_UNLOCK_ELEVATED_COMMAND = "update.ps1 -AdminUnlock tailscale-device";
+
 export interface ConsoleHostStatus {
   /** Windows only for now; elsewhere the old path is the only one. */
   supported: boolean;
@@ -76,6 +93,13 @@ export interface ConsoleHostStatus {
   mode?: "test" | "real";
   /** Unix ms when a test install stops working, if it does. */
   expiresAt?: number;
+  /**
+   * How admin screens open. Absent from a service older than the setting: passkey only, and the
+   * setting is not offered.
+   */
+  adminUnlock?: AdminUnlockState;
+  /** `user` from a service that caps its relay to the signed-in user's rights; absent from an older one (full rights). */
+  relayRights?: "user";
   /** The session open right now, if any. */
   session?: { path: ConsoleHostTransportPath; since: number };
   /**

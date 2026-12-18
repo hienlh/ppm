@@ -265,6 +265,8 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
     case "auth":
       return onlyKeys(o, ["credId", "authenticatorData", "clientDataJSON", "signature"])
         && b64u(o.credId) && b64u(o.authenticatorData) && b64u(o.clientDataJSON) && b64u(o.signature);
+    case "auth-tailscale":
+      return onlyKeys(o, []);
     case "enroll-begin":
       return onlyKeys(o, ["codeProof"], ["rpId", "origin"]) && b64u(o.codeProof)
         && (!("rpId" in o) || str(o.rpId, 253)) && (!("origin" in o) || str(o.origin, 300));
@@ -320,7 +322,8 @@ export function isServiceMessage(msg: unknown): msg is ServiceMsg | ConfirmChall
   switch (o.t) {
     case "challenge":
       return o.v === 1 && b64u(o.serviceEph) && b64u(o.serviceStatic) && b64u(o.staticSig) && b64u(o.nonce)
-        && (o.rpId === null || typeof o.rpId === "string") && (o.origin === null || typeof o.origin === "string") && bool(o.active);
+        && (o.rpId === null || typeof o.rpId === "string") && (o.origin === null || typeof o.origin === "string") && bool(o.active)
+        && (o.tailscaleDevice === undefined || bool(o.tailscaleDevice));
     case "bye": return typeof o.reason === "string";
     case "enroll-options":
       return b64u(o.serviceProof) && typeof o.rpId === "string" && b64u(o.userId) && typeof o.userName === "string"

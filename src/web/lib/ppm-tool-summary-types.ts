@@ -55,6 +55,8 @@ export interface PpmToolSummary {
   session?: PpmToolSessionLink;
   /** A journal page to open: a day, of the project named (the chat's own when absent; `all` for every project). */
   journal?: { day: string; project?: string };
+  /** An Undo the card offers (the person's own press, so it asks nothing): sets Remote Desktop's admin-unlock mode back. */
+  undo?: { mode: "passkey" | "tailscale-device" };
 }
 
 /** One call, as a reader of a tool family sees it. */

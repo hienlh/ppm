@@ -7,8 +7,9 @@
  *   (`use-console-host-path.ts`) and has no switch for it:
  *   - the service's own page over Tailscale, framed here (or in its own window when PPM is on
  *     plain HTTP), which is the only way to the sign-in, lock and UAC screens;
- *   - PPM's copy of the viewer through the relay, which acts with the signed-in user's rights:
- *     the sign-in and lock screens, administrator prompts and Ctrl+Alt+Del need the direct path;
+ *   - the relay is not offered here once the service caps it to the signed-in user's rights: admin screens
+ *     open only over Tailscale, and off it the box says so (a Tailscale link, plus a way to bring the user's
+ *     own session back to the machine's screen). A service older than the cap keeps the relay for this door;
  *   - PPM's own viewer again, while the service is not installed or is off.
  *
  * The frame is only ever told its size (`fit`); everything a person does happens inside it.
@@ -18,13 +19,13 @@
  * instead of connecting (`use-remote-desktop-window-handoff.ts`), so the host never gets two.
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { AppWindow, Loader2, MonitorX, RotateCw, ExternalLink } from "@/lib/icons";
+import { AppWindow, Loader2, Monitor, MonitorX, RotateCw, ExternalLink } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { useConsoleHostPath } from "./use-console-host-path";
 import { useRemoteDesktopDoor } from "@/components/remote-desktop/use-remote-desktop-door";
-import { FRAME_ALLOW, FRAME_SANDBOX, fitMessage } from "./console-host-frame-messages";
+import { FRAME_ALLOW, FRAME_SANDBOX, fitMessage, intentMessage } from "./console-host-frame-messages";
 import type { PathChoiceReason } from "./console-host-path-choice";
 import { ConsoleHostRelayView } from "./console-host-relay-view";
 import { useAdminDoorAutoReturn } from "@/components/remote-desktop/use-admin-door-auto-return";
@@ -39,6 +40,8 @@ import { ConsoleHostTailscaleLink } from "@/remote-viewer/console-host/console-h
 export const POPUP_BLOCKED_TEXT = "The browser blocked the new window. Allow pop-ups for this PPM address, then press the button again.";
 
 const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
+  "tailscale-only":
+    "Admin screens open only from a device on your Tailscale: the sign-in and lock screens, administrator prompts and Ctrl+Alt+Del. Through PPM this machine acts with your own account's rights only.",
   "relay-off":
     "This device cannot reach the service over Tailscale, and the service was installed to accept Tailscale only. Open Remote Desktop from a device on your tailnet.",
   "insecure-page":
@@ -80,6 +83,10 @@ function ConsoleHostBox({ renderOrdinary, onClose, onOpenWindow }: {
   const origin = state.status?.directOrigin;
   const [filesOpen, setFilesOpen] = useState(false);
   const [note, setNote] = useState<BarNote | null>(null);
+  // "Bring my session back" from the Tailscale-only panel: the relay, with the user's own rights, for the one thing
+  // that needs no admin rights and cannot wait for a Tailscale device (nobody is signed in at the machine's screen).
+  const [reclaimRelay, setReclaimRelay] = useState(false);
+  useEffect(() => { if (choice?.path !== "blocked") setReclaimRelay(false); }, [choice?.path]);
   // The admin door on the relay goes back to PPM's own viewer after two quiet minutes on the desktop.
   const [relaySurface, setRelaySurface] = useState<SurfaceKind | null>(null);
   useEffect(() => { if (choice?.path !== "relay") setRelaySurface(null); }, [choice?.path]);
@@ -108,6 +115,13 @@ function ConsoleHostBox({ renderOrdinary, onClose, onOpenWindow }: {
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, [showFrame, origin]);
+
+  // The admin door tells the framed page once that the person just asked for admin screens, so it can sign in
+  // with no passkey when the service offers that and turn Control on. Only the admin door ever sends it.
+  useEffect(() => {
+    if (!showFrame || !origin || door !== "admin") return;
+    frameRef.current?.contentWindow?.postMessage(intentMessage(), origin);
+  }, [showFrame, origin, door]);
 
   // The box's size is the one thing the frame accepts from PPM.
   useEffect(() => {
@@ -145,7 +159,7 @@ function ConsoleHostBox({ renderOrdinary, onClose, onOpenWindow }: {
         : undefined}
     />
   );
-  if (choice?.path === "relay") {
+  if (choice?.path === "relay" || reclaimRelay) {
     return (
       <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
         {bar}
@@ -205,6 +219,11 @@ function ConsoleHostBox({ renderOrdinary, onClose, onOpenWindow }: {
           <Button variant="secondary" className={TEXT_BUTTON} onClick={retry}>
             <RotateCw className="size-3.5" />Try again
           </Button>
+          {choice.reclaimViaRelay && (
+            <Button variant="secondary" className={TEXT_BUTTON} onClick={() => setReclaimRelay(true)} data-testid="console-host-reclaim-via-relay">
+              <Monitor className="size-3.5" />Nobody at the screen? Bring my session back
+            </Button>
+          )}
           {/* Every reason here comes down to "use a device on your tailnet": say where. */}
           <ConsoleHostTailscaleLink origin={origin} title="On a device with Tailscale" className="w-full max-w-sm" />
         </Panel>
