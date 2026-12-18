@@ -40,11 +40,39 @@ pub(crate) fn count(db: &Connection, a: &str, b: &str, now: i64) -> rusqlite::Re
     Ok(false)
 }
 
-/// The user wrote in a chat that goes by `ids`: every pair it is in starts again from 0 and reopens. Answers the cards
-/// of the pairs that were paused.
+/// How a manager chat stands in its pairs: its id as `manager_chats` keeps it (what `message_assistant` and
+/// `message_manager` count under), whichever of `ids` the caller knows it by; the first id when none is a manager's.
+pub(crate) fn manager_member(db: &Connection, ids: &[&str]) -> rusqlite::Result<String> {
+    for id in ids {
+        let found: Option<String> = db.query_row("SELECT session_id FROM manager_chats WHERE session_id=?1", [id], |r| r.get(0)).optional()?;
+        if let Some(found) = found {
+            return Ok(found);
+        }
+    }
+    Ok(ids.first().map(|s| s.to_string()).unwrap_or_default())
+}
+
+/// The user wrote in a chat that goes by `ids` (every id it went by is looked up too): every pair it is in starts
+/// again from 0 and reopens. Answers the cards of the pairs that were paused.
 pub(crate) fn user_wrote(db: &Connection, ids: &[&str]) -> rusqlite::Result<Vec<String>> {
-    let mut cards = Vec::new();
+    let mut all: Vec<String> = Vec::new();
     for id in ids.iter().filter(|i| !i.is_empty()) {
+        if *id == ASSISTANT {
+            all.push(ASSISTANT.to_owned());
+            continue;
+        }
+        for known in crate::basic::sessions::identity_ids(db, id).unwrap_or_else(|_| vec![id.to_string()]) {
+            if !all.contains(&known) {
+                all.push(known);
+            }
+        }
+        if !all.iter().any(|a| a == id) {
+            all.push(id.to_string());
+        }
+    }
+    let ids: Vec<&str> = all.iter().map(String::as_str).collect();
+    let mut cards = Vec::new();
+    for id in &ids {
         let mut q = db.prepare_cached("SELECT card_id FROM ai_message_pairs WHERE (a=?1 OR b=?1) AND closed_at IS NOT NULL AND card_id IS NOT NULL")?;
         let found: Vec<String> = q.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         cards.extend(found);
@@ -87,7 +115,7 @@ pub(crate) async fn file_pause_card(s: &Server, a: (&str, &str), b: (&str, &str)
     let now = crate::assistant::startup::now_ms();
     let created = api::db(s.clone(), move |db| {
         let id = uuid::Uuid::new_v4().to_string();
-        let title: String = format!("{a_title} and {b_title} paused talking").chars().take(120).collect();
+        let title: String = crate::schedules::neutralize_ppm_tags(&format!("{a_title} and {b_title} paused talking")).chars().take(120).collect();
         let body = format!(
             "They sent each other {PAIR_CAP} messages in a row without a word from you, so PPM paused them. To let them go on, write a message in either chat. Nothing else reopens it."
         );

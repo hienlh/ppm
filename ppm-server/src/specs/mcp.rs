@@ -257,7 +257,16 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     if sessions && (tool == "report_to_assistant" || ((tool == "report_withdraw" || tool == "report_reply" || tool == crate::assistant::report_update::REPORT_UPDATE_TOOL) && (!is_manager || is_assistant))) {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
                     } else if sessions && (tool == crate::ai_messages::message_assistant::TOOL || tool == crate::collab::message_manager::TOOL) {
-                        text_result(if is_manager && !is_assistant { crate::ai_messages::guard::OFF_REFUSAL } else { crate::assistant::report_tools::NOT_A_MANAGER }, true)
+                        text_result(
+                            if !is_manager || is_assistant {
+                                crate::assistant::report_tools::NOT_A_MANAGER
+                            } else if tool == crate::collab::message_manager::TOOL && gate.ai_messages_on {
+                                crate::ai_messages::guard::NOT_BETWEEN_MANAGERS
+                            } else {
+                                crate::ai_messages::guard::OFF_REFUSAL
+                            },
+                            true,
+                        )
                     } else if sessions && tool == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL && crate::collab::enabled(&ai, tool) {
                         text_result(crate::assistant::open_for_user::NOT_A_MANAGER, true)
                     } else if sessions && crate::collab::org_tools::is_org_tool(tool) {

@@ -78,7 +78,7 @@ pub async fn call(s: Server, session: String, raw: Value) -> Result<Value, Failu
     )
     .await?;
     if let Some((from, ask)) = needs {
-        out["handedTo"] = crate::ai_messages::blocked::hand(&s, &caller_session, &card, from, ask, false).await?;
+        out["handedTo"] = crate::ai_messages::blocked::hand(&s, &caller_session, &card, from, ask, false, false).await;
     }
     Ok(text_result(&out.to_string(), false))
 }

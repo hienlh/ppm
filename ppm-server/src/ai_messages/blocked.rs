@@ -33,45 +33,59 @@ pub(crate) async fn check(s: &Server, session: &str, raw: &Value, kind_ok: Resul
 }
 
 /// Hands `needs` over for `card` and records it on the card. A project is reached straight through its manager chat
-/// when the user lets managers message each other, else through the Assistant. Answers the `handedTo` value.
-pub(crate) async fn hand(s: &Server, session: &str, card: &str, from: String, ask: String, record_on_card: bool) -> Result<Value, Failure> {
+/// when the user lets managers message each other, else through the Assistant; a manager that runs with more
+/// permissions than the caller is reached through the Assistant too, so the hand-off never waits on a card. `urgent`
+/// (an urgent card) lets it through quiet hours. Answers the `handedTo` value; never an error once the card is filed.
+pub(crate) async fn hand(s: &Server, session: &str, card: &str, from: String, ask: String, urgent: bool, record_on_card: bool) -> Value {
+    match hand_inner(s, session, card, from, ask, urgent, record_on_card).await {
+        Ok(handed) => handed,
+        Err(e) => json!({"state": "not_handed", "reason": format!("PPM could not hand it over: {}", e.1)}),
+    }
+}
+
+async fn hand_inner(s: &Server, session: &str, card: &str, from: String, ask: String, urgent: bool, record_on_card: bool) -> Result<Value, Failure> {
     let (sid, card_id) = (session.to_owned(), card.to_owned());
     let now = crate::assistant::startup::now_ms();
     let direct = !from.eq_ignore_ascii_case("assistant")
         && api::db(s.clone(), |db| Ok(super::guard::settings(db).0 >= super::guard::Level::Managers)).await.unwrap_or(false);
-    let handed = if direct {
+    let mut handed = Value::Null;
+    if direct {
         let text = format!("Blocked on a card in my project: this needs your project. {ask}");
-        let out = crate::collab::message_manager::send(s, session, &from, &text, Some(json!({"card": card})), "blocked_card").await?;
-        let mut handed = json!({"kind": "manager", "via": "direct", "project": from});
+        let out = crate::collab::message_manager::send(s, session, &from, &text, Some(json!({"card": card})), "blocked_card", urgent, false).await?;
+        let mut direct_handed = json!({"kind": "manager", "via": "direct", "project": from});
         match out["state"].as_str() {
             Some("started" | "queued" | "duplicate") => {
-                handed["state"] = json!("handed");
-                handed["messageId"] = out["id"].clone();
-                handed["sessionId"] = out["target"]["sessionId"].clone();
+                direct_handed["state"] = json!("handed");
+                direct_handed["messageId"] = out["id"].clone();
+                direct_handed["sessionId"] = out["target"]["sessionId"].clone();
+                handed = direct_handed;
             }
+            // Only a card would let it through: the Assistant takes it instead, and asks that manager itself.
+            Some("needs_escalation") => {}
             _ => {
-                handed["state"] = json!("not_handed");
-                handed["reason"] = out["reason"].clone();
+                direct_handed["state"] = json!("not_handed");
+                direct_handed["reason"] = out["reason"].clone();
+                handed = direct_handed;
             }
         }
-        handed
-    } else {
-        let (handed, paused) = api::db(s.clone(), move |db| {
+    }
+    if handed.is_null() {
+        let (via_assistant, paused) = api::db(s.clone(), move |db| {
             let Some(caller) = manager_for_session(db, &sid)? else {
                 return Ok((json!({"state": "not_handed", "reason": "not a manager chat"}), None));
             };
-            let (handed, paused_now) = hand_needs(db, &caller, &card_id, &from, &ask, now)?;
+            let (handed, paused_now) = hand_needs(db, &caller, &card_id, &from, &ask, urgent, now)?;
             Ok((handed, paused_now.then(|| (caller.session_id.clone(), super::message_assistant::sender_title(db, &caller)))))
         })
         .await?;
         if let Some((sid, title)) = paused {
             super::pairs::file_pause_card(s, (&sid, &title), (super::pairs::ASSISTANT, "PPM Assistant")).await;
         }
-        if handed["state"] == "handed" {
+        if via_assistant["state"] == "handed" {
             super::wake_source::schedule(s);
         }
-        handed
-    };
+        handed = via_assistant;
+    }
     if record_on_card {
         let (card_id, value) = (card.to_owned(), handed.to_string());
         api::db(s.clone(), move |db| {
@@ -131,7 +145,7 @@ pub(crate) async fn report_to_assistant(s: Server, session: String, raw: Value) 
     let out = crate::assistant::report_tools::call_report(s.clone(), session.clone(), args).await?;
     let (Some((from, ask)), false) = (needs, out["isError"] == true) else { return Ok(out) };
     let Some(card) = card_id_of(&out) else { return Ok(out) };
-    let handed = hand(&s, &session, &card, from, ask, true).await?;
+    let handed = hand(&s, &session, &card, from, ask, kind == "urgent", true).await;
     Ok(with_handed(out, &handed))
 }
 

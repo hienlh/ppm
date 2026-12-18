@@ -22,6 +22,7 @@ export const KEYS_SAVED_ELSEWHERE = [
   "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders",
   "auto_readonly_commands", "act_on_own", "permission_mode", "db_write_connections", "settings_tools",
   "report_file_dirs", "rule_changes_need_approval", "card_button_ai", "report_expiry_days",
+  "ai_messaging_level", "ai_messaging_per_hour",
 ] as const;
 type KeySavedElsewhere = (typeof KEYS_SAVED_ELSEWHERE)[number];
 

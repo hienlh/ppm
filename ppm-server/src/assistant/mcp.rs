@@ -605,6 +605,8 @@ mod tests {
             "report_update",
             "report_reply",
             "open_for_user",
+            "message_assistant",
+            "message_manager",
             "manager_spec_status",
             "manager_spec_review",
             "manager_spec_task",

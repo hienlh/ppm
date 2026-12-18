@@ -69,7 +69,7 @@ pub(crate) async fn call(s: Server, session_id: String, raw: Value) -> Result<Va
         Ok(v) => v,
         Err(e) => return Ok(text_result(&e, true)),
     };
-    let out = send(&s, &session_id, &project, &text, about.map(Value::Object), "tool").await?;
+    let out = send(&s, &session_id, &project, &text, about.map(Value::Object), "tool", false, true).await?;
     let refused = out["state"] == "refused";
     plog!(Info, "ai-messages", &session_id, "message_manager to {project}: {}", out["state"].as_str().unwrap_or("?"));
     Ok(text_result(&out.to_string(), refused))
@@ -80,24 +80,26 @@ fn refused(reason: impl Into<String>) -> Value {
 }
 
 /// Sends `text` from the manager chat `caller` to the manager chat of `target`. Answers what became of it:
-/// `started`/`queued` (delivered), `duplicate`, or `refused` with the reason. Shared by the tool and a blocked card's
-/// `needs` naming a project.
-pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, about: Option<Value>, via: &'static str) -> Result<Value, Failure> {
+/// `started`/`queued` (delivered), `duplicate`, `refused` with the reason, or (with `ask_user` false) `needs_escalation`
+/// when the target runs with more permissions and only a card could let it through. Every check (level, secret, pause,
+/// duplicate, hourly cap) runs before the user is asked anything. Shared by the tool and a blocked card's `needs`.
+pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, about: Option<Value>, via: &'static str, urgent: bool, ask_user: bool) -> Result<Value, Failure> {
     let (caller_id, target_name, text_owned) = (caller.to_owned(), target.to_owned(), text.to_owned());
+    let now = crate::assistant::startup::now_ms();
     let prepared = api::db(s.clone(), move |db| {
-        let Some(me) = manager_for_session(db, &caller_id)? else { return Ok(Err(NOT_A_MANAGER.to_owned())) };
+        let Some(me) = manager_for_session(db, &caller_id)? else { return Ok(Err(refused(NOT_A_MANAGER))) };
         let Some((name, target_session)) = target_manager(db, &target_name)? else {
-            return Ok(Err(format!("No project named \"{}\" is registered in PPM.", target_name.chars().take(60).collect::<String>())));
+            return Ok(Err(refused(format!("No project named \"{}\" is registered in PPM.", target_name.chars().take(60).collect::<String>()))));
         };
         if name.eq_ignore_ascii_case(&me.project_name) {
-            return Ok(Err("That is your own project; use send_to_session for its chats.".to_owned()));
+            return Ok(Err(refused("That is your own project; use send_to_session for its chats.")));
         }
         let Some(target_session) = target_session else {
-            return Ok(Err(format!("Project \"{name}\" has no manager chat; ask the PPM Assistant with message_assistant instead.")));
+            return Ok(Err(refused(format!("Project \"{name}\" has no manager chat; ask the PPM Assistant with message_assistant instead."))));
         };
         if let Some(chat) = about.as_ref().and_then(|a| a.get("chat")).and_then(Value::as_str) {
             if chat_project(db, chat)?.as_deref() != Some(me.project_name.as_str()) {
-                return Ok(Err("`about.chat` must be a chat of your own project".to_owned()));
+                return Ok(Err(refused("`about.chat` must be a chat of your own project")));
             }
         }
         let ai = crate::chat::prepare::config(db)?;
@@ -106,34 +108,49 @@ pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, abo
         let m = NewMessage {
             from_session: me.session_id.clone(),
             from_project: crate::schedules::neutralize_ppm_tags(&me.project_name),
-            from_title: crate::schedules::neutralize_ppm_tags(&sender_title(db, &me)),
+            from_title: sender_title(db, &me),
             from_kind: "manager",
             to_kind: "manager",
             to_project: Some(name.clone()),
-            to_session: Some(to.original.clone()),
+            // The manager chat's id as `manager_chats` keeps it: the same id the target's own messages are counted
+            // under in its pairs (`ai_messages::pairs`).
+            to_session: Some(target_session.clone()),
             text: crate::schedules::neutralize_ppm_tags(&text_owned),
             about,
-            urgent: false,
+            urgent,
             via,
         };
+        // Every check before anyone is asked: what would be refused anyway never reaches the user as a card.
+        if ai_messages::guard::check(db, &m, now)? != ai_messages::guard::Verdict::Pass {
+            let (outcome, _) = ai_messages::enqueue(db, &m, now)?;
+            return Ok(Err(outcome.to_json()));
+        }
         Ok(Ok((me, from, to, m)))
     })
-    .await?;
+    .await;
+    // A chat that went away or a row that cannot be read is a refusal the caller can act on, never a tool error (a
+    // report filed just before would otherwise be filed again).
     let (me, from, to, m) = match prepared {
-        Ok(v) => v,
-        Err(e) => return Ok(refused(e)),
+        Ok(Ok(v)) => v,
+        Ok(Err(out)) => return Ok(out),
+        Err(e) => return Ok(refused(format!("The message could not be sent: {}", e.1))),
     };
     let target_json = json!({"project": m.to_project, "sessionId": to.id, "title": to.title});
     // A target that runs with more permissions than the sender: the user decides, as for `send_to_session`.
     if rank(&to.mode) > rank(&from.mode) {
+        if !ask_user {
+            let mut out = json!({"state": "needs_escalation", "reason": format!("\"{}\" runs with more permissions than your chat.", to.title)});
+            out["target"] = target_json;
+            return Ok(out);
+        }
+        // One card per message: an AI-to-AI message has no "allow for this session" to remember.
         let card = json!({"kind":"escalation","targetSessionId":to.id,"targetTitle":to.title,"senderMode":from.mode,"targetMode":to.mode,"message":m.text});
-        if let Err(reason) = super::approvals::ask(s, &me.project_name, &from.original, card, true).await {
+        if let Err(reason) = super::approvals::ask(s, &me.project_name, &from.original, card, false).await {
             let mut out = refused(format!("\"{}\" runs with more permissions than your chat, so the user was asked first. {reason}", to.title));
             out["target"] = target_json;
             return Ok(out);
         }
     }
-    let now = crate::assistant::startup::now_ms();
     let stored = m.clone();
     let (outcome, paused_now) = api::db(s.clone(), move |db| Ok(ai_messages::enqueue(db, &stored, now)?)).await?;
     let id = match &outcome {
@@ -170,7 +187,7 @@ pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, abo
     s.collab_waits.incoming(&to.original, json!({"kind": "session", "sessionId": from.id, "title": m.from_title}));
     crate::tasks::child_alerts::chat_message_sent(&from.id, &to.id, &m.text, false);
     if paused_now {
-        crate::ai_messages::pairs::file_pause_card(s, (&me.session_id, &m.from_title), (&to.original, &to.title)).await;
+        crate::ai_messages::pairs::file_pause_card(s, (&me.session_id, &m.from_title), (m.to_session.as_deref().unwrap_or(&to.original), &to.title)).await;
     }
     Ok(json!({"state": if queued { "queued" } else { "started" }, "id": id, "target": target_json}))
 }

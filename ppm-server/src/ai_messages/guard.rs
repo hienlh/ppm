@@ -81,14 +81,15 @@ pub(crate) enum Verdict {
     Secret(String),
 }
 
-pub(crate) const OFF_REFUSAL: &str = "Refused: the user turned AI-to-AI messages off in PPM's settings (PPM Assistant → AI messages). Tell the user in this chat, or report to the Assistant with report_to_assistant.";
+pub(crate) const OFF_REFUSAL: &str = "Refused: the user's settings do not let managers send AI messages (the PPM Assistant setting ai_messaging_level is off). Tell the user in this chat, or report with report_to_assistant.";
+pub(crate) const NOT_BETWEEN_MANAGERS: &str = "Refused: the user's settings let managers message only the PPM Assistant, not each other (ai_messaging_level). Ask the Assistant with message_assistant; it can message that project's manager.";
 
 /// The checks for `m`, in order: level, secret, duplicate, hourly cap. Nothing is written.
 pub(crate) fn check(db: &Connection, m: &NewMessage, now: i64) -> rusqlite::Result<Verdict> {
     let (lvl, cap) = settings(db);
     let needed = if m.to_kind == "assistant" { Level::Assistant } else { Level::Managers };
     if lvl < needed {
-        return Ok(Verdict::Refused(OFF_REFUSAL.into()));
+        return Ok(Verdict::Refused(if lvl == Level::Off { OFF_REFUSAL } else { NOT_BETWEEN_MANAGERS }.into()));
     }
     let findings = crate::collab::secret_guard::find_secrets(&m.text);
     if !findings.is_empty() {
@@ -151,7 +152,7 @@ mod tests {
         let mut to_manager = msg("hi");
         to_manager.to_kind = "manager";
         to_manager.to_session = Some("m2".into());
-        assert_eq!(check(&db, &to_manager, 0).unwrap(), Verdict::Refused(OFF_REFUSAL.into()));
+        assert_eq!(check(&db, &to_manager, 0).unwrap(), Verdict::Refused(NOT_BETWEEN_MANAGERS.into()));
     }
 
     #[test]

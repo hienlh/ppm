@@ -349,8 +349,13 @@ async fn call_inner(
     if is_assistant {
         if is_manager {
             // The Assistant and this manager paused each other (`ai_messages::pairs`): only the user reopens it.
-            let target = to.original.clone();
-            if api::db(s.clone(), move |db| Ok(crate::ai_messages::pairs::is_paused(db, crate::ai_messages::pairs::ASSISTANT, &target)?)).await? {
+            let (original, current) = (to.original.clone(), to.id.clone());
+            if api::db(s.clone(), move |db| {
+                let member = crate::ai_messages::pairs::manager_member(db, &[&original, &current])?;
+                Ok(crate::ai_messages::pairs::is_paused(db, crate::ai_messages::pairs::ASSISTANT, &member)?)
+            })
+            .await?
+            {
                 return Ok(text_result(crate::ai_messages::pairs::PAUSED_REFUSAL, true));
             }
             let restart_text = restart_news_text_for(&from.id, &to.project);
@@ -564,12 +569,15 @@ async fn call_inner(
                 claim.keep();
             }
             if is_assistant && is_manager {
-                let (target, now) = (to.original.clone(), jiff::Timestamp::now().as_millisecond());
-                let paused = api::db(s.clone(), move |db| Ok(crate::ai_messages::pairs::count(db, crate::ai_messages::pairs::ASSISTANT, &target, now)?))
-                    .await
-                    .unwrap_or(false);
-                if paused {
-                    crate::ai_messages::pairs::file_pause_card(&s, (crate::ai_messages::pairs::ASSISTANT, "PPM Assistant"), (&to.original, &to.title)).await;
+                let (original, current, now) = (to.original.clone(), to.id.clone(), jiff::Timestamp::now().as_millisecond());
+                let paused = api::db(s.clone(), move |db| {
+                    let member = crate::ai_messages::pairs::manager_member(db, &[&original, &current])?;
+                    Ok(crate::ai_messages::pairs::count(db, crate::ai_messages::pairs::ASSISTANT, &member, now)?.then_some(member))
+                })
+                .await
+                .unwrap_or(None);
+                if let Some(member) = paused {
+                    crate::ai_messages::pairs::file_pause_card(&s, (crate::ai_messages::pairs::ASSISTANT, "PPM Assistant"), (&member, &to.title)).await;
                 }
             }
             v

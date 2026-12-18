@@ -204,9 +204,13 @@ pub fn settle_in(db: &Connection, request: &Value, linked: &[String], why: Optio
     }
     let owed = build(&original, request, why.unwrap(), event, scrub);
     let id = uuid::Uuid::new_v4().to_string();
-    // A blocker is news for the PPM Assistant too: someone other than the manager may be able to lift it (ppm/373). Every
-    // other owed answer only answers the user, so it wakes nobody.
-    let wake = if matches!(why, Some(Why::Blocked { .. })) { "pending" } else { "none" };
+    // A blocker is news for the PPM Assistant too: someone other than the manager may be able to lift it (ppm/373), unless
+    // the user turned AI messages off. Every other owed answer only answers the user, so it wakes nobody.
+    let wake = if matches!(why, Some(Why::Blocked { .. })) && crate::ai_messages::guard::settings(&tx).0 >= crate::ai_messages::guard::Level::Assistant {
+        "pending"
+    } else {
+        "none"
+    };
     tx.execute(
         "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,'open',?9,?8,?8)",

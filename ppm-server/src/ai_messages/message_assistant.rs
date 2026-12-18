@@ -70,24 +70,32 @@ pub(crate) fn chat_project(db: &Connection, id: &str) -> rusqlite::Result<Option
     .map(Option::flatten)
 }
 
-/// How the sender is named: its chat's title, else "Manager · <project>".
+/// How the sender is named: its chat's title, else "Manager · <project>". One line, single spaces, no control or
+/// zero-width-no-break character, at most 120 characters and no space at either end, with PPM's tags defused: what
+/// `normalizeFromSessionTitle` in `src/shared/chat-from-session.ts` leaves unchanged, so the web rebuilds the
+/// from-session header exactly.
 pub(crate) fn sender_title(db: &Connection, caller: &ManagerRow) -> String {
     let title: Option<String> = db
         .query_row("SELECT title FROM session_titles WHERE session_id=?1", [&caller.session_id], |r| r.get(0))
         .optional()
         .ok()
         .flatten();
+    let clean = |t: &str| -> String {
+        let spaced: String = t.chars().map(|c| if c.is_control() || c == '\u{feff}' || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect();
+        let flat = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+        crate::schedules::neutralize_ppm_tags(flat.chars().take(120).collect::<String>().trim())
+    };
     title
-        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>())
+        .map(|t| clean(&t))
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| format!("Manager · {}", caller.project_name))
+        .unwrap_or_else(|| clean(&format!("Manager · {}", caller.project_name)))
 }
 
 fn message(db: &Connection, caller: &ManagerRow, text: &str, about: Option<Value>, urgent: bool, via: &'static str) -> NewMessage {
     NewMessage {
         from_session: caller.session_id.clone(),
         from_project: crate::schedules::neutralize_ppm_tags(&caller.project_name),
-        from_title: crate::schedules::neutralize_ppm_tags(&sender_title(db, caller)),
+        from_title: sender_title(db, caller),
         from_kind: "manager",
         to_kind: "assistant",
         to_project: None,
@@ -152,7 +160,7 @@ pub(crate) async fn call(s: Server, session: String, raw: Value) -> Result<Value
 /// A blocked card's `needs { from, ask }`: the ask goes to the Assistant about that card. `from` names who can act: the
 /// Assistant itself, or another project (the Assistant then asks that project's manager). Answers the hand-off as the
 /// card's `handedTo` payload records it, and whether it just paused the manager–Assistant pair.
-pub(crate) fn hand_needs(db: &mut Connection, caller: &ManagerRow, card_id: &str, from: &str, ask: &str, now: i64) -> rusqlite::Result<(Value, bool)> {
+pub(crate) fn hand_needs(db: &mut Connection, caller: &ManagerRow, card_id: &str, from: &str, ask: &str, urgent: bool, now: i64) -> rusqlite::Result<(Value, bool)> {
     let for_project = (!from.eq_ignore_ascii_case("assistant")).then(|| from.to_owned());
     let mut about = json!({"card": card_id});
     if let Some(p) = &for_project {
@@ -162,7 +170,7 @@ pub(crate) fn hand_needs(db: &mut Connection, caller: &ManagerRow, card_id: &str
         Some(p) => format!("Blocked on a card: this needs project \"{p}\" (its manager chat). {ask}"),
         None => format!("Blocked on a card: this needs you. {ask}"),
     };
-    let m = message(db, caller, &text, Some(about), false, "blocked_card");
+    let m = message(db, caller, &text, Some(about), urgent, "blocked_card");
     let (outcome, paused_now) = enqueue(db, &m, now)?;
     let mut handed = json!({"kind": "assistant", "via": "assistant"});
     if let Some(p) = for_project {

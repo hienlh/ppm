@@ -115,6 +115,13 @@ export interface AssistantSettings {
    */
   report_expiry_days?: number;
   /**
+   * Which AI chats may message others (ppm/373): `off`, `assistant` (managers → the Assistant; the default) or
+   * `managers` (managers also message each other). Saved through the Assistant's settings tool or a one-key save.
+   */
+  ai_messaging_level?: "off" | "assistant" | "managers";
+  /** AI messages each manager may send in an hour (1–30, default 8). */
+  ai_messaging_per_hour?: number;
+  /**
    * Every change an AI makes to rules waits for the user on a card before it is in force: a
    * manager's own `.ppm/manager.md`, `org_rules_propose` on any layer, a new agent's first rules.
    * Off, PPM judges each change itself (agent org chart on: in force at once, a note after, only a
