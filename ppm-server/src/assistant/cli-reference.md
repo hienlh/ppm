@@ -1116,7 +1116,7 @@ ppm system service <nameOrAction> [name]
   --log — Print its recent log lines too
   --json — Print JSON
 ```
-## ppm design — A project's designs: list, create, rename, delete, history, restore, export
+## ppm design — A project's designs: list, create, rename, delete, history, restore, export, share
 ```
 ppm design list
   List the project's designs, newest first
@@ -1158,6 +1158,27 @@ ppm design export <slug>
   --zip — The design's folder as a zip
   --html — One self-contained HTML file of its entry page
   -o, --output <file> — Where to save it (required)
+
+ppm design share create <slug>
+  Create a review link to a design (gives out a link anyone holding it can open until it expires)
+  -p, --project <name> — Project name or path (default: the project the current folder is in)
+  --json — Print the route's answer as JSON
+  --days <n> — How long it opens: 1, 7 or 30 days [default: 7]
+  --snapshot <id> — The snapshot reviewers see: "current" takes one now, or a snapshot id from `design history` [default: current]
+  --label <text> — A name for the link, at most 60 characters
+  --mode <mode> — public: open at whichever address PPM has; review: only when the review-only address is on, so the rest of PPM stays private [default: public]
+
+ppm design share list [slug]
+  List the links that still open, with their expiry (every design when no slug)
+  -p, --project <name> — Project name or path (default: the project the current folder is in)
+  --json — Print the route's answer as JSON
+  --all — Also list expired and revoked links
+
+ppm design share revoke <id>
+  Stop a link from opening (it cannot be turned back on; create a new one)
+  -p, --project <name> — Project name or path (default: the project the current folder is in)
+  --json — Print the route's answer as JSON
+  --design <slug> — The design it belongs to (default: looked for in every design of the project)
 ```
 ## ppm group-chat — Group chats: AI agents talking with each other in one thread
 ```

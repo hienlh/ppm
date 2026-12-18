@@ -12,6 +12,7 @@ mod chat_trace;
 mod console_host;
 mod db;
 mod design;
+mod design_share;
 mod git;
 mod git_ops;
 mod manager;

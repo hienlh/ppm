@@ -59,7 +59,7 @@ pub(crate) const ROOT_COMMANDS: &[Row] = &[
     Row { name: "restore", term: "restore [options] [backup]", desc: "Restore the PPM config database from a snapshot (refused from an AI chat; --list is not)" },
     Row { name: "jira", term: "jira", desc: "Jira watcher utilities" },
     Row { name: "system", term: "system", desc: "This machine's processes and services, through PPM's Task Manager" },
-    Row { name: "design", term: "design", desc: "A project's designs: list, create, rename, delete, history, restore, export" },
+    Row { name: "design", term: "design", desc: "A project's designs: list, create, rename, delete, history, restore, export, share" },
     Row { name: "group-chat", term: "group-chat", desc: "Group chats: AI agents talking with each other in one thread" },
     Row { name: "teams", term: "teams", desc: "Claude agent teams: list or delete them" },
     Row { name: "schedule", term: "schedule", desc: "Scheduled Claude agents (cron) and script schedules" },

@@ -610,7 +610,7 @@ Execute a SQL file against a saved connection
 
 ## `ppm design`
 
-A project's designs: list, create, rename, delete, history, restore, export
+A project's designs: list, create, rename, delete, history, restore, export, share
 
 **Usage:** `ppm design [options] [command]`
 
@@ -687,6 +687,48 @@ Save a design as a zip of its folder, or as one self-contained HTML file
 - `-o, --output <file>` — Where to save it
 
 **Usage:** `ppm design export [options] <slug>`
+
+### `ppm design share`
+
+Review links of a design: create, list, revoke
+
+**Usage:** `ppm design share [options] [command]`
+
+#### `ppm design share create`
+
+Create a review link to a design (gives out a link anyone holding it can open until it expires)
+
+**Options:**
+- `-p, --project <name>` — Project name or path (default: the project the current folder is in)
+- `--json` — Print the route's answer as JSON
+- `--days <n>` — How long it opens: 1, 7 or 30 days (default: `7`)
+- `--snapshot <id>` — The snapshot reviewers see: "current" takes one now, or a snapshot id from `design history` (default: `"current"`)
+- `--label <text>` — A name for the link, at most 60 characters
+- `--mode <mode>` — public: open at whichever address PPM has; review: only when the review-only address is on, so the rest of PPM stays private (default: `"public"`)
+
+**Usage:** `ppm design share create [options] <slug>`
+
+#### `ppm design share list`
+
+List the links that still open, with their expiry (every design when no slug)
+
+**Options:**
+- `-p, --project <name>` — Project name or path (default: the project the current folder is in)
+- `--json` — Print the route's answer as JSON
+- `--all` — Also list expired and revoked links
+
+**Usage:** `ppm design share list [options] [slug]`
+
+#### `ppm design share revoke`
+
+Stop a link from opening (it cannot be turned back on; create a new one)
+
+**Options:**
+- `-p, --project <name>` — Project name or path (default: the project the current folder is in)
+- `--json` — Print the route's answer as JSON
+- `--design <slug>` — The design it belongs to (default: looked for in every design of the project)
+
+**Usage:** `ppm design share revoke [options] <id>`
 
 ## `ppm device-name`
 

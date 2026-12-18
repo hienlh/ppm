@@ -47,7 +47,7 @@ const SERVER_COMMANDS: &[&str] = &[
     "jira watch test", "jira watch pull", "jira results", "jira results delete", "jira track",
     "system processes", "system process", "system kill", "system signal", "system resources",
     "system services", "system service",
-    "design list", "design create", "design rename", "design delete", "design history", "design restore", "design export",
+    "design list", "design create", "design rename", "design delete", "design history", "design restore", "design export", "design share create", "design share list", "design share revoke",
     "logs issues", "logs issues analyze", "logs issues auto", "logs issues dismiss", "logs issues undismiss", "logs report draft",
     "schedule add", "schedule edit", "schedule rm", "schedule enable", "schedule disable",
     "group-chat list", "group-chat show", "group-chat create", "group-chat set",

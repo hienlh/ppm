@@ -30,9 +30,10 @@ fn design_leaf(spec: &str, desc: &str) -> Cmd {
 pub(super) fn family() -> Cmd {
     Cmd::new(
         "design",
-        "A project's designs: list, create, rename, delete, history, restore, export",
+        "A project's designs: list, create, rename, delete, history, restore, export, share",
     )
     .sub(design_leaf("list", "List the project's designs, newest first"))
+    .sub(super::design_share::command())
     .sub(
         design_leaf("create <title>", "Create an empty design (the AI fills it from a design chat)")
             .opt_default("--kind <kind>", "page or slides", "\"page\"")
@@ -90,6 +91,11 @@ async fn call(client: &mut CliClient, method: &str, path: &str, body: Option<Val
 pub(super) async fn run(ctx: CliContext, m: &Matches) {
     let leaf = m.path.last().cloned().unwrap_or_default();
     let as_json = m.flag("--json");
+    // `design share <create|list|revoke>` shares its leaf names with the design commands above.
+    if m.path.get(1).map(String::as_str) == Some("share") {
+        let project = current_project_name(&ctx, m.value("--project")).unwrap_or_else(|e| fail(&e));
+        return super::design_share::run(CliClient::new(ctx), m, &project).await;
+    }
     // `export` checks its own flags before it looks for the project.
     if leaf == "export" && m.flag("--zip") == m.flag("--html") {
         fail("Pass one of --zip or --html");
