@@ -150,7 +150,7 @@ assert.match(lastCall("report_to_assistant").result.content[0].text, /own projec
 // A manager with more permissions than the asker gets nothing from a hand-off, not even through the Assistant.
 const modes = Object.fromEntries([alpha, beta].map((id) => [id, one(`SELECT mode FROM chat_permission_modes WHERE id='${id}'`)]));
 sql(`INSERT OR REPLACE INTO chat_permission_modes(id,mode) VALUES('${alpha}','default'),('${beta}','bypassPermissions')`);
-await say("alpha", alpha, CALL("ppm-sessions", "report_to_assistant", { kind: "failed", title: "Blocked: needs Beta with more rights", needs: { from: "beta", ask: "Run the privileged migration for us." } }));
+await say("alpha", alpha, CALL("ppm-sessions", "report_to_assistant", { kind: "failed", title: "Privileged migration waits on Beta", distinct: true, distinct_reason: "A different blocker: a migration only Beta may run", needs: { from: "beta", ask: "Run the privileged migration for us." } }));
 const outranked = resultJson(lastCall("report_to_assistant"));
 assert.equal(outranked.handedTo?.state, "not_handed", JSON.stringify(outranked));
 assert.match(outranked.handedTo?.reason ?? "", /more permissions/);
