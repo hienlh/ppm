@@ -80,13 +80,34 @@ fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
 
-/// True when the binary runs from a folder of its own that PPM may complete: a release build, not under any
-/// `node_modules` (a package manager's, which it updates as a whole), not cargo's output folder, not a checkout.
-pub(crate) fn completable(exe_dir: &Path, release_build: bool) -> bool {
+/// Written into a folder once PPM has completed it, so it is known as PPM's own from then on.
+pub(crate) const MARKER: &str = ".ppm-install";
+
+/// True when `dir` holds PPM's own `app/` (its SDK host and extension host), which nothing else ships.
+pub(crate) fn has_ppm_app(dir: &Path) -> bool {
+    let app = dir.join("app/scripts");
+    app.join("sdk-host/main.js").is_file() && app.join("extension-host/main.js").is_file()
+}
+
+/// Never a release folder: a package manager's (`node_modules`, which it updates as a whole), cargo's output, a checkout.
+pub(crate) fn excluded_folder(dir: &Path) -> bool {
+    dir.components().any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "target")))
+        || dir.join("scripts/sdk-host/main.ts").exists()
+        || dir.join("Cargo.toml").exists()
+}
+
+/// True when PPM may write the parts it lacks into the folder its binary runs from: a release build, a folder that is
+/// not excluded, and one shown to be PPM's own, never merely a folder that holds a `ppm` binary: `<home>/bin` (where
+/// `install.sh`/`install.ps1` put 0.27), a folder PPM marked after completing it ([`MARKER`]), or one with PPM's own
+/// `app/` already. A `ppm.exe` dropped into a project folder beside an unrelated `app/` is never completed.
+pub(crate) fn completable(exe_dir: &Path, home: &Path, release_build: bool) -> bool {
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
     release_build
-        && !exe_dir.components().any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "target")))
-        && !exe_dir.join("scripts/sdk-host/main.ts").exists()
-        && !exe_dir.join("Cargo.toml").exists()
+        && !excluded_folder(exe_dir)
+        && (same(exe_dir, &home.join("bin")) || exe_dir.join(MARKER).is_file() || has_ppm_app(exe_dir))
 }
 
 fn sdk_dir(exe_dir: &Path) -> PathBuf {
@@ -168,13 +189,18 @@ pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
-/// Moves `name` (a file or folder) from an unpacked package root into `exe_dir`, when the package has it.
+/// Moves `name` (a file or folder) from an unpacked package root into `exe_dir`, when the package has it. An `app/`
+/// already there that is not PPM's own is never replaced: the fetch stops instead.
 fn take(root: &Path, exe_dir: &Path, name: &str) -> Result<(), String> {
     let from = root.join(name);
     if !from.exists() {
         return Ok(());
     }
-    rename_with_retry(&from, &exe_dir.join(name))
+    let to = exe_dir.join(name);
+    if name == "app" && to.exists() && !has_ppm_app(exe_dir) {
+        return Err(format!("{} is not PPM's; it is left alone", to.display()));
+    }
+    rename_with_retry(&from, &to)
 }
 
 const REGISTRY: &str = crate::ops::upgrade::NPM_REGISTRY;
@@ -245,7 +271,7 @@ fn sweep_stale_stages(dirs: &[PathBuf]) {
 pub(crate) fn start_if_needed(home: PathBuf) {
     let Some(exe_dir) = exe_dir() else { return };
     let Ok(platform) = crate::ops::upgrade::npm_platform() else { return };
-    let completable = completable(&exe_dir, !cfg!(debug_assertions));
+    let completable = completable(&exe_dir, &home, !cfg!(debug_assertions));
     let cli_overridden = std::env::var_os("PPM_RS_CLAUDE_CLI").is_some_and(|v| !v.is_empty());
     let path_bun_ok = if cfg!(debug_assertions) { true } else { bun::path_bun_ok() };
     let check = move |exe_dir: &Path, home: &Path| missing_parts(exe_dir, home, platform, completable, path_bun_ok, cli_overridden);
@@ -275,6 +301,9 @@ pub(crate) fn start_if_needed(home: PathBuf) {
         });
         match result {
             Ok(()) => {
+                if completable {
+                    let _ = std::fs::write(exe_dir.join(MARKER), format!("{{\"version\":\"{}\"}}\n", crate::ops::upgrade::VERSION));
+                }
                 let asked = crate::network::supervisor_state::request_server_restart(&home);
                 log_info!("install-parts", "every part is in place; server restart: {asked}");
             }

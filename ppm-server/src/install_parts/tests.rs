@@ -23,24 +23,46 @@ fn full_folder(dir: &Path, platform: &str) {
 }
 
 #[test]
-fn only_a_folder_of_its_own_from_a_release_build_is_completed() {
+fn only_a_folder_shown_to_be_ppms_from_a_release_build_is_completed() {
     let dir = tempfile::tempdir().unwrap();
-    let own = dir.path().join(".ppm").join("bin");
+    let home = dir.path().join(".ppm");
+    let own = home.join("bin");
     fs::create_dir_all(&own).unwrap();
-    assert!(completable(&own, true));
-    assert!(!completable(&own, false), "a debug build");
+    assert!(completable(&own, &home, true), "<home>/bin, where install.sh and install.ps1 put 0.27");
+    assert!(!completable(&own, &home, false), "a debug build");
+
+    // A ppm.exe dropped into a project folder beside an app/ of its own: never PPM's to complete.
+    let project = dir.path().join("project");
+    put(&project.join("app/index.js"), "theirs");
+    assert!(!completable(&project, &home, true));
+    // Marked by PPM, or holding PPM's own app/: PPM's.
+    put(&project.join(MARKER), "{}");
+    assert!(completable(&project, &home, true));
+    let folder = dir.path().join("ppm-rs");
+    put(&folder.join("app/scripts/sdk-host/main.js"), "");
+    put(&folder.join("app/scripts/extension-host/main.js"), "");
+    assert!(completable(&folder, &home, true));
 
     let npm = dir.path().join("node_modules/@hienlh/ppm-win32-x64");
-    fs::create_dir_all(&npm).unwrap();
-    assert!(!completable(&npm, true), "npm owns it");
-
+    put(&npm.join(MARKER), "{}");
+    assert!(!completable(&npm, &home, true), "npm owns it");
     let cargo = dir.path().join("target/release");
-    fs::create_dir_all(&cargo).unwrap();
-    assert!(!completable(&cargo, true), "cargo's output");
-
+    put(&cargo.join(MARKER), "{}");
+    assert!(!completable(&cargo, &home, true), "cargo's output");
     let checkout = dir.path().join("checkout");
     put(&checkout.join("scripts/sdk-host/main.ts"), "");
-    assert!(!completable(&checkout, true), "a checkout-shaped folder");
+    put(&checkout.join(MARKER), "{}");
+    assert!(!completable(&checkout, &home, true), "a checkout-shaped folder");
+}
+
+#[test]
+fn an_app_folder_that_is_not_ppms_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, bin) = (dir.path().join("package"), dir.path().join("bin"));
+    put(&root.join("app/scripts/sdk-host/main.js"), "new");
+    put(&bin.join("app/index.js"), "theirs");
+    assert!(take(&root, &bin, "app").unwrap_err().contains("not PPM's"));
+    assert_eq!(fs::read_to_string(bin.join("app/index.js")).unwrap(), "theirs");
 }
 
 #[test]
@@ -99,6 +121,8 @@ fn a_part_replaces_what_is_there_and_a_package_without_it_changes_nothing() {
     let (root, bin) = (dir.path().join("package"), dir.path().join("bin"));
     put(&root.join("app/new.js"), "new");
     put(&bin.join("app/old.js"), "old");
+    put(&bin.join("app/scripts/sdk-host/main.js"), "old");
+    put(&bin.join("app/scripts/extension-host/main.js"), "old");
     take(&root, &bin, "app").unwrap();
     assert!(bin.join("app/new.js").is_file());
     assert!(!bin.join("app/old.js").exists());

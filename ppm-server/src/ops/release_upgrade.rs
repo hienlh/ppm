@@ -43,10 +43,12 @@ pub(crate) fn parts() -> [&'static str; 4] {
     }
 }
 
-/// The release folder `exe` runs from, when it is one: a folder `install_parts` may complete that has its `app/`.
+/// The release folder `exe` runs from, when it is one: a release build in a folder no package manager or checkout owns,
+/// holding PPM's own `app/` (`install_parts::has_ppm_app`), so a part this swap moves is always PPM's.
 pub(crate) fn release_folder(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    (crate::install_parts::completable(dir, !cfg!(debug_assertions)) && dir.join("app").is_dir()).then(|| dir.to_path_buf())
+    (!cfg!(debug_assertions) && !crate::install_parts::excluded_folder(dir) && crate::install_parts::has_ppm_app(dir))
+        .then(|| dir.to_path_buf())
 }
 
 fn read_json(path: &Path) -> Option<Value> {
