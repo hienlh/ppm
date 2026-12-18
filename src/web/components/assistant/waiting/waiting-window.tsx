@@ -255,7 +255,7 @@ export function WaitingWindow({ metadata }: { metadata?: Record<string, unknown>
             <span aria-hidden className="grid size-12 place-items-center rounded-[14px] bg-success/15 text-success"><CheckCircle2 className="size-6" /></span>
             <h2 className="mt-2.5 text-[17px] font-semibold">{linkId ? linkError ?? "Loading card?" : loadError ? "Could not load requests" : all === null ? "Loading…" : empty ? "You're all caught up" : "Nothing matches these filters"}</h2>
             {!loadError && all !== null && <p className="text-[13px] text-text-secondary">{empty ? "New requests from your managers will show up here." : "Clear the filters to see what is waiting."}</p>}
-            {!empty && all !== null && !loadError && (project !== null || kind !== null || isExtraKind(kind)) && <button type="button" className={`${TEXT_BUTTON} mt-2 inline-flex border border-border bg-panel-2`} onClick={resetFilters}>Show everything</button>}
+            {!empty && all !== null && !loadError && (project !== null || kind !== null || isExtraKind(kind)) && <button type="button" className={`${TEXT_BUTTON} mt-2 inline-flex border border-border bg-panel`} onClick={resetFilters}>Show everything</button>}
             <div className="absolute inset-x-0 bottom-4 h-0"><WaitingToast toast={toast} /></div>
           </div>}
       </main>

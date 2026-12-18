@@ -60,7 +60,8 @@ test("the window's own files fill with bg-bg or bg-panel only: no panel-2, no ti
   const files = readdirSync(dir).filter((f) => f.endsWith(".tsx"));
   expect(files.length).toBeGreaterThan(5);
   for (const f of files) {
-    const text = readFileSync(join(dir, f), "utf8");
+    // The one allowed mention is the window's own override of the shared parts (checked below), and the comment above it.
+    const text = readFileSync(join(dir, f), "utf8").split("\n").filter((l) => !l.includes("[&_.bg-panel-2]") && !l.trimStart().startsWith("//")).join("\n");
     expect(text.includes("bg-panel-2")).toBe(false);
   }
   const pane = readFileSync(join(dir, "waiting-list-pane.tsx"), "utf8");
