@@ -256,6 +256,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 if !enabled(tool) {
                     if sessions && (tool == "report_to_assistant" || ((tool == "report_withdraw" || tool == "report_reply" || tool == crate::assistant::report_update::REPORT_UPDATE_TOOL) && (!is_manager || is_assistant))) {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
+                    } else if sessions && tool == crate::ai_messages::message_assistant::TOOL {
+                        text_result(if is_manager && !is_assistant { crate::ai_messages::guard::OFF_REFUSAL } else { crate::assistant::report_tools::NOT_A_MANAGER }, true)
                     } else if sessions && tool == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL && crate::collab::enabled(&ai, tool) {
                         text_result(crate::assistant::open_for_user::NOT_A_MANAGER, true)
                     } else if sessions && crate::collab::org_tools::is_org_tool(tool) {
@@ -292,7 +294,9 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         } else if crate::collab::schedules::is_tool(tool) {
                             crate::collab::schedules::call(s, session, tool, args).await
                         } else if tool == "report_to_assistant" {
-                            crate::assistant::report_tools::call_report(s, session, args).await
+                            crate::ai_messages::blocked::report_to_assistant(s, session, args).await
+                        } else if tool == crate::ai_messages::message_assistant::TOOL {
+                            crate::ai_messages::message_assistant::call(s, session, args).await
                         } else if tool == "report_reply" {
                             crate::assistant::report_reply::call(s, session, args).await
                         } else if tool == "report_withdraw" {
@@ -343,6 +347,8 @@ pub(crate) struct SessionToolGate {
     antigravity: bool,
     sessions: bool,
     org: (bool, bool, bool),
+    /// The user's AI-message level lets managers write to the Assistant (`ai_messages::guard`).
+    ai_messages_on: bool,
 }
 
 impl SessionToolGate {
@@ -381,7 +387,8 @@ impl SessionToolGate {
         } else {
             (false, false, false)
         };
-        Ok(Self { ai, is_manager, task_tools_off, bound, is_assistant, antigravity, sessions, org })
+        let ai_messages_on = sessions && crate::ai_messages::guard::settings(db).0 >= crate::ai_messages::guard::Level::Assistant;
+        Ok(Self { ai, is_manager, task_tools_off, bound, is_assistant, antigravity, sessions, org, ai_messages_on })
     }
 
     /// Whether `name` is listed and may run.
@@ -398,6 +405,8 @@ impl SessionToolGate {
             self.org.2
         } else if name == "report_to_assistant" {
             is_manager && !is_assistant
+        } else if name == crate::ai_messages::message_assistant::TOOL {
+            is_manager && !is_assistant && self.ai_messages_on
         } else if name == "report_reply" {
             is_manager && !is_assistant
         } else if name == "report_withdraw" {

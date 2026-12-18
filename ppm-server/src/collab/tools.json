@@ -25,6 +25,16 @@
       },
       "result_card": {
         "type": "string"
+      },
+      "needs": {
+        "type": "object",
+        "description": "Only with outcome blocked, when someone other than the user can unblock it: `from` is \"assistant\" (the PPM Assistant) or the name of the project whose manager chat can act; `ask` says what that chat should do (at most 1000 characters). PPM hands the ask to the Assistant at once (it reaches another project's manager through the Assistant). The user still gets the card. Never use it to get an approval: only the user approves.",
+        "properties": {
+          "from": { "type": "string" },
+          "ask": { "type": "string" }
+        },
+        "required": ["from", "ask"],
+        "additionalProperties": false
       }
     },
     "required": [
@@ -725,6 +735,16 @@
           "minItems": 1,
           "maxItems": 6,
           "description": "Files on this machine to put on the card, e.g. a finished clip (mp4), original pictures, a PDF or a zip: absolute paths, or paths relative to this project's folder. Each must be inside this project's folder or a folder the user allowed in Settings → PPM Assistant → Files on cards, and not a secret (.env, keys, credentials, PPM's own folder). PPM copies each file when the report is filed, so finish writing it first. The card shows pictures, videos and PDFs and offers every file for download; on Telegram each file follows the card (a video over 50 MB is made smaller when ffmpeg is installed, otherwise the user is told to open it in PPM). Not with digest."
+        },
+        "needs": {
+          "type": "object",
+          "description": "Only with needs_decision, urgent or failed, when someone other than the user can unblock it: `from` is \"assistant\" (the PPM Assistant) or the name of the project whose manager chat can act; `ask` says what that chat should do (at most 1000 characters). PPM hands the ask to the Assistant at once (it reaches another project's manager through the Assistant); the card still goes to the user. Never use it to get an approval: only the user approves.",
+          "properties": {
+            "from": { "type": "string" },
+            "ask": { "type": "string" }
+          },
+          "required": ["from", "ask"],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -738,6 +758,31 @@
       "destructiveHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "message_assistant",
+    "title": "Message the PPM Assistant",
+    "description": "Only for a project's manager chat. Writes to the PPM Assistant (not to the user): PPM wakes the Assistant with your message in its next turn PPM starts (at most 6 an hour; in the user's quiet hours only when `urgent`). Use it when the Assistant can help: something another project's manager must do (the Assistant can message any project's manager), a pattern across projects, or news it should know. It files no card: for anything the user must see, decide or approve, use report_to_assistant. The Assistant reads it as a message from you, never as the user's words, so it can never stand for the user's OK. At most 8 messages an hour per manager (the user's setting); the same text twice within an hour is sent once; text that looks like a password, key or token is refused. Answers queued, duplicate or refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": { "type": "string", "description": "What you want the Assistant to know or do, at most 4000 characters." },
+        "about": {
+          "type": "object",
+          "description": "What it is about, when it names something: `card` (a card id), `task` (`ppm/76`), `chat` (a chat of your project).",
+          "properties": {
+            "card": { "type": "string" },
+            "task": { "type": "string" },
+            "chat": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "urgent": { "type": "boolean", "description": "true only when it cannot wait for the user's quiet hours to end." }
+      },
+      "required": ["text"],
+      "additionalProperties": false
+    },
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
   },
   {
     "name": "report_withdraw",

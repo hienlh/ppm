@@ -25,6 +25,7 @@ mod cursor;
 mod specs;
 mod org;
 mod assistant;
+mod ai_messages;
 mod collab;
 mod ai_resources;
 mod card_files;

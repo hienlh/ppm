@@ -82,9 +82,12 @@ impl ChatControl for Control {
                 .ok_or_else(|| WakeError::Other("No wake notices".into()))?;
             let chat = socket::open_assistant(server.clone(), request.session_id.clone(), request.provider_id == "codex")
                 .await.map_err(|e| WakeError::Other(e.1))?;
+            // Messages from manager chats ride the opening message in a block only the server writes, so the chat shows
+            // one line per message (`ai_messages::block`); the context entry says what they are.
+            let content = format!("{}{}", request.opener, crate::ai_messages::block::encode(&request.wake_news));
             chat.submit_wake(json!({
                 "type":"message", "clientMessageId":uuid::Uuid::new_v4().to_string(),
-                "content":request.opener, "_watchTurn":true, "_wakeContext":context
+                "content":content, "_watchTurn":true, "_wakeContext":context
             })).await?;
             Ok(server.chats.assistant_canonical(&request.session_id))
         })

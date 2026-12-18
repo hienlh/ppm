@@ -17,6 +17,11 @@
       "text": "A question or decision for the user → report_to_assistant (a card on their phone). Not a question left in your reply."
     },
     {
+      "id": "message-assistant",
+      "requires": ["message_assistant"],
+      "text": "Something the PPM Assistant or another project's manager should know or do, not the user (\"nhờ Miu\", another project's chat) → message_assistant (wakes the Assistant, files no card). A blocker someone else can lift → `needs` on the card. Not for the user's decisions."
+    },
+    {
       "id": "tasks",
       "requires": ["ppm_task_create"],
       "text": "Work to track or do later (\"nhắc\", \"để sau\") → ppm_task_create (the task list the user sees). Not your own todo list."

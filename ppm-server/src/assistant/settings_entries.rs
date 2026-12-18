@@ -41,10 +41,10 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out. The rest — instructions,
 /// providers, MCP servers — must always be sent.
-const KEPT_WHEN_UNNAMED: [&str; 21] = [
+const KEPT_WHEN_UNNAMED: [&str; 23] = [
     "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
     "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai",
-    "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget",
+    "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget", "ai_messaging_level", "ai_messaging_per_hour",
 ];
 
 fn row(db: &Connection, key: &str) -> Value {
@@ -390,6 +390,23 @@ fn assistant_rows() -> Vec<Entry> {
         )
         .when(|_, after| after == &json!(false), "when it lifts the limit")
         .reason("It stops a runaway Assistant from flooding manager chats, and pauses it until you write"),
+        assistant_row(
+            "ai_messaging_level", "Which chats may message other AI chats (off / managers to me / between managers too)", direct,
+            Spec::Enum {
+                values: crate::ai_messages::guard::LEVELS.map(String::from).to_vec(),
+                labels: &[("off", "Off"), ("assistant", "Managers may message me"), ("managers", "Managers may also message each other")],
+            },
+            |s| json!(crate::ai_messages::guard::level_name(s)), |s, v| s[crate::ai_messages::guard::LEVEL_KEY] = v.clone(),
+        )
+        .when(|before, after| crate::ai_messages::guard::Level::rank_of(after) > crate::ai_messages::guard::Level::rank_of(before), "when it lets more chats message")
+        .reason("AI chats that message each other act without you; each step up lets more of them talk"),
+        assistant_row(
+            "ai_messaging_per_hour", "AI messages each manager may send in an hour", direct,
+            int(crate::ai_messages::guard::PER_HOUR_MIN, crate::ai_messages::guard::PER_HOUR_MAX, "messages"),
+            |s| json!(crate::ai_messages::guard::per_hour(s)), |s, v| s[crate::ai_messages::guard::PER_HOUR_KEY] = v.clone(),
+        )
+        .when(|before, after| matches!((before.as_f64(), after.as_f64()), (Some(b), Some(a)) if a > b), "when it raises the limit")
+        .reason("It bounds how often a manager can wake the Assistant on its own"),
         assistant_row("instructions", "Instructions", card, text(INSTRUCTIONS_MAX_CHARS), |s| s["instructions"].clone(), |s, v| s["instructions"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.name", "Persona → Name", card, Spec::Text { max_length: 32, multiline: false }, |s| s["persona"]["name"].clone(), |s, v| s["persona"]["name"] = v.clone()).reason(TRUSTED_TEXT),
         assistant_row("persona.soul", "Persona → Personality", card, text(2000), |s| s["persona"]["soul"].clone(), |s, v| s["persona"]["soul"] = v.clone()).reason(TRUSTED_TEXT),
@@ -943,6 +960,27 @@ mod tests {
         assert_eq!((entry(&db, "assistant.duplicate_card_guard").read)(&db), json!(false));
         let body = (entry(&db, "assistant.duplicate_title_percent").write)(&db, &json!(30)).body;
         assert_eq!(body["duplicate_title_percent"], 30);
+    }
+
+    /// AI messages ship at "managers may message me"; a step up asks the user, a step down does not. The hourly cap asks
+    /// only when raised.
+    #[test]
+    fn ai_messaging_level_ships_at_assistant_and_only_a_step_up_asks() {
+        let db = scratch();
+        let level = entry(&db, "assistant.ai_messaging_level");
+        assert_eq!((level.read)(&db), json!("assistant"));
+        assert_eq!(change_tier(&level, &json!("assistant"), &json!("managers")), Tier::Card);
+        assert_eq!(change_tier(&level, &json!("off"), &json!("assistant")), Tier::Card);
+        assert_eq!(change_tier(&level, &json!("managers"), &json!("off")), Tier::Direct);
+        assert_eq!(change_tier(&level, &json!("assistant"), &json!("off")), Tier::Direct);
+        let cap = entry(&db, "assistant.ai_messaging_per_hour");
+        assert_eq!((cap.read)(&db), json!(8));
+        assert_eq!(change_tier(&cap, &json!(8), &json!(12)), Tier::Card);
+        assert_eq!(change_tier(&cap, &json!(8), &json!(4)), Tier::Direct);
+        store(&db, "assistant", json!({"instructions":"hi","ai_messaging_level":"off"}));
+        assert_eq!((level.read)(&db), json!("off"));
+        let body = (level.write)(&db, &json!("managers")).body;
+        assert_eq!(body["ai_messaging_level"], "managers");
     }
 
     /// The unattended-send budget is on for everyone until someone switches it off; switching it off asks.

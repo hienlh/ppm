@@ -128,6 +128,9 @@ pub fn build(original: &Value, request: &Value, why: &Why, event: &str, scrub: &
         payload.insert("projectName".into(), json!(project));
     }
     payload.insert("filedByPpm".into(), json!(true));
+    if matches!(why, Why::Blocked { .. }) {
+        payload.insert("blocked".into(), json!(true));
+    }
     payload.insert("answersEvent".into(), json!(event));
     payload.insert("replyTo".into(), reply_to_of(original, request));
     OwedCard { kind, title, body, payload: Value::Object(payload) }
@@ -201,10 +204,13 @@ pub fn settle_in(db: &Connection, request: &Value, linked: &[String], why: Optio
     }
     let owed = build(&original, request, why.unwrap(), event, scrub);
     let id = uuid::Uuid::new_v4().to_string();
+    // A blocker is news for the PPM Assistant too: someone other than the manager may be able to lift it (ppm/373). Every
+    // other owed answer only answers the user, so it wakes nobody.
+    let wake = if matches!(why, Some(Why::Blocked { .. })) { "pending" } else { "none" };
     tx.execute(
         "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,'open','none',?8,?8)",
-        params![id, owed.kind, original["projectKey"].as_str(), original["sessionId"].as_str(), owed.title, owed.body, owed.payload.to_string(), now],
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'open',?9,?8,?8)",
+        params![id, owed.kind, original["projectKey"].as_str(), original["sessionId"].as_str(), owed.title, owed.body, owed.payload.to_string(), now, wake],
     )?;
     // A request that has its result now has its card: the notice about it goes to Telegram as that card, not as a second
     // message. One still pending (an acknowledgement, progress) keeps no link, so the result that comes later is not

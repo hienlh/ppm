@@ -374,6 +374,8 @@ fn budget_exempt(s: &Server, assistant: &str, manager_project: &str, recipient: 
     let restart = started.queue.carried_items(assistant, RESTART_SOURCE_NAME);
     let mut news = started.queue.carried_items(assistant, CARD_WAKE_SOURCE_NAME);
     news.extend(started.queue.carried_items(assistant, LATE_REPLY_SOURCE_NAME));
+    // A message the manager wrote to the Assistant (`message_assistant`) is answered the same way as its report.
+    news.extend(started.queue.carried_items(assistant, crate::ai_messages::wake_source::SOURCE_NAME));
     let target = s.chats.canonical_of(recipient);
     budget_exempt_in_items(&restart, &news, manager_project, &|id| s.chats.canonical_of(id) == target)
 }

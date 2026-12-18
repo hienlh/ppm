@@ -480,6 +480,36 @@ fn read_title_percent(raw: Option<&Value>, errors: &mut Vec<String>) -> i64 {
     }
 }
 
+/// `ai_messaging_level`: one of `off`, `assistant`, `managers`; the default when absent.
+fn read_ai_messaging_level(raw: Option<&Value>, errors: &mut Vec<String>) -> &'static str {
+    use crate::ai_messages::guard::{Level, DEFAULT_LEVEL, LEVELS};
+    match raw {
+        None | Some(Value::Null) => DEFAULT_LEVEL,
+        Some(v) => match Level::parse(v) {
+            Some(l) => LEVELS[l as usize],
+            None => {
+                errors.push("ai_messaging_level must be one of off, assistant, managers".into());
+                DEFAULT_LEVEL
+            }
+        },
+    }
+}
+
+/// `ai_messaging_per_hour`: a whole number in range; the default when absent.
+fn read_ai_messaging_per_hour(raw: Option<&Value>, errors: &mut Vec<String>) -> i64 {
+    use crate::ai_messages::guard::{PER_HOUR_DEFAULT, PER_HOUR_MAX, PER_HOUR_MIN};
+    match raw {
+        None | Some(Value::Null) => PER_HOUR_DEFAULT,
+        Some(v) => match v.as_f64().filter(|n| n.fract() == 0.0 && ((PER_HOUR_MIN as f64)..=(PER_HOUR_MAX as f64)).contains(n)) {
+            Some(n) => n as i64,
+            None => {
+                errors.push(format!("ai_messaging_per_hour must be a whole number from {PER_HOUR_MIN} to {PER_HOUR_MAX}"));
+                PER_HOUR_DEFAULT
+            }
+        },
+    }
+}
+
 fn read_main_session(raw: &Value) -> Value {
     let Some(raw) = record(raw) else { return Value::Null };
     match (raw.get("provider_id").and_then(Value::as_str), raw.get("session_id").and_then(Value::as_str)) {
@@ -568,6 +598,8 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let duplicate_card_guard = read_switch(raw, "duplicate_card_guard", true, &mut errors);
     let duplicate_title_percent = read_title_percent(raw.get("duplicate_title_percent"), &mut errors);
     let unattended_budget = read_switch(raw, "unattended_budget", crate::collab::assistant_guards::UNATTENDED_BUDGET_DEFAULT_ON, &mut errors);
+    let ai_messaging_level = read_ai_messaging_level(raw.get(crate::ai_messages::guard::LEVEL_KEY), &mut errors);
+    let ai_messaging_per_hour = read_ai_messaging_per_hour(raw.get(crate::ai_messages::guard::PER_HOUR_KEY), &mut errors);
 
     let timezone = read_time_zone(raw.get("timezone"), &mut errors);
     let permission_mode = match raw.get("permission_mode") {
@@ -602,6 +634,7 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
         "card_button_ai": card_button_ai, "report_expiry_days": report_expiry_days,
         "duplicate_card_guard": duplicate_card_guard, "duplicate_title_percent": duplicate_title_percent,
         "unattended_budget": unattended_budget,
+        "ai_messaging_level": ai_messaging_level, "ai_messaging_per_hour": ai_messaging_per_hour,
     });
     if let Some(v) = raw.get("main_session") {
         value["main_session"] = read_main_session(v);

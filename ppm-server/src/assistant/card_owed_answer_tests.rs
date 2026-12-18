@@ -64,6 +64,19 @@ fn a_card_linked_earlier_by_report_reply_counts_as_the_answer() {
     assert_eq!(card_store::read(&db, "mgr").unwrap().unwrap()["payload"]["replyTo"]["replyId"], "r1");
 }
 
+/// A blocked answer is news for the Assistant (someone else may lift it); a plain answer only answers the user.
+#[test]
+fn a_blocked_answer_wakes_the_assistant_and_says_it_is_blocked() {
+    let db = card_store::memory_db();
+    card(&db, "old", "done", "Open the design", json!({"projectName":"ppm"}));
+    let request = reply(&db, "old", "r1", json!({"channel":"ppm"}));
+    let blocked = Why::Blocked { text: "Nxsys's design chat is not ours to open.".into() };
+    let filed = settle_in(&db, &request, &[], Some(&blocked), "revision:1", &scrub, 100).unwrap().filed.expect("filed");
+    assert_eq!(filed["payload"]["blocked"], true);
+    let wake: String = db.query_row("SELECT wake FROM assistant_cards WHERE id=?", [filed["id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+    assert_eq!(wake, "pending", "the Assistant hears of a blocker");
+}
+
 #[test]
 fn with_no_card_exactly_one_is_filed_and_a_second_delivery_files_none() {
     let db = card_store::memory_db();

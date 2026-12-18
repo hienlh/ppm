@@ -158,3 +158,16 @@ SELECT coalesce(json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}
  coalesce(json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.repliedAt'),c.updated_at),c.updated_at,c.updated_at,1,1,'unknown'
 FROM assistant_cards c,json_each(CASE WHEN json_valid(c.answer_json) THEN c.answer_json ELSE '{}' END,'$.followUps') r
 WHERE c.status!='open' AND c.session_id IS NOT NULL AND json_extract(CASE WHEN json_valid(r.value) THEN r.value ELSE '{}' END,'$.state') IN ('waiting','unanswered','stopped');
+
+-- Messages one AI chat wrote to another (a manager to the PPM Assistant), kept for the wake turn that carries them and
+-- for the Assistant's history tool. Never the user's words: see `ai_messages/mod.rs`.
+CREATE TABLE IF NOT EXISTS ai_messages (
+ id TEXT PRIMARY KEY, created_at INTEGER NOT NULL,
+ from_session TEXT NOT NULL, from_project TEXT NOT NULL, from_title TEXT NOT NULL DEFAULT '', from_kind TEXT NOT NULL,
+ to_kind TEXT NOT NULL, to_project TEXT, to_session TEXT,
+ text TEXT NOT NULL, about_json TEXT, urgent INTEGER NOT NULL DEFAULT 0, body_hash TEXT NOT NULL,
+ via TEXT NOT NULL DEFAULT 'tool', state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ delivered_at INTEGER, note TEXT
+);
+CREATE INDEX IF NOT EXISTS ai_messages_pending ON ai_messages(to_kind,state,created_at);
+CREATE INDEX IF NOT EXISTS ai_messages_sender ON ai_messages(from_session,created_at);

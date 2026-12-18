@@ -280,6 +280,11 @@ fn quiet_now(s: &Server) -> Result<bool, String> {
     Ok(super::quiet_hours::in_quiet(now_ms(), &super::quiet_hours::Quiet::from_settings(&settings), settings["timezone"].as_str()))
 }
 
+/// Whether the user's quiet hours hold PPM's own turns now (settings that cannot be read count as quiet).
+pub(crate) fn in_quiet_hours(s: &Server) -> bool {
+    quiet_now(s).unwrap_or(true)
+}
+
 pub fn wake_deps(s: &Server, control: Arc<dyn ChatControl>) -> WakeDeps {
     let mut deps = WakeDeps::new(control, Arc::new(now_ms));
     let (p, c, q, w) = (s.clone(), s.clone(), s.clone(), s.clone());
@@ -402,6 +407,8 @@ fn card_wake_news(row: &PendingCardRow) -> Value {
         }
     }
     let report_kind = match row.kind.as_str() {
+        // A manager's blocked answer, filed by PPM as a report (`card_owed_answer`).
+        _ if row.payload["blocked"] == true => "blocked",
         "done" | "failed" | "urgent" | "digest" => row.kind.as_str(),
         _ => "done",
     };
@@ -842,6 +849,8 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     }));
     queue.add_source(news_source);
     queue.add_source(CardWakeSource::new(s.clone()));
+    // Messages managers wrote to the Assistant (`message_assistant`, a blocked card's `needs`).
+    queue.add_source(crate::ai_messages::wake_source::AiMessageSource::new(s.clone()));
     // Late replies (`createLateReplySource`): a manager answering a message nobody waited for, news for the asker.
     let late = {
         let cl = s.clone();

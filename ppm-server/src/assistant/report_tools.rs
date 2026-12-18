@@ -301,14 +301,14 @@ pub fn is_reporting_manager(db: &Connection, session_id: &str) -> rusqlite::Resu
 }
 
 #[derive(Clone)]
-pub(super) struct ManagerRow {
-    pub(super) session_id: String,
-    pub(super) project_key: String,
-    pub(super) project_path: String,
-    pub(super) project_name: String,
+pub(crate) struct ManagerRow {
+    pub(crate) session_id: String,
+    pub(crate) project_key: String,
+    pub(crate) project_path: String,
+    pub(crate) project_name: String,
 }
 
-pub(super) fn manager_for_session(db: &Connection, session_id: &str) -> rusqlite::Result<Option<ManagerRow>> {
+pub(crate) fn manager_for_session(db: &Connection, session_id: &str) -> rusqlite::Result<Option<ManagerRow>> {
     let row: Option<(String, String, String)> = db
         .query_row(
             "SELECT m.session_id, m.project_key, m.project_path FROM manager_chats m

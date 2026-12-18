@@ -8,7 +8,7 @@ use crate::{
 use serde_json::{Map, Value};
 pub fn args_error(a: &Map<String, Value>) -> Option<String> {
     if a.keys()
-        .any(|k| !matches!(k.as_str(), "card" | "reply_id" | "body" | "outcome" | "result_card"))
+        .any(|k| !matches!(k.as_str(), "card" | "reply_id" | "body" | "outcome" | "result_card" | "needs"))
     {
         return Some("Unknown report_reply field".into());
     }
@@ -28,6 +28,9 @@ pub fn args_error(a: &Map<String, Value>) -> Option<String> {
     {
         return Some("Invalid result_card".into());
     }
+    if a.get("needs").is_some_and(|n| !n.is_null()) && a["outcome"] != "blocked" {
+        return Some("`needs` goes only with outcome blocked".into());
+    }
     None
 }
 pub async fn call(s: Server, session: String, raw: Value) -> Result<Value, Failure> {
@@ -35,6 +38,12 @@ pub async fn call(s: Server, session: String, raw: Value) -> Result<Value, Failu
     if let Some(e) = args_error(&a) {
         return Ok(text_result(&e, true));
     }
+    // Who can lift the blocker, when it is not the user: checked before anything changes, handed over after.
+    let needs = match crate::ai_messages::blocked::check(&s, &session, &raw, Ok(())).await {
+        Ok(n) => n,
+        Err(e) => return Ok(text_result(&e, true)),
+    };
+    let caller_session = session.clone();
     let (reference, linked) = (
         a["card"].as_str().unwrap().to_owned(),
         a.get("result_card").and_then(Value::as_str).map(str::to_owned),
@@ -59,8 +68,8 @@ pub async fn call(s: Server, session: String, raw: Value) -> Result<Value, Failu
         Ok(v) => v,
         Err(e) => return Ok(text_result(&e, true)),
     };
-    let out = super::card_reply_service::answer(
-        s,
+    let mut out = super::card_reply_service::answer(
+        s.clone(),
         &card,
         a["reply_id"].as_str().unwrap(),
         a["body"].as_str().unwrap(),
@@ -68,6 +77,9 @@ pub async fn call(s: Server, session: String, raw: Value) -> Result<Value, Failu
         linked.as_deref(),
     )
     .await?;
+    if let Some((from, ask)) = needs {
+        out["handedTo"] = crate::ai_messages::blocked::hand(&s, &caller_session, &card, from, ask, false).await?;
+    }
     Ok(text_result(&out.to_string(), false))
 }
 #[cfg(test)]
@@ -103,8 +115,13 @@ mod tests {
             v.as_object_mut().unwrap().remove(key);
             assert!(args_error(v.as_object().unwrap()).is_some());
         }
-        let mut v = valid;
+        let mut v = valid.clone();
         v["approve"] = json!(true);
         assert!(args_error(v.as_object().unwrap()).is_some());
+        let mut v = valid;
+        v["needs"] = json!({"from":"assistant","ask":"Open it"});
+        assert!(args_error(v.as_object().unwrap()).unwrap().contains("only with outcome blocked"));
+        v["outcome"] = json!("blocked");
+        assert!(args_error(v.as_object().unwrap()).is_none());
     }
 }

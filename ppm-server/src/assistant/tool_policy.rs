@@ -35,6 +35,7 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         "mcp__ppm-assistant__chat_list_sessions",
         "mcp__ppm-assistant__chat_search",
         "mcp__ppm-assistant__chat_read_messages",
+        "mcp__ppm-assistant__ai_messages_read",
         "mcp__ppm-assistant__db_list_connections",
         "mcp__ppm-assistant__db_query",
         "mcp__ppm-assistant__ui_get_state",

@@ -339,6 +339,8 @@ impl WakeQueue {
             WATCH_OPENER
         } else if wake_news.iter().all(|n| n["kind"] == "restart") {
             RESTART_OPENER
+        } else if wake_news.iter().all(|n| n["kind"] == "ai_message") {
+            crate::ai_messages::wake_source::OPENER
         } else {
             NEWS_OPENER
         };
