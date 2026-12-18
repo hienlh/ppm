@@ -108,8 +108,10 @@ fn message(db: &Connection, caller: &ManagerRow, text: &str, about: Option<Value
 }
 
 /// When the Assistant will read it, as the sender is told.
-fn wakes_hint(s: &Server, urgent: bool) -> &'static str {
-    if urgent || !crate::assistant::startup::in_quiet_hours(s) {
+fn wakes_hint(quiet: bool, urgent: bool, has_main: bool) -> &'static str {
+    if !has_main {
+        "when the PPM Assistant has a main chat again: it has none now, so the message waits"
+    } else if urgent || !quiet {
         "soon: the Assistant reads it in its next turn PPM starts (at most 6 such turns an hour)"
     } else {
         "after the user's quiet hours end (mark it urgent only if it cannot wait)"
@@ -122,7 +124,6 @@ pub(crate) async fn call(s: Server, session: String, raw: Value) -> Result<Value
         Err(e) => return Ok(text_result(&e, true)),
     };
     let now = crate::assistant::startup::now_ms();
-    let urgent = args.urgent;
     let out = api::db(s.clone(), move |db| {
         let Some(caller) = manager_for_session(db, &session)? else {
             return Ok(Err(NOT_A_MANAGER.to_owned()));
@@ -134,10 +135,15 @@ pub(crate) async fn call(s: Server, session: String, raw: Value) -> Result<Value
         }
         let m = message(db, &caller, &args.text, args.about.map(Value::Object), args.urgent, "tool");
         let (outcome, paused_now) = enqueue(db, &m, now)?;
-        Ok(Ok((outcome, paused_now.then(|| (m.from_session.clone(), m.from_title.clone())))))
+        // What the sender is told about when it is read, from the same connection (no database call on this thread).
+        let settings = crate::assistant::settings::stored(db).unwrap_or(Value::Null);
+        let quiet = crate::assistant::quiet_hours::in_quiet(now, &crate::assistant::quiet_hours::Quiet::from_settings(&settings), settings["timezone"].as_str());
+        let has_main = crate::assistant::sessions::main_id(db).ok().flatten().is_some();
+        let hint = wakes_hint(quiet, args.urgent, has_main);
+        Ok(Ok((outcome, paused_now.then(|| (m.from_session.clone(), m.from_title.clone())), hint)))
     })
     .await?;
-    let (outcome, paused) = match out {
+    let (outcome, paused, hint) = match out {
         Ok(o) => o,
         Err(e) => return Ok(text_result(&e, true)),
     };
@@ -148,7 +154,7 @@ pub(crate) async fn call(s: Server, session: String, raw: Value) -> Result<Value
     match &outcome {
         Outcome::Queued(_) => {
             super::wake_source::schedule(&s);
-            body["wakes"] = json!(wakes_hint(&s, urgent));
+            body["wakes"] = json!(hint);
         }
         Outcome::Duplicate(_) => body["note"] = json!("The same message already went to the Assistant within the hour; nothing was sent again."),
         Outcome::Refused(_) => {}
