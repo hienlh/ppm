@@ -222,6 +222,20 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
+/// Why a manual switch of chat `id` onto `record` is refused for its usage caps, if it is. A Fable chat's turns also
+/// count the account's Fable weekly cap, so the switch counts it too.
+fn switch_cap_refusal(c: &Connection, provider: &str, id: &str, record: &Value) -> rusqlite::Result<Option<Failure>> {
+    let fable = provider == "claude" && crate::accounts::usage_caps::is_fable_model(crate::chat::session_picks::stored(c, id)?.0.as_deref());
+    let Some(b) = crate::accounts::usage_caps::block_for(c, provider, record, chrono::Utc::now().timestamp_millis(), fable) else { return Ok(None) };
+    let label = crate::accounts::usage_caps::label_of(record);
+    let why = if b.early {
+        format!("{label} is close to its {}% {} cap and likely to reach it before the next usage reading", b.cap, b.window.label())
+    } else {
+        format!("{label} is at its {}% {} cap", b.cap, b.window.label())
+    };
+    Ok(Some(Failure(crate::accounts::usage_caps::REFUSAL_STATUS, why)))
+}
+
 async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
     let body = lenient(&body);
     if body.is_null() {
@@ -238,12 +252,8 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
         let account_id=body["accountId"].as_str().unwrap_or_default();
         // A switch onto an account at its own usage cap is refused: the chat's next turn would only move it away again.
         if let Some(record)=crate::accounts::store::account(c,provider,account_id)? {
-            let caps=crate::accounts::usage_caps::block_for(c,provider,&record,chrono::Utc::now().timestamp_millis(),false);
-            if let Some(b)=caps {
-                let label=crate::accounts::usage_caps::label_of(&record);
-                let why=if b.early {format!("{label} is close to its {}% {} cap and likely to reach it before the next usage reading",b.cap,b.window.label())}
-                    else {format!("{label} is at its {}% {} cap",b.cap,b.window.label())};
-                return Err(Failure(crate::accounts::usage_caps::REFUSAL_STATUS,why));
+            if let Some(refusal)=switch_cap_refusal(c,provider,&id,&record)? {
+                return Err(refusal);
             }
         }
         crate::accounts::bind(c,&id,provider,account_id)?;
@@ -855,6 +865,31 @@ fn _keep(_: &dyn Read) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A manual switch counts the Fable cap only for a chat on a Fable model: such a chat could otherwise be moved onto an
+    /// account its next turn would leave at once.
+    #[tokio::test]
+    async fn a_fable_chat_is_not_switched_onto_an_account_at_its_fable_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        crate::accounts::seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        let db = server._db_anchor.lock().unwrap();
+        let usage = json!({"session":{"utilization":0.1},"weekly":{"utilization":0.3},"weeklyScoped":[{"label":"Fable","utilization":0.95}]});
+        db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)", rusqlite::params!["a2", usage.to_string()]).unwrap();
+        let mut record = crate::accounts::store::account(&db, "claude", "a2").unwrap().unwrap();
+        record["usageCaps"] = json!({"fable": 90});
+        crate::accounts::store::update(&db, "claude", &record).unwrap();
+        crate::chat::session_picks::store_model(&db, "s-opus", "claude-opus-5-5").unwrap();
+        crate::chat::session_picks::store_model(&db, "s-fable", "claude-fable-5-2").unwrap();
+        assert!(switch_cap_refusal(&db, "claude", "s-opus", &record).unwrap().is_none(), "an Opus chat does not spend the Fable limit");
+        assert!(switch_cap_refusal(&db, "claude", "s-unpicked", &record).unwrap().is_none(), "a chat with no stored model is not a Fable chat");
+        let refused = switch_cap_refusal(&db, "claude", "s-fable", &record).unwrap().expect("a Fable chat is refused");
+        assert_eq!(refused.0, StatusCode::CONFLICT);
+        assert!(refused.1.contains("Fable weekly cap"), "{}", refused.1);
+        // The same account under a plain weekly cap holds every chat, Fable or not.
+        record["usageCaps"] = json!({"weekly": 25});
+        assert!(switch_cap_refusal(&db, "claude", "s-opus", &record).unwrap().is_some());
+    }
 
     #[test]
     fn voice_upload_receipt_roundtrips_and_enforces_path_ttl_skew_and_format() {
