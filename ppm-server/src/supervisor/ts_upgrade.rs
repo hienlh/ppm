@@ -73,6 +73,9 @@ pub struct Handover {
     pub own_exe: Option<PathBuf>,
     /// No database of this build exists in the home yet (`no_rs_database`).
     pub fresh: bool,
+    /// When 0.27's `status.json` was last written (ms since the epoch): a process 0.27 names there and that started
+    /// after it is not 0.27's but whatever took its PID since.
+    pub status_written_ms: Option<u64>,
 }
 
 /// Runs the takeover for the supervisor of `rs_home` when it has not run there yet. Returns the log lines of what it
@@ -154,7 +157,13 @@ fn here(home: &Path) -> Handover {
         own_pid: std::process::id(),
         own_exe: std::env::current_exe().ok(),
         fresh: no_rs_database(home),
+        status_written_ms: written_ms(&home.join("status.json")),
     }
+}
+
+fn written_ms(path: &Path) -> Option<u64> {
+    let t = fs::metadata(path).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
 /// True while no database of this build exists in `home` (`ppm-rs.db`, `ppm-rs.<profile>.db`): nothing of this build has
@@ -241,14 +250,18 @@ fn handoff_target(status: &Map<String, Value>, h: &Handover) -> Option<u32> {
     ok.then_some(ts_supervisor)
 }
 
-/// Why this supervisor cannot start yet: 0.27's server or supervisor is still alive.
+/// Why this supervisor cannot start yet: 0.27's server or supervisor is still alive. Refusing needs no proof that it is
+/// 0.27 (stopping does, `ts_mode_from`): any live process the status names with that mode word blocks the start,
+/// unless it is provably this build's own (`own_build`). Importing under a live 0.27 would split the data: on Linux and
+/// macOS 0.27 goes on writing into the database renamed to its backup.
 fn still_running(status: &Map<String, Value>, h: &Handover) -> Option<String> {
     for (key, mode, what) in [("pid", "__serve__", "server"), ("supervisorPid", "__supervise__", "supervisor")] {
         let Some(pid) = pid_at(status, key) else { continue };
         if pid == h.own_pid || Some(pid) == h.shim || !super::is_pid_running(pid) {
             continue;
         }
-        if is_ts_mode(pid, mode, h) {
+        let Some(args) = proc_info::args(pid) else { continue };
+        if args.iter().any(|a| a == mode) && !own_build(proc_info::exe(pid).as_deref(), h, proc_info::started_before(pid, h.own_pid)) {
             return Some(format!("PPM 0.27's {what} is still running (PID {pid})"));
         }
     }
@@ -301,12 +314,25 @@ pub(crate) fn process_exe(pid: u32) -> Option<PathBuf> {
     proc_info::exe(pid)
 }
 
+/// True when a process running `exe` is provably this build's own: this very binary, and not an older process in a
+/// folder this build has never run in (which, from the same path, is 0.27's compiled binary).
+fn own_build(exe: Option<&Path>, h: &Handover, started_before_self: bool) -> bool {
+    match (exe, h.own_exe.as_deref()) {
+        (Some(exe), Some(own)) => same_path(exe, own) && !(h.fresh && started_before_self),
+        _ => false,
+    }
+}
+
 /// True when `pid` provably runs PPM 0.27's `mode` (`__edge__`, `__serve__`…): see [`ts_mode_from`].
 fn is_ts_mode(pid: u32, mode: &str, h: &Handover) -> bool {
     let seen = proc_info::args(pid).map(|args| Seen {
         args,
         exe: proc_info::exe(pid),
         started_before_self: proc_info::started_before(pid, h.own_pid),
+        started_before_status: match (proc_info::started_at_ms(pid), h.status_written_ms) {
+            (Some(started), Some(written)) => started <= written + 1_000,
+            _ => false,
+        },
     });
     ts_mode_from(seen.as_ref(), mode, h.own_exe.as_deref(), h.fresh, &in_ppm_package)
 }
@@ -319,6 +345,8 @@ struct Seen {
     /// renamed path, `ppm.exe.old` after 0.27's own updater swapped it).
     exe: Option<PathBuf>,
     started_before_self: bool,
+    /// It started before 0.27 last wrote its `status.json`: the PID 0.27 recorded was still this process's then.
+    started_before_status: bool,
 }
 
 /// Whether a process is PPM 0.27 running `mode`. The mode word must be one of its arguments, and one of two proofs must
@@ -330,7 +358,8 @@ struct Seen {
 ///   `install.ps1`) ran from until its updater put this binary there: the same path once ` (deleted)` (Linux) or `.old`
 ///   (Windows) is taken off. This build's own processes run from that path too, so this proof also needs the process to
 ///   have started before this one, in a folder where this build has no database yet (`Handover::fresh`): the takeover
-///   runs before this supervisor starts anything.
+///   runs before this supervisor starts anything. And it must have started before 0.27 last wrote its status, or the
+///   PID 0.27 recorded may since belong to another PPM run from the same binary.
 fn ts_mode_from(
     seen: Option<&Seen>,
     mode: &str,
@@ -347,7 +376,7 @@ fn ts_mode_from(
         (Some(exe), Some(own)) => same_path(&strip_replaced_marks(exe), own),
         _ => false,
     };
-    ts_code || (fresh && s.started_before_self && same_binary())
+    ts_code || (fresh && s.started_before_self && s.started_before_status && same_binary())
 }
 
 /// A TypeScript entry file of a source tree (`…/src/…/*.ts`).
@@ -488,6 +517,15 @@ mod proc_info {
         matches!((started(pid), started(other)), (Some(a), Some(b)) if a < b)
     }
 
+    /// When the process started, in ms since the epoch: the boot time (`btime`) plus its start in clock ticks (100 a
+    /// second, `USER_HZ` on every Linux PPM runs on).
+    #[cfg(target_os = "linux")]
+    pub fn started_at_ms(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let btime: u64 = stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+        Some(btime * 1_000 + started(pid)? * 10)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn is_cloudflared(pid: u32) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "cloudflared")
@@ -527,6 +565,13 @@ mod proc_info {
     #[cfg(not(target_os = "linux"))]
     pub fn started_before(pid: u32, other: u32) -> bool {
         matches!((age_secs(pid), age_secs(other)), (Some(a), Some(b)) if a > b)
+    }
+
+    /// When the process started, in ms since the epoch, to the second (`ps` gives its age in seconds).
+    #[cfg(not(target_os = "linux"))]
+    pub fn started_at_ms(pid: u32) -> Option<u64> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+        Some(now.saturating_sub(age_secs(pid)? * 1_000))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -569,6 +614,12 @@ mod proc_info {
 
     pub fn is_cloudflared(pid: u32) -> bool {
         entry(pid).is_some_and(|e| e.name == "cloudflared")
+    }
+
+    /// When the process started, in ms since the epoch (its creation `FILETIME`, 100 ns since 1601).
+    pub fn started_at_ms(pid: u32) -> Option<u64> {
+        let t = entry(pid)?.create_time_100ns;
+        (t / 10_000).checked_sub(11_644_473_600_000)
     }
 
     /// The executable's full path (`QueryFullProcessImageNameW`, which follows a rename: 0.27's updater leaves its
@@ -653,7 +704,12 @@ mod identity_tests {
     use super::*;
 
     fn seen(args: &[&str], exe: Option<&str>, started_before_self: bool) -> Seen {
-        Seen { args: args.iter().map(|a| (*a).to_owned()).collect(), exe: exe.map(PathBuf::from), started_before_self }
+        Seen {
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            exe: exe.map(PathBuf::from),
+            started_before_self,
+            started_before_status: true,
+        }
     }
 
     const OWN: &str = "/home/u/.ppm/bin/ppm";
@@ -680,10 +736,34 @@ mod identity_tests {
         // This binary's path, but not older than this process, or in a folder this build already uses: this build's own.
         assert!(!judge(&seen(&[OWN, "__edge__"], Some(OWN), false), true));
         assert!(!judge(&seen(&[OWN, "__edge__"], Some(OWN), true), false));
+        // This binary's path and older, but started after 0.27 last wrote its status: a PID 0.27 recorded that another
+        // PPM from the same binary has taken since.
+        let reused = Seen { started_before_status: false, ..seen(&[OWN, "__edge__"], Some(OWN), true) };
+        assert!(!judge(&reused, true));
         // An unknown executable never proves the second case; no mode word, nothing at all.
         assert!(!judge(&seen(&[OWN, "__edge__"], None, true), true));
         assert!(!judge(&seen(&bun[..3], Some("/usr/bin/bun"), true), true));
         assert!(!ts_mode_from(None, "__edge__", Some(Path::new(OWN)), true, &|_| true));
+    }
+
+    /// Refusing to start needs no proof: only a process provably this build's own (this binary, and not an older one in
+    /// a folder this build never ran in) is let through.
+    #[test]
+    fn only_this_builds_own_process_does_not_refuse_the_start() {
+        let h = |fresh| Handover {
+            ts_home: PathBuf::from("/h"),
+            rs_home: PathBuf::from("/h"),
+            shim: None,
+            managed: false,
+            own_pid: 1,
+            own_exe: Some(PathBuf::from(OWN)),
+            fresh,
+            status_written_ms: None,
+        };
+        assert!(own_build(Some(Path::new(OWN)), &h(false), true), "this build's running server");
+        assert!(!own_build(Some(Path::new(OWN)), &h(true), true), "0.27's binary at this path, in a fresh folder");
+        assert!(!own_build(Some(Path::new("/home/u/.ppm/bin/ppm-0.27")), &h(false), false), "another binary");
+        assert!(!own_build(None, &h(false), false), "an executable that cannot be read refuses");
     }
 
     #[test]
@@ -841,6 +921,7 @@ mod tests {
             own_pid: std::process::id(),
             own_exe: std::env::current_exe().ok(),
             fresh: false,
+            status_written_ms: None,
         }
     }
 
