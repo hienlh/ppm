@@ -105,10 +105,10 @@ pub struct AutoStartMetadata {
 pub fn user_home_dir() -> storage::Result<PathBuf> {
     #[cfg(unix)]
     let home = env::var_os("HOME").filter(|v| !v.is_empty());
+    // Windows: the same folder the data folder hangs from (`storage::windows_user_home`), so `run-ppm.vbs` and
+    // `autostart.json` sit in the data folder PPM uses.
     #[cfg(windows)]
-    let home = env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    let home = storage::windows_user_home().map(PathBuf::into_os_string);
     home.map(PathBuf::from)
         .ok_or_else(|| "HOME or USERPROFILE is required".into())
 }

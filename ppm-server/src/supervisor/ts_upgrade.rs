@@ -160,12 +160,7 @@ fn here(home: &Path) -> Handover {
 /// True while no database of this build exists in `home` (`ppm-rs.db`, `ppm-rs.<profile>.db`): nothing of this build has
 /// run there, so an old PPM process the status names can only be 0.27's.
 fn no_rs_database(home: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(home) else { return true };
-    !entries.flatten().any(|e| {
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with("ppm-rs") && name.ends_with(".db")
-    })
+    !crate::storage::has_rs_database(home)
 }
 
 fn take_over_once(h: &Handover) -> Result<Vec<String>, String> {
