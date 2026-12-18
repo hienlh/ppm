@@ -34,7 +34,9 @@ export function RemoteDesktopSecureScreenPanel({ active, className, onUnlockAdmi
   className?: string;
   onUnlockAdmin?: () => void;
 }) {
-  const shown = useLingering(active && !!onUnlockAdmin, UNLOCK_LINGER_MS) || active;
+  const lingering = useLingering(active && !!onUnlockAdmin, UNLOCK_LINGER_MS);
+  // The card outlives the prompt only to keep the button; without a button there is nothing to keep.
+  const shown = active || (lingering && !!onUnlockAdmin);
   if (!shown) return null;
   return (
     <div

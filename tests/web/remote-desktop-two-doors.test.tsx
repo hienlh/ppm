@@ -129,7 +129,10 @@ test("the secure-screen card keeps today's text without the service and offers U
     expect(button?.textContent).toContain(unlock.UNLOCK_ADMIN_LABEL);
     await click(button);
     expect(pressed).toBe(1);
-    // Not shown at all while no secure screen is up.
+    // A prompt that has just closed leaves the card (and its button) for a few seconds ...
+    await withService.rerender(<RemoteDesktopSecureScreenPanel active={false} onUnlockAdmin={() => { pressed += 1; }} />);
+    expect(withService.container.querySelector('[data-testid="remote-desktop-unlock-admin"]')).not.toBeNull();
+    // ... but nothing lingers once there is no button to offer.
     await withService.rerender(<RemoteDesktopSecureScreenPanel active={false} />);
     expect(withService.container.querySelector('[data-testid="remote-desktop-secure-screen"]')).toBeNull();
   } finally { await withService.unmount(); }
@@ -171,17 +174,20 @@ test("the phone's Ctrl+Alt+Del prompt offers Unlock, hands over, and can be dism
 const realFetch = globalThis.fetch;
 let posted: Array<Record<string, unknown>> = [];
 let serviceState = "on";
+// No service address: the admin door decides at once instead of probing the page for three seconds.
+let omitDirect = false;
 
 beforeEach(() => {
   posted = [];
   serviceState = "on";
+  omitDirect = false;
   useRemoteDesktopDoor.getState().reset();
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/api/console-host/status")) {
       return Response.json({ ok: true, data: {
         supported: true, service: serviceState, relayEnabled: true,
-        directOrigin: "https://e2e-pc.tail0.ts.net:8444", directListening: true,
+        ...(omitDirect ? {} : { directOrigin: "https://e2e-pc.tail0.ts.net:8444", directListening: true }),
         paths: { counts: {}, fallbacks: 0 },
       } });
     }
@@ -221,6 +227,7 @@ test("with the service on, the box opens PPM's own viewer at once: no probing fr
 });
 
 test("Unlock unmounts the ordinary viewer before the admin door mounts, and Back returns to it", async () => {
+  omitDirect = true;
   const view = await mount(<ConsoleHostContainer renderOrdinary={(ctx) => <Ordinary ctx={ctx} />} />);
   try {
     await until(() => !!view.container.querySelector('[data-testid="to-admin"]'), "unlock button");
