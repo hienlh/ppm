@@ -43,8 +43,11 @@ const q = (s) => `'${String(s).replaceAll("'", "''")}'`;
 
 const children = [];
 process.on("exit", () => { for (const c of children) { try { process.kill(c.pid, "SIGTERM"); } catch { /* gone */ } } });
+// A stand-in `agy` so the Antigravity provider is available, which is what puts its tab in Settings → Accounts.
+writeFileSync(join(bin, "agy"), "#!/bin/sh\nexit 1\n");
+chmodSync(join(bin, "agy"), 0o755);
 const env = {
-  HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), SHELL: "/bin/bash", LANG: "C.UTF-8",
+  ANTIGRAVITY_AGY_EXE: join(bin, "agy"), HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), SHELL: "/bin/bash", LANG: "C.UTF-8",
   PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(":"),
   HTTPS_PROXY: "http://127.0.0.1:9", HTTP_PROXY: "http://127.0.0.1:9", NO_PROXY: "127.0.0.1,localhost",
 };
