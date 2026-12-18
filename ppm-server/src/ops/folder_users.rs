@@ -95,7 +95,7 @@ pub(crate) fn list() -> Vec<Proc> {
             .into_iter()
             .map(|e| {
                 let exe = matches!(e.name.as_str(), "ppm" | "ppm-walk" | "claude")
-                    .then(|| crate::supervisor::ts_upgrade::process_exe(e.pid))
+                    .then(|| crate::supervisor::ts_upgrade::process_exe_created(e.pid, e.create_time_100ns))
                     .flatten();
                 Proc { pid: e.pid, ppid: e.ppid, exe }
             })
@@ -107,9 +107,23 @@ pub(crate) fn list() -> Vec<Proc> {
     }
 }
 
-/// `Err` naming another PPM that runs from `dir` (see the module comment).
+/// The modes a PPM runs as for as long as it serves: a supervisor, a server, an edge or a share host. A `ppm` command
+/// (`ppm logs -f`, the `\PPM` task's watchdog run) or a Claude CLI does not make a folder another PPM's, and Windows
+/// renames a running executable anyway.
+const SERVING_MODES: [&str; 4] = ["__supervise__", "__serve__", "__edge__", "__share_host__"];
+
+/// A process gone since the listing does not count; one whose command line cannot be read (another account's,
+/// elevated) does, since nothing shows it is not a serving PPM.
+fn serves(pid: u32) -> bool {
+    let Some(p) = crate::platform::ProcessId::from_raw(pid as i32).and_then(crate::platform::PinnedProcess::open) else {
+        return false;
+    };
+    p.cmdline_args().is_none_or(|args| args.iter().any(|a| SERVING_MODES.contains(&a.as_str())))
+}
+
+/// `Err` naming another PPM that serves from `dir` (see the module comment).
 pub(crate) fn refuse_if_shared(dir: &Path, home: &Path) -> Result<(), String> {
-    let others = foreign(&list(), dir, &own_pids(home));
+    let others: Vec<u32> = foreign(&list(), dir, &own_pids(home)).into_iter().filter(|&pid| serves(pid)).collect();
     if others.is_empty() {
         return Ok(());
     }

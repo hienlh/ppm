@@ -309,9 +309,10 @@ fn leftover_name(key: &str) -> &'static str {
     }
 }
 
-/// The executable `pid` runs, as the process table gives it (`folder_users`).
-pub(crate) fn process_exe(pid: u32) -> Option<PathBuf> {
-    proc_info::exe(pid)
+/// The executable a Windows process runs, for a table row already read (`folder_users`).
+#[cfg(windows)]
+pub(crate) fn process_exe_created(pid: u32, created: u64) -> Option<PathBuf> {
+    proc_info::exe_created(pid, created)
 }
 
 /// True when a process running `exe` is provably this build's own: this very binary, and not an older process in a
@@ -626,6 +627,11 @@ mod proc_info {
     /// running `ppm.exe` as `ppm.exe.old`), read on a handle whose creation time matches the table's, so a PID reused
     /// since the table was read is never described.
     pub fn exe(pid: u32) -> Option<PathBuf> {
+        exe_created(pid, entry(pid)?.create_time_100ns)
+    }
+
+    /// [`exe`] for a process whose creation time the caller already read from the table.
+    pub fn exe_created(pid: u32, created: u64) -> Option<PathBuf> {
         use std::ffi::c_void;
         use std::os::windows::ffi::OsStringExt;
         #[repr(C)]
@@ -639,7 +645,6 @@ mod proc_info {
             fn GetProcessTimes(h: *mut c_void, c: *mut FileTime, e: *mut FileTime, k: *mut FileTime, u: *mut FileTime) -> i32;
         }
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        let created = entry(pid)?.create_time_100ns;
         // SAFETY: plain Win32 calls on a handle opened and closed here; the buffer outlives the call that fills it.
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);

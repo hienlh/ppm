@@ -103,7 +103,8 @@ pub(crate) fn refusal_message(home: &Path, db_file: &str, holders: &LiveHolders,
     };
     format!(
         "refusing to start: a running PPM (pid {pids}) already uses {} in {}.{why} For a scratch run set \
-         PPM_RS_HOME to a new empty folder (for example PPM_RS_HOME=$(mktemp -d)/ppm-rs) and HOME to a scratch folder. \
+         PPM_RS_HOME to a new empty folder (for example PPM_RS_HOME=$(mktemp -d)/ppm-rs) and HOME to a scratch folder \
+         (on Windows HOME does not move the data folder, which follows USERPROFILE: PPM_RS_HOME is what isolates). \
          To reach this live folder on purpose, set {ALLOW_ENV}=1.",
         db_file,
         home.display()

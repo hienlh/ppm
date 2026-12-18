@@ -161,6 +161,7 @@ pub(crate) fn has_rs_database(dir: &Path) -> bool {
 /// it, so `USERPROFILE` wins. The one exception keeps a Rust install that already lives under `HOME`: when only
 /// `HOME\.ppm` holds a database of this build, it stays there (ppm/285). `PPM_HOME`/`PPM_RS_HOME` are decided before
 /// this and always win.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn pick_windows_home(
     home: Option<PathBuf>,
     profile: Option<PathBuf>,
@@ -198,7 +199,8 @@ pub(crate) fn pick_windows_home(
 pub(crate) fn windows_user_home() -> Option<PathBuf> {
     let var = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let (base, note) = pick_windows_home(var("HOME"), var("USERPROFILE"), &has_rs_database)?;
-    if let Some(note) = note {
+    // Said only when HOME is kept (an existing Rust install there): following USERPROFILE is the ordinary case.
+    if let Some(note) = note.filter(|n| n.contains("keeping the data")) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| log_info!("storage", "{note}"));
     }

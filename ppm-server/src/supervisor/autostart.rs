@@ -203,6 +203,7 @@ pub fn isolated_home_override(user_home: &Path) -> Option<String> {
 
 /// Why `data_dir` is not the account's own data folder (`<profile>/<dir_name>`), or `None` when it is. An unknown
 /// profile counts as not the account's: refusing to touch the task is safe, rewriting the wrong one is not.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn not_the_accounts_folder(data_dir: &Path, profile: Option<&Path>, dir_name: &str) -> Option<String> {
     let Some(profile) = profile else {
         return Some("the account's profile folder cannot be read".into());
@@ -250,10 +251,14 @@ pub fn is_isolated_home(user_home: &Path) -> bool {
 }
 
 fn skip_isolated(action: &str, override_val: &str) -> String {
-    let msg = format!(
-        "Auto-start {action} skipped: {} is isolated ({override_val}) — refusing to modify the real service manager",
-        home_var()
-    );
+    let msg = if override_val.contains(" is not this account's ") || override_val.contains("profile folder") {
+        format!("Auto-start {action} skipped: {override_val} — only the account's own data folder registers the PPM task")
+    } else {
+        format!(
+            "Auto-start {action} skipped: {} is isolated ({override_val}) — refusing to modify the real service manager",
+            home_var()
+        )
+    };
     eprintln!("  {msg}");
     msg
 }

@@ -122,6 +122,14 @@ pub(crate) fn hand_over(home: &Path, own_exe: &Path, argv: &[String], wait_for: 
     write(&path, &rec)?;
     let dir = home.join("upgrade");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // Copies left by earlier upgrades (each about the size of PPM itself) go first, as far as they can.
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with("ppm-upgrader-") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
     let helper = dir.join(format!("ppm-upgrader-{}.exe", rec.to));
     fs::copy(own_exe, &helper).map_err(|e| format!("cannot copy the upgrader: {e}"))?;
     let mut cmd = std::process::Command::new(&helper);
@@ -163,11 +171,11 @@ fn package_folders(exe: &Path) -> Vec<PathBuf> {
 
 /// Keeps `status.json` saying `upgrading` while the install runs, so the `\PPM` task's watchdog (which waits only while
 /// that state is recent) does not start PPM again in the middle of it. Stops when the returned flag is set.
-fn keep_upgrading_fresh(home: &Path) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+fn keep_upgrading_fresh(home: &Path) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let done = std::sync::Arc::new(AtomicBool::new(false));
     let (flag, home) = (done.clone(), home.to_path_buf());
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
             let _ = crate::network::supervisor_state::update_status_if_exists(&home, |s| {
                 s.insert("state".into(), serde_json::Value::from("upgrading"));
@@ -180,13 +188,13 @@ fn keep_upgrading_fresh(home: &Path) -> std::sync::Arc<std::sync::atomic::Atomic
             }
         }
     });
-    done
+    (done, handle)
 }
 
 /// Starts the supervisor again with the arguments it ran with, detached, from the PPM folder.
 fn restart(home: &Path, argv: &[String]) -> Result<(), String> {
     let (program, args) = argv.split_first().ok_or("no supervisor arguments were recorded")?;
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd = crate::hidden_spawn::command(program);
     cmd.args(args).current_dir(home).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -202,9 +210,11 @@ pub(crate) fn run_helper_cli(args: &[String]) -> crate::storage::Result<()> {
     let home = path.parent().ok_or("the record has no folder")?.to_path_buf();
     let rec = read(&path).ok_or("no pending upgrade")?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let fresh = keep_upgrading_fresh(&home);
+    let (fresh, writer) = keep_upgrading_fresh(&home);
     let outcome = rt.block_on(run_helper(&home, &rec));
+    // Stopped, and waited for, before the supervisor starts: a late write would put `upgrading` over its status.
     fresh.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = writer.join();
     let _ = fs::remove_file(&path);
     match outcome {
         Ok(line) => log(&home, "INFO", &line),
