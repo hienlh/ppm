@@ -450,7 +450,14 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
     let card = view.card;
     let kind = s(card, "kind");
     let payload = &card["payload"];
-    let (icon, label) = if kind == "rules_note" && payload["teamChange"].is_object() { ("👥", "Team changed") } else { look(kind) };
+    let (icon, label) = if kind == "rules_note" && payload["teamChange"].is_object() {
+        ("👥", "Team changed")
+    } else if kind == "budget" && payload["aiPair"].is_object() {
+        // Two AI chats paused by their loop guard (`ai_messages::pairs`), not the Assistant's own pause.
+        ("⏸", "AI chats paused")
+    } else {
+        look(kind)
+    };
     let mut hidden = 0usize;
     let project = match card["projectName"].as_str() {
         Some(name) if !name.is_empty() => format!(" · {}", clean(&one_line(name), &mut hidden)),

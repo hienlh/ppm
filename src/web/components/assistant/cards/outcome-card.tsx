@@ -13,6 +13,7 @@ import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton, CardShell, CardText } from "./card-shell";
 import { openCardManagerChat, useCardAction } from "./use-card-action";
 import { CardTaskChanges } from "./card-task-items";
+import { isAiPairPause } from "@/lib/card-handed-to";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
 
@@ -49,7 +50,7 @@ export function BudgetCard({ card, onCard }: Props) {
   return (
     <CardShell
       card={card}
-      look={{ label: "Assistant paused messaging", Icon: Pause, tone: "need" }}
+      look={{ label: isAiPairPause(card.payload) ? "AI chats paused" : "Assistant paused messaging", Icon: Pause, tone: "need" }}
       error={error}
       actions={(
         <CardButton variant="ghost" disabled={busy} onClick={() => void run(() => dismissAssistantCard(card.id, card.payload.rev ?? 0))}>

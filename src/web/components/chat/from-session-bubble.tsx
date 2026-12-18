@@ -31,6 +31,17 @@ export function provenanceLine(p: AssistantProvenance, name = "PPM Assistant"): 
   return `Asked by ${name} · ${STARTED_BY_TEXT[p.startedBy]}${p.untrusted ? " · other text in that turn" : ""}`;
 }
 
+/**
+ * Who a message is from: the PPM Assistant by its name; another project's manager chat as
+ * "<title> · manager of <project>"; any other session by its title. `kind` is read as a plain string
+ * because the manager kind is newer than the shared reference's type.
+ */
+export function fromSessionSenderName(from: { kind?: string; title: string; projectName: string }, assistantName: string): string {
+  if (from.kind === "assistant") return assistantName;
+  if (from.kind === "manager") return `${from.title} · manager of ${from.projectName}`;
+  return from.title;
+}
+
 export function FromSessionBubble({ from, provenance, text, plainContent, turnRefs, turn, timestamp, projectName, sessionId, providerId }: {
   from: FromSessionReference;
   /** How the PPM Assistant's turn that sent it started; only on its messages to a manager chat. */
@@ -49,7 +60,8 @@ export function FromSessionBubble({ from, provenance, text, plainContent, turnRe
   const provider = providerLabel(from.providerId);
   // The PPM Assistant is named as such; its session opens in the Assistant, never in a project.
   const assistantName = useAssistantDisplayName(from.kind === "assistant");
-  const sender = from.kind === "assistant" ? assistantName : from.title;
+  const sender = fromSessionSenderName(from, assistantName);
+  // `openLinkedSession` opens the chat in the project it names, so a manager of another project opens there.
   const openSender = () => void openLinkedSession({
     projectName: from.projectName,
     providerId: from.providerId,

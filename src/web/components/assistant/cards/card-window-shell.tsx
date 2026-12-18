@@ -4,6 +4,7 @@ import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { useCardWindow } from "./card-window-context";
 import { CardFollowUpThread } from "./card-followup-thread";
 import { PreviousCardSection } from "./previous-card-section";
+import { CardHandedToChip } from "./card-handed-to-chip";
 import { CardReplacesLine, CardTaskClosedLine } from "./card-withdrawal-parts";
 
 /**
@@ -19,6 +20,7 @@ export function CardWindowShell({ card, children, actions, secondary, error }: {
     <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5 pt-4 @[40rem]/win:px-6 @[40rem]/win:pt-[18px]" data-waiting-scroll="">
       <div className="space-y-2.5">
         {context?.head}
+        <CardHandedToChip card={card} />
         {children}
         <CardReplacesLine card={card} /><CardTaskClosedLine card={card} />
         <PreviousCardSection card={card} />

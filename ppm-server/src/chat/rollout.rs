@@ -148,6 +148,8 @@ fn strip_trailing_tagged_block<'a>(content: &'a str, start: &str, end: &str) -> 
 /// order (`reply` → `turnrefs` → `taskref` → `from-session` → `assistant-provenance` →
 /// `card-context` → `user-words` → `schedule-run` → `voice-hints`).
 pub(crate) fn strip_message_blocks(text: &str) -> String {
+    // The messages from manager chats PPM appends to an Assistant wake turn's opener (`ai_messages::block`).
+    let (text, _) = strip_trailing_tagged_block(text, crate::ai_messages::block::START, crate::ai_messages::block::END);
     let (after_reply, _) = crate::assistant::provenance::decode_reply(text);
     let (after_refs, _) = crate::tab_tools::decode_turn_refs(after_reply);
     let (after_tasks, _) = strip_trailing_tagged_block(

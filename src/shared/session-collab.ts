@@ -48,8 +48,10 @@ export const REPORT_TO_ASSISTANT_TOOL = "report_to_assistant";
  * needs the user asks in a card of its own, so the manager's spec tools (whose one-time grant is
  * asked inside the tool) must not open a second "allow this tool" card on top.
  */
+/** A manager writes to the PPM Assistant or to another project's manager chat (ppm/373). */
+export const AI_MESSAGE_TOOLS = ["message_assistant", "message_manager"] as const;
 export const SESSION_SERVER_TOOLS = [
-  ...SESSION_COLLAB_TOOLS, ...DESIGN_SHARE_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS, ...CHAT_MODEL_TOOLS, ...OPEN_FOR_USER_TOOLS,
+  ...SESSION_COLLAB_TOOLS, ...AI_MESSAGE_TOOLS, ...DESIGN_SHARE_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS, ...CHAT_MODEL_TOOLS, ...OPEN_FOR_USER_TOOLS,
   ...MANAGER_SPEC_TOOLS,
 ] as const;
 

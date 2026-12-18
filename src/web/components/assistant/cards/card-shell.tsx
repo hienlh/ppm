@@ -27,6 +27,7 @@ import { CardReplacesLine, CardTaskClosedLine, WithdrawnCardActions } from "./ca
 import { CardFollowUpThread } from "./card-followup-thread";
 import { PreviousCardSection } from "./previous-card-section";
 import { CardWorkingChat } from "./card-working-chat";
+import { CardHandedToChip } from "./card-handed-to-chip";
 import { MarkdownRenderer } from "@/components/shared/markdown-renderer";
 
 /**
@@ -230,6 +231,7 @@ export function CardShell({ card, look, children, actions, secondary, error, met
       {card.provenance && (
         <p className="px-3.5 pt-1.5 text-[11px] italic text-text-subtle" data-card-provenance="">{card.provenance}</p>
       )}
+      <CardHandedToChip card={card} className="px-3.5 pt-1.5" />
       {(children || card.openChat) && (
         <div className="space-y-2.5 px-3.5 pb-3 pt-2 text-sm leading-relaxed text-text-primary">
           {children}

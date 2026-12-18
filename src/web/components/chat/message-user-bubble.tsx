@@ -36,6 +36,8 @@ import { AuthImageThumbnail, isImagePath } from "./message-media";
 import { isAssistantProject } from "../../../shared/assistant-project";
 import { isStoredVoicePath, splitVoiceMessage } from "../../../shared/voice-message";
 import { MessageVoicePart } from "./message-voice-part";
+import { AiMessagesLine } from "./ai-messages-line";
+import { decodeAiMessagesBlock } from "@/lib/ai-messages-block";
 
 /** Detect if tags contain system-injected content (not real user input) */
 const SYSTEM_TAG_NAMES = new Set(["task-notification", "environment_details", "local-command-caveat"]);
@@ -69,6 +71,13 @@ type UserBubbleProps = {
  */
 export function UserBubble(props: UserBubbleProps) {
   const parsed = useMemo(() => parseUserMessage(props.content), [props.content]);
+  // PPM woke the PPM Assistant for messages manager chats' AIs wrote: one compact row per message,
+  // never the raw block. Only the Assistant's own chat gets this reading.
+  const aiMessages = useMemo(
+    () => (isAssistantProject(props.projectName) ? decodeAiMessagesBlock(decodeMessageBlocks(props.content).content) : null),
+    [props.content, props.projectName],
+  );
+  if (aiMessages?.rows) return <AiMessagesLine opener={aiMessages.content} rows={aiMessages.rows} />;
   if (parsed.fromSession) {
     return (
       <FromSessionBubble

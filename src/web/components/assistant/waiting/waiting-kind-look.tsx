@@ -2,6 +2,7 @@ import type { ComponentType } from "react";
 import { BellRing, CircleCheckIcon, CircleHelp, GitMerge, MessageSquare, Settings2, ShieldCheck, TriangleAlert, XCircle } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
+import { isAiPairPause } from "@/lib/card-handed-to";
 import { hasReplyRequest } from "@/stores/assistant-open-cards-store";
 
 export type KindTone = "accent" | "warning" | "error" | "success" | "info" | "violet" | "neutral";
@@ -21,7 +22,7 @@ export function kindLook(card: AssistantCard): KindLook {
     case "rules_change": return { label: "Rules change", Icon: Settings2, tone: "violet" };
     case "done": return { label: "Done", Icon: CircleCheckIcon, tone: "success" };
     case "failed": return { label: "Failed", Icon: XCircle, tone: "error" };
-    case "budget": return { label: "Messaging paused", Icon: BellRing, tone: "warning" };
+    case "budget": return { label: isAiPairPause(card.payload) ? "AI chats paused" : "Messaging paused", Icon: BellRing, tone: "warning" };
     default: return { label: card.kind.replaceAll("_", " "), Icon: BellRing, tone: "neutral" };
   }
 }
