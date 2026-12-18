@@ -48,9 +48,14 @@ describe("readInstalledPackage", () => {
 
 describe("missingPlatformPackage", () => {
   const deps = { "@hienlh/ppm-linux-x64": "0.28.0" };
-  it("is null for a package that lists no platform package for this machine (every 0.27.x)", () => {
+  it("is null for a package that lists no platform packages at all (every 0.27.x)", () => {
     expect(missingPlatformPackage(join(root, "a"), undefined, "linux", "x64")).toBeNull();
-    expect(missingPlatformPackage(join(root, "a"), deps, "win32", "x64")).toBeNull();
+    expect(missingPlatformPackage(join(root, "a"), {}, "win32", "x64")).toBeNull();
+    expect(missingPlatformPackage(join(root, "a"), { "@hienlh/ppm-foo-bar": "1.0.0" }, "win32", "x64")).toBeNull();
+  });
+  it("names this machine's package when others are listed but not it (a release cut without its build)", () => {
+    expect(missingPlatformPackage(join(root, "a"), deps, "linux", "arm64")).toBe("@hienlh/ppm-linux-arm64");
+    expect(missingPlatformPackage(join(root, "a"), deps, "win32", "x64")).toBe("@hienlh/ppm-win32-x64");
   });
   it("names the package when it is listed but not on disk", () => {
     expect(missingPlatformPackage(join(root, "b", "ppm"), deps, "linux", "x64")).toBe("@hienlh/ppm-linux-x64");

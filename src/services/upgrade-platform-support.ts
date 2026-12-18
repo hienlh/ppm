@@ -192,7 +192,12 @@ export function missingPlatformPackage(
   arch: string,
 ): string | null {
   const name = `${MAIN_PACKAGE}-${platform}-${arch}`;
-  if (!optionalDependencies || !PLATFORM_PACKAGE.test(name) || !(name in optionalDependencies)) return null;
+  // A package with no platform packages at all (every 0.27.x) is a TS-only one: nothing to find.
+  const listed = Object.keys(optionalDependencies ?? {}).filter((n) => PLATFORM_PACKAGE.test(n));
+  if (listed.length === 0) return null;
+  // Platform packages listed, none of them this machine's: a release cut without a build for it
+  // (npm's `os` check lets such a machine through), so no binary can be there.
+  if (!PLATFORM_PACKAGE.test(name) || !listed.includes(name)) return name;
   const folder = name.split("/")[1]!; // "ppm-linux-x64", under the `@hienlh` scope folder
   const places = [resolve(root, "node_modules", "@hienlh", folder), resolve(root, "..", folder)];
   return places.some((p) => existsSync(resolve(p, "package.json"))) ? null : name;
