@@ -2,7 +2,7 @@
  * The breakdown behind the one Assistant entry (`assistant-status-pill.tsx` on a desktop,
  * `assistant-mobile-pill.tsx` on a phone): a popover above the status bar, a bottom sheet on a
  * phone. The header and every row are links into the Waiting window (unfiltered, or on that
- * filter); the only button opens the Assistant. Nothing here clears or answers anything: a decision
+ * filter); the two buttons open the Assistant and the Waiting window. Nothing here clears or answers anything: a decision
  * stays until it is answered, and "Dismiss all reports" lives inside the Unread reports list only.
  */
 import type { ReactNode } from "react";
@@ -65,9 +65,13 @@ export function AssistantEntryBreakdown({ summary, sheet = false, onOpenWaiting,
       <p className="mt-1 border-t border-border-soft px-2 pb-0.5 pt-1.5 text-[11px] leading-snug text-text-subtle">
         Each row opens Waiting on you on that filter. A decision stays until you answer it.
       </p>
-      <div className="px-0.5 pb-0.5 pt-1.5">
-        <Button type="button" onClick={onOpenAssistant} className={cn(TEXT_BUTTON, "w-full")} data-assistant-entry-open-assistant="">
+      {/* Stacked in the 268px popover, side by side in the phone's sheet: neither label is cut. */}
+      <div className={cn("flex gap-1.5 px-0.5 pb-0.5 pt-1.5", sheet ? "flex-row" : "flex-col")}>
+        <Button type="button" onClick={onOpenAssistant} className={cn(TEXT_BUTTON, sheet ? "flex-1" : "w-full")} data-assistant-entry-open-assistant="">
           <Bot className="size-3.5" aria-hidden />Open PPM Assistant
+        </Button>
+        <Button type="button" variant="outline" onClick={() => onOpenWaiting(null)} className={cn(TEXT_BUTTON, sheet ? "flex-1" : "w-full")} data-assistant-entry-open-waiting="">
+          <BellRing className="size-3.5" aria-hidden />Open Waiting on you
         </Button>
       </div>
     </div>

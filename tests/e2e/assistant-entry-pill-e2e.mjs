@@ -1,13 +1,14 @@
 // The one Assistant entry in a real browser against an isolated Rust server (ppm/379).
-// Desktop 1280x800: the status bar's "Assistant · 7 ●" pill. Phone 390x844: the pill at the right end
-// of the bottom nav. Checks the sizes, that glyph / name / total / dot never overlap, the 99+ cap, the
+// Desktop 1280x800: the status bar's "Assistant · 7 ●" pill. Phone 390x844 and 360x780: a narrow cell at
+// the right end of the bottom nav (the glyph with the total and the dot stacked under it). Checks the sizes, that glyph / name / total / dot never overlap, the 99+ cap, the
 // dot rule, the breakdown (hover on a desktop, a sheet on a phone), that its header and rows open the
 // Waiting window on the right filter, that the old entries (rail button, hidden-panel strip, Menu badge,
 // drawer tile) are gone, and that Ctrl+J and the pill still show and hide the Assistant. With SHOTS it
 // saves light and dark screenshots of 0, 3 and 120 items with the breakdown open.
 //
 // PPM_RS_BINARY=<exe> PPM_RS_WEB=<web build> PLAYWRIGHT_MODULE=<playwright-core/index.mjs> CHROME=<chrome>
-// PORT=<odd scratch port> [SHOTS=<dir>] node this-file.mjs <fresh out dir>
+// PORT=<odd scratch port> [SHOTS=<dir>] [BEFORE=1: only record the phone layout, for shots of an older build]
+// node this-file.mjs <fresh out dir>
 // Requires Node with node:sqlite. Everything the server writes goes into the fresh out folder.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -88,8 +89,10 @@ function seed(s) {
 
 browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
 const pageErrors = [];
-const newPage = async (device, scheme, state) => {
-  const viewport = device === "phone" ? { width: 390, height: 844 } : { width: 1280, height: 800 };
+const BEFORE = !!process.env.BEFORE;
+const PHONE_WIDTHS = [390, 360];
+const newPage = async (device, scheme, state, width = 390) => {
+  const viewport = device === "phone" ? { width, height: width === 360 ? 780 : 844 } : { width: 1280, height: 800 };
   const ctx = await browser.newContext({ serviceWorkers: "block", viewport, colorScheme: scheme, ...(device === "phone" ? { isMobile: true, hasTouch: true } : {}) });
   await ctx.addInitScript((t) => {
     try {
@@ -196,6 +199,13 @@ async function runDesktop(scheme, name, state) {
   assert.equal(await pop.locator("[data-assistant-entry-urgent]").count(), state.urg ? 1 : 0);
   assert.equal(await pop.getByRole("button", { name: /mark all|mark .*seen|dismiss all|clear all/i }).count(), 0, "nothing clears or marks seen here");
   assert.equal(await cssHeight(pop.locator("[data-assistant-entry-open-assistant]")), 28);
+  if (!BEFORE) {
+    assert.equal(await cssHeight(pop.locator("[data-assistant-entry-open-waiting]")), 28);
+    assert.equal(await pop.locator("[data-assistant-entry-open-waiting]").innerText(), "Open Waiting on you");
+    const buttonBoxes = [await rect(pop.locator("[data-assistant-entry-open-assistant]")), await rect(pop.locator("[data-assistant-entry-open-waiting]"))];
+    assert.ok(buttonBoxes[0].bottom <= buttonBoxes[1].top, `${name}: the two buttons do not overlap`);
+    assert.ok(buttonBoxes.every((b) => b.left >= popBox.left && b.right <= popBox.right), `${name}: both buttons sit inside the popover`);
+  }
   if (shots) await pg.screenshot({ path: join(shots, `${scheme}-desktop-${name}-popover.png`) });
   await pg.mouse.move(2, 2);
   await pop.waitFor({ state: "detached", timeout: 10000 });
@@ -204,27 +214,36 @@ async function runDesktop(scheme, name, state) {
   return pg;
 }
 
-async function runPhone(scheme, name, state) {
+async function runPhone(scheme, name, state, width) {
   seed(state);
-  const pg = await newPage("phone", scheme, state);
-  // An open tab, so the nav row has its current-tab button (the pill takes room from its title).
+  const pg = await newPage("phone", scheme, state, width);
+  // An open tab, so the nav row has its current-tab button (the cell takes room from its title).
   await pg.goto(`${base}/project/alpha/assistant`);
   const pill = pg.locator("[data-assistant-entry-mobile]");
   await pill.waitFor({ timeout: 45000 });
   await clean(pg);
   await waitFor(`${name}: counts arrive`, async () => Number(await pill.getAttribute("data-waiting")) === state.total);
   assert.equal(await pg.locator("[data-status-bar]:visible").count(), 0, "no status bar on a phone");
-  assert.equal(await cssHeight(pill), 26, `${name}: phone pill height`);
   const nav = await rect(pg.locator("nav.fixed"));
-  const box = await assertRowIsClean(pill, `${name} phone`);
-  assert.ok(box.right <= 390 && box.left >= 0, `${name}: pill is on screen`);
-  assert.ok(box.top >= nav.top && box.bottom <= nav.bottom, `${name}: pill sits inside the nav`);
-  assert.ok(box.right >= 390 - 12, `${name}: pill is at the right end`);
-  // The current tab keeps room for its title next to the pill.
+  const box = await rect(pill);
   const title = await rect(pg.locator("nav.fixed button.flex-1 span.truncate"));
-  assert.ok(title.width >= 24, `${name}: the tab title keeps ${title.width}px`);
-  assert.equal(await pill.innerText(), state.total ? (state.total > 99 ? "99+" : String(state.total)) : "");
-  assert.equal(await pill.getAttribute("data-level"), state.level);
+  const label = `${name} phone ${width}`;
+  if (!BEFORE) {
+    assert.equal(await cssHeight(pill), 48, `${label}: cell height`);
+    assert.equal(Math.round(box.width), 36, `${label}: cell width`);
+    assert.ok(Math.abs(box.right - width) <= 1, `${label}: cell is at the right end`);
+    assert.ok(box.top >= nav.top - 0.5 && box.bottom <= nav.bottom + 0.5, `${label}: cell sits inside the nav`);
+    // The glyph, the total and the dot are stacked, never on top of each other, never outside the cell.
+    const kids = await pill.evaluate((el) => Array.from(el.children).map((c) => { const r = c.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }; }));
+    for (let i = 1; i < kids.length; i++) assert.ok(kids[i].top >= kids[i - 1].bottom - 0.5, `${label}: the total sits under the glyph`);
+    for (const k of kids) assert.ok(k.left >= box.left - 0.5 && k.right <= box.right + 0.5 && k.top >= box.top - 0.5 && k.bottom <= box.bottom + 0.5, `${label}: nothing sticks out of the cell`);
+    const inner = await pill.locator("[data-assistant-entry-stack] > *").evaluateAll((els) => els.map((c) => { const r = c.getBoundingClientRect(); return { left: r.left, right: r.right }; }));
+    for (let i = 1; i < inner.length; i++) assert.ok(inner[i].left >= inner[i - 1].right - 0.5, `${label}: the dot does not cover the total`);
+    // The current tab keeps room for its title next to the cell.
+    assert.ok(title.width >= 38, `${label}: the tab title keeps ${title.width}px`);
+    assert.equal((await pill.innerText()).trim(), state.total ? (state.total > 99 ? "99+" : String(state.total)) : "");
+    assert.equal(await pill.getAttribute("data-level"), state.level);
+  }
   // The Menu button has no badge and no count in its name.
   assert.equal(await pg.locator('button[aria-label="Open menu"]').count(), 1);
   assert.equal(await pg.locator("[data-menu-waiting]").count(), 0);
@@ -239,19 +258,26 @@ async function runPhone(scheme, name, state) {
   assert.equal(await sheet.locator("[data-assistant-entry-row='reports']").getAttribute("data-count"), String(state.rpt));
   assert.equal(await sheet.getByRole("button", { name: /mark all|mark .*seen|dismiss all|clear all/i }).count(), 0);
   assert.equal(await cssHeight(sheet.locator("[data-assistant-entry-open-assistant]")), 26);
+  if (!BEFORE) {
+    assert.equal(await cssHeight(sheet.locator("[data-assistant-entry-open-waiting]")), 26);
+    const bb = [await rect(sheet.locator("[data-assistant-entry-open-assistant]")), await rect(sheet.locator("[data-assistant-entry-open-waiting]"))];
+    assert.ok(bb[0].right <= bb[1].left && bb.every((b) => b.left >= 0 && b.right <= width), `${label}: the two sheet buttons sit side by side on screen`);
+    // Neither label is cut off.
+    for (const sel of ["open-assistant", "open-waiting"]) assert.ok(await sheet.locator(`[data-assistant-entry-${sel}]`).evaluate((e) => e.scrollWidth <= e.clientWidth), `${label}: ${sel} label fits`);
+  }
   await pg.waitForTimeout(400);
-  if (shots) await pg.screenshot({ path: join(shots, `${scheme}-phone-${name}-sheet.png`) });
-  await pg.mouse.click(195, 60);
+  if (shots) await pg.screenshot({ path: join(shots, `${scheme}-phone${width}-${name}-sheet.png`) });
+  await pg.mouse.click(Math.round(width / 2), 60);
   await sheet.waitFor({ state: "detached", timeout: 10000 });
-  if (shots) await pg.screenshot({ path: join(shots, `${scheme}-phone-${name}.png`) });
-  results.push(`${scheme} phone ${name}: ${(await pill.innerText()) || "(glyph)"} / ${state.level} / ${Math.round(box.width)}px, tab title keeps ${Math.round(title.width)}px`);
+  if (shots) await pg.screenshot({ path: join(shots, `${scheme}-phone${width}-${name}.png`) });
+  results.push(`${scheme} phone ${width} ${name}: ${((await pill.innerText()).trim().replace(/\s+/g, " ")) || "(glyph)"} / ${state.level} / ${Math.round(box.width)}x${Math.round(box.height)}px, tab title keeps ${Math.round(title.width)}px`);
   return pg;
 }
 
 for (const scheme of ["light", "dark"]) {
   for (const [name, state] of Object.entries(STATES)) {
     await (await runDesktop(scheme, name, state)).context().close();
-    await (await runPhone(scheme, name, state)).context().close();
+    for (const width of PHONE_WIDTHS) await (await runPhone(scheme, name, state, width)).context().close();
   }
 }
 
@@ -284,16 +310,20 @@ seed(S);
 
   // Each row opens the Waiting window on its own filter; the header opens it on every kind.
   const seen = [];
-  for (const [kind, expected] of [["decisions", S.dec], ["reports", S.rpt], [null, S.dec + S.rpt]]) {
+  for (const [kind, expected] of [["decisions", S.dec], ["reports", S.rpt], ["button", S.dec + S.rpt], [null, S.dec + S.rpt]]) {
     await pill.hover();
     const pop = pg.locator("[data-assistant-entry-popover]");
     await pop.waitFor({ timeout: 10000 });
-    await (kind ? pop.locator(`[data-assistant-entry-row='${kind}']`) : pop.locator("[data-assistant-entry-header]")).click();
+    const target = kind === "button" ? pop.locator("[data-assistant-entry-open-waiting]")
+      : kind ? pop.locator(`[data-assistant-entry-row='${kind}']`) : pop.locator("[data-assistant-entry-header]");
+    await target.click();
     await pop.waitFor({ state: "detached", timeout: 10000 });
     const rows = await waitingRowsOf(pg);
     assert.ok(rows > 0, `${kind ?? "header"}: the Waiting window lists cards`);
     // The list is virtual-free but may be paged: it never lists more than the filter holds.
     assert.ok(rows <= expected, `${kind ?? "header"}: ${rows} rows for ${expected} cards`);
+    // The button, pressed while the window shows only reports, widens it to every kind.
+    if (kind === "button") assert.ok(rows > S.rpt, `the Waiting button lists every kind (${rows} rows)`);
     if (kind === "decisions") assert.equal(await pg.locator("[data-waiting-item]:visible", { hasText: /Report \d+/ }).count(), 0, "decisions filter lists no report");
     if (kind === "reports") assert.equal(await pg.locator("[data-waiting-item]:visible", { hasText: /Decision \d+/ }).count(), 0, "reports filter lists no decision");
     seen.push(`${kind ?? "all"}=${rows}`);

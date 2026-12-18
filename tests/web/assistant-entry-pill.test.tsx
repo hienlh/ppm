@@ -8,7 +8,7 @@ import { installDom, installGlobal, mount, uninstallDom } from "./helpers/react-
 
 installDom();
 const { act } = await import("react");
-const { AssistantEntryFace, assistantPillClass } = await import("../../src/web/components/assistant/assistant-entry-face");
+const { AssistantEntryFace, assistantPillClass, assistantCellClass } = await import("../../src/web/components/assistant/assistant-entry-face");
 const { AssistantEntryBreakdown } = await import("../../src/web/components/assistant/assistant-entry-breakdown");
 const { AssistantMobilePill } = await import("../../src/web/components/assistant/assistant-mobile-pill");
 const { summarizeAssistantEntry } = await import("../../src/web/lib/assistant-entry-summary");
@@ -48,19 +48,31 @@ describe("AssistantEntryFace", () => {
     finally { await reports.unmount(); }
   });
 
-  it("is the glyph, the total and the dot on a phone, with no name", async () => {
+  it("is the glyph with the total and the dot stacked under it on a phone, with no name", async () => {
     const view = await mount(<span data-row><AssistantEntryFace summary={summaryOf(3, 2, 1)} compact /></span>);
     try {
-      expect(tags(view.container.querySelector("[data-row]")!)).toEqual(["svg", "span", "i"]);
+      const row = view.container.querySelector("[data-row]")!;
+      expect(tags(row)).toEqual(["svg", "span"]);
+      expect(tags(row.querySelector("[data-assistant-entry-stack]")!)).toEqual(["span", "i"]);
       expect(view.container.textContent).toBe("3");
       expect(view.container.querySelector("[data-assistant-entry-dot]")?.getAttribute("data-assistant-entry-dot")).toBe("amber");
     } finally { await view.unmount(); }
   });
 
-  it("sizes the chip 22px on a desktop and 26px on a phone, never wrapping", () => {
-    expect(assistantPillClass("desktop", "none", false)).toContain("h-[22px]");
-    expect(assistantPillClass("phone", "none", false)).toContain("h-[26px]");
-    for (const size of ["desktop", "phone"] as const) expect(assistantPillClass(size, "red", true)).toContain("whitespace-nowrap");
+  it("shows only the glyph in the phone cell at 0, and caps the stacked total at 99+", async () => {
+    const empty = await mount(<span data-row><AssistantEntryFace summary={summaryOf(0, 0, 0)} compact /></span>);
+    try { expect(tags(empty.container.querySelector("[data-row]")!)).toEqual(["svg"]); expect(empty.container.textContent).toBe(""); }
+    finally { await empty.unmount(); }
+    const big = await mount(<span data-row><AssistantEntryFace summary={summaryOf(120, 40, 62, 18, 4)} compact /></span>);
+    try { expect(big.container.textContent).toBe("99+"); } finally { await big.unmount(); }
+  });
+
+  it("sizes the desktop chip 22px and the phone cell as tall as the nav and 36px wide, never wrapping", () => {
+    expect(assistantPillClass("none", false)).toContain("h-[22px]");
+    expect(assistantPillClass("red", true)).toContain("whitespace-nowrap");
+    const cell = assistantCellClass(false);
+    expect(cell).toContain("h-12");
+    expect(cell).toContain("w-9");
   });
 });
 
@@ -97,18 +109,23 @@ describe("AssistantEntryBreakdown", () => {
     } finally { await view.unmount(); }
   });
 
-  it("has ONE button, and nothing that marks seen or clears a decision", async () => {
+  it("has an Assistant button and a Waiting button, and nothing that marks seen or clears a decision", async () => {
     const r = render(summaryOf(3, 2, 1, 0, 0, true));
     const view = await mount(r.node);
     try {
       const c = view.container;
       const buttons = Array.from(c.querySelectorAll("button")).filter((b) => b.hasAttribute("data-assistant-entry-open-assistant"));
       expect(buttons.map((b) => b.textContent)).toEqual(["Open PPM Assistant"]);
+      const waitingButtons = Array.from(c.querySelectorAll("button")).filter((b) => b.hasAttribute("data-assistant-entry-open-waiting"));
+      expect(waitingButtons.map((b) => b.textContent)).toEqual(["Open Waiting on you"]);
       expect(c.textContent).not.toMatch(/mark all|seen all|dismiss|clear|answer all/i);
       expect(c.textContent).toContain("A decision stays until you answer it.");
       await click(buttons[0]!);
       expect(r.assistantOpened()).toBe(1);
       expect(opened).toEqual([]);
+      await click(waitingButtons[0]!);
+      expect(opened).toEqual([null]);
+      expect(r.assistantOpened()).toBe(1);
     } finally { await view.unmount(); }
   });
 

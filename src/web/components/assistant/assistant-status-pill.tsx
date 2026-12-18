@@ -33,7 +33,7 @@ export const AssistantStatusPill = memo(function AssistantStatusPill() {
           type="button"
           onClick={() => { setOpen(false); toggleAssistant(); }}
           aria-label={label}
-          className={cn(assistantPillClass("desktop", summary.level, shown || open), "cursor-pointer")}
+          className={cn(assistantPillClass(summary.level, shown || open), "cursor-pointer")}
           data-assistant-status=""
           data-waiting={summary.total}
           data-level={summary.level}
