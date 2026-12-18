@@ -2325,6 +2325,7 @@ pub(crate) fn cmd_open(ctx: &CliContext, args: &[String]) {
 
 pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
     let mut check_only = false;
+    let mut rollback = false;
     for a in args {
         match a.as_str() {
             "-h" | "--help" => {
@@ -2333,13 +2334,19 @@ pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
                      Check for and install PPM updates\n\n\
                      Options:\n\
                      \x20 --check     Only check for updates, don't install\n\
+                     \x20 --rollback  Go back to the build this one replaced (a release folder only)\n\
                      \x20 -h, --help  display help for command"
                 );
                 return;
             }
             "--check" => check_only = true,
+            "--rollback" => rollback = true,
             other => fail(&format!("unknown option '{other}'")),
         }
+    }
+    if rollback {
+        cmd_upgrade_rollback(ctx);
+        return;
     }
 
     // `update_channel` of this command's own database (`ppm config set update_channel beta`); a
@@ -2378,6 +2385,26 @@ pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
             }
         }
         Err(e) => fail(&format!("Upgrade failed: {e}")),
+    }
+}
+
+/// `ppm upgrade --rollback`: stages the build a release-folder upgrade kept (`ops::release_upgrade`) and hands the
+/// swap to the supervisor, as an upgrade does.
+fn cmd_upgrade_rollback(ctx: &CliContext) {
+    let Some(dir) = std::env::current_exe().ok().and_then(|exe| crate::ops::release_upgrade::release_folder(&exe)) else {
+        fail("Going back is offered for a release folder only; reinstall the previous version with the tool that installed PPM");
+    };
+    match crate::ops::release_upgrade::stage_previous(&dir) {
+        Ok(version) => {
+            println!("  Going back to v{version}...");
+            let _ = record_restart_caller(&ctx.home, "upgrade", None);
+            if upgrade::signal_supervisor_upgrade(&ctx.home).is_ok() {
+                println!("  Restarting PPM...");
+            } else {
+                println!("  v{version} is staged. Restart PPM with `ppm restart` to use it");
+            }
+        }
+        Err(e) => fail(&format!("Cannot go back: {e}")),
     }
 }
 

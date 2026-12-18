@@ -51,7 +51,7 @@ pub(super) async fn dist(registry: &str, name: &str, version: &str) -> Result<Di
 
 /// Downloads and checks `name@version` into `stage`, unpacks it there, and returns the unpacked package's root (npm
 /// puts everything under `package/`). `on_progress(received, total)` follows the download.
-pub(super) async fn fetch(
+pub(crate) async fn fetch(
     registry: &str,
     name: &str,
     version: &str,

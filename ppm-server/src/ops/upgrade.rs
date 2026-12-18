@@ -178,6 +178,8 @@ pub fn routes() -> Router<Server> {
         .route("/apply", post(apply))
         .route("/parts", get(parts_status))
         .route("/parts/retry", post(parts_retry))
+        .route("/previous", get(previous_build))
+        .route("/rollback", post(rollback))
         .fallback(crate::static_files::unmatched_req)
         .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/upgrade", upgrade)
@@ -194,6 +196,43 @@ async fn parts_retry(State(s): State<Server>) -> Response {
     match crate::install_parts::retry(s.home.clone()) {
         Ok(()) => ok(json!({})).into_response(),
         Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+fn running_release_folder() -> Option<PathBuf> {
+    let exe = EXEC_PATH.get().cloned().or_else(|| std::env::current_exe().ok())?;
+    super::release_upgrade::release_folder(&exe)
+}
+
+/// `GET /api/upgrade/previous`: the build a release folder can go back to (`release_upgrade`), `null` when none.
+async fn previous_build() -> Response {
+    let version = running_release_folder().and_then(|dir| super::release_upgrade::previous_version(&dir));
+    ok(json!({ "version": version })).into_response()
+}
+
+/// `POST /api/upgrade/rollback`: goes back to the previous build of a release folder, through the same swap and
+/// supervisor hand-over as an upgrade (`ppm upgrade --rollback` calls it).
+async fn rollback(State(s): State<Server>) -> Response {
+    if UPGRADE_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": "Upgrade already in progress" }))).into_response();
+    }
+    let _reset = ResetFlag;
+    let staged = running_release_folder()
+        .ok_or_else(|| "Going back is offered for a release folder only; reinstall the previous version instead".to_owned())
+        .and_then(|dir| super::release_upgrade::stage_previous(&dir));
+    let version = match staged {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+    };
+    match signal_supervisor_upgrade(&s.home) {
+        Ok(()) => ok(json!({ "success": true, "version": version, "restart": true })).into_response(),
+        Err(err) => ok(json!({
+            "success": true,
+            "version": version,
+            "restart": false,
+            "message": format!("v{version} is staged. Restart PPM to use it: ppm restart (signal failed: {err})"),
+        }))
+        .into_response(),
     }
 }
 
@@ -1497,6 +1536,13 @@ pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) ->
     if crate::app_files::installed_app_dir().is_some() {
         let Some((install, exe)) = this_npm_install(&package) else {
             let exe = EXEC_PATH.get().cloned().or_else(|| std::env::current_exe().ok());
+            // A release folder of its own (a 0.27 binary install after its upgrade, HIEN-PC's ppm-rs): the release is
+            // staged beside it here and swapped in by the supervisor once the server has stopped (`release_upgrade`).
+            if let Some(dir) = exe.as_deref().and_then(super::release_upgrade::release_folder) {
+                let platform_package = format!("{package}-{}", npm_platform()?);
+                super::release_upgrade::stage(&dir, &platform_package, &new_version).await?;
+                return Ok(new_version);
+            }
             return Err(upgrade_refusal(exe.as_deref(), &package, &new_version));
         };
         upgrade_npm_install(&install, &exe, &package, &new_version).await?;

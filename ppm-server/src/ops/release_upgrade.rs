@@ -1,0 +1,265 @@
+//! Upgrading, and going back from, a release folder: a folder of its own holding `ppm[.exe]`, `ppm-walk[.exe]`, `app/`
+//! and `web/` (and the SDK in `node_modules/`), which no package manager owns. Every 0.27 install made from the compiled
+//! binary becomes one after its upgrade (`install_parts`), on every platform, and so does a folder laid out by hand
+//! (HIEN-PC's `ppm-rs`).
+//!
+//! Windows will not overwrite or delete an executable that runs, so nothing is replaced while PPM runs:
+//! 1. the server downloads the release's platform package, checks it against npm's `dist.integrity`, and unpacks it into
+//!    `<dir>/.upgrade-stage/<version>/` ([`stage`]); a failure there touches nothing that runs;
+//! 2. the supervisor, once it has stopped the server and every process under it, renames each live part into
+//!    `<dir>/.upgrade-prev/` and the staged one into its place ([`swap_in`]): a running executable can be renamed, and
+//!    every move stays on one volume;
+//! 3. the new supervisor serves on probation ([`PROBATION_FILE`]): a server that never answers its health check within
+//!    [`PROBATION`] puts the previous parts back ([`swap_back`]) and hands over to the previous build.
+//!
+//! The SDK and the Claude CLI are not part of the swap: a release that pins another SDK fetches it at its first start
+//! (`install_parts`), as a fresh binary install does. Going back by hand ([`stage_previous`]) stages the previous parts
+//! and runs the same swap, so the build it leaves is kept as the previous one in turn.
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub(crate) const STAGE_DIR: &str = ".upgrade-stage";
+/// Names the folder holding the previous build's parts (`.upgrade-prev-<id>`) and its version. Each swap uses a new
+/// folder: the edge forwarder outlives upgrades (the next supervisor adopts it), so on Windows the previous `ppm.exe` it
+/// runs from stays locked, and a folder still holding it can be neither removed nor reused.
+const PREV_POINTER: &str = ".upgrade-prev.json";
+const PREV_PREFIX: &str = ".upgrade-prev-";
+const FAILED_PREFIX: &str = ".upgrade-failed-";
+pub(crate) const PROBATION_FILE: &str = ".upgrade-probation.json";
+const STAGE_RECORD: &str = "stage.json";
+/// How long a new build's server has to answer its first health check before the previous build comes back.
+pub(crate) const PROBATION: Duration = Duration::from_secs(180);
+
+/// The parts a release replaces, by their names in the folder (and in the platform package).
+pub(crate) fn parts() -> [&'static str; 4] {
+    if cfg!(windows) {
+        ["ppm.exe", "ppm-walk.exe", "app", "web"]
+    } else {
+        ["ppm", "ppm-walk", "app", "web"]
+    }
+}
+
+/// The release folder `exe` runs from, when it is one: a folder `install_parts` may complete that has its `app/`.
+pub(crate) fn release_folder(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    (crate::install_parts::completable(dir, !cfg!(debug_assertions)) && dir.join("app").is_dir()).then(|| dir.to_path_buf())
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+    fs::write(path, format!("{v:#}\n")).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// The one staged release in `dir`, with the version it upgrades from and to.
+pub(crate) fn staged(dir: &Path) -> Option<(PathBuf, String, String)> {
+    let root = dir.join(STAGE_DIR);
+    fs::read_dir(&root).ok()?.flatten().find_map(|e| {
+        let rec = read_json(&e.path().join(STAGE_RECORD))?;
+        Some((e.path(), rec["from"].as_str()?.to_owned(), rec["to"].as_str()?.to_owned()))
+    })
+}
+
+/// The folder holding the previous build's parts and its version, when there is one to go back to.
+fn previous(dir: &Path) -> Option<(PathBuf, String)> {
+    let rec = read_json(&dir.join(PREV_POINTER))?;
+    let name = rec["dir"].as_str().filter(|n| n.starts_with(PREV_PREFIX) && !n.contains(['/', '\\']))?;
+    let prev = dir.join(name);
+    let version = rec["version"].as_str()?.to_owned();
+    parts().iter().any(|p| prev.join(p).exists()).then_some((prev, version))
+}
+
+/// The version of the previous build, when there is one to go back to.
+pub(crate) fn previous_version(dir: &Path) -> Option<String> {
+    previous(dir).map(|(_, v)| v)
+}
+
+/// Removes, as far as it can, every previous or failed build the pointer no longer names: one whose executable still
+/// runs (an old edge forwarder) stays until a later sweep.
+pub(crate) fn sweep(dir: &Path) {
+    let keep = previous(dir).map(|(p, _)| p);
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if (name.starts_with(PREV_PREFIX) || name.starts_with(FAILED_PREFIX)) && keep.as_deref() != Some(e.path().as_path()) {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+fn unique(dir: &Path, prefix: &str) -> PathBuf {
+    dir.join(format!("{prefix}{}", uuid::Uuid::new_v4().simple()))
+}
+
+/// Lays out `<dir>/.upgrade-stage/<to>/` from an unpacked platform package `root` (or the previous parts, going back),
+/// replacing any stage left from before, and records what it upgrades from and to.
+fn lay_out_stage(dir: &Path, from_root: &Path, from: &str, to: &str, take: bool) -> Result<PathBuf, String> {
+    let stage_root = dir.join(STAGE_DIR);
+    let _ = fs::remove_dir_all(&stage_root);
+    let stage = stage_root.join(to);
+    fs::create_dir_all(&stage).map_err(|e| format!("cannot create {}: {e}", stage.display()))?;
+    let exe = parts()[0];
+    if !from_root.join(exe).is_file() || !from_root.join("web/index.html").is_file() {
+        return Err(format!("the release has no {exe} or web/"));
+    }
+    for part in parts() {
+        let src = from_root.join(part);
+        if src.exists() {
+            if take {
+                crate::install_parts::rename_with_retry(&src, &stage.join(part))?;
+            } else {
+                copy_tree(&src, &stage.join(part))?;
+            }
+        }
+    }
+    write_json(&stage.join(STAGE_RECORD), &json!({ "from": from, "to": to }))?;
+    Ok(stage)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    if from.is_dir() {
+        fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        for e in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
+            copy_tree(&e.path(), &to.join(e.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(from, to).map(|_| ()).map_err(|e| format!("cannot copy {}: {e}", from.display()))
+    }
+}
+
+/// Runs a staged binary once with `--version` and checks it answers `version`, so a truncated or foreign download
+/// never becomes the live build.
+fn check_runs(exe: &Path, version: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(exe, fs::Permissions::from_mode(0o755));
+    }
+    let out = crate::hidden_spawn::command(exe)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("the staged build does not start: {e}"))?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !said.split_whitespace().any(|w| w.trim_start_matches('v') == version) {
+        return Err(format!("the staged build answers {:?} to --version, not {version}", said.trim()));
+    }
+    Ok(())
+}
+
+/// Step 1, in the server: downloads `package@version`'s platform package and stages it in `dir`.
+pub(crate) async fn stage(dir: &Path, platform_package: &str, version: &str) -> Result<(), String> {
+    let tmp = dir.join(format!(".upgrade-download-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&tmp).map_err(|e| format!("cannot write {}: {e}", dir.display()))?;
+    let result = async {
+        let root = crate::install_parts::npm::fetch(crate::ops::upgrade::NPM_REGISTRY, platform_package, version, &tmp, |_, _| {}).await?;
+        let stage = lay_out_stage(dir, &root, crate::ops::upgrade::VERSION, version, true)?;
+        let exe = stage.join(parts()[0]);
+        let v = version.to_owned();
+        tokio::task::spawn_blocking(move || check_runs(&exe, &v)).await.map_err(|e| e.to_string())?
+    }
+    .await;
+    let _ = fs::remove_dir_all(&tmp);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(dir.join(STAGE_DIR));
+    }
+    result
+}
+
+/// Going back by hand: stages the previous build's parts (copied, so `.upgrade-prev` stays whole until the swap).
+pub(crate) fn stage_previous(dir: &Path) -> Result<String, String> {
+    let (prev, version) = previous(dir).ok_or("there is no previous build to go back to")?;
+    lay_out_stage(dir, &prev, crate::ops::upgrade::VERSION, &version, false)?;
+    Ok(version)
+}
+
+/// Step 2, in the supervisor with the server stopped: moves each live part to `.upgrade-prev` and the staged one into
+/// its place. `Ok(None)` when nothing is staged. A part that cannot move puts back every part moved before it.
+pub(crate) fn swap_in(dir: &Path) -> Result<Option<(String, String)>, String> {
+    let Some((stage, from, to)) = staged(dir) else { return Ok(None) };
+    let prev = unique(dir, PREV_PREFIX);
+    fs::create_dir_all(&prev).map_err(|e| format!("cannot create {}: {e}", prev.display()))?;
+    let mut moved: Vec<&str> = Vec::new();
+    let result = (|| {
+        for part in parts() {
+            if !stage.join(part).exists() {
+                continue;
+            }
+            let live = dir.join(part);
+            if live.exists() {
+                crate::install_parts::rename_with_retry(&live, &prev.join(part))?;
+            }
+            moved.push(part);
+            crate::install_parts::rename_with_retry(&stage.join(part), &live)?;
+        }
+        Ok::<(), String>(())
+    })();
+    if let Err(e) = result {
+        for part in moved.into_iter().rev() {
+            let (live, kept) = (dir.join(part), prev.join(part));
+            if kept.exists() {
+                let _ = crate::install_parts::rename_with_retry(&kept, &live);
+            }
+        }
+        let _ = fs::remove_dir_all(&prev);
+        return Err(format!("could not put v{to} in place ({e}); v{from} is back"));
+    }
+    let name = prev.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    write_json(&dir.join(PREV_POINTER), &json!({ "dir": name, "version": from }))?;
+    write_json(&dir.join(PROBATION_FILE), &json!({ "from": from, "to": to, "at": crate::supervisor::start_reason::now_ms() }))?;
+    let _ = fs::remove_dir_all(dir.join(STAGE_DIR));
+    sweep(dir);
+    Ok(Some((from, to)))
+}
+
+/// Puts the previous parts back (a new build that failed to start or to serve), keeping the failed ones in a
+/// `.upgrade-failed-<id>` folder until the next sweep, and ends the probation. Returns the version restored.
+pub(crate) fn swap_back(dir: &Path) -> Result<String, String> {
+    let (prev, version) = previous(dir).ok_or("there is no previous build to go back to")?;
+    let failed = unique(dir, FAILED_PREFIX);
+    fs::create_dir_all(&failed).map_err(|e| e.to_string())?;
+    let mut errors = Vec::new();
+    for part in parts() {
+        let kept = prev.join(part);
+        if !kept.exists() {
+            continue;
+        }
+        let live = dir.join(part);
+        if live.exists() {
+            if let Err(e) = crate::install_parts::rename_with_retry(&live, &failed.join(part)) {
+                errors.push(e);
+                continue;
+            }
+        }
+        if let Err(e) = crate::install_parts::rename_with_retry(&kept, &live) {
+            errors.push(e);
+        }
+    }
+    let _ = fs::remove_file(dir.join(PROBATION_FILE));
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let _ = fs::remove_file(dir.join(PREV_POINTER));
+    sweep(dir);
+    Ok(version)
+}
+
+/// The probation this build serves, when it is the `to` of the last swap.
+pub(crate) fn on_probation(dir: &Path) -> Option<(String, String)> {
+    let rec = read_json(&dir.join(PROBATION_FILE))?;
+    let (from, to) = (rec["from"].as_str()?.to_owned(), rec["to"].as_str()?.to_owned());
+    (to == crate::ops::upgrade::VERSION).then_some((from, to))
+}
+
+pub(crate) fn end_probation(dir: &Path) {
+    let _ = fs::remove_file(dir.join(PROBATION_FILE));
+}
+
+#[cfg(test)]
+mod tests;

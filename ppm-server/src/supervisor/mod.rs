@@ -1398,6 +1398,25 @@ impl Supervisor {
             self.request_server_shutdown(pid, "PPM is being upgraded", 2_000).await;
         }
 
+        // A release folder (`ops::release_upgrade`): the parts the server staged go in now, with the server and every
+        // process under it stopped (Windows will not rename a folder whose files are in use), before the new build
+        // starts, whether this process starts it or a service manager does.
+        let release_dir = crate::ops::release_upgrade::release_folder(&self.exe_path);
+        let mut swapped = false;
+        if let Some(dir) = &release_dir {
+            match crate::ops::release_upgrade::swap_in(dir) {
+                Ok(Some((from, to))) => {
+                    swapped = true;
+                    self.log("INFO", &format!("Release folder upgraded in place: v{from} -> v{to}; the previous build is kept"));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.recover_failed_self_replace(&e);
+                    return;
+                }
+            }
+        }
+
         if let Some(mgr) = service_manager_kind() {
             self.log(
                 "INFO",
@@ -1451,6 +1470,7 @@ impl Supervisor {
         let mut new_child = match spawn_result {
             Ok(c) => c,
             Err(e) => {
+                self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped));
                 self.recover_failed_self_replace(&format!("spawn failed: {e}"));
                 return;
             }
@@ -1492,6 +1512,7 @@ impl Supervisor {
             }
             ReplacementOutcome::Exited(code) => {
                 let _ = new_child.start_kill();
+                self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped));
                 self.recover_failed_self_replace(&format!(
                     "New supervisor exited (code {:?}) before taking over",
                     code
@@ -1499,9 +1520,55 @@ impl Supervisor {
             }
             ReplacementOutcome::Timeout => {
                 let _ = new_child.start_kill();
+                self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped));
                 self.recover_failed_self_replace("New supervisor failed to start within 30s");
             }
         }
+    }
+
+    /// The new build never took over: its parts go back out of the release folder before this supervisor restarts its
+    /// own server, which would otherwise start the build that just failed.
+    fn swap_back_failed_release(&self, dir: Option<&Path>) {
+        let Some(dir) = dir else { return };
+        match crate::ops::release_upgrade::swap_back(dir) {
+            Ok(v) => self.log("WARN", &format!("Upgrade did not take over: v{v} is back in the release folder")),
+            Err(e) => self.log("ERROR", &format!("Upgrade did not take over, and putting the previous build back failed: {e}")),
+        }
+    }
+
+    /// A build that a release-folder upgrade just put in place serves on probation (`ops::release_upgrade`): when its
+    /// server has not answered a health check within `PROBATION`, the previous build goes back in and this supervisor
+    /// hands over to it, as an upgrade does.
+    fn start_upgrade_probation(self: &Arc<Self>) {
+        let Some(dir) = crate::ops::release_upgrade::release_folder(&self.exe_path) else { return };
+        let Some((from, to)) = crate::ops::release_upgrade::on_probation(&dir) else {
+            crate::ops::release_upgrade::sweep(&dir);
+            return;
+        };
+        self.log("INFO", &format!("v{to} replaced v{from}: on probation until its server answers"));
+        let sup = self.clone();
+        tokio::spawn(async move {
+            let deadline = Instant::now() + crate::ops::release_upgrade::PROBATION;
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let Some(port) = resolve_target_port(&sup.home) else { continue };
+                if probe_local_health(port, Duration::from_secs(3)).await.is_ok() {
+                    crate::ops::release_upgrade::end_probation(&dir);
+                    sup.log("INFO", &format!("v{to} answered its health check: probation over"));
+                    return;
+                }
+            }
+            if sup.inner.lock().unwrap_or_else(|e| e.into_inner()).shutting_down {
+                return;
+            }
+            match crate::ops::release_upgrade::swap_back(&dir) {
+                Ok(v) => {
+                    sup.log("ERROR", &format!("v{to} never answered a health check: v{v} is back, handing over to it"));
+                    sup.self_replace().await;
+                }
+                Err(e) => sup.log("ERROR", &format!("v{to} never answered a health check, and putting v{from} back failed: {e}")),
+            }
+        });
     }
 
     fn recover_failed_self_replace(self: &Arc<Self>, reason: &str) {
@@ -2290,6 +2357,7 @@ impl Supervisor {
     }
 
     fn start_background_tasks(self: &Arc<Self>) {
+        self.start_upgrade_probation();
         // 1. Server health check loop
         let sup = self.clone();
         tokio::spawn(async move {

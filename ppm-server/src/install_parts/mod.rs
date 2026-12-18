@@ -19,7 +19,7 @@ use std::{
 };
 
 pub(crate) mod bun;
-mod npm;
+pub(crate) mod npm;
 
 pub(crate) use bun::bun_program;
 
