@@ -1,6 +1,6 @@
 /** State and requests for the Codex accounts pane, including cancellable login flows. */
 
-import type { CapState, UsageCaps } from "../../../../shared/account-usage-caps";
+import type { CapState, UsageCaps, UsageCapsPatch } from "../../../../shared/account-usage-caps";
 import type { CodexRateLimits, CodexCreditHold } from "../../../../shared/codex-credit-status";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, getAuthToken } from "@/lib/api-client";
@@ -238,7 +238,7 @@ export function useCodexAccounts(onDone: () => void) {
   };
   /** Throws with the server's message, which the caps dialog shows. The reload after it is not the save's
    *  outcome, so a failed reload does not turn a saved change into an error. */
-  const saveCaps = async (id: string, caps: UsageCaps) => {
+  const saveCaps = async (id: string, caps: UsageCapsPatch) => {
     await api.patch(`/api/codex-accounts/${id}`, { usageCaps: caps });
     void load();
   };
