@@ -193,17 +193,36 @@ fn run(h: &Handover) -> Result<Vec<String>, String> {
         return Ok(lines);
     }
     if let Some(ts_supervisor) = handoff_target(&status, h) {
-        write_supervisor_pid(&status_path, h.own_pid)?;
+        hand_off(&status_path, ts_supervisor, h.own_pid)?;
         lines.push(format!("Told PPM 0.27's supervisor (PID {ts_supervisor}) that this one takes over"));
-        if !wait_exit(ts_supervisor, HANDOFF_EXIT_WAIT) {
-            return Err(format!("PPM 0.27's supervisor (PID {ts_supervisor}) did not exit after the handoff"));
-        }
     }
     if let Some(why) = still_running(&status, h) {
         return Err(format!("{why}; stop it first"));
     }
     lines.extend(stop_leftovers(&status, h));
     Ok(lines)
+}
+
+/// Writes this process's PID as `supervisorPid` and waits for 0.27's supervisor to exit, writing it again whenever the
+/// file stops saying it: 0.27 keeps writing its own `status.json` (its heartbeat) until it reads the change, and a write
+/// of ours that its next write overwrote would leave it waiting out its 30 s and killing this process. A write that
+/// fails (Windows refuses a rename over a file another process has open) is tried again within the same wait.
+fn hand_off(status_path: &Path, ts_supervisor: u32, own_pid: u32) -> Result<(), String> {
+    let deadline = Instant::now() + HANDOFF_EXIT_WAIT;
+    let mut last_error = None;
+    loop {
+        if !super::is_pid_running(ts_supervisor) {
+            return Ok(());
+        }
+        if pid_at(&read_status(status_path), "supervisorPid") != Some(own_pid) {
+            last_error = write_supervisor_pid(status_path, own_pid).err();
+        }
+        if Instant::now() >= deadline {
+            let why = last_error.map(|e| format!(" (last write: {e})")).unwrap_or_default();
+            return Err(format!("PPM 0.27's supervisor (PID {ts_supervisor}) did not exit after the handoff{why}"));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// The 0.27 supervisor waiting for this process to take over, when there is one (see the module comment). It started
@@ -245,6 +264,11 @@ fn stop_leftovers(status: &Map<String, Value>, h: &Handover) -> Vec<String> {
         if pid == h.own_pid || Some(pid) == h.shim || !super::is_pid_running(pid) {
             continue;
         }
+        // Pinned before it is looked at, and stopped through that same pin: the process checked is the one stopped,
+        // never another that took its PID in between.
+        let Some(pinned) = crate::platform::ProcessId::from_raw(pid as i32).and_then(crate::platform::PinnedProcess::open) else {
+            continue;
+        };
         let matches = match identity {
             Identity::Arg(mode) => is_ts_mode(pid, mode, h),
             Identity::Cloudflared => proc_info::is_cloudflared(pid),
@@ -253,7 +277,7 @@ fn stop_leftovers(status: &Map<String, Value>, h: &Handover) -> Vec<String> {
             lines.push(format!("PPM 0.27's {key} {pid} is now another process; left alone"));
             continue;
         }
-        let stopped = stop(pid);
+        let stopped = stop(&pinned);
         lines.push(format!(
             "Stopped PPM 0.27's {} (PID {pid}){}",
             leftover_name(key),
@@ -361,27 +385,25 @@ fn same_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-fn stop(pid: u32) -> bool {
-    let Some(p) = crate::platform::ProcessId::from_raw(pid as i32) else { return false };
-    let _ = crate::platform::terminate_pid(p);
-    if wait_exit(pid, LEFTOVER_STOP_WAIT) {
+fn stop(p: &crate::platform::PinnedProcess) -> bool {
+    let gone = |limit: Duration| {
+        let deadline = Instant::now() + limit;
+        loop {
+            if !p.is_alive() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let _ = p.terminate();
+    if gone(LEFTOVER_STOP_WAIT) {
         return true;
     }
-    let _ = crate::platform::kill_pid(p);
-    wait_exit(pid, Duration::from_secs(2))
-}
-
-fn wait_exit(pid: u32, limit: Duration) -> bool {
-    let deadline = Instant::now() + limit;
-    loop {
-        if !super::is_pid_running(pid) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    let _ = p.kill();
+    gone(Duration::from_secs(2))
 }
 
 /// Sets `supervisorPid` in 0.27's `status.json` and nothing else, by an atomic rename like 0.27's own writes.
