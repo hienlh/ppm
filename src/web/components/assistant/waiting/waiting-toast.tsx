@@ -23,7 +23,7 @@ export function WaitingToast({ toast }: { toast: InboxToast | null }) {
   if (!toast) return null;
   return (
     <div role="status" aria-live="polite" data-waiting-toast="" className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-3 flex justify-center px-4">
-      <div className="flex max-w-full items-center gap-2 rounded-full border border-border bg-panel-2 px-3 py-1 text-xs shadow-lg">
+      <div className="flex max-w-full items-center gap-2 rounded-full border border-border bg-panel px-3 py-1 text-xs shadow-lg">
         <CheckCircle className="size-3.5 shrink-0 text-success" />
         <span className="min-w-0 truncate">{toast.text}</span>
       </div>
