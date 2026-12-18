@@ -186,11 +186,11 @@ async fn revoke(
     let design = match slug {
         Some(v) => v.to_owned(),
         None => {
-            let (path, id) = (project_path.to_owned(), id.to_owned());
+            let (path, wanted) = (project_path.to_owned(), id.to_owned());
             let found = api::db(s.clone(), move |db| {
                 links::schema(db)?;
                 Ok(db
-                    .query_row("SELECT slug FROM design_share_links WHERE project_path=? AND id=?", params![path, id], |r| r.get::<_, String>(0))
+                    .query_row("SELECT slug FROM design_share_links WHERE project_path=? AND id=?", params![path, wanted], |r| r.get::<_, String>(0))
                     .optional()?)
             })
             .await?;
