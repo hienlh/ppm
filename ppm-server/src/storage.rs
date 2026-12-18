@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 11; // 11: `approval_rules_removed` (from Hiển's 0.28.0-beta.2, whose own schema number did not move); 10: `learn_items.replaces_item` and the rest of ppm/154 D (ppm-rs only); 9: `overnight_*` (ppm/162, ppm-rs only); 8: `learn_effects`, `run_outcomes.in_force_json` (ppm/154 C, ppm-rs only); 7: `learn_items`, `learn_spend`, `learn_backoff`, the `lesson` card kind (ppm/154 B, ppm-rs only); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
+pub const SCHEMA_VERSION: i64 = 12; // 12: `antigravity_accounts.usage_caps` (per-account usage caps for Antigravity, ppm/227); 11: `approval_rules_removed` (from Hiển's 0.28.0-beta.2, whose own schema number did not move); 10: `learn_items.replaces_item` and the rest of ppm/154 D (ppm-rs only); 9: `overnight_*` (ppm/162, ppm-rs only); 8: `learn_effects`, `run_outcomes.in_force_json` (ppm/154 C, ppm-rs only); 7: `learn_items`, `learn_spend`, `learn_backoff`, the `lesson` card kind (ppm/154 B, ppm-rs only); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -559,6 +559,7 @@ fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
              COMMIT;",
         )?;
     }
+    crate::antigravity::ensure_accounts_table(&db)?;
     if version < SCHEMA_VERSION {
         db.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
     }
@@ -589,6 +590,28 @@ mod tests {
         assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
     }
 
+    /// Antigravity's usage caps are a column of its accounts table: a database at 11 skips every migration, so it gets the
+    /// column at its next open, with its accounts and its readings kept.
+    #[test]
+    fn a_version_11_database_gains_antigravity_usage_caps_and_keeps_its_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let has_column = |c: &rusqlite::Connection| -> bool {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('antigravity_accounts') WHERE name='usage_caps')", [], |r| r.get(0)).unwrap()
+        };
+        {
+            let db = super::open(dir.path()).unwrap().detach();
+            assert!(has_column(&db), "a new database has the column");
+            db.execute("INSERT INTO antigravity_accounts(id,label,home) VALUES('a1','Lan','/homes/a1')", []).unwrap();
+            db.execute_batch("ALTER TABLE antigravity_accounts DROP COLUMN usage_caps; PRAGMA user_version = 11;").unwrap();
+            assert!(!has_column(&db));
+        }
+        let db = super::open(dir.path()).unwrap().detach();
+        assert!(has_column(&db), "a version 11 database gets the column at its next open");
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
+        assert_eq!(db.query_row("SELECT label FROM antigravity_accounts WHERE id='a1'", [], |r| r.get::<_, String>(0)).unwrap(), "Lan");
+        assert_eq!(db.query_row("SELECT usage_caps IS NULL FROM antigravity_accounts WHERE id='a1'", [], |r| r.get::<_, bool>(0)).unwrap(), true);
+    }
+
     /// Hiển's `approval_rules_removed` is added by `basic::schema` with no number of his own, so it needs this one: a
     /// database already at 10 skips every `CREATE TABLE` and would answer "no such table" on Undo of a removed rule.
     #[test]
@@ -611,7 +634,7 @@ mod tests {
         };
         let db = super::open(dir.path()).unwrap().detach();
         assert!(has_table(&db), "a version 10 database gets the table at its next open");
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 11);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
         assert_eq!(db.query_row("SELECT count(*) FROM approval_rules WHERE id='r1'", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "old rows stay");
         drop(db);
         assert!(path.exists());

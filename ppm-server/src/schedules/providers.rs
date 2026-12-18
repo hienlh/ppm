@@ -410,12 +410,15 @@ pub(super) async fn drive_antigravity(
         .as_deref()
         .unwrap_or(target.session_id.as_str());
     let existing = find_transcript_path(lookup_id, &brain_dirs);
+    // A scheduled turn runs on the provider's configured model, whose quota group's usage caps apply; an account at
+    // its cap leaves the turn unrun, with the reason.
     let account = crate::antigravity::resolve_account_for_session(
         s,
         &target.session_id,
         existing.as_ref().map(|e| e.brain_dir.as_path()),
+        cfg["model"].as_str().filter(|m| !m.is_empty()),
     )
-    .await;
+    .await?;
     let acct_home = account
         .as_ref()
         .and_then(|a| a["home"].as_str())

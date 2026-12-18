@@ -595,6 +595,43 @@ fn snapshot_sample(recorded: &str, fh: Option<f64>, fh_reset: Option<String>, wk
     Some(Sample { at_ms: at, session: b(fh, fh_reset), weekly: b(wk, wk_reset), fable: None })
 }
 
+type SnapshotRow = (String, Option<f64>, Option<String>, Option<f64>, Option<String>, Option<String>);
+
+const SNAPSHOT_COLUMNS: &str = "recorded_at, five_hour_util, five_hour_resets_at, weekly_util, weekly_resets_at, extra_json";
+
+fn snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+}
+
+/// The reading in one stored row. `group` `None` is the main windows (Claude, Codex, and Antigravity's Gemini group);
+/// `Some("claudeGpt")` is the other Antigravity group, kept in the row's `extra_json.scoped`.
+fn row_sample(row: SnapshotRow, group: Option<&str>) -> Option<Sample> {
+    let (recorded, fh, fh_reset, wk, wk_reset, extra) = row;
+    match group {
+        None | Some(AGY_GEMINI) => snapshot_sample(&recorded, fh, fh_reset, wk, wk_reset),
+        Some(_) => {
+            let at = parse_ms(&recorded)?;
+            let extra = extra.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+            let (mut session, mut weekly) = (None, None);
+            for b in extra["scoped"].as_array().into_iter().flatten() {
+                let label = b["label"].as_str().unwrap_or_default();
+                let named = b["group"].as_str().or_else(|| label.split(" · ").next()).unwrap_or_default();
+                if named.to_ascii_lowercase().contains("gemini") {
+                    continue;
+                }
+                let hours = b["windowHours"].as_u64().or_else(|| if label.ends_with("Weekly") { Some(168) } else if label.ends_with("5-Hour") { Some(5) } else { None });
+                let bucket = b["utilization"].as_f64().map(|util| Bucket { util, resets_ms: b["resetsAt"].as_str().and_then(parse_ms) });
+                match hours {
+                    Some(5) => session = session.or(bucket),
+                    Some(168) => weekly = weekly.or(bucket),
+                    _ => {}
+                }
+            }
+            Some(Sample { at_ms: at, session, weekly, fable: None })
+        }
+    }
+}
+
 /// A Codex account's stored readings, newest first (`claude_limit_snapshots`, provider `codex`). A run of unchanged
 /// readings is one row whose `recorded_at` moves forward, so the newest row's time is the last read.
 pub(crate) fn codex_samples(db: &Connection, id: &str) -> rusqlite::Result<Vec<Sample>> {
@@ -602,38 +639,39 @@ pub(crate) fn codex_samples(db: &Connection, id: &str) -> rusqlite::Result<Vec<S
 }
 
 pub(crate) fn snapshot_samples(db: &Connection, provider: &str, id: &str) -> rusqlite::Result<Vec<Sample>> {
+    snapshot_samples_of(db, provider, id, None)
+}
+
+/// `snapshot_samples` for one Antigravity model group (`gemini` or `claudeGpt`).
+pub(crate) fn snapshot_samples_of(db: &Connection, provider: &str, id: &str, group: Option<&str>) -> rusqlite::Result<Vec<Sample>> {
     crate::antigravity::usage::ensure_snapshots_table(db)?;
-    let mut stmt = db.prepare(
-        "SELECT recorded_at, five_hour_util, five_hour_resets_at, weekly_util, weekly_resets_at FROM claude_limit_snapshots
-         WHERE provider=?1 AND account_id=?2 ORDER BY recorded_at DESC, id DESC LIMIT ?3",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![provider, id, HISTORY_ROWS], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, Option<String>>(4)?))
-    })?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {SNAPSHOT_COLUMNS} FROM claude_limit_snapshots WHERE provider=?1 AND account_id=?2 ORDER BY recorded_at DESC, id DESC LIMIT ?3"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params![provider, id, HISTORY_ROWS], snapshot_row)?;
     let mut out = Vec::new();
     for row in rows {
-        let (recorded, fh, fh_reset, wk, wk_reset) = row?;
-        out.extend(snapshot_sample(&recorded, fh, fh_reset, wk, wk_reset));
+        out.extend(row_sample(row?, group));
     }
     Ok(out)
+}
+
+pub(crate) fn snapshot_day(db: &Connection, provider: &str, id: &str, start_ms: i64, ends_ms: i64) -> rusqlite::Result<Day> {
+    snapshot_day_of(db, provider, id, None, start_ms, ends_ms)
 }
 
 /// The stored readings of `provider`'s account since `start_ms`, oldest first. The day starts on its first row: a row
 /// that began before midnight and was only re-stamped after it (nothing changed) is then the baseline, so the day is
 /// never charged for use it did not make.
-pub(crate) fn snapshot_day(db: &Connection, provider: &str, id: &str, start_ms: i64, ends_ms: i64) -> rusqlite::Result<Day> {
+pub(crate) fn snapshot_day_of(db: &Connection, provider: &str, id: &str, group: Option<&str>, start_ms: i64, ends_ms: i64) -> rusqlite::Result<Day> {
     crate::antigravity::usage::ensure_snapshots_table(db)?;
-    let mut stmt = db.prepare(
-        "SELECT recorded_at, five_hour_util, five_hour_resets_at, weekly_util, weekly_resets_at FROM claude_limit_snapshots
-         WHERE provider=?1 AND account_id=?2 AND recorded_at>=?3 ORDER BY recorded_at ASC, id ASC LIMIT ?4",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![provider, id, db_time_before(start_ms), DAY_ROWS], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, Option<String>>(4)?))
-    })?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {SNAPSHOT_COLUMNS} FROM claude_limit_snapshots WHERE provider=?1 AND account_id=?2 AND recorded_at>=?3 ORDER BY recorded_at ASC, id ASC LIMIT ?4"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params![provider, id, db_time_before(start_ms), DAY_ROWS], snapshot_row)?;
     let mut today = Vec::new();
     for row in rows {
-        let (recorded, fh, fh_reset, wk, wk_reset) = row?;
-        today.extend(snapshot_sample(&recorded, fh, fh_reset, wk, wk_reset).filter(|s| s.at_ms >= start_ms));
+        today.extend(row_sample(row?, group).filter(|s| s.at_ms >= start_ms));
     }
     Ok(Day { today, before: None, ends_ms })
 }
@@ -684,6 +722,118 @@ pub(crate) fn state_for(db: &Connection, provider: &str, record: &Value, now_ms:
     let s = samples(db, provider, id);
     let day = day_of(db, provider, id, &caps, now_ms);
     state_json(record, s.first(), s.get(1..).unwrap_or(&[]), day.as_ref(), now_ms)
+}
+
+// ---- Antigravity: caps per model group ----------------------------------------------------------------------------
+
+/// The two quota groups an Antigravity account has (`antigravity/usage.rs`): the Gemini models' (Orchestrators included),
+/// and the Claude and GPT models'. A group's caps sit in `usageCaps.groups.<key>`.
+pub(crate) const AGY_GEMINI: &str = "gemini";
+pub(crate) const AGY_CLAUDE_GPT: &str = "claudeGpt";
+
+pub(crate) fn agy_group_label(group: &str) -> &'static str {
+    if group == AGY_CLAUDE_GPT { "Claude and GPT models" } else { "Gemini models" }
+}
+
+/// The quota group a model draws on: no model yet is agy's default (a Gemini model); a Claude or GPT model is the other
+/// group; a model that is neither names no group PPM knows, so no cap is checked for it.
+pub(crate) fn agy_group_of_model(model: Option<&str>) -> Option<&'static str> {
+    let Some(m) = model.map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()) else { return Some(AGY_GEMINI) };
+    if m.contains("claude") || m.contains("gpt") {
+        Some(AGY_CLAUDE_GPT)
+    } else if m.contains("gemini") || m.contains("orchestrat") {
+        Some(AGY_GEMINI)
+    } else {
+        None
+    }
+}
+
+/// The caps an Antigravity account has for `group`.
+pub(crate) fn agy_caps(record: &Value, group: &str) -> Caps {
+    Caps::of_caps(&record["usageCaps"]["groups"][group])
+}
+
+/// Whether the account has a cap in either group.
+pub(crate) fn agy_any(record: &Value) -> bool {
+    [AGY_GEMINI, AGY_CLAUDE_GPT].iter().any(|g| agy_caps(record, g).any())
+}
+
+fn agy_label(record: &Value, group: &str) -> String {
+    format!("{} ({})", label_of(record), agy_group_label(group))
+}
+
+fn agy_day_of(db: &Connection, id: &str, group: &str, caps: &Caps, now_ms: i64) -> Option<Day> {
+    if !caps.any_daily() {
+        return None;
+    }
+    let (start, end) = day_bounds(now_ms);
+    snapshot_day_of(db, "antigravity", id, Some(group), start, end).ok()
+}
+
+/// What holds an Antigravity account back for a turn on `model`, from its stored readings. Unset caps cost no read, and
+/// a model that names no group is never held (`agy_group_of_model`).
+pub(crate) fn agy_block_for(db: &Connection, record: &Value, model: Option<&str>, now_ms: i64) -> Option<CapBlock> {
+    let group = agy_group_of_model(model)?;
+    let caps = agy_caps(record, group);
+    if !caps.any() {
+        return None;
+    }
+    let id = record["id"].as_str().unwrap_or_default();
+    let s = snapshot_samples_of(db, "antigravity", id, Some(group)).unwrap_or_default();
+    let day = agy_day_of(db, id, group, &caps, now_ms);
+    verdict_day(&caps, s.first(), s.get(1..).unwrap_or(&[]), day.as_ref(), now_ms, false)
+}
+
+/// `capState` of an Antigravity account: one state per group that has a cap, each as for a Claude account.
+pub(crate) fn agy_state_for(db: &Connection, record: &Value, now_ms: i64) -> Value {
+    let mut groups = serde_json::Map::new();
+    for group in [AGY_GEMINI, AGY_CLAUDE_GPT] {
+        let caps = agy_caps(record, group);
+        if !caps.any() {
+            continue;
+        }
+        let id = record["id"].as_str().unwrap_or_default();
+        let s = snapshot_samples_of(db, "antigravity", id, Some(group)).unwrap_or_default();
+        let day = agy_day_of(db, id, group, &caps, now_ms);
+        groups.insert(group.into(), state_json_of(&caps, &agy_label(record, group), s.first(), s.get(1..).unwrap_or(&[]), day.as_ref(), now_ms));
+    }
+    json!({ "groups": groups })
+}
+
+/// Merges `patch` (`{"groups": {"gemini": {"weekly": 80, "daily5h": 150}, "claudeGpt": null}}`) into
+/// `record["usageCaps"]`. A group's caps follow the Claude and Codex rules; `null` for a group clears all of it.
+pub(crate) fn apply_agy_patch(record: &mut Value, patch: &Value) -> Result<(), String> {
+    let Some(map) = patch.as_object() else { return Err("usageCaps must be an object".into()) };
+    if let Some(k) = map.keys().find(|k| *k != "groups") {
+        return Err(format!("usageCaps.{k} is not a cap this account has"));
+    }
+    let Some(groups_patch) = map.get("groups").and_then(Value::as_object) else { return Err("usageCaps.groups must be an object".into()) };
+    let mut groups = record["usageCaps"]["groups"].as_object().cloned().unwrap_or_default();
+    for (key, v) in groups_patch {
+        if key != AGY_GEMINI && key != AGY_CLAUDE_GPT {
+            return Err(format!("usageCaps.groups.{key} is not a model group of this account (gemini, claudeGpt)"));
+        }
+        if v.is_null() {
+            groups.remove(key);
+            continue;
+        }
+        let Some(one) = v.as_object() else { return Err(format!("usageCaps.groups.{key} must be an object")) };
+        let mut caps = groups.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+        patch_caps(&mut caps, one, false).map_err(|e| e.replace("usageCaps.", &format!("usageCaps.groups.{key}.")))?;
+        if caps.is_empty() {
+            groups.remove(key);
+        } else {
+            groups.insert(key.clone(), Value::Object(caps));
+        }
+    }
+    if groups.is_empty() {
+        if let Some(o) = record.as_object_mut() {
+            o.remove("usageCaps");
+        }
+    } else {
+        record["usageCaps"] = json!({ "groups": groups });
+    }
+    Ok(())
 }
 
 /// The label a refusal names an account by.
@@ -1214,5 +1364,35 @@ mod tests {
         let (s, e) = day_bounds_in(now, &Skips);
         assert_eq!(s, chrono::DateTime::parse_from_rfc3339("2026-12-10T01:00:00Z").unwrap().timestamp_millis());
         assert_eq!(e - s, 24 * 3_600_000);
+    }
+
+    #[test]
+    fn an_antigravity_group_reads_its_own_figures_for_the_daily_caps_too() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::antigravity::usage::ensure_snapshots_table(&db).unwrap();
+        let (start, _) = day_bounds(chrono::Utc::now().timestamp_millis());
+        let stamp = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).unwrap().format("%Y-%m-%d %H:%M:%S").to_string();
+        let extra = |u: f64| json!({"scoped":[{"label":"Claude and GPT models · Weekly","group":"Claude and GPT models","windowHours":168,"utilization":u,"resetsAt":"2099-01-05T00:00:00Z"}]}).to_string();
+        // Gemini's weekly rises 0.40 → 0.45 over the day; the Claude and GPT group's 0.10 → 0.35.
+        for (at, gemini, other) in [(start + 600_000, 0.40, 0.10), (start + 7_200_000, 0.45, 0.35)] {
+            db.execute(
+                "INSERT INTO claude_limit_snapshots(provider,account_id,weekly_util,weekly_resets_at,extra_json,recorded_at) VALUES('antigravity','a1',?1,'2099-01-05T00:00:00Z',?2,?3)",
+                rusqlite::params![gemini, extra(other), stamp(at)],
+            )
+            .unwrap();
+        }
+        let now = start + 3 * 3_600_000;
+        let record = json!({"id":"a1","label":"Lan","usageCaps":{"groups":{"gemini":{"dailyWeek":10},"claudeGpt":{"dailyWeek":10}}}});
+        assert!(agy_block_for(&db, &record, Some("gemini-3-pro"), now).is_none(), "Gemini used 5 points of its week today, under 10");
+        let b = agy_block_for(&db, &record, Some("claude-opus-4-5"), now).expect("the other group used 25 points");
+        assert_eq!((b.window, b.cap), (Window::DailyWeek, 10));
+        assert!((b.used - 25.0).abs() < 1e-6, "{}", b.used);
+        let state = agy_state_for(&db, &record, now);
+        assert_eq!(state["groups"]["claudeGpt"]["blocked"]["window"], "dailyWeek");
+        assert!(state["groups"]["gemini"]["blocked"].is_null());
+        assert_eq!(state["groups"]["claudeGpt"]["blocked"]["message"].as_str().unwrap().split(':').next(), Some("Lan (Claude and GPT models)"));
+        // No caps, no reading: nothing is checked and nothing is held.
+        assert!(agy_block_for(&db, &json!({"id":"a1"}), None, now).is_none());
+        assert!(agy_block_for(&db, &json!({"id":"zz","usageCaps":{"groups":{"gemini":{"weekly":50}}}}), None, now).is_none());
     }
 }

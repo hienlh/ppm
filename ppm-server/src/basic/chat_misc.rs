@@ -225,15 +225,23 @@ fn truthy(v: &Value) -> bool {
 /// Why a manual switch of chat `id` onto `record` is refused for its usage caps, if it is. A Fable chat's turns also
 /// count the account's Fable weekly cap, so the switch counts it too.
 fn switch_cap_refusal(c: &Connection, provider: &str, id: &str, record: &Value) -> rusqlite::Result<Option<Failure>> {
-    let fable = provider == "claude" && crate::accounts::usage_caps::is_fable_model(crate::chat::session_picks::stored(c, id)?.0.as_deref());
-    let Some(b) = crate::accounts::usage_caps::block_for(c, provider, record, chrono::Utc::now().timestamp_millis(), fable) else { return Ok(None) };
-    let label = crate::accounts::usage_caps::label_of(record);
+    use crate::accounts::usage_caps as caps;
+    let model = crate::chat::session_picks::stored(c, id)?.0;
+    let now = chrono::Utc::now().timestamp_millis();
+    let (block, label) = if provider == "antigravity" {
+        // Antigravity's caps are per quota group: the one the chat's model draws on.
+        let group = caps::agy_group_of_model(model.as_deref()).unwrap_or(caps::AGY_GEMINI);
+        (caps::agy_block_for(c, record, model.as_deref(), now), format!("{} ({})", caps::label_of(record), caps::agy_group_label(group)))
+    } else {
+        (caps::block_for(c, provider, record, now, provider == "claude" && caps::is_fable_model(model.as_deref())), caps::label_of(record))
+    };
+    let Some(b) = block else { return Ok(None) };
     let why = if b.early {
         format!("{label} is close to its {}% {} cap and likely to reach it before the next usage reading", b.cap, b.window.label())
     } else {
         format!("{label} is at its {}% {} cap", b.cap, b.window.label())
     };
-    Ok(Some(Failure(crate::accounts::usage_caps::REFUSAL_STATUS, why)))
+    Ok(Some(Failure(caps::REFUSAL_STATUS, why)))
 }
 
 async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
@@ -251,7 +259,8 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
         let provider=known(c,&home,&id)?.map_or("claude",|k|k.provider);
         let account_id=body["accountId"].as_str().unwrap_or_default();
         // A switch onto an account at its own usage cap is refused: the chat's next turn would only move it away again.
-        if let Some(record)=crate::accounts::store::account(c,provider,account_id)? {
+        let record=if provider=="antigravity" {crate::antigravity::get_account(c,account_id)?} else {crate::accounts::store::account(c,provider,account_id)?};
+        if let Some(record)=record {
             if let Some(refusal)=switch_cap_refusal(c,provider,&id,&record)? {
                 return Err(refusal);
             }
