@@ -4,6 +4,8 @@
 //! - `GET /status`: the service's `hello` + `status` (control pipe, `console_host_status.rs`) and how
 //!   recent openings went;
 //! - `POST /off`: the emergency off any user may ask for (turning it back on needs an admin);
+//! - `PUT /admin-unlock {mode}`: whether the owner's own Tailscale devices open admin screens without a passkey
+//!   (`console_host_admin_unlock.rs`); only the owner, only from PPM's own page, never from an AI chat;
 //! - `POST /path-used`: the Remote Desktop container reports which path an opening took;
 //! - `PUT /files?name=`: a file sent from a viewer, streamed into the user's Downloads;
 //! - `GET /copied-files`: the files the user copied on this machine, to download one by one;
@@ -44,6 +46,7 @@ pub fn routes() -> Router<Server> {
         .route("/owner-public-key", get(owner_public_key))
         .route("/passkeys", get(passkeys))
         .route("/off", post(off))
+        .route("/admin-unlock", put(admin_unlock))
         .route("/path-used", post(path_used))
         .route("/files", put(files))
         .route("/copied-files", get(copied_files))
@@ -229,6 +232,32 @@ async fn off(headers: HeaderMap) -> Response {
     }
 }
 
+/// `PUT /admin-unlock {mode}`: the owner sets what the signed-in user prefers, inside the ceiling an administrator
+/// allowed on the machine. It lowers protection when the mode is `tailscale-device`, so an AI chat cannot reach it
+/// from a shell: the Assistant has its own tool, which asks for a card.
+async fn admin_unlock(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> Response {
+    use super::console_host_admin_unlock::{set, Refusal};
+    if let Some(refused) = cross_origin(&headers) {
+        return refused;
+    }
+    if !owner_authorized(&s, &headers) {
+        return err_json(StatusCode::UNAUTHORIZED, "PPM owner authentication required");
+    }
+    if headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1") {
+        return err_json(StatusCode::FORBIDDEN, "Changing how admin screens open is not available from an AI chat; ask the PPM Assistant, which shows a card first");
+    }
+    let mode = serde_json::from_slice::<Value>(&raw).ok().and_then(|b| b.get("mode").and_then(Value::as_str).map(str::to_owned));
+    let Some(mode) = mode else {
+        return err_json(StatusCode::BAD_REQUEST, "expected { mode }");
+    };
+    match set(&super::console_host_pipe::pipes(), &mode, super::console_host_pipe::CONTROL_TIMEOUT).await {
+        Ok(v) => ok(v).into_response(),
+        Err(Refusal::BadMode) => err_json(StatusCode::BAD_REQUEST, Refusal::BadMode.message()),
+        Err(r @ (Refusal::AboveCeiling | Refusal::NeedsUpdate)) => err_json(StatusCode::CONFLICT, r.message()),
+        Err(r) => err_json(StatusCode::BAD_GATEWAY, r.message()),
+    }
+}
+
 async fn files(
     State(s): State<Server>,
     headers: HeaderMap,
@@ -321,6 +350,38 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, val)
+    }
+
+    #[tokio::test]
+    async fn admin_unlock_needs_the_owner_a_known_mode_and_never_an_ai_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = routes().with_state(crate::test_server(tmp.path()));
+        let put = |headers: &[(&str, &str)], body: &str| {
+            let mut r = Request::put("/api/console-host/admin-unlock").header("host", "ppm.local:3210");
+            for (k, v) in headers {
+                r = r.header(*k, *v);
+            }
+            r.body(Body::from(body.to_owned())).unwrap()
+        };
+        let owner = ("authorization", "Bearer test-token");
+        let (st, _) = read_json(app.clone().oneshot(put(&[], r#"{"mode":"passkey"}"#)).await.unwrap()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _) = read_json(app.clone().oneshot(put(&[("authorization", "Bearer other")], r#"{"mode":"passkey"}"#)).await.unwrap()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _) = read_json(app.clone().oneshot(put(&[owner, ("origin", "https://evil.example")], r#"{"mode":"passkey"}"#)).await.unwrap()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, body) = read_json(app.clone().oneshot(put(&[owner, ("x-ppm-ai-chat", "1")], r#"{"mode":"tailscale-device"}"#)).await.unwrap()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(body["error"].as_str().unwrap().contains("Assistant"));
+        let (st, _) = read_json(app.clone().oneshot(put(&[owner], "{not json")).await.unwrap()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, body) = read_json(app.clone().oneshot(put(&[owner], r#"{"mode":"root"}"#)).await.unwrap()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body["error"].as_str().unwrap().contains("tailscale-device"));
+        // No service on this host: the owner's valid request is answered, not crashed.
+        let (st, body) = read_json(app.oneshot(put(&[owner], r#"{"mode":"passkey"}"#)).await.unwrap()).await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"], "the service is not running");
     }
 
     #[tokio::test]

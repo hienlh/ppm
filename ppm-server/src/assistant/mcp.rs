@@ -359,6 +359,13 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
             }
         }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n| super::remote_desktop_admin_unlock::TOOLS.contains(&n)) => {
+            match super::remote_desktop_admin_unlock::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
+                Ok(value) => text_result(&bounded_json(value, None), false),
+                Err(super::settings_write::Refusal::Text(error)) => text_result(&error, true),
+                Err(super::settings_write::Refusal::NotApproved(value)) => text_result(&bounded_json(value, None), true),
+            }
+        }
         Some("tools/call") if p["name"].as_str().is_some_and(|n| super::tunnel_tools::TOOLS.contains(&n)) => {
             match super::tunnel_tools::call(&s, &caller, p["name"].as_str().unwrap_or_default(), p["arguments"].clone()).await {
                 Ok((value, list_key)) => text_result(&bounded_json(value, list_key), false),

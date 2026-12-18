@@ -95,6 +95,10 @@ pub(crate) fn reduce_status(hello: &Obj, status: &Obj) -> Value {
     let tunnel_host = safe_hostname(tunnel.and_then(|t| t.get("hostname")));
     let tunnel_rights = tunnel.and_then(|t| t.get("rights")).and_then(Value::as_str).filter(|r| matches!(*r, "user" | "full"));
     put("tunnel", tunnel_host.zip(tunnel_rights).map(|(hostname, rights)| json!({ "hostname": hostname, "rights": rights })));
+    // Absent from a service older than the admin-unlock setting: the UI reads that as "passkey only".
+    put("adminUnlock", super::console_host_admin_unlock::state_from(status.get("adminUnlock")));
+    // A service that caps its relay says so; an older one's relay had full rights.
+    put("relayRights", relay.and_then(|r| r.get("rights")).and_then(Value::as_str).filter(|r| *r == "user").map(Value::from));
     let lock_direct = flag(lockout.and_then(|l| l.get("direct")));
     let lock_relay = flag(lockout.and_then(|l| l.get("relay")));
     let lock_tunnel = flag(lockout.and_then(|l| l.get("tunnel")));
@@ -207,6 +211,22 @@ mod tests {
         assert!(reduce_status(&e, &obj(json!({ "tunnel": { "hostname": "evil.com/x", "rights": "user" } }))).get("tunnel").is_none());
         assert!(reduce_status(&e, &obj(json!({ "tunnel": { "hostname": "pc.example.com", "rights": "admin" } }))).get("tunnel").is_none());
         assert_eq!(reduce_status(&e, &obj(json!({ "lockout": { "direct": true, "relay": false } })))["lockout"], json!({ "direct": true, "relay": false }));
+    }
+
+    #[test]
+    fn the_admin_unlock_state_and_the_capped_relay_are_passed_on_only_when_well_formed() {
+        let e = Obj::new();
+        let s = reduce_status(&e, &obj(json!({
+            "relay": { "enabled": true, "rights": "user" },
+            "adminUnlock": { "ceiling": "tailscale-device", "preference": "passkey", "effective": "passkey", "extra": 1 },
+        })));
+        assert_eq!(s["adminUnlock"], json!({ "ceiling": "tailscale-device", "preference": "passkey", "effective": "passkey" }));
+        assert_eq!(s["relayRights"], "user");
+        // An older service sends neither: the UI treats that as passkey only and a relay with full rights.
+        let old = reduce_status(&e, &obj(json!({ "relay": { "enabled": true } })));
+        assert!(old.get("adminUnlock").is_none() && old.get("relayRights").is_none());
+        let bad = reduce_status(&e, &obj(json!({ "relay": { "rights": "root" }, "adminUnlock": { "ceiling": "x", "preference": "passkey", "effective": "passkey" } })));
+        assert!(bad.get("adminUnlock").is_none() && bad.get("relayRights").is_none());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub(crate) mod settings;
 pub(crate) mod persona;
+pub(crate) mod remote_desktop_admin_unlock;
 pub(crate) mod remote_desktop_links;
 pub(crate) mod remote_desktop_passkeys;
 pub(crate) mod reply_language;

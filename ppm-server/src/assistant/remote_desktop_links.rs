@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 const TAILSCALE_NEEDS: &str =
     "the Tailscale app on the device, signed in to the owner's Tailscale account; this page also enrols a new device's fingerprint";
-const PPM_NEEDS: &str = "open the address, sign in to PPM, then Remote Desktop; a new device enrols with a one-time code from Add a device on a device already enrolled (QR code, fingerprint scan first)";
+const PPM_NEEDS: &str = "open the address, sign in to PPM, then Remote Desktop, which opens at once with your own account's rights (the sign-in and lock screens and administrator prompts need Tailscale); a new device enrols with a one-time code from Add a device on a device already enrolled (QR code, fingerprint scan first)";
 
 /// Whether a passkey can stay bound to this hostname (`isStablePasskeyHost`): a quick tunnel's name changes every
 /// start, so a passkey made on it is lost the next time; an IP address cannot be a WebAuthn RP ID.
@@ -67,11 +67,16 @@ pub(crate) fn remote_desktop_links(status: &Value, ppm_public_url: Option<&str>)
         v["needs"] = json!(PPM_NEEDS);
         v
     });
+    // How admin screens open (a passkey, or the owner's own Tailscale devices): absent from a service older than the setting.
+    let admin_unlock = crate::ops::console_host_admin_unlock::state_from(status.get("adminUnlock"));
+    let admin_screens = admin_unlock.as_ref().map_or("Admin screens need a passkey.", crate::ops::console_host_admin_unlock::describe);
     json!({
         "consoleHost": "on",
         "tailscale": tailscale,
         "throughPpm": through_ppm,
         "addDevice": "In Remote Desktop on a device already enrolled: the Add a device button above the picture.",
+        "adminUnlock": admin_unlock,
+        "adminScreens": admin_screens,
     })
 }
 
@@ -103,6 +108,18 @@ mod tests {
         let mut tailscale_only = on();
         tailscale_only["relayEnabled"] = json!(false);
         assert!(why(&tailscale_only, "https://pc.example.com").contains("Tailscale only"));
+    }
+
+    #[test]
+    fn says_how_admin_screens_open_and_falls_back_to_passkey_for_an_older_service() {
+        let mut status = on();
+        status["adminUnlock"] = json!({"ceiling": "tailscale-device", "preference": "tailscale-device", "effective": "tailscale-device"});
+        let r = remote_desktop_links(&status, None);
+        assert_eq!(r["adminUnlock"]["effective"], "tailscale-device");
+        assert!(r["adminScreens"].as_str().unwrap().contains("without a passkey"));
+        let old = remote_desktop_links(&on(), None);
+        assert!(old["adminUnlock"].is_null());
+        assert_eq!(old["adminScreens"], "Admin screens need a passkey.");
     }
 
     #[test]
