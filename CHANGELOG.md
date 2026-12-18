@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.4] - 2026-12-19
+
+### Fixed
+
+- **PPM offers a new version only when this machine can install it** (npm, bun and binary installs). Windows and Linux arm64 are not told about 0.28 until it has a build for them, and `ppm upgrade --check` says why nothing is offered instead of looping on a failed upgrade.
+- **An upgrade that installs nothing is reported as failed** ("Install skipped") instead of restarting into the same version and offering it again. On 0.27.2 or older, upgrade to 0.27.4 before 0.28.
+
 ## [0.27.3] - 2026-12-11
 
 ### Fixed
