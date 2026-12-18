@@ -112,14 +112,14 @@ export function RemoteDesktopInputBlockedBar({
         </button>
       </div>
       {(onShowDesktop || onUnlockAdmin) && (
-        // Under the sentence, indented past the icon: two text buttons do not fit beside it on a phone.
-        <div className="flex flex-wrap items-center gap-1.5 pl-6" data-testid="remote-desktop-input-blocked-actions">
+        // Under the sentence and centred in the bar: two text buttons do not fit beside it on a phone.
+        <div className="flex flex-wrap items-center justify-center gap-1.5" data-testid="remote-desktop-input-blocked-actions">
           {onShowDesktop && <ShowDesktopButton onClick={onShowDesktop} error={showDesktopError} />}
           {onUnlockAdmin && <UnlockAdminButton onClick={onUnlockAdmin} testId="remote-desktop-input-blocked-unlock" />}
         </div>
       )}
       {showDesktopError && (
-        <p role="alert" className="pl-6 text-red-300" data-testid="remote-desktop-show-desktop-error">{showDesktopError}</p>
+        <p role="alert" className="text-center text-red-300" data-testid="remote-desktop-show-desktop-error">{showDesktopError}</p>
       )}
     </div>
   );

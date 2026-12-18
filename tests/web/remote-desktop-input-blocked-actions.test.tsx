@@ -87,6 +87,18 @@ test("a refusal from the host is said under the buttons, and a dismissed bar sta
   } finally { await view.unmount(); }
 });
 
+test("the buttons sit in the middle of the bar, one or two of them", async () => {
+  for (const props of [{ onShowDesktop: () => {}, onUnlockAdmin: () => {} }, { onUnlockAdmin: () => {} }]) {
+    const view = await mount(<RemoteDesktopInputBlockedBar blocked={BLOCKED} {...props} showDesktopError="x" />);
+    try {
+      const cls = q(view.container, "remote-desktop-input-blocked-actions")?.className ?? "";
+      expect(cls).toContain("justify-center");
+      expect(cls).not.toContain("pl-6");
+      expect(q(view.container, "remote-desktop-show-desktop-error")?.className).toContain("text-center");
+    } finally { await view.unmount(); }
+  }
+});
+
 test("a refusal frees the Show desktop button for another try", async () => {
   const view = await mount(<RemoteDesktopInputBlockedBar blocked={BLOCKED} onShowDesktop={() => {}} />);
   try {

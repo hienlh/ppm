@@ -31,6 +31,18 @@ const onContext = async (ctx, { caps }) => {
     json: { ok: true, data: { ...caps, requirements: [], videoReady: true, inputReady: true, showDesktop: { available: showDesktopAvailable } } },
   }));
 };
+/** The buttons, as a group, sit in the middle of the banner (within 2px), one button or two. */
+async function assertCentred(page) {
+  const bb = await box(page.getByTestId('remote-desktop-input-blocked'));
+  const boxes = [];
+  for (const id of ['remote-desktop-show-desktop', 'remote-desktop-input-blocked-unlock']) {
+    const l = page.getByTestId(id);
+    if (await l.count()) boxes.push(await box(l));
+  }
+  const left = Math.min(...boxes.map((b) => b.x)); const right = Math.max(...boxes.map((b) => b.x + b.width));
+  const off = (left + right) / 2 - (bb.x + bb.width / 2);
+  assert.ok(Math.abs(off) <= 2, `buttons centred in the banner: off by ${off}px`);
+}
 async function box(loc) { const b = await loc.boundingBox(); assert.ok(b, 'visible box'); return b; }
 
 async function run(label, opts, body) {
@@ -69,6 +81,7 @@ async function scenarios(env, { width, tag }) {
   assert.ok(sb.x + sb.width <= ub.x + 0.5 || ub.x + ub.width <= sb.x + 0.5 || sb.y + sb.height <= ub.y || ub.y + ub.height <= sb.y, 'buttons do not overlap');
   assert.ok(sb.y >= bb.y && ub.y + ub.height <= bb.y + bb.height + 0.5, 'buttons are inside the banner');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'no horizontal page scroll');
+  await assertCentred(page);
   await shot(env, `${tag}-01-banner-both-buttons.png`);
   record(`${tag}: the ignoring-input banner carries Show desktop and Unlock admin screens at ${h}px, inside the viewport`);
 
@@ -124,8 +137,20 @@ await run('no-show-desktop', {
   await env.page.getByTestId('remote-desktop-input-blocked').waitFor({ timeout: 10000 });
   assert.equal(await env.page.getByTestId('remote-desktop-show-desktop').count(), 0);
   assert.equal(await env.page.getByTestId('remote-desktop-input-blocked-unlock').count(), 1);
+  await assertCentred(env.page);
   await shot(env, 'desktop-03-no-show-desktop.png');
-  record('desktop: a host without Show desktop offers only Unlock admin screens');
+  record('desktop: a host without Show desktop offers only Unlock admin screens, centred');
+});
+await run('no-show-desktop-phone', {
+  port: 8445, viewer: 'remote-desktop-mobile-view',
+  boot: { viewport: { width: 390, height: 844 }, touchDevice: true, settings: { ...SETTINGS, remoteDesktopViewerScreen: 'touch', remoteDesktopTouchInputMode: 'mouse' } },
+}, async (env) => {
+  await env.sockets.at(-1).send(BLOCKED);
+  await env.page.getByTestId('remote-desktop-input-blocked').waitFor({ timeout: 10000 });
+  assert.equal(await env.page.getByTestId('remote-desktop-show-desktop').count(), 0);
+  await assertCentred(env.page);
+  await shot(env, 'phone-03-no-show-desktop.png');
+  record('phone: a host without Show desktop offers only Unlock admin screens, centred');
 });
 showDesktopAvailable = true;
 serviceState = 'absent';
@@ -137,7 +162,19 @@ await run('no-admin-door', {
   await env.page.getByTestId('remote-desktop-input-blocked').waitFor({ timeout: 10000 });
   assert.equal(await env.page.getByTestId('remote-desktop-show-desktop').count(), 1);
   assert.equal(await env.page.getByTestId('remote-desktop-input-blocked-unlock').count(), 0);
+  await assertCentred(env.page);
   await shot(env, 'desktop-04-no-admin-door.png');
-  record('desktop: with no Console Host service only Show desktop is offered');
+  record('desktop: with no Console Host service only Show desktop is offered, centred');
+});
+await run('no-admin-door-phone', {
+  port: 8446, viewer: 'remote-desktop-mobile-view',
+  boot: { viewport: { width: 390, height: 844 }, touchDevice: true, settings: { ...SETTINGS, remoteDesktopViewerScreen: 'touch', remoteDesktopTouchInputMode: 'mouse' } },
+}, async (env) => {
+  await env.sockets.at(-1).send(BLOCKED);
+  await env.page.getByTestId('remote-desktop-input-blocked').waitFor({ timeout: 10000 });
+  assert.equal(await env.page.getByTestId('remote-desktop-input-blocked-unlock').count(), 0);
+  await assertCentred(env.page);
+  await shot(env, 'phone-04-no-admin-door.png');
+  record('phone: with no Console Host service only Show desktop is offered, centred');
 });
 console.log('ALL PASS');
