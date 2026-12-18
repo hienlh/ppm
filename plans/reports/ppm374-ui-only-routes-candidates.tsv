@@ -1,0 +1,297 @@
+bucket	method	path	ui_file	suggested_cli_or_tool	protection	reason
+cli-covered	get/post	/api/db/connections	components/database/use-connections.ts	db list|add|edit|remove|tables|query|test	-	
+cli-covered	post	/api/db/connections/import	components/database/use-connections.ts	db import	-	
+cli-covered	delete/get/put	/api/db/connections/{id}	components/database/use-connections.ts	db list|add|edit|remove|tables|query|test	-	
+cli-covered	get	/api/db/connections/{id}/config	components/database/connection-form/use-connection-form.ts	db edit	-	
+cli-covered	post	/api/db/connections/{id}/query	components/database/object-tree/object-menus.ts	db list|add|edit|remove|tables|query|test	-	
+cli-covered	get	/api/db/connections/{id}/tables	components/database/use-connections.ts	db list|add|edit|remove|tables|query|test	-	
+cli-covered	post	/api/db/test	components/database/connection-form/use-connection-form.ts	db list|add|edit|remove|tables|query|test	-	
+cli-covered	get	/api/jira/config	stores/jira-store.ts	jira config|watch|results	-	
+cli-covered	get	/api/jira/config/projects	stores/jira-store.ts	jira config|watch|results	-	
+cli-covered	delete/get/put	/api/jira/config/{projectId}	stores/jira-store.ts	jira config|watch|results	-	
+cli-covered	post	/api/jira/config/{projectId}/test	stores/jira-store.ts	jira config|watch|results	-	
+cli-covered	get	/api/jira/results	stores/jira-store.ts	jira config|watch|results	-	
+cli-covered	get/post	/api/jira/watchers	stores/jira-store.ts	jira config|watch|results	-	
+cli-covered	post	/api/jira/watchers/test-jql	stores/jira-store.ts	jira config|watch|results	-	
+cli-covered	delete/get/put	/api/jira/watchers/{id}	stores/jira-store.ts	jira config|watch|results	-	
+cli-covered	post	/api/jira/watchers/{id}/pull	stores/jira-store.ts	jira config|watch|results	-	
+cli-covered	delete/get/put	/api/notifications/ntfy	components/settings/notifications-settings-section.tsx	notify get|set|ntfy|telegram|push test	-	
+cli-covered	post	/api/notifications/ntfy/test	components/settings/notifications-settings-section.tsx	notify get|set|ntfy|telegram|push test	-	
+cli-covered	post	/api/notifications/push/test	components/settings/notifications-settings-section.tsx	notify get|set|ntfy|telegram|push test	-	
+cli-covered	get/put	/api/notifications/settings	components/settings/notifications-settings-section.tsx	notify get|set|ntfy|telegram|push test	-	
+cli-covered	get	/api/notifications/telegram	components/settings/notifications-settings-section.tsx	notify get|set|ntfy|telegram|push test	-	
+cli-covered	delete	/api/notifications/telegram/chats/{chat_id}	components/settings/notifications-settings-section.tsx	notify get|set|ntfy|telegram|push test	-	
+cli-covered	delete/post	/api/notifications/telegram/connect	components/settings/notifications-settings-section.tsx	notify get|set|ntfy|telegram|push test	-	
+cli-covered	patch	/api/projects/{name}/color	stores/project-store.ts	projects color|icon|settings	-	
+cli-covered	delete/get/post	/api/projects/{name}/image	components/layout/project-avatar.tsx	projects color|icon|settings	-	
+cli-covered	get/patch	/api/projects/{project}/settings	components/projects/project-chat-mode-dialog.tsx	projects color|icon|settings	-	
+cli-covered	patch	/api/schedules/{id}/owner	components/settings/schedules/schedule-owner-field.tsx	schedule runs|owners|set-state	-	
+cli-covered	get	/api/schedules/{id}/runs	hooks/use-schedules.ts	schedule runs|owners|set-state	-	
+cli-covered	get/put	/api/settings/ai	lib/api-settings.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get	/api/settings/ai/providers/status	components/settings/ai-settings-section.tsx	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get	/api/settings/ai/providers/{id}/models	components/settings/ai-settings-section.tsx	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	post	/api/settings/ai/providers/{id}/probe	components/settings/ai-settings-section.tsx	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/put	/api/settings/clawbot	components/settings/assistant-telegram-settings.tsx	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	delete	/api/settings/clawbot/paired/{chat_id}	components/settings/assistant-telegram-settings.tsx	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/put	/api/settings/clawbot/telegram	components/settings/assistant-telegram-settings.tsx	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	delete/post	/api/settings/clawbot/telegram/connect	components/settings/assistant-telegram-settings.tsx	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	put	/api/settings/device-name	lib/api-settings.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/patch	/api/settings/files	lib/api-files-settings.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/put	/api/settings/keybindings	stores/keybindings-store.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/post	/api/settings/mcp	lib/api-mcp.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/post	/api/settings/mcp/import	lib/api-mcp.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get	/api/settings/mcp/import/preview	lib/api-mcp.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	delete/get/put	/api/settings/mcp/{name}	lib/api-mcp.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/put	/api/settings/query-audit	lib/api-settings.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	delete/get	/api/settings/query-audit/logs	lib/api-settings.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	put	/api/settings/session-trace	lib/api-settings.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/put	/api/settings/telegram	components/settings/telegram-bot-token-field.tsx	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	post	/api/settings/telegram/test	components/settings/notifications-settings-section.tsx	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/put	/api/settings/theme	lib/settings-live-refresh.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	get/post	/api/settings/themes	lib/api-themes.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	delete/patch	/api/settings/themes/{id}	lib/api-themes.ts	theme / keybindings / mcp / settings files / settings query-audit / settings trace / device-name / ppmbot / telegram-bot / ai	-	
+cli-covered	post	/api/speech/test	components/settings/whisper-test-panel.tsx	speech status|install|remove|learned	-	
+cli-covered	post	/api/speech/voice-learn	lib/voice-message-client.ts	speech status|install|remove|learned	-	
+cli-covered	post	/api/system/resources/kill	components/system/use-process-kill.ts	system services|service|resources|kill|signal	-	
+cli-covered	get	/api/system/resources/process/{pid}	components/system/process-details-dialog.tsx	system services|service|resources|kill|signal	-	
+cli-covered	post	/api/system/resources/signal	components/system/use-process-signal.ts	system services|service|resources|kill|signal	-	
+cli-covered	post	/api/system/resources/stream/{sid}/ping	hooks/resource-monitor-lease.ts	system services|service|resources|kill|signal	-	
+cli-covered	get	/api/system/services	components/system/services/use-services.ts	system services|service|resources|kill|signal	-	
+cli-covered	get	/api/system/services/{scope}/{unit}	components/system/services/use-services.ts	system services|service|resources|kill|signal	-	
+cli-covered	post	/api/system/services/{scope}/{unit}/{action}	components/system/services/use-services.ts	system services|service|resources|kill|signal	-	
+cli-covered	put	/p/chat/sessions/{id}/account	components/chat/chat-tab.tsx	chat pin|tag|read|unread|fork|account|turns|send|stop	-	
+cli-covered	post	/p/chat/sessions/{id}/fork	components/chat/chat-tab.tsx	chat pin|tag|read|unread|fork|account|turns|send|stop	-	
+cli-covered	get/post	/p/chat/sessions/{id}/messages	hooks/use-chat.ts	chat pin|tag|read|unread|fork|account|turns|send|stop	-	
+cli-covered	delete/put	/p/chat/sessions/{id}/pin	components/chat/chat-history-panel.tsx	chat pin|tag|read|unread|fork|account|turns|send|stop	-	
+cli-covered	post	/p/chat/sessions/{id}/read	stores/notification-store.ts	chat pin|tag|read|unread|fork|account|turns|send|stop	-	
+cli-covered	get/post	/p/chat/sessions/{id}/stop-children	lib/session-collab-client.ts	chat pin|tag|read|unread|fork|account|turns|send|stop	-	
+cli-covered	delete/patch	/p/chat/sessions/{id}/tag	components/chat/chat-history-panel.tsx	chat pin|tag|read|unread|fork|account|turns|send|stop	-	
+cli-covered	get	/p/chat/sessions/{id}/turns	lib/resolve-turn-id.ts	chat pin|tag|read|unread|fork|account|turns|send|stop	-	
+cli-covered	post	/p/chat/sessions/{id}/unread	stores/notification-store.ts	chat pin|tag|read|unread|fork|account|turns|send|stop	-	
+cli-covered	delete/get/patch	/p/designs/{slug}	components/assistant/cards/open-card-file.ts	design rename|delete	-	
+cli-covered	get	/p/designs/{slug}/history	components/design/canvas/use-design-canvas-check.ts	design history	-	
+cli-covered	delete/patch	/p/designs/{slug}/shares/{id}	lib/turn-link.ts	design share revoke (this branch)	-	
+cli-covered	post	/p/specs/{slug}/approve/{phase}	lib/turn-link.ts	spec approve|run|stop	-	
+cli-covered	put	/p/specs/{slug}/checks	components/design/canvas/use-design-canvas-check.ts	spec checks | spec call suite_check	-	
+cli-covered	post	/p/specs/{slug}/run	components/design/canvas/use-design-canvas-check.ts	spec approve|run|stop	-	
+cli-covered	post	/p/specs/{slug}/stop	components/design/canvas/use-design-canvas-check.ts	spec approve|run|stop	-	
+cli-covered	post	/p/specs/{slug}/submit/{phase}	lib/turn-link.ts	spec call spec_submit	-	
+cli-covered	post	/p/specs/{slug}/suite/check	lib/turn-link.ts	spec checks | spec call suite_check	-	
+exception	post	/api/antigravity-accounts/login	components/chat/antigravity-usage-panel.tsx	-	-	OAuth sign-in in the user's browser.
+exception	delete	/api/antigravity-accounts/login/{id}	components/settings/accounts/antigravity-accounts-section.tsx	-	-	OAuth sign-in in the user's browser.
+exception	post	/api/antigravity-accounts/login/{id}/callback	components/settings/accounts/antigravity-accounts-section.tsx	-	-	OAuth sign-in in the user's browser.
+exception	get	/api/antigravity-accounts/login/{id}/status	components/settings/accounts/antigravity-accounts-section.tsx	-	-	OAuth sign-in in the user's browser.
+exception	get	/api/assistant/cards	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/cards/dismiss-reports	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	get	/api/assistant/cards/mcp-sign-in	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	get	/api/assistant/cards/open	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/cards/restore-reports	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/cards/{card}/replies/{reply}/{action}	components/assistant/cards/card-reply-requests.tsx	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	get	/api/assistant/cards/{id}	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/cards/{id}/answer	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/cards/{id}/choose	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/cards/{id}/dismiss	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/cards/{id}/ok	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/cards/{id}/reply	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/cards/{id}/restore	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	get	/api/assistant/cards/{id}/rules-change	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/managers/{project}/child-rules/decision	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/managers/{project}/glossary/decision	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/managers/{project}/rules/decision	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	get	/api/assistant/telegram	hooks/use-assistant-telegram-binding.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	post	/api/assistant/telegram/bind	hooks/use-assistant-telegram-binding.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	get	/api/assistant/telegram/legacy-memories	components/settings/assistant-legacy-memories.tsx	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	get	/api/assistant/waiting	lib/assistant-cards-api.ts	-	-	The surface where the user answers the AI (cards, Telegram bind, rule decisions). An AI answering its own card would be no check; the AI side is report_to_assistant and the card tools.
+exception	get	/api/auth/check	app.tsx	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+exception	get	/api/card-files/{id}	components/assistant/cards/card-files.tsx	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+exception	post	/api/card-files/{id}/open	components/assistant/cards/open-card-file.ts	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+exception	post	/api/db/ai-approvals/{id}	components/chat/db-execute-approval-card.tsx	-	-	The user's approval of an AI database change, and the user's own database login.
+exception	post	/api/db/connections/{id}/login	components/database/connection-form/use-connection-form.ts	-	-	The user's approval of an AI database change, and the user's own database login.
+exception	get	/api/db/ssh/agent	components/database/connection-form/connection-ssh-pane.tsx	-	-	The user's approval of an AI database change, and the user's own database login.
+exception	get	/api/design-shots/{name}	components/assistant/cards/card-images.tsx	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+exception	post	/api/feature-intros/answers	lib/onboarding/feature-intros-client.ts	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+exception	post	/api/feature-intros/skip	lib/onboarding/feature-intros-client.ts	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+exception	get	/api/fs/browse	components/database/query/use-query-file-save.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/api/fs/copy	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	delete	/api/fs/delete	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/api/fs/docx-html	components/editor/docx-preview.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/api/fs/download/token	lib/file-download.ts	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/api/fs/list	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/api/fs/locate	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/api/fs/mkdir	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/api/fs/move	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/api/fs/probe	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/api/fs/raw	components/chat/message-media.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/api/fs/read	components/chat/background-output-panel.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/api/fs/rename	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	delete	/api/fs/rmdir	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/api/fs/stat	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/api/fs/touch	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	delete/get	/api/fs/transcode	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	put	/api/fs/upload	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	put	/api/fs/write	components/database/query/use-query-file-save.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/api/fs/xlsx-sheet	components/editor/xlsx-preview.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/api/loopback/callback	components/terminal/terminal-finish-login.tsx	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+exception	delete/get	/api/mcp-auth/flows/{id}	lib/api-mcp-auth.ts	-	-	An MCP server's OAuth sign-in runs in the user's browser; the user must be the one to log in.
+exception	post	/api/mcp-auth/flows/{id}/callback	lib/api-mcp-auth.ts	-	-	An MCP server's OAuth sign-in runs in the user's browser; the user must be the one to log in.
+exception	post	/api/mcp-auth/flows/{id}/confirm	lib/api-mcp-auth.ts	-	-	An MCP server's OAuth sign-in runs in the user's browser; the user must be the one to log in.
+exception	post	/api/mcp-auth/start	lib/api-mcp-auth.ts	-	-	An MCP server's OAuth sign-in runs in the user's browser; the user must be the one to log in.
+exception	delete/get/put	/api/notifications/fcm	components/settings/firebase-push-card.tsx	-	-	Registers this browser or phone for pushes: tied to the device.
+exception	get	/api/notifications/push	components/settings/notifications-settings-section.tsx	-	-	Registers this browser or phone for pushes: tied to the device.
+exception	post	/api/notifications/push/subscribe	lib/web-push-client.ts	-	-	Registers this browser or phone for pushes: tied to the device.
+exception	post	/api/notifications/push/unsubscribe	components/settings/notifications-settings-section.tsx	-	-	Registers this browser or phone for pushes: tied to the device.
+exception	get/patch	/api/projects/last-clone-dir	components/layout/add-project-form.tsx	-	-	Folder suggestions for the Add project dialog.
+exception	get/patch	/api/projects/suggest-dirs	components/layout/add-project-form.tsx	-	-	Folder suggestions for the Add project dialog.
+exception	post	/api/sessions-collab/approvals/{id}	lib/session-collab-client.ts	-	-	Answering a collab card: the user's decision.
+exception	get	/api/sessions-collab/deferred	components/chat/deferred-approvals-bar.tsx	-	-	Answering a collab card: the user's decision.
+exception	get	/api/sessions-collab/pair-limits	lib/session-collab-client.ts	-	-	Read side of the pair-limit settings card; the limits are settings (settings_get).
+exception	get/put	/api/settings/auth/password	components/settings/change-password-section.tsx	-	-	PPM's own sign-in password: only the user changes it.
+exception	post	/api/speech/transcribe	hooks/use-whisper-voice-input.ts	-	-	Audio from the user's microphone or to their speaker.
+exception	post	/api/speech/tts/preview	lib/voice-reply-client.ts	-	-	Audio from the user's microphone or to their speaker.
+exception	post	/api/speech/voice-message	lib/voice-message-client.ts	-	-	Audio from the user's microphone or to their speaker.
+exception	get	/api/speech/voice-replies	lib/voice-reply-client.ts	-	-	Audio from the user's microphone or to their speaker.
+exception	post	/api/speech/voice-replies/speak	lib/voice-reply-client.ts	-	-	Audio from the user's microphone or to their speaker.
+exception	get	/api/speech/voice-replies/stream/{id}	lib/voice-reply-client.ts	-	-	Audio from the user's microphone or to their speaker.
+exception	get	/api/system/app-icon/{id}	components/system/apps/app-row.tsx	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/api/system/hardware	components/system/performance/use-hardware-inventory.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/api/system/host	components/os-explorer/use-host-info.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	post	/api/vault/cards/{requestId}	lib/vault-client.ts	-	-	Vault passwords and unlock are typed by the user only; vault_list, vault_read and vault_propose are the AI side.
+exception	get	/api/vault/cards/{requestId}/prefill	lib/vault-client.ts	-	-	Vault passwords and unlock are typed by the user only; vault_list, vault_read and vault_propose are the AI side.
+exception	patch	/api/vault/files/{fileId}	lib/vault-client.ts	-	-	Vault passwords and unlock are typed by the user only; vault_list, vault_read and vault_propose are the AI side.
+exception	post	/api/vault/tiers/{tier}/delete	lib/vault-client.ts	-	-	Vault passwords and unlock are typed by the user only; vault_list, vault_read and vault_propose are the AI side.
+exception	post	/api/vault/tiers/{tier}/enable	lib/vault-client.ts	-	-	Vault passwords and unlock are typed by the user only; vault_list, vault_read and vault_propose are the AI side.
+exception	post	/api/vault/tiers/{tier}/password	lib/vault-client.ts	-	-	Vault passwords and unlock are typed by the user only; vault_list, vault_read and vault_propose are the AI side.
+exception	post	/api/vault/tiers/{tier}/unlock	lib/vault-client.ts	-	-	Vault passwords and unlock are typed by the user only; vault_list, vault_read and vault_propose are the AI side.
+exception	delete/get/put	/p/chat/drafts/{id}	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/pre-compact-messages	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	post	/p/chat/prepare	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	post	/p/chat/prewarm	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/providers	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/providers/codex/models	components/chat/model-selector.tsx	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/providers/{provider}/models	components/chat/model-selector.tsx	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/sessions/{id}/debug	components/chat/session-debug-dialog.tsx	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/sessions/{id}/design	hooks/use-design-session-redirect.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/sessions/{id}/images	components/chat/session-debug-dialog.tsx	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	post	/p/chat/sessions/{id}/images/strip	components/chat/session-debug-dialog.tsx	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/sessions/{id}/links	lib/session-collab-client.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	post	/p/chat/sessions/{id}/stop-waiting	lib/session-collab-client.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/sessions/{id}/tasks	hooks/use-tasks.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/sessions/{id}/turn-window	hooks/use-history-window.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/p/chat/slash-items	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	delete	/p/chat/slash-items/cache	components/chat/slash-command-picker.tsx	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	post	/p/chat/slash-recents	components/chat/chat-tab.tsx	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	post	/p/chat/upload	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	delete/get	/p/chat/uploads/{filename}	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	post	/p/designs/{slug}/check/{id}	components/design/canvas/use-design-canvas-check.ts	-	-	The design chat's own canvas check (design_check).
+exception	get	/p/files/compare	components/editor/diff-viewer.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/p/files/copy	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/p/files/create	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	delete	/p/files/delete	components/explorer/file-actions.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/docx-html	components/editor/docx-preview.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/p/files/download/token	lib/file-download.ts	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/download/zip	lib/file-download.ts	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/index	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/index/search	hooks/use-remote-file-search.ts	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/list	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/p/files/list-batch	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/p/files/move	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/probe	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/raw	components/editor/diff-viewer.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/read	components/editor/code-editor.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/p/files/rename	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/p/files/replace	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/resolve	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/search	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	delete/get	/p/files/transcode	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/tree	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	post	/p/files/upload	components/explorer/file-tree.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	put	/p/files/write	components/editor/code-editor.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/files/xlsx-sheet	components/editor/xlsx-preview.tsx	-	-	The file browser. An AI works on files with its own Read, Write and Bash; PPM adds no second path.
+exception	get	/p/lsp/status	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	post	/p/shell/run	components/settings/accounts/use-codex-accounts.ts	-	-	Screen state or helper for the chat composer, editor or system panel (drafts, uploads, slash menu, scroll windows, icons).
+exception	get	/s/review	design-share-page/share-api.ts	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+exception	delete	/tunnel/{port}	components/layout/cloud-share-popover.tsx	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+exception	get	/ws/android	components/android/android-ws-url.ts	-	-	A live socket for a screen (chat, terminal, LSP, remote desktop, browser): the AI reaches the same things through tools and CLI, not a socket.
+exception	get	/ws/console-host-relay	components/console-host/console-host-relay-url.ts	-	-	A live socket for a screen (chat, terminal, LSP, remote desktop, browser): the AI reaches the same things through tools and CLI, not a socket.
+exception	get	/ws/extensions	hooks/use-extension-ws.ts	-	-	A live socket for a screen (chat, terminal, LSP, remote desktop, browser): the AI reaches the same things through tools and CLI, not a socket.
+exception	get	/ws/global	components/chat/deferred-approvals-bar.tsx	-	-	A live socket for a screen (chat, terminal, LSP, remote desktop, browser): the AI reaches the same things through tools and CLI, not a socket.
+exception	get	/ws/project/{name}/lsp	lib/lsp/lsp-client.ts	-	-	A live socket for a screen (chat, terminal, LSP, remote desktop, browser): the AI reaches the same things through tools and CLI, not a socket.
+exception	get	/ws/project/{project}/group/{id}	hooks/use-group-chat.ts	-	-	A live socket for a screen (chat, terminal, LSP, remote desktop, browser): the AI reaches the same things through tools and CLI, not a socket.
+exception	get	/ws/project/{project}/terminal/{id}	hooks/use-terminal.ts	-	-	A live socket for a screen (chat, terminal, LSP, remote desktop, browser): the AI reaches the same things through tools and CLI, not a socket.
+exception	get	/ws/remote-desktop	components/remote-desktop/remote-desktop-ws-url.ts	-	-	A live socket for a screen (chat, terminal, LSP, remote desktop, browser): the AI reaches the same things through tools and CLI, not a socket.
+exception	get	/ws/web-browser	lib/web-browser/web-browser-client.ts	-	-	A live socket for a screen (chat, terminal, LSP, remote desktop, browser): the AI reaches the same things through tools and CLI, not a socket.
+exception	patch	/{code}/comments/{id}/replies/{reply}	lib/design/api-design-comments.ts	-	-	Plumbing a screen needs (file previews, sign-in callbacks, guest review pages, tour answers, tunnels, media relays), or a user-only sign-in.
+gap	post	/api/antigravity-accounts/pick	components/chat/antigravity-usage-panel.tsx	accounts --provider antigravity: list | pick | strategy | usage	direct (list, usage) / ask (pick, strategy)	
+gap	put	/api/antigravity-accounts/strategy	components/chat/antigravity-usage-panel.tsx	accounts --provider antigravity: list | pick | strategy | usage	direct (list, usage) / ask (pick, strategy)	
+gap	get	/api/antigravity-accounts/usage	components/chat/antigravity-usage-panel.tsx	accounts --provider antigravity: list | pick | strategy | usage	direct (list, usage) / ask (pick, strategy)	
+gap	delete/patch	/api/antigravity-accounts/{id}	components/chat/antigravity-usage-panel.tsx	accounts --provider antigravity: list | pick | strategy | usage	direct (list, usage) / ask (pick, strategy)	
+gap	put	/api/approval-rules/enabled	components/settings/remembered-approvals-section.tsx	approvals list | remove <id> | enable on|off | hard-limits-in-bypass (user-only)	direct (list) / ask (remove) / user-only (hard limits)	
+gap	put	/api/approval-rules/hard-limits-in-bypass	components/settings/remembered-approvals-section.tsx	approvals list | remove <id> | enable on|off | hard-limits-in-bypass (user-only)	direct (list) / ask (remove) / user-only (hard limits)	
+gap	delete	/api/approval-rules/{id}	components/settings/remembered-approvals-section.tsx	approvals list | remove <id> | enable on|off | hard-limits-in-bypass (user-only)	direct (list) / ask (remove) / user-only (hard limits)	
+gap	post	/api/db/connections/export	components/database/use-connections.ts	db export <name> --table … | db import-data | db connection export | db search	ask (writes) / direct (read)	
+gap	post	/api/db/connections/folder	components/database/use-connections.ts	db export <name> --table … | db import-data | db connection export | db search	ask (writes) / direct (read)	
+gap	get	/api/db/impexp/jobs/{id}	components/database/impexp/use-impexp-job.ts	db export <name> --table … | db import-data | db connection export | db search	ask (writes) / direct (read)	
+gap	put	/api/db/impexp/uploads	components/database/impexp/impexp-upload.ts	db export <name> --table … | db import-data | db connection export | db search	ask (writes) / direct (read)	
+gap	delete	/api/db/impexp/uploads/{id}	components/database/impexp/impexp-upload.ts	db export <name> --table … | db import-data | db connection export | db search	ask (writes) / direct (read)	
+gap	post	/api/db/impexp/uploads/{id}/preview	components/database/impexp/impexp-columns-dialog.tsx	db export <name> --table … | db import-data | db connection export | db search	ask (writes) / direct (read)	
+gap	get	/api/db/search	components/layout/command-palette.tsx	db export <name> --table … | db import-data | db connection export | db search	ask (writes) / direct (read)	
+gap	get	/api/jira/metadata/{configId}/assignees	components/jira/jira-filter-builder.tsx	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	get	/api/jira/metadata/{configId}/projects	components/jira/jira-filter-builder.tsx	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	get	/api/jira/metadata/{configId}/{field}	components/jira/jira-filter-builder.tsx	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	get	/api/jira/results/stats	stores/jira-store.ts	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	get	/api/jira/results/unread-count	stores/jira-store.ts	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	post	/api/jira/results/{id}/cancel	stores/jira-store.ts	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	post	/api/jira/results/{id}/debug	stores/jira-store.ts	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	patch	/api/jira/results/{id}/read	stores/jira-store.ts	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	post	/api/jira/results/{id}/resume	stores/jira-store.ts	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	get/put	/api/jira/ticket/{configId}/{issueKey}	components/jira/jira-ticket-detail.tsx	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	post	/api/jira/ticket/{configId}/{issueKey}/transition	components/jira/jira-ticket-detail.tsx	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	get	/api/jira/ticket/{configId}/{issueKey}/transitions	components/jira/jira-ticket-detail.tsx	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	post	/api/jira/watchers/pull-all	stores/jira-store.ts	jira ticket get|update|transition | jira results cancel|resume|read|stats | jira watch pull-all	direct (get) / ask (update, transition)	
+gap	delete/post	/api/memory/embedding/install	components/settings/memory-embedding-source.tsx	memory embedding install|test	ask	
+gap	post	/api/memory/embedding/test	components/settings/memory-embedding-source.tsx	memory embedding install|test	ask	
+gap	put	/api/memory/settings	components/settings/memory-embedding-source.tsx	memory status | sync | settings (memory_search|read|write|forget exist)	direct (status) / ask (settings)	
+gap	post	/api/memory/sync	lib/api-memory.ts	memory status | sync | settings (memory_search|read|write|forget exist)	direct (status) / ask (settings)	
+gap	post	/api/schedules/{id}/dismiss	components/schedules/use-schedule-actions.ts	schedule dismiss <id> (clears a failed-run notice)	direct	
+gap	delete/get	/api/settings/approval-rules	components/settings/ai-settings-section.tsx	approvals list | remove <id> | enable on|off | hard-limits-in-bypass (user-only)	direct (list) / ask (remove) / user-only (hard limits)	
+gap	get/put	/api/settings/design	lib/design/api-design-settings.ts	settings get|set <key> for the remaining Settings rows (the Assistant's settings_get|set already lists them)	per-setting protection level of the catalog	
+gap	post	/api/settings/design/skill	lib/design/api-design-settings.ts	settings get|set <key> for the remaining Settings rows (the Assistant's settings_get|set already lists them)	per-setting protection level of the catalog	
+gap	get/put	/api/settings/next-message-suggestions	lib/next-message-suggestion.ts	settings get|set <key> for the remaining Settings rows (the Assistant's settings_get|set already lists them)	per-setting protection level of the catalog	
+gap	get	/api/settings/storage	lib/api-settings.ts	settings get|set <key> for the remaining Settings rows (the Assistant's settings_get|set already lists them)	per-setting protection level of the catalog	
+gap	get/put	/api/settings/ui-prefs	stores/feature-intros-store.ts	settings get|set <key> for the remaining Settings rows (the Assistant's settings_get|set already lists them)	per-setting protection level of the catalog	
+gap	post	/api/speech/gpu	components/settings/whisper-gpu-settings.tsx	speech tts install|remove|status | speech gpu | speech replies settings (voice replies settings are in settings_get)	ask (install) / direct (status)	
+gap	post	/api/speech/gpu/check	components/settings/whisper-gpu-settings.tsx	speech tts install|remove|status | speech gpu | speech replies settings (voice replies settings are in settings_get)	ask (install) / direct (status)	
+gap	post	/api/speech/tts/install	lib/voice-reply-client.ts	speech tts install|remove|status | speech gpu | speech replies settings (voice replies settings are in settings_get)	ask (install) / direct (status)	
+gap	get	/api/speech/tts/status	lib/voice-reply-client.ts	speech tts install|remove|status | speech gpu | speech replies settings (voice replies settings are in settings_get)	ask (install) / direct (status)	
+gap	post	/api/speech/tts/uninstall	lib/voice-reply-client.ts	speech tts install|remove|status | speech gpu | speech replies settings (voice replies settings are in settings_get)	ask (install) / direct (status)	
+gap	get/put	/api/speech/voice-reply-settings	lib/voice-reply-client.ts	speech tts install|remove|status | speech gpu | speech replies settings (voice replies settings are in settings_get)	ask (install) / direct (status)	
+gap	get	/api/teams/{name}/activity	hooks/use-team-activity-feed.ts	teams activity	direct	
+gap	get	/p/chat/search	components/settings/accounts/use-codex-accounts.ts	chat usage <id> (context and tokens), chat search	direct	
+gap	get	/p/chat/sessions/{id}/context-usage	components/chat/context-meter.tsx	chat usage <id> (context and tokens), chat search	direct	
+gap	post	/p/chat/sessions/{id}/side-question	components/chat/side-question-panel.tsx	chat ask-aside <id> <question>	ask	
+gap	get	/p/chat/sessions/{id}/usage	components/chat/session-debug-dialog.tsx	chat usage <id> (context and tokens), chat search	direct	
+gap	get	/p/chat/usage	components/settings/accounts/use-codex-accounts.ts	chat usage <id> (context and tokens), chat search	direct	
+gap	delete/get/patch/post	/p/designs/systems	components/settings/accounts/use-codex-accounts.ts	design system list|create|rename|delete|showcase (design create --system takes an id nobody can list)	direct (list) / ask (write)	
+gap	post	/p/designs/systems/{id}/showcase	components/design/canvas/use-design-canvas-check.ts	design system list|create|rename|delete|showcase (design create --system takes an id nobody can list)	direct (list) / ask (write)	
+gap	get	/p/designs/systems/{id}/stale	components/design/canvas/use-design-canvas-check.ts	design system list|create|rename|delete|showcase (design create --system takes an id nobody can list)	direct (list) / ask (write)	
+gap	get	/p/specs/by-session/{id}	components/settings/accounts/use-codex-accounts.ts	spec request-changes <slug> <phase> --text | spec bind-chat | spec undo-approval	ask	
+gap	post	/p/specs/{slug}/request-changes/{phase}	lib/turn-link.ts	spec request-changes <slug> <phase> --text | spec bind-chat | spec undo-approval	ask	
+gap	post	/p/specs/{slug}/session	components/design/canvas/use-design-canvas-check.ts	spec request-changes <slug> <phase> --text | spec bind-chat | spec undo-approval	ask	
+gap	post	/p/specs/{slug}/undo-manager-approval/{phase}	lib/turn-link.ts	spec request-changes <slug> <phase> --text | spec bind-chat | spec undo-approval	ask	
+tool-covered	get/put	/api/assistant/main-session	hooks/use-assistant-main-session.ts	notebook_add|edit|delete, settings_get|set	direct (notes) / ask (settings)	
+tool-covered	get/post	/api/assistant/notes	lib/assistant-settings-client.ts	notebook_add|edit|delete, settings_get|set	direct (notes) / ask (settings)	
+tool-covered	delete/patch	/api/assistant/notes/{id}	lib/assistant-settings-client.ts	notebook_add|edit|delete, settings_get|set	direct (notes) / ask (settings)	
+tool-covered	get/put	/api/assistant/settings	lib/assistant-settings-api.ts	notebook_add|edit|delete, settings_get|set	direct (notes) / ask (settings)	
+tool-covered	get/put	/api/journal/day/{day}	lib/journal/journal-client.ts	journal_read, journal_append, journal_write_section (history, undo and settings are missing)	direct	tools cover read/write; undo and settings are the gap
+tool-covered	get	/api/journal/day/{day}/history	lib/journal/journal-client.ts	journal_read, journal_append, journal_write_section (history, undo and settings are missing)	direct	tools cover read/write; undo and settings are the gap
+tool-covered	post	/api/journal/history/{id}/undo	lib/journal/journal-client.ts	journal_read, journal_append, journal_write_section (history, undo and settings are missing)	direct	tools cover read/write; undo and settings are the gap
+tool-covered	get/put	/api/journal/settings	lib/journal/journal-client.ts	journal_read, journal_append, journal_write_section (history, undo and settings are missing)	direct	tools cover read/write; undo and settings are the gap
+tool-covered	post	/api/journal/summary	lib/journal/journal-client.ts	journal_read, journal_append, journal_write_section (history, undo and settings are missing)	direct	tools cover read/write; undo and settings are the gap
+tool-covered	get	/api/journal/today	lib/journal/journal-client.ts	journal_read, journal_append, journal_write_section (history, undo and settings are missing)	direct	tools cover read/write; undo and settings are the gap
+tool-covered	get/put	/api/org/rules/layer	components/org-rules/org-rules-api.ts	org_overview, agent_rules_get|propose, manager_rules_propose	direct / ask	
+tool-covered	post	/api/org/rules/layer/decision	components/org-rules/org-rules-api.ts	org_overview, agent_rules_get|propose, manager_rules_propose	direct / ask	
+tool-covered	get	/api/org/rules/merged	components/org-rules/org-rules-api.ts	org_overview, agent_rules_get|propose, manager_rules_propose	direct / ask	
+tool-covered	put	/api/org/settings	components/org-chart/org-chart-app.tsx	org_overview, agent_rules_get|propose, manager_rules_propose	direct / ask	
+tool-covered	post	/api/tasks/{id}/reminders	components/ppm-tasks/task-reminder-button.tsx	ppm_task_* tools (no ppm task CLI)	direct / ask	
+tool-covered	get/post	/api/vault/items	lib/vault-client.ts	vault_list, vault_read, vault_propose (a card)	ask	
+tool-covered	patch	/api/vault/items/{id}	lib/vault-client.ts	vault_list, vault_read, vault_propose (a card)	ask	
