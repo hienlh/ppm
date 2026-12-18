@@ -16,7 +16,8 @@ export async function until(fn, label, timeout=30000) {
  * Options (all optional; the defaults are the 390px touch phone this fixture always was):
  *   viewport, touchDevice the browser context
  *   settings              PPM's saved device settings (replaces the touch defaults)
- *   status                what /api/console-host/status answers; a function is called per request
+ *   status                what /api/console-host/status answers; a function is called per request; null: the server answers
+ *   env                   more environment for the scratch server (PPM_CONSOLE_HOST_TEST_PIPES, ...)
  *   waitForViewer         false: stop after the page loads, the caller drives the gates
  *   onContext(ctx, state) hook before the page opens, to add routes
  * The returned `sockets` lists every /ws/remote-desktop socket (with `closed`), `pathUsed` the bodies
@@ -30,7 +31,7 @@ export async function boot(out, packageDir, port=8417, opts={}) {
   mkdirSync(home,{recursive:true});mkdirSync(data,{recursive:true});
   const env={SystemRoot:process.env.SystemRoot,WINDIR:process.env.WINDIR,PATH:process.env.PATH,
     TEMP:out,TMP:out,HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,
-    PPM_HOME:join(out,'ts'),PPM_RS_HOME:data,PPM_RS_PORT:String(port),REMOTE_DESKTOP_ENABLED:'1'};
+    PPM_HOME:join(out,'ts'),PPM_RS_HOME:data,PPM_RS_PORT:String(port),REMOTE_DESKTOP_ENABLED:'1',...(opts.env??{})};
   const server=spawn(join(packageDir,'ppm.exe'),['__serve__',String(port),'127.0.0.1'],{cwd:out,env,windowsHide:true,
     stdio:['ignore',openSync(join(out,'server.stdout.log'),'w'),openSync(join(out,'server.stderr.log'),'w')]});
   console.log('scratch server PID',server.pid);
@@ -75,7 +76,8 @@ export async function boot(out, packageDir, port=8417, opts={}) {
         else wire.push(m);
       });
     });
-    await ctx.route('**/api/console-host/status',r=>r.fulfill({json:{ok:true,data:typeof status==='function'?status():status}}));
+    // `status: null` leaves the route to the server itself (a stand-in service on its control pipe, `opts.env`).
+    if(opts.status!==null)await ctx.route('**/api/console-host/status',r=>r.fulfill({json:{ok:true,data:typeof status==='function'?status():status}}));
     await ctx.route('**/api/console-host/path-used',r=>{try{pathUsed.push(JSON.parse(r.request().postData()??'{}'));}catch{}r.fulfill({json:{ok:true,data:{}}});});
     if(onContext)await onContext(ctx,{base,token,caps});
     await ctx.addInitScript(({t,s})=>{
