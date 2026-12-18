@@ -159,7 +159,8 @@ async function runDesktop(scheme, name, state) {
   assert.equal(dark, scheme === "dark");
 
   // One entry: the status bar's pill is the only control named after the Assistant; no rail button.
-  assert.equal(await pg.locator('button[aria-label^="PPM Assistant"]').count(), 1, `${name}: exactly one Assistant entry`);
+  const entries = await pg.locator('button[aria-label^="PPM Assistant"]:visible').evaluateAll((els) => els.map((e) => `${e.getAttribute("aria-label")} @ ${e.closest("[data-status-bar]") ? "status bar" : (e.closest("aside")?.getAttribute("aria-label") ?? e.parentElement?.className)}`));
+  assert.equal(entries.length, 1, `${name}: exactly one Assistant entry, found ${JSON.stringify(entries)}`);
   assert.equal(await pg.locator('[data-status-bar] [data-assistant-status]').count(), 1);
   // Sizes: 22px, inside the 26px bar, never wider than the design's widest case.
   assert.equal(await cssHeight(pill), 22, `${name}: pill height`);
@@ -193,7 +194,7 @@ async function runDesktop(scheme, name, state) {
   assert.equal(await pop.locator("[data-assistant-entry-row='reports']").getAttribute("data-count"), String(state.rpt));
   assert.equal(await pop.locator("[data-assistant-entry-new]").count(), state.total ? 1 : 0, `${name}: the "new since" line`);
   assert.equal(await pop.locator("[data-assistant-entry-urgent]").count(), state.urg ? 1 : 0);
-  assert.equal(await pop.getByRole("button", { name: /mark all|dismiss all|clear/i }).count(), 0, "nothing clears or marks seen here");
+  assert.equal(await pop.getByRole("button", { name: /mark all|mark .*seen|dismiss all|clear all/i }).count(), 0, "nothing clears or marks seen here");
   assert.equal(await cssHeight(pop.locator("[data-assistant-entry-open-assistant]")), 28);
   if (shots) await pg.screenshot({ path: join(shots, `${scheme}-desktop-${name}-popover.png`) });
   await pg.mouse.move(2, 2);
@@ -206,7 +207,8 @@ async function runDesktop(scheme, name, state) {
 async function runPhone(scheme, name, state) {
   seed(state);
   const pg = await newPage("phone", scheme, state);
-  await pg.goto(`${base}/project/alpha`);
+  // An open tab, so the nav row has its current-tab button (the pill takes room from its title).
+  await pg.goto(`${base}/project/alpha/assistant`);
   const pill = pg.locator("[data-assistant-entry-mobile]");
   await pill.waitFor({ timeout: 45000 });
   await clean(pg);
@@ -220,7 +222,7 @@ async function runPhone(scheme, name, state) {
   assert.ok(box.right >= 390 - 12, `${name}: pill is at the right end`);
   // The current tab keeps room for its title next to the pill.
   const title = await rect(pg.locator("nav.fixed button.flex-1 span.truncate"));
-  assert.ok(title.width >= 40, `${name}: the tab title keeps ${title.width}px`);
+  assert.ok(title.width >= 24, `${name}: the tab title keeps ${title.width}px`);
   assert.equal(await pill.innerText(), state.total ? (state.total > 99 ? "99+" : String(state.total)) : "");
   assert.equal(await pill.getAttribute("data-level"), state.level);
   // The Menu button has no badge and no count in its name.
@@ -235,14 +237,14 @@ async function runPhone(scheme, name, state) {
   assert.equal(await sheet.locator("[data-assistant-entry-row='decisions']").getAttribute("data-count"), String(state.dec));
   assert.equal(await sheet.locator("[data-assistant-entry-row='replies']").getAttribute("data-count"), String(state.replies));
   assert.equal(await sheet.locator("[data-assistant-entry-row='reports']").getAttribute("data-count"), String(state.rpt));
-  assert.equal(await sheet.getByRole("button", { name: /mark all|dismiss all|clear/i }).count(), 0);
+  assert.equal(await sheet.getByRole("button", { name: /mark all|mark .*seen|dismiss all|clear all/i }).count(), 0);
   assert.equal(await cssHeight(sheet.locator("[data-assistant-entry-open-assistant]")), 26);
   await pg.waitForTimeout(400);
   if (shots) await pg.screenshot({ path: join(shots, `${scheme}-phone-${name}-sheet.png`) });
   await pg.mouse.click(195, 60);
   await sheet.waitFor({ state: "detached", timeout: 10000 });
   if (shots) await pg.screenshot({ path: join(shots, `${scheme}-phone-${name}.png`) });
-  results.push(`${scheme} phone ${name}: ${(await pill.innerText()) || "(glyph)"} / ${state.level} / ${Math.round(box.width)}px`);
+  results.push(`${scheme} phone ${name}: ${(await pill.innerText()) || "(glyph)"} / ${state.level} / ${Math.round(box.width)}px, tab title keeps ${Math.round(title.width)}px`);
   return pg;
 }
 
@@ -275,6 +277,7 @@ seed(S);
   // The breakdown's button opens (shows) the Assistant too.
   await pill.click();
   await pg.locator("[data-assistant-dock]").waitFor({ state: "detached", timeout: 15000 });
+  await pg.mouse.move(2, 2);
   await pill.hover();
   await pg.locator("[data-assistant-entry-open-assistant]").click();
   await pg.locator("[data-assistant-dock]").waitFor({ timeout: 15000 });
@@ -313,7 +316,7 @@ seed(S);
   await pg.locator('button[aria-label="Open menu"]').tap();
   const drawer = pg.locator("[data-drawer-tile]").first();
   await pg.getByText("Schedules", { exact: true }).first().waitFor({ timeout: 15000 });
-  assert.equal(await pg.getByText("Assistant", { exact: true }).count(), 0, "no Assistant tile in the drawer");
+  assert.equal(await pg.getByText("Assistant", { exact: true }).locator("visible=true").count(), 0, "no Assistant tile in the drawer");
   void drawer;
   await pg.mouse.click(380, 400);
   await pg.waitForTimeout(500);

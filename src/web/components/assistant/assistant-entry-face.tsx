@@ -14,7 +14,7 @@ export function assistantPillClass(size: "desktop" | "phone", level: AssistantDo
     "inline-flex shrink-0 items-center whitespace-nowrap border font-sans font-medium leading-none text-text transition-colors",
     size === "desktop"
       ? "h-[22px] gap-1.5 rounded-md pl-[5px] pr-2 text-[11.5px]"
-      : "h-[26px] gap-[5px] rounded-full pl-[7px] pr-[9px] text-[11px]",
+      : "h-[26px] gap-1 rounded-full pl-1.5 pr-2 text-[11px]",
     // The border carries the level too, so the pill still reads where a dot is easy to miss.
     level === "red" ? "border-[color-mix(in_srgb,var(--error)_45%,var(--border))]"
       : level === "amber" ? "border-[color-mix(in_srgb,var(--warning)_45%,var(--border))]" : "border-border",

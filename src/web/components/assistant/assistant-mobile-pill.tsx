@@ -26,7 +26,7 @@ export const AssistantMobilePill = memo(function AssistantMobilePill({ enabled =
         onClick={() => setOpen(true)}
         aria-label={label}
         aria-haspopup="dialog"
-        className={`${assistantPillClass("phone", summary.level, open)} mx-2`}
+        className={`${assistantPillClass("phone", summary.level, open)} ml-1 mr-1.5`}
         data-assistant-entry-mobile=""
         data-waiting={summary.total}
         data-level={summary.level}

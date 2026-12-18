@@ -160,7 +160,12 @@ describe("AssistantMobilePill", () => {
       const sheet = document.querySelector("[data-assistant-entry-sheet]")!;
       expect(sheet.querySelector("[data-assistant-entry-open-total]")?.textContent).toBe("120 open");
       expect(sheet.querySelectorAll("[data-assistant-entry-row]").length).toBe(3);
-    } finally { await view.unmount(); }
+    } finally {
+      await view.unmount();
+      // The stores outlive the test file in one process: leave them as a fresh page has them.
+      useAssistantWaitingStore.setState({ total: 0, byProject: {}, decisions: undefined, reports: undefined, replies: 0, loaded: false });
+      useOpenCardsStore.setState({ cards: null });
+    }
   });
 
   it("draws nothing where it is turned off (minimal mode)", async () => {

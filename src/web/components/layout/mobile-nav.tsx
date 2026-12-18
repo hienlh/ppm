@@ -332,7 +332,7 @@ export function MobileNav({ onMenuPress, onProjectsPress }: MobileNavProps) {
         {activeTab && ActiveTabIcon ? (
           <button
             onClick={() => setTabSheetOpen(true)}
-            className="flex-1 min-w-0 flex items-center gap-2 h-12 px-3 border-t-2 border-primary bg-surface"
+            className="flex-1 min-w-0 flex items-center gap-1.5 h-12 px-2.5 border-t-2 border-primary bg-surface"
           >
             <ActiveTabIcon className="size-4 text-primary shrink-0" />
             <span className="flex-1 min-w-0 truncate text-left text-xs font-medium text-primary">{activeTab.title}</span>
