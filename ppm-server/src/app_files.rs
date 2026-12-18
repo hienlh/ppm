@@ -143,6 +143,11 @@ pub(crate) fn claude_cli() -> std::ffi::OsString {
     }
 }
 
+/// The Claude CLI the SDK ships for this machine, as an install whose binary is in `exe_dir` finds it.
+pub(crate) fn bundled_claude_cli_from(exe_dir: &Path) -> Option<PathBuf> {
+    bundled_claude_cli(exe_dir, std::env::consts::OS, std::env::consts::ARCH, cfg!(target_env = "musl"), &|p| p.is_file())
+}
+
 /// The SDK's own lookup (`@anthropic-ai/claude-agent-sdk-<os>-<arch>[-musl]/claude[.exe]`, glibc before musl unless
 /// this build is musl), done the way Node resolves a package from `exe_dir`: in `node_modules` of each folder up from
 /// it, and under the main package's own `node_modules` when npm nested the SDK there.

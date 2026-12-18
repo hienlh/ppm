@@ -1404,14 +1404,25 @@ impl Supervisor {
         #[cfg(windows)]
         {
             let edge = cur_edge;
-            // The npm package's launcher, when it started this supervisor, runs from the folder being replaced too.
-            let wait_for: Vec<u32> =
-                std::iter::once(std::process::id()).chain(edge).chain(sd_notify::launched_by_shim()).collect();
+            // The npm package's launcher, when it started this supervisor, and the share host run from the folder
+            // being replaced too.
+            let share_host = read_status(&self.home)
+                .get("shareHostPid")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&p| p > 1);
+            let wait_for: Vec<u32> = std::iter::once(std::process::id())
+                .chain(edge)
+                .chain(share_host)
+                .chain(sd_notify::launched_by_shim())
+                .collect();
             match crate::ops::pm_upgrade::hand_over(&self.home, &self.exe_path, &self.original_argv, &wait_for) {
                 Ok(true) => {
-                    self.log("INFO", "Upgrade handed to the installer: stopping the edge and exiting");
-                    if let Some(pid) = edge.and_then(|p| crate::platform::ProcessId::from_raw(p as i32)) {
-                        let _ = crate::platform::kill_pid(pid);
+                    self.log("INFO", "Upgrade handed to the installer: stopping the edge and share host, then exiting");
+                    for pid in edge.into_iter().chain(share_host) {
+                        if let Some(p) = crate::platform::ProcessId::from_raw(pid as i32).and_then(crate::platform::PinnedProcess::open) {
+                            let _ = p.kill();
+                        }
                     }
                     self.cloud_ws.shutdown().await;
                     std::process::exit(0);

@@ -272,6 +272,11 @@ fn leftover_name(key: &str) -> &'static str {
     }
 }
 
+/// The executable `pid` runs, as the process table gives it (`folder_users`).
+pub(crate) fn process_exe(pid: u32) -> Option<PathBuf> {
+    proc_info::exe(pid)
+}
+
 /// True when `pid` provably runs PPM 0.27's `mode` (`__edge__`, `__serve__`…): see [`ts_mode_from`].
 fn is_ts_mode(pid: u32, mode: &str, h: &Handover) -> bool {
     let seen = proc_info::args(pid).map(|args| Seen {

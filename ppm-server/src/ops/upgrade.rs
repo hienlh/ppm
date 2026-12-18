@@ -596,9 +596,17 @@ impl NpmInstall {
     fn command(&self, spec: &str) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
         match self {
             NpmInstall::Npm { prefix } => {
-                // Windows: npm's own folder is the prefix itself (`npm.cmd` beside `ppm.cmd`).
-                let (bin, npm_name) = if cfg!(windows) { (prefix.clone(), "npm.cmd") } else { (prefix.join("bin"), "npm") };
-                let npm = Some(bin.join(npm_name)).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("npm"));
+                let (bin, npm) = if cfg!(windows) {
+                    // A Node install keeps `npm.cmd` beside `node.exe` (`Program Files\nodejs`), not in the global prefix,
+                    // and a bare `npm` would only find an `npm.exe` there is none of.
+                    let npm = windows_npm_cmd(prefix, std::env::var_os("PATH").as_deref())
+                        .unwrap_or_else(|| PathBuf::from("npm.cmd"));
+                    (npm.parent().map(Path::to_path_buf).unwrap_or_else(|| prefix.clone()), npm)
+                } else {
+                    let bin = prefix.join("bin");
+                    let npm = Some(bin.join("npm")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("npm"));
+                    (bin, npm)
+                };
                 // npm starts with `#!/usr/bin/env node`: the node of the same prefix comes first.
                 let path = std::env::var_os("PATH").unwrap_or_default();
                 let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
@@ -635,6 +643,15 @@ impl NpmInstall {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// Windows: the `npm.cmd` to run for an install in `prefix`: the prefix's own when it has one (a Node installed into
+/// it), else the first `npm.cmd` on `path` (beside `node.exe`).
+fn windows_npm_cmd(prefix: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    std::iter::once(prefix.to_path_buf())
+        .chain(path.map(|p| std::env::split_paths(p).collect::<Vec<_>>()).unwrap_or_default())
+        .map(|dir| dir.join("npm.cmd"))
+        .find(|p| p.is_file())
 }
 
 /// The install `exe` (this binary) belongs to, if a package manager made it; `platform` is npm's name for this
@@ -2113,6 +2130,20 @@ mod tests {
         ] {
             assert_eq!(npm_install_for(Path::new(other), p, "linux-x64"), None, "{other}");
         }
+    }
+
+    #[test]
+    fn windows_npm_is_the_prefixs_own_else_the_one_beside_node_on_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (prefix, nodejs) = (tmp.path().join("npm"), tmp.path().join("nodejs"));
+        fs::create_dir_all(&prefix).unwrap();
+        fs::create_dir_all(&nodejs).unwrap();
+        let path = std::env::join_paths([tmp.path().join("empty"), nodejs.clone()]).unwrap();
+        assert_eq!(windows_npm_cmd(&prefix, Some(&path)), None);
+        fs::write(nodejs.join("npm.cmd"), "").unwrap();
+        assert_eq!(windows_npm_cmd(&prefix, Some(&path)), Some(nodejs.join("npm.cmd")));
+        fs::write(prefix.join("npm.cmd"), "").unwrap();
+        assert_eq!(windows_npm_cmd(&prefix, Some(&path)), Some(prefix.join("npm.cmd")));
     }
 
     /// Windows: npm keeps no `lib` and its `ppm.cmd` sits in the prefix, which is what tells a global install from a

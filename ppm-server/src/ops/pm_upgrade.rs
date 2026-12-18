@@ -40,9 +40,22 @@ pub(crate) struct Record {
     /// The supervisor's arguments, to start it again (set by the supervisor).
     #[serde(default)]
     pub argv: Vec<String>,
-    /// The processes that must have exited before the install (set by the supervisor).
+    /// The processes that must have exited before the install, each with its birth (`ProcessBirth::encode`), so a PID
+    /// reused by another process is never waited for or stopped (set by the supervisor).
     #[serde(default)]
-    pub wait_for: Vec<u32>,
+    pub wait_for: Vec<Waited>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Waited {
+    pub pid: u32,
+    pub birth: String,
+}
+
+/// The process `w` names, while it is still that process.
+fn still_running(w: &Waited) -> Option<crate::platform::PinnedProcess> {
+    let p = crate::platform::PinnedProcess::open(crate::platform::ProcessId::from_raw(w.pid as i32)?)?;
+    (p.birth().encode() == w.birth).then_some(p)
 }
 
 impl Record {
@@ -99,7 +112,13 @@ pub(crate) fn hand_over(home: &Path, own_exe: &Path, argv: &[String], wait_for: 
     let path = record_path(home);
     let Some(mut rec) = read(&path) else { return Ok(false) };
     rec.argv = argv.to_vec();
-    rec.wait_for = wait_for.to_vec();
+    rec.wait_for = wait_for
+        .iter()
+        .filter_map(|&pid| {
+            let p = crate::platform::PinnedProcess::open(crate::platform::ProcessId::from_raw(pid as i32)?)?;
+            Some(Waited { pid, birth: p.birth().encode() })
+        })
+        .collect();
     write(&path, &rec)?;
     let dir = home.join("upgrade");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -123,15 +142,45 @@ fn log(home: &Path, level: &str, msg: &str) {
     crate::supervisor::write_log_line(home, level, &format!("[pm-upgrade] {msg}"));
 }
 
-fn wait_gone(pids: &[u32], limit: Duration) -> Vec<u32> {
+fn wait_gone(waited: &[Waited], limit: Duration) -> Vec<Waited> {
     let deadline = Instant::now() + limit;
     loop {
-        let left: Vec<u32> = pids.iter().copied().filter(|&p| crate::supervisor::is_pid_running(p)).collect();
+        let left: Vec<Waited> = waited.iter().filter(|w| still_running(w).is_some()).cloned().collect();
         if left.is_empty() || Instant::now() >= deadline {
             return left;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// The folders the package manager will replace that a process may run from: the platform package's (`ppm.exe`,
+/// `ppm-walk.exe`) and the Claude CLI's.
+fn package_folders(exe: &Path) -> Vec<PathBuf> {
+    let dir = exe.parent().map(Path::to_path_buf);
+    let cli = dir.as_deref().and_then(crate::app_files::bundled_claude_cli_from).and_then(|c| c.parent().map(Path::to_path_buf));
+    dir.into_iter().chain(cli).collect()
+}
+
+/// Keeps `status.json` saying `upgrading` while the install runs, so the `\PPM` task's watchdog (which waits only while
+/// that state is recent) does not start PPM again in the middle of it. Stops when the returned flag is set.
+fn keep_upgrading_fresh(home: &Path) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let (flag, home) = (done.clone(), home.to_path_buf());
+    std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            let _ = crate::network::supervisor_state::update_status_if_exists(&home, |s| {
+                s.insert("state".into(), serde_json::Value::from("upgrading"));
+            });
+            for _ in 0..60 {
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    });
+    done
 }
 
 /// Starts the supervisor again with the arguments it ran with, detached, from the PPM folder.
@@ -153,7 +202,9 @@ pub(crate) fn run_helper_cli(args: &[String]) -> crate::storage::Result<()> {
     let home = path.parent().ok_or("the record has no folder")?.to_path_buf();
     let rec = read(&path).ok_or("no pending upgrade")?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let fresh = keep_upgrading_fresh(&home);
     let outcome = rt.block_on(run_helper(&home, &rec));
+    fresh.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = fs::remove_file(&path);
     match outcome {
         Ok(line) => log(&home, "INFO", &line),
@@ -168,13 +219,32 @@ pub(crate) fn run_helper_cli(args: &[String]) -> crate::storage::Result<()> {
 async fn run_helper(home: &Path, rec: &Record) -> Result<String, String> {
     log(home, "INFO", &format!("waiting for PPM to exit before installing v{} with {}", rec.to, rec.method));
     let left = wait_gone(&rec.wait_for, EXIT_WAIT);
-    for pid in &left {
-        if let Some(p) = crate::platform::ProcessId::from_raw(*pid as i32) {
-            let _ = crate::platform::kill_pid(p);
+    for w in &left {
+        // Stopped through a handle opened on that very process: a PID reused since is never touched.
+        if let Some(p) = still_running(w) {
+            let _ = p.kill();
         }
     }
-    if !wait_gone(&left, Duration::from_secs(5)).is_empty() {
-        return Err(format!("PPM processes {left:?} did not exit: nothing was installed"));
+    let stuck = wait_gone(&left, Duration::from_secs(5));
+    if !stuck.is_empty() {
+        let pids: Vec<u32> = stuck.iter().map(|w| w.pid).collect();
+        return Err(format!("PPM processes {pids:?} did not exit: nothing was installed"));
+    }
+    // Anything else still running from the folders the install replaces (a share host, a Claude CLI left behind)
+    // would make the package manager fail half way: wait for it, then refuse rather than start.
+    let folders = package_folders(&rec.exe);
+    let me = [std::process::id()];
+    let deadline = Instant::now() + EXIT_WAIT;
+    loop {
+        let list = super::folder_users::list();
+        let busy: Vec<u32> = folders.iter().flat_map(|d| super::folder_users::foreign(&list, d, &me)).collect();
+        if busy.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("processes {busy:?} still run from {folders:?}: nothing was installed"));
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
     let install = rec.install()?;
     match super::upgrade::install_with(&install, &rec.exe, &rec.package, &rec.to).await {
@@ -207,6 +277,11 @@ mod tests {
         assert_eq!((rec.method.as_str(), rec.from.as_str(), rec.to.as_str()), ("npm", "0.28.0", "0.28.1"));
         assert_eq!(rec.install().unwrap(), npm);
         assert!(rec.argv.is_empty() && rec.wait_for.is_empty());
+        // A process that is gone, or a PID now held by another process (another birth), is not waited for.
+        let gone = Waited { pid: u32::MAX - 7, birth: "1:0".into() };
+        assert!(still_running(&gone).is_none());
+        let me = Waited { pid: std::process::id(), birth: "0:0".into() };
+        assert!(still_running(&me).is_none(), "the same PID with another birth");
 
         let bun = Record { method: "bun".into(), location: dir.path().join(".bun"), ..rec.clone() };
         assert_eq!(bun.install().unwrap(), NpmInstall::Bun { root: dir.path().join(".bun") });

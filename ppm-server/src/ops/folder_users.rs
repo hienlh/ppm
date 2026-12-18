@@ -59,7 +59,8 @@ pub(crate) fn foreign(procs: &[Proc], dir: &Path, allowed: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// Every process the system lists. On Windows only PPM's own images (`ppm`, `ppm-walk`) get their path read.
+/// Every process the system lists. On Windows only the images PPM runs from its folders (`ppm`, `ppm-walk`, `claude`) get
+/// their path read.
 pub(crate) fn list() -> Vec<Proc> {
     #[cfg(target_os = "linux")]
     {
@@ -93,7 +94,9 @@ pub(crate) fn list() -> Vec<Proc> {
         table
             .into_iter()
             .map(|e| {
-                let exe = matches!(e.name.as_str(), "ppm" | "ppm-walk").then(|| crate::supervisor::ts_upgrade::process_exe(e.pid)).flatten();
+                let exe = matches!(e.name.as_str(), "ppm" | "ppm-walk" | "claude")
+                    .then(|| crate::supervisor::ts_upgrade::process_exe(e.pid))
+                    .flatten();
                 Proc { pid: e.pid, ppid: e.ppid, exe }
             })
             .collect()

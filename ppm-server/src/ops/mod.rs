@@ -9,6 +9,7 @@ pub mod console_host_status;
 pub mod debug_crash;
 pub mod endpoint_file;
 pub mod memory_diagnostics;
+pub(crate) mod folder_users;
 pub(crate) mod pm_upgrade;
 pub(crate) mod release_upgrade;
 pub mod upgrade;
