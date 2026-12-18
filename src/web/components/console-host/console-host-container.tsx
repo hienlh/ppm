@@ -41,7 +41,7 @@ export const POPUP_BLOCKED_TEXT = "The browser blocked the new window. Allow pop
 
 const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
   "tailscale-only":
-    "Admin screens open only from a device on your Tailscale: the sign-in and lock screens, administrator prompts and Ctrl+Alt+Del. Through PPM this machine acts with your own account's rights only.",
+    "Admin screens open only from a device on your Tailscale: the sign-in and lock screens, administrator prompts and Ctrl+Alt+Del. Through PPM this machine acts with your own account's rights only. On a device with Tailscale, if the page could not be shown inside PPM, open it in its own window below.",
   "relay-off":
     "This device cannot reach the service over Tailscale, and the service was installed to accept Tailscale only. Open Remote Desktop from a device on your tailnet.",
   "insecure-page":

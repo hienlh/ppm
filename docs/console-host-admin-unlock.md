@@ -44,13 +44,16 @@ the service needs an update.
   capped relay the box says so (`tailscale-only`) and keeps one way through PPM: bringing the user's own session back to
   the machine's screen (no admin rights needed).
 - Once the framed page says `ready`, the admin door posts `{type:"ppm-console-host", event:"intent", admin:true}` to it.
-  The page honours it only from an `https:` origin on **its own hostname** (PPM reached through Tailscale Serve on the
-  same MagicDNS name), once per page load. It then signs in with `auth-tailscale{}` when the challenge carries
+  The page honours it only from an `https:` page that really is its parent (`ev.origin` equals the ancestor origin the
+  browser reports), once per page load. It then signs in with `auth-tailscale{}` when the challenge carries
   `tailscaleDevice: true`, with no WebAuthn call and no scan, at most once, and turns Control on after the session
-  opens. Nothing else is accepted from the page around it but `fit`. From any other parent (another site, the
-  Cloudflare hostname, plain http) and when the page is opened on its own, the gate shows an **Open admin screens**
-  button instead: one tap. Phase 2 narrows the direct page's `frame-ancestors` to the admin-set PPM origins, so a
-  hostile page cannot frame it at all.
+  opens. Nothing else is accepted from the page around it but `fit`.
+- **Who may frame the page is the service's decision, not the viewer's.** The installed service sends `frame-ancestors`
+  with only the PPM origins an administrator set (`update.ps1 -PpmOrigins`; `https://pc.hienle.tech` on HIEN-PC) and
+  `'none'` when none are set, so the browser refuses every other frame. A PPM page that cannot frame it (a tailnet
+  address over plain http, an origin not on the list) finds no `ready` within 3 seconds: the box then says admin screens
+  open from a device on your Tailscale and offers the page's own address with **Open**. Opened on its own the page has
+  no parent, so no intent: the gate shows an **Open admin screens** button, one tap.
 - The strip names the device: "Signed in as this Tailscale device (<name>)".
 
 ## Tests

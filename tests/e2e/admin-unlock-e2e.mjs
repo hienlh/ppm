@@ -15,8 +15,9 @@ const uiDir = resolve(uiDirArg);
 const shots = resolve(shotsArg ?? 'plans/reports/ppm382-p3-shots');
 mkdirSync(shots, { recursive: true });
 const ORIGIN = 'https://e2e-pc.tail0.ts.net:8444';
-// PPM as the owner reaches it through Tailscale Serve: https on the service's own MagicDNS name.
-const PPM_ALIAS = 'https://e2e-pc.tail0.ts.net';
+// PPM as the owner reaches it from outside: an https hostname that is not the service's MagicDNS name (the admin-set
+// PPM origin, https://pc.hienle.tech on HIEN-PC).
+const PPM_ALIAS = 'https://pc-e2e.example.test';
 const COMMAND = 'update.ps1 -AdminUnlock tailscale-device';
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.json': 'application/json' };
 const results = [];
@@ -44,7 +45,7 @@ async function run(label, { port, fake: fakeOpts, viewport, touch, screen }, bod
       const u = new URL(r.request().url());
       // The opening report goes where every other run's goes (the fixture's own route records it).
       if (u.pathname === '/api/console-host/path-used') return r.fallback();
-      const res = await r.fetch({ url: `${env_base.value}${u.pathname}${u.search}`, headers: { ...r.request().headers(), host: 'e2e-pc.tail0.ts.net' } });
+      const res = await r.fetch({ url: `${env_base.value}${u.pathname}${u.search}`, headers: { ...r.request().headers(), host: 'pc-e2e.example.test' } });
       return r.fulfill({ response: res });
     });
     await ctx.routeWebSocket(/^wss:\/\/e2e-pc\.tail0\.ts\.net:8444\/ws/, (socket) => fake.socketHandler(socket));
@@ -131,20 +132,20 @@ async function scenarios(env, { viewer, width, height, tag }) {
   assert.equal(fake.log.passkeyAttempts, 0, 'no passkey was asked for');
   assert.ok(fake.log.viewer.some((v) => v.messages.includes('auth-tailscale') && v.messages.includes('control')), 'auth-tailscale, then Control on');
   await shot(env, `${tag}-04-unlock-no-scan.png`);
-  record(`${tag}: Unlock signs in as the Tailscale device with no scan, shows the device's name and lands with Control on`);
+  record(`${tag}: Unlock from PPM on an https name of its own signs in as the Tailscale device with no scan, shows the device's name and lands with Control on`);
 
-  // ---- a page that is not on the service's own hostname gets the one-tap button, never an automatic sign-in ----------
+  // ---- a PPM page that is not https (a tailnet address over http) cannot say who it is: one tap, never automatic ------
   const signed = fake.log.signedInAs.length;
   await unlockFromSecureScreen(env, viewer, env.base);
   const f3 = page.frameLocator('[data-testid="console-host-frame"]');
   await f3.getByTestId('console-host-device-signin').waitFor({ timeout: 20000 });
   await sleep(1000);
-  assert.equal(fake.log.signedInAs.length, signed, 'no automatic sign-in from a PPM page on another name');
+  assert.equal(fake.log.signedInAs.length, signed, 'no automatic sign-in from a plain-http PPM page');
   assert.equal(await f3.getByTestId('console-host-signed-in-device').count(), 0);
   await shot(env, `${tag}-04b-other-name-one-tap.png`);
   await f3.getByTestId('console-host-signin-device').click();
   await until(() => fake.log.signedInAs.length === signed + 1, 'the tap signs in');
-  record(`${tag}: a PPM page that is not https on the service's own hostname does not sign the frame in; its one-tap button does`);
+  record(`${tag}: a PPM page over plain http does not sign the frame in by itself; its one-tap button does`);
 
   // ---- preference back to passkey: the scan returns -----------------------------------------------------------------
   await openSettings(env);

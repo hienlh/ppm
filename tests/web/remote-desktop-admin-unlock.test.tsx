@@ -7,7 +7,7 @@ const { choosePath } = await import("../../src/web/components/console-host/conso
 type Input = Parameters<typeof choosePath>[0];
 const { useRemoteDesktopDoor } = await import("../../src/web/components/remote-desktop/use-remote-desktop-door");
 const { ConsoleHostContainer } = await import("../../src/web/components/console-host/console-host-container");
-const { parseParentIntent, parseParentMessage, isOwnHostHttps } = await import("../../src/web/console-host-page/embed-messages");
+const { parseParentIntent, parseParentMessage, isHttpsOrigin } = await import("../../src/web/console-host-page/embed-messages");
 const { intentMessage } = await import("../../src/web/components/console-host/console-host-frame-messages");
 const { isValidViewerMessage, isServiceMessage } = await import("../../src/web/remote-viewer/transport/service-protocol");
 const { RemoteDesktopAdminUnlockRow, adminUnlockSummary } = await import("../../src/web/components/settings/remote-desktop-admin-unlock-row");
@@ -48,30 +48,32 @@ test("a service older than the cap keeps today's admin door, and the ordinary do
 
 // ---- the messages ---------------------------------------------------------------------------------------------------------
 
-test("the frame accepts the admin intent only from its own parent, on https, on the service's own hostname", () => {
+test("the frame accepts the admin intent only from its own parent, on https, once the browser names that parent", () => {
   const parent = {};
   const good = intentMessage();
-  const host = "hien-pc.tail1.ts.net";
-  const from = (origin: string, data: unknown = good, source: unknown = parent) => parseParentIntent({ source, origin, data }, parent, host);
+  const from = (origin: string, parentNow: string | null = origin, data: unknown = good, source: unknown = parent) =>
+    parseParentIntent({ source, origin, data }, parent, parentNow);
   expect(good).toEqual({ type: "ppm-console-host", event: "intent", admin: true });
-  // PPM through Tailscale Serve on the same MagicDNS name, on any port.
-  expect(from("https://hien-pc.tail1.ts.net")).toEqual(good);
+  // The admin-set PPM origin (a Cloudflare hostname) and PPM on the tailnet name over https both qualify.
+  expect(from("https://pc.hienle.tech")).toEqual(good);
   expect(from("https://hien-pc.tail1.ts.net:8443")).toEqual(good);
-  // Any other page that frames the service page is not vouched for: another site, another name, plain http,
-  // a look-alike sub-domain or suffix, an opaque origin.
-  for (const origin of ["https://evil.example", "https://hien-pc.tail1.ts.net.evil.example", "https://x.hien-pc.tail1.ts.net",
-    "http://hien-pc.tail1.ts.net", "https://other.tail1.ts.net", "null", "", "not a url"]) {
+  // Plain http, an opaque origin, a path, junk: never.
+  for (const origin of ["http://hien-pc.tail1.ts.net", "http://100.64.0.5:8080", "null", "", "not a url", "https://pc.hienle.tech/x"]) {
     expect(from(origin)).toBeNull();
   }
-  expect(from("https://hien-pc.tail1.ts.net", good, {})).toBeNull();
-  expect(from("https://hien-pc.tail1.ts.net", { ...good, admin: false })).toBeNull();
-  expect(from("https://hien-pc.tail1.ts.net", { ...good, event: "fit" })).toBeNull();
-  expect(from("https://hien-pc.tail1.ts.net", null)).toBeNull();
-  expect(isOwnHostHttps("https://HIEN-PC.tail1.ts.net", host)).toBe(true);
-  expect(isOwnHostHttps("https://hien-pc.tail1.ts.net", "")).toBe(false);
+  // The origin must be the one the browser reports for this frame's ancestor; unknown (Safari with no referrer) is no.
+  expect(from("https://evil.example", "https://pc.hienle.tech")).toBeNull();
+  expect(from("https://pc.hienle.tech", null)).toBeNull();
+  expect(from("https://pc.hienle.tech", "https://pc.hienle.tech", good, {})).toBeNull();
+  expect(from("https://pc.hienle.tech", "https://pc.hienle.tech", { ...good, admin: false })).toBeNull();
+  expect(from("https://pc.hienle.tech", "https://pc.hienle.tech", { ...good, event: "fit" })).toBeNull();
+  expect(from("https://pc.hienle.tech", "https://pc.hienle.tech", null)).toBeNull();
+  expect(isHttpsOrigin("https://pc.hienle.tech")).toBe(true);
+  expect(isHttpsOrigin("https://pc.hienle.tech:8443")).toBe(true);
+  expect(isHttpsOrigin("http://pc.hienle.tech")).toBe(false);
   // An intent is not a `fit`, and a `fit` is not an intent.
   expect(parseParentMessage({ source: parent, data: good }, parent)).toBeNull();
-  expect(parseParentIntent({ source: parent, origin: "https://hien-pc.tail1.ts.net", data: { type: "ppm-console-host", event: "fit", width: 1, height: 2 } }, parent, host)).toBeNull();
+  expect(parseParentIntent({ source: parent, origin: "https://pc.hienle.tech", data: { type: "ppm-console-host", event: "fit", width: 1, height: 2 } }, parent, "https://pc.hienle.tech")).toBeNull();
 });
 
 test("auth-tailscale is a valid, empty viewer message; a challenge may carry tailscaleDevice", () => {

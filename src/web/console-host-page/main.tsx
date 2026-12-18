@@ -18,7 +18,7 @@ import "./console-host.css";
 import { ConsoleHostViewer } from "@/remote-viewer/console-host/console-host-viewer";
 import { useLocalViewerSettings } from "@/remote-viewer/console-host/use-local-viewer-settings";
 import {
-  CONSOLE_HOST_MESSAGE_TYPE, FILE_DROP_MESSAGE_TYPE, FILE_PULL_MESSAGE_TYPE, parseParentIntent, parseParentMessage, postToParent,
+  CONSOLE_HOST_MESSAGE_TYPE, FILE_DROP_MESSAGE_TYPE, FILE_PULL_MESSAGE_TYPE, parentOrigin, parseParentIntent, parseParentMessage, postToParent,
 } from "./embed-messages";
 import { readConsoleDoor } from "./console-door";
 import { addressWithoutEnrolLink, holdEnrolCode, parseEnrolLink } from "@/remote-viewer/console-host/console-host-enrol-link";
@@ -50,7 +50,7 @@ function ConsoleHostPage() {
     // layout. Everything else from the parent is ignored by design.
     const onMessage = (ev: MessageEvent) => {
       parseParentMessage(ev, window.parent);
-      if (!intentSeen.current && parseParentIntent(ev, window.parent, location.hostname)) {
+      if (!intentSeen.current && parseParentIntent(ev, window.parent, parentOrigin())) {
         intentSeen.current = true;
         setAdminIntent(true);
       }

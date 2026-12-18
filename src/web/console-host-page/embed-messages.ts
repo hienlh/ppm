@@ -33,23 +33,25 @@ export function parseParentMessage(ev: { source: unknown; data: unknown }, paren
 /**
  * An `intent` from the frame's own parent: the person asked for admin screens. Nothing else rides on it.
  *
- * It makes the page sign in with no tap, so the parent must be a PPM the service can vouch for, not just whoever
- * framed it: `ev.origin` is https and has the service page's own hostname (PPM reached through Tailscale Serve on the
- * same MagicDNS name). A PPM on another name, such as the Cloudflare hostname, gets the page's one-tap button instead.
+ * It makes the page sign in with no tap, so it is taken only from an `https:` page that really is this frame's
+ * parent (`ev.origin` equals the origin the browser reports for the ancestor, `parentNow`; unknown means no). WHICH
+ * pages may frame this page is the service's call, not this code's: the installed service sends `frame-ancestors`
+ * with only the PPM origins an administrator set (`update.ps1 -PpmOrigins`), and `'none'` without any, so the browser
+ * refuses every other frame. A page that cannot be framed is opened on its own (no parent, no intent): one tap.
  */
-export function parseParentIntent(ev: { source: unknown; origin: string; data: unknown }, parent: unknown, ownHostname: string): ConsoleHostFrameIntent | null {
+export function parseParentIntent(ev: { source: unknown; origin: string; data: unknown }, parent: unknown, parentNow: string | null): ConsoleHostFrameIntent | null {
   if (ev.source !== parent || typeof ev.data !== "object" || ev.data === null) return null;
-  if (!isOwnHostHttps(ev.origin, ownHostname)) return null;
+  if (!isHttpsOrigin(ev.origin) || !parentNow || ev.origin !== parentNow) return null;
   const d = ev.data as Record<string, unknown>;
   if (d.type !== CONSOLE_HOST_MESSAGE_TYPE || d.event !== "intent" || d.admin !== true) return null;
   return { type: CONSOLE_HOST_MESSAGE_TYPE, event: "intent", admin: true };
 }
 
-/** `origin` is an https origin on `hostname` (any port). */
-export function isOwnHostHttps(origin: string, hostname: string): boolean {
+/** `origin` is a plain https origin (no path), not `null`, not http. */
+export function isHttpsOrigin(origin: string): boolean {
   try {
     const u = new URL(origin);
-    return u.protocol === "https:" && !!hostname && u.hostname.toLowerCase() === hostname.toLowerCase();
+    return u.protocol === "https:" && u.origin === origin;
   } catch {
     return false;
   }
