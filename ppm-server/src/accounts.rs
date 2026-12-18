@@ -1273,6 +1273,40 @@ mod usage_cap_rotation_tests {
         assert_eq!(session_login(server.clone(), "s9".into(), "claude").await.unwrap().unwrap().0, "a2", "a new chat never gets a1");
     }
 
+    /// A chat working for an Overnight night follows the usage caps like any other (anh, 18/12/2026): on an account at
+    /// its cap, its next turn moves to one under its caps, and with none left the turn is refused. What Overnight does
+    /// change is only the 429 rotation inside a running turn (`retry.rs`), which never swaps its account.
+    #[tokio::test]
+    async fn an_overnight_chat_on_a_capped_account_moves_at_its_next_turn_or_is_refused() {
+        use crate::overnight::{settings::Autonomy, store as night_store};
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        seed_claude_usage(&server, "a1", 0.10, 0.96);
+        seed_claude_usage(&server, "a2", 0.10, 0.10);
+        bound(&server, "s1", "claude", "a1");
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let night = night_store::insert_night(&db, "p", "2026-12-18", Autonomy::Off, 0, 0, 0).unwrap();
+            let new = night_store::NewItem { slug: "x".into(), kind: "task".into(), title: "t".into(), why: "w".into(), brief: "b".into(), task_id: None };
+            let mut item = night_store::replace_items(&db, &night.id, &[new]).unwrap().remove(0);
+            item.session_id = Some("s1".into());
+            night_store::update_item(&db, &item).unwrap();
+            assert!(night_store::move_night(&db, &night.id, &["planning"], "running").unwrap());
+            assert!(night_store::binding(&db, "s1").unwrap().is_some(), "s1 is an Overnight chat");
+        }
+        assert_eq!(session_login(server.clone(), "s1".into(), "claude").await.unwrap().unwrap().0, "a1", "no cap: stays");
+        cap(&server, "claude", "a1", json!({"weekly":95}));
+        assert_eq!(session_login(server.clone(), "s1".into(), "claude").await.unwrap().unwrap().0, "a2", "capped: moves, Overnight or not");
+        // Now every account is at a cap: the next turn is refused with the capped stop, not run past a cap.
+        usage(&server, "a2", json!({"session":{"utilization":0.6},"weekly":{"utilization":0.1}}));
+        cap(&server, "claude", "a2", json!({"session":50}));
+        let refused = session_login(server.clone(), "s1".into(), "claude").await.unwrap_err();
+        assert!(usage_caps::is_refusal(&refused), "{}", refused.1);
+        assert!(refused.1.starts_with("Every Claude account is at its usage cap.\n"), "{}", refused.1);
+    }
+
     /// With every account at its cap the turn is refused, naming each one; nothing goes over a cap.
     #[tokio::test]
     async fn every_claude_account_capped_refuses_the_turn() {
