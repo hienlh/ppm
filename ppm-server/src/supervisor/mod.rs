@@ -1404,7 +1404,9 @@ impl Supervisor {
         #[cfg(windows)]
         {
             let edge = cur_edge;
-            let wait_for: Vec<u32> = std::iter::once(std::process::id()).chain(edge).collect();
+            // The npm package's launcher, when it started this supervisor, runs from the folder being replaced too.
+            let wait_for: Vec<u32> =
+                std::iter::once(std::process::id()).chain(edge).chain(sd_notify::launched_by_shim()).collect();
             match crate::ops::pm_upgrade::hand_over(&self.home, &self.exe_path, &self.original_argv, &wait_for) {
                 Ok(true) => {
                     self.log("INFO", "Upgrade handed to the installer: stopping the edge and exiting");
