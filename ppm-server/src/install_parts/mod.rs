@@ -215,7 +215,7 @@ async fn fetch_part(part: Part, exe_dir: &Path, home: &Path, platform: &str, sta
 /// from the SDK), each through a staging folder of its own beside the binary (same volume, so the final move is a
 /// rename) that is removed afterwards. Stops at the first failure.
 async fn complete(missing: &[Part], exe_dir: &Path, home: &Path, platform: &str) -> Result<(), String> {
-    for &part in [Part::Bun, Part::App, Part::Sdk, Part::ClaudeCli].iter().filter(|p| missing.contains(p)) {
+    for &part in [Part::Bun, Part::App, Part::Sdk, Part::ClaudeCli].iter().filter(|p| missing.contains(*p)) {
         let base = if part == Part::Bun { home.join("runtime") } else { exe_dir.to_path_buf() };
         std::fs::create_dir_all(&base).map_err(|e| format!("cannot write {}: {e}", base.display()))?;
         let stage = base.join(format!(".parts-stage-{}", uuid::Uuid::new_v4().simple()));

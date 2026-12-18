@@ -193,7 +193,7 @@ async fn parts_status() -> Response {
 
 /// `POST /api/upgrade/parts/retry`: fetches the missing parts again after a failure.
 async fn parts_retry(State(s): State<Server>) -> Response {
-    match crate::install_parts::retry(s.home.clone()) {
+    match crate::install_parts::retry(s.home.to_path_buf()) {
         Ok(()) => ok(json!({})).into_response(),
         Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
     }

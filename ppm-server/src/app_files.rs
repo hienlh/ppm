@@ -134,7 +134,7 @@ pub(crate) fn claude_cli() -> std::ffi::OsString {
     if let Some(found) = BUNDLED.get() {
         return found.clone().into_os_string();
     }
-    let found = exe_dir().filter(|dir| installed_app(Some(dir)).is_some()).and_then(|dir| {
+    let found = exe_dir().filter(|dir| installed_app(Some(*dir)).is_some()).and_then(|dir| {
         bundled_claude_cli(dir, std::env::consts::OS, std::env::consts::ARCH, cfg!(target_env = "musl"), &|p| p.is_file())
     });
     match found {
