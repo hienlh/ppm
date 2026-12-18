@@ -119,15 +119,18 @@ describe("a machine where bun installed PPM", () => {
     };
     expect(getInstallMethod(location)).toBe("bun");
 
-    // A real `bun install -g` would reach the registry and the user's own bun folder: stop at the call.
+    // A real `bun install -g` would reach the registry and the user's own bun folder: stop at the
+    // call, and do to the package what it does (put the new version in bun's global folder).
     let spawned: { cmd: string[]; env?: Record<string, string | undefined> } | undefined;
     const spawnFn = ((opts: { cmd: string[]; env?: Record<string, string | undefined> }) => {
       spawned = opts;
+      writePackage(packageRoot, NEW);
       return { exited: Promise.resolve(0), stderr: null };
     }) as unknown as typeof Bun.spawn;
 
     const result = await applyUpgrade({ checkFn: newer, location, spawnFn });
     expect(result).toEqual({ success: true, newVersion: NEW });
+    expect(versionAt(packageRoot)).toBe(NEW);
     expect(spawned?.cmd).toEqual([process.execPath, "install", "-g", "--no-cache", `@hienlh/ppm@${NEW}`]);
     expect(spawned?.env?.npm_config_prefix).toBeUndefined();
   });

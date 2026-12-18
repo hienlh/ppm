@@ -35,8 +35,7 @@ function fakeRegistry(opts: {
       if (url.endsWith("/SHA256SUMS")) {
         if (opts.sums === "404") return new Response(null, { status: 404 });
         const listed = opts.sums ?? opts.assets ?? [];
-        return new Response(listed.map((a) => `${"a".repeat(64)}  ${a.split("/").pop()}`).join("
-"));
+        return new Response(listed.map((a) => `${"a".repeat(64)}  ${a.split("/").pop()}`).join("\n"));
       }
       return new Response(null, { status: opts.assets?.some((a) => url.endsWith(a)) ? 200 : 404 });
     }
