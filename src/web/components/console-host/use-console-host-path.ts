@@ -34,7 +34,7 @@ export function useConsoleHostPath(
 ) {
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<ConsoleHostPathState>({ phase: "checking", status: null, frameUrl: null });
-  const reported = useRef<string>("");
+  const reported = useRef<unknown>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -97,13 +97,13 @@ export function useConsoleHostPath(
 
   // One report per decision; a failed report never blocks the viewer.
   useEffect(() => {
-    // One per opening: a switch of door, or the ordinary viewer giving up, is a new one.
-    const key = `${attempt}:${door}:${ordinaryUnavailable}`;
-    if (state.phase !== "decided" || reported.current === key) return;
-    reported.current = key;
+    // One per decision (each is a new state object): a switch of door, or the ordinary viewer
+    // giving up, makes a new one, and the state of the previous decision is never reported again.
+    if (state.phase !== "decided" || reported.current === state) return;
+    reported.current = state;
     const { path, reason, fallback, countedAs } = state.choice;
     void api.post("/api/console-host/path-used", { path, reason: countedAs ?? reason, fallback }).catch(() => {});
-  }, [state, attempt, door, ordinaryUnavailable]);
+  }, [state]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
   return { state, retry };

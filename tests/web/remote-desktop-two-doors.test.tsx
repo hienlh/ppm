@@ -240,9 +240,14 @@ test("Unlock unmounts the ordinary viewer before the admin door mounts, and Back
     await until(() => !!view.container.querySelector('[data-testid="ordinary-viewer"]'), "ordinary viewer again");
     expect(view.container.querySelector('[data-testid="console-host-back-to-ordinary"]')).toBeNull();
     expect(useRemoteDesktopDoor.getState().door).toBe("ordinary");
-    // The admin opening was counted too, under today's reasons.
-    expect(posted.some((p) => p.reason === "ordinary")).toBe(true);
-    expect(posted.some((p) => p.reason !== "ordinary")).toBe(true);
+    // Each opening is counted once, under its own reason: ordinary, the admin door, ordinary again
+    // (the switch must not re-report the decision that was current before it).
+    await until(() => posted.length >= 3, "three reports");
+    const reasons = posted.map((p) => p.reason);
+    expect(reasons).toHaveLength(3);
+    expect(reasons[0]).toBe("ordinary");
+    expect(reasons[1]).not.toBe("ordinary");
+    expect(reasons[2]).toBe("ordinary");
   } finally { await view.unmount(); }
 });
 
