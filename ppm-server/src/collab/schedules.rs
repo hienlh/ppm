@@ -1429,7 +1429,7 @@ pub(crate) fn short_period_minutes(cron: &str) -> Option<u64> {
 /// chat while no Codex account has a reserve (`reserve_set`): the week is then not being kept for anything.
 pub(crate) fn codex_wake_notice(provider: &str, class: crate::accounts::codex_reserve::WorkClass, reserve_set: bool, cron: &str) -> Option<String> {
     use crate::accounts::codex_reserve::WorkClass;
-    if !reserve_set || provider != "codex" || class != WorkClass::Ordinary {
+    if !reserve_set || provider != "codex" || class != WorkClass::Ordinary { // provider-lint: allow(the notice is about the Codex reserve; no other provider has one)
         return None;
     }
     let minutes = short_period_minutes(cron).filter(|m| *m < 30)?;

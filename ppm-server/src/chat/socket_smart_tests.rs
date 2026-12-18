@@ -366,7 +366,7 @@ async fn bypass_asks_only_about_hard_limits_through_a_hook_installed_last() {
     assert_eq!(run.answers["r-ls"], json!({}), "a call with no hard limit runs as Bypass always has");
     assert_eq!(run.answers["r-make"], json!({}), "Bypass never asks the judge");
     assert_eq!(run.answers["r-ask"], json!({}));
-    assert_eq!(run.answers["r-write"], json!({}), "approve-write stands aside in Bypass");
+    assert_eq!(run.answers["r-write"], json!("allow"), "approve-write explicitly allows a tool in Bypass (questions still go to can_use_tool)");
     // `preToolUseDecision`: a refusal carries no message, an allow no reason.
     assert_eq!(
         run.responses["r-rm"],

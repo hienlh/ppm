@@ -135,7 +135,7 @@ async fn business_only_is_a_per_project_flag_off_by_default_and_the_assistant_re
     let put=|body:Value| codex_fallback::set_route(axum::extract::State(s.clone()),axum::Json(body));
     // Off by default: a personal account may be approved and is allowed.
     let r=put(json!({"project":"Client Work","accountIds":["personal"]})).await.unwrap();
-    assert_eq!(r.0["businessOnly"],json!(false));
+    assert_eq!(r.0["data"]["businessOnly"],json!(false));
     {
         let db=s._db_anchor.lock().unwrap();
         assert!(!codex_fallback::business_only(&db,"Client Work"));
@@ -143,7 +143,7 @@ async fn business_only_is_a_per_project_flag_off_by_default_and_the_assistant_re
     }
     // Turning it on alone keeps the approved list, and the personal account no longer qualifies.
     let r=put(json!({"project":"Client Work","businessOnly":true})).await.unwrap();
-    assert_eq!((r.0["accountIds"].clone(),r.0["businessOnly"].clone()),(json!(["personal"]),json!(true)));
+    assert_eq!((r.0["data"]["accountIds"].clone(),r.0["data"]["businessOnly"].clone()),(json!(["personal"]),json!(true)));
     {
         let db=s._db_anchor.lock().unwrap();
         assert!(codex_fallback::business_only(&db,"Client Work"));

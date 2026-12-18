@@ -54,12 +54,12 @@ pub(super) async fn route_for_reserve(
         return Ok(None);
     }
     let asks_codex = match preferred.and_then(Value::as_str) {
-        Some(provider) => provider == "codex",
+        Some(provider) => provider == "codex", // provider-lint: allow(the reserve is a share of a Codex account's week; no other provider has one)
         None => {
             let (scope, who) = (project.to_owned(), caller.to_owned());
             api::db(s.clone(), move |db| {
                 let ai = crate::chat::prepare::config(db)?;
-                Ok(super::send::resolve_caller(db, &scope, &who, &ai)?.provider == "codex")
+                Ok(super::send::resolve_caller(db, &scope, &who, &ai)?.provider == "codex") // provider-lint: allow(the reserve is a share of a Codex account's week; no other provider has one)
             })
             .await
             .unwrap_or(false)
