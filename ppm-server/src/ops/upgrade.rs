@@ -554,9 +554,10 @@ const NPM_INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// - `bun install -g`: `<BUN_INSTALL>/install/global/node_modules/<NPM_PACKAGE>-<platform>/ppm`.
 ///
 /// Both replace the platform package's folder while its binary runs (the old one stays mapped), and the new binary
-/// lands at the same path, so the supervisor's self-replace starts the new release. Anything else (a project-local
-/// install, a custom bun `globalDir`, Windows, where the running `ppm.exe` cannot be replaced until 0.28.x) is not
-/// recognised, and the upgrade is refused with the command to run instead.
+/// lands at the same path, so the supervisor's self-replace starts the new release. On Windows npm keeps no `lib`
+/// (`<prefix>\node_modules\…`, with its `ppm.cmd` in `<prefix>`), and neither manager can replace a folder whose
+/// `ppm.exe` runs, so the install runs once PPM has stopped (`ops::pm_upgrade`). Anything else (a project-local
+/// install, a custom bun `globalDir`) is not recognised, and the upgrade is refused with the command to run instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NpmInstall {
     Npm { prefix: PathBuf },
@@ -565,7 +566,7 @@ pub(crate) enum NpmInstall {
 
 impl NpmInstall {
     /// TS's `installMethod` for the same install (`getInstallMethod`).
-    fn method(&self) -> &'static str {
+    pub(crate) fn method(&self) -> &'static str {
         match self {
             NpmInstall::Npm { .. } => "npm",
             NpmInstall::Bun { .. } => "bun",
@@ -579,8 +580,9 @@ impl NpmInstall {
     fn command(&self, spec: &str) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
         match self {
             NpmInstall::Npm { prefix } => {
-                let bin = prefix.join("bin");
-                let npm = Some(bin.join("npm")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("npm"));
+                // Windows: npm's own folder is the prefix itself (`npm.cmd` beside `ppm.cmd`).
+                let (bin, npm_name) = if cfg!(windows) { (prefix.clone(), "npm.cmd") } else { (prefix.join("bin"), "npm") };
+                let npm = Some(bin.join(npm_name)).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("npm"));
                 // npm starts with `#!/usr/bin/env node`: the node of the same prefix comes first.
                 let path = std::env::var_os("PATH").unwrap_or_default();
                 let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
@@ -594,7 +596,8 @@ impl NpmInstall {
                 (npm, args, vec![("PATH".into(), path)])
             }
             NpmInstall::Bun { root } => {
-                let bun = Some(root.join("bin/bun")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("bun"));
+                let exe = if cfg!(windows) { "bin/bun.exe" } else { "bin/bun" };
+                let bun = Some(root.join(exe)).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("bun"));
                 // `--no-cache`: a cached manifest may not list the version the check just found (TS, same flag).
                 let args = ["install", "-g", "--no-cache", spec].map(String::from).to_vec();
                 (bun, args, vec![("BUN_INSTALL".into(), root.to_string_lossy().into_owned())])
@@ -603,7 +606,7 @@ impl NpmInstall {
     }
 
     /// `command(spec)` as a person would type it into a shell (bun's `BUN_INSTALL` in front; npm's `PATH` left out).
-    fn shown(&self, spec: &str) -> String {
+    pub(crate) fn shown(&self, spec: &str) -> String {
         let (program, args, env) = self.command(spec);
         let prefix = match self {
             NpmInstall::Npm { .. } => Vec::new(),
@@ -621,9 +624,10 @@ impl NpmInstall {
 /// The install `exe` (this binary) belongs to, if a package manager made it; `platform` is npm's name for this
 /// machine (`npm_platform`).
 pub(crate) fn npm_install_for(exe: &Path, package: &str, platform: &str) -> Option<NpmInstall> {
-    if cfg!(windows) {
-        return None;
-    }
+    npm_install_for_os(exe, package, platform, cfg!(windows))
+}
+
+fn npm_install_for_os(exe: &Path, package: &str, platform: &str, windows: bool) -> Option<NpmInstall> {
     let platform_package = format!("{package}-{platform}");
     let pkg_dir = exe.parent()?;
     if !pkg_dir.ends_with(&platform_package) {
@@ -640,8 +644,13 @@ pub(crate) fn npm_install_for(exe: &Path, package: &str, platform: &str) -> Opti
     }
     if holder.ends_with(package) {
         let global = up(holder, Path::new(package).components().count())?;
-        if global.ends_with("lib/node_modules") {
+        if !windows && global.ends_with("lib/node_modules") {
             return Some(NpmInstall::Npm { prefix: up(&global, 2)? });
+        }
+        // Windows npm: `<prefix>\node_modules`, and only a prefix holding npm's `ppm.cmd` launcher is a global one.
+        let prefix = up(&global, 1)?;
+        if windows && global.file_name()? == "node_modules" && prefix.join("ppm.cmd").is_file() {
+            return Some(NpmInstall::Npm { prefix });
         }
     }
     None
@@ -659,6 +668,11 @@ fn installed_platform_version(exe: &Path) -> Option<String> {
     let raw = fs::read(exe.parent()?.join("package.json")).ok()?;
     let manifest: Value = serde_json::from_slice(&raw).ok()?;
     manifest["version"].as_str().map(str::to_owned)
+}
+
+/// `upgrade_npm_install` for the Windows helper (`pm_upgrade`), which runs it once PPM has stopped.
+pub(crate) async fn install_with(install: &NpmInstall, exe: &Path, package: &str, version: &str) -> Result<(), String> {
+    upgrade_npm_install(install, exe, package, version).await
 }
 
 /// Installs `package@version` over `install` with its own package manager, then checks that the platform package
@@ -1545,6 +1559,12 @@ pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) ->
             }
             return Err(upgrade_refusal(exe.as_deref(), &package, &new_version));
         };
+        // Windows: the package manager cannot replace the running `ppm.exe`'s folder; the supervisor hands the install to
+        // a helper once PPM has stopped (`pm_upgrade`).
+        if cfg!(windows) {
+            super::pm_upgrade::write_pending(home, &install, &exe, &package, VERSION, &new_version)?;
+            return Ok(new_version);
+        }
         upgrade_npm_install(&install, &exe, &package, &new_version).await?;
         return Ok(new_version);
     }
@@ -2070,6 +2090,24 @@ mod tests {
         ] {
             assert_eq!(npm_install_for(Path::new(other), p, "linux-x64"), None, "{other}");
         }
+    }
+
+    /// Windows: npm keeps no `lib` and its `ppm.cmd` sits in the prefix, which is what tells a global install from a
+    /// project's `node_modules`; bun's global folder is laid out as elsewhere.
+    #[test]
+    fn a_windows_npm_or_bun_install_is_recognised_by_its_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("AppData").join("Roaming").join("npm");
+        let exe = prefix.join("node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-win32-x64/ppm.exe");
+        assert_eq!(npm_install_for_os(&exe, "@hienlh/ppm", "win32-x64", true), None, "no ppm.cmd: not a global prefix");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::write(prefix.join("ppm.cmd"), "").unwrap();
+        assert_eq!(npm_install_for_os(&exe, "@hienlh/ppm", "win32-x64", true), Some(NpmInstall::Npm { prefix: prefix.clone() }));
+        assert_eq!(npm_install_for_os(&exe, "@hienlh/ppm", "win32-x64", false), None, "Unix npm needs lib/node_modules");
+
+        let bun_root = tmp.path().join(".bun");
+        let bun = bun_root.join("install/global/node_modules/@hienlh/ppm-win32-x64/ppm.exe");
+        assert_eq!(npm_install_for_os(&bun, "@hienlh/ppm", "win32-x64", true), Some(NpmInstall::Bun { root: bun_root }));
     }
 
     #[cfg(unix)]

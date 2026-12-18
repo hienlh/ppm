@@ -365,7 +365,7 @@ impl SupervisorConfig {
 
 // ─── Logging ─────────────────────────────────────────────────────────────────
 
-pub(super) fn write_log_line(home: &Path, level: &str, msg: &str) {
+pub(crate) fn write_log_line(home: &Path, level: &str, msg: &str) {
     let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let line = format!("[{ts}] [{level}] [supervisor] {msg}\n");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file(home)) {
@@ -1396,6 +1396,30 @@ impl Supervisor {
         if let Some(pid) = target_pid {
             self.log("INFO", "Stopping server before upgrade (tunnel kept alive)");
             self.request_server_shutdown(pid, "PPM is being upgraded", 2_000).await;
+        }
+
+        // An npm or bun install on Windows (`ops::pm_upgrade`): the package manager cannot replace the folder this
+        // binary, the edge and the server run from, so a helper copied out of it installs once all of them have exited
+        // and starts this supervisor again.
+        #[cfg(windows)]
+        {
+            let edge = cur_edge;
+            let wait_for: Vec<u32> = std::iter::once(std::process::id()).chain(edge).collect();
+            match crate::ops::pm_upgrade::hand_over(&self.home, &self.exe_path, &self.original_argv, &wait_for) {
+                Ok(true) => {
+                    self.log("INFO", "Upgrade handed to the installer: stopping the edge and exiting");
+                    if let Some(pid) = edge.and_then(|p| crate::platform::ProcessId::from_raw(p as i32)) {
+                        let _ = crate::platform::kill_pid(pid);
+                    }
+                    self.cloud_ws.shutdown().await;
+                    std::process::exit(0);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.recover_failed_self_replace(&e);
+                    return;
+                }
+            }
         }
 
         // A release folder (`ops::release_upgrade`): the parts the server staged go in now, with the server and every
