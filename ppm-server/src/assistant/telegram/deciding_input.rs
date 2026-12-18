@@ -296,6 +296,19 @@ fn collab_parts(input: &Value) -> (String, Vec<(String, String)>, String, Option
             String::new(),
             None,
         ),
+        "design_share" => (
+            format!("Share the design \"{}\" with a review link", p(&input["design"])),
+            vec![
+                ("Project".to_owned(), p(&input["projectName"])),
+                ("Design".to_owned(), p(&input["design"])),
+                ("Open for".to_owned(), format!("{} day(s)", p(&input["days"]))),
+                ("Opens at".to_owned(), format!("{}{}", p(&input["opensAt"]), if input["reviewOnly"] == true { " (review-only address)" } else { " (PPM's own public address)" })),
+                ("Version".to_owned(), if input["snapshot"] == "current" { "The design as it is now".to_owned() } else { p(&input["snapshot"]) }),
+                ("Anyone with the link".to_owned(), "Can open it until it expires".to_owned()),
+            ],
+            String::new(),
+            None,
+        ),
         "escalation" => (
             "Message a session that runs with more rights".to_owned(),
             vec![
@@ -327,6 +340,7 @@ fn collab_input<'a>(tool: &str, input: &'a Value) -> Option<&'a Value> {
     match input["kind"].as_str()? {
         "schedule" | "org" | "mode" => (input["summary"].is_object() && input["summary"]["headline"].is_string()).then_some(input),
         "spec_manager" => input["projectName"].is_string().then_some(input),
+        "design_share" => (input["design"].is_string() && input["opensAt"].is_string()).then_some(input),
         "create" | "pair_limit" | "escalation" | "message" | "browser" => Some(input),
         _ => None,
     }

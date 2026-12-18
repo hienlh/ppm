@@ -10,7 +10,10 @@
       "create_session",
       "send_to_session",
       "session_status",
-      "design_screenshot"
+      "design_screenshot",
+      "design_share_create",
+      "design_share_list",
+      "design_share_revoke"
     ],
     "since": "2026-11",
     "recommended": "off"

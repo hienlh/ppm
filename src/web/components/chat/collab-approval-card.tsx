@@ -53,6 +53,7 @@ function heading(input: SessionCollabApprovalInput): string {
   if (input.kind === "org") return input.action === "create_agent" ? "The AI wants to create an agent" : "The AI wants to change an agent";
   if (input.kind === "message") return `The Assistant wants to message a chat in ${input.projectName}`;
   if (input.kind === "browser") return "The AI wants to use PPM's web browser";
+  if (input.kind === "design_share") return `The AI wants to share the design ${input.design}`;
   if (input.kind === "mode") {
     const who = input.askedBy === "assistant" ? "The Assistant" : input.askedBy === "manager" ? "The manager chat" : "A ppm command";
     return `${who} wants to give a chat more rights`;
@@ -183,6 +184,24 @@ function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
           It opens pages, reads them, clicks and types on its own tab. You watch it in the Browser window and can take it back at any time.
         </p>
         <p className="text-xs text-text-subtle">Sites that browser is signed in to are signed in for the AI too. Allow for this chat lasts until PPM restarts.</p>
+      </>
+    );
+  }
+  if (input.kind === "design_share") {
+    return (
+      <>
+        <p className="text-xs text-text-primary">
+          A review link to <span className="font-medium">{input.design}</span>{input.label ? <> ({input.label})</> : null}, open for{" "}
+          <span className="font-medium">{input.days} {input.days === 1 ? "day" : "days"}</span>, until {new Date(input.expiresAt).toLocaleString()}.
+        </p>
+        <p className="text-xs text-text-primary break-all">
+          It opens at <span className="font-medium">{input.opensAt}</span>
+          {input.reviewOnly ? ", the review-only address: reviewers reach the review pages and nothing else of PPM." : ", PPM's own public address."}
+        </p>
+        <p className="text-xs text-text-subtle">
+          {input.snapshot === "current" ? "Reviewers see the design as it is now." : `Reviewers see the snapshot ${input.snapshot}.`}{" "}
+          Anyone holding the link can open it until it expires. You can revoke it in the design's Share dialog.
+        </p>
       </>
     );
   }

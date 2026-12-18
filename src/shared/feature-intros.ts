@@ -24,7 +24,7 @@
  */
 import type { PpmTool, PpmToolSwitches } from "./ppm-tools.ts";
 import { SESSION_HISTORY_TOOLS } from "./session-history-tools.ts";
-import { SESSION_COLLAB_TOOLS } from "./session-collab.ts";
+import { DESIGN_SHARE_TOOLS, SESSION_COLLAB_TOOLS } from "./session-collab.ts";
 import { SESSION_SCHEDULE_PROPOSE_SCRIPT_TOOL, SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
 import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
 import { MEMORY_TOOLS } from "./memory-tools.ts";
@@ -90,7 +90,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     body: "The AI can search this project's other chats and read their turns, open new PPM sessions to hand work to, "
       + "and message any session of the project. Everything it does shows up in PPM, where you can open or stop it. "
       + "It stays off until you choose.",
-    tools: [...SESSION_HISTORY_TOOLS, ...SESSION_COLLAB_TOOLS],
+    tools: [...SESSION_HISTORY_TOOLS, ...SESSION_COLLAB_TOOLS, ...DESIGN_SHARE_TOOLS],
     since: "2026-11",
     recommended: "off", // opens new sessions on the user's account
   },

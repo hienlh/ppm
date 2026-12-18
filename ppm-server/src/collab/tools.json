@@ -262,6 +262,113 @@
     }
   },
   {
+    "name": "design_share_create",
+    "title": "Share a design for review",
+    "description": "Make a review link to a design of this project: anyone holding the link can open the design's pinned snapshot in a browser, comment and nothing else, until it expires. It gives access to people outside PPM, so it asks the user on a card first and does nothing without a yes (do not ask again in the same turn after a no). The link opens at PPM's public address, or at the review-only address that reaches the review pages and nothing else of PPM. Returns the full url. Use design_share_list to see links already out and design_share_revoke to stop one.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "design": {
+          "type": "string",
+          "description": "The design's slug: its folder under designs/."
+        },
+        "days": {
+          "type": "integer",
+          "enum": [
+            1,
+            7,
+            30
+          ],
+          "description": "How long the link opens: 1, 7 or 30 days (default 7)."
+        },
+        "snapshot": {
+          "type": "string",
+          "description": "\"current\" (default) pins the design as it is now; or a snapshot id from the design's history."
+        },
+        "label": {
+          "type": "string",
+          "description": "A name for the link, at most 60 characters, for example \"Client review\"."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "public",
+            "review"
+          ],
+          "description": "\"public\" (default) opens the link at whichever address PPM has. \"review\" goes ahead only when the review-only address is on, so a reviewer can reach nothing else of PPM."
+        },
+        "project": {
+          "type": "string",
+          "description": "PPM Assistant only: the registered project the design belongs to."
+        }
+      },
+      "required": [
+        "design"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "design_share_list",
+    "title": "List a design's review links",
+    "description": "List the review links that still open (not expired, not revoked) with their expiry and full url: one design's, or every design of the project when `design` is left out.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "design": {
+          "type": "string",
+          "description": "The design's slug; all designs with links when left out."
+        },
+        "project": {
+          "type": "string",
+          "description": "PPM Assistant only: the registered project the design belongs to."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "design_share_revoke",
+    "title": "Revoke a review link",
+    "description": "Stop a review link from opening. It cannot be turned back on; make a new link with design_share_create. Only takes access away, so it runs without asking.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The link's id, from design_share_list."
+        },
+        "design": {
+          "type": "string",
+          "description": "The design's slug; looked for in every design of the project when left out."
+        },
+        "project": {
+          "type": "string",
+          "description": "PPM Assistant only: the registered project the design belongs to."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "session_schedule_create",
     "title": "Schedule a prompt in this chat",
     "description": "Schedule a prompt to be sent into this chat later, on a cron: a reminder, a daily check, a follow-up at a set time. When it fires, the prompt arrives in this chat as a message and you work on it then. PPM stores it, so it survives PPM and this chat's process restarting; prefer it to any built-in scheduler (CronCreate, durable or not) for anything that must still happen after a restart. It is delivered only while the chat is idle: a running turn finishes first, and fires missed while waiting (or while PPM was off) arrive once, not as a queue. When the user presses Stop in this chat, a fire waiting for it is held until the chat's next turn ends or the schedule's next fire, so it does not start the moment the user stopped. A prompt that starts with a slash command (\"/review-pr 42\") runs that command or skill in a Claude chat; PPM's note saying this is a scheduled run then follows it and reaches the command as part of its arguments, so write the arguments so that trailing text does not change what they mean. A chat holds at most 20 schedules; the user sees and can delete them in PPM. The result gives the schedule's id and its next fire time.",

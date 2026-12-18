@@ -338,8 +338,57 @@ function openForUser(ctx: PpmToolContext): PpmToolSummary {
   }
 }
 
+/** A day, "23 Dec 2026", from epoch ms; undefined when it is not a time. */
+function shortDay(ms: unknown): string | undefined {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return undefined;
+  return new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+
+/**
+ * `design_share_create`: which design, for how long, from the answer's link (never its url: the url is
+ * the secret) or from what was asked while it waits for the user's card or when it was refused.
+ */
+function designShareCreate(ctx: PpmToolContext): PpmToolSummary {
+  const answer = jsonAnswer(ctx.text);
+  const link = isObj(answer?.link) ? answer.link : undefined;
+  const design = str(link?.design) ?? str(ctx.args.design);
+  const label = str(link?.label) ?? str(ctx.args.label);
+  const until = ctx.ok ? shortDay(link?.expiresAt) : undefined;
+  const days = typeof ctx.args.days === "number" ? plural(ctx.args.days, "day") : undefined;
+  return {
+    label: labelFor(ctx, "Share design", "Shared design"),
+    detail: joinParts(design && oneLine(design, 50), label && `“${oneLine(label, 40)}”`, until ? `until ${until}` : days),
+    ...(ctx.ok && str(link?.id) ? { badge: "link made" } : {}),
+  };
+}
+
+/** `design_share_list`: how many links still open, of one design or of the project. */
+function designShareList(ctx: PpmToolContext): PpmToolSummary {
+  const answer = jsonAnswer(ctx.text);
+  const links = Array.isArray(answer?.links) ? answer.links : undefined;
+  return {
+    label: labelFor(ctx, "List share links", "Listed share links"),
+    detail: str(ctx.args.design) && oneLine(str(ctx.args.design)!, 50),
+    ...(links ? { badge: plural(links.length, "link") } : {}),
+  };
+}
+
+/** `design_share_revoke`: which link of which design stopped opening. */
+function designShareRevoke(ctx: PpmToolContext): PpmToolSummary {
+  const answer = jsonAnswer(ctx.text);
+  const design = str(answer?.design) ?? str(ctx.args.design);
+  const id = str(ctx.args.id);
+  return {
+    label: labelFor(ctx, "Revoke share link", "Revoked share link"),
+    detail: joinParts(design && oneLine(design, 50), id && `link ${oneLine(id, 20)}`),
+  };
+}
+
 export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
   switch (ctx.tool) {
+    case "design_share_create": return designShareCreate(ctx);
+    case "design_share_list": return designShareList(ctx);
+    case "design_share_revoke": return designShareRevoke(ctx);
     case "ui_open_file_browser": return openFileBrowser(ctx);
     case "search_sessions": return searchSessions(ctx);
     case "list_session_turns": return listTurns(ctx);

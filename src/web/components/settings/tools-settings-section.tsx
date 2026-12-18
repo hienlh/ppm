@@ -103,6 +103,18 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Screenshot designs",
     note: "Renders a design's pages to pictures on this machine, with a Chrome or Edge it finds here, so the AI can look at them and a manager chat can send them to you with a card.",
   },
+  design_share_create: {
+    label: "Share designs",
+    note: "Makes a review link to a design, for people outside PPM. It asks you on a card first, every time, and says where the link opens and how long.",
+  },
+  design_share_list: {
+    label: "List design links",
+    note: "Lists the review links of a design that still open, with their expiry.",
+  },
+  design_share_revoke: {
+    label: "Revoke design links",
+    note: "Stops a review link from opening. It only takes access away, so it runs without asking.",
+  },
   session_schedule_create: {
     label: "Schedule prompts",
     note: "Schedules a prompt into its own chat on a cron, repeating or once. It survives restarts and is delivered when the chat is idle.",

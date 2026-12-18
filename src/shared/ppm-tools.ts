@@ -11,7 +11,7 @@ import { SESSION_HISTORY_TOOLS } from "./session-history-tools.ts";
 import { MEMORY_TOOLS } from "./memory-tools.ts";
 import { JOURNAL_TOOLS } from "./journal.ts";
 import { PPM_LOGS_SEARCH_TOOL } from "./assistant-system-tool-names.ts";
-import { SESSION_COLLAB_TOOLS } from "./session-collab.ts";
+import { DESIGN_SHARE_TOOLS, SESSION_COLLAB_TOOLS } from "./session-collab.ts";
 import { SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
 import { VAULT_TOOLS } from "./vault.ts";
 import { PPM_TASK_TOOLS } from "./ppm-task-tools.ts";
@@ -37,7 +37,7 @@ export const TAB_TOOLS = [
  * sessions, and scheduling prompts into the caller's own chat. Every session they create is an
  * ordinary one the user sees, can open and can stop.
  */
-export const SESSION_TOOLS = [...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS] as const;
+export const SESSION_TOOLS = [...SESSION_COLLAB_TOOLS, ...DESIGN_SHARE_TOOLS, ...SESSION_SCHEDULE_TOOLS] as const;
 /** What `/api/specs-mcp` serves: Spec mode's steps (submit a document, start and finish tasks, test runs). */
 export const SPEC_MODE_TOOLS = SPEC_TOOLS;
 export const PPM_TOOLS = [...TAB_TOOLS, ...DB_TOOLS, ...SESSION_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...CARD_TOOLS, ...CHAT_MODE_TOOLS, ...CHAT_MODEL_TOOLS, ...MEMORY_WAIT_TOOLS, ...SPEC_MODE_TOOLS, ...OPEN_FOR_USER_TOOLS] as const;

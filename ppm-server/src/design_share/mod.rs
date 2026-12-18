@@ -5,6 +5,7 @@ pub(crate) mod limits;
 pub(crate) mod links;
 pub(crate) mod restore;
 pub(crate) mod snapshots;
+pub(crate) mod tools;
 use crate::Server;
 use axum::{
     body::Body,

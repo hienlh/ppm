@@ -79,12 +79,16 @@ pub(crate) const CLAUDE_DB_TOOLS: [&str; 3] = [
 ];
 
 /// Exact 34 `SESSION_SERVER_TOOLS` on `ppm-sessions` (pin `76b70b9d1`).
-pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 39] = [
+pub(crate) const CLAUDE_SESSION_COLLAB_TOOLS: [&str; 42] = [
     // SESSION_COLLAB_TOOLS (4)
     "mcp__ppm-sessions__create_session",
     "mcp__ppm-sessions__send_to_session",
     "mcp__ppm-sessions__session_status",
     "mcp__ppm-sessions__design_screenshot",
+    // Review links of a design: creating one asks the user on a card inside the tool; list and revoke run at once.
+    "mcp__ppm-sessions__design_share_create",
+    "mcp__ppm-sessions__design_share_list",
+    "mcp__ppm-sessions__design_share_revoke",
     // SESSION_SCHEDULE_TOOLS (6)
     "mcp__ppm-sessions__session_schedule_create",
     "mcp__ppm-sessions__session_schedule_list",

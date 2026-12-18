@@ -23,6 +23,15 @@ export const SEND_TO_SESSION_TOOL = "send_to_session";
 export const SESSION_STATUS_TOOL = "session_status";
 /** PNG screenshots of a design's variants, rendered on the server, to look at and to put on a report card. */
 export const DESIGN_SCREENSHOT_TOOL = "design_screenshot";
+/**
+ * Review links of a design (`ppm-sessions`): `design_share_create` gives out a link anyone holding it can open, so it
+ * asks the user on a card (`kind: "design_share"`) inside the tool; list and revoke run at once. Same switches and
+ * intro group as the other session tools.
+ */
+export const DESIGN_SHARE_CREATE_TOOL = "design_share_create";
+export const DESIGN_SHARE_LIST_TOOL = "design_share_list";
+export const DESIGN_SHARE_REVOKE_TOOL = "design_share_revoke";
+export const DESIGN_SHARE_TOOLS = [DESIGN_SHARE_CREATE_TOOL, DESIGN_SHARE_LIST_TOOL, DESIGN_SHARE_REVOKE_TOOL] as const;
 export const SESSION_COLLAB_TOOLS = [CREATE_SESSION_TOOL, SEND_TO_SESSION_TOOL, SESSION_STATUS_TOOL, DESIGN_SCREENSHOT_TOOL] as const;
 export type SessionCollabTool = (typeof SESSION_COLLAB_TOOLS)[number];
 
@@ -40,7 +49,7 @@ export const REPORT_TO_ASSISTANT_TOOL = "report_to_assistant";
  * asked inside the tool) must not open a second "allow this tool" card on top.
  */
 export const SESSION_SERVER_TOOLS = [
-  ...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS, ...CHAT_MODEL_TOOLS, ...OPEN_FOR_USER_TOOLS,
+  ...SESSION_COLLAB_TOOLS, ...DESIGN_SHARE_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS, ...CHAT_MODEL_TOOLS, ...OPEN_FOR_USER_TOOLS,
   ...MANAGER_SPEC_TOOLS,
 ] as const;
 
@@ -55,7 +64,7 @@ export const CODEX_SESSION_COLLAB_MCP_SERVER = "ppm_sessions";
  */
 export const SESSION_COLLAB_APPROVAL = "ppm:session_collab";
 
-export type SessionCollabApprovalKind = "create" | "pair_limit" | "escalation" | "message" | "schedule" | "org" | "mode";
+export type SessionCollabApprovalKind = "create" | "pair_limit" | "escalation" | "message" | "schedule" | "org" | "mode" | "design_share";
 
 /**
  * Where the mode a message or a new chat runs in came from, as a card states it. `project-default`:
@@ -238,8 +247,32 @@ export interface SessionCollabSpecManagerApproval {
   projectName: string;
 }
 
+/**
+ * An AI asks to give out a review link to one of the project's designs (`design_share_create`): anyone
+ * holding the link can open the pinned snapshot until it expires. Answered once or not at all, for each
+ * link; never by Full mode or a remembered rule.
+ */
+export interface SessionCollabDesignShareApproval {
+  kind: "design_share";
+  projectName: string;
+  /** The design's slug. */
+  design: string;
+  /** 1, 7 or 30. */
+  days: number;
+  /** Epoch ms the link stops opening. */
+  expiresAt: number;
+  /** `"current"` (a snapshot taken now) or a snapshot id. */
+  snapshot: string;
+  label: string | null;
+  /** Where the link will open: an origin. */
+  opensAt: string;
+  /** True when that is the review-only address, which reaches the review pages and nothing else of PPM. */
+  reviewOnly: boolean;
+}
+
 export type SessionCollabApprovalInput =
   | SessionCollabModeApproval
+  | SessionCollabDesignShareApproval
   | SessionCollabCreateApproval
   | SessionCollabPairLimitApproval
   | SessionCollabEscalationApproval
@@ -280,6 +313,11 @@ export function sessionCollabApprovalInput(tool: string, input: unknown): Sessio
       ? input as SessionCollabApprovalInput : null;
   }
   if (kind === "spec_manager") return typeof (input as { projectName?: unknown }).projectName === "string" ? input as SessionCollabApprovalInput : null;
+  if (kind === "design_share") {
+    const c = input as { design?: unknown; opensAt?: unknown; days?: unknown };
+    return typeof c.design === "string" && typeof c.opensAt === "string" && typeof c.days === "number"
+      ? input as SessionCollabApprovalInput : null;
+  }
   return kind === "create" || kind === "pair_limit" || kind === "escalation" || kind === "message" || kind === "browser"
     ? input as SessionCollabApprovalInput : null;
 }
@@ -295,10 +333,10 @@ const ONCE_OR_DENY: readonly SessionCollabAnswer[] = ["allow_once", "deny"];
  */
 export function sessionCollabAnswersFor(card: SessionCollabApprovalKind | SessionCollabApprovalInput): readonly SessionCollabAnswer[] {
   if (typeof card === "string") {
-    return card === "pair_limit" || card === "message" || card === "schedule" || card === "org" || card === "mode" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
+    return card === "pair_limit" || card === "message" || card === "schedule" || card === "org" || card === "mode" || card === "design_share" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
   }
   if (card.kind === "pair_limit") return card.task ? SESSION_COLLAB_ANSWERS : ONCE_OR_DENY;
-  if (card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "mode" || card.kind === "spec_manager") return ONCE_OR_DENY;
+  if (card.kind === "message" || card.kind === "schedule" || card.kind === "org" || card.kind === "mode" || card.kind === "spec_manager" || card.kind === "design_share") return ONCE_OR_DENY;
   return card.kind === "create" && (card.askedBy === "assistant" || !!card.moreRightsThanCreator) ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
 }
 

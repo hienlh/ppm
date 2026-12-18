@@ -197,6 +197,8 @@ pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, arg
             create::call(s,project,caller,args).await
         } else if tool=="design_screenshot"{
             crate::design_shots::mcp_call(s,project,caller,args).await
+        } else if crate::design_share::tools::is_tool(tool){
+            crate::design_share::tools::call(s,project,caller,tool,args).await
         } else {
             send::call(s,project,caller,args).await
         }

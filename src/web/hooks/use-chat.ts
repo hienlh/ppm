@@ -63,6 +63,7 @@ function collabApprovalToast(input: SessionCollabApprovalInput): string {
   if (input.kind === "schedule") return input.action === "create_script" ? "AI proposes a script schedule" : "AI asks to change a schedule";
   if (input.kind === "org") return input.action === "create_agent" ? "AI asks to create an agent" : "AI asks to change an agent";
   if (input.kind === "browser") return "AI wants to use PPM's web browser";
+  if (input.kind === "design_share") return `AI wants to share the design ${input.design}`;
   if (input.kind === "spec_manager") return "The manager chat asks to manage specs";
   return `AI wants to message "${input.targetTitle}"`;
 }
