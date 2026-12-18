@@ -444,10 +444,6 @@ async fn update(State(s): State<Server>, Path(id): Path<String>, raw: Bytes) -> 
             return Err(api::Failure(StatusCode::NOT_FOUND, "Account not found".into()));
         };
         if let Some(patch) = &caps_patch {
-            // The machine's own sign-in has no readings of its own to hold a cap against.
-            if id == DEFAULT_ACCOUNT_ID {
-                return Err(api::bad("The Antigravity sign-in of this machine has no usage caps."));
-            }
             usage_caps::apply_agy_patch(&mut row, patch).map_err(api::bad)?;
         }
         if let Some(status) = status {
@@ -895,15 +891,48 @@ mod usage_cap_tests {
     }
 
     #[tokio::test]
-    async fn the_machines_own_sign_in_takes_no_caps() {
+    async fn the_machines_own_sign_in_takes_caps_and_keeps_them_when_it_is_synced() {
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path());
         account(&s, DEFAULT_ACCOUNT_ID, "", None, "active");
-        let refused = update(State(s.clone()), Path(DEFAULT_ACCOUNT_ID.into()), Bytes::from(json!({"usageCaps": {"groups": {"gemini": {"weekly": 80}}}}).to_string())).await.unwrap_err();
-        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+        let ok = update(State(s.clone()), Path(DEFAULT_ACCOUNT_ID.into()), Bytes::from(json!({"usageCaps": {"groups": {"gemini": {"weekly": 80}}}}).to_string())).await.unwrap();
+        assert_eq!(ok.0["data"]["usageCaps"]["groups"]["gemini"]["weekly"], 80);
+        // The sync that follows the machine's sign-in rewrites its name, email and plan, never its caps.
+        {
+            let db = s._db_anchor.lock().unwrap();
+            update_account_meta(&db, DEFAULT_ACCOUNT_ID, Some("Lan"), Some("lan@example.com"), Some("Pro")).unwrap();
+            let back = get_account(&db, DEFAULT_ACCOUNT_ID).unwrap().unwrap();
+            assert_eq!(back["usageCaps"]["groups"]["gemini"]["weekly"], 80);
+            assert_eq!(back["label"], "Lan");
+        }
         account(&s, "a1", "/homes/a1", None, "active");
         let ok = update(State(s.clone()), Path("a1".into()), Bytes::from(json!({"usageCaps": {"groups": {"gemini": {"weekly": 80}}}}).to_string())).await.unwrap();
         assert_eq!(ok.0["data"]["usageCaps"]["groups"]["gemini"]["weekly"], 80);
         assert_eq!(ok.0["data"]["status"], "active");
+    }
+
+    /// The only Antigravity account is the machine's own and it is at its cap: the turn is refused with the account, the
+    /// model group and the cap named (the chat then stops with `error_accounts_capped`), never run past the cap.
+    #[tokio::test]
+    async fn the_machines_own_sign_in_at_its_cap_stops_the_chat_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        account(&s, DEFAULT_ACCOUNT_ID, "", Some(caps("gemini", json!({"weekly": 80}))), "active");
+        db_exec(&s, "UPDATE antigravity_accounts SET label='Lan (Antigravity Desktop)' WHERE id='default'");
+        reading(&s, DEFAULT_ACCOUNT_ID, 0.9, 0.1);
+        let refused = resolve(&s, "s1", None, None).await.unwrap_err();
+        assert!(refused.starts_with("Every Antigravity account is at its usage cap.\n"), "{refused}");
+        assert!(refused.contains("Lan (Antigravity Desktop) (Gemini models): weekly cap 80% (90% used"), "{refused}");
+        // The other group is not capped: a Claude model still runs on it.
+        assert_eq!(resolve(&s, "s2", None, Some("claude-sonnet-4-5")).await.unwrap().unwrap()["id"], DEFAULT_ACCOUNT_ID);
+        // A second account under its cap takes the chat instead.
+        account(&s, "a2", "/homes/a2", None, "active");
+        assert_eq!(resolve(&s, "s3", None, None).await.unwrap().unwrap()["id"], "a2");
+        // The pick route refuses the same way when no other account is left.
+        db_exec(&s, "UPDATE antigravity_accounts SET status='disabled' WHERE id='a2'");
+        DEFAULT_SYNC.lock().unwrap().insert(s.home.to_path_buf(), (Instant::now(), std::env::var("HOME").unwrap_or_default()));
+        let failure = pick(State(s.clone())).await.unwrap_err();
+        assert!(usage_caps::is_refusal(&failure), "{}", failure.1);
+        assert!(failure.1.contains("Lan (Antigravity Desktop) (Gemini models)"), "{}", failure.1);
     }
 }

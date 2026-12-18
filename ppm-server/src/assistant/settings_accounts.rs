@@ -72,7 +72,7 @@ fn cap_entry(provider: &'static str, id: &str, name: &str, window: &'static str,
         .reason("It lets PPM spend more of this account")
         .noted("A cap the account's last usage reading has no figure for is not checked; the account's Usage reading says so.")
 }
-/// One Antigravity cap: a model group's window on a signed-in account (the ambient `default` account takes none).
+/// One Antigravity cap: a model group's window on an account, the machine's own sign-in (`default`) included.
 fn agy_cap_entry(id: &str, name: &str, group: &'static str, window: &'static str, title: &str) -> Entry {
     let (read_id, route) = (id.to_owned(), format!("/api/antigravity-accounts/{id}"));
     let label = format!("Accounts → Antigravity → {name} → {} → {title} cap", crate::accounts::usage_caps::agy_group_label(group));
@@ -246,11 +246,9 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
                 )
                 .reason(CHARGED),
         );
-        if id != crate::antigravity::DEFAULT_ACCOUNT_ID {
-            for group in [crate::accounts::usage_caps::AGY_GEMINI, crate::accounts::usage_caps::AGY_CLAUDE_GPT] {
-                for (window, title) in [("session", "5-hour"), ("weekly", "Weekly"), ("dailyWeek", "Weekly per day"), ("daily5h", "5-hour per day")] {
-                    out.push(agy_cap_entry(&id, &name, group, window, title));
-                }
+        for group in [crate::accounts::usage_caps::AGY_GEMINI, crate::accounts::usage_caps::AGY_CLAUDE_GPT] {
+            for (window, title) in [("session", "5-hour"), ("weekly", "Weekly"), ("dailyWeek", "Weekly per day"), ("daily5h", "5-hour per day")] {
+                out.push(agy_cap_entry(&id, &name, group, window, title));
             }
         }
     }
@@ -379,7 +377,11 @@ mod tests {
         assert_eq!((w.method, w.path.as_str()), ("PATCH", "/api/antigravity-accounts/g-1"));
         assert_eq!(w.body, json!({"usageCaps":{"groups":{"claudeGpt":{"weekly":60}}}}));
         assert_eq!(change_tier(&gpt, &json!(70), &json!(80)), Tier::Card);
-        assert!(matches!(lookup(&db, "accounts.antigravity.default.gemini.cap_weekly"), Lookup::Unknown), "the ambient account takes no caps");
+        let own = entry(&db, "accounts.antigravity.default.gemini.cap_weekly");
+        assert_eq!(own.label, "Accounts → Antigravity → Google → Gemini models → Weekly cap");
+        assert_eq!((own.read)(&db), json!(100));
+        assert_eq!((own.write)(&db, &json!(80)).path, "/api/antigravity-accounts/default");
+        assert_eq!(change_tier(&own, &json!(80), &json!(90)), Tier::Card, "raising the machine's own cap asks too");
     }
 
     /// What the card says about an account's usage reading is the Assistant's to read too, and nothing it can set.
