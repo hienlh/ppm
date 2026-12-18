@@ -193,7 +193,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   }, token);
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.log("[page error]", e.message));
-  await page.goto(`/?openSettings=accounts`);
+  await page.goto(base + "/?openSettings=accounts");
   await page.getByTestId("accounts-tab-antigravity").click();
   const ag = page.locator('[data-testid="account-card"][data-account-id="ag1"]');
   await ag.waitFor({ timeout: 20_000 });
