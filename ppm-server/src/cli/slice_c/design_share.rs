@@ -8,7 +8,7 @@ use super::project_ctx::{
     C_YELLOW, DEFAULT_TIMEOUT,
 };
 use crate::cli::{
-    client::CliClient,
+    client::{in_ai_chat, CliClient},
     slice_d::{cmdr::{Cmd, Matches}, js_field, pretty_json},
 };
 use serde_json::{json, Map, Value};
@@ -131,6 +131,10 @@ pub(super) async fn run(mut client: CliClient, m: &Matches, project: &str) {
 }
 
 async fn create(c: &mut CliClient, m: &Matches, project: &str, as_json: bool) {
+    // A link gives outside people access: an AI's shell goes through the tool, which asks the user on a card.
+    if in_ai_chat() {
+        fail("An AI chat makes a review link with the design_share_create tool, which asks the user first on a card. Use it, or ask the user to run this command.");
+    }
     let slug = m.arg(0).unwrap_or_default();
     let days = parse_days(m.value("--days")).unwrap_or_else(|e| fail(&e));
     let address = call(c, "GET", "/design-shares/address", None).await;

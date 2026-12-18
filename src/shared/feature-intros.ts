@@ -90,9 +90,19 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     body: "The AI can search this project's other chats and read their turns, open new PPM sessions to hand work to, "
       + "and message any session of the project. Everything it does shows up in PPM, where you can open or stop it. "
       + "It stays off until you choose.",
-    tools: [...SESSION_HISTORY_TOOLS, ...SESSION_COLLAB_TOOLS, ...DESIGN_SHARE_TOOLS],
+    tools: [...SESSION_HISTORY_TOOLS, ...SESSION_COLLAB_TOOLS],
     since: "2026-11",
     recommended: "off", // opens new sessions on the user's account
+  },
+  {
+    // A question of its own: an install that turned the session tools on must not get a way to make public links silently.
+    id: "design-share-2026-12",
+    title: "Review links to your designs",
+    body: "The AI can make a link to one of your designs for people outside PPM to review, list the links that are out, "
+      + "and revoke them. Making a link always asks you first on a card. It stays off until you choose.",
+    tools: DESIGN_SHARE_TOOLS,
+    since: "2026-12",
+    recommended: "off", // gives outside people access to a design
   },
   {
     // A question of its own: an install that turned the tools above on must not get these silently.

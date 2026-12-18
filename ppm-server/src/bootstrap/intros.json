@@ -10,12 +10,21 @@
       "create_session",
       "send_to_session",
       "session_status",
-      "design_screenshot",
+      "design_screenshot"
+    ],
+    "since": "2026-11",
+    "recommended": "off"
+  },
+  {
+    "id": "design-share-2026-12",
+    "title": "Review links to your designs",
+    "body": "The AI can make a link to one of your designs for people outside PPM to review, list the links that are out, and revoke them. Making a link always asks you first on a card. It stays off until you choose.",
+    "tools": [
       "design_share_create",
       "design_share_list",
       "design_share_revoke"
     ],
-    "since": "2026-11",
+    "since": "2026-12",
     "recommended": "off"
   },
   {

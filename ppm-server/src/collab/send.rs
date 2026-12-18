@@ -80,6 +80,12 @@ pub(super) struct Session {
     pub(super) design: bool,
 }
 
+/// The id a card for `id`'s chat is filed under, once `id` is proven to be a session of `project`.
+pub(crate) fn caller_original(db: &Connection, project: &str, id: &str) -> Result<String, Failure> {
+    let ai = crate::chat::prepare::config(db)?;
+    Ok(resolve_caller(db, project, id, &ai)?.original)
+}
+
 pub(super) fn resolve_caller(db: &Connection, project: &str, id: &str, ai: &Value) -> Result<Session, Failure> {
     if project == crate::assistant::sessions::PROJECT {
         let row = db

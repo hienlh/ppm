@@ -275,7 +275,7 @@ fn view(state: &Server, project: &str, slug: &str, row: &rusqlite::Row) -> Resul
     )
 }
 
-fn label(value: &Value) -> Result<&str, &'static str> {
+pub(super) fn label(value: &Value) -> Result<&str, &'static str> {
     let label = match value {
         Value::Null => "",
         Value::String(v) => v.trim(),

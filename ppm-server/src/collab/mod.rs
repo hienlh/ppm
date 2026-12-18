@@ -312,7 +312,7 @@ pub(crate) fn enabled(ai:&serde_json::Value, name:&str)->bool{
     })
 }
 
-pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session","design_screenshot"].iter().any(|name|enabled(ai,name))}
+pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session","design_screenshot","design_share_create","design_share_list","design_share_revoke"].iter().any(|name|enabled(ai,name))}
 
 /// Every key `ai.session_collab` holds besides the two limit maps. `PUT /api/settings/ai` refuses any other, and each
 /// has a row in the Assistant's settings catalog (`assistant::settings_collab`, enforced by its tests).

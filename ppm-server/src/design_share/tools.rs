@@ -132,13 +132,17 @@ pub(crate) async fn call(
         Err(e) => return Err(e),
     };
     match tool {
-        LIST_TOOL => list(&s, &project, &project_path, slug.as_deref()).await,
+        LIST_TOOL => list(&s, &caller, &project, &project_path, slug.as_deref()).await,
         REVOKE_TOOL => revoke(&s, &project, &project_path, slug.as_deref(), &args).await,
         _ => create(&s, &caller_project, &caller, &project, &project_path, &slug.unwrap_or_default(), &args).await,
     }
 }
 
-async fn list(s: &Server, project: &str, project_path: &str, slug: Option<&str>) -> Result<Value, Failure> {
+async fn list(s: &Server, caller: &str, project: &str, project_path: &str, slug: Option<&str>) -> Result<Value, Failure> {
+    // The list carries every live secret url: no turn PPM started on its own may read it.
+    if s.chats.any_turn_origin(caller).is_some_and(crate::assistant::full_mode::TurnOrigin::is_unattended) {
+        return Ok(fail(crate::assistant::full_mode::UNATTENDED_REFUSAL));
+    }
     let slugs: Vec<String> = match slug {
         Some(v) => vec![v.to_owned()],
         None => {
@@ -212,6 +216,15 @@ async fn revoke(
     })
 }
 
+/// A text argument, `default` when absent or null; an error for any other type.
+fn text_arg<'a>(args: &'a Value, key: &str, default: &'a str) -> Result<&'a str, ()> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::String(v)) => Ok(v.as_str()),
+        Some(_) => Err(()),
+    }
+}
+
 async fn create(
     s: &Server,
     caller_project: &str,
@@ -225,13 +238,20 @@ async fn create(
         Ok(d) => d,
         Err(m) => return Ok(fail(m)),
     };
-    let mode = args["mode"].as_str().unwrap_or("public");
-    let snapshot = args["snapshot"].as_str().unwrap_or("current");
+    let (Ok(mode), Ok(snapshot)) = (text_arg(args, "mode", "public"), text_arg(args, "snapshot", "current")) else {
+        return Ok(fail("`mode` and `snapshot` must be text."));
+    };
+    if snapshot != "current" && !regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$").unwrap().is_match(snapshot) {
+        return Ok(fail("`snapshot` must be \"current\" or a snapshot id from the design's history."));
+    }
     let label = match args.get("label") {
         None | Some(Value::Null) => None,
         Some(Value::String(v)) => Some(v.clone()),
         Some(_) => return Ok(fail("`label` must be text of at most 60 characters.")),
     };
+    if let Err(msg) = links::label(&json!(label)) {
+        return Ok(fail(msg));
+    }
     if !std::path::Path::new(project_path).join("designs").join(slug).is_dir() {
         return Ok(fail(&format!("Project \"{project}\" has no design \"{slug}\" (its folder under designs/).")));
     }
@@ -245,21 +265,42 @@ async fn create(
     if address["url"].is_null() {
         return Ok(fail("PPM has no public address to open a link at, so nothing was created. Ask the user to turn on PPM's public link or the review-only address."));
     }
-    let expires = jiff::Timestamp::now().as_millisecond() + days * DAY_MS;
+    // The caller as the card is filed under it (also proves it is a session of this project).
+    let (scope, me) = (caller_project.to_owned(), caller.to_owned());
+    let original = match api::db(s.clone(), move |db| crate::collab::send::caller_original(db, &scope, &me)).await {
+        Ok(v) => v,
+        Err(Failure(status, msg)) if status.is_client_error() => return Ok(fail(&msg)),
+        Err(e) => return Err(e),
+    };
+    let card_url = address["url"].clone();
+    let shown_expiry = jiff::Timestamp::now().as_millisecond() + days * DAY_MS;
     let card = json!({
         "kind": "design_share",
         "projectName": project,
         "design": slug,
         "days": days,
-        "expiresAt": expires,
+        "expiresAt": shown_expiry,
         "snapshot": snapshot,
         "label": label,
         "opensAt": address["url"],
         "reviewOnly": address["via"] == "share-host",
     });
-    if let Err(message) = approvals::ask(s, caller_project, caller, card, false).await {
+    if let Err(message) = approvals::ask(s, caller_project, &original, card, false).await {
         return Ok(fail(&message));
     }
+    // The card may have waited a long time: the address, the mode and the expiry are read again, so the link is what
+    // the user was told as far as it still can be, and never a link that opens somewhere else.
+    let address = match current_address(s).await {
+        Ok(v) => v,
+        Err(e) => return Ok(fail(&e)),
+    };
+    if let Err(m) = check_mode(mode, &address) {
+        return Ok(fail(&m));
+    }
+    if address["url"] != card_url {
+        return Ok(fail("The address the link would open at changed while the card waited, so nothing was created. Call the tool again to ask again."));
+    }
+    let expires = jiff::Timestamp::now().as_millisecond() + days * DAY_MS;
     let mut body = json!({"version": snapshot, "expiresAt": expires});
     if let Some(l) = &label {
         body["label"] = json!(l);
