@@ -61,6 +61,14 @@ pub(crate) fn settings(db: &Connection) -> (Level, i64) {
     (level(&a), per_hour(&a))
 }
 
+/// The other side of `m` in its pair (`pairs`): the Assistant, or the manager chat it goes to.
+pub(crate) fn pair_member(m: &NewMessage) -> String {
+    match (m.to_kind, &m.to_session) {
+        ("manager", Some(s)) => s.clone(),
+        _ => super::pairs::ASSISTANT.to_owned(),
+    }
+}
+
 /// Why a message is not stored as new.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Verdict {
@@ -86,7 +94,10 @@ pub(crate) fn check(db: &Connection, m: &NewMessage, now: i64) -> rusqlite::Resu
     if !findings.is_empty() {
         return Ok(Verdict::Secret(crate::collab::secret_guard::refusal(&findings)));
     }
-    if let Some(id) = store::duplicate_of(db, &m.from_session, m.to_kind, &store::body_hash(&m.text), now - DUPLICATE_WINDOW_MS)? {
+    if super::pairs::is_paused(db, &m.from_session, &pair_member(m))? {
+        return Ok(Verdict::Refused(super::pairs::PAUSED_REFUSAL.into()));
+    }
+    if let Some(id) = store::duplicate_of(db, m, &store::body_hash(&m.text), now - DUPLICATE_WINDOW_MS)? {
         return Ok(Verdict::Duplicate(id));
     }
     if store::sent_since(db, &m.from_session, now - HOUR_MS)? >= cap {
@@ -111,7 +122,7 @@ mod tests {
     fn msg(text: &str) -> NewMessage {
         NewMessage {
             from_session: "m1".into(), from_project: "ppm".into(), from_title: "QL PPM".into(), from_kind: "manager",
-            to_kind: "assistant", text: text.into(), about: None, urgent: false, via: "tool",
+            to_kind: "assistant", to_project: None, to_session: None, text: text.into(), about: None, urgent: false, via: "tool",
         }
     }
     fn set(db: &Connection, v: Value) {
@@ -139,6 +150,7 @@ mod tests {
         assert_eq!(check(&db, &msg("hi"), 0).unwrap(), Verdict::Pass);
         let mut to_manager = msg("hi");
         to_manager.to_kind = "manager";
+        to_manager.to_session = Some("m2".into());
         assert_eq!(check(&db, &to_manager, 0).unwrap(), Verdict::Refused(OFF_REFUSAL.into()));
     }
 

@@ -18,6 +18,11 @@
     },
     {
       "id": "message-assistant",
+      "requires": ["message_assistant", "message_manager"],
+      "text": "Something another project must do (\"nhờ QL Nxsys\", one of its chats) → message_manager {project}; something the PPM Assistant should know or do → message_assistant. Neither files a card. A blocker someone else can lift → `needs` on the card. Not for the user's decisions."
+    },
+    {
+      "id": "message-assistant",
       "requires": ["message_assistant"],
       "text": "Something the PPM Assistant or another project's manager should know or do, not the user (\"nhờ Miu\", another project's chat) → message_assistant (wakes the Assistant, files no card). A blocker someone else can lift → `needs` on the card. Not for the user's decisions."
     },

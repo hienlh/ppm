@@ -171,3 +171,8 @@ CREATE TABLE IF NOT EXISTS ai_messages (
 );
 CREATE INDEX IF NOT EXISTS ai_messages_pending ON ai_messages(to_kind,state,created_at);
 CREATE INDEX IF NOT EXISTS ai_messages_sender ON ai_messages(from_session,created_at);
+-- Consecutive AI messages between two chats with no message from the user in between (`ai_messages/pairs.rs`).
+CREATE TABLE IF NOT EXISTS ai_message_pairs (
+ pair_key TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, consecutive INTEGER NOT NULL DEFAULT 0,
+ last_at INTEGER, closed_at INTEGER, card_id TEXT
+);

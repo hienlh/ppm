@@ -17,8 +17,11 @@ pub(crate) struct NewMessage {
     pub from_title: String,
     /// `manager` (step 1 only has manager senders).
     pub from_kind: &'static str,
-    /// `assistant`.
+    /// `assistant` or `manager`.
     pub to_kind: &'static str,
+    /// For a manager: its project and chat.
+    pub to_project: Option<String>,
+    pub to_session: Option<String>,
     pub text: String,
     pub about: Option<Value>,
     pub urgent: bool,
@@ -35,6 +38,8 @@ pub(crate) struct Row {
     pub from_project: String,
     pub from_title: String,
     pub to_kind: String,
+    pub to_project: Option<String>,
+    pub to_session: Option<String>,
     pub text: String,
     pub about: Value,
     pub urgent: bool,
@@ -49,7 +54,7 @@ impl Row {
     pub(crate) fn to_json(&self) -> Value {
         json!({
             "id": self.id, "at": self.created_at, "fromSession": self.from_session, "fromProject": self.from_project,
-            "fromTitle": self.from_title, "to": self.to_kind, "text": self.text, "about": self.about, "urgent": self.urgent,
+            "fromTitle": self.from_title, "to": self.to_kind, "toProject": self.to_project, "toSession": self.to_session, "text": self.text, "about": self.about, "urgent": self.urgent,
             "via": self.via, "state": self.state, "deliveredAt": self.delivered_at, "note": self.note,
         })
     }
@@ -62,7 +67,7 @@ pub(crate) fn body_hash(text: &str) -> String {
     Sha256::digest(words.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-const COLUMNS: &str = "id,created_at,from_session,from_project,from_title,to_kind,text,about_json,urgent,via,state,attempts,delivered_at,note";
+const COLUMNS: &str = "id,created_at,from_session,from_project,from_title,to_kind,text,about_json,urgent,via,state,attempts,delivered_at,note,to_project,to_session";
 
 fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let about: Option<String> = r.get(7)?;
@@ -81,6 +86,8 @@ fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         attempts: r.get(11)?,
         delivered_at: r.get(12)?,
         note: r.get(13)?,
+        to_project: r.get(14)?,
+        to_session: r.get(15)?,
     })
 }
 
@@ -88,10 +95,10 @@ fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 pub(crate) fn insert(db: &Connection, m: &NewMessage, state: &str, note: Option<&str>, now: i64) -> rusqlite::Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     db.execute(
-        "INSERT INTO ai_messages(id,created_at,from_session,from_project,from_title,from_kind,to_kind,text,about_json,urgent,body_hash,via,state,note)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        "INSERT INTO ai_messages(id,created_at,from_session,from_project,from_title,from_kind,to_kind,to_project,to_session,text,about_json,urgent,body_hash,via,state,note)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
         params![
-            id, now, m.from_session, m.from_project, m.from_title, m.from_kind, m.to_kind, m.text,
+            id, now, m.from_session, m.from_project, m.from_title, m.from_kind, m.to_kind, m.to_project, m.to_session, m.text,
             m.about.as_ref().map(Value::to_string), m.urgent as i64, body_hash(&m.text), m.via, state, note
         ],
     )?;
@@ -99,11 +106,12 @@ pub(crate) fn insert(db: &Connection, m: &NewMessage, state: &str, note: Option<
 }
 
 /// The id of a message with the same fingerprint from the same sender to the same place since `since`, if any.
-pub(crate) fn duplicate_of(db: &Connection, from_session: &str, to_kind: &str, hash: &str, since: i64) -> rusqlite::Result<Option<String>> {
+pub(crate) fn duplicate_of(db: &Connection, m: &NewMessage, hash: &str, since: i64) -> rusqlite::Result<Option<String>> {
     db.query_row(
-        "SELECT id FROM ai_messages WHERE from_session=?1 AND to_kind=?2 AND body_hash=?3 AND created_at>=?4 AND state!='refused'
+        "SELECT id FROM ai_messages WHERE from_session=?1 AND to_kind=?2 AND coalesce(to_session,'')=coalesce(?3,'') AND body_hash=?4
+           AND created_at>=?5 AND state NOT IN ('refused','failed')
          ORDER BY created_at DESC LIMIT 1",
-        params![from_session, to_kind, hash, since],
+        params![m.from_session, m.to_kind, m.to_session, hash, since],
         |r| r.get(0),
     )
     .optional()
@@ -123,6 +131,12 @@ pub(crate) fn pending_for_assistant(db: &Connection) -> rusqlite::Result<Vec<Row
     let mut q = db.prepare_cached(&format!("SELECT {COLUMNS} FROM ai_messages WHERE to_kind='assistant' AND state='queued' ORDER BY created_at, rowid"))?;
     let rows = q.query_map([], read_row)?.collect();
     rows
+}
+
+/// A direct delivery (to a manager chat) that did not go through.
+pub(crate) fn mark_failed(db: &Connection, id: &str, why: &str) -> rusqlite::Result<()> {
+    db.execute("UPDATE ai_messages SET state='failed', note=?2 WHERE id=?1", params![id, why.chars().take(300).collect::<String>()])?;
+    Ok(())
 }
 
 pub(crate) fn mark_delivered(db: &Connection, id: &str, now: i64) -> rusqlite::Result<()> {

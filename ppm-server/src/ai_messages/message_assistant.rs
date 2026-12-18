@@ -60,7 +60,7 @@ pub(crate) fn parse(raw: &Value) -> Result<Args, String> {
 }
 
 /// The project a chat id (or a Codex thread id) belongs to.
-fn chat_project(db: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn chat_project(db: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     db.query_row(
         "SELECT s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1 LIMIT 1",
         [id],
@@ -71,7 +71,7 @@ fn chat_project(db: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
 }
 
 /// How the sender is named: its chat's title, else "Manager · <project>".
-fn sender_title(db: &Connection, caller: &ManagerRow) -> String {
+pub(crate) fn sender_title(db: &Connection, caller: &ManagerRow) -> String {
     let title: Option<String> = db
         .query_row("SELECT title FROM session_titles WHERE session_id=?1", [&caller.session_id], |r| r.get(0))
         .optional()
@@ -90,6 +90,8 @@ fn message(db: &Connection, caller: &ManagerRow, text: &str, about: Option<Value
         from_title: crate::schedules::neutralize_ppm_tags(&sender_title(db, caller)),
         from_kind: "manager",
         to_kind: "assistant",
+        to_project: None,
+        to_session: None,
         text: crate::schedules::neutralize_ppm_tags(text),
         about,
         urgent,
@@ -123,13 +125,17 @@ pub(crate) async fn call(s: Server, session: String, raw: Value) -> Result<Value
             }
         }
         let m = message(db, &caller, &args.text, args.about.map(Value::Object), args.urgent, "tool");
-        Ok(Ok(enqueue(db, &m, now)?))
+        let (outcome, paused_now) = enqueue(db, &m, now)?;
+        Ok(Ok((outcome, paused_now.then(|| (m.from_session.clone(), m.from_title.clone())))))
     })
     .await?;
-    let outcome = match out {
+    let (outcome, paused) = match out {
         Ok(o) => o,
         Err(e) => return Ok(text_result(&e, true)),
     };
+    if let Some((sid, title)) = paused {
+        super::pairs::file_pause_card(&s, (&sid, &title), (super::pairs::ASSISTANT, "PPM Assistant")).await;
+    }
     let mut body = outcome.to_json();
     match &outcome {
         Outcome::Queued(_) => {
@@ -145,8 +151,8 @@ pub(crate) async fn call(s: Server, session: String, raw: Value) -> Result<Value
 
 /// A blocked card's `needs { from, ask }`: the ask goes to the Assistant about that card. `from` names who can act: the
 /// Assistant itself, or another project (the Assistant then asks that project's manager). Answers the hand-off as the
-/// card's `handedTo` payload records it.
-pub(crate) fn hand_needs(db: &mut Connection, caller: &ManagerRow, card_id: &str, from: &str, ask: &str, now: i64) -> rusqlite::Result<Value> {
+/// card's `handedTo` payload records it, and whether it just paused the manager–Assistant pair.
+pub(crate) fn hand_needs(db: &mut Connection, caller: &ManagerRow, card_id: &str, from: &str, ask: &str, now: i64) -> rusqlite::Result<(Value, bool)> {
     let for_project = (!from.eq_ignore_ascii_case("assistant")).then(|| from.to_owned());
     let mut about = json!({"card": card_id});
     if let Some(p) = &for_project {
@@ -157,7 +163,7 @@ pub(crate) fn hand_needs(db: &mut Connection, caller: &ManagerRow, card_id: &str
         None => format!("Blocked on a card: this needs you. {ask}"),
     };
     let m = message(db, caller, &text, Some(about), false, "blocked_card");
-    let outcome = enqueue(db, &m, now)?;
+    let (outcome, paused_now) = enqueue(db, &m, now)?;
     let mut handed = json!({"kind": "assistant", "via": "assistant"});
     if let Some(p) = for_project {
         handed["project"] = json!(p);
@@ -172,7 +178,7 @@ pub(crate) fn hand_needs(db: &mut Connection, caller: &ManagerRow, card_id: &str
             handed["reason"] = json!(reason);
         }
     }
-    Ok(handed)
+    Ok((handed, paused_now))
 }
 
 /// `needs` as a card tool takes it: `{ from: "assistant" | "<project name>", ask }`. `own_project` may not be named.

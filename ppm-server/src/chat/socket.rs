@@ -5391,6 +5391,13 @@ impl Turn {
             } else {
                 crate::tasks::wake_budget::on_user_wrote(&self.server, &[&self.id, &canonical]);
             }
+            // The user wrote: the AI-message pairs this chat is in start counting again, and a paused one reopens.
+            let members = if self.project == "__assistant__" {
+                vec![crate::ai_messages::pairs::ASSISTANT.to_owned()]
+            } else {
+                vec![self.id.clone(), canonical.clone()]
+            };
+            crate::ai_messages::pairs::on_user_wrote(&self.server, members);
         }
         let (session_id,text,lifecycle_origin,trace_origin)=self.provenance_input(msg);
         if self.project=="__assistant__"{

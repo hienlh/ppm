@@ -13,6 +13,7 @@ pub(crate) mod create;
 mod create_kind;
 pub(crate) mod delegated_entry;
 pub(crate) mod send;
+pub(crate) mod message_manager;
 pub(crate) mod waits;
 pub(crate) mod approvals;
 pub(crate) mod deferred;

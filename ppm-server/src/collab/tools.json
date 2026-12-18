@@ -28,7 +28,7 @@
       },
       "needs": {
         "type": "object",
-        "description": "Only with outcome blocked, when someone other than the user can unblock it: `from` is \"assistant\" (the PPM Assistant) or the name of the project whose manager chat can act; `ask` says what that chat should do (at most 1000 characters). PPM hands the ask to the Assistant at once (it reaches another project's manager through the Assistant). The user still gets the card. Never use it to get an approval: only the user approves.",
+        "description": "Only with outcome blocked, when someone other than the user can unblock it: `from` is \"assistant\" (the PPM Assistant) or the name of the project whose manager chat can act; `ask` says what that chat should do (at most 1000 characters). PPM hands the ask over at once: to the Assistant, or straight to that project's manager chat when the user lets managers message each other (otherwise through the Assistant). The user still gets the card. Never use it to get an approval: only the user approves.",
         "properties": {
           "from": { "type": "string" },
           "ask": { "type": "string" }
@@ -738,7 +738,7 @@
         },
         "needs": {
           "type": "object",
-          "description": "Only with needs_decision, urgent or failed, when someone other than the user can unblock it: `from` is \"assistant\" (the PPM Assistant) or the name of the project whose manager chat can act; `ask` says what that chat should do (at most 1000 characters). PPM hands the ask to the Assistant at once (it reaches another project's manager through the Assistant); the card still goes to the user. Never use it to get an approval: only the user approves.",
+          "description": "Only with needs_decision, urgent or failed, when someone other than the user can unblock it: `from` is \"assistant\" (the PPM Assistant) or the name of the project whose manager chat can act; `ask` says what that chat should do (at most 1000 characters). PPM hands the ask over at once: to the Assistant, or straight to that project's manager chat when the user lets managers message each other (otherwise through the Assistant); the card still goes to the user. Never use it to get an approval: only the user approves.",
           "properties": {
             "from": { "type": "string" },
             "ask": { "type": "string" }
@@ -780,6 +780,31 @@
         "urgent": { "type": "boolean", "description": "true only when it cannot wait for the user's quiet hours to end." }
       },
       "required": ["text"],
+      "additionalProperties": false
+    },
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+  },
+  {
+    "name": "message_manager",
+    "title": "Message another project's manager",
+    "description": "Only for a project's manager chat. Writes straight to the manager chat of another project (by its name in PPM), for something only that project can do: open or check one of its chats, a fix in its code, a question about its work. The message runs in that chat under that project's own rules and permissions, and it reads it as a message from you, never as the user's words, so it can never stand for the user's OK. If that chat runs with more permissions than yours, the user is asked first. To answer a message from another manager, call this tool back (send_to_session stays inside your project). Limits: at most 8 AI messages an hour per manager (the user's setting); the same text twice within an hour is sent once; text that looks like a password, key or token is refused; after 8 messages in a row between two chats with no word from the user, PPM pauses the two until the user writes in either chat. Answers started or queued (delivered), duplicate, or refused with the reason.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": { "type": "string", "description": "The other project's name, as PPM lists it." },
+        "text": { "type": "string", "description": "What you need from that project's manager, at most 4000 characters." },
+        "about": {
+          "type": "object",
+          "description": "What it is about, when it names something: `card` (a card id), `task` (`ppm/76`), `chat` (a chat of your own project).",
+          "properties": {
+            "card": { "type": "string" },
+            "task": { "type": "string" },
+            "chat": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": ["project", "text"],
       "additionalProperties": false
     },
     "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }

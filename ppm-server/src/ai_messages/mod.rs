@@ -13,6 +13,7 @@ pub(crate) mod block;
 pub(crate) mod blocked;
 pub(crate) mod guard;
 pub(crate) mod message_assistant;
+pub(crate) mod pairs;
 pub(crate) mod read_tool;
 pub(crate) mod store;
 pub(crate) mod wake_source;
@@ -41,12 +42,18 @@ impl Outcome {
 }
 
 /// Checks and stores `m` in one write transaction (two calls at once cannot both pass the hourly cap). A refused message
-/// is kept as `refused` for the history; a duplicate writes nothing. Old rows are pruned on the way.
-pub(crate) fn enqueue(db: &mut Connection, m: &NewMessage, now: i64) -> rusqlite::Result<Outcome> {
+/// is kept as `refused` for the history; a duplicate writes nothing. Old rows are pruned on the way. A stored message
+/// counts toward its pair's loop guard: the second value is true when it just paused the pair (file the card).
+pub(crate) fn enqueue(db: &mut Connection, m: &NewMessage, now: i64) -> rusqlite::Result<(Outcome, bool)> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     store::prune(&tx, now)?;
+    let mut paused_now = false;
     let out = match guard::check(&tx, m, now)? {
-        guard::Verdict::Pass => Outcome::Queued(store::insert(&tx, m, "queued", None, now)?),
+        guard::Verdict::Pass => {
+            let id = store::insert(&tx, m, "queued", None, now)?;
+            paused_now = pairs::count(&tx, &m.from_session, &guard::pair_member(m), now)?;
+            Outcome::Queued(id)
+        }
         guard::Verdict::Duplicate(id) => Outcome::Duplicate(id),
         guard::Verdict::Refused(reason) => {
             store::insert(&tx, m, "refused", Some(&reason), now)?;
@@ -59,7 +66,7 @@ pub(crate) fn enqueue(db: &mut Connection, m: &NewMessage, now: i64) -> rusqlite
         }
     };
     tx.commit()?;
-    Ok(out)
+    Ok((out, paused_now))
 }
 
 #[cfg(test)]
@@ -75,17 +82,17 @@ mod tests {
     fn msg(text: &str) -> NewMessage {
         NewMessage {
             from_session: "m1".into(), from_project: "ppm".into(), from_title: "QL PPM".into(), from_kind: "manager",
-            to_kind: "assistant", text: text.into(), about: None, urgent: false, via: "tool",
+            to_kind: "assistant", to_project: None, to_session: None, text: text.into(), about: None, urgent: false, via: "tool",
         }
     }
 
     #[test]
     fn queued_then_duplicate_then_refused_secret_is_withheld() {
         let mut db = db();
-        let Outcome::Queued(id) = enqueue(&mut db, &msg("Ask Nxsys to open the design chat"), 1).unwrap() else { panic!() };
-        assert_eq!(enqueue(&mut db, &msg("Ask Nxsys to open the design chat"), 2).unwrap(), Outcome::Duplicate(id));
+        let (Outcome::Queued(id), false) = enqueue(&mut db, &msg("Ask Nxsys to open the design chat"), 1).unwrap() else { panic!() };
+        assert_eq!(enqueue(&mut db, &msg("Ask Nxsys to open the design chat"), 2).unwrap().0, Outcome::Duplicate(id));
         let secret = format!("use ghp_{}", "a".repeat(36));
-        assert!(matches!(enqueue(&mut db, &msg(&secret), 3).unwrap(), Outcome::Refused(_)));
+        assert!(matches!(enqueue(&mut db, &msg(&secret), 3).unwrap().0, Outcome::Refused(_)));
         let all = store::list(&db, &store::Filter { limit: 10, ..Default::default() }).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].state, "refused");

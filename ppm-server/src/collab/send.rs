@@ -210,7 +210,7 @@ pub(crate) fn no_more_rights(db: &Connection, chat: &str, than: &str) -> bool {
     }
 }
 
-fn rank(mode: &str) -> u8 {
+pub(super) fn rank(mode: &str) -> u8 {
     match mode {
         "plan" => 0,
         "default" => 1,
@@ -218,7 +218,7 @@ fn rank(mode: &str) -> u8 {
         _ => 3,
     }
 }
-fn quote(value: &Value) -> String {
+pub(super) fn quote(value: &Value) -> String {
     value
         .to_string()
         .replace('&', "\\u0026")
@@ -348,6 +348,11 @@ async fn call_inner(
     let mut card_credit = false;
     if is_assistant {
         if is_manager {
+            // The Assistant and this manager paused each other (`ai_messages::pairs`): only the user reopens it.
+            let target = to.original.clone();
+            if api::db(s.clone(), move |db| Ok(crate::ai_messages::pairs::is_paused(db, crate::ai_messages::pairs::ASSISTANT, &target)?)).await? {
+                return Ok(text_result(crate::ai_messages::pairs::PAUSED_REFUSAL, true));
+            }
             let restart_text = restart_news_text_for(&from.id, &to.project);
             let findings = assistant_guards::secret_findings(message, &restart_text);
             let secret = !findings.is_empty();
@@ -557,6 +562,15 @@ async fn call_inner(
             }
             if let Some(claim) = manager_budget_claim {
                 claim.keep();
+            }
+            if is_assistant && is_manager {
+                let (target, now) = (to.original.clone(), jiff::Timestamp::now().as_millisecond());
+                let paused = api::db(s.clone(), move |db| Ok(crate::ai_messages::pairs::count(db, crate::ai_messages::pairs::ASSISTANT, &target, now)?))
+                    .await
+                    .unwrap_or(false);
+                if paused {
+                    crate::ai_messages::pairs::file_pause_card(&s, (crate::ai_messages::pairs::ASSISTANT, "PPM Assistant"), (&to.original, &to.title)).await;
+                }
             }
             v
         }

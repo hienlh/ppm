@@ -256,7 +256,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 if !enabled(tool) {
                     if sessions && (tool == "report_to_assistant" || ((tool == "report_withdraw" || tool == "report_reply" || tool == crate::assistant::report_update::REPORT_UPDATE_TOOL) && (!is_manager || is_assistant))) {
                         text_result(crate::assistant::report_tools::NOT_A_MANAGER, true)
-                    } else if sessions && tool == crate::ai_messages::message_assistant::TOOL {
+                    } else if sessions && (tool == crate::ai_messages::message_assistant::TOOL || tool == crate::collab::message_manager::TOOL) {
                         text_result(if is_manager && !is_assistant { crate::ai_messages::guard::OFF_REFUSAL } else { crate::assistant::report_tools::NOT_A_MANAGER }, true)
                     } else if sessions && tool == crate::assistant::open_for_user::OPEN_FOR_USER_TOOL && crate::collab::enabled(&ai, tool) {
                         text_result(crate::assistant::open_for_user::NOT_A_MANAGER, true)
@@ -297,6 +297,8 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                             crate::ai_messages::blocked::report_to_assistant(s, session, args).await
                         } else if tool == crate::ai_messages::message_assistant::TOOL {
                             crate::ai_messages::message_assistant::call(s, session, args).await
+                        } else if tool == crate::collab::message_manager::TOOL {
+                            crate::collab::message_manager::call(s, session, args).await
                         } else if tool == "report_reply" {
                             crate::assistant::report_reply::call(s, session, args).await
                         } else if tool == "report_withdraw" {
@@ -347,8 +349,9 @@ pub(crate) struct SessionToolGate {
     antigravity: bool,
     sessions: bool,
     org: (bool, bool, bool),
-    /// The user's AI-message level lets managers write to the Assistant (`ai_messages::guard`).
+    /// The user's AI-message level (`ai_messages::guard`): managers may write to the Assistant, and to each other.
     ai_messages_on: bool,
+    ai_messages_between_managers: bool,
 }
 
 impl SessionToolGate {
@@ -387,8 +390,10 @@ impl SessionToolGate {
         } else {
             (false, false, false)
         };
-        let ai_messages_on = sessions && crate::ai_messages::guard::settings(db).0 >= crate::ai_messages::guard::Level::Assistant;
-        Ok(Self { ai, is_manager, task_tools_off, bound, is_assistant, antigravity, sessions, org, ai_messages_on })
+        let level = if sessions { crate::ai_messages::guard::settings(db).0 } else { crate::ai_messages::guard::Level::Off };
+        let ai_messages_on = level >= crate::ai_messages::guard::Level::Assistant;
+        let ai_messages_between_managers = level >= crate::ai_messages::guard::Level::Managers;
+        Ok(Self { ai, is_manager, task_tools_off, bound, is_assistant, antigravity, sessions, org, ai_messages_on, ai_messages_between_managers })
     }
 
     /// Whether `name` is listed and may run.
@@ -407,6 +412,8 @@ impl SessionToolGate {
             is_manager && !is_assistant
         } else if name == crate::ai_messages::message_assistant::TOOL {
             is_manager && !is_assistant && self.ai_messages_on
+        } else if name == crate::collab::message_manager::TOOL {
+            is_manager && !is_assistant && self.ai_messages_between_managers
         } else if name == "report_reply" {
             is_manager && !is_assistant
         } else if name == "report_withdraw" {
