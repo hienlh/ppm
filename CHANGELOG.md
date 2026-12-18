@@ -68,6 +68,9 @@
 - A typed reply keeps its result on the card it answered; closed reply cards leave Waiting on you and reminders stop.
 - Every Assistant turn sees the cards you answered.
 - Remote Desktop keeps its checklist when a fix is one tap away.
+- Voice input listens for the language set in Settings → Voice, else your browser's language, else Whisper detects it; it no longer assumes Vietnamese. Existing installs keep Vietnamese.
+- The daily journal summary is written in the language of the day's work (English when unclear), not always in Vietnamese.
+- Codex fallback to Business accounts only is a per-project setting, off by default; projects that had the rule keep it.
 
 ## 0.28.0-beta.2
 
