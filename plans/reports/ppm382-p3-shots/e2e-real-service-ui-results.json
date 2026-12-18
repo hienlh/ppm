@@ -1,0 +1,42 @@
+[
+  {
+    "name": "desktop: PPM reads adminUnlock from the real core's own state (the control proxy only adds hello and status)",
+    "pass": true
+  },
+  {
+    "name": "desktop: the Settings row switches the REAL service to Tailscale devices (PPM -> control pipe -> service)",
+    "pass": true
+  },
+  {
+    "name": "desktop: on the real service one tap signs in with no scan, names the device, and offers no Add a device",
+    "pass": true
+  },
+  {
+    "name": "desktop: back to passkey through PPM ends the real session, and Try again offers the scan, not the device sign-in",
+    "pass": true
+  },
+  {
+    "name": "desktop: against the real service PPM refuses an Origin-less change and a stale Undo, and reports previous",
+    "pass": true
+  },
+  {
+    "name": "phone: PPM reads adminUnlock from the real core's own state (the control proxy only adds hello and status)",
+    "pass": true
+  },
+  {
+    "name": "phone: the Settings row switches the REAL service to Tailscale devices (PPM -> control pipe -> service)",
+    "pass": true
+  },
+  {
+    "name": "phone: on the real service one tap signs in with no scan, names the device, and offers no Add a device",
+    "pass": true
+  },
+  {
+    "name": "phone: back to passkey through PPM ends the real session, and Try again offers the scan, not the device sign-in",
+    "pass": true
+  },
+  {
+    "name": "phone: against the real service PPM refuses an Origin-less change and a stale Undo, and reports previous",
+    "pass": true
+  }
+]

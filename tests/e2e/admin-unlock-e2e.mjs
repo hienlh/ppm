@@ -28,7 +28,7 @@ let capsMode = 'ready';
 
 async function box(loc) { const b = await loc.boundingBox(); assert.ok(b, 'visible box'); return b; }
 
-async function run(label, { port, fake: fakeOpts, viewport, touch, screen }, body) {
+async function run(label, { port, fake: fakeOpts, viewport, touch, screen, noFrame }, body) {
   const prefix = `\\\\.\\pipe\\ppm382-p3-${process.pid}-${label}`;
   const fake = startFakeConsoleHost({ prefix, origin: ORIGIN, ...fakeOpts });
   await fake.listen();
@@ -39,7 +39,8 @@ async function run(label, { port, fake: fakeOpts, viewport, touch, screen }, bod
       const path = new URL(r.request().url()).pathname;
       const file = join(uiDir, path === '/' || path === '/embed' ? 'index.html' : path.slice(1));
       if (!file.startsWith(uiDir) || !existsSync(file)) return r.fulfill({ status: 404, body: 'not found' });
-      return r.fulfill({ contentType: TYPES[extname(file)] ?? 'application/octet-stream', body: readFileSync(file) });
+      // `noFrame`: the installed service's page with no PPM origin set (frame-ancestors 'none'): the browser refuses the frame.
+      return r.fulfill({ contentType: TYPES[extname(file)] ?? 'application/octet-stream', body: readFileSync(file), ...(noFrame ? { headers: { 'content-security-policy': "frame-ancestors 'none'" } } : {}) });
     });
     await ctx.route(`${PPM_ALIAS}/**`, async (r) => {
       const u = new URL(r.request().url());
@@ -157,18 +158,19 @@ async function scenarios(env, { viewer, width, height, tag }) {
   await f2.getByTestId('console-host-gate').waitFor({ timeout: 20000 });
   await f2.getByTestId('console-host-scan').or(f2.getByTestId('console-host-scan-enrolled')).first().waitFor();
   assert.equal(await f2.getByTestId('console-host-device-signin').count(), 0, 'the service did not offer the no-passkey sign-in');
-  assert.equal(fake.log.signedInAs.length, 1, 'no new device sign-in');
+  assert.equal(fake.log.signedInAs.length, signed + 1, 'no new device sign-in');
   await shot(env, `${tag}-05-passkey-scan-again.png`);
   record(`${tag}: with the preference on passkey the framed page asks for a scan again and offers no device sign-in`);
 
   // ---- through HTTP: the owner may, an AI chat may not, an unknown mode is refused ------------------------------------
   const mode = (m, headers) => call('/api/console-host/admin-unlock', { method: 'PUT', body: JSON.stringify({ mode: m }), headers });
+  const sentBefore = fake.log.control.filter((c) => c.startsWith('admin-unlock')).length;
   assert.equal((await mode('tailscale-device', { 'x-ppm-ai-chat': '1' })).status, 403);
   // No Origin (the ppm CLI, a bare curl) is refused too, owner token or not.
   const bare = await call('/api/console-host/admin-unlock', { method: 'PUT', body: JSON.stringify({ mode: 'tailscale-device' }), noOrigin: true });
   assert.equal(bare.status, 403);
   assert.match(bare.body.error, /PPM's own page/);
-  assert.deepEqual(fake.log.control.filter((c) => c.startsWith('admin-unlock')), [], 'nothing reached the service from a refused request');
+  assert.equal(fake.log.control.filter((c) => c.startsWith('admin-unlock')).length, sentBefore, 'nothing reached the service from a refused request');
   // An Undo that expects what the setting no longer is changes nothing.
   const stale = await call('/api/console-host/admin-unlock', { method: 'PUT', body: JSON.stringify({ mode: 'passkey', expect: 'tailscale-device' }) });
   assert.equal(stale.status, 409);
@@ -247,6 +249,23 @@ for (const [label, viewport, touch, screen, viewer] of [['offnet-desktop', { wid
     await until(() => env.pathUsed.some((p) => p.reason === 'tailscale-only' && p.path === 'blocked'), 'reported as tailscale-only');
     await shot(env, `${label}-01-tailscale-only.png`);
     record(`${label}: off the tailnet the admin door says it opens only from a device on the user's Tailscale and does not open the relay`);
+  });
+}
+
+// ---------------------------------------------------------------------------------------------- the page cannot be framed
+for (const [label, viewport, touch, screen, viewer] of [['noframe-desktop', { width: 1280, height: 900 }, false, 'desktop', 'remote-desktop-window'], ['noframe-phone', { width: 390, height: 844 }, true, 'touch', 'remote-desktop-mobile-view']]) {
+  await run(label, { port: label.endsWith('desktop') ? 8448 : 8449, fake: { ceiling: 'tailscale-device', preference: 'tailscale-device' }, viewport, touch, screen, noFrame: true }, async (env) => {
+    const { page, fake } = env;
+    await unlockFromSecureScreen(env, viewer).catch(() => {});
+    const panel = page.getByTestId('console-host-blocked');
+    await panel.waitFor({ timeout: 20000 });
+    assert.match(await panel.innerText(), /own window/);
+    const open = page.getByTestId('console-host-tailscale-open');
+    await open.waitFor();
+    assert.ok((await open.getAttribute('href')).startsWith(ORIGIN), 'Open goes to the service page on its own');
+    assert.equal(fake.log.signedInAs.length, 0, 'nothing signed in: the page never ran inside PPM');
+    await shot(env, `${label}-01-cannot-be-framed.png`);
+    record(`${label}: a service page that cannot be framed leaves PPM's box saying so, with Open for the page in its own window`);
   });
 }
 

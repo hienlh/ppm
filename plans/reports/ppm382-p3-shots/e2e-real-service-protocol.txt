@@ -1,0 +1,19 @@
+﻿PASS the real core starts with the administrator's ceiling on and the preference on passkey
+PASS preference passkey: the challenge does not offer the passkey-less sign-in
+PASS the control pipe's admin-unlock answers with the setting in force
+PASS both switches on, owner peer: the challenge offers auth-tailscale
+PASS auth-tailscale opens a full-rights session with no passkey id
+PASS a device session cannot ask for enrollment codes (no Add a device)
+PASS the session names the device or says none
+PASS lowering the preference answers endedSession:true
+PASS the viewer is told bye{replaced}
+PASS after lowering, reconnecting (resume ticket included) does not open a session
+PASS after lowering, a new challenge no longer offers it
+PASS preference passkey: not offered
+PASS preference passkey: auth-tailscale sent anyway is answered bye{protocol}
+PASS a peer that is not the owner's: not offered
+PASS a peer that is not the owner's: auth-tailscale sent anyway is answered bye{protocol}
+PASS under a passkey ceiling the service refuses to store a preference above it
+PASS a passkey ceiling: not offered
+PASS a passkey ceiling: auth-tailscale sent anyway is answered bye{protocol}
+done

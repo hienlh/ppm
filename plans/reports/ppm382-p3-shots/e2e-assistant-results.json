@@ -9,5 +9,7 @@
   "asking for the mode already in force shows no card and changes nothing",
   "going back to a passkey also waits for a card",
   "above the ceiling the Assistant is told what an administrator must run, with no card and no request",
-  "a read below the ceiling says it cannot be turned on"
+  "a read below the ceiling says it cannot be turned on",
+  "on an older service a change is an error with no card, never \"changed\"",
+  "the read on an older service says it needs an update"
 ]

@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:net';
 import { until } from './fixtures/rd-touch-scratch.mjs';
-import { startRealConsoleHost } from './fixtures/real-console-host.mjs';
+import { startControlProxy, startRealConsoleHost } from './fixtures/real-console-host.mjs';
 
 assert.equal(process.platform, 'win32');
 const [outArg, packageDir, uiDirArg, shotsArg] = process.argv.slice(2);
@@ -32,6 +32,7 @@ async function run(label, viewport, touch, number) {
   const prefix = `\\\\.\\pipe\\ppm382p3real-${process.pid}-${label}`;
   const port = await freePort(), svcPort = await freePort();
   const host = await startRealConsoleHost({ exe, stateRoot: join(work, 'state'), port: svcPort, ui, pipePrefix: prefix });
+  const proxy = await startControlProxy({ listenPath: `${prefix}-control`, host });
   const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, PATH: process.env.PATH, TEMP: work, TMP: work, HOME: home,
     USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, PPM_HOME: join(work, 'ts'), PPM_RS_HOME: data, PPM_CONSOLE_HOST_TEST_PIPES: prefix,
     REMOTE_DESKTOP_ENABLED: '1' };
@@ -54,8 +55,8 @@ async function run(label, viewport, touch, number) {
     const st = (await call('/api/console-host/status')).body.data;
     assert.equal(st.service, 'on', JSON.stringify(st));
     assert.deepEqual(st.adminUnlock, { ceiling: 'tailscale-device', preference: 'passkey', effective: 'passkey' });
-    assert.equal(st.relayRights, 'user', 'the real service caps its relay');
-    record(`${label}: PPM reads adminUnlock and relayRights from the real service's status`);
+    assert.equal(st.relayRights, 'user');
+    record(`${label}: PPM reads adminUnlock from the real core's own state (the control proxy only adds hello and status)`);
 
     const { chromium } = await import(pathToFileURL(process.env.PLAYWRIGHT_MODULE).href);
     browser = await chromium.launch({ executablePath: process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
@@ -114,6 +115,7 @@ async function run(label, viewport, touch, number) {
     await browser?.close();
     if (server.exitCode === null) server.kill();
     host.stop();
+    await proxy.close();
     await sleep(1500);
   }
 }

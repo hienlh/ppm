@@ -3,7 +3,7 @@
 // synthetic screen. No service, no SYSTEM, no screen capture and no OS input (dev mode prints input, never injects).
 //   exe: ppm-console-host.exe built from branch feat/ppm382-console-host-two-doors (phase 2)
 import { spawn } from 'node:child_process';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { mkdirSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
@@ -29,7 +29,9 @@ export function controlRequest(pipePath, request, ms = 5000) {
  */
 export async function startRealConsoleHost({ exe, stateRoot, port, ui, pipePrefix, ceiling = 'tailscale-device', peer = 'owner' }) {
   mkdirSync(stateRoot, { recursive: true });
-  const controlPipe = `${pipePrefix}-control`;
+  // Developer mode answers only `admin-unlock` and the passkey-management commands on its control pipe, not `hello` and
+  // `status`; PPM needs those, so `<prefix>-control` is the small proxy below and the real core listens on `-realctl`.
+  const controlPipe = `${pipePrefix}-realctl`;
   const args = ['dev', '--state', stateRoot, '--port', String(port), '--pipe', `${pipePrefix}-relay`, '--control-pipe', controlPipe,
     '--admin-unlock', ceiling, '--peer', peer, '--screen', 'synthetic', '--codec', 'jpeg'];
   if (ui) args.push('--ui', ui);
@@ -43,9 +45,45 @@ export async function startRealConsoleHost({ exe, stateRoot, port, ui, pipePrefi
   const end = Date.now() + 20000;
   while (!ready && Date.now() < end && child.exitCode === null) await new Promise((r) => setTimeout(r, 100));
   if (!ready) { try { child.kill(); } catch { /* gone */ } throw new Error('the dev core did not become ready'); }
-  return {
+  const host = {
     origin: `http://localhost:${port}`, ready, events, controlPipe, pid: child.pid,
     control: (request) => controlRequest(controlPipe, request),
     stop: () => { try { child.stdin.write('quit\n'); } catch { /* closed */ } setTimeout(() => { if (child.exitCode === null) child.kill(); }, 1500); },
   };
+  return host;
+}
+
+/**
+ * The control pipe PPM talks to: `hello` and `status` are answered here (what developer mode lacks), and `admin-unlock`
+ * is passed to the REAL core, whose answer (the setting in force, `endedSession`) is what PPM gets back and what the
+ * next `status` reports. So the setting and the session rules under test are the real service's.
+ */
+export function startControlProxy({ listenPath, host }) {
+  let adminUnlock = host.ready.adminUnlock;
+  const answer = async (req) => {
+    if (req.cmd === 'hello') return { ok: true, coreVersion: 'dev', protocolVersion: 1, minProtocol: 1, relay: true };
+    if (req.cmd === 'status') {
+      return { ok: true, mode: 'test', expiresAt: null, runEndsAt: null, direct: { listening: true, url: null }, relay: { enabled: true, pipe: 'x', rights: 'user' },
+        session: null, tunnel: null, lockout: { direct: false, relay: false, tunnel: false }, passkeys: { direct: 0, relay: 0, tunnel: 0 }, adminUnlock };
+    }
+    if (req.cmd === 'admin-unlock') {
+      const reply = await controlRequest(host.controlPipe, req);
+      if (reply.ok && reply.adminUnlock) adminUnlock = reply.adminUnlock;
+      return reply;
+    }
+    return { ok: false, error: 'unknown command' };
+  };
+  const server = createServer((sock) => {
+    let buf = '';
+    sock.on('data', async (d) => {
+      buf += d.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      let req = {};
+      try { req = JSON.parse(buf.slice(0, nl)); } catch { /* unknown */ }
+      sock.end(JSON.stringify(await answer(req).catch((e) => ({ ok: false, error: String(e) }))) + '\n');
+    });
+    sock.on('error', () => {});
+  });
+  return new Promise((resolve, reject) => { server.once('error', reject); server.listen(listenPath, () => resolve({ close: () => new Promise((r) => server.close(() => r())) })); });
 }
