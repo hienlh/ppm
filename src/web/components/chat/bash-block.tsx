@@ -2,7 +2,8 @@
  * A shell command as a terminal block on a timeline (ppm/152, the look of Claude's desktop app):
  * a status dot and the tool's name, then one rounded block holding `$ command` and, under a thin
  * rule, its output. Long output folds to its first lines with "N more lines" and "Open in editor".
- * It is the only look for shell calls; the compact-row setting covers the other tools.
+ * Shown when Settings → General → Chat → "Shell commands in chat" is set to "Terminal block";
+ * the default ("Card") renders the bordered card in `tool-cards.tsx` (ppm/228).
  *
  * The title beside the tool's name is the AI's `description`, as bright as body text and up to three lines
  * (Claude Code's VS Code extension, ppm/188). Without one it is named from the command (`command-title.ts`).

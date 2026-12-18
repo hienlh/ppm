@@ -1,7 +1,7 @@
 /**
- * Compact tool rows (ppm/152, Claude Code 2.1.346's new look): MCP, shell, web and Grep calls as
- * one row with their output's first lines; Read and Edit keep their cards; the setting brings the
- * old card back.
+ * Compact tool rows (ppm/152, Claude Code 2.1.346's new look): MCP, web and Grep calls as
+ * one row with their output's first lines; Read, Edit and shell calls keep their own cards
+ * (shell calls follow `shellCommandStyle`, ppm/228); the setting brings the old card back.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { installDom, uninstallDom, mount, click, type Mounted } from "./helpers/react-dom";
@@ -24,9 +24,9 @@ describe("tool-row helpers", () => {
     expect(lib.mcpToolName("Read")).toBeNull();
     expect(lib.mcpLabel({ server: "example-mcp", tool: "conversations_history" })).toEqual({ server: "Example-mcp", tool: "conversations history" });
   });
-  it("draws rows for MCP, shell, web and Grep only", () => {
-    for (const t of ["Bash", "PowerShell", "WebFetch", "WebSearch", "Grep", "mcp__x__y"]) expect(lib.usesToolRow(t)).toBe(true);
-    for (const t of ["Read", "Edit", "Write", "Glob", "Agent", "TodoWrite"]) expect(lib.usesToolRow(t)).toBe(false);
+  it("draws rows for MCP, web and Grep only", () => {
+    for (const t of ["WebFetch", "WebSearch", "Grep", "mcp__x__y"]) expect(lib.usesToolRow(t)).toBe(true);
+    for (const t of ["Bash", "PowerShell", "Read", "Edit", "Write", "Glob", "Agent", "TodoWrite"]) expect(lib.usesToolRow(t)).toBe(false);
   });
   it("previews the first lines and counts the rest", () => {
     expect(lib.previewLines("\n\na\nb\nc\nd\ne\nf\n", 4)).toEqual({ shown: "a\nb\nc\nd", more: 2, total: 6 });

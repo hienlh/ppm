@@ -2,11 +2,11 @@
  * The compact tool row (ppm/152, Claude Code 2.1.346's new look): one line per call and the first
  * lines of what it answered under it, the call's input one click away behind "Request".
  * Only for the tools whose output is the point: MCP tools, web fetch and search, and Grep. Shell
- * commands are listed too but draw as the terminal block (`bash-block.tsx`) before this is asked.
- * Read and Edit keep their own cards (a file name, a diff).
+ * commands follow their own setting (`shellCommandStyle`: bordered card by default, or the
+ * terminal block in `bash-block.tsx`). Read and Edit keep their own cards (a file name, a diff).
  */
 
-const ROW_TOOLS = new Set(["Bash", "PowerShell", "WebFetch", "WebSearch", "Grep"]);
+const ROW_TOOLS = new Set(["WebFetch", "WebSearch", "Grep"]);
 /** Claude: `mcp__<server>__<tool>`. Codex: `<server>:<tool>`. */
 const CLAUDE_MCP = /^mcp__(.+?)__(.+)$/;
 const CODEX_MCP = /^([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+)$/;

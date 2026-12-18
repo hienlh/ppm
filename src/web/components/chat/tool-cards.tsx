@@ -202,6 +202,7 @@ export function ToolCard({
 }) {
   const verbose = useChatViewMode((s) => s.mode === "verbose");
   const compactRows = useSettingsStore((s) => s.compactToolRows);
+  const shellCommandStyle = useSettingsStore((s) => s.shellCommandStyle);
   const openByDefault = () => {
     // Edit/MultiEdit cards open by default so the inline diff is visible without
     // a click — unless the edit failed (diff was never applied, so it's noise).
@@ -397,9 +398,9 @@ export function ToolCard({
     </p>
   ) : undefined;
 
-  // A shell command: always the terminal block on a timeline (the look of Claude's desktop app).
-  // The bordered card below still handles it if this branch is taken out.
-  if (tool.type === "tool_use" && (toolName === "Bash" || toolName === "PowerShell")) {
+  // A shell command: the terminal block on a timeline only when chosen in Settings → General → Chat;
+  // by default ("card") it falls through to the bordered card below, as before ppm/152.
+  if (shellCommandStyle === "terminal" && tool.type === "tool_use" && (toolName === "Bash" || toolName === "PowerShell")) {
     const shellInput = (input ?? {}) as { command?: unknown; description?: unknown; run_in_background?: unknown };
     return (
       <BashBlock
