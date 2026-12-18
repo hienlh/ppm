@@ -301,6 +301,56 @@ async fn drain_bounded(mut pipe: tokio::process::ChildStderr) -> String {
     String::from_utf8_lossy(&kept).trim().to_string()
 }
 
+/// What a download must hash to: a SHA-256 in hex (a pinned release asset), or npm's `dist.integrity`
+/// (`sha512-<base64>`, possibly one of several space-separated hashes, of which the sha512 one is the one checked).
+enum Expected {
+    Sha256Hex(String),
+    Sha512Base64(String),
+}
+
+impl Expected {
+    fn parse(expected: &str) -> Result<Self, String> {
+        if let Some(sri) = expected.split_whitespace().find_map(|h| h.strip_prefix("sha512-")) {
+            return Ok(Self::Sha512Base64(sri.to_owned()));
+        }
+        if expected.starts_with("sha") && expected.contains('-') {
+            return Err(format!("no sha512 hash in the integrity {expected:?}"));
+        }
+        Ok(Self::Sha256Hex(expected.to_owned()))
+    }
+}
+
+/// One of the two hashers, chosen by what the download is checked against.
+enum Hasher {
+    Sha256(Sha256),
+    Sha512(sha2::Sha512),
+}
+
+impl Hasher {
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha256(h) => h.update(bytes),
+            Self::Sha512(h) => h.update(bytes),
+        }
+    }
+
+    /// `Ok` when the bytes hashed match `expected`, else the mismatch, worded with both values.
+    fn check(self, expected: &Expected) -> Result<(), (String, String)> {
+        use base64::Engine;
+        let (want, got) = match (self, expected) {
+            (Self::Sha256(h), Expected::Sha256Hex(want)) => (want.to_ascii_lowercase(), format!("{:x}", h.finalize())),
+            (Self::Sha512(h), Expected::Sha512Base64(want)) => (
+                format!("sha512-{want}"),
+                format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(h.finalize())),
+            ),
+            _ => unreachable!("the hasher is built from the expected value"),
+        };
+        if want == got { Ok(()) } else { Err((want, got)) }
+    }
+}
+
+/// Downloads `url` to `dest` through a `.part` file, refusing it unless its bytes hash to `expected`: a SHA-256 in hex,
+/// or an npm `dist.integrity` (`sha512-…`). `on_progress(received, total)` follows the body (total 0 when unknown).
 pub(crate) async fn download_verified<F>(
     url: &str,
     dest: &Path,
@@ -310,6 +360,7 @@ pub(crate) async fn download_verified<F>(
 where
     F: FnMut(u64, u64),
 {
+    let expected = Expected::parse(expected_sha256)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -400,7 +451,10 @@ where
         }
 
         let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-        let mut hasher = Sha256::new();
+        let mut hasher = match expected {
+            Expected::Sha256Hex(_) => Hasher::Sha256(Sha256::new()),
+            Expected::Sha512Base64(_) => Hasher::Sha512(sha2::Sha512::new()),
+        };
         let mut received = 0u64;
 
         if !initial_body.is_empty() {
@@ -444,11 +498,8 @@ where
             return Err(format!("download failed ({url}): {detail}"));
         }
 
-        let actual = format!("{:x}", hasher.finalize());
-        if !actual.eq_ignore_ascii_case(expected_sha256) {
-            return Err(format!(
-                "checksum mismatch for {url}: expected {expected_sha256}, got {actual}"
-            ));
+        if let Err((want, got)) = hasher.check(&expected) {
+            return Err(format!("checksum mismatch for {url}: expected {want}, got {got}"));
         }
 
         let _ = std::fs::remove_file(dest);
@@ -672,6 +723,27 @@ async fn run_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_npm_integrity_is_checked_as_sha512_and_a_hex_digest_as_sha256() {
+        use base64::Engine;
+        let body = b"tarball bytes";
+        let sri = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(body)));
+        let check = |expected: &str| {
+            let e = Expected::parse(expected).unwrap();
+            let mut h = match e {
+                Expected::Sha256Hex(_) => Hasher::Sha256(Sha256::new()),
+                Expected::Sha512Base64(_) => Hasher::Sha512(sha2::Sha512::new()),
+            };
+            h.update(body);
+            h.check(&e).is_ok()
+        };
+        assert!(check(&sri));
+        assert!(check(&format!("sha1-ignored {sri}")), "the sha512 one of several");
+        assert!(check(&format!("{:X}", Sha256::digest(body))), "hex in either case");
+        assert!(!check(&format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode([0u8; 64]))));
+        assert!(Expected::parse("sha1-abc").is_err(), "an integrity with no sha512 is refused, not read as hex");
+    }
 
     /// Uninstalls, waiting while another test's transcription holds the process-wide Whisper lock: tests run in
     /// parallel and share that lock, and refusing while it is held is the behaviour under test elsewhere.

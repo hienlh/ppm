@@ -52,7 +52,7 @@ pub const NPM_PACKAGE_OWNED: bool = true;
 #[cfg(feature = "contract-tests")]
 const TEST_PACKAGE_ENV: &str = "PPM_RS_TEST_NPM_PACKAGE";
 const UPDATES_OFF: &str = "Updates are off until the Rust build of PPM is published on npm";
-const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+pub(crate) const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 const LATEST_VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
 const FETCH_TIMEOUT_SECS: u64 = 10;
 const ARCHIVE_TIMEOUT_SECS: u64 = 120;
@@ -176,9 +176,25 @@ pub fn routes() -> Router<Server> {
         .route("/", get(status))
         .route("/channel", put(set_channel))
         .route("/apply", post(apply))
+        .route("/parts", get(parts_status))
+        .route("/parts/retry", post(parts_retry))
         .fallback(crate::static_files::unmatched_req)
         .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/upgrade", upgrade)
+}
+
+/// `GET /api/upgrade/parts`: what this install still lacks beside its binary and how far the fetch is
+/// (`install_parts`), for Settings → Updates after an upgrade from a 0.27 binary install.
+async fn parts_status() -> Response {
+    ok(serde_json::to_value(crate::install_parts::status()).unwrap_or_default()).into_response()
+}
+
+/// `POST /api/upgrade/parts/retry`: fetches the missing parts again after a failure.
+async fn parts_retry(State(s): State<Server>) -> Response {
+    match crate::install_parts::retry(s.home.clone()) {
+        Ok(()) => ok(json!({})).into_response(),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
 }
 
 /// `Number.parseInt(s, 10)` made finite (`Number.isFinite(v) ? v : 0`): missing or non-numeric parts
@@ -1067,7 +1083,7 @@ pub(crate) fn cleanup_stale_binary_upgrade_artifacts(exec_path: &Path, is_window
 }
 
 /// Unpacks an npm tarball (`.tgz`) with the system `tar` (bsdtar on Windows 10 and later).
-async fn extract_archive(archive_path: &Path, extract_root: &Path) -> Result<(), String> {
+pub(crate) async fn extract_archive(archive_path: &Path, extract_root: &Path) -> Result<(), String> {
     let mut cmd = tokio::process::Command::new("tar");
     cmd.args(["-xzf"])
         .arg(archive_path)

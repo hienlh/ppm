@@ -1,0 +1,300 @@
+//! Completing an install folder that holds only the binary and `web/`.
+//!
+//! PPM 0.27 installed from its compiled binary (`install.sh`, `install.ps1`) upgrades by swapping `ppm[.exe]` and `web/`
+//! for the ones in the release archive, and nothing else. A 0.28 release ships that archive, so such a machine starts
+//! this build from `~/.ppm/bin` with no `app/` (the extension host, the converters, the SDK host), no `ppm-walk`, no
+//! Claude Agent SDK and no Claude Code CLI beside it, and often with no Bun at all. The server fetches what is missing
+//! in the background, each part from npm (or, for Bun, a pinned release) and checked against its published hash
+//! (`npm::fetch`, `bun::install`), into the folder the binary runs from. When it is done the supervisor restarts the
+//! server, so the extension host and the SDK host start on the complete folder.
+//!
+//! A folder a package manager owns (any path through `node_modules`) or a checkout is never written to; only Bun can
+//! still be fetched there, into the data folder, when the one on `PATH` is too old (Windows needs 1.4.4).
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+pub(crate) mod bun;
+mod npm;
+
+pub(crate) use bun::bun_program;
+
+/// The pieces a complete install folder has beside the binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Part {
+    /// `app/` and `ppm-walk[.exe]`, from this build's own platform package.
+    App,
+    /// `node_modules/@anthropic-ai/claude-agent-sdk` at the version the SDK host loads.
+    Sdk,
+    /// The Claude Code CLI that SDK ships for this platform.
+    ClaudeCli,
+    /// A Bun the SDK host accepts.
+    Bun,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Status {
+    /// What was missing when the server started.
+    pub missing: Vec<Part>,
+    pub running: bool,
+    /// The part being fetched.
+    pub part: Option<Part>,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub error: Option<String>,
+    /// Every missing part is in place.
+    pub done: bool,
+}
+
+static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| Mutex::new(Status::default()));
+
+fn update(f: impl FnOnce(&mut Status)) {
+    f(&mut STATUS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// What `GET /api/install/parts` answers, and what a chat refused for a missing part says.
+pub(crate) fn status() -> Status {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The sentence a chat shows while a part it needs is still being fetched, `None` when nothing is pending.
+pub(crate) fn pending_note() -> Option<String> {
+    let s = status();
+    if s.done || s.missing.is_empty() {
+        return None;
+    }
+    if let Some(e) = s.error {
+        return Some(format!("PPM could not finish installing its parts ({e}); Settings → Updates can try again"));
+    }
+    let pct = (s.total_bytes > 0).then(|| format!(" ({}%)", s.received_bytes * 100 / s.total_bytes)).unwrap_or_default();
+    Some(format!("PPM is finishing its install after the upgrade{pct}; chats start once it is done"))
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+/// True when the binary runs from a folder of its own that PPM may complete: a release build, not under any
+/// `node_modules` (a package manager's, which it updates as a whole), not cargo's output folder, not a checkout.
+pub(crate) fn completable(exe_dir: &Path, release_build: bool) -> bool {
+    release_build
+        && !exe_dir.components().any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "target")))
+        && !exe_dir.join("scripts/sdk-host/main.ts").exists()
+        && !exe_dir.join("Cargo.toml").exists()
+}
+
+fn sdk_dir(exe_dir: &Path) -> PathBuf {
+    exe_dir.join("node_modules").join("@anthropic-ai").join("claude-agent-sdk")
+}
+
+fn cli_package(platform: &str) -> String {
+    format!("@anthropic-ai/claude-agent-sdk-{platform}")
+}
+
+fn cli_dir(exe_dir: &Path, platform: &str) -> PathBuf {
+    exe_dir.join("node_modules").join(cli_package(platform))
+}
+
+fn package_version(dir: &Path) -> Option<String> {
+    let raw = std::fs::read(dir.join("package.json")).ok()?;
+    serde_json::from_slice::<Value>(&raw).ok()?["version"].as_str().map(str::to_owned)
+}
+
+/// The CLI package version the SDK pins for `platform` (its `optionalDependencies`).
+fn pinned_cli_version(sdk_package_json: &Value, platform: &str) -> Option<String> {
+    sdk_package_json["optionalDependencies"][cli_package(platform)].as_str().map(str::to_owned)
+}
+
+/// What a folder still lacks. `path_bun_ok` is whether `bun` on `PATH` is new enough; `cli_overridden` whether
+/// `PPM_RS_CLAUDE_CLI` names a CLI of the user's own.
+pub(crate) fn missing_parts(
+    exe_dir: &Path,
+    home: &Path,
+    platform: &str,
+    completable: bool,
+    path_bun_ok: bool,
+    cli_overridden: bool,
+) -> Vec<Part> {
+    let mut out = Vec::new();
+    if !path_bun_ok && !bun::managed_path(home).is_file() {
+        out.push(Part::Bun);
+    }
+    if !completable {
+        return out;
+    }
+    let walk = exe_dir.join(if cfg!(windows) { "ppm-walk.exe" } else { "ppm-walk" });
+    if !exe_dir.join("app/scripts/extension-host/main.js").is_file() || !walk.is_file() {
+        out.push(Part::App);
+    }
+    let sdk = sdk_dir(exe_dir);
+    if package_version(&sdk).as_deref() != Some(ppm_sdk_host::SDK_VERSION) {
+        out.push(Part::Sdk);
+    }
+    if !cli_overridden {
+        let want = std::fs::read(sdk.join("package.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|pkg| pinned_cli_version(&pkg, platform));
+        // Without the SDK in place the pin is unknown: the CLI is fetched after it.
+        if want.is_none() || package_version(&cli_dir(exe_dir, platform)) != want {
+            out.push(Part::ClaudeCli);
+        }
+    }
+    out
+}
+
+/// Renames `from` to `to`, replacing `to`, retrying while an antivirus scan of a freshly written executable holds it.
+pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
+    let deadline = Instant::now() + bun::RENAME_RETRY;
+    loop {
+        if to.is_dir() {
+            let _ = std::fs::remove_dir_all(to);
+        } else if to.exists() {
+            let _ = std::fs::remove_file(to);
+        }
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if Instant::now() >= deadline => {
+                return Err(format!("cannot move {} to {}: {e}", from.display(), to.display()));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
+/// Moves `name` (a file or folder) from an unpacked package root into `exe_dir`, when the package has it.
+fn take(root: &Path, exe_dir: &Path, name: &str) -> Result<(), String> {
+    let from = root.join(name);
+    if !from.exists() {
+        return Ok(());
+    }
+    rename_with_retry(&from, &exe_dir.join(name))
+}
+
+const REGISTRY: &str = crate::ops::upgrade::NPM_REGISTRY;
+
+async fn fetch_part(part: Part, exe_dir: &Path, home: &Path, platform: &str, stage: &Path) -> Result<(), String> {
+    let progress = |received: u64, total: u64| update(|s| (s.received_bytes, s.total_bytes) = (received, total));
+    update(|s| (s.part, s.received_bytes, s.total_bytes) = (Some(part), 0, 0));
+    match part {
+        Part::Bun => bun::install(home, platform, stage, progress).await.map(|_| ()),
+        Part::App => {
+            let name = format!("{}-{platform}", crate::ops::upgrade::NPM_PACKAGE);
+            let root = npm::fetch(REGISTRY, &name, crate::ops::upgrade::VERSION, stage, progress).await?;
+            take(&root, exe_dir, "app")?;
+            take(&root, exe_dir, if cfg!(windows) { "ppm-walk.exe" } else { "ppm-walk" })
+        }
+        Part::Sdk => {
+            let root = npm::fetch(REGISTRY, "@anthropic-ai/claude-agent-sdk", ppm_sdk_host::SDK_VERSION, stage, progress).await?;
+            let to = sdk_dir(exe_dir);
+            std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
+            rename_with_retry(&root, &to)
+        }
+        Part::ClaudeCli => {
+            let raw = std::fs::read(sdk_dir(exe_dir).join("package.json")).map_err(|e| format!("the SDK is not in place: {e}"))?;
+            let pkg: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let version = pinned_cli_version(&pkg, platform).ok_or_else(|| format!("the SDK pins no Claude CLI for {platform}"))?;
+            let root = npm::fetch(REGISTRY, &cli_package(platform), &version, stage, progress).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(root.join("claude"), std::fs::Permissions::from_mode(0o755));
+            }
+            rename_with_retry(&root, &cli_dir(exe_dir, platform))
+        }
+    }
+}
+
+/// Fetches every part in `missing`, in an order where each needs only what came before (the CLI's version is read
+/// from the SDK), each through a staging folder of its own beside the binary (same volume, so the final move is a
+/// rename) that is removed afterwards. Stops at the first failure.
+async fn complete(missing: &[Part], exe_dir: &Path, home: &Path, platform: &str) -> Result<(), String> {
+    for &part in [Part::Bun, Part::App, Part::Sdk, Part::ClaudeCli].iter().filter(|p| missing.contains(p)) {
+        let base = if part == Part::Bun { home.join("runtime") } else { exe_dir.to_path_buf() };
+        std::fs::create_dir_all(&base).map_err(|e| format!("cannot write {}: {e}", base.display()))?;
+        let stage = base.join(format!(".parts-stage-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+        let result = fetch_part(part, exe_dir, home, platform, &stage).await;
+        let _ = std::fs::remove_dir_all(&stage);
+        result.map_err(|e| format!("{part:?}: {e}"))?;
+        log_info!("install-parts", "{part:?} is in place");
+    }
+    Ok(())
+}
+
+/// Removes staging folders a server stopped mid-fetch left behind.
+fn sweep_stale_stages(dirs: &[PathBuf]) {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with(".parts-stage-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+/// Starts fetching what this install lacks, in the background, at server start. Does nothing when nothing is missing.
+/// Once every part is in place it asks the supervisor to restart the server, so the hosts start on the full folder.
+pub(crate) fn start_if_needed(home: PathBuf) {
+    let Some(exe_dir) = exe_dir() else { return };
+    let Ok(platform) = crate::ops::upgrade::npm_platform() else { return };
+    let completable = completable(&exe_dir, !cfg!(debug_assertions));
+    let cli_overridden = std::env::var_os("PPM_RS_CLAUDE_CLI").is_some_and(|v| !v.is_empty());
+    let path_bun_ok = if cfg!(debug_assertions) { true } else { bun::path_bun_ok() };
+    let check = move |exe_dir: &Path, home: &Path| missing_parts(exe_dir, home, platform, completable, path_bun_ok, cli_overridden);
+    let missing = check(&exe_dir, &home);
+    sweep_stale_stages(&[exe_dir.clone(), home.join("runtime")]);
+    if missing.is_empty() {
+        update(|s| s.done = true);
+        return;
+    }
+    log_info!("install-parts", "missing beside {}: {missing:?}; fetching them", exe_dir.display());
+    update(|s| *s = Status { missing: missing.clone(), running: true, ..Status::default() });
+    tokio::spawn(async move {
+        let mut result = complete(&missing, &exe_dir, &home, platform).await;
+        // A part fetched but still not seen would make every start fetch it again and restart: never restart then.
+        if result.is_ok() {
+            let left = check(&exe_dir, &home);
+            if !left.is_empty() {
+                result = Err(format!("still missing after the fetch: {left:?}"));
+            }
+        }
+        let ok = result.is_ok();
+        update(|s| {
+            s.running = false;
+            s.part = None;
+            s.done = ok;
+            s.error = result.as_ref().err().cloned();
+        });
+        match result {
+            Ok(()) => {
+                let asked = crate::network::supervisor_state::request_server_restart(&home);
+                log_info!("install-parts", "every part is in place; server restart: {asked}");
+            }
+            Err(e) => log_warn!("install-parts", "could not finish the install: {e}"),
+        }
+    });
+}
+
+/// `POST /api/install/parts/retry`: tries again after a failure (a network that was down, a disk that was full).
+pub(crate) fn retry(home: PathBuf) -> Result<(), String> {
+    let s = status();
+    if s.running {
+        return Err("already fetching".into());
+    }
+    if s.done {
+        return Err("nothing is missing".into());
+    }
+    start_if_needed(home);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

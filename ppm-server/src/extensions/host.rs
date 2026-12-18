@@ -23,7 +23,7 @@ pub struct Host {
 
 impl Host {
     pub fn spawn(root: &Path, server: super::notify::Context) -> io::Result<Self> {
-        let mut child = Command::new("bun")
+        let mut child = Command::new(crate::install_parts::bun_program())
             .arg(root.join(crate::app_files::script("scripts/extension-host/main.ts")))
             .current_dir(root)
             .env(crate::storage::child_home_env().0, server.home.as_path())

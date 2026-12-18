@@ -467,7 +467,7 @@ impl LocalEmbedder {
         if !host_path.is_file() {
             return Err("Local embedding model is not installed".to_owned());
         }
-        let mut child = Command::new("bun")
+        let mut child = Command::new(crate::install_parts::bun_program())
             .arg(EMBED_HOST_FILE)
             .current_dir(&self.install_dir)
             .stdin(Stdio::piped())

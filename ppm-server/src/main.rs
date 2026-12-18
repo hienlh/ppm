@@ -69,6 +69,7 @@ mod suggestions;
 mod remote_desktop;
 mod static_files;
 mod app_files;
+mod install_parts;
 mod supervisor;
 pub(crate) mod hidden_spawn;
 pub(crate) mod memory_guard;
@@ -384,6 +385,7 @@ async fn run() -> storage::Result<()> {
     plog::apply_config_level(notifications::read(&db, "log_level").as_ref().and_then(|v| v.as_str()));
     chat::sdk_host::init(chat::sdk_host::switch_in(&db), home.clone());
     chat::sdk_host::start_if_on();
+    install_parts::start_if_needed(home.clone());
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let port = listener.local_addr()?.port();
     let public_port = std::env::var("PPM_PUBLIC_PORT")

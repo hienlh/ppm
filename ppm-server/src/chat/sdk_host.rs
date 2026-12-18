@@ -103,7 +103,9 @@ fn running() -> Result<&'static Running, String> {
 }
 
 fn start(setup: &Setup) -> Result<Running, String> {
-    let script = crate::app_files::sdk_host_script()?;
+    // Right after an upgrade from a 0.27 binary install the host's files (and Bun) may still be downloading: say so,
+    // rather than "reinstall ppm".
+    let script = crate::app_files::sdk_host_script().map_err(|e| crate::install_parts::pending_note().unwrap_or(e))?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("sdk-host")
@@ -111,6 +113,7 @@ fn start(setup: &Setup) -> Result<Running, String> {
         .build()
         .map_err(|e| format!("the SDK host's runtime did not start: {e}"))?;
     let mut config = Config::new(script, setup.home.clone());
+    config.bun = crate::install_parts::bun_program().into();
     config.log = std::sync::Arc::new(|line: &str| sdk_host_stderr_line(line));
     // A server stopped or upgraded within the 3 s grace after a query closes (on Windows the supervisor always
     // hard-kills) would leave its CLI's MCP servers running for good: recorded first, they are reaped with the server's
