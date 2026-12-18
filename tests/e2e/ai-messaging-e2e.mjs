@@ -147,6 +147,17 @@ assert.equal(viaMiu.handedTo?.via, "assistant", JSON.stringify(viaMiu));
 await waitFor("Miu woken for the blocker", () => jsonl("inputs.jsonl").some((i) => i.sid === miu && i.text.includes("shared runner")));
 await say("alpha", alpha, CALL("ppm-sessions", "report_to_assistant", { kind: "failed", title: "Bad target", needs: { from: "alpha", ask: "x" } }));
 assert.match(lastCall("report_to_assistant").result.content[0].text, /own project/);
+// A manager with more permissions than the asker gets nothing from a hand-off, not even through the Assistant.
+const modes = Object.fromEntries([alpha, beta].map((id) => [id, one(`SELECT mode FROM chat_permission_modes WHERE id='${id}'`)]));
+sql(`INSERT OR REPLACE INTO chat_permission_modes(id,mode) VALUES('${alpha}','default'),('${beta}','bypassPermissions')`);
+await say("alpha", alpha, CALL("ppm-sessions", "report_to_assistant", { kind: "failed", title: "Blocked: needs Beta with more rights", needs: { from: "beta", ask: "Run the privileged migration for us." } }));
+const outranked = resultJson(lastCall("report_to_assistant"));
+assert.equal(outranked.handedTo?.state, "not_handed", JSON.stringify(outranked));
+assert.match(outranked.handedTo?.reason ?? "", /more permissions/);
+assert.equal(Number(one(`SELECT count(*) FROM ai_messages WHERE text LIKE '%privileged migration%'`)), 0, "nothing was handed to anyone");
+for (const [id, mode] of Object.entries(modes)) {
+  sql(mode ? `INSERT OR REPLACE INTO chat_permission_modes(id,mode) VALUES('${id}','${mode}')` : `DELETE FROM chat_permission_modes WHERE id='${id}'`);
+}
 ok("needs hands a blocker to a project's manager and to the Assistant");
 
 // 6. Level off: the tools refuse.
