@@ -113,7 +113,7 @@ assert.equal(status, 200, JSON.stringify(body));
 assert.equal(body.data.usageCaps, undefined, "both daily caps are off again");
 console.log("[api] daily caps saved, validated and removed");
 
-// An Antigravity account takes caps per model group; the machine's own sign-in (`default`) takes none.
+// An Antigravity account takes caps per model group; it is saved with the account.
 sql(`INSERT INTO antigravity_accounts(id,label,home,status) VALUES('ag1','Gem (borrowed)','/nonexistent/ag1','active')`);
 [status, body] = await call("PATCH", "/api/antigravity-accounts/ag1", { usageCaps: { groups: { claudeGpt: { weekly: 50, daily5h: 200 } } } });
 assert.equal(status, 200, JSON.stringify(body));
@@ -122,8 +122,12 @@ assert.deepEqual(body.data.usageCaps, { groups: { claudeGpt: { weekly: 50, daily
 assert.equal(status, 400, "an unknown model group is refused");
 [status] = await call("PATCH", "/api/antigravity-accounts/ag1", { usageCaps: { groups: { gemini: { fable: 50 } } } });
 assert.equal(status, 400, "agy has no Fable window");
-[status] = await call("PATCH", "/api/antigravity-accounts/default", { usageCaps: { groups: { gemini: { weekly: 50 } } } });
-assert.equal(status, 400, "the machine's own sign-in takes no caps");
+// The machine's own sign-in (`default`) takes caps like any other account. A scratch home has none until something
+// detects it, so seed it; its caps are written the way the page writes them.
+sql(`INSERT INTO antigravity_accounts(id,label,home,status) VALUES('default','Google','','active')`);
+[status, body] = await call("PATCH", "/api/antigravity-accounts/default", { usageCaps: { groups: { gemini: { weekly: 80, dailyWeek: 25 } } } });
+assert.equal(status, 200, JSON.stringify(body));
+assert.deepEqual(body.data.usageCaps, { groups: { gemini: { weekly: 80, dailyWeek: 25 } } });
 console.log("[api] Antigravity group caps saved and validated");
 
 const browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
@@ -207,6 +211,11 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 900 }], ["p
   await dialog.waitFor({ state: "detached", timeout: 10_000 });
   const saved = (await call("GET", "/api/antigravity-accounts"))[1].data.accounts.find((a) => a.id === "ag1");
   assert.deepEqual(saved.usageCaps, { groups: { claudeGpt: { weekly: 50, daily5h: 200 }, gemini: { weekly: 80 } } });
+  // The machine's own sign-in shows the same caps controls, and what the API stored for it.
+  const own = page.locator('[data-testid="account-card"][data-account-id="default"]');
+  await own.waitFor({ timeout: 20_000 });
+  assert.match(await own.locator('[data-testid="agy-caps-gemini"]').innerText(), /Usage caps Weekly 80% · Weekly per day 25%/);
+  assert.match(await own.locator('[data-testid="agy-caps-claudeGpt"]').innerText(), /No usage caps/);
   await ctx.close();
   console.log("[ok] antigravity group caps");
 }

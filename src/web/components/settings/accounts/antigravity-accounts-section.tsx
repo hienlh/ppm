@@ -441,24 +441,22 @@ export function AntigravityAccountsSection() {
                   <div className="space-y-2 pt-1">
                     <AntigravityBucketRows usage={u} showUnread />
                   </div>
-                  {!isDefault && (
-                    <div className="space-y-2 pt-1" data-testid="agy-usage-caps">
-                      {AGY_GROUPS.map((g) => (
-                        <div key={g} className="space-y-1" data-testid={"agy-caps-" + g}>
-                          <div className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
-                            {AGY_GROUP_LABEL[g]}
-                            <CapReachedChip state={a.capState?.groups?.[g]} />
-                          </div>
-                          <AccountUsageCapsRow
-                            caps={a.usageCaps?.groups?.[g]}
-                            state={a.capState?.groups?.[g]}
-                            windows={AGY_CAP_WINDOWS}
-                            onEdit={() => setCapsFor({ account: a, group: g })}
-                          />
+                  <div className="space-y-2 pt-1" data-testid="agy-usage-caps">
+                    {AGY_GROUPS.map((g) => (
+                      <div key={g} className="space-y-1" data-testid={"agy-caps-" + g}>
+                        <div className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
+                          {AGY_GROUP_LABEL[g]}
+                          <CapReachedChip state={a.capState?.groups?.[g]} />
                         </div>
-                      ))}
-                    </div>
-                  )}
+                        <AccountUsageCapsRow
+                          caps={a.usageCaps?.groups?.[g]}
+                          state={a.capState?.groups?.[g]}
+                          windows={AGY_CAP_WINDOWS}
+                          onEdit={() => setCapsFor({ account: a, group: g })}
+                        />
+                      </div>
+                    ))}
+                  </div>
                   {u.lastFetchedAt && isAntigravityUsageStale(u.lastFetchedAt) && (
                     <p className="text-[10px] text-warning">
                       Last read {formatLastUpdated(Date.parse(u.lastFetchedAt))}. Neither agy nor the Antigravity app has answered since.
