@@ -1127,9 +1127,21 @@ pub fn autostart_runs_ts_entry(user_home: &Path, platform: AutoStartPlatform) ->
     let path = match platform {
         AutoStartPlatform::Linux => get_service_path(user_home),
         AutoStartPlatform::Darwin => get_plist_path(user_home),
-        AutoStartPlatform::Win32 => return false,
+        AutoStartPlatform::Win32 => get_vbs_path(user_home),
     };
-    fs::read_to_string(path).is_ok_and(|content| runs_ts_entry(&content))
+    fs::read(path).is_ok_and(|raw| runs_ts_entry(&decode_text_file(&raw)))
+}
+
+/// A text file as Windows tools write it: UTF-16LE after a `FF FE` mark (the `run-ppm.vbs` both builds write since TS
+/// ppm/236), else UTF-8.
+fn decode_text_file(raw: &[u8]) -> String {
+    match raw {
+        [0xFF, 0xFE, rest @ ..] => {
+            let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(raw).into_owned(),
+    }
 }
 
 /// Return the config of a Windows task registered with an older `taskVersion`, or `None`.

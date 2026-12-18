@@ -8,18 +8,21 @@
 //! `<home>/ts-handover.json`, so it never runs again for that home. Where the data lives, and reading 0.27's
 //! database, is not this module's (ppm/100).
 //!
-//! The handoff. A 0.27 supervisor that runs without systemd or launchd upgrades by starting its entry again (now the
-//! launcher of this binary, `scripts/npm-packages.ts`) and waiting 30 s for its `status.json` to name another
-//! supervisor; when none does, it kills the launcher and carries on, on code npm has already replaced. So when this
-//! process is that launcher's child and the 0.27 supervisor waiting is the launcher's parent, it writes its own PID as
-//! `supervisorPid` there — the one signal 0.27 waits for — and changes no other key. Nothing else here writes into
-//! 0.27's folder.
+//! The handoff. A 0.27 supervisor that runs without systemd or launchd (always the case on Windows) upgrades by
+//! starting its entry again and waiting 30 s for its `status.json` to name another supervisor; when none does, it kills
+//! what it started and carries on, on code already replaced on disk. Its entry is the launcher of this binary
+//! (`scripts/npm-packages.ts`) for an npm or bun install, and the compiled binary itself, now this one, for an install
+//! made by `install.sh`/`install.ps1`. So when this process, or the launcher that started it, is that supervisor's
+//! child, it writes its own PID as `supervisorPid` there — the one signal 0.27 waits for — and changes no other key.
+//! Nothing else here writes into 0.27's folder.
+//!
+//! Windows adds an order: a file another process holds open cannot be renamed, and 0.27's supervisor and edge keep
+//! `ppm.db` open, so both are gone before the supervisor goes on to the import.
 //!
 //! A live 0.27 server or supervisor (not one handing over) stops the start: two PPMs would fight over the port and the
 //! data. Nothing happens unless this build's data home is 0.27's own folder (`is_ts_home`: `PPM_HOME`, else
 //! `~/.ppm`), as it is for the released build (ppm/100): a build on `~/.ppm-rs` or any other `PPM_RS_HOME` (the live
 //! side-by-side instance, a test, the paired suites beside the reference's `PPM_HOME`) never stops anything.
-#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use super::{sd_notify, self_replace};
 use serde_json::{Map, Value};
@@ -68,34 +71,25 @@ pub struct Handover {
     pub own_pid: u32,
     /// This binary, never stopped as a leftover.
     pub own_exe: Option<PathBuf>,
+    /// No database of this build exists in the home yet (`no_rs_database`).
+    pub fresh: bool,
 }
 
 /// Runs the takeover for the supervisor of `rs_home` when it has not run there yet. Returns the log lines of what it
 /// did; `Err` when 0.27 is still running, and the supervisor must not start.
 pub fn take_over(rs_home: &Path) -> Result<Vec<String>, String> {
-    #[cfg(unix)]
-    {
-        if !is_ts_home(rs_home) {
-            return Ok(Vec::new());
-        }
-        if let Some(line) = refused_under_test(rs_home) {
-            return Ok(vec![line]);
-        }
-        take_over_once(&here(rs_home))
+    if !is_ts_home(rs_home) {
+        return Ok(Vec::new());
     }
-    #[cfg(not(unix))]
-    {
-        // 0.28 does not install on Windows (the npm package's `os`); its takeover would need the leftover checks
-        // written for Windows' process table.
-        let _ = rs_home;
-        Ok(Vec::new())
+    if let Some(line) = refused_under_test(rs_home) {
+        return Ok(vec![line]);
     }
+    take_over_once(&here(rs_home))
 }
 
 /// A test run (ppm/100's guard: `cargo test`, a contract suite, a binary still in cargo's target folder) never stops
 /// 0.27's edge and tunnels or rewrites its unit in the user's real `~/.ppm`: the takeover is skipped with this log
 /// line, and the start goes on as if 0.27 had never been there.
-#[cfg(unix)]
 fn refused_under_test(home: &Path) -> Option<String> {
     crate::import::adopt::refuse_real_folder_under_test(home).err().map(|e| format!("Not taking over PPM 0.27: {e}"))
 }
@@ -132,61 +126,25 @@ fn is_ts_home_in(
 
 /// Why nothing may use 0.27's data in `ts_home` yet: its server or supervisor is still running (read from its
 /// `status.json`, which is not written). `None` when neither is. ppm/100's import (`storage::ts_adopt`) and every `ppm`
-/// command (`CliContext`) ask it before taking 0.27's data.
-#[cfg(unix)]
-pub(crate) fn ts_still_running(ts_home: &Path) -> Option<String> {
-    still_running(&read_status(&ts_home.join("status.json")), &here(ts_home))
-}
-
-/// Windows: 0.27 runs under `bun.exe`, and this build is `ppm.exe`, so a live PID that `status.json` names as the server
-/// or supervisor and whose image is `bun` is 0.27's. Without this check a `ppm` command (or the first start) imported
-/// 0.27's `ppm.db` while 0.27 still held it open: Windows then refuses the rename to the backup name, after the commit
-/// point, and 0.27 keeps writing rows that only its backup holds. The takeover itself stays manual on Windows
-/// (`docs/windows-switch.md`).
-#[cfg(windows)]
+/// command (`CliContext`) ask it before taking 0.27's data: on Windows the import would otherwise rename a `ppm.db`
+/// 0.27 still holds open, which Windows refuses after the commit point.
+///
+/// A process table that cannot be read on Windows counts every live PID the status names as 0.27's: refusing is safe,
+/// importing under a live 0.27 is not.
 pub(crate) fn ts_still_running(ts_home: &Path) -> Option<String> {
     let status = read_status(&ts_home.join("status.json"));
-    let own = std::process::id();
-    let pids: Vec<(u32, &str)> = [("pid", "server"), ("supervisorPid", "supervisor")]
-        .into_iter()
-        .filter_map(|(key, what)| pid_at(&status, key).map(|pid| (pid, what)))
-        .filter(|&(pid, _)| pid != own && super::is_pid_running(pid))
-        .collect();
-    if pids.is_empty() {
+    let h = here(ts_home);
+    if !proc_info::readable() {
+        for (key, what) in [("pid", "server"), ("supervisorPid", "supervisor")] {
+            if let Some(pid) = pid_at(&status, key).filter(|&p| p != h.own_pid && super::is_pid_running(p)) {
+                return Some(format!("PPM 0.27's {what} may still be running (PID {pid}): the process table cannot be read"));
+            }
+        }
         return None;
     }
-    let list = crate::win_proc_tree::reaper::read_windows_process_list();
-    windows_ts_running(&pids, |pid| list.as_ref().map(|l| l.iter().find(|e| e.pid == pid).map(|e| e.name.clone())))
+    still_running(&status, &h)
 }
 
-/// `ts_still_running` on Windows from a lookup of each PID's image name (`None` = the process table could not be
-/// read, `Some(None)` = no such process). An unreadable table counts as running: refusing costs a retry, importing
-/// under a live 0.27 costs the rename.
-#[cfg(any(windows, test))]
-fn windows_ts_running(pids: &[(u32, &str)], image_of: impl Fn(u32) -> Option<Option<String>>) -> Option<String> {
-    for &(pid, what) in pids {
-        let running = match image_of(pid) {
-            None => true,
-            Some(None) => false,
-            Some(Some(image)) => {
-                let image = image.to_ascii_lowercase();
-                let base = image.rsplit(['/', '\\']).next().unwrap_or(&image);
-                base.trim_end_matches(".exe") == "bun"
-            }
-        };
-        if running {
-            return Some(format!("PPM 0.27's {what} is still running (PID {pid})"));
-        }
-    }
-    None
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn ts_still_running(_ts_home: &Path) -> Option<String> {
-    None
-}
-
-#[cfg(unix)]
 fn here(home: &Path) -> Handover {
     Handover {
         ts_home: home.to_path_buf(),
@@ -195,10 +153,21 @@ fn here(home: &Path) -> Handover {
         managed: self_replace::service_manager_kind().is_some(),
         own_pid: std::process::id(),
         own_exe: std::env::current_exe().ok(),
+        fresh: no_rs_database(home),
     }
 }
 
-#[cfg(unix)]
+/// True while no database of this build exists in `home` (`ppm-rs.db`, `ppm-rs.<profile>.db`): nothing of this build has
+/// run there, so an old PPM process the status names can only be 0.27's.
+fn no_rs_database(home: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(home) else { return true };
+    !entries.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("ppm-rs") && name.ends_with(".db")
+    })
+}
+
 fn take_over_once(h: &Handover) -> Result<Vec<String>, String> {
     let marker = h.rs_home.join(DONE_MARKER);
     if marker.exists() {
@@ -218,7 +187,9 @@ fn take_over_once(h: &Handover) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-#[cfg(unix)]
+/// The takeover itself. The order matters on Windows, where a file another process holds open cannot be renamed: the
+/// 0.27 supervisor (which keeps `ppm.db` open) is told and has exited, and its edge and share host (which open it too)
+/// are stopped, all before the supervisor goes on to the import.
 fn run(h: &Handover) -> Result<Vec<String>, String> {
     let status_path = h.ts_home.join("status.json");
     let status = read_status(&status_path);
@@ -240,29 +211,30 @@ fn run(h: &Handover) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// The 0.27 supervisor waiting for this process to take over, when there is one (see the module comment).
-#[cfg(unix)]
+/// The 0.27 supervisor waiting for this process to take over, when there is one (see the module comment). It started
+/// this process either through the npm package's launcher (`h.shim`, an npm or bun install) or directly: a 0.27 install
+/// made from its compiled binary runs its own path again, which the release archive has just replaced with this
+/// binary.
 fn handoff_target(status: &Map<String, Value>, h: &Handover) -> Option<u32> {
     if h.managed || status.get("state").and_then(Value::as_str) != Some("upgrading") {
         return None;
     }
-    let shim = h.shim?;
+    let started_by = h.shim.unwrap_or(h.own_pid);
     let ts_supervisor = pid_at(status, "supervisorPid")?;
     let ok = ts_supervisor != h.own_pid
-        && proc_info::parent(shim) == Some(ts_supervisor)
+        && proc_info::parent(started_by) == Some(ts_supervisor)
         && proc_info::args(ts_supervisor).is_some_and(|a| a.iter().any(|t| t == "__supervise__"));
     ok.then_some(ts_supervisor)
 }
 
 /// Why this supervisor cannot start yet: 0.27's server or supervisor is still alive.
-#[cfg(unix)]
 fn still_running(status: &Map<String, Value>, h: &Handover) -> Option<String> {
     for (key, mode, what) in [("pid", "__serve__", "server"), ("supervisorPid", "__supervise__", "supervisor")] {
         let Some(pid) = pid_at(status, key) else { continue };
         if pid == h.own_pid || Some(pid) == h.shim || !super::is_pid_running(pid) {
             continue;
         }
-        if is_ts_mode(pid, mode, h.own_exe.as_deref()) {
+        if is_ts_mode(pid, mode, h) {
             return Some(format!("PPM 0.27's {what} is still running (PID {pid})"));
         }
     }
@@ -271,7 +243,6 @@ fn still_running(status: &Map<String, Value>, h: &Handover) -> Option<String> {
 
 /// Stops each process 0.27's status names as its edge, share host or their tunnel, once it is shown to be one.
 /// Returns a log line per process it found.
-#[cfg(unix)]
 fn stop_leftovers(status: &Map<String, Value>, h: &Handover) -> Vec<String> {
     let mut lines = Vec::new();
     for (key, identity) in LEFTOVERS {
@@ -280,7 +251,7 @@ fn stop_leftovers(status: &Map<String, Value>, h: &Handover) -> Vec<String> {
             continue;
         }
         let matches = match identity {
-            Identity::Arg(mode) => is_ts_mode(pid, mode, h.own_exe.as_deref()),
+            Identity::Arg(mode) => is_ts_mode(pid, mode, h),
             Identity::Cloudflared => proc_info::is_cloudflared(pid),
         };
         if !matches {
@@ -306,21 +277,35 @@ fn leftover_name(key: &str) -> &'static str {
     }
 }
 
-/// True when `pid` runs 0.27's `mode` (`__edge__`, `__serve__`…): the word is one of its arguments and its
-/// executable is not this binary.
-#[cfg(unix)]
-fn is_ts_mode(pid: u32, mode: &str, own_exe: Option<&Path>) -> bool {
-    let Some(args) = proc_info::args(pid) else { return false };
-    if !args.iter().any(|a| a == mode) {
-        return false;
-    }
-    match (proc_info::exe(pid), own_exe) {
-        (Some(exe), Some(own)) => exe != own,
-        _ => true,
-    }
+/// True when `pid` runs 0.27's `mode` (`__edge__`, `__serve__`…): see [`ts_mode_from`].
+fn is_ts_mode(pid: u32, mode: &str, h: &Handover) -> bool {
+    let seen = proc_info::args(pid).map(|args| Seen {
+        args,
+        other_binary: proc_info::runs_other_binary(pid, h.own_exe.as_deref()),
+        started_before_self: h.fresh && proc_info::started_before(pid, h.own_pid),
+    });
+    ts_mode_from(seen.as_ref(), mode)
 }
 
-#[cfg(unix)]
+/// What the takeover learns about one PID that 0.27's status names.
+#[derive(Clone, Debug, Default)]
+struct Seen {
+    args: Vec<String>,
+    /// Its executable is not this binary (`bun` running 0.27's code, a Linux binary marked `(deleted)`).
+    other_binary: bool,
+    /// It was started before this process, in a folder where this build has never run (`Handover::fresh`). A 0.27
+    /// install made from its compiled binary runs from the path the release archive has just put this binary at, so on
+    /// macOS and Windows its executable reads the same as this one's; only its age tells it apart. Once this build has a
+    /// database there, an older PPM process is as likely this build's own running server, and age says nothing.
+    started_before_self: bool,
+}
+
+/// A PID runs 0.27's `mode` when the word is one of its arguments and it is not this build: another binary, or one
+/// older than this process.
+fn ts_mode_from(seen: Option<&Seen>, mode: &str) -> bool {
+    seen.is_some_and(|s| s.args.iter().any(|a| a == mode) && (s.other_binary || s.started_before_self))
+}
+
 fn stop(pid: u32) -> bool {
     let Some(p) = crate::platform::ProcessId::from_raw(pid as i32) else { return false };
     let _ = crate::platform::terminate_pid(p);
@@ -385,7 +370,12 @@ fn pid_at(status: &Map<String, Value>, key: &str) -> Option<u32> {
 /// What the process table says about one PID.
 #[cfg(unix)]
 mod proc_info {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    /// Unix always has a process table to read (`/proc`, or `ps`).
+    pub fn readable() -> bool {
+        true
+    }
 
     #[cfg(target_os = "linux")]
     pub fn args(pid: u32) -> Option<Vec<String>> {
@@ -398,10 +388,27 @@ mod proc_info {
         std::fs::read_link(format!("/proc/{pid}/exe")).ok()
     }
 
+    /// The fields of `/proc/<pid>/stat` after the command name (which may hold spaces and parentheses).
+    #[cfg(target_os = "linux")]
+    fn stat_fields(pid: u32) -> Option<Vec<String>> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        Some(stat[stat.rfind(')')? + 1..].split_whitespace().map(str::to_owned).collect())
+    }
+
     #[cfg(target_os = "linux")]
     pub fn parent(pid: u32) -> Option<u32> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
+        stat_fields(pid)?.get(1)?.parse().ok()
+    }
+
+    /// Clock ticks since boot when the process started (`starttime`, field 22 of `stat`).
+    #[cfg(target_os = "linux")]
+    fn started(pid: u32) -> Option<u64> {
+        stat_fields(pid)?.get(19)?.parse().ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn started_before(pid: u32, other: u32) -> bool {
+        matches!((started(pid), started(other)), (Some(a), Some(b)) if a < b)
     }
 
     #[cfg(target_os = "linux")]
@@ -433,33 +440,175 @@ mod proc_info {
         ps(pid, "ppid=")?.parse().ok()
     }
 
+    /// Seconds since the process started, from `ps`'s `etime` (`[[dd-]hh:]mm:ss`; macOS `ps` has no `etimes`).
+    #[cfg(not(target_os = "linux"))]
+    fn age_secs(pid: u32) -> Option<u64> {
+        super::parse_etime(&ps(pid, "etime=")?)
+    }
+
+    /// Whole seconds only: a process started within the same second as this one is not counted as older.
+    #[cfg(not(target_os = "linux"))]
+    pub fn started_before(pid: u32, other: u32) -> bool {
+        matches!((age_secs(pid), age_secs(other)), (Some(a), Some(b)) if a > b)
+    }
+
     #[cfg(not(target_os = "linux"))]
     pub fn is_cloudflared(pid: u32) -> bool {
         exe(pid).is_some_and(|p| p.file_name().is_some_and(|n| n == "cloudflared"))
     }
+
+    /// Its executable is not `own_exe` (an unknown one counts as another).
+    pub fn runs_other_binary(pid: u32, own_exe: Option<&Path>) -> bool {
+        match (exe(pid), own_exe) {
+            (Some(exe), Some(own)) => exe != own,
+            _ => true,
+        }
+    }
+}
+
+/// Windows: one read of the process table (`NtQuerySystemInformation`) per question, and a process's command line read
+/// on a handle whose creation time is checked, so a PID reused since the table was read is never described.
+#[cfg(windows)]
+mod proc_info {
+    use crate::win_proc_tree::reaper::{read_windows_process_list, ProcessEntry};
+    use std::path::Path;
+
+    fn entry(pid: u32) -> Option<ProcessEntry> {
+        read_windows_process_list()?.into_iter().find(|e| e.pid == pid)
+    }
+
+    pub fn readable() -> bool {
+        read_windows_process_list().is_some()
+    }
+
+    pub fn args(pid: u32) -> Option<Vec<String>> {
+        let e = entry(pid)?;
+        let line = crate::metrics_full::win_collect::read_process_command_line(pid, e.create_time_100ns)?;
+        Some(super::split_windows_args(&line))
+    }
+
+    pub fn parent(pid: u32) -> Option<u32> {
+        entry(pid).map(|e| e.ppid)
+    }
+
+    pub fn started_before(pid: u32, other: u32) -> bool {
+        let Some(list) = read_windows_process_list() else { return false };
+        let created = |p: u32| list.iter().find(|e| e.pid == p).map(|e| e.create_time_100ns).filter(|&t| t > 0);
+        matches!((created(pid), created(other)), (Some(a), Some(b)) if a < b)
+    }
+
+    pub fn is_cloudflared(pid: u32) -> bool {
+        entry(pid).is_some_and(|e| e.name == "cloudflared")
+    }
+
+    /// The process table names images, not paths (`bun`, `ppm`): 0.27 run through Bun is another binary, and 0.27's
+    /// own compiled `ppm.exe` reads the same as this one (its age tells it apart, `Seen::started_before_self`).
+    pub fn runs_other_binary(pid: u32, own_exe: Option<&Path>) -> bool {
+        let own = own_exe
+            .and_then(Path::file_stem)
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "ppm".into());
+        entry(pid).is_none_or(|e| e.name != own)
+    }
+}
+
+/// `ps`'s `etime` (`[[dd-]hh:]mm:ss`) in seconds.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_etime(etime: &str) -> Option<u64> {
+    let (days, rest) = match etime.trim().split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, etime.trim()),
+    };
+    let parts: Vec<u64> = rest.split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let (h, m, s) = match parts[..] {
+        [m, s] => (0, m, s),
+        [h, m, s] => (h, m, s),
+        _ => return None,
+    };
+    Some(days * 86_400 + h * 3_600 + m * 60 + s)
+}
+
+/// A Windows command line in words, enough to find a mode word (`__edge__`), which never has quotes or spaces: split on
+/// whitespace outside double quotes, the quotes dropped.
+#[cfg_attr(not(test), allow(dead_code))]
+fn split_windows_args(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 #[cfg(test)]
-mod windows_check_tests {
-    use super::windows_ts_running;
+mod identity_tests {
+    use super::*;
+
+    fn seen(args: &[&str], other_binary: bool, started_before_self: bool) -> Seen {
+        Seen { args: args.iter().map(|a| (*a).to_owned()).collect(), other_binary, started_before_self }
+    }
+
+    /// 0.27 through Bun, or 0.27's own compiled binary at the path this one now has (older than this process), is
+    /// 0.27's; this build's own processes (same binary, not older) and anything without the mode word are not.
+    #[test]
+    fn a_ts_mode_is_the_word_plus_another_binary_or_an_older_process() {
+        assert!(ts_mode_from(Some(&seen(&["bun", "run", "x/src/index.ts", "__edge__"], true, false)), "__edge__"));
+        assert!(ts_mode_from(Some(&seen(&[r"C:\Users\u\.ppm\bin\ppm.exe", "__edge__"], false, true)), "__edge__"));
+        assert!(!ts_mode_from(Some(&seen(&["ppm", "__edge__"], false, false)), "__edge__"));
+        assert!(!ts_mode_from(Some(&seen(&["sleep", "60"], true, true)), "__edge__"));
+        assert!(!ts_mode_from(None, "__edge__"));
+    }
 
     #[test]
-    fn a_live_bun_named_in_status_is_ts_and_anything_else_is_not() {
-        let pids = [(10, "server"), (20, "supervisor")];
-        let image = |server: Option<&str>, sup: Option<&str>| {
-            let (a, b) = (server.map(str::to_owned), sup.map(str::to_owned));
-            move |pid: u32| Some(if pid == 10 { a.clone() } else { b.clone() })
-        };
-        assert_eq!(windows_ts_running(&pids, image(Some("bun"), None)).as_deref(), Some("PPM 0.27's server is still running (PID 10)"));
+    fn etime_reads_every_form_ps_prints() {
+        assert_eq!(parse_etime("00:05"), Some(5));
+        assert_eq!(parse_etime(" 12:34 "), Some(754));
+        assert_eq!(parse_etime("01:02:03"), Some(3723));
+        assert_eq!(parse_etime("2-01:00:00"), Some(2 * 86_400 + 3_600));
+        assert_eq!(parse_etime("x"), None);
+        assert_eq!(parse_etime("1:2:3:4"), None);
+    }
+
+    #[test]
+    fn windows_command_lines_split_outside_quotes() {
         assert_eq!(
-            windows_ts_running(&pids, image(Some("ppm"), Some(r"C:\Users\PC\.bun\bin\BUN.EXE"))).as_deref(),
-            Some("PPM 0.27's supervisor is still running (PID 20)")
+            split_windows_args(r#""C:\Program Files\bun\bun.exe" run "C:\a b\src\index.ts" __supervise__ 8080"#),
+            vec![r"C:\Program Files\bun\bun.exe", "run", r"C:\a b\src\index.ts", "__supervise__", "8080"]
         );
-        // This build's own processes, or a PID now reused by something else, or gone: not 0.27.
-        assert_eq!(windows_ts_running(&pids, image(Some("ppm"), Some("cloudflared"))), None);
-        assert_eq!(windows_ts_running(&pids, image(None, None)), None);
-        // A process table that cannot be read refuses rather than import under a live 0.27.
-        assert!(windows_ts_running(&pids, |_| None).is_some());
+        assert_eq!(split_windows_args("  ppm.exe   __edge__ "), vec!["ppm.exe", "__edge__"]);
+    }
+
+    #[test]
+    fn only_a_folder_with_no_database_of_this_build_is_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(no_rs_database(dir.path()));
+        fs::write(dir.path().join("ppm.db"), "").unwrap();
+        assert!(no_rs_database(dir.path()), "0.27's own database");
+        fs::write(dir.path().join("ppm-rs.dev.db"), "").unwrap();
+        assert!(!no_rs_database(dir.path()));
+        assert!(no_rs_database(&dir.path().join("missing")));
+    }
+
+    /// The test process is younger than its parent: the order this build reads ages in.
+    #[test]
+    fn a_parent_started_before_its_child() {
+        let me = std::process::id();
+        let parent = proc_info::parent(me).expect("the test process has a parent");
+        assert!(proc_info::started_before(parent, me) || cfg!(target_os = "macos"), "macOS counts whole seconds");
+        assert!(!proc_info::started_before(me, parent));
+        assert!(proc_info::readable());
     }
 }
 
@@ -541,6 +690,7 @@ mod tests {
             managed: true,
             own_pid: std::process::id(),
             own_exe: std::env::current_exe().ok(),
+            fresh: false,
         }
     }
 

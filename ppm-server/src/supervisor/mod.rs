@@ -2789,6 +2789,8 @@ fn take_over_ts_autostart(home: &Path, exe: &Path, opts: &SupervisorOpts, share:
     let platform = match self_replace::service_manager_kind() {
         Some("systemd") => autostart::AutoStartPlatform::Linux,
         Some("launchd") => autostart::AutoStartPlatform::Darwin,
+        // Windows: the `\PPM` task's `run-ppm.vbs` ran `bun run <pkg>/src/index.ts __ensure_supervisor__`.
+        _ if cfg!(windows) => autostart::AutoStartPlatform::Win32,
         _ => return,
     };
     let Ok(user_home) = autostart::user_home_dir() else { return };
