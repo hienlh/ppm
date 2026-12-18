@@ -122,6 +122,8 @@ assert.deepEqual(body.data.usageCaps, { groups: { claudeGpt: { weekly: 50, daily
 assert.equal(status, 400, "an unknown model group is refused");
 [status] = await call("PATCH", "/api/antigravity-accounts/ag1", { usageCaps: { groups: { gemini: { fable: 50 } } } });
 assert.equal(status, 400, "agy has no Fable window");
+// A scratch home has no signed-in Antigravity, so the machine's own row is not there until something detects it: seed it.
+sql(`INSERT INTO antigravity_accounts(id,label,home,status) VALUES('default','Google','/nonexistent/gemini','active')`);
 [status] = await call("PATCH", "/api/antigravity-accounts/default", { usageCaps: { groups: { gemini: { weekly: 50 } } } });
 assert.equal(status, 400, "the machine's own sign-in takes no caps");
 console.log("[api] Antigravity group caps saved and validated");
