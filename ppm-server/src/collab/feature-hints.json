@@ -12,11 +12,6 @@
       "text": "UI mockups or samples (\"làm mẫu giao diện\") → run `ppm design create \"<title>\"`, then create_session {design: <slug>, task}. Not for the app's real UI code."
     },
     {
-      "id": "design-share",
-      "requires": ["design_share_create", "design_share_list", "design_share_revoke"],
-      "text": "A link for someone outside to look at a design (\"gửi link cho khách xem\") → design_share_create (the user answers a card first); design_share_list shows what is out, design_share_revoke stops one. Not a link built by hand."
-    },
-    {
       "id": "ask-user",
       "requires": ["report_to_assistant"],
       "text": "A question or decision for the user → report_to_assistant (a card on their phone). Not a question left in your reply."
@@ -53,6 +48,9 @@
     }
   ],
   "unhinted": {
+    "design_share_create": "A review link to a design for someone outside; its description says when, and the entry has no room left.",
+    "design_share_list": "Follows design_share_create.",
+    "design_share_revoke": "Follows design_share_create.",
     "session_status": "Part of working with other chats; the delegate line and send_to_session's description cover it.",
     "report_withdraw": "Follows report_to_assistant.",
     "report_update": "Follows report_to_assistant.",
