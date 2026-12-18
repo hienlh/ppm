@@ -94,7 +94,9 @@ mod tests {
     fn the_gpu_block_names_the_probe_and_the_failure_but_never_a_path() {
         let home = tempfile::tempdir().unwrap();
         let empty = gpu_block(home.path());
-        assert_eq!((empty["useGpu"].clone(), empty["probe"].clone(), empty["installedBuild"].clone()), (json!(true), Value::Null, Value::Null));
+        // A whisper-cli on this host's PATH reads as the "system" build, so the expectation follows the host.
+        let build = if crate::speech::catalog::find_system_binary().is_some() { json!("system") } else { Value::Null };
+        assert_eq!((empty["useGpu"].clone(), empty["probe"].clone(), empty["installedBuild"].clone()), (json!(true), Value::Null, build));
         std::fs::create_dir_all(home.path().join("whisper")).unwrap();
         std::fs::write(
             home.path().join("whisper").join("gpu.json"),

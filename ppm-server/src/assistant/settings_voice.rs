@@ -173,6 +173,7 @@ mod tests {
         assert!(other.get("whisper").is_none());
         let mut voice = json!({"area":"voice"});
         add_to_answer(&mut voice, &json!({"area":"voice"}), &speech, tmp.path());
-        assert_eq!(voice["whisper"]["installed"], false);
+        // Installed when a whisper-cli is on this host's PATH, whatever the scratch home holds.
+        assert_eq!(voice["whisper"]["installed"], crate::speech::catalog::find_system_binary().is_some());
     }
 }
