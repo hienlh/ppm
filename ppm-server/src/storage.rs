@@ -1,6 +1,6 @@
 #[path = "platform_win.rs"]
 pub(crate) mod platform_win;
-mod keep_language_and_business_only;
+pub(crate) mod keep_language_and_business_only;
 mod keep_running_choices;
 
 use rusqlite::Connection;

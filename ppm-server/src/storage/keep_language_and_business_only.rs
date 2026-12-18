@@ -20,14 +20,19 @@ pub(super) fn applies(version: i64) -> bool {
     (1..TO_VERSION).contains(&version)
 }
 
+/// Both changes in one transaction: a failure leaves the database as it was, and the next start tries again.
 pub(super) fn keep(db: &Connection) -> rusqlite::Result<()> {
-    keep_voice_language(db)?;
-    keep_business_only(db)
+    let tx = db.unchecked_transaction()?;
+    keep_voice_language(&tx)?;
+    keep_business_only(&tx)?;
+    tx.commit()
 }
 
-/// Writes `language: "vi"` into the Voice Input row unless it names a language. A missing row is created with just that
-/// key: every other Voice Input value reads as its default from a row that does not name it.
-fn keep_voice_language(db: &Connection) -> rusqlite::Result<()> {
+/// Writes `language: "vi"` into the Voice Input row unless it names a valid language. A missing row is created with
+/// just that key: every other Voice Input value reads as its default from a row that does not name it. Also run for a
+/// PPM 0.27 database `ppm start` imports (`import::build_db`): 0.27 listened for Vietnamese by default too, and an
+/// imported database starts at the current version, so the migration above never sees it.
+pub(crate) fn keep_voice_language(db: &Connection) -> rusqlite::Result<()> {
     let stored: Option<String> = db.query_row("SELECT value FROM settings WHERE key='voice_message'", [], |r| r.get(0)).optional()?;
     let mut row = match stored {
         None => Map::new(),
@@ -37,7 +42,7 @@ fn keep_voice_language(db: &Connection) -> rusqlite::Result<()> {
             _ => return Ok(()),
         },
     };
-    if row.get("language").and_then(Value::as_str).is_some_and(|l| !l.is_empty()) {
+    if row.get("language").and_then(Value::as_str).is_some_and(crate::voice_settings::valid_language) {
         return Ok(());
     }
     row.insert("language".into(), json!("vi"));

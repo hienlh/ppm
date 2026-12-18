@@ -935,6 +935,8 @@ pub(crate) fn build_db(
     import_usage_history(&ctx, report)?;
     // TS keys projects lower-cased on Windows; this server keys them by the project's path.
     storage::normalize_project_keys(&tx)?;
+    // 0.27 listened for Vietnamese when Voice Input named no language; the imported install keeps doing so.
+    storage::keep_language_and_business_only::keep_voice_language(&tx)?;
 
     let fk_errors: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
     if fk_errors > 0 {

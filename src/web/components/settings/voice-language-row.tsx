@@ -7,6 +7,7 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 
 /** The languages offered by name; any other two-letter code still works through the Assistant or the CLI. */
 export const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<{ code: string; label: string }> = [
+  { code: "", label: "Browser's language" },
   { code: "auto", label: "Detect automatically" },
   { code: "vi", label: "Tiếng Việt" },
   { code: "en", label: "English" },
@@ -28,7 +29,7 @@ export function VoiceLanguageRow({ value, disabled, onChange }: { value: string;
       <div className="min-w-0 flex-1">
         <p className="text-sm">Language you speak</p>
         <p className="text-xs leading-relaxed text-muted-foreground">
-          Detect: Whisper works out the language of each message, and a voice reply is read in it.
+          Browser's language: the mic listens in this browser's language. Detect: Whisper works out the language of each message, and a voice reply is read in it.
         </p>
       </div>
       <label className="relative inline-flex shrink-0 items-center">

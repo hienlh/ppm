@@ -24,8 +24,8 @@ export interface VoiceSettingsView {
   weeklySummary: boolean;
   /** The clean-up also fixes misheard Vietnamese words. */
   vietnameseFixes: boolean;
-  /** What Whisper listens for: "auto" or a two-letter code. */
-  language: string;
+  /** What Whisper listens for: "auto" or a two-letter code; null when none is chosen (the browser's language). */
+  language: string | null;
   words: string[];
   projectWords: string[];
   projectLearned: LearnedWord[];
@@ -49,7 +49,8 @@ export interface VoiceSettingsPatch {
   learnFromChat?: boolean;
   weeklySummary?: boolean;
   vietnameseFixes?: boolean;
-  language?: string;
+  /** null clears the choice. */
+  language?: string | null;
   words?: string[];
   project?: string;
   projectWords?: string[];
@@ -126,8 +127,8 @@ export function parseVoiceSettings(raw: unknown): VoiceSettingsView {
     learnFromChat: v.learnFromChat !== false,
     weeklySummary: v.weeklySummary !== false,
     vietnameseFixes: v.vietnameseFixes !== false,
-    // Not chosen (null): the server lets Whisper detect the language, which the row shows as Detect.
-    language: typeof v.language === "string" && /^(auto|[a-z]{2})$/.test(v.language) ? v.language : "auto",
+    // null: none chosen. The chat mic then uses the browser's language, and a voice message lets Whisper detect it.
+    language: typeof v.language === "string" && /^(auto|[a-z]{2})$/.test(v.language) ? v.language : null,
     words: strings(v.words),
     projectWords: strings(v.projectWords),
     projectLearned: learned,

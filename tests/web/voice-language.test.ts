@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { browserLanguage, browserLocale } from "../../src/web/lib/voice-language";
+import { browserLanguage, browserLocale, micLanguages } from "../../src/web/lib/voice-language";
 
 const ROOT = join(import.meta.dir, "../..");
 
@@ -20,6 +20,23 @@ describe("the chat mic listens for the browser's language", () => {
     expect(browserLocale({ language: "zh-Hant-TW" })).toBe("zh-Hant-TW");
     expect(browserLocale({ language: "" })).toBe("en-US");
     expect(browserLocale(undefined)).toBe("en-US");
+  });
+
+  it("the chat mic takes the language chosen in Settings → Voice, else the browser's", () => {
+    const english = { language: "en-GB" };
+    expect(micLanguages("vi", english)).toEqual({ whisper: "vi", locale: "vi" });
+    expect(micLanguages(null, english)).toEqual({ whisper: "en", locale: "en-GB" });
+    expect(micLanguages(undefined, english)).toEqual({ whisper: "en", locale: "en-GB" });
+    // "auto" is Whisper's; the browser's recogniser has no detect, so it keeps the browser's language.
+    expect(micLanguages("auto", english)).toEqual({ whisper: "auto", locale: "en-GB" });
+    expect(micLanguages("vi-VN", english)).toEqual({ whisper: "en", locale: "en-GB" }, "an invalid choice is no choice");
+  });
+
+  it("the chat box passes the chosen language to both mic engines", () => {
+    const src = readFileSync(join(ROOT, "src/web/components/chat/message-input.tsx"), "utf8");
+    expect(src).toContain("micLanguages(useVoiceMessageSettings(projectName).view?.language)");
+    expect(src).toContain("useVoiceInput({ lang: micLang.locale })");
+    expect(src).toContain("useWhisperVoiceInput(micLang.whisper)");
   });
 
   it("no mic or voice setting falls back to one person's language", () => {

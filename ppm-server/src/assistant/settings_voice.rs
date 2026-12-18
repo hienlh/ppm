@@ -28,7 +28,7 @@ pub(crate) fn whisper_block(status: &Value, ffmpeg_found: bool, last_run: Option
         "model": if model.is_object() { json!({"id": model["id"], "label": model["label"], "bytes": model["bytes"]}) } else { Value::Null },
         "modelsAvailable": status["models"].as_array().map(|m| m.iter().filter_map(|x| x["id"].as_str()).collect::<Vec<_>>()).unwrap_or_default(),
         "changeModelWith": "settings_install with component \"whisper\" and the model id as option",
-        "language": {"default": DEFAULT_LANGUAGE, "setting": "voice.language", "note": "The setting voice.language names the recordings' language (auto or a two-letter code). Unset, the chat box sends the browser's language and Telegram lets Whisper detect it."},
+        "language": {"default": DEFAULT_LANGUAGE, "setting": "voice.language", "note": "The setting voice.language names the recordings' language (auto or a two-letter code). Unset, the chat mic uses the browser's language, and voice messages and Telegram let Whisper detect it."},
         "ffmpeg": {"found": ffmpeg_found, "neededFor": "Telegram voice notes and recordings that are not WAV"},
         "lastRun": last_run.unwrap_or(Value::Null),
     })
@@ -79,7 +79,7 @@ pub(super) fn voice_more_rows(db: &rusqlite::Connection) -> Vec<super::settings_
                 Some(l) if l.is_empty() || crate::voice_settings::valid_language(l) => None,
                 _ => Some("Use auto, a two-letter code such as en or vi, or empty to follow the browser"),
             })
-            .noted("Empty: the chat box uses the browser's language and Telegram lets Whisper detect it. auto: Whisper detects it everywhere."),
+            .noted("Empty: the chat mic uses the browser's language, and voice messages and Telegram let Whisper detect it. auto: Whisper detects it everywhere."),
     );
     for project in super::settings_entries::voice_projects(db) {
         let label = if project == ASSISTANT_PROJECT { "PPM Assistant".to_owned() } else { project.clone() };

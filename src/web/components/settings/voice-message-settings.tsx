@@ -88,6 +88,7 @@ export function VoiceMessageSettings({ onEnabledChange }: { onEnabledChange?: (e
           disabled={busy}
           onChange={(enabled) => void save({ enabled })}
         />
+        <VoiceLanguageRow value={view.language ?? ""} disabled={busy} onChange={(language) => void save({ language: language || null })} />
         {view.enabled && (
           <>
             <SwitchRow
@@ -111,7 +112,6 @@ export function VoiceMessageSettings({ onEnabledChange }: { onEnabledChange?: (e
                 onChange={(vietnameseFixes) => void save({ vietnameseFixes })}
               />
             )}
-            <VoiceLanguageRow value={view.language} disabled={busy} onChange={(language) => void save({ language })} />
             <InfoRow label="Longest recording" value={formatVoiceDuration(VOICE_MAX_SECONDS)} />
             {!view.whisperReady && <InfoRow label="Whisper">Not installed on this host yet. Install it below; until then the mic offers the install.</InfoRow>}
           </>

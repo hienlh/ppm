@@ -6,6 +6,7 @@ import { ArrowUp, Square, Paperclip, Loader2, Mic, MicOff, Bot, X } from "@/lib/
 import { useVoiceInput } from "@/hooks/use-voice-input";
 import { useWhisperVoiceInput } from "@/hooks/use-whisper-voice-input";
 import { useVoiceMessageComposer } from "@/hooks/use-voice-message-composer";
+import { useVoiceMessageSettings } from "@/hooks/use-voice-message-settings";
 import { autoSendStep, composeVoiceContent } from "@/lib/voice-message-compose";
 import { toast } from "sonner";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -51,6 +52,7 @@ import type { PromptCacheState } from "../../../shared/prompt-cache-idle";
 import type { EffortStatus } from "../../../shared/effort-status";
 import { acceptsSuggestionKey, typingDismissesSuggestion, type ChatSuggestion } from "@/lib/next-message-suggestion";
 import { COMPOSER_DESKTOP_TEXT_BOX, ComposerSuggestionGhost } from "./composer-suggestion-ghost";
+import { micLanguages } from "@/lib/voice-language";
 
 /**
  * Base64 payload for an image file, or undefined when it cannot be read.
@@ -403,8 +405,10 @@ export const MessageInput = memo(function MessageInput({
   // Whisper running on the PPM host (any browser, answers once at the end).
   // Settings picks, per device; an engine the device cannot do falls back.
   const voiceEngine = useSettingsStore((s) => s.voiceEngine);
-  const browserVoice = useVoiceInput();
-  const whisperVoice = useWhisperVoiceInput();
+  // The language chosen in Settings → Voice, else the browser's (`micLanguages`).
+  const micLang = micLanguages(useVoiceMessageSettings(projectName).view?.language);
+  const browserVoice = useVoiceInput({ lang: micLang.locale });
+  const whisperVoice = useWhisperVoiceInput(micLang.whisper);
   const useWhisper = voiceEngine === "whisper" && whisperVoice.supported;
   const voice = useWhisper ? whisperVoice : browserVoice;
   const isTranscribing = useWhisper && whisperVoice.isTranscribing;
