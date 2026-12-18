@@ -163,6 +163,8 @@ describe("buildUpgradeCommand", () => {
 // Locks the existing global-install behavior so the binary-dispatch refactor
 // can't silently regress it. getInstallMethod() returns "bun" under `bun test`.
 
+const found = (version: string) => ({ state: "found", version }) as const;
+
 describe("applyUpgrade regression (bun/npm)", () => {
   const okSpawn = (() => ({ exited: Promise.resolve(0), stderr: null })) as unknown as typeof Bun.spawn;
 
@@ -175,7 +177,7 @@ describe("applyUpgrade regression (bun/npm)", () => {
     const res = await applyUpgrade({
       checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
       spawnFn: spy,
-      readInstalledVersion: () => "9.9.9",
+      readInstalled: () => found("9.9.9"),
     });
     expect(res).toEqual({ success: true, newVersion: "9.9.9" });
     expect(spawnedCmd).toEqual([process.execPath, "install", "-g", "--no-cache", "@hienlh/ppm@9.9.9"]);
@@ -188,7 +190,7 @@ describe("applyUpgrade regression (bun/npm)", () => {
     const res = await applyUpgrade({
       checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
       spawnFn: spy,
-      readInstalledVersion: () => "1.0.0",
+      readInstalled: () => found("1.0.0"),
     });
     expect(spawned).toBe(1);
     expect(res.success).toBe(false);
@@ -201,7 +203,7 @@ describe("applyUpgrade regression (bun/npm)", () => {
     const base = {
       checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
       spawnFn: okSpawn,
-      readInstalledVersion: (root: string) => { asked.push(root); return "9.9.9"; },
+      readInstalled: (root: string) => { asked.push(root); return found("9.9.9"); },
     };
     const loc = (packageRoot: string): InstallLocation => ({
       packageRoot, bunGlobalRoot: "/bun/global/@hienlh/ppm", execPath: "/usr/bin/bun", compiled: false, platform: "linux",
@@ -215,9 +217,85 @@ describe("applyUpgrade regression (bun/npm)", () => {
     const res = await applyUpgrade({
       checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
       spawnFn: okSpawn,
-      readInstalledVersion: () => null,
+      readInstalled: () => ({ state: "unreadable" }),
     });
     expect(res).toEqual({ success: true, newVersion: "9.9.9" });
+  });
+
+  it("fails when the install exits 0 and leaves no package at all", async () => {
+    const res = await applyUpgrade({
+      checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
+      spawnFn: okSpawn,
+      readInstalled: () => ({ state: "missing" }),
+    });
+    expect(res.success).toBe(false);
+    expect(res.error).toMatch(/Install skipped.*no package at/);
+  });
+
+  it("ignores build metadata when comparing the installed version with the target", async () => {
+    const res = await applyUpgrade({
+      checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
+      spawnFn: okSpawn,
+      readInstalled: () => found("9.9.9+sha.abc"),
+    });
+    expect(res.success).toBe(true);
+  });
+
+  describe("the platform package", () => {
+    const here = `@hienlh/ppm-${process.platform}-${process.arch}`;
+    const dirs: string[] = [];
+    afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+
+    /** An install folder `<tmp>/<scope>/ppm` whose package.json pins this machine's platform package. */
+    function install(place: "nested" | "beside" | "none") {
+      const base = resolve(tmpdir(), `ppm-platform-pkg-${process.pid}-${dirs.length}`);
+      dirs.push(base);
+      const root = resolve(base, "lib", "node" + "_modules", "@hienlh", "ppm");
+      mkdirSync(root, { recursive: true });
+      writeFileSync(resolve(root, "package.json"), JSON.stringify({ name: "@hienlh/ppm", version: "9.9.9", optionalDependencies: { [here]: "9.9.9" } }));
+      const folder = here.split("/")[1]!;
+      const pkgDir = place === "nested" ? resolve(root, "node" + "_modules", "@hienlh", folder) : resolve(root, "..", folder);
+      if (place !== "none") { mkdirSync(pkgDir, { recursive: true }); writeFileSync(resolve(pkgDir, "package.json"), "{}"); }
+      return root;
+    }
+    const upgrade = (root: string) => applyUpgrade({
+      checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
+      spawnFn: okSpawn,
+      location: { packageRoot: root, bunGlobalRoot: root, execPath: "/usr/bin/bun", compiled: false, platform: process.platform },
+    });
+
+    it("fails when the main package landed but this machine's platform package did not", async () => {
+      const res = await upgrade(install("none"));
+      expect(res.success).toBe(false);
+      expect(res.error).toContain(here);
+    });
+
+    it("passes when npm nested it under the main package", async () => {
+      expect((await upgrade(install("nested"))).success).toBe(true);
+    });
+
+    it("passes when bun put it beside the main package", async () => {
+      expect((await upgrade(install("beside"))).success).toBe(true);
+    });
+  });
+
+  it("holds the in-progress flag while it checks, so a second Apply press is refused", async () => {
+    let releaseCheck!: () => void;
+    const slowCheck = () => new Promise<{ available: boolean; current: string; latest: string }>((r) => {
+      releaseCheck = () => r({ available: true, current: "1.0.0", latest: "9.9.9" });
+    });
+    const p1 = applyUpgrade({ checkFn: slowCheck, spawnFn: okSpawn, readInstalled: () => found("9.9.9") });
+    await new Promise((r) => setTimeout(r, 20));
+    const r2 = await applyUpgrade({ checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }), spawnFn: okSpawn, readInstalled: () => found("9.9.9") });
+    expect(r2.error).toMatch(/in progress/);
+    releaseCheck();
+    expect((await p1).success).toBe(true);
+  });
+
+  it("clears the in-progress flag when the check finds nothing to install", async () => {
+    const none = { checkFn: async () => ({ available: false, current: "1.0.0", latest: null }), spawnFn: okSpawn };
+    expect((await applyUpgrade(none)).error).toMatch(/latest/);
+    expect((await applyUpgrade(none)).error).toMatch(/latest/); // not "in progress"
   });
 
   it("returns 'already on latest' when no update available", async () => {
@@ -235,13 +313,13 @@ describe("applyUpgrade regression (bun/npm)", () => {
     const p1 = applyUpgrade({
       checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
       spawnFn: slow,
-      readInstalledVersion: () => "9.9.9",
+      readInstalled: () => found("9.9.9"),
     });
     await new Promise((r) => setTimeout(r, 20)); // let p1 set the in-progress flag + start the slow spawn
     const r2 = await applyUpgrade({
       checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
       spawnFn: okSpawn,
-      readInstalledVersion: () => "9.9.9",
+      readInstalled: () => found("9.9.9"),
     });
     expect(r2.success).toBe(false);
     expect(r2.error).toMatch(/in progress/);
@@ -298,6 +376,17 @@ describe("createLatestVersionCheck", () => {
     expect(await check()).toBe("1.2.3");
     latest = null; // offline — checkForUpdate reports latest:null
     expect(await check()).toBe("1.2.3");
+  });
+
+  it("does not keep an older offer once the registry says the newest is not installable here", async () => {
+    // A failed check keeps the last good version; "not installable here" is an answer, not a failure.
+    let answer: { latest: string | null; notOffered?: { version: string; reason: string } } = { latest: "0.27.5" };
+    const get = createLatestVersionCheck(async () => answer, 0);
+    expect(await get()).toBe("0.27.5");
+    answer = { latest: null, notOffered: { version: "0.28.0", reason: "v0.28.0 has no build for win32-x64 yet" } };
+    expect(await get()).toBeNull();
+    answer = { latest: null }; // a plain failure afterwards has nothing left to keep
+    expect(await get()).toBeNull();
   });
 
   it("returns null when the first check fails", async () => {

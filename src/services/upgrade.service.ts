@@ -18,7 +18,14 @@ import {
   type InstallMethod,
 } from "./upgrade-install-location.ts";
 import { createLogger } from "./logger.ts";
-import { versionInstallableHere, logNotOffered } from "./upgrade-platform-support.ts";
+import {
+  versionInstallableHere,
+  logNotOffered,
+  readInstalledPackage,
+  missingPlatformPackage,
+  sameVersion,
+  type InstalledPackage,
+} from "./upgrade-platform-support.ts";
 import { getConfigValue } from "./db.service.ts";
 import { compareSemver } from "../shared/semver.ts";
 import { channelAllows, channelTarget, parseUpdateChannel, type DistTags, type UpdateChannel } from "../shared/update-channel.ts";
@@ -169,15 +176,17 @@ export type LatestVersionCheck = (opts?: { force?: boolean; channel?: UpdateChan
  * the upgrade popover) is rare and must see the registry as it is right now.
  */
 export function createLatestVersionCheck(
-  checkFn: (opts?: { channel?: UpdateChannel }) => Promise<Pick<UpdateCheck, "latest">> = checkForUpdate,
+  checkFn: (opts?: { channel?: UpdateChannel }) => Promise<Pick<UpdateCheck, "latest" | "notOffered">> = checkForUpdate,
   ttlMs = LATEST_VERSION_CACHE_MS,
 ): LatestVersionCheck {
   let cache: { at: number; version: string | null; channel: UpdateChannel | undefined } | null = null;
   let inflight: { channel: UpdateChannel | undefined; promise: Promise<string | null> } | null = null;
 
-  const remember = (version: string | null, channel: UpdateChannel | undefined) => {
-    // A failed attempt keeps the last good version, but only one found for the same channel.
-    const kept = cache && cache.channel === channel ? cache.version : null;
+  const remember = (version: string | null, channel: UpdateChannel | undefined, answered = false) => {
+    // A failed attempt keeps the last good version, but only one found for the same channel. A
+    // registry that answered "newest is not installable here" is not a failure: an older offer kept
+    // from before would be one that Apply then refuses.
+    const kept = !answered && cache && cache.channel === channel ? cache.version : null;
     cache = { at: Date.now(), version: version ?? kept, channel };
     return cache.version;
   };
@@ -191,7 +200,7 @@ export function createLatestVersionCheck(
     // is itself live, so waiting for it is fresher than starting a second one.
     if (inflight && inflight.channel === channel) return inflight.promise;
     const promise = checkFn(channel ? { channel } : undefined)
-      .then((r) => remember(r.latest, channel))
+      .then((r) => remember(r.latest, channel, r.notOffered !== undefined))
       .catch(() => remember(null, channel))
       .finally(() => { if (inflight?.promise === promise) inflight = null; });
     inflight = { channel, promise };
@@ -211,16 +220,6 @@ function resolveNpmBin(): string {
 }
 
 let upgradeInProgress = false;
-
-/** The `version` in `<root>/package.json`, or null when there is none to read. */
-function readPackageVersion(root: string): string | null {
-  try {
-    const v = (JSON.parse(readFileSync(resolve(root, "package.json"), "utf-8")) as { version?: unknown }).version;
-    return typeof v === "string" ? v : null;
-  } catch {
-    return null;
-  }
-}
 
 /** Build the global-install command. Absolute runtime path (not a bare
  *  "bun"/"npm") because autostart (launchd/systemd) may not have the runtime's
@@ -279,6 +278,37 @@ export function describeInstallFailure(
   return `Install failed (exit ${exitCode}): ${tail}${hint}`;
 }
 
+/**
+ * Why an install that exited 0 did not install `target`, or null when it did. An unreadable
+ * package.json only warns (a layout this code does not know is not proof of a skipped install);
+ * a folder with no package.json at all, a different version, or a platform package that did not
+ * land is.
+ */
+function installSkipped(
+  installed: InstalledPackage,
+  root: string,
+  method: "bun" | "npm",
+  target: string,
+  platform: NodeJS.Platform,
+): string | null {
+  const stay = `Staying on v${VERSION}.`;
+  if (installed.state === "unreadable") {
+    log.warn(`Could not read the installed package at ${root} after the ${method} install; taking it as installed`);
+    return null;
+  }
+  if (installed.state === "missing") {
+    return `Install skipped: ${method} finished without an error but there is no package at ${root}. ${stay}`;
+  }
+  if (!sameVersion(installed.version, target)) {
+    return `Install skipped: ${method} finished without an error but ${root} holds v${installed.version}, not v${target} — v${target} may have no build for this machine, or the install went to another folder. ${stay}`;
+  }
+  const absent = missingPlatformPackage(root, installed.optionalDependencies, platform, process.arch);
+  if (absent !== null) {
+    return `Install skipped: ${method} installed v${target} without ${absent}, the package that holds PPM for this machine. ${stay}`;
+  }
+  return null;
+}
+
 /** Install the latest version. bun/npm reinstall globally; binary installs
  *  swap the on-disk file + web dir (see applyBinaryUpgrade). Deps are
  *  injectable for tests; production calls pass none. */
@@ -287,8 +317,8 @@ export async function applyUpgrade(deps?: {
   spawnFn?: typeof Bun.spawn;
   /** Where this copy is installed; tests stand one up in a temporary folder. */
   location?: InstallLocation;
-  /** The version of the package at `root`, or null when it cannot be read. */
-  readInstalledVersion?: (root: string) => string | null;
+  /** What the install folder at `root` holds after the install (`readInstalledPackage`). */
+  readInstalled?: (root: string) => InstalledPackage;
 }): Promise<{
   success: boolean;
   error?: string;
@@ -303,26 +333,20 @@ export async function applyUpgrade(deps?: {
   const location = deps?.location ?? currentInstallLocation();
   const method = getInstallMethod(location);
 
-  if (method === "binary") {
-    upgradeInProgress = true;
-    try {
-      return await applyBinaryUpgrade({ checkFn });
-    } finally {
-      upgradeInProgress = false;
-    }
-  }
-
-  const update = await checkFn();
-  if (!update.available || !update.latest) {
-    return { success: false, error: "Already on latest version" };
-  }
-
+  // Held from here, before the check: the check is now up to three registry calls, and two Apply
+  // presses inside that window would run two installs into one prefix.
   upgradeInProgress = true;
-  const pkg = `@hienlh/ppm@${update.latest}`;
-  const cmd = buildUpgradeCommand(method, pkg, { packageRoot: location.packageRoot, platform: location.platform });
-  const npmPrefix = method === "npm" ? npmPrefixOf(location.packageRoot, location.platform) : null;
-
   try {
+    if (method === "binary") return await applyBinaryUpgrade({ checkFn });
+
+    const update = await checkFn();
+    if (!update.available || !update.latest) {
+      return { success: false, error: "Already on latest version" };
+    }
+
+    const pkg = `@hienlh/ppm@${update.latest}`;
+    const cmd = buildUpgradeCommand(method, pkg, { packageRoot: location.packageRoot, platform: location.platform });
+    const npmPrefix = method === "npm" ? npmPrefixOf(location.packageRoot, location.platform) : null;
     const startedAt = Date.now();
     const proc = spawnFn({ cmd, stdout: "pipe", stderr: "pipe", env: upgradeSpawnEnv(cmd[0]!, npmPrefix) });
     const exitCode = await proc.exited;
@@ -335,13 +359,12 @@ export async function applyUpgrade(deps?: {
     // bun (and npm for a package it cannot place) can exit 0 without installing anything: the
     // restart would then run the old version and the same upgrade would be offered again.
     const root = method === "bun" ? location.bunGlobalRoot : location.packageRoot;
-    const installed = (deps?.readInstalledVersion ?? readPackageVersion)(root);
-    if (installed === null) {
-      log.warn(`Could not read the installed version at ${root} after the ${method} install; taking it as installed`);
-    } else if (installed !== update.latest) {
-      const error = `Install skipped: ${method} finished without an error but ${root} holds v${installed}, not v${update.latest} — v${update.latest} may have no build for this machine. Staying on v${VERSION}.`;
-      log.warn(error);
-      return { success: false, error };
+    const skipped = installSkipped(
+      (deps?.readInstalled ?? readInstalledPackage)(root), root, method, update.latest, location.platform,
+    );
+    if (skipped !== null) {
+      log.warn(skipped);
+      return { success: false, error: skipped };
     }
     log.info(`Upgrade installed via ${method}: v${VERSION} → v${update.latest} in ${Date.now() - startedAt}ms`);
     return { success: true, newVersion: update.latest };
