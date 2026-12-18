@@ -1,4 +1,5 @@
 import { useState, useRef, useCallback } from "react";
+import { browserLocale } from "@/lib/voice-language";
 
 // Extend Window for webkit prefix
 interface SpeechRecognitionEvent extends Event {
@@ -46,7 +47,7 @@ export function useVoiceInput(options?: { lang?: string }) {
       recognitionRef.current?.abort();
 
       const recognition = new SR();
-      recognition.lang = options?.lang ?? "vi-VN";
+      recognition.lang = options?.lang ?? browserLocale();
       recognition.continuous = true;
       recognition.interimResults = true;
 

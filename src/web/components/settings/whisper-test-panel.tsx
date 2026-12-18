@@ -19,9 +19,10 @@ import {
   type WhisperTestResult,
 } from "@/lib/whisper-test-client";
 import type { SpeechStatus } from "./whisper-status-types";
+import { browserLanguage } from "@/lib/voice-language";
 
-/** Real voice messages are Vietnamese by default, so the recorded test runs the same way. */
-const RECORDING_LANG = "vi";
+/** The recorded test listens for the browser's language, as the chat mic does. */
+const RECORDING_LANG = browserLanguage();
 
 type Busy = null | "running" | "comparing";
 

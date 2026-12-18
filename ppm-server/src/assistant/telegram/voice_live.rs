@@ -439,7 +439,7 @@ impl Speech {
                 return Err(err("too_long", format!("A voice message can be at most {} minutes long", VOICE_MAX_SECONDS / 60.0)));
             }
         }
-        let lang = if lang == "auto" || (lang.len() == 2 && lang.bytes().all(|b| b.is_ascii_lowercase())) { lang } else { "vi" };
+        let lang = if lang == "auto" || (lang.len() == 2 && lang.bytes().all(|b| b.is_ascii_lowercase())) { lang } else { "auto" };
         let hint = prompt_words(words);
         let (heard, ms) = match self.transcribe(&wav, lang, &hint.join(", ")).await {
             Ok(t) => t,
@@ -751,7 +751,7 @@ mod tests {
         let (dir, speech) = install("Hãy subscribe cho kênh Ghiền Mì Gõ Để không bỏ lỡ những video hấp dẫn\\n");
         let r = speech.process(&wav(1.0), &[], "xx1").await.unwrap();
         assert_eq!((r.raw.as_str(), r.cleanup_skipped), ("", false));
-        assert!(std::fs::read_to_string(dir.path().join("args")).unwrap().contains("-l\nvi\n"));
+        assert!(std::fs::read_to_string(dir.path().join("args")).unwrap().contains("-l\nauto\n"), "a bad language falls back to detection");
         let (_d2, echo) = install("Alpha, Beta, Gamma, Delta, Epsilon\\n");
         let words: Vec<String> = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"].iter().map(|s| s.to_string()).collect();
         assert_eq!(echo.process(&wav(1.0), &words, "auto").await.unwrap().raw, "");

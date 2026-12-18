@@ -4,8 +4,8 @@
 //!
 //! - `model`: the model installed (id, label, size in bytes), `ready` once whisper.cpp, the model and the VAD model are all on
 //!   disk. whisper.cpp loads the model afresh for each recording, so "ready" is also "loaded on the next use".
-//! - `language`: there is no language setting: each recording names its own (`lang`, `auto` or a two-letter code),
-//!   and the chat box and Telegram send `vi`.
+//! - `language`: the setting `voice.language` (`auto` or a two-letter code) names the recordings' language. Unset, the
+//!   chat box sends the browser's language and the server and Telegram let Whisper detect it.
 //! - `ffmpeg`: whether ffmpeg is found, which Telegram voice notes (Ogg) and recordings other than WAV need. Never the
 //!   path itself: it would name the user's home folder.
 //! - `gpu`: the build installed, the backend whisper.cpp chose when probed, the "Use GPU" switch
@@ -15,8 +15,9 @@
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// The recordings' language when the browser or Telegram names none (`speech::voice`, `useWhisperVoiceInput`).
-const DEFAULT_LANGUAGE: &str = "vi";
+/// The recordings' language when neither the recording nor Voice Input names one: Whisper detects it
+/// (`speech::voice`). The chat box sends the browser's language unless Voice Input names one.
+const DEFAULT_LANGUAGE: &str = "auto";
 
 /// The `whisper` block from what the speech module reports and whether ffmpeg was found.
 pub(crate) fn whisper_block(status: &Value, ffmpeg_found: bool, last_run: Option<Value>) -> Value {
@@ -27,7 +28,7 @@ pub(crate) fn whisper_block(status: &Value, ffmpeg_found: bool, last_run: Option
         "model": if model.is_object() { json!({"id": model["id"], "label": model["label"], "bytes": model["bytes"]}) } else { Value::Null },
         "modelsAvailable": status["models"].as_array().map(|m| m.iter().filter_map(|x| x["id"].as_str()).collect::<Vec<_>>()).unwrap_or_default(),
         "changeModelWith": "settings_install with component \"whisper\" and the model id as option",
-        "language": {"default": DEFAULT_LANGUAGE, "setting": false, "note": "Each recording names its language; the chat box and Telegram send vi. There is no setting for it."},
+        "language": {"default": DEFAULT_LANGUAGE, "setting": "voice.language", "note": "The setting voice.language names the recordings' language (auto or a two-letter code). Unset, the chat box sends the browser's language and Telegram lets Whisper detect it."},
         "ffmpeg": {"found": ffmpeg_found, "neededFor": "Telegram voice notes and recordings that are not WAV"},
         "lastRun": last_run.unwrap_or(Value::Null),
     })
@@ -68,6 +69,18 @@ pub(super) fn voice_more_rows(db: &rusqlite::Connection) -> Vec<super::settings_
                 .with(move |db| json!(config(db)[stored] == true), move |_, v| put("/api/speech/voice-settings", json!({ body: v }))),
         );
     }
+    out.push(
+        Base::direct("voice.language", VOICE, "Voice Input → Recording language", Spec::Text { max_length: 4, multiline: false })
+            .with(
+                move |db| json!(crate::voice_settings::chosen_language(&config(db)).unwrap_or("")),
+                |_, v| put("/api/speech/voice-settings", json!({"language": v.as_str().filter(|l| !l.is_empty())})),
+            )
+            .never(|v| match v.as_str() {
+                Some(l) if l.is_empty() || crate::voice_settings::valid_language(l) => None,
+                _ => Some("Use auto, a two-letter code such as en or vi, or empty to follow the browser"),
+            })
+            .noted("Empty: the chat box uses the browser's language and Telegram lets Whisper detect it. auto: Whisper detects it everywhere."),
+    );
     for project in super::settings_entries::voice_projects(db) {
         let label = if project == ASSISTANT_PROJECT { "PPM Assistant".to_owned() } else { project.clone() };
         let (read_p, write_p) = (project.clone(), project.clone());
@@ -139,6 +152,20 @@ mod rows_tests {
         assert_eq!((entry(&db, "voice.reply.enabled").read)(&db), json!(false));
         assert_eq!(change_tier(&entry(&db, "voice.reply.enabled"), &json!(false), &json!(true)), Tier::Direct);
     }
+
+    #[test]
+    fn the_recording_language_is_unset_by_default_and_the_assistant_reads_and_sets_it() {
+        let db = scratch();
+        let lang = entry(&db, "voice.language");
+        assert_eq!((lang.read)(&db), json!(""), "unset: the browser's language, or Whisper detects it");
+        assert_eq!((lang.write)(&db, &json!("vi")).body, json!({"language": "vi"}));
+        assert_eq!((lang.write)(&db, &json!("")).body, json!({"language": null}), "empty clears it");
+        let never = lang.never.unwrap();
+        assert!(never(&json!("auto")).is_none() && never(&json!("en")).is_none() && never(&json!("")).is_none());
+        assert!(never(&json!("vi-VN")).is_some() && never(&json!("EN")).is_some());
+        db.execute("INSERT INTO settings(key,value) VALUES('voice_message','{\"language\":\"vi\"}')", []).unwrap();
+        assert_eq!((lang.read)(&db), json!("vi"));
+    }
 }
 
 #[cfg(test)]
@@ -155,7 +182,8 @@ mod tests {
         assert_eq!(b["ready"], true);
         assert_eq!(b["model"], json!({"id":"large-v3-turbo","label":"Large v3 Turbo","bytes":1624555275u64}));
         assert_eq!(b["modelsAvailable"], json!(["small", "large-v3-turbo"]));
-        assert_eq!(b["language"]["default"], "vi");
+        assert_eq!(b["language"]["default"], "auto");
+        assert_eq!(b["language"]["setting"], "voice.language");
         assert_eq!(b["ffmpeg"]["found"], true);
         assert_eq!(b["lastRun"]["whisperMs"], 880);
         assert!(!b.to_string().contains("/home/someone"), "no path reaches the Assistant");

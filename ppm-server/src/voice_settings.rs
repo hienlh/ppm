@@ -393,6 +393,9 @@ pub(crate) fn normalize(raw: &Value) -> Value {
     for key in ["learn_auto_vocabulary", "learn_from_cleanup", "learn_from_chat", "weekly_summary", "vietnamese_fixes"] {
         c.insert(key.into(), json!(v[key] != false));
     }
+    if let Some(lang) = v["language"].as_str().filter(|l| valid_language(l)) {
+        c.insert("language".into(), json!(lang));
+    }
     c.insert("words".into(), json!(clean_word_list(&v["words"], GLOBAL_WORDS)));
     c.insert("projects".into(), clean_projects(&v["projects"]));
     if let Some(b) = v["enabled"].as_bool() {
@@ -402,6 +405,17 @@ pub(crate) fn normalize(raw: &Value) -> Value {
         c.insert("self_learning".into(), json!(b));
     }
     Value::Object(c)
+}
+
+/// A recording language PPM accepts: `auto` (Whisper detects it) or a two-letter code such as `en` or `vi`.
+pub(crate) fn valid_language(lang: &str) -> bool {
+    lang == "auto" || (lang.len() == 2 && lang.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// The recordings' language the user chose in Voice Input, if any. Not chosen: the web uses the browser's language,
+/// and the server and Telegram let Whisper detect it.
+pub(crate) fn chosen_language(config: &Value) -> Option<&str> {
+    config["language"].as_str().filter(|l| valid_language(l))
 }
 
 pub(crate) fn read_config(db: &Connection) -> Value {
@@ -463,6 +477,8 @@ struct Patch {
     remove_learned: Option<Vec<String>>,
     restore_blocked: Option<Vec<String>>,
     skip_learning: Option<Vec<String>>,
+    /// `Some(None)` clears the chosen language.
+    language: Option<Option<String>>,
 }
 
 fn is_string_list(v: &Value) -> Option<Vec<String>> {
@@ -520,6 +536,14 @@ fn parse_patch(db: &Connection, body: &Value) -> Result<Patch, String> {
             _ => patch.skip_learning = Some(items),
         }
     }
+    if let Some(lang) = b.get("language") {
+        patch.language = Some(match lang {
+            Value::Null => None,
+            Value::String(l) if l.is_empty() => None,
+            Value::String(l) if valid_language(l) => Some(l.clone()),
+            _ => return Err("language must be \"auto\", a two-letter code such as \"en\", or null".into()),
+        });
+    }
     if let Some(p) = b.get("project") {
         match p.as_str().filter(|p| project_known(db, p)) {
             Some(p) => patch.project = Some(p.to_owned()),
@@ -574,6 +598,15 @@ fn apply(config: &mut Value, patch: &Patch, now: &str) {
     }
     if let Some(words) = &patch.words {
         config["words"] = json!(clean_word_list(&json!(words), GLOBAL_WORDS));
+    }
+    match &patch.language {
+        Some(Some(lang)) => config["language"] = json!(lang),
+        Some(None) => {
+            if let Some(o) = config.as_object_mut() {
+                o.remove("language");
+            }
+        }
+        None => {}
     }
     let Some(project) = &patch.project else { return };
     if patch.project_words.is_none() && patch.remove_learned.is_none() && patch.restore_blocked.is_none() && patch.skip_learning.is_none() {
@@ -1095,6 +1128,7 @@ fn view(s: &Server, db: &Connection, project: Option<&str>) -> Value {
         "learnFromChat": config["learn_from_chat"],
         "weeklySummary": config["weekly_summary"],
         "vietnameseFixes": config["vietnamese_fixes"],
+        "language": chosen_language(&config),
         "words": config["words"],
         "projectWords": own["words"],
         "projectLearned": list(&own, "learned").iter().filter(|l| !is_faded(l, now)).collect::<Vec<_>>(),

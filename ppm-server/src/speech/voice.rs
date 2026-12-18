@@ -2927,11 +2927,15 @@ async fn process_voice_message_steps(
         }
     }
 
+    // The recording's own language, else the one chosen in Voice Input, else Whisper detects it.
     let lang = input
         .lang
         .as_deref()
         .filter(|l| valid_lang(l))
-        .unwrap_or("vi");
+        .or_else(|| voice_settings::chosen_language(&cfg))
+        .unwrap_or("auto")
+        .to_owned();
+    let lang = lang.as_str();
     // The voice reply to this message reads its answer in the same language (TS `rememberSpokenLanguage`).
     if let Some(session) = input.session_id.as_deref().filter(|_| lang != "auto") {
         crate::speech::tts::spoken::remember_spoken_language(session, lang, jiff::Timestamp::now().as_millisecond());

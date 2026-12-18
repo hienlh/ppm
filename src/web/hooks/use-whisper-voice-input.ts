@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { getAuthToken } from "@/lib/api-client";
 import { recordingToWav } from "@/lib/voice-wav";
+import { browserLanguage } from "@/lib/voice-language";
 
 /**
  * The chat mic when Settings has it pointed at Whisper on the PPM host.
@@ -16,7 +17,7 @@ import { recordingToWav } from "@/lib/voice-wav";
  * Both still need a secure context — `navigator.mediaDevices` does not exist on
  * a plain-HTTP origin, so neither engine can reach the mic there.
  */
-export function useWhisperVoiceInput(language = "vi") {
+export function useWhisperVoiceInput(language = browserLanguage()) {
   const [isListening, setIsListening] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);

@@ -172,7 +172,7 @@ async fn post_test(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let lang = q.get("lang").map(String::as_str).unwrap_or("vi");
+    let lang = q.get("lang").map(String::as_str).unwrap_or("auto");
     if !valid_lang(lang) {
         return err_resp(StatusCode::BAD_REQUEST, "invalid lang");
     }
@@ -225,7 +225,7 @@ async fn post_transcribe(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let lang = q.get("lang").map(String::as_str).unwrap_or("vi");
+    let lang = q.get("lang").map(String::as_str).unwrap_or("auto");
     if !valid_lang(lang) {
         return err_resp(StatusCode::BAD_REQUEST, "invalid lang");
     }
