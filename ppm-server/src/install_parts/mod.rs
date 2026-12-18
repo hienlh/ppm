@@ -213,6 +213,12 @@ fn take(root: &Path, exe_dir: &Path, name: &str) -> Result<(), String> {
 
 const REGISTRY: &str = crate::ops::upgrade::NPM_REGISTRY;
 
+/// Runs file moves and other blocking work (a rename may retry for seconds while an antivirus scans a new executable)
+/// on a blocking thread, never on the server's async threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
 async fn fetch_part(part: Part, exe_dir: &Path, home: &Path, platform: &str, stage: &Path) -> Result<(), String> {
     let progress = |received: u64, total: u64| update(|s| (s.received_bytes, s.total_bytes) = (received, total));
     update(|s| (s.part, s.received_bytes, s.total_bytes) = (Some(part), 0, 0));
@@ -221,27 +227,38 @@ async fn fetch_part(part: Part, exe_dir: &Path, home: &Path, platform: &str, sta
         Part::App => {
             let name = format!("{}-{platform}", crate::ops::upgrade::NPM_PACKAGE);
             let root = npm::fetch(REGISTRY, &name, crate::ops::upgrade::VERSION, stage, progress).await?;
-            let _ = std::fs::write(root.join("app").join(APP_VERSION_FILE), crate::ops::upgrade::VERSION);
-            take(&root, exe_dir, "app")?;
-            take(&root, exe_dir, if cfg!(windows) { "ppm-walk.exe" } else { "ppm-walk" })
+            let dir = exe_dir.to_path_buf();
+            blocking(move || {
+                let _ = std::fs::write(root.join("app").join(APP_VERSION_FILE), crate::ops::upgrade::VERSION);
+                take(&root, &dir, "app")?;
+                take(&root, &dir, if cfg!(windows) { "ppm-walk.exe" } else { "ppm-walk" })
+            })
+            .await
         }
         Part::Sdk => {
             let root = npm::fetch(REGISTRY, "@anthropic-ai/claude-agent-sdk", ppm_sdk_host::SDK_VERSION, stage, progress).await?;
             let to = sdk_dir(exe_dir);
-            std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
-            rename_with_retry(&root, &to)
+            blocking(move || {
+                std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
+                rename_with_retry(&root, &to)
+            })
+            .await
         }
         Part::ClaudeCli => {
             let raw = std::fs::read(sdk_dir(exe_dir).join("package.json")).map_err(|e| format!("the SDK is not in place: {e}"))?;
             let pkg: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
             let version = pinned_cli_version(&pkg, platform).ok_or_else(|| format!("the SDK pins no Claude CLI for {platform}"))?;
             let root = npm::fetch(REGISTRY, &cli_package(platform), &version, stage, progress).await?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(root.join("claude"), std::fs::Permissions::from_mode(0o755));
-            }
-            rename_with_retry(&root, &cli_dir(exe_dir, platform))
+            let to = cli_dir(exe_dir, platform);
+            blocking(move || {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(root.join("claude"), std::fs::Permissions::from_mode(0o755));
+                }
+                rename_with_retry(&root, &to)
+            })
+            .await
         }
     }
 }
@@ -256,7 +273,7 @@ async fn complete(missing: &[Part], exe_dir: &Path, home: &Path, platform: &str)
         let stage = base.join(format!(".parts-stage-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
         let result = fetch_part(part, exe_dir, home, platform, &stage).await;
-        let _ = std::fs::remove_dir_all(&stage);
+        let _ = blocking(move || Ok(std::fs::remove_dir_all(&stage).unwrap_or(()))).await;
         result.map_err(|e| format!("{part:?}: {e}"))?;
         log_info!("install-parts", "{part:?} is in place");
     }
@@ -275,28 +292,87 @@ fn sweep_stale_stages(dirs: &[PathBuf]) {
     }
 }
 
-/// Starts fetching what this install lacks, in the background, at server start. Does nothing when nothing is missing.
-/// Once every part is in place it asks the supervisor to restart the server, so the hosts start on the full folder.
+/// Where a failed fetch is remembered, so a server that keeps restarting does not download 100+ MB each time.
+fn failure_record(home: &Path) -> PathBuf {
+    home.join("runtime").join("parts-failed.json")
+}
+
+/// How long after a failed fetch a start leaves it alone (Settings → Updates can try again sooner).
+const FAILED_BACKOFF_MS: u64 = 60 * 60 * 1000;
+
+fn failed_recently(home: &Path) -> Option<String> {
+    let raw = std::fs::read(failure_record(home)).ok()?;
+    let rec: Value = serde_json::from_slice(&raw).ok()?;
+    let at = rec["at"].as_u64()?;
+    (crate::supervisor::start_reason::now_ms().saturating_sub(at) < FAILED_BACKOFF_MS)
+        .then(|| rec["error"].as_str().unwrap_or("an earlier fetch failed").to_owned())
+}
+
+/// Whether the server must restart once `missing` is in place: only when a part the hosts start from was missing
+/// (`app/`, the SDK, Bun). Without them no chat could have run, so the restart cuts none; a missing Claude CLI alone
+/// is found by the next chat without one.
+fn needs_restart(missing: &[Part]) -> bool {
+    missing.iter().any(|p| *p != Part::ClaudeCli)
+}
+
+/// Asks the supervisor for the restart, again while another command holds it ("busy"), for up to ten minutes.
+async fn ask_restart(home: &Path) -> &'static str {
+    for _ in 0..20 {
+        let asked = crate::network::supervisor_state::request_server_restart(home);
+        if asked != "busy" {
+            return asked;
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+    "busy"
+}
+
+/// Starts fetching what this install lacks, in the background, at server start (or again from `retry`). Does nothing
+/// when nothing is missing. Once every part is in place it asks the supervisor to restart the server when the hosts
+/// need it (`needs_restart`).
 pub(crate) fn start_if_needed(home: PathBuf) {
+    start(home, false);
+}
+
+fn start(home: PathBuf, retried: bool) {
     let Some(exe_dir) = exe_dir() else { return };
     let Ok(platform) = crate::ops::upgrade::npm_platform() else { return };
-    let completable = completable(&exe_dir, &home, !cfg!(debug_assertions));
-    let cli_overridden = std::env::var_os("PPM_RS_CLAUDE_CLI").is_some_and(|v| !v.is_empty());
-    let path_bun_ok = if cfg!(debug_assertions) { true } else { bun::path_bun_ok() };
-    let check = move |exe_dir: &Path, home: &Path| missing_parts(exe_dir, home, platform, completable, path_bun_ok, cli_overridden);
-    let missing = check(&exe_dir, &home);
-    sweep_stale_stages(&[exe_dir.clone(), home.join("runtime")]);
-    if missing.is_empty() {
-        update(|s| s.done = true);
-        return;
-    }
-    log_info!("install-parts", "missing beside {}: {missing:?}; fetching them", exe_dir.display());
-    update(|s| *s = Status { missing: missing.clone(), running: true, ..Status::default() });
     tokio::spawn(async move {
+        // Reading the folder and asking `bun --version` block: off the server's async threads.
+        let (dir, h) = (exe_dir.clone(), home.clone());
+        let detected = tokio::task::spawn_blocking(move || {
+            let completable = completable(&dir, &h, !cfg!(debug_assertions));
+            let cli_overridden = std::env::var_os("PPM_RS_CLAUDE_CLI").is_some_and(|v| !v.is_empty());
+            let path_bun_ok = cfg!(debug_assertions) || bun::path_bun_ok();
+            sweep_stale_stages(&[dir.clone(), h.join("runtime")]);
+            let missing = missing_parts(&dir, &h, platform, completable, path_bun_ok, cli_overridden);
+            (completable, cli_overridden, path_bun_ok, missing)
+        })
+        .await;
+        let Ok((completable, cli_overridden, path_bun_ok, missing)) = detected else { return };
+        if missing.is_empty() {
+            let _ = std::fs::remove_file(failure_record(&home));
+            update(|s| *s = Status { done: true, ..Status::default() });
+            return;
+        }
+        if !retried {
+            if let Some(why) = failed_recently(&home) {
+                log_info!("install-parts", "missing {missing:?}, but the last fetch failed within the hour ({why}); not trying again yet");
+                update(|s| *s = Status { missing: missing.clone(), error: Some(why), ..Status::default() });
+                return;
+            }
+        }
+        log_info!("install-parts", "missing beside {}: {missing:?}; fetching them", exe_dir.display());
+        update(|s| *s = Status { missing: missing.clone(), running: true, ..Status::default() });
         let mut result = complete(&missing, &exe_dir, &home, platform).await;
         // A part fetched but still not seen would make every start fetch it again and restart: never restart then.
         if result.is_ok() {
-            let left = check(&exe_dir, &home);
+            let (dir, h) = (exe_dir.clone(), home.clone());
+            let left = tokio::task::spawn_blocking(move || {
+                missing_parts(&dir, &h, platform, completable, path_bun_ok, cli_overridden)
+            })
+            .await
+            .unwrap_or_default();
             if !left.is_empty() {
                 result = Err(format!("still missing after the fetch: {left:?}"));
             }
@@ -310,13 +386,23 @@ pub(crate) fn start_if_needed(home: PathBuf) {
         });
         match result {
             Ok(()) => {
+                let _ = std::fs::remove_file(failure_record(&home));
                 if completable {
                     let _ = std::fs::write(exe_dir.join(MARKER), format!("{{\"version\":\"{}\"}}\n", crate::ops::upgrade::VERSION));
                 }
-                let asked = crate::network::supervisor_state::request_server_restart(&home);
-                log_info!("install-parts", "every part is in place; server restart: {asked}");
+                if needs_restart(&missing) {
+                    let asked = ask_restart(&home).await;
+                    log_info!("install-parts", "every part is in place; server restart: {asked}");
+                } else {
+                    log_info!("install-parts", "every part is in place");
+                }
             }
-            Err(e) => log_warn!("install-parts", "could not finish the install: {e}"),
+            Err(e) => {
+                let _ = std::fs::create_dir_all(home.join("runtime"));
+                let rec = serde_json::json!({ "at": crate::supervisor::start_reason::now_ms(), "error": e });
+                let _ = std::fs::write(failure_record(&home), rec.to_string());
+                log_warn!("install-parts", "could not finish the install: {e}");
+            }
         }
     });
 }
@@ -330,7 +416,7 @@ pub(crate) fn retry(home: PathBuf) -> Result<(), String> {
     if s.done {
         return Err("nothing is missing".into());
     }
-    start_if_needed(home);
+    start(home, true);
     Ok(())
 }
 

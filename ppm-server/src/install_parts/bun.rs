@@ -98,15 +98,20 @@ pub(crate) async fn install(home: &Path, platform: &str, stage: &Path, on_progre
         .await
         .map_err(|e| e.to_string())??;
     let _ = std::fs::remove_file(&archive);
-    match version_of(&staged) {
-        Some(v) if v == PINNED_VERSION => {}
-        Some(v) => return Err(format!("the downloaded Bun reports {v}, not {PINNED_VERSION}")),
-        None => return Err("the downloaded Bun does not start".into()),
-    }
-    let dir = target.parent().ok_or("no folder for Bun")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    super::rename_with_retry(&staged, &target)?;
-    Ok(target)
+    // Starting it and moving it into place block (a rename retries while an antivirus scans the new file).
+    tokio::task::spawn_blocking(move || {
+        match version_of(&staged) {
+            Some(v) if v == PINNED_VERSION => {}
+            Some(v) => return Err(format!("the downloaded Bun reports {v}, not {PINNED_VERSION}")),
+            None => return Err("the downloaded Bun does not start".into()),
+        }
+        let dir = target.parent().ok_or("no folder for Bun")?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        super::rename_with_retry(&staged, &target)?;
+        Ok(target)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Writes the one `bun[.exe]` entry of a Bun release zip (`bun-<os>-<arch>/bun`) to `dest`: no other entry, no path
