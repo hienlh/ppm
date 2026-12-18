@@ -1,0 +1,18 @@
+{
+  "ok": true,
+  "binary": "D:\\ppm-rs-0e024d01b-stage\\ppm-server.exe",
+  "port": 3375,
+  "steps": [
+    "design create gives a design to share",
+    "create refuses without a public address, and makes nothing",
+    "the address route reads where PPM is reachable",
+    "--mode review refuses when the review-only address is off",
+    "--days takes only 1, 7 or 30",
+    "create: link 8373c0247179, 30 days, http://127.0.0.1:3375/s/<code>",
+    "list (table) shows the id, label and url",
+    "list --json: the one active link with its url and design",
+    "the link opens: /info 200, page served",
+    "revoke: the link stops opening and leaves the active list",
+    "revoke of an unknown id fails with a clear message"
+  ]
+}
