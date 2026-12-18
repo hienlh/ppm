@@ -11,6 +11,9 @@ import { collectGallery, GALLERY_ITEM_ATTR } from "@/lib/image-gallery";
 import { useDiagramOverlay } from "@/stores/diagram-overlay-store";
 import { getAuthToken } from "@/lib/api-client";
 import { basename } from "@/lib/utils";
+import { openChatSession } from "@/lib/open-chat-session";
+import { parseChatLink } from "@/lib/journal/journal-format";
+import { toast } from "sonner";
 import { normalizeMathDelimiters } from "@/lib/markdown-math-delimiters";
 import { MdContext, useMdContext, AssistantContentContext, LOCAL_PATH_RE, markdownUrlTransform, parseMarkdownFileTarget } from "./markdown-context";
 import { useMarkdownFileNavigation } from "./use-markdown-file-navigation";
@@ -133,6 +136,19 @@ function MdLink({ href, children, node, ...props }: any) {
     return <LocalPathLink path={localPath} line={lineFromProp(node.properties.dataPpmLocalLine)}>{children}</LocalPathLink>;
   }
   const external = Boolean(href?.match(/^(https?:)?\/\//i));
+  // A relative link to another chat, `/project/<name>/chat/[<provider>/]<id>`, which an AI writes
+  // for a chat it names. Asked before the file reading, which takes any `/…` path for a file.
+  const chat = !external ? parseChatLink(href) : null;
+  if (chat) {
+    return (
+      <a href={href} onClick={(e: React.MouseEvent) => {
+        e.preventDefault();
+        void openChatSession({ projectName: chat.project, sessionId: chat.sessionId, providerId: chat.providerId }).then((ok) => {
+          if (!ok) toast.error(`${chat.project} is not a project in this PPM any more.`);
+        });
+      }} {...props}>{children}</a>
+    );
+  }
   const target = !external && href ? parseMarkdownFileTarget(href) : null;
   if (card && !target) return <CardLink href={href} node={node} {...props}>{children}</CardLink>;
   if (external) {
