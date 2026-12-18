@@ -6,6 +6,8 @@ pub(crate) mod links;
 pub(crate) mod restore;
 pub(crate) mod snapshots;
 pub(crate) mod tools;
+#[cfg(test)]
+mod tools_tests;
 use crate::Server;
 use axum::{
     body::Body,
