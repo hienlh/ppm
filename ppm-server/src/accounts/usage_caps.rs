@@ -40,6 +40,10 @@ pub(crate) enum Window {
     Session,
     Weekly,
     Fable,
+    /// Weekly use gained since 00:00 local time, in points of the week.
+    DailyWeek,
+    /// Use of 5-hour windows added up since 00:00 local time, in points of one window (so it may pass 100).
+    Daily5h,
 }
 
 impl Window {
@@ -48,6 +52,8 @@ impl Window {
             Window::Session => "session",
             Window::Weekly => "weekly",
             Window::Fable => "fable",
+            Window::DailyWeek => "dailyWeek",
+            Window::Daily5h => "daily5h",
         }
     }
     pub(crate) fn label(self) -> &'static str {
@@ -55,66 +61,95 @@ impl Window {
             Window::Session => "5-hour",
             Window::Weekly => "weekly",
             Window::Fable => "Fable weekly",
+            Window::DailyWeek => "daily (share of the week)",
+            Window::Daily5h => "daily (5-hour windows)",
         }
     }
 }
 
-/// An account's caps, whole percent, 100 when unset.
+/// An account's caps, whole percent. The three windows read 100 when unset; `daily_week` too. `daily_5h` is `None` when
+/// unset, because 100 is a cap that means something there (one window's worth in a day).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Caps {
     pub session: u8,
     pub weekly: u8,
     pub fable: u8,
+    pub daily_week: u8,
+    pub daily_5h: Option<u16>,
 }
+
+/// The most a `daily5h` cap may be: ten windows' worth of a day.
+pub(crate) const DAILY_5H_MAX: u64 = 1000;
 
 impl Caps {
     pub(crate) fn of(record: &Value) -> Caps {
-        let get = |k: &str| record["usageCaps"][k].as_u64().filter(|v| (1..=100).contains(v)).map_or(100, |v| v as u8);
-        Caps { session: get("session"), weekly: get("weekly"), fable: get("fable") }
+        Caps::of_caps(&record["usageCaps"])
     }
-    fn get(&self, w: Window) -> u8 {
+    /// From a `usageCaps` object (an account's own, or one Antigravity model group's).
+    pub(crate) fn of_caps(caps: &Value) -> Caps {
+        let get = |k: &str| caps[k].as_u64().filter(|v| (1..=100).contains(v)).map_or(100, |v| v as u8);
+        let daily_5h = caps["daily5h"].as_u64().filter(|v| (1..=DAILY_5H_MAX).contains(v)).map(|v| v as u16);
+        Caps { session: get("session"), weekly: get("weekly"), fable: get("fable"), daily_week: get("dailyWeek"), daily_5h }
+    }
+    /// The cap of window `w` in percent, `None` when that window has none.
+    pub(crate) fn limit(&self, w: Window) -> Option<u16> {
+        let below = |v: u8| (v < 100).then_some(u16::from(v));
         match w {
-            Window::Session => self.session,
-            Window::Weekly => self.weekly,
-            Window::Fable => self.fable,
+            Window::Session => below(self.session),
+            Window::Weekly => below(self.weekly),
+            Window::Fable => below(self.fable),
+            Window::DailyWeek => below(self.daily_week),
+            Window::Daily5h => self.daily_5h,
         }
     }
-    /// Any cap below 100: only then is the account checked at all.
+    /// Any cap set: only then is the account checked at all.
     pub(crate) fn any(&self) -> bool {
-        self.session < 100 || self.weekly < 100 || self.fable < 100
+        [Window::Session, Window::Weekly, Window::Fable, Window::DailyWeek, Window::Daily5h].iter().any(|w| self.limit(*w).is_some())
+    }
+    /// Whether one of the two daily caps is set (the day's readings are loaded only then).
+    pub(crate) fn any_daily(&self) -> bool {
+        self.daily_week < 100 || self.daily_5h.is_some()
     }
 }
 
-/// Merges `patch` (`{"session": 95, "weekly": null, ...}`) into `record["usageCaps"]`. `null` puts a window back to
-/// 100. Codex has no Fable window (`fable_allowed`).
+/// Merges `patch` (`{"session": 95, "weekly": null, "dailyWeek": 20, "daily5h": 150}`) into `record["usageCaps"]`.
+/// `null` puts a window back to unset. Codex has no Fable window (`fable_allowed`). The three windows and `dailyWeek`
+/// take 1–100 and store nothing for 100; `daily5h` takes 1–1000 and stores 100 too (it is a cap, not "off").
 pub(crate) fn apply_patch(record: &mut Value, patch: &Value, fable_allowed: bool) -> Result<(), String> {
     let Some(map) = patch.as_object() else {
         return Err("usageCaps must be an object".into());
     };
     let mut caps = record["usageCaps"].as_object().cloned().unwrap_or_default();
-    for (k, v) in map {
-        if !matches!(k.as_str(), "session" | "weekly") && !(fable_allowed && k == "fable") {
-            return Err(format!("usageCaps.{k} is not a cap this account has"));
-        }
-        if v.is_null() {
-            caps.remove(k);
-            continue;
-        }
-        let Some(n) = v.as_u64().filter(|n| (1..=100).contains(n)) else {
-            return Err(format!("usageCaps.{k} must be a whole number from 1 to 100"));
-        };
-        if n == 100 {
-            caps.remove(k);
-        } else {
-            caps.insert(k.clone(), json!(n));
-        }
-    }
+    patch_caps(&mut caps, map, fable_allowed)?;
     if caps.is_empty() {
         if let Some(o) = record.as_object_mut() {
             o.remove("usageCaps");
         }
     } else {
         record["usageCaps"] = Value::Object(caps);
+    }
+    Ok(())
+}
+
+/// The merge of `apply_patch` on one caps object (an account's, or one Antigravity model group's).
+pub(crate) fn patch_caps(caps: &mut serde_json::Map<String, Value>, patch: &serde_json::Map<String, Value>, fable_allowed: bool) -> Result<(), String> {
+    for (k, v) in patch {
+        if !matches!(k.as_str(), "session" | "weekly" | "dailyWeek" | "daily5h") && !(fable_allowed && k == "fable") {
+            return Err(format!("usageCaps.{k} is not a cap this account has"));
+        }
+        if v.is_null() {
+            caps.remove(k);
+            continue;
+        }
+        let max = if k == "daily5h" { DAILY_5H_MAX } else { 100 };
+        let Some(n) = v.as_u64().filter(|n| (1..=max).contains(n)) else {
+            return Err(format!("usageCaps.{k} must be a whole number from 1 to {max}"));
+        };
+        if n == 100 && k != "daily5h" {
+            caps.remove(k);
+        } else {
+            caps.insert(k.clone(), json!(n));
+        }
     }
     Ok(())
 }
@@ -140,6 +175,7 @@ impl Sample {
             Window::Session => self.session,
             Window::Weekly => self.weekly,
             Window::Fable => self.fable,
+            Window::DailyWeek | Window::Daily5h => None,
         }
     }
 }
@@ -173,7 +209,7 @@ pub(crate) fn sample_of(usage: &Value, at_ms: i64) -> Sample {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CapBlock {
     pub window: Window,
-    pub cap: u8,
+    pub cap: u16,
     /// Percent, as last read.
     pub used: f64,
     /// Percent, projected to the next reading.
@@ -205,19 +241,10 @@ fn rate(w: Window, newest: &Sample, history: &[Sample]) -> Option<f64> {
     Some(((now_b.util - older.1.util) * 100.0 / minutes).max(0.0))
 }
 
-fn window_block(w: Window, cap: u8, newest: &Sample, history: &[Sample], now_ms: i64) -> Option<CapBlock> {
-    if cap >= 100 {
-        return None;
-    }
-    let b = newest.bucket(w)?;
-    // A window that has reset since the reading is empty until it is read again.
-    if b.resets_ms.is_some_and(|r| r <= now_ms) {
-        return None;
-    }
-    let used = b.util * 100.0;
-    let age_min = ((now_ms - newest.at_ms).max(0)) as f64 / 60_000.0;
+/// The block of one window (`w`) whose use is `used` percent now, rising `rate` points a minute, read `age_min`
+/// minutes ago; `None` while it is under `cap` and no projection crosses it.
+fn make_block(w: Window, cap: u16, used: f64, r: Option<f64>, age_min: f64, resets_ms: Option<i64>) -> Option<CapBlock> {
     let cap_f = f64::from(cap);
-    let r = rate(w, newest, history);
     let projected = match r {
         Some(r) if age_min <= RATE_MAX_AGE_MIN => used + r * (age_min + LOOK_AHEAD_MIN),
         _ if age_min > FLAT_MARGIN_AFTER_MIN => used + FLAT_MARGIN,
@@ -228,22 +255,133 @@ fn window_block(w: Window, cap: u8, newest: &Sample, history: &[Sample], now_ms:
     if !reached && projected < cap_f {
         return None;
     }
-    Some(CapBlock { window: w, cap, used, projected, rate: r, age_min, resets_ms: b.resets_ms, early: !reached })
+    Some(CapBlock { window: w, cap, used, projected, rate: r, age_min, resets_ms, early: !reached })
+}
+
+fn window_block(w: Window, cap: u16, newest: &Sample, history: &[Sample], now_ms: i64) -> Option<CapBlock> {
+    let b = newest.bucket(w)?;
+    // A window that has reset since the reading is empty until it is read again.
+    if b.resets_ms.is_some_and(|r| r <= now_ms) {
+        return None;
+    }
+    let age_min = ((now_ms - newest.at_ms).max(0)) as f64 / 60_000.0;
+    make_block(w, cap, b.util * 100.0, rate(w, newest, history), age_min, b.resets_ms)
+}
+
+// ---- The two daily caps ------------------------------------------------------------------------------------------
+
+/// The readings of today (since 00:00 local time) and, for a source that stores every reading, the last one before it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Day {
+    /// Oldest first.
+    pub today: Vec<Sample>,
+    /// The last reading before 00:00 (Claude only: its rows are one per reading, so it is where the day starts). A
+    /// snapshot row can stretch across midnight when nothing changed, so for Codex and Antigravity the first row of
+    /// today is the start instead, which can only under-count.
+    pub before: Option<Sample>,
+    /// The next 00:00, when the day's caps open again.
+    pub ends_ms: i64,
+}
+
+/// `[start, end)` of the local day holding `now_ms`.
+pub(crate) fn day_bounds(now_ms: i64) -> (i64, i64) {
+    day_bounds_in(now_ms, &chrono::Local)
+}
+
+pub(crate) fn day_bounds_in<Tz: chrono::TimeZone>(now_ms: i64, tz: &Tz) -> (i64, i64) {
+    use chrono::TimeZone;
+    let day = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_default().with_timezone(tz).date_naive();
+    // A midnight that does not exist (a clock that skips it) is the first moment after the gap.
+    let midnight = |d: chrono::NaiveDate| {
+        let mut t = d.and_hms_opt(0, 0, 0).unwrap_or_default();
+        for _ in 0..180 {
+            if let Some(at) = tz.from_local_datetime(&t).earliest() {
+                return at.timestamp_millis();
+            }
+            t += chrono::Duration::minutes(1);
+        }
+        d.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc().timestamp_millis()
+    };
+    (midnight(day), midnight(day.succ_opt().unwrap_or(day)))
+}
+
+fn same_window(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= SAME_WINDOW_MS,
+        // A missing reset time is "not known", never "a new window".
+        _ => true,
+    }
+}
+
+/// Points of the week used since 00:00: the weekly figure now minus the one the day started on. A week that reset during
+/// the day started it empty.
+pub(crate) fn daily_week_used(day: &Day) -> Option<f64> {
+    let now = day.today.last()?.weekly?;
+    let base = day.before.as_ref().and_then(|s| s.weekly).or_else(|| day.today.first().and_then(|s| s.weekly))?;
+    let start = if same_window(base.resets_ms, now.resets_ms) { base.util } else { 0.0 };
+    Some(((now.util - start) * 100.0).max(0.0))
+}
+
+/// Points of 5-hour windows used since 00:00, summed over the day's readings. Inside one window only a rise above the
+/// highest figure already seen counts (two readings of one window can round differently, so a dip then a recovery is
+/// not use); a new window (its reset time moved) counts from empty.
+pub(crate) fn daily_5h_used(day: &Day) -> Option<f64> {
+    let seed = day.before.as_ref().and_then(|s| s.session).or_else(|| day.today.first().and_then(|s| s.session))?;
+    let (mut high, mut resets, mut total) = (seed.util, seed.resets_ms, 0.0);
+    for b in day.today.iter().filter_map(|s| s.session) {
+        if same_window(resets, b.resets_ms) {
+            total += (b.util - high).max(0.0);
+            high = high.max(b.util);
+            resets = resets.or(b.resets_ms);
+        } else {
+            total += b.util;
+            high = b.util;
+            resets = b.resets_ms;
+        }
+    }
+    Some(total * 100.0)
+}
+
+fn daily_used(w: Window, day: &Day) -> Option<f64> {
+    match w {
+        Window::DailyWeek => daily_week_used(day),
+        Window::Daily5h => daily_5h_used(day),
+        _ => None,
+    }
+}
+
+fn daily_block(w: Window, cap: u16, day: &Day, newest: &Sample, history: &[Sample], now_ms: i64) -> Option<CapBlock> {
+    let used = daily_used(w, day)?;
+    let from = if w == Window::DailyWeek { Window::Weekly } else { Window::Session };
+    let age_min = ((now_ms - newest.at_ms).max(0)) as f64 / 60_000.0;
+    make_block(w, cap, used, rate(from, newest, history), age_min, Some(day.ends_ms))
 }
 
 /// What holds the account back, if anything: of the windows over their cap, the one that resets last (the account
 /// is free only once every one of them is), a window whose reading has reached its cap named before one that is only
 /// projected to. The Fable window counts only for a Fable turn.
 pub(crate) fn verdict(caps: &Caps, newest: Option<&Sample>, history: &[Sample], now_ms: i64, fable_turn: bool) -> Option<CapBlock> {
+    verdict_day(caps, newest, history, None, now_ms, fable_turn)
+}
+
+/// `verdict` with the day's readings, for the two daily caps (without them those are not checked).
+pub(crate) fn verdict_day(caps: &Caps, newest: Option<&Sample>, history: &[Sample], day: Option<&Day>, now_ms: i64, fable_turn: bool) -> Option<CapBlock> {
     let newest = newest?;
     if !caps.any() {
         return None;
     }
     let windows: &[Window] = if fable_turn { &[Window::Session, Window::Weekly, Window::Fable] } else { &[Window::Session, Window::Weekly] };
-    windows
-        .iter()
-        .filter_map(|w| window_block(*w, caps.get(*w), newest, history, now_ms))
-        .max_by_key(|b| (!b.early, b.resets_ms.unwrap_or(i64::MAX)))
+    let mut blocks: Vec<CapBlock> =
+        windows.iter().filter_map(|w| caps.limit(*w).and_then(|cap| window_block(*w, cap, newest, history, now_ms))).collect();
+    if let Some(day) = day {
+        let today = day.today.last().unwrap_or(newest);
+        for w in [Window::DailyWeek, Window::Daily5h] {
+            if let Some(cap) = caps.limit(w) {
+                blocks.extend(daily_block(w, cap, day, today, history, now_ms));
+            }
+        }
+    }
+    blocks.into_iter().max_by_key(|b| (!b.early, b.resets_ms.unwrap_or(i64::MAX)))
 }
 
 /// "back 21:40" / "back Mon 07:00", in the server's local time.
@@ -331,35 +469,63 @@ fn block_json(b: &CapBlock, label: &str, now_ms: i64) -> Value {
 pub(crate) fn unchecked(caps: &Caps, newest: Option<&Sample>) -> Vec<Window> {
     [Window::Session, Window::Weekly, Window::Fable]
         .into_iter()
-        .filter(|w| caps.get(*w) < 100 && newest.and_then(|s| s.bucket(*w)).is_none())
+        .filter(|w| caps.limit(*w).is_some() && newest.and_then(|s| s.bucket(*w)).is_none())
+        .collect()
+}
+
+/// The daily caps that cannot be checked: no reading since 00:00 (`false`), or readings today with no figure for that
+/// window (`true`).
+pub(crate) fn unchecked_daily(caps: &Caps, day: Option<&Day>) -> Vec<(Window, bool)> {
+    [Window::DailyWeek, Window::Daily5h]
+        .into_iter()
+        .filter(|w| caps.limit(*w).is_some() && !day.is_some_and(|d| daily_used(*w, d).is_some()))
+        .map(|w| (w, day.is_some_and(|d| !d.today.is_empty())))
         .collect()
 }
 
 /// Why a cap is not checked: "no usage has been read yet" / "its last usage reading has no weekly figure".
 pub(crate) fn unchecked_reason(w: Window, read_at_all: bool) -> String {
-    if read_at_all { format!("its last usage reading has no {} figure", w.label()) } else { "no usage has been read yet".into() }
+    match (w, read_at_all) {
+        (Window::DailyWeek | Window::Daily5h, false) => "no usage has been read since 00:00 today".into(),
+        (Window::DailyWeek, true) => "today's readings have no weekly figure".into(),
+        (Window::Daily5h, true) => "today's readings have no 5-hour figure".into(),
+        (_, true) => format!("its last usage reading has no {} figure", w.label()),
+        (_, false) => "no usage has been read yet".into(),
+    }
 }
 
 /// "Lan: weekly cap 95% is not checked: no usage has been read yet, so PPM may spend past it."
-pub(crate) fn unchecked_message(label: &str, w: Window, cap: u8, read_at_all: bool) -> String {
+pub(crate) fn unchecked_message(label: &str, w: Window, cap: u16, read_at_all: bool) -> String {
     format!("{label}: {} cap {cap}% is not checked: {}, so PPM may spend past it.", w.label(), unchecked_reason(w, read_at_all))
 }
 
-/// `capState` for the account card: what holds it back for every turn, what holds it back for Fable turns only, and
-/// the caps it cannot check (`unchecked`).
-pub(crate) fn state_json(record: &Value, newest: Option<&Sample>, history: &[Sample], now_ms: i64) -> Value {
-    let caps = Caps::of(record);
-    let label = record["label"].as_str().or(record["email"].as_str()).unwrap_or("This account");
-    let all = verdict(&caps, newest, history, now_ms, false);
-    let fable = if all.is_none() { verdict(&caps, newest, history, now_ms, true).filter(|b| b.window == Window::Fable) } else { None };
-    let unchecked: Vec<Value> = unchecked(&caps, newest)
+/// `capState` for the account card: what holds it back for every turn, what holds it back for Fable turns only, the
+/// caps it cannot check (`unchecked`), and what the daily caps have counted so far today (`dailyUsed`).
+pub(crate) fn state_json(record: &Value, newest: Option<&Sample>, history: &[Sample], day: Option<&Day>, now_ms: i64) -> Value {
+    state_json_of(&Caps::of(record), &label_of(record), newest, history, day, now_ms)
+}
+
+/// `state_json` for caps held apart from the record (one Antigravity model group's).
+pub(crate) fn state_json_of(caps: &Caps, label: &str, newest: Option<&Sample>, history: &[Sample], day: Option<&Day>, now_ms: i64) -> Value {
+    let all = verdict_day(caps, newest, history, day, now_ms, false);
+    let fable = if all.is_none() { verdict_day(caps, newest, history, day, now_ms, true).filter(|b| b.window == Window::Fable) } else { None };
+    let mut unchecked: Vec<Value> = unchecked(caps, newest)
         .into_iter()
-        .map(|w| json!({"window": w.key(), "cap": caps.get(w), "reason": unchecked_reason(w, newest.is_some()), "message": unchecked_message(label, w, caps.get(w), newest.is_some())}))
+        .map(|w| {
+            let cap = caps.limit(w).unwrap_or(100);
+            json!({"window": w.key(), "cap": cap, "reason": unchecked_reason(w, newest.is_some()), "message": unchecked_message(label, w, cap, newest.is_some())})
+        })
         .collect();
+    unchecked.extend(unchecked_daily(caps, day).into_iter().map(|(w, read)| {
+        let cap = caps.limit(w).unwrap_or(100);
+        json!({"window": w.key(), "cap": cap, "reason": unchecked_reason(w, read), "message": unchecked_message(label, w, cap, read)})
+    }));
+    let used = |w: Window| caps.limit(w).and_then(|_| day.and_then(|d| daily_used(w, d))).map(|u| (u * 10.0).round() / 10.0);
     json!({
         "blocked": all.as_ref().map(|b| block_json(b, label, now_ms)),
         "fableBlocked": fable.as_ref().map(|b| block_json(b, label, now_ms)),
         "unchecked": unchecked,
+        "dailyUsed": {"dailyWeek": used(Window::DailyWeek), "daily5h": used(Window::Daily5h)},
     })
 }
 
@@ -371,6 +537,20 @@ pub(crate) fn is_fable_model(model: Option<&str>) -> bool {
 // ---- Readings from the database ----------------------------------------------------------------------------------
 
 const HISTORY_ROWS: i64 = 16;
+/// Rows read for one day: a reading every 30 s for 24 h, far more than the 5-minute sweep writes.
+const DAY_ROWS: i64 = 3000;
+
+/// `recorded_at`'s own format (UTC, no zone), a minute earlier than `ms` so a row written in another spelling of the
+/// same instant is still read; callers then compare the parsed time.
+fn db_time_before(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms - 60_000).unwrap_or_default().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn claude_sample_of_row(recorded: &str, raw: &str) -> Option<Sample> {
+    let usage = serde_json::from_str::<Value>(raw).ok()?;
+    let at = usage["lastFetchedAt"].as_str().and_then(parse_ms).or_else(|| parse_ms(recorded))?;
+    Some(sample_of(&usage, at))
+}
 
 /// A Claude account's newest reading and the ones before it, newest first (`managed_usage`, one row per sample).
 pub(crate) fn claude_samples(db: &Connection, id: &str) -> rusqlite::Result<Vec<Sample>> {
@@ -379,37 +559,107 @@ pub(crate) fn claude_samples(db: &Connection, id: &str) -> rusqlite::Result<Vec<
     let mut out = Vec::new();
     for row in rows {
         let (recorded, raw) = row?;
-        let Ok(usage) = serde_json::from_str::<Value>(&raw) else { continue };
-        let Some(at) = usage["lastFetchedAt"].as_str().and_then(parse_ms).or_else(|| parse_ms(&recorded)) else { continue };
-        out.push(sample_of(&usage, at));
+        out.extend(claude_sample_of_row(&recorded, &raw));
     }
     Ok(out)
+}
+
+/// A Claude account's readings since `start_ms` (oldest first) and the last one before it.
+pub(crate) fn claude_day(db: &Connection, id: &str, start_ms: i64, ends_ms: i64) -> rusqlite::Result<Day> {
+    let mut stmt = db.prepare("SELECT recorded_at, usage FROM managed_usage WHERE account_id=?1 AND recorded_at>=?2 ORDER BY id DESC LIMIT ?3")?;
+    let rows = stmt.query_map(rusqlite::params![id, db_time_before(start_ms), DAY_ROWS], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut today = Vec::new();
+    let mut earlier = Vec::new();
+    for row in rows {
+        let (recorded, raw) = row?;
+        if let Some(sample) = claude_sample_of_row(&recorded, &raw) {
+            if sample.at_ms >= start_ms { today.push(sample) } else { earlier.push(sample) }
+        }
+    }
+    today.reverse();
+    let mut before = earlier.into_iter().max_by_key(|s| s.at_ms);
+    if before.is_none() {
+        let mut stmt = db.prepare("SELECT recorded_at, usage FROM managed_usage WHERE account_id=?1 AND recorded_at<?2 ORDER BY id DESC LIMIT 1")?;
+        before = stmt
+            .query_row(rusqlite::params![id, db_time_before(start_ms)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .ok()
+            .and_then(|(recorded, raw)| claude_sample_of_row(&recorded, &raw))
+            .filter(|s| s.at_ms < start_ms);
+    }
+    Ok(Day { today, before, ends_ms })
+}
+
+fn snapshot_sample(recorded: &str, fh: Option<f64>, fh_reset: Option<String>, wk: Option<f64>, wk_reset: Option<String>) -> Option<Sample> {
+    let at = parse_ms(recorded)?;
+    let b = |u: Option<f64>, r: Option<String>| u.map(|util| Bucket { util, resets_ms: r.as_deref().and_then(parse_ms) });
+    Some(Sample { at_ms: at, session: b(fh, fh_reset), weekly: b(wk, wk_reset), fable: None })
 }
 
 /// A Codex account's stored readings, newest first (`claude_limit_snapshots`, provider `codex`). A run of unchanged
 /// readings is one row whose `recorded_at` moves forward, so the newest row's time is the last read.
 pub(crate) fn codex_samples(db: &Connection, id: &str) -> rusqlite::Result<Vec<Sample>> {
+    snapshot_samples(db, "codex", id)
+}
+
+pub(crate) fn snapshot_samples(db: &Connection, provider: &str, id: &str) -> rusqlite::Result<Vec<Sample>> {
     crate::antigravity::usage::ensure_snapshots_table(db)?;
     let mut stmt = db.prepare(
         "SELECT recorded_at, five_hour_util, five_hour_resets_at, weekly_util, weekly_resets_at FROM claude_limit_snapshots
-         WHERE provider='codex' AND account_id=? ORDER BY recorded_at DESC, id DESC LIMIT ?",
+         WHERE provider=?1 AND account_id=?2 ORDER BY recorded_at DESC, id DESC LIMIT ?3",
     )?;
-    let rows = stmt.query_map(rusqlite::params![id, HISTORY_ROWS], |r| {
+    let rows = stmt.query_map(rusqlite::params![provider, id, HISTORY_ROWS], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, Option<String>>(4)?))
     })?;
     let mut out = Vec::new();
     for row in rows {
         let (recorded, fh, fh_reset, wk, wk_reset) = row?;
-        let Some(at) = parse_ms(&recorded) else { continue };
-        let b = |u: Option<f64>, r: Option<String>| u.map(|util| Bucket { util, resets_ms: r.as_deref().and_then(parse_ms) });
-        out.push(Sample { at_ms: at, session: b(fh, fh_reset), weekly: b(wk, wk_reset), fable: None });
+        out.extend(snapshot_sample(&recorded, fh, fh_reset, wk, wk_reset));
     }
     Ok(out)
 }
 
+/// The stored readings of `provider`'s account since `start_ms`, oldest first. The day starts on its first row: a row
+/// that began before midnight and was only re-stamped after it (nothing changed) is then the baseline, so the day is
+/// never charged for use it did not make.
+pub(crate) fn snapshot_day(db: &Connection, provider: &str, id: &str, start_ms: i64, ends_ms: i64) -> rusqlite::Result<Day> {
+    crate::antigravity::usage::ensure_snapshots_table(db)?;
+    let mut stmt = db.prepare(
+        "SELECT recorded_at, five_hour_util, five_hour_resets_at, weekly_util, weekly_resets_at FROM claude_limit_snapshots
+         WHERE provider=?1 AND account_id=?2 AND recorded_at>=?3 ORDER BY recorded_at ASC, id ASC LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![provider, id, db_time_before(start_ms), DAY_ROWS], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, Option<String>>(4)?))
+    })?;
+    let mut today = Vec::new();
+    for row in rows {
+        let (recorded, fh, fh_reset, wk, wk_reset) = row?;
+        today.extend(snapshot_sample(&recorded, fh, fh_reset, wk, wk_reset).filter(|s| s.at_ms >= start_ms));
+    }
+    Ok(Day { today, before: None, ends_ms })
+}
+
+/// The newest readings of `provider`'s account, newest first. A provider PPM keeps no readings for answers nothing, so
+/// its caps never hold an account back.
 fn samples(db: &Connection, provider: &str, id: &str) -> Vec<Sample> {
-    let read = if provider == "codex" { codex_samples(db, id) } else { claude_samples(db, id) }; // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+    let read = match provider {
+        "claude" => claude_samples(db, id),
+        "codex" | "antigravity" => snapshot_samples(db, provider, id),
+        _ => Ok(Vec::new()),
+    };
     read.unwrap_or_default()
+}
+
+/// Today's readings of `provider`'s account, only when a daily cap is set.
+fn day_of(db: &Connection, provider: &str, id: &str, caps: &Caps, now_ms: i64) -> Option<Day> {
+    if !caps.any_daily() {
+        return None;
+    }
+    let (start, end) = day_bounds(now_ms);
+    match provider {
+        "claude" => claude_day(db, id, start, end).ok(),
+        "codex" | "antigravity" => snapshot_day(db, provider, id, start, end).ok(),
+        _ => None,
+    }
 }
 
 /// What holds `record` back now, from its stored readings. Unset caps cost no read.
@@ -418,17 +668,22 @@ pub(crate) fn block_for(db: &Connection, provider: &str, record: &Value, now_ms:
     if !caps.any() {
         return None;
     }
-    let s = samples(db, provider, record["id"].as_str().unwrap_or_default());
-    verdict(&caps, s.first(), s.get(1..).unwrap_or(&[]), now_ms, fable_turn)
+    let id = record["id"].as_str().unwrap_or_default();
+    let s = samples(db, provider, id);
+    let day = day_of(db, provider, id, &caps, now_ms);
+    verdict_day(&caps, s.first(), s.get(1..).unwrap_or(&[]), day.as_ref(), now_ms, fable_turn)
 }
 
 /// `capState` of `record` from its stored readings.
 pub(crate) fn state_for(db: &Connection, provider: &str, record: &Value, now_ms: i64) -> Value {
-    if !Caps::of(record).any() {
-        return json!({"blocked": null, "fableBlocked": null, "unchecked": []});
+    let caps = Caps::of(record);
+    if !caps.any() {
+        return json!({"blocked": null, "fableBlocked": null, "unchecked": [], "dailyUsed": {"dailyWeek": null, "daily5h": null}});
     }
-    let s = samples(db, provider, record["id"].as_str().unwrap_or_default());
-    state_json(record, s.first(), s.get(1..).unwrap_or(&[]), now_ms)
+    let id = record["id"].as_str().unwrap_or_default();
+    let s = samples(db, provider, id);
+    let day = day_of(db, provider, id, &caps, now_ms);
+    state_json(record, s.first(), s.get(1..).unwrap_or(&[]), day.as_ref(), now_ms)
 }
 
 /// The label a refusal names an account by.
@@ -536,16 +791,16 @@ mod tests {
         Sample { at_ms: at_min * MIN, session: Some(Bucket { util: session, resets_ms: resets }), weekly: Some(Bucket { util: weekly, resets_ms: resets }), fable: None }
     }
     fn caps(session: u8, weekly: u8) -> Caps {
-        Caps { session, weekly, fable: 100 }
+        Caps { session, weekly, fable: 100, daily_week: 100, daily_5h: None }
     }
 
     #[test]
     fn caps_default_to_100_and_only_whole_numbers_1_to_100_are_kept() {
-        assert_eq!(Caps::of(&json!({})), Caps { session: 100, weekly: 100, fable: 100 });
+        assert_eq!(Caps::of(&json!({})), Caps { session: 100, weekly: 100, fable: 100, daily_week: 100, daily_5h: None });
         assert!(!Caps::of(&json!({"usageCaps":{"session":0,"weekly":101}})).any());
         let mut r = json!({"id":"a"});
         apply_patch(&mut r, &json!({"session":95,"weekly":90}), false).unwrap();
-        assert_eq!(Caps::of(&r), Caps { session: 95, weekly: 90, fable: 100 });
+        assert_eq!(Caps::of(&r), Caps { session: 95, weekly: 90, fable: 100, daily_week: 100, daily_5h: None });
         apply_patch(&mut r, &json!({"session":null}), false).unwrap();
         assert_eq!(r["usageCaps"], json!({"weekly":90}));
         apply_patch(&mut r, &json!({"weekly":100}), false).unwrap();
@@ -620,10 +875,10 @@ mod tests {
     fn a_fable_cap_holds_only_fable_turns() {
         let mut newest = s(100, 0.1, 0.1);
         newest.fable = Some(Bucket { util: 0.97, resets_ms: Some(10_000 * MIN) });
-        let c = Caps { session: 100, weekly: 100, fable: 95 };
+        let c = Caps { session: 100, weekly: 100, fable: 95, daily_week: 100, daily_5h: None };
         assert!(verdict(&c, Some(&newest), &[], 100 * MIN, false).is_none());
         assert_eq!(verdict(&c, Some(&newest), &[], 100 * MIN, true).unwrap().window, Window::Fable);
-        let state = state_json(&json!({"label":"Lan","usageCaps":{"fable":95}}), Some(&newest), &[], 100 * MIN);
+        let state = state_json(&json!({"label":"Lan","usageCaps":{"fable":95}}), Some(&newest), &[], None, 100 * MIN);
         assert!(state["blocked"].is_null());
         assert_eq!(state["fableBlocked"]["window"], "fable");
     }
@@ -632,7 +887,7 @@ mod tests {
     #[test]
     fn a_cap_with_no_reading_is_reported_unchecked() {
         let record = json!({"label":"Lan","usageCaps":{"session":95,"fable":90}});
-        let none = state_json(&record, None, &[], 100 * MIN);
+        let none = state_json(&record, None, &[], None, 100 * MIN);
         assert!(none["blocked"].is_null());
         let u = none["unchecked"].as_array().unwrap();
         assert_eq!(u.iter().map(|v| v["window"].as_str().unwrap()).collect::<Vec<_>>(), ["session", "fable"]);
@@ -640,7 +895,7 @@ mod tests {
         assert_eq!(u[0]["message"], "Lan: 5-hour cap 95% is not checked: no usage has been read yet, so PPM may spend past it.");
         // A reading from a message's headers: 5-hour and weekly, no Fable. Only the Fable cap stays unchecked.
         let headers_only = s(100, 0.2, 0.3);
-        let state = state_json(&record, Some(&headers_only), &[], 100 * MIN);
+        let state = state_json(&record, Some(&headers_only), &[], None, 100 * MIN);
         let u = state["unchecked"].as_array().unwrap();
         assert_eq!(u.len(), 1);
         assert_eq!(u[0]["message"], "Lan: Fable weekly cap 90% is not checked: its last usage reading has no Fable weekly figure, so PPM may spend past it.");
@@ -746,5 +1001,218 @@ mod tests {
     fn fable_models_are_told_apart() {
         assert!(is_fable_model(Some("claude-fable-5-2")));
         assert!(!is_fable_model(Some("claude-opus-5-5")) && !is_fable_model(None));
+    }
+
+    // ---- The two daily caps ----
+
+    fn b(util: f64, resets_min: Option<i64>) -> Option<Bucket> {
+        Some(Bucket { util, resets_ms: resets_min.map(|m| m * MIN) })
+    }
+    fn reading(at_min: i64, session: Option<Bucket>, weekly: Option<Bucket>) -> Sample {
+        Sample { at_ms: at_min * MIN, session, weekly, fable: None }
+    }
+    fn day(before: Option<Sample>, today: Vec<Sample>) -> Day {
+        Day { today, before, ends_ms: 2_000 * MIN }
+    }
+
+    #[test]
+    fn daily_caps_have_their_own_ranges_and_100_means_something_only_for_5h() {
+        let mut r = json!({"id":"a"});
+        apply_patch(&mut r, &json!({"daily5h":100}), false).unwrap();
+        assert_eq!(r["usageCaps"], json!({"daily5h":100}), "a 5-hour daily cap of 100 is stored and is a cap");
+        assert_eq!(Caps::of(&r).daily_5h, Some(100));
+        assert!(Caps::of(&r).any() && Caps::of(&r).any_daily());
+        apply_patch(&mut r, &json!({"daily5h":1000,"dailyWeek":20}), false).unwrap();
+        assert_eq!(Caps::of(&r).daily_5h, Some(1000));
+        assert_eq!(Caps::of(&r).daily_week, 20);
+        apply_patch(&mut r, &json!({"dailyWeek":100}), false).unwrap();
+        assert_eq!(r["usageCaps"], json!({"daily5h":1000}), "dailyWeek 100 is unset and stores nothing");
+        for bad in [json!({"daily5h":0}), json!({"daily5h":1001}), json!({"daily5h":1.5}), json!({"dailyWeek":101}), json!({"dailyWeek":0})] {
+            assert!(apply_patch(&mut r, &bad, false).is_err(), "{bad}");
+        }
+        apply_patch(&mut r, &json!({"daily5h":null}), false).unwrap();
+        assert!(r.get("usageCaps").is_none());
+        assert!(!Caps::of(&r).any_daily());
+        // A stored 1001 or 0 is not a cap.
+        assert_eq!(Caps::of(&json!({"usageCaps":{"daily5h":1001}})).daily_5h, None);
+    }
+
+    #[test]
+    fn daily_week_counts_the_rise_since_the_day_started() {
+        let week = Some(5_000);
+        // Claude: the last reading before midnight is the start.
+        let d = day(Some(reading(-5, None, b(0.40, week))), vec![reading(10, None, b(0.43, week)), reading(500, None, b(0.52, week))]);
+        assert!((daily_week_used(&d).unwrap() - 12.0).abs() < 1e-9);
+        // Codex/Antigravity: no earlier row, so the first row of today is the start and its own rise is not counted.
+        let d = day(None, vec![reading(10, None, b(0.43, week)), reading(500, None, b(0.52, week))]);
+        assert!((daily_week_used(&d).unwrap() - 9.0).abs() < 1e-9);
+        // The week reset during the day (its reset time moved): the day started empty.
+        let d = day(Some(reading(-5, None, b(0.90, Some(100)))), vec![reading(60, None, b(0.02, week)), reading(500, None, b(0.07, week))]);
+        assert!((daily_week_used(&d).unwrap() - 7.0).abs() < 1e-9);
+        // A dip is never negative use.
+        let d = day(Some(reading(-5, None, b(0.40, week))), vec![reading(10, None, b(0.39, week))]);
+        assert_eq!(daily_week_used(&d), Some(0.0));
+    }
+
+    #[test]
+    fn daily_week_holds_at_its_cap_and_names_midnight_as_the_way_back() {
+        let week = Some(5_000);
+        let d = day(Some(reading(-5, None, b(0.40, week))), vec![reading(10, None, b(0.60, week))]);
+        let c = Caps { daily_week: 20, ..caps(100, 100) };
+        let newest = d.today.last().unwrap().clone();
+        let blocked = verdict_day(&c, Some(&newest), &[], Some(&d), 11 * MIN, false).unwrap();
+        assert_eq!((blocked.window, blocked.early, blocked.cap), (Window::DailyWeek, false, 20));
+        assert_eq!(blocked.resets_ms, Some(2_000 * MIN));
+        let c = Caps { daily_week: 21, ..caps(100, 100) };
+        assert!(verdict_day(&c, Some(&newest), &[], Some(&d), 11 * MIN, false).is_none());
+        // Without the day's readings the cap is not checked at all.
+        let c = Caps { daily_week: 20, ..caps(100, 100) };
+        assert!(verdict_day(&c, Some(&newest), &[], None, 11 * MIN, false).is_none());
+    }
+
+    #[test]
+    fn daily_5h_does_not_count_a_sawtooth_inside_one_window() {
+        let w = Some(300);
+        // Same reset time, util wobbling around 0.40 because two sources round differently: nothing is used.
+        let rows = [0.40, 0.38, 0.41, 0.39, 0.40, 0.41].iter().enumerate().map(|(i, u)| reading(10 + i as i64 * 5, b(*u, w), None)).collect();
+        let d = day(Some(reading(-5, b(0.40, w), None)), rows);
+        assert!((daily_5h_used(&d).unwrap() - 1.0).abs() < 1e-9, "only the rise above the highest figure (0.40 → 0.41) counts: {:?}", daily_5h_used(&d));
+        // No reset time on some readings is "unknown", never a new window.
+        let rows = vec![reading(10, b(0.50, w), None), reading(15, b(0.10, None), None), reading(20, b(0.55, None), None), reading(25, b(0.20, w), None)];
+        let d = day(None, rows);
+        assert!((daily_5h_used(&d).unwrap() - 5.0).abs() < 1e-9, "{:?}", daily_5h_used(&d));
+    }
+
+    #[test]
+    fn daily_5h_adds_up_windows_and_starts_a_new_one_from_empty() {
+        // 0.30 in window A, grows to 0.80 (+50), window B opens at 0.10 (+10) and reaches 0.60 (+50): 110 in all.
+        let (a, bw) = (Some(300), Some(600));
+        let rows = vec![reading(10, b(0.30, a), None), reading(100, b(0.80, a), None), reading(310, b(0.10, bw), None), reading(400, b(0.60, bw), None)];
+        let d = day(None, rows);
+        assert!((daily_5h_used(&d).unwrap() - 110.0).abs() < 1e-9, "{:?}", daily_5h_used(&d));
+        // Claude's last reading before midnight is in window A: today's rise over it counts, the part before does not.
+        let d = day(Some(reading(-5, b(0.70, a), None)), vec![reading(10, b(0.75, a), None)]);
+        assert!((daily_5h_used(&d).unwrap() - 5.0).abs() < 1e-9);
+        // A reset time within SAME_WINDOW_MS of the old one is the same window.
+        let d = day(None, vec![reading(10, Some(Bucket { util: 0.3, resets_ms: Some(300 * MIN) }), None), reading(20, Some(Bucket { util: 0.4, resets_ms: Some(300 * MIN + 30_000) }), None)]);
+        assert!((daily_5h_used(&d).unwrap() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_row_that_runs_across_midnight_is_never_charged_to_today() {
+        // Codex/Antigravity store one row for a run of unchanged readings and re-stamp it: its first row today may
+        // have started yesterday, and its figure is the baseline, not use.
+        let w = Some(300);
+        let d = day(None, vec![reading(1, b(0.90, w), b(0.50, Some(5_000))), reading(600, b(0.92, w), b(0.51, Some(5_000)))]);
+        assert!((daily_5h_used(&d).unwrap() - 2.0).abs() < 1e-9);
+        assert!((daily_week_used(&d).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn daily_5h_blocks_past_100_and_dailies_with_no_reading_are_unchecked() {
+        let w = Some(300);
+        let rows = vec![reading(10, b(0.0, w), None), reading(100, b(1.0, w), None), reading(310, b(0.0, Some(600)), None), reading(400, b(0.6, Some(600)), None)];
+        let d = day(None, rows);
+        let newest = d.today.last().unwrap().clone();
+        let c = Caps { daily_5h: Some(150), ..caps(100, 100) };
+        // 100 + 60 = 160 ≥ 150.
+        let blocked = verdict_day(&c, Some(&newest), &[], Some(&d), 401 * MIN, false).unwrap();
+        assert_eq!((blocked.window, blocked.cap, blocked.early), (Window::Daily5h, 150, false));
+        assert!(blocked.used > 159.0 && blocked.used < 161.0);
+        let c = Caps { daily_5h: Some(161), ..caps(100, 100) };
+        assert!(verdict_day(&c, Some(&newest), &[], Some(&d), 401 * MIN, false).is_none());
+        // No reading today: unchecked, not blocked, and it says why.
+        let record = json!({"label":"Lan","usageCaps":{"daily5h":100,"dailyWeek":20}});
+        let state = state_json(&record, Some(&newest), &[], Some(&day(None, Vec::new())), 401 * MIN);
+        assert!(state["blocked"].is_null());
+        let u = state["unchecked"].as_array().unwrap();
+        assert_eq!(u.iter().map(|v| v["window"].as_str().unwrap()).collect::<Vec<_>>(), ["dailyWeek", "daily5h"]);
+        assert_eq!(u[1]["message"], "Lan: daily (5-hour windows) cap 100% is not checked: no usage has been read since 00:00 today, so PPM may spend past it.");
+        // And what the day has counted is on the card.
+        let state = state_json(&json!({"label":"Lan","usageCaps":{"daily5h":150}}), Some(&newest), &[], Some(&d), 401 * MIN);
+        assert!(state["dailyUsed"]["daily5h"].as_f64().unwrap() > 159.0);
+        assert!(state["dailyUsed"]["dailyWeek"].is_null());
+    }
+
+    #[test]
+    fn the_day_reads_from_the_database_for_every_provider() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE managed_usage(id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, usage TEXT NOT NULL);").unwrap();
+        crate::antigravity::usage::ensure_snapshots_table(&db).unwrap();
+        let (start, end) = day_bounds_in(chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z").unwrap().timestamp_millis(), &chrono::Utc);
+        assert_eq!(end - start, 24 * 3_600_000);
+        let stamp = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).unwrap().format("%Y-%m-%d %H:%M:%S").to_string();
+        let usage = |s: f64, w: f64| json!({"session":{"utilization":s,"resetsAt":"2026-12-10T15:00:00Z"},"weekly":{"utilization":w,"resetsAt":"2026-12-14T00:00:00Z"}}).to_string();
+        for (at, s, w) in [(start - 600_000, 0.2, 0.40), (start + 600_000, 0.25, 0.42), (start + 7_200_000, 0.5, 0.45)] {
+            db.execute("INSERT INTO managed_usage(account_id, recorded_at, usage) VALUES ('c', ?1, ?2)", rusqlite::params![stamp(at), usage(s, w)]).unwrap();
+        }
+        let claude = claude_day(&db, "c", start, end).unwrap();
+        assert_eq!(claude.today.len(), 2);
+        assert!(claude.today[0].at_ms < claude.today[1].at_ms, "oldest first");
+        assert_eq!(claude.before.as_ref().unwrap().at_ms, start - 600_000);
+        assert!((daily_week_used(&claude).unwrap() - 5.0).abs() < 1e-6);
+        // Snapshot rows (Codex and Antigravity): the first row today is the start, and another account's rows are not read.
+        for (acct, provider, at, fh, wk) in [("x", "codex", start - 60_000, 0.1, 0.30), ("x", "codex", start + 60_000, 0.2, 0.35), ("x", "codex", start + 3_600_000, 0.4, 0.38), ("y", "codex", start + 90_000, 0.9, 0.9), ("x", "antigravity", start + 90_000, 0.9, 0.9)] {
+            db.execute(
+                "INSERT INTO claude_limit_snapshots(provider, account_id, five_hour_util, five_hour_resets_at, weekly_util, weekly_resets_at, recorded_at) VALUES (?1, ?2, ?3, '2026-12-10T15:00:00Z', ?4, '2026-12-14T00:00:00Z', ?5)",
+                rusqlite::params![provider, acct, fh, wk, stamp(at)],
+            )
+            .unwrap();
+        }
+        let codex = snapshot_day(&db, "codex", "x", start, end).unwrap();
+        assert_eq!(codex.today.len(), 2);
+        assert!(codex.before.is_none());
+        assert!((daily_week_used(&codex).unwrap() - 3.0).abs() < 1e-6);
+        assert!((daily_5h_used(&codex).unwrap() - 20.0).abs() < 1e-6);
+        // An unknown provider has no readings, so nothing is ever held back.
+        assert!(samples(&db, "cursor", "x").is_empty());
+        assert_eq!(samples(&db, "antigravity", "x").len(), 1);
+    }
+
+    #[test]
+    fn the_day_follows_the_clock_across_a_daylight_saving_change() {
+        let zone = std::path::Path::new("/usr/share/zoneinfo/America/New_York");
+        if !zone.exists() {
+            return; // no tz database on this host
+        }
+        static TZ_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = TZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = std::env::var("TZ").ok();
+        std::env::set_var("TZ", "America/New_York");
+        let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap().timestamp_millis();
+        // 8 March 2026: clocks go forward at 02:00, so the day is 23 hours. 1 November: they go back, 25 hours.
+        let (s, e) = day_bounds(at("2026-03-08T15:00:00Z"));
+        let spring = (e - s) / 3_600_000;
+        let (s2, e2) = day_bounds(at("2026-11-01T15:00:00Z"));
+        let autumn = (e2 - s2) / 3_600_000;
+        let (s3, e3) = day_bounds(at("2026-06-15T15:00:00Z"));
+        let plain = (e3 - s3) / 3_600_000;
+        match before {
+            Some(v) => std::env::set_var("TZ", v),
+            None => std::env::remove_var("TZ"),
+        }
+        assert_eq!((spring, autumn, plain), (23, 25, 24));
+        assert_eq!(s, at("2026-03-08T05:00:00Z"), "00:00 EST is 05:00 UTC");
+    }
+
+    #[test]
+    fn an_unknown_provider_and_a_midnight_that_does_not_exist() {
+        // A zone that skips 00:00: the day starts at the first moment after the gap.
+        #[derive(Clone)]
+        struct Skips;
+        impl chrono::TimeZone for Skips {
+            type Offset = chrono::FixedOffset;
+            fn from_offset(_: &chrono::FixedOffset) -> Self { Skips }
+            fn offset_from_local_date(&self, _: &chrono::NaiveDate) -> chrono::LocalResult<chrono::FixedOffset> { chrono::LocalResult::Single(chrono::FixedOffset::east_opt(0).unwrap()) }
+            fn offset_from_local_datetime(&self, l: &chrono::NaiveDateTime) -> chrono::LocalResult<chrono::FixedOffset> {
+                if l.time() < chrono::NaiveTime::from_hms_opt(1, 0, 0).unwrap() { chrono::LocalResult::None } else { chrono::LocalResult::Single(chrono::FixedOffset::east_opt(0).unwrap()) }
+            }
+            fn offset_from_utc_date(&self, _: &chrono::NaiveDate) -> chrono::FixedOffset { chrono::FixedOffset::east_opt(0).unwrap() }
+            fn offset_from_utc_datetime(&self, _: &chrono::NaiveDateTime) -> chrono::FixedOffset { chrono::FixedOffset::east_opt(0).unwrap() }
+        }
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z").unwrap().timestamp_millis();
+        let (s, e) = day_bounds_in(now, &Skips);
+        assert_eq!(s, chrono::DateTime::parse_from_rfc3339("2026-12-10T01:00:00Z").unwrap().timestamp_millis());
+        assert_eq!(e - s, 24 * 3_600_000);
     }
 }
