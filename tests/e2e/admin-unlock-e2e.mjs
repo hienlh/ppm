@@ -15,6 +15,8 @@ const uiDir = resolve(uiDirArg);
 const shots = resolve(shotsArg ?? 'plans/reports/ppm382-p3-shots');
 mkdirSync(shots, { recursive: true });
 const ORIGIN = 'https://e2e-pc.tail0.ts.net:8444';
+// PPM as the owner reaches it through Tailscale Serve: https on the service's own MagicDNS name.
+const PPM_ALIAS = 'https://e2e-pc.tail0.ts.net';
 const COMMAND = 'update.ps1 -AdminUnlock tailscale-device';
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.json': 'application/json' };
 const results = [];
@@ -29,12 +31,21 @@ async function run(label, { port, fake: fakeOpts, viewport, touch, screen }, bod
   const prefix = `\\\\.\\pipe\\ppm382-p3-${process.pid}-${label}`;
   const fake = startFakeConsoleHost({ prefix, origin: ORIGIN, ...fakeOpts });
   await fake.listen();
-  const onContext = async (ctx, { caps }) => {
+  const env_base = { value: '' };
+  const onContext = async (ctx, { caps, base }) => {
+    env_base.value = base;
     await ctx.route(`${ORIGIN}/**`, (r) => {
       const path = new URL(r.request().url()).pathname;
       const file = join(uiDir, path === '/' || path === '/embed' ? 'index.html' : path.slice(1));
       if (!file.startsWith(uiDir) || !existsSync(file)) return r.fulfill({ status: 404, body: 'not found' });
       return r.fulfill({ contentType: TYPES[extname(file)] ?? 'application/octet-stream', body: readFileSync(file) });
+    });
+    await ctx.route(`${PPM_ALIAS}/**`, async (r) => {
+      const u = new URL(r.request().url());
+      // The opening report goes where every other run's goes (the fixture's own route records it).
+      if (u.pathname === '/api/console-host/path-used') return r.fallback();
+      const res = await r.fetch({ url: `${env_base.value}${u.pathname}${u.search}`, headers: { ...r.request().headers(), host: 'e2e-pc.tail0.ts.net' } });
+      return r.fulfill({ response: res });
     });
     await ctx.routeWebSocket(/^wss:\/\/e2e-pc\.tail0\.ts\.net:8444\/ws/, (socket) => fake.socketHandler(socket));
     await ctx.route('**/api/remote-desktop/capabilities', (r) => r.fulfill({
@@ -53,7 +64,8 @@ async function run(label, { port, fake: fakeOpts, viewport, touch, screen }, bod
 
 const shot = (env, name) => env.page.screenshot({ path: join(shots, name) });
 const api = (env) => async (path, init = {}) => {
-  const r = await fetch(env.base + path, { ...init, headers: { Authorization: `Bearer ${env.token}`, 'Content-Type': 'application/json', ...(init.headers ?? {}) } });
+  const { noOrigin, ...rest } = init;
+  const r = await fetch(env.base + path, { ...rest, headers: { Authorization: `Bearer ${env.token}`, 'Content-Type': 'application/json', ...(noOrigin ? {} : { Origin: env.base }), ...(rest.headers ?? {}) } });
   return { status: r.status, body: await r.json().catch(() => null) };
 };
 
@@ -62,8 +74,8 @@ async function openSettings(env) {
   await env.page.getByTestId('admin-unlock-row').or(env.page.getByTestId('console-host-settings')).first().waitFor({ timeout: 20000 });
 }
 
-async function unlockFromSecureScreen(env, viewer) {
-  await env.page.goto(`${env.base}/?remoteDesktopWindow=1`);
+async function unlockFromSecureScreen(env, viewer, pageBase = PPM_ALIAS) {
+  await env.page.goto(`${pageBase}/?remoteDesktopWindow=1`);
   await env.page.locator(`[data-testid="${viewer}"][data-conn-state="streaming"]`).waitFor({ timeout: 25000 });
   await env.page.getByTestId('remote-desktop-canvas').evaluate((c) => {
     c.width = 1920; c.height = 1080; const g = c.getContext('2d'); g.fillStyle = '#102b3b'; g.fillRect(0, 0, 1920, 1080);
@@ -121,6 +133,19 @@ async function scenarios(env, { viewer, width, height, tag }) {
   await shot(env, `${tag}-04-unlock-no-scan.png`);
   record(`${tag}: Unlock signs in as the Tailscale device with no scan, shows the device's name and lands with Control on`);
 
+  // ---- a page that is not on the service's own hostname gets the one-tap button, never an automatic sign-in ----------
+  const signed = fake.log.signedInAs.length;
+  await unlockFromSecureScreen(env, viewer, env.base);
+  const f3 = page.frameLocator('[data-testid="console-host-frame"]');
+  await f3.getByTestId('console-host-device-signin').waitFor({ timeout: 20000 });
+  await sleep(1000);
+  assert.equal(fake.log.signedInAs.length, signed, 'no automatic sign-in from a PPM page on another name');
+  assert.equal(await f3.getByTestId('console-host-signed-in-device').count(), 0);
+  await shot(env, `${tag}-04b-other-name-one-tap.png`);
+  await f3.getByTestId('console-host-signin-device').click();
+  await until(() => fake.log.signedInAs.length === signed + 1, 'the tap signs in');
+  record(`${tag}: a PPM page that is not https on the service's own hostname does not sign the frame in; its one-tap button does`);
+
   // ---- preference back to passkey: the scan returns -----------------------------------------------------------------
   await openSettings(env);
   await page.getByTestId('admin-unlock-passkey').click();
@@ -138,6 +163,15 @@ async function scenarios(env, { viewer, width, height, tag }) {
   // ---- through HTTP: the owner may, an AI chat may not, an unknown mode is refused ------------------------------------
   const mode = (m, headers) => call('/api/console-host/admin-unlock', { method: 'PUT', body: JSON.stringify({ mode: m }), headers });
   assert.equal((await mode('tailscale-device', { 'x-ppm-ai-chat': '1' })).status, 403);
+  // No Origin (the ppm CLI, a bare curl) is refused too, owner token or not.
+  const bare = await call('/api/console-host/admin-unlock', { method: 'PUT', body: JSON.stringify({ mode: 'tailscale-device' }), noOrigin: true });
+  assert.equal(bare.status, 403);
+  assert.match(bare.body.error, /PPM's own page/);
+  assert.deepEqual(fake.log.control.filter((c) => c.startsWith('admin-unlock')), [], 'nothing reached the service from a refused request');
+  // An Undo that expects what the setting no longer is changes nothing.
+  const stale = await call('/api/console-host/admin-unlock', { method: 'PUT', body: JSON.stringify({ mode: 'passkey', expect: 'tailscale-device' }) });
+  assert.equal(stale.status, 409);
+  assert.match(stale.body.error, /changed since/);
   assert.equal((await mode('root')).status, 400);
   assert.equal((await fetch(`${env.base}/api/console-host/admin-unlock`, { method: 'PUT', body: '{"mode":"passkey"}' })).status, 401);
   assert.equal(fake.state.preference, 'passkey');
@@ -147,7 +181,7 @@ async function scenarios(env, { viewer, width, height, tag }) {
   assert.equal(up.body.data.adminUnlock.effective, 'tailscale-device');
   const down = await mode('passkey');
   assert.equal(down.body.data.previous, 'tailscale-device');
-  record(`${tag}: PUT /api/console-host/admin-unlock needs the owner, refuses an AI chat and an unknown mode, and reports the previous mode`);
+  record(`${tag}: PUT /api/console-host/admin-unlock needs the owner and PPM's own page (no Origin, an AI chat, an unknown mode and a stale Undo are refused) and reports the previous mode`);
 }
 
 // ---------------------------------------------------------------------------------------------- desktop 1280x900

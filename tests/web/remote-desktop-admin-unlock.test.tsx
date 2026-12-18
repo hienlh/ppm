@@ -7,7 +7,7 @@ const { choosePath } = await import("../../src/web/components/console-host/conso
 type Input = Parameters<typeof choosePath>[0];
 const { useRemoteDesktopDoor } = await import("../../src/web/components/remote-desktop/use-remote-desktop-door");
 const { ConsoleHostContainer } = await import("../../src/web/components/console-host/console-host-container");
-const { parseParentIntent, parseParentMessage } = await import("../../src/web/console-host-page/embed-messages");
+const { parseParentIntent, parseParentMessage, isOwnHostHttps } = await import("../../src/web/console-host-page/embed-messages");
 const { intentMessage } = await import("../../src/web/components/console-host/console-host-frame-messages");
 const { isValidViewerMessage, isServiceMessage } = await import("../../src/web/remote-viewer/transport/service-protocol");
 const { RemoteDesktopAdminUnlockRow, adminUnlockSummary } = await import("../../src/web/components/settings/remote-desktop-admin-unlock-row");
@@ -48,18 +48,30 @@ test("a service older than the cap keeps today's admin door, and the ordinary do
 
 // ---- the messages ---------------------------------------------------------------------------------------------------------
 
-test("the frame accepts the admin intent only from its own parent, and nothing else rides on it", () => {
+test("the frame accepts the admin intent only from its own parent, on https, on the service's own hostname", () => {
   const parent = {};
   const good = intentMessage();
+  const host = "hien-pc.tail1.ts.net";
+  const from = (origin: string, data: unknown = good, source: unknown = parent) => parseParentIntent({ source, origin, data }, parent, host);
   expect(good).toEqual({ type: "ppm-console-host", event: "intent", admin: true });
-  expect(parseParentIntent({ source: parent, data: good }, parent)).toEqual(good);
-  expect(parseParentIntent({ source: {}, data: good }, parent)).toBeNull();
-  expect(parseParentIntent({ source: parent, data: { ...good, admin: false } }, parent)).toBeNull();
-  expect(parseParentIntent({ source: parent, data: { ...good, event: "fit" } }, parent)).toBeNull();
-  expect(parseParentIntent({ source: parent, data: null }, parent)).toBeNull();
+  // PPM through Tailscale Serve on the same MagicDNS name, on any port.
+  expect(from("https://hien-pc.tail1.ts.net")).toEqual(good);
+  expect(from("https://hien-pc.tail1.ts.net:8443")).toEqual(good);
+  // Any other page that frames the service page is not vouched for: another site, another name, plain http,
+  // a look-alike sub-domain or suffix, an opaque origin.
+  for (const origin of ["https://evil.example", "https://hien-pc.tail1.ts.net.evil.example", "https://x.hien-pc.tail1.ts.net",
+    "http://hien-pc.tail1.ts.net", "https://other.tail1.ts.net", "null", "", "not a url"]) {
+    expect(from(origin)).toBeNull();
+  }
+  expect(from("https://hien-pc.tail1.ts.net", good, {})).toBeNull();
+  expect(from("https://hien-pc.tail1.ts.net", { ...good, admin: false })).toBeNull();
+  expect(from("https://hien-pc.tail1.ts.net", { ...good, event: "fit" })).toBeNull();
+  expect(from("https://hien-pc.tail1.ts.net", null)).toBeNull();
+  expect(isOwnHostHttps("https://HIEN-PC.tail1.ts.net", host)).toBe(true);
+  expect(isOwnHostHttps("https://hien-pc.tail1.ts.net", "")).toBe(false);
   // An intent is not a `fit`, and a `fit` is not an intent.
   expect(parseParentMessage({ source: parent, data: good }, parent)).toBeNull();
-  expect(parseParentIntent({ source: parent, data: { type: "ppm-console-host", event: "fit", width: 1, height: 2 } }, parent)).toBeNull();
+  expect(parseParentIntent({ source: parent, origin: "https://hien-pc.tail1.ts.net", data: { type: "ppm-console-host", event: "fit", width: 1, height: 2 } }, parent, host)).toBeNull();
 });
 
 test("auth-tailscale is a valid, empty viewer message; a challenge may carry tailscaleDevice", () => {
@@ -153,9 +165,9 @@ test("both tools have a line of their own under Claude's name and Codex's", () =
 
 test("a change reads 'passkey → Tailscale devices' and offers an Undo that sets the previous mode back", () => {
   const out = JSON.stringify({ outcome: "changed", mode: "tailscale-device", previous: "passkey", adminUnlock: {}, undo: { mode: "passkey" } });
-  expect(set({ mode: "tailscale-device" }, out)).toEqual({ label: "Changed admin screens", detail: "passkey → Tailscale devices", undo: { mode: "passkey" } });
+  expect(set({ mode: "tailscale-device" }, out)).toEqual({ label: "Changed admin screens", detail: "passkey → Tailscale devices", undo: { mode: "passkey", expect: "tailscale-device" } });
   const down = JSON.stringify({ outcome: "changed", mode: "passkey", previous: "tailscale-device" });
-  expect(set({ mode: "passkey" }, down)).toMatchObject({ detail: "Tailscale devices → passkey", undo: { mode: "tailscale-device" } });
+  expect(set({ mode: "passkey" }, down)).toMatchObject({ detail: "Tailscale devices → passkey", undo: { mode: "tailscale-device", expect: "passkey" } });
 });
 
 test("a refusal, an unapproved card, unchanged and odd output give a line from the input, never undefined", () => {
@@ -173,18 +185,18 @@ test("a refusal, an unapproved card, unchanged and odd output give a line from t
   expect(remoteDesktopToolSummary({ tool: "other", args: {}, text: "", isError: false, ok: false })).toBeNull();
 });
 
-test("the card's Undo is the person's own press: it puts the previous mode back and says so", async () => {
-  const summary = { label: "Changed admin screens", undo: { mode: "passkey" as const } };
-  const view = await mount(<PpmToolLinks summary={summary} />);
+test("the card's Undo is the person's own press: it sends what the card left, and says so", async () => {
+  const summary = { label: "Changed admin screens", undo: { mode: "passkey" as const, expect: "tailscale-device" as const } };
+  const view = await mount(<PpmToolLinks summary={summary} projectName="__assistant__" />);
   try {
     await click(q(view.container, "admin-unlock-undo"));
     await until(() => puts.length === 1, "the Undo PUT");
-    expect(puts[0]).toEqual({ mode: "passkey" });
+    expect(puts[0]).toEqual({ mode: "passkey", expect: "tailscale-device" });
     await until(() => !!q(view.container, "admin-unlock-undone"), "Undone");
     expect(q(view.container, "admin-unlock-undo")).toBeNull();
   } finally { await view.unmount(); }
   putStatus = 409;
-  const again = await mount(<PpmToolLinks summary={summary} />);
+  const again = await mount(<PpmToolLinks summary={summary} projectName="__assistant__" />);
   try {
     await click(q(again.container, "admin-unlock-undo"));
     await until(() => puts.length === 2, "the refused PUT");
@@ -192,6 +204,28 @@ test("the card's Undo is the person's own press: it puts the previous mode back 
     expect(q(again.container, "admin-unlock-undo")).not.toBeNull();
     expect(q(again.container, "admin-unlock-undone")).toBeNull();
   } finally { await again.unmount(); }
+});
+
+test("an Undo that would let the Tailscale devices in asks what Settings asks, and is drawn only in the Assistant's own chat", async () => {
+  const summary = { label: "Changed admin screens", undo: { mode: "tailscale-device" as const, expect: "passkey" as const } };
+  const view = await mount(<PpmToolLinks summary={summary} projectName="__assistant__" />);
+  try {
+    await click(q(view.container, "admin-unlock-undo"));
+    expect(q(view.container, "admin-unlock-undo-confirm")?.textContent).toContain("without a passkey");
+    expect(puts).toEqual([]);
+    await click(q(view.container, "admin-unlock-undo-no"));
+    expect(q(view.container, "admin-unlock-undo-confirm")).toBeNull();
+    expect(puts).toEqual([]);
+    await click(q(view.container, "admin-unlock-undo"));
+    await click(q(view.container, "admin-unlock-undo-yes"));
+    await until(() => puts.length === 1, "the confirmed PUT");
+    expect(puts[0]).toEqual({ mode: "tailscale-device", expect: "passkey" });
+  } finally { await view.unmount(); }
+  // A tool of the same name in any other chat is not the Assistant's tool: no Undo.
+  for (const project of [undefined, "some-project", "ppm"]) {
+    const other = await mount(<PpmToolLinks summary={summary} projectName={project} />);
+    try { expect(q(other.container, "admin-unlock-undo")).toBeNull(); } finally { await other.unmount(); }
+  }
 });
 
 // ---- the gate -------------------------------------------------------------------------------------------------------------

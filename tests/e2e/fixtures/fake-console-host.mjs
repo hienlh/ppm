@@ -15,16 +15,16 @@ const unb64u = (s) => Buffer.from(s, 'base64url');
 const LABEL = (s) => Buffer.concat([Buffer.from(s, 'ascii'), Buffer.from([0])]);
 
 export function startFakeConsoleHost({ prefix, origin, ceiling = 'passkey', preference = 'passkey', old = false, noDirect = false, deviceName = 'e2e-phone' }) {
-  const state = { ceiling, preference };
+  const state = { ceiling, preference, old };
   const log = { control: [], viewer: [], signedInAs: [], passkeyAttempts: 0 };
   const effective = () => (state.ceiling === 'tailscale-device' && state.preference === 'tailscale-device' ? 'tailscale-device' : 'passkey');
   const view = () => ({ ceiling: state.ceiling, preference: state.preference, effective: effective() });
   const status = () => ({
     ok: true, mode: 'real', expiresAt: null, runEndsAt: null,
     direct: noDirect ? { listening: false, url: null } : { listening: true, url: origin },
-    relay: old ? { enabled: true, pipe: 'x' } : { enabled: true, pipe: 'x', rights: 'user' },
+    relay: state.old ? { enabled: true, pipe: 'x' } : { enabled: true, pipe: 'x', rights: 'user' },
     session: null, tunnel: null, lockout: { direct: false, relay: false, tunnel: false }, passkeys: { direct: 0, relay: 0, tunnel: 0 },
-    ...(old ? {} : { adminUnlock: view() }),
+    ...(state.old ? {} : { adminUnlock: view() }),
   });
   const answer = (req) => {
     log.control.push(req.cmd === 'admin-unlock' ? `admin-unlock:${req.mode}` : String(req.cmd));
@@ -32,7 +32,7 @@ export function startFakeConsoleHost({ prefix, origin, ceiling = 'passkey', pref
       case 'hello': return { ok: true, coreVersion: '2.0.0-fake', uiVersion: '2.0.0-fake', protocolVersion: 1, minProtocol: 1, relay: true };
       case 'status': return status();
       case 'admin-unlock': {
-        if (old || (req.mode !== 'passkey' && req.mode !== 'tailscale-device')) return { ok: false, error: 'unknown command' };
+        if (state.old || (req.mode !== 'passkey' && req.mode !== 'tailscale-device')) return { ok: false, error: 'unknown command' };
         state.preference = req.mode;
         return { ok: true, adminUnlock: view(), endedSession: false };
       }
@@ -80,7 +80,7 @@ export function startFakeConsoleHost({ prefix, origin, ceiling = 'passkey', pref
       d.setAuthTag(frame.subarray(frame.length - 16));
       return JSON.parse(Buffer.concat([d.update(frame.subarray(9, frame.length - 16)), d.final()]).toString('utf8'));
     };
-    const offered = () => effective() === 'tailscale-device' && !old;
+    const offered = () => effective() === 'tailscale-device' && !state.old;
     const session = () => ({
       t: 'session', sessionId: b64u(randomBytes(16)), path: 'direct', passkeyId: null, auth: 'tailscale-device', device: deviceName,
       capped: false, control: false,

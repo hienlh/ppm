@@ -94,12 +94,13 @@ export function ConsoleHostViewer({
     setControlRef.current(true);
   }, [ch.transportState, startWithControl]);
   // The person just asked for admin screens (`startWithControl`) and the service lets this device in with no
-  // passkey: sign in at once, once, so Unlock stays one tap. A failure shows on the gate, which keeps its button.
+  // passkey: sign in at once, once, so Unlock stays one tap. Once per page load: a viewer that comes back to the gate
+  // (Try again, a new challenge) waits for a tap. A failure shows on the gate, which keeps its button.
   const deviceTried = useRef(false);
   const signInRef = useRef(ch.signInAsDevice);
   signInRef.current = ch.signInAsDevice;
   useEffect(() => {
-    if (ch.transportState === "session") { deviceTried.current = false; return; }
+    if (ch.transportState === "session") return;
     if (!startWithControl || !ch.deviceSignInOffered || deviceTried.current) return;
     deviceTried.current = true;
     void signInRef.current().catch(() => { /* the gate shows the reason and its button */ });

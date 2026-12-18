@@ -6,6 +6,9 @@
 //!   restore a protection, and the model cannot supply approval or warning text. It can only choose inside the
 //!   ceiling an administrator allowed on the machine; above it the answer is the command to run there.
 //!   The answer carries `undo`, which the chat card turns into an Undo button (the person's own press).
+//!
+//! The card is a guardrail for an AI that goes through this tool. It is not a boundary against a program running as
+//! the signed-in user, which can write the service's control pipe itself: only the ceiling holds against that.
 use super::approval_broker::{self as broker, Ask, Verdict};
 use super::card_summary::fact;
 use super::settings_write::{not_approved, Refusal};
@@ -46,6 +49,10 @@ pub(crate) async fn call(s: &Server, session: &str, tool: &str, args: Value) -> 
     let pipes = pipes();
     let state = unlock::read(&pipes, CONTROL_TIMEOUT).await.map_err(|r| Refusal::Text(r.message()))?;
     let Some(state) = state else {
+        // A change on an older service must never read as done: only the read has an answer there.
+        if tool == "remote_desktop_admin_unlock_set" {
+            return Err(Refusal::Text(unlock::Refusal::NeedsUpdate.message()));
+        }
         return Ok(json!({"adminUnlock": null, "needsUpdate": true, "summary": "Admin screens need a passkey. The Console Host on this machine is older than this setting: update it (update.ps1) first."}));
     };
     if tool == "remote_desktop_admin_unlock_get" {
@@ -74,7 +81,7 @@ pub(crate) async fn call(s: &Server, session: &str, tool: &str, args: Value) -> 
     if !s.token.is(Some(&owner_at_approval)) {
         return Err(Refusal::Text("PPM owner authentication changed; ask again with a new card".into()));
     }
-    let done = unlock::set(&pipes, mode, CONTROL_TIMEOUT).await.map_err(|r| Refusal::Text(r.message()))?;
+    let done = unlock::set(&pipes, mode, None, CONTROL_TIMEOUT).await.map_err(|r| Refusal::Text(r.message()))?;
     let after = &done["adminUnlock"];
     Ok(json!({
         "outcome": "changed",
@@ -83,8 +90,9 @@ pub(crate) async fn call(s: &Server, session: &str, tool: &str, args: Value) -> 
         "adminUnlock": after,
         "endedSession": done["endedSession"],
         "summary": unlock::describe(after),
-        // The chat card's Undo button puts this back: the person's own press, so it needs no second card.
-        "undo": {"mode": done["previous"]},
+        // The chat card's Undo button puts `mode` back only while the preference still is what this card left
+        // (`expect`): the person's own press, so it needs no second card.
+        "undo": {"mode": done["previous"], "expect": mode},
     }))
 }
 

@@ -113,6 +113,16 @@ try {
   n = await ask('ADMINUNLOCK_GET');
   await until(() => textSince(n).includes('howToAllow'), 'the read below the ceiling');
   check(jsonSince(n).canTurnOn === false && jsonSince(n).howToAllow.includes('update.ps1'), 'a read below the ceiling says it cannot be turned on');
+  // 6. An older service has no setting: a change is an error, never "changed"; the read says what to do.
+  fake.state.old = true;
+  n = await ask('ADMINUNLOCK_SET passkey');
+  await until(() => textSince(n).includes('older than this setting'), 'the older-service refusal');
+  assert.equal(card(n), undefined);
+  const lastReply = JSON.parse(answerLines().at(-1));
+  check(lastReply.result.isError === true && !textSince(n).includes('changed'), 'on an older service a change is an error with no card, never "changed"');
+  n = await ask('ADMINUNLOCK_GET');
+  await until(() => textSince(n).includes('needsUpdate'), 'the read on an older service');
+  check(jsonSince(n).needsUpdate === true && jsonSince(n).adminUnlock === null, 'the read on an older service says it needs an update');
   writeFileSync(join(out, 'results.json'), JSON.stringify(results, null, 2));
   console.log(`${results.length} checks passed`);
 } finally {

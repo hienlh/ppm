@@ -21,14 +21,20 @@ the service needs an update.
 ## What PPM adds (`ppm-server/src/ops/console_host_admin_unlock.rs` and friends)
 
 - `GET /api/console-host/status` carries `adminUnlock` and, from a service that caps its relay, `relayRights: "user"`.
-- `PUT /api/console-host/admin-unlock {mode}` (owner token, PPM's own page, never an AI chat, which gets 403). Above the
-  ceiling it answers 409 with the command to run on the machine, and sends nothing to the service. It answers
-  `{adminUnlock, previous, endedSession}`.
+- `PUT /api/console-host/admin-unlock {mode, expect?}`: the owner's token and a same-host `Origin` are required, so the
+  `ppm` CLI, a bare `curl`, a foreign page and a request that says it comes from an AI chat get 401 or 403. That is a
+  guardrail, not a boundary: a program running as the signed-in user can forge those headers or write the service's
+  control pipe itself. **The boundary is the ceiling** an administrator set with `update.ps1 -AdminUnlock`. Above the
+  ceiling the route answers 409 with the command to run on the machine and sends nothing to the service; with `expect`
+  (an Undo) it answers 409 when the setting is no longer that. It answers `{adminUnlock, previous, endedSession}`.
 - Settings → Remote Desktop → **Admin screens**: Passkey / This Tailscale account's devices. The second is off, with the
   command, while the ceiling is `passkey`; choosing it asks first (it lowers protection).
 - Assistant tools: `remote_desktop_admin_unlock_get` (direct) and `remote_desktop_admin_unlock_set` (always a card, Full
-  mode included, both directions; the owner token is re-checked after the approval). The change answers with
-  `undo: {mode}`; the chat card shows it as an **Undo** button, the person's own press. `ppm_status` →
+  mode included, both directions; the owner token is re-checked after the approval). The card holds for an AI that
+  goes through this tool; it does not stop a program that writes the control pipe. On a service older than the setting
+  a change is an error. The change answers with `undo: {mode, expect}`; the chat card, in the Assistant's own chat
+  only, shows an **Undo** button (the person's own press). It asks what Settings asks before letting the Tailscale
+  devices in, and it is refused (409) once the setting is no longer what the card left. `ppm_status` →
   `remoteDesktop` reports `adminUnlock` and a plain `adminScreens` line. The settings key `remote_desktop.admin_unlock`
   is described as `always-card` and cannot be written through `settings_set`.
 
@@ -38,9 +44,13 @@ the service needs an update.
   capped relay the box says so (`tailscale-only`) and keeps one way through PPM: bringing the user's own session back to
   the machine's screen (no admin rights needed).
 - Once the framed page says `ready`, the admin door posts `{type:"ppm-console-host", event:"intent", admin:true}` to it.
-  The page then signs in with `auth-tailscale{}` when the challenge carries `tailscaleDevice: true`, with no WebAuthn call
-  and no scan, and turns Control on after the session opens. Nothing else is accepted from the page around it but `fit`.
-  Opened on its own (no PPM around it) the page shows an **Open admin screens** button instead of signing in by itself.
+  The page honours it only from an `https:` origin on **its own hostname** (PPM reached through Tailscale Serve on the
+  same MagicDNS name), once per page load. It then signs in with `auth-tailscale{}` when the challenge carries
+  `tailscaleDevice: true`, with no WebAuthn call and no scan, at most once, and turns Control on after the session
+  opens. Nothing else is accepted from the page around it but `fit`. From any other parent (another site, the
+  Cloudflare hostname, plain http) and when the page is opened on its own, the gate shows an **Open admin screens**
+  button instead: one tap. Phase 2 narrows the direct page's `frame-ancestors` to the admin-set PPM origins, so a
+  hostile page cannot frame it at all.
 - The strip names the device: "Signed in as this Tailscale device (<name>)".
 
 ## Tests

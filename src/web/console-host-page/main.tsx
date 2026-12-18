@@ -11,7 +11,7 @@
  * into the page; `console-door.ts` reads it.
  */
 import { createRoot } from "react-dom/client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 // The app's own typeface, self-hosted: a system font stack misses on Linux and Android.
 import "@fontsource-variable/geist/wght.css";
 import "./console-host.css";
@@ -40,6 +40,8 @@ function ConsoleHostPage() {
   const settings = useLocalViewerSettings();
   // PPM's admin door says the person just asked for admin screens: sign in with no passkey when offered, Control on.
   const [adminIntent, setAdminIntent] = useState(false);
+  // At most one intent per frame load: it signs in by itself once, and a later one asks for nothing more.
+  const intentSeen = useRef(false);
 
   useEffect(() => {
     if (!embedded) return;
@@ -48,7 +50,10 @@ function ConsoleHostPage() {
     // layout. Everything else from the parent is ignored by design.
     const onMessage = (ev: MessageEvent) => {
       parseParentMessage(ev, window.parent);
-      if (parseParentIntent(ev, window.parent)) setAdminIntent(true);
+      if (!intentSeen.current && parseParentIntent(ev, window.parent, location.hostname)) {
+        intentSeen.current = true;
+        setAdminIntent(true);
+      }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);

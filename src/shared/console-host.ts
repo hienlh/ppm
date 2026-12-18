@@ -73,6 +73,9 @@ export type AdminUnlockMode = "passkey" | "tailscale-device";
  * `effective`: `tailscale-device` only when both say so.
  */
 export interface AdminUnlockState { ceiling: AdminUnlockMode; preference: AdminUnlockMode; effective: AdminUnlockMode }
+/** The warning shown before the owner's own Tailscale devices are let in without a passkey (Settings, an Undo to it). */
+export const ADMIN_UNLOCK_RISK_TEXT =
+  "Any device on your own Tailscale account could then open the sign-in, lock and administrator screens of this machine without a passkey. A stolen unlocked phone or a taken-over Tailscale login would be enough. Keep Tailscale device approval and key expiry on.";
 /** What an administrator runs on the machine to allow the owner's own Tailscale devices. */
 export const ADMIN_UNLOCK_ELEVATED_COMMAND = "update.ps1 -AdminUnlock tailscale-device";
 

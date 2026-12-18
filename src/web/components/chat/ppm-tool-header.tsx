@@ -17,6 +17,7 @@ import type { TaskTabTarget } from "@/lib/ppm-tasks/open-task-tab";
 import type { PpmToolIcon, PpmToolSummary } from "@/lib/ppm-tool-call";
 import { TaskChipPeek } from "@/components/ppm-tasks/peek/task-chip-peek";
 import { isAssistantProject } from "../../../shared/assistant-project";
+import { ADMIN_UNLOCK_RISK_TEXT } from "../../../shared/console-host";
 import { useAgentSessionContext } from "./agent-session-context";
 import { useKnownSession } from "./session-collab-tool-card";
 
@@ -58,12 +59,14 @@ export function PpmToolLinks({ summary, projectName }: { summary: PpmToolSummary
   const chat = useAgentSessionContext();
   const project = chat?.projectName || projectName || "";
   const journalProject = summary.journal ? summary.journal.project ?? (isAssistantProject(project) ? "" : project) : "";
-  if (!summary.task && !summary.session && !journalProject && !summary.undo) return null;
+  // The Undo is drawn only in the Assistant's own chat: another chat's tool of the same name is not this tool.
+  const undo = summary.undo && isAssistantProject(project) ? summary.undo : undefined;
+  if (!summary.task && !summary.session && !journalProject && !undo) return null;
   return (
     <span className="flex shrink-0 items-center gap-1 pr-1">
       {summary.task && <TaskCodeButton code={summary.task} project={project} />}
       {summary.journal && journalProject && <OpenJournalButton project={journalProject} day={summary.journal.day} />}
-      {summary.undo && <UndoAdminUnlockButton mode={summary.undo.mode} />}
+      {undo && <UndoAdminUnlockButton mode={undo.mode} expect={undo.expect} />}
       {summary.session && <OpenChatButton session={summary.session} project={project} chatProviderId={chat?.providerId} />}
     </span>
   );
@@ -74,22 +77,37 @@ const LINK_BUTTON = cn(
   TEXT_CONTROL_HEIGHT,
 );
 
-/** Puts Remote Desktop's admin-unlock mode back, after the Assistant changed it. The person's own press. */
-function UndoAdminUnlockButton({ mode }: { mode: "passkey" | "tailscale-device" }) {
-  const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+/**
+ * Puts Remote Desktop's admin-unlock mode back, after the Assistant changed it. The person's own press. It asks what
+ * Settings asks when it would let the owner's Tailscale devices in without a passkey, and the server refuses it
+ * (409) when the setting is no longer what the card left (`expect`), so an old card cannot undo a newer choice.
+ */
+function UndoAdminUnlockButton({ mode, expect }: { mode: "passkey" | "tailscale-device"; expect: "passkey" | "tailscale-device" }) {
+  const [state, setState] = useState<"idle" | "confirming" | "busy" | "done">("idle");
   if (state === "done") return <span className="shrink-0 px-2 text-text-subtle" data-testid="admin-unlock-undone">Undone</span>;
   const undo = async () => {
     setState("busy");
     try {
-      await api.put("/api/console-host/admin-unlock", { mode });
+      await api.put("/api/console-host/admin-unlock", { mode, expect });
       setState("done");
     } catch (e) {
       setState("idle");
       toast.error("Not undone", { description: e instanceof Error ? e.message : String(e) });
     }
   };
+  if (state === "confirming") {
+    return (
+      <span className="flex min-w-0 flex-col gap-1 px-2 py-1" role="alertdialog" aria-label="Let your own Tailscale devices in without a passkey" data-testid="admin-unlock-undo-confirm">
+        <span className="whitespace-normal text-text-2">{ADMIN_UNLOCK_RISK_TEXT}</span>
+        <span className="flex gap-1">
+          <button type="button" onClick={() => void undo()} data-testid="admin-unlock-undo-yes" className={LINK_BUTTON}>Skip the passkey on my devices</button>
+          <button type="button" onClick={() => setState("idle")} data-testid="admin-unlock-undo-no" className={LINK_BUTTON}>Cancel</button>
+        </span>
+      </span>
+    );
+  }
   return (
-    <button type="button" disabled={state === "busy"} onClick={() => void undo()} data-testid="admin-unlock-undo" className={LINK_BUTTON}>
+    <button type="button" disabled={state === "busy"} onClick={() => (mode === "tailscale-device" ? setState("confirming") : void undo())} data-testid="admin-unlock-undo" className={LINK_BUTTON}>
       {state === "busy" ? <Loader2 className="size-3 animate-spin" /> : <Undo2 className="size-3" />} Undo
     </button>
   );

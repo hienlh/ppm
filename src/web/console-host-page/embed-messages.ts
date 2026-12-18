@@ -30,12 +30,29 @@ export function parseParentMessage(ev: { source: unknown; data: unknown }, paren
   return { type: CONSOLE_HOST_MESSAGE_TYPE, event: "fit", width: d.width, height: d.height };
 }
 
-/** An `intent` from the frame's own parent: the person asked for admin screens. Nothing else rides on it. */
-export function parseParentIntent(ev: { source: unknown; data: unknown }, parent: unknown): ConsoleHostFrameIntent | null {
+/**
+ * An `intent` from the frame's own parent: the person asked for admin screens. Nothing else rides on it.
+ *
+ * It makes the page sign in with no tap, so the parent must be a PPM the service can vouch for, not just whoever
+ * framed it: `ev.origin` is https and has the service page's own hostname (PPM reached through Tailscale Serve on the
+ * same MagicDNS name). A PPM on another name, such as the Cloudflare hostname, gets the page's one-tap button instead.
+ */
+export function parseParentIntent(ev: { source: unknown; origin: string; data: unknown }, parent: unknown, ownHostname: string): ConsoleHostFrameIntent | null {
   if (ev.source !== parent || typeof ev.data !== "object" || ev.data === null) return null;
+  if (!isOwnHostHttps(ev.origin, ownHostname)) return null;
   const d = ev.data as Record<string, unknown>;
   if (d.type !== CONSOLE_HOST_MESSAGE_TYPE || d.event !== "intent" || d.admin !== true) return null;
   return { type: CONSOLE_HOST_MESSAGE_TYPE, event: "intent", admin: true };
+}
+
+/** `origin` is an https origin on `hostname` (any port). */
+export function isOwnHostHttps(origin: string, hostname: string): boolean {
+  try {
+    const u = new URL(origin);
+    return u.protocol === "https:" && !!hostname && u.hostname.toLowerCase() === hostname.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 /** The origin the frame is embedded in, which is where its messages go — never `*`. */

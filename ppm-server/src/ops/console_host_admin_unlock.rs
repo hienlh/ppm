@@ -29,6 +29,8 @@ pub(crate) enum Refusal {
     AboveCeiling,
     /// The mode is not one of the two.
     BadMode,
+    /// An Undo asked for the setting to be put back only if it still was what the card left, and it is not.
+    Changed,
     /// The service refused or answered something unusable.
     Failed(String),
 }
@@ -40,6 +42,7 @@ impl Refusal {
             Self::NeedsUpdate => NEEDS_UPDATE.into(),
             Self::AboveCeiling => ABOVE_CEILING.into(),
             Self::BadMode => "mode must be \"passkey\" or \"tailscale-device\"".into(),
+            Self::Changed => "The setting changed since that card. Nothing was changed; look at it in Settings.".into(),
             Self::Failed(why) => why.clone(),
         }
     }
@@ -90,10 +93,15 @@ pub(crate) async fn read(pipes: &Pipes, timeout: Duration) -> Result<Option<Valu
 
 /// Saves the preference and answers `{adminUnlock, previous, endedSession}`. `previous` is the preference that was
 /// in force, which an Undo puts back. Asking for `tailscale-device` above the ceiling is refused here, before the
-/// service stores a preference nobody can use yet.
-pub(crate) async fn set(pipes: &Pipes, mode: &str, timeout: Duration) -> Result<Value, Refusal> {
+/// service stores a preference nobody can use yet. `expect`: the change is made only while the preference still is
+/// that (an Undo must not undo a newer choice); anything else is `Changed` and nothing is sent.
+pub(crate) async fn set(pipes: &Pipes, mode: &str, expect: Option<&str>, timeout: Duration) -> Result<Value, Refusal> {
     let mode = known_mode(Some(&Value::from(mode))).ok_or(Refusal::BadMode)?;
+    let expect = expect.map(|e| known_mode(Some(&Value::from(e))).ok_or(Refusal::BadMode)).transpose()?;
     let before = read(pipes, timeout).await?.ok_or(Refusal::NeedsUpdate)?;
+    if expect.is_some_and(|e| before["preference"] != e) {
+        return Err(Refusal::Changed);
+    }
     if mode == TAILSCALE_DEVICE && before["ceiling"] != TAILSCALE_DEVICE {
         return Err(Refusal::AboveCeiling);
     }
@@ -161,6 +169,7 @@ mod tests {
         assert!(Refusal::AboveCeiling.message().ends_with("update.ps1 -AdminUnlock tailscale-device"));
         assert!(Refusal::NeedsUpdate.message().contains("update.ps1"));
         assert!(Refusal::BadMode.message().contains("tailscale-device"));
+        assert!(Refusal::Changed.message().contains("Nothing was changed"));
     }
 
     #[cfg(unix)]
@@ -179,14 +188,14 @@ mod tests {
             assert_eq!(read(&stand_in(&prefix), CONTROL_TIMEOUT).await, Ok(Some(st("tailscale-device", "passkey", "passkey"))));
             let (_d2, old, _) = fake_control(vec![("status", Some(r#"{"ok":true,"mode":"real"}"#.into()))]).await;
             assert_eq!(read(&stand_in(&old), CONTROL_TIMEOUT).await, Ok(None));
-            assert_eq!(set(&stand_in(&old), "tailscale-device", CONTROL_TIMEOUT).await, Err(Refusal::NeedsUpdate));
+            assert_eq!(set(&stand_in(&old), "tailscale-device", None, CONTROL_TIMEOUT).await, Err(Refusal::NeedsUpdate));
         }
 
         #[tokio::test]
         async fn sets_the_preference_within_the_ceiling_and_remembers_the_previous_one() {
             let answer = json!({"ok": true, "adminUnlock": st("tailscale-device", "tailscale-device", "tailscale-device"), "endedSession": false}).to_string();
             let (_d, prefix, asked) = fake_control(vec![("status", Some(status("tailscale-device", "passkey", "passkey"))), ("admin-unlock", Some(answer))]).await;
-            let got = set(&stand_in(&prefix), "tailscale-device", CONTROL_TIMEOUT).await.unwrap();
+            let got = set(&stand_in(&prefix), "tailscale-device", None, CONTROL_TIMEOUT).await.unwrap();
             assert_eq!(got["adminUnlock"]["effective"], "tailscale-device");
             assert_eq!(got["previous"], "passkey");
             assert_eq!(*asked.lock().unwrap(), vec!["status".to_owned(), "admin-unlock".into()]);
@@ -195,7 +204,7 @@ mod tests {
         #[tokio::test]
         async fn above_the_ceiling_nothing_is_sent_to_the_service() {
             let (_d, prefix, asked) = fake_control(vec![("status", Some(status("passkey", "passkey", "passkey")))]).await;
-            assert_eq!(set(&stand_in(&prefix), "tailscale-device", CONTROL_TIMEOUT).await, Err(Refusal::AboveCeiling));
+            assert_eq!(set(&stand_in(&prefix), "tailscale-device", None, CONTROL_TIMEOUT).await, Err(Refusal::AboveCeiling));
             assert_eq!(*asked.lock().unwrap(), vec!["status".to_owned()]);
         }
 
@@ -204,21 +213,33 @@ mod tests {
             // The ceiling dropped between the two requests: the service answers effective = passkey.
             let answer = json!({"ok": true, "adminUnlock": st("passkey", "tailscale-device", "passkey"), "endedSession": false}).to_string();
             let (_d, prefix, _) = fake_control(vec![("status", Some(status("tailscale-device", "passkey", "passkey"))), ("admin-unlock", Some(answer))]).await;
-            assert_eq!(set(&stand_in(&prefix), "tailscale-device", CONTROL_TIMEOUT).await, Err(Refusal::AboveCeiling));
+            assert_eq!(set(&stand_in(&prefix), "tailscale-device", None, CONTROL_TIMEOUT).await, Err(Refusal::AboveCeiling));
         }
 
         #[tokio::test]
         async fn lowering_to_passkey_always_goes_through_and_reports_an_ended_session() {
             let answer = json!({"ok": true, "adminUnlock": st("tailscale-device", "passkey", "passkey"), "endedSession": true}).to_string();
             let (_d, prefix, _) = fake_control(vec![("status", Some(status("passkey", "tailscale-device", "passkey"))), ("admin-unlock", Some(answer))]).await;
-            let got = set(&stand_in(&prefix), "passkey", CONTROL_TIMEOUT).await.unwrap();
+            let got = set(&stand_in(&prefix), "passkey", None, CONTROL_TIMEOUT).await.unwrap();
             assert_eq!((got["previous"].as_str(), got["endedSession"].as_bool()), (Some("tailscale-device"), Some(true)));
+        }
+
+        #[tokio::test]
+        async fn an_undo_that_expects_a_setting_that_has_moved_changes_nothing() {
+            let answer = json!({"ok": true, "adminUnlock": st("tailscale-device", "passkey", "passkey"), "endedSession": false}).to_string();
+            let (_d, prefix, asked) = fake_control(vec![("status", Some(status("tailscale-device", "tailscale-device", "tailscale-device"))), ("admin-unlock", Some(answer))]).await;
+            // The card left "passkey"; the setting is "tailscale-device" now: the Undo is refused and sends nothing.
+            assert_eq!(set(&stand_in(&prefix), "passkey", Some("passkey"), CONTROL_TIMEOUT).await, Err(Refusal::Changed));
+            assert_eq!(*asked.lock().unwrap(), vec!["status".to_owned()]);
+            // Still what the card left: the Undo goes through.
+            assert!(set(&stand_in(&prefix), "passkey", Some("tailscale-device"), CONTROL_TIMEOUT).await.is_ok());
+            assert_eq!(set(&stand_in(&prefix), "passkey", Some("root"), CONTROL_TIMEOUT).await, Err(Refusal::BadMode));
         }
 
         #[tokio::test]
         async fn a_bad_mode_is_refused_before_any_request() {
             let (_d, prefix, asked) = fake_control(vec![]).await;
-            assert_eq!(set(&stand_in(&prefix), "root", CONTROL_TIMEOUT).await, Err(Refusal::BadMode));
+            assert_eq!(set(&stand_in(&prefix), "root", None, CONTROL_TIMEOUT).await, Err(Refusal::BadMode));
             assert!(asked.lock().unwrap().is_empty());
         }
 

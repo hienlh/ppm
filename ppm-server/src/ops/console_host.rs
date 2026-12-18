@@ -4,8 +4,10 @@
 //! - `GET /status`: the service's `hello` + `status` (control pipe, `console_host_status.rs`) and how
 //!   recent openings went;
 //! - `POST /off`: the emergency off any user may ask for (turning it back on needs an admin);
-//! - `PUT /admin-unlock {mode}`: whether the owner's own Tailscale devices open admin screens without a passkey
-//!   (`console_host_admin_unlock.rs`); only the owner, only from PPM's own page, never from an AI chat;
+//! - `PUT /admin-unlock {mode, expect?}`: whether the owner's own Tailscale devices open admin screens without a
+//!   passkey (`console_host_admin_unlock.rs`). It needs the owner's token and a same-host `Origin` (so the `ppm` CLI
+//!   and a bare `curl` are turned away). That is a guardrail, not a boundary: anything running as the signed-in user
+//!   can also write the service's control pipe, so the boundary is the ceiling an administrator set;
 //! - `POST /path-used`: the Remote Desktop container reports which path an opening took;
 //! - `PUT /files?name=`: a file sent from a viewer, streamed into the user's Downloads;
 //! - `GET /copied-files`: the files the user copied on this machine, to download one by one;
@@ -232,9 +234,12 @@ async fn off(headers: HeaderMap) -> Response {
     }
 }
 
-/// `PUT /admin-unlock {mode}`: the owner sets what the signed-in user prefers, inside the ceiling an administrator
-/// allowed on the machine. It lowers protection when the mode is `tailscale-device`, so an AI chat cannot reach it
-/// from a shell: the Assistant has its own tool, which asks for a card.
+/// `PUT /admin-unlock {mode, expect?}`: the owner sets what the signed-in user prefers, inside the ceiling an
+/// administrator allowed on the machine. It lowers protection when the mode is `tailscale-device`, so it is offered
+/// only from PPM's own page (a request with no `Origin`, a foreign one, or one that says it comes from an AI chat is
+/// refused); the Assistant has its own tool, which asks for a card. A program that forges those headers, or writes the
+/// control pipe itself, gets the same result: only the ceiling holds against it. `expect`: an Undo's way to say "only
+/// if the setting still is what the card left" (409 otherwise).
 async fn admin_unlock(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -> Response {
     use super::console_host_admin_unlock::{set, Refusal};
     if let Some(refused) = cross_origin(&headers) {
@@ -243,17 +248,22 @@ async fn admin_unlock(State(s): State<Server>, headers: HeaderMap, raw: Bytes) -
     if !owner_authorized(&s, &headers) {
         return err_json(StatusCode::UNAUTHORIZED, "PPM owner authentication required");
     }
-    if headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1") {
-        return err_json(StatusCode::FORBIDDEN, "Changing how admin screens open is not available from an AI chat; ask the PPM Assistant, which shows a card first");
+    // `cross_origin` lets a request with no `Origin` through (the CLI, curl): not this one.
+    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_none_or(str::is_empty) {
+        return err_json(StatusCode::FORBIDDEN, "Changing how admin screens open is only offered from PPM's own page");
     }
-    let mode = serde_json::from_slice::<Value>(&raw).ok().and_then(|b| b.get("mode").and_then(Value::as_str).map(str::to_owned));
-    let Some(mode) = mode else {
+    if headers.get("x-ppm-ai-chat").and_then(|v| v.to_str().ok()) == Some("1") {
+        return err_json(StatusCode::FORBIDDEN, "Changing how admin screens open is not offered to an AI chat; ask the PPM Assistant, which shows a card first");
+    }
+    let body = serde_json::from_slice::<Value>(&raw).ok();
+    let field = |k: &str| body.as_ref().and_then(|b| b.get(k)).and_then(Value::as_str).map(str::to_owned);
+    let Some(mode) = field("mode") else {
         return err_json(StatusCode::BAD_REQUEST, "expected { mode }");
     };
-    match set(&super::console_host_pipe::pipes(), &mode, super::console_host_pipe::CONTROL_TIMEOUT).await {
+    match set(&super::console_host_pipe::pipes(), &mode, field("expect").as_deref(), super::console_host_pipe::CONTROL_TIMEOUT).await {
         Ok(v) => ok(v).into_response(),
         Err(Refusal::BadMode) => err_json(StatusCode::BAD_REQUEST, Refusal::BadMode.message()),
-        Err(r @ (Refusal::AboveCeiling | Refusal::NeedsUpdate)) => err_json(StatusCode::CONFLICT, r.message()),
+        Err(r @ (Refusal::AboveCeiling | Refusal::NeedsUpdate | Refusal::Changed)) => err_json(StatusCode::CONFLICT, r.message()),
         Err(r) => err_json(StatusCode::BAD_GATEWAY, r.message()),
     }
 }
@@ -364,22 +374,27 @@ mod tests {
             r.body(Body::from(body.to_owned())).unwrap()
         };
         let owner = ("authorization", "Bearer test-token");
+        let own_page = ("origin", "http://ppm.local:5173");
         let (st, _) = read_json(app.clone().oneshot(put(&[], r#"{"mode":"passkey"}"#)).await.unwrap()).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         let (st, _) = read_json(app.clone().oneshot(put(&[("authorization", "Bearer other")], r#"{"mode":"passkey"}"#)).await.unwrap()).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         let (st, _) = read_json(app.clone().oneshot(put(&[owner, ("origin", "https://evil.example")], r#"{"mode":"passkey"}"#)).await.unwrap()).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
-        let (st, body) = read_json(app.clone().oneshot(put(&[owner, ("x-ppm-ai-chat", "1")], r#"{"mode":"tailscale-device"}"#)).await.unwrap()).await;
+        // The owner's token with no Origin (the `ppm` CLI, a bare curl) is turned away too.
+        let (st, body) = read_json(app.clone().oneshot(put(&[owner], r#"{"mode":"tailscale-device"}"#)).await.unwrap()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(body["error"].as_str().unwrap().contains("PPM's own page"));
+        let (st, body) = read_json(app.clone().oneshot(put(&[owner, own_page, ("x-ppm-ai-chat", "1")], r#"{"mode":"tailscale-device"}"#)).await.unwrap()).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert!(body["error"].as_str().unwrap().contains("Assistant"));
-        let (st, _) = read_json(app.clone().oneshot(put(&[owner], "{not json")).await.unwrap()).await;
+        let (st, _) = read_json(app.clone().oneshot(put(&[owner, own_page], "{not json")).await.unwrap()).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
-        let (st, body) = read_json(app.clone().oneshot(put(&[owner], r#"{"mode":"root"}"#)).await.unwrap()).await;
+        let (st, body) = read_json(app.clone().oneshot(put(&[owner, own_page], r#"{"mode":"root"}"#)).await.unwrap()).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(body["error"].as_str().unwrap().contains("tailscale-device"));
         // No service on this host: the owner's valid request is answered, not crashed.
-        let (st, body) = read_json(app.oneshot(put(&[owner], r#"{"mode":"passkey"}"#)).await.unwrap()).await;
+        let (st, body) = read_json(app.oneshot(put(&[owner, own_page], r#"{"mode":"passkey"}"#)).await.unwrap()).await;
         assert_eq!(st, StatusCode::BAD_GATEWAY);
         assert_eq!(body["error"], "the service is not running");
     }

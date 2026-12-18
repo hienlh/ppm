@@ -35,7 +35,7 @@ export function remoteDesktopToolSummary(ctx: PpmToolContext): PpmToolSummary | 
         return {
           label: "Changed admin screens",
           detail: previous ? `${words(previous)} → ${words(after)}` : `now ${words(after)}`,
-          undo: previous && previous !== after ? { mode: previous } : undefined,
+          undo: previous && previous !== after ? { mode: previous, expect: after } : undefined,
         };
       }
       if (ctx.ok && outcome === "unchanged" && after) return { label: "Admin screens unchanged", detail: `already ${words(after)}` };

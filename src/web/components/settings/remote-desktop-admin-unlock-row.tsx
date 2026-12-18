@@ -16,7 +16,7 @@ import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api-client";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
-import { ADMIN_UNLOCK_ELEVATED_COMMAND, type AdminUnlockMode, type AdminUnlockState } from "../../../shared/console-host";
+import { ADMIN_UNLOCK_ELEVATED_COMMAND, ADMIN_UNLOCK_RISK_TEXT, type AdminUnlockMode, type AdminUnlockState } from "../../../shared/console-host";
 
 const CHOICES: { mode: AdminUnlockMode; label: string; icon: typeof KeyRound }[] = [
   { mode: "passkey", label: "Passkey", icon: KeyRound },
@@ -92,11 +92,7 @@ export function RemoteDesktopAdminUnlockRow({ state, onChanged }: { state: Admin
       )}
       {confirming && (
         <div role="alertdialog" aria-label="Let your own Tailscale devices in without a passkey" className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-xs leading-relaxed" data-testid="admin-unlock-confirm">
-          <p>
-            Any device on your own Tailscale account could then open the sign-in, lock and administrator screens of this
-            machine without a passkey. A stolen unlocked phone or a taken-over Tailscale login would be enough. Keep
-            Tailscale device approval and key expiry on.
-          </p>
+          <p>{ADMIN_UNLOCK_RISK_TEXT}</p>
           <div className="flex flex-wrap gap-2">
             <Button className={TEXT_BUTTON} disabled={busy} onClick={() => void save("tailscale-device")} data-testid="admin-unlock-confirm-yes">
               {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Monitor className="size-3.5" />}Skip the passkey on my devices
