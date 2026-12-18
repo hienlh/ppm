@@ -78,7 +78,12 @@ pub async fn call(s: Server, session: String, raw: Value) -> Result<Value, Failu
     )
     .await?;
     if let Some((from, ask)) = needs {
-        out["handedTo"] = crate::ai_messages::blocked::hand(&s, &caller_session, &card, from, ask, false, false).await;
+        // A blocker on an urgent card is urgent too: the hand-off passes quiet hours like the card did.
+        let id = card.clone();
+        let urgent = api::db(s.clone(), move |db| Ok(super::card_store::read(db, &id)?.is_some_and(|c| c["kind"] == "urgent")))
+            .await
+            .unwrap_or(false);
+        out["handedTo"] = crate::ai_messages::blocked::hand(&s, &caller_session, &card, from, ask, urgent, false).await;
     }
     Ok(text_result(&out.to_string(), false))
 }

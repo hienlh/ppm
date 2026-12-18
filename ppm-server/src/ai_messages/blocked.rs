@@ -46,10 +46,19 @@ pub(crate) async fn hand(s: &Server, session: &str, card: &str, from: String, as
 async fn hand_inner(s: &Server, session: &str, card: &str, from: String, ask: String, urgent: bool, record_on_card: bool) -> Result<Value, Failure> {
     let (sid, card_id) = (session.to_owned(), card.to_owned());
     let now = crate::assistant::startup::now_ms();
-    let direct = !from.eq_ignore_ascii_case("assistant")
+    let to_project = !from.eq_ignore_ascii_case("assistant");
+    let direct = to_project
         && api::db(s.clone(), |db| Ok(super::guard::settings(db).0 >= super::guard::Level::Managers)).await.unwrap_or(false);
     let mut handed = Value::Null;
-    if direct {
+    // A manager that runs with more permissions than the caller gets nothing from a hand-off, directly or through the
+    // Assistant: the user decides on the card, which says why.
+    if to_project {
+        if let Some(title) = crate::collab::message_manager::outranks(s, session, &from).await {
+            handed = json!({"kind": "manager", "project": from, "state": "not_handed",
+                "reason": format!("\"{title}\" runs with more permissions than this chat, so only you can pass this on.")});
+        }
+    }
+    if direct && handed.is_null() {
         let text = format!("Blocked on a card in my project: this needs your project. {ask}");
         let out = crate::collab::message_manager::send(s, session, &from, &text, Some(json!({"card": card})), "blocked_card", urgent, false).await?;
         let mut direct_handed = json!({"kind": "manager", "via": "direct", "project": from});
@@ -60,8 +69,12 @@ async fn hand_inner(s: &Server, session: &str, card: &str, from: String, ask: St
                 direct_handed["sessionId"] = out["target"]["sessionId"].clone();
                 handed = direct_handed;
             }
-            // Only a card would let it through: the Assistant takes it instead, and asks that manager itself.
-            Some("needs_escalation") => {}
+            // Only a card would let it through (the modes changed since `outranks`): not handed, the user decides.
+            Some("needs_escalation") => {
+                direct_handed["state"] = json!("not_handed");
+                direct_handed["reason"] = json!("That manager runs with more permissions than this chat, so only you can pass this on.");
+                handed = direct_handed;
+            }
             _ => {
                 direct_handed["state"] = json!("not_handed");
                 direct_handed["reason"] = out["reason"].clone();
@@ -88,14 +101,18 @@ async fn hand_inner(s: &Server, session: &str, card: &str, from: String, ask: St
     }
     if record_on_card {
         let (card_id, value) = (card.to_owned(), handed.to_string());
-        api::db(s.clone(), move |db| {
+        // The hand-off happened (or not) whatever this write does: a failure to note it on the card is logged only.
+        if let Err(e) = api::db(s.clone(), move |db| {
             db.execute(
                 "UPDATE assistant_cards SET payload_json=json_set(CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END,'$.handedTo',json(?2)) WHERE id=?1",
                 rusqlite::params![card_id, value],
             )?;
             Ok(())
         })
-        .await?;
+        .await
+        {
+            log_warn!("ai-messages", "card {card}: the hand-off could not be noted on it: {}", e.1);
+        }
     }
     if record_on_card {
         crate::assistant::card_reply_service::announce(s, card).await;

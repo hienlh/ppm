@@ -50,9 +50,10 @@ export function saveGeneralAssistantSettings(settings: AssistantSettingsView): P
 
 /**
  * Changes only the named keys. The General fields are read first and sent back as stored (a
- * blank env or header value keeps the saved one), because a save that omits them would clear
- * them; every other sub-tab's key is left out, so the server keeps its stored value and two
- * sub-tabs saving at once cannot put each other's old value back.
+ * blank env or header value keeps the saved one); since ppm/398 the server also keeps the
+ * instructions, providers and MCP servers a save leaves out, so this stays safe either way. Every
+ * other sub-tab's key is left out, so the server keeps its stored value and two sub-tabs saving at
+ * once cannot put each other's old value back.
  */
 export async function patchAssistantSettings(
   patch: Partial<Pick<AssistantSettingsView, KeySavedElsewhere>>,

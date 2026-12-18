@@ -119,7 +119,8 @@ pub(crate) async fn file_pause_card(s: &Server, a: (&str, &str), b: (&str, &str)
         let body = format!(
             "They sent each other {PAIR_CAP} messages in a row without a word from you, so PPM paused them. To let them go on, write a message in either chat. Nothing else reopens it."
         );
-        let payload = json!({"aiPair": {"key": k, "a": a_id, "b": b_id, "aTitle": a_title, "bTitle": b_title}});
+        let payload = json!({"aiPair": {"key": k, "a": a_id, "b": b_id,
+            "aTitle": crate::schedules::neutralize_ppm_tags(&a_title), "bTitle": crate::schedules::neutralize_ppm_tags(&b_title)}});
         db.execute(
             "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,outbound,created_at,updated_at)
              VALUES(?1,'budget',NULL,NULL,?2,?3,?4,'open','pending',?5,?5)",

@@ -79,6 +79,26 @@ fn refused(reason: impl Into<String>) -> Value {
     json!({"state": "refused", "reason": reason.into()})
 }
 
+/// The title of `target`'s manager chat when it runs with more permissions than the manager chat `caller`: only a card
+/// for the user could let a message through, so a blocked card's hand-off is not made (not through the Assistant either,
+/// which would lend the caller that chat's mode). `None` when it does not, or when either chat cannot be resolved (the
+/// send itself then answers why).
+pub(crate) async fn outranks(s: &Server, caller: &str, target: &str) -> Option<String> {
+    let (caller_id, target_name) = (caller.to_owned(), target.to_owned());
+    api::db(s.clone(), move |db| {
+        let Some(me) = manager_for_session(db, &caller_id)? else { return Ok(None) };
+        let Some((_, Some(target_session))) = target_manager(db, &target_name)? else { return Ok(None) };
+        let ai = crate::chat::prepare::config(db)?;
+        let (Ok(from), Ok(to)) = (resolve_caller(db, &me.project_name, &me.session_id, &ai), session(db, crate::assistant::sessions::PROJECT, &target_session, &ai)) else {
+            return Ok(None);
+        };
+        Ok((rank(&to.mode) > rank(&from.mode)).then_some(to.title))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Sends `text` from the manager chat `caller` to the manager chat of `target`. Answers what became of it:
 /// `started`/`queued` (delivered), `duplicate`, `refused` with the reason, or (with `ask_user` false) `needs_escalation`
 /// when the target runs with more permissions and only a card could let it through. Every check (level, secret, pause,
@@ -123,6 +143,12 @@ pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, abo
         // Every check before anyone is asked: what would be refused anyway never reaches the user as a card.
         if ai_messages::guard::check(db, &m, now)? != ai_messages::guard::Verdict::Pass {
             let (outcome, _) = ai_messages::enqueue(db, &m, now)?;
+            // The checks may pass the second time (a pair reopened in between): that row would wait for a delivery
+            // that never comes, so it is closed and the sender asked to try again.
+            if let Outcome::Queued(id) = &outcome {
+                store::mark_failed(db, id, "the checks changed while it was being sent")?;
+                return Ok(Err(refused("The checks changed while the message was being sent; send it again.")));
+            }
             return Ok(Err(outcome.to_json()));
         }
         Ok(Ok((me, from, to, m)))
@@ -165,14 +191,18 @@ pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, abo
     let body = envelope(&m.text, &m.from_project, &m.from_title, from.provider, &from.id);
     let delivered = crate::chat::socket::deliver_collab(s.clone(), to.project.clone(), to.original.clone(), &delivery, &from.original, body, &to.mode, None).await;
     let (mid, why) = (id.clone(), delivered.as_ref().err().map(|e| e.1.clone()));
-    api::db(s.clone(), move |db| {
+    // Bookkeeping only: the message went (or did not) whatever this write does, so its failure is logged, not answered.
+    if let Err(e) = api::db(s.clone(), move |db| {
         match why {
             Some(why) => store::mark_failed(db, &mid, &why)?,
             None => store::mark_delivered(db, &mid, now)?,
         }
         Ok(())
     })
-    .await?;
+    .await
+    {
+        log_warn!("ai-messages", "message {id}: its state could not be recorded: {}", e.1);
+    }
     let queued = match delivered {
         Ok(q) => q,
         Err(e) => {
