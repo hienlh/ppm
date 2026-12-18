@@ -82,6 +82,8 @@ const reading = (fablePct, percentUsed, grantId) => ({
 });
 {
   const db = new DatabaseSync(dbPath);
+  // The server is already writing to this file (its usage sweep); without a wait the first insert can fail "database is locked".
+  db.exec("PRAGMA busy_timeout = 10000");
   const add = (id, label, usage) => {
     db.prepare("INSERT INTO managed_accounts(provider,id,metadata,credentials) VALUES('claude',?,?,?)").run(
       id, JSON.stringify({ id, label, email: null, status: "active", cooldownUntil: null, priority: 0, totalRequests: 0, lastUsedAt: null, createdAt: Math.floor(Date.now() / 1000), reauthRequired: false }),
