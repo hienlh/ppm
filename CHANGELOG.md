@@ -59,6 +59,7 @@
 - Windows: clearer passkey errors and simpler Console Host enrolment in the Remote Desktop viewer.
 - macOS: PPM's Chrome no longer asks for the keychain and is closed when no longer used.
 - The free-memory warning and hold levels scale to the machine when you have not set them, instead of a fixed 15 and 10 GB.
+- Upgrading from beta.1 or beta.2: the memory levels now scale with the machine and the Assistant's send budget is on; change either in Settings.
 - Bypass permission mode and remembered design approvals are honoured, and question cards still show in bypass.
 - A chat created by another chat keeps the model and effort it was given.
 - Usage shows a stale reset as stale and retries once early; two token refreshes no longer collide.
