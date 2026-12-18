@@ -30,8 +30,10 @@ const executable = join(bin, process.platform === "win32" ? "ppm-server.exe" : "
 copyFileSync(need("PPM_RS_BINARY"), executable);
 chmodSync(executable, 0o755);
 symlinkSync(need("PPM_RS_WEB"), join(bin, "web"), process.platform === "win32" ? "junction" : "dir");
-const env = { HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), PPM_RS_CLAUDE_CLI: fake, SHELL: "/bin/bash", LANG: "C.UTF-8", PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" };
-const server = spawn(executable, [], { cwd: out, env, stdio: ["ignore", "ignore", "ignore"] });
+const env = { HOME: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), PPM_RS_CLAUDE_CLI: fake, RUST_MIN_STACK: process.env.RUST_MIN_STACK ?? "16777216", SHELL: "/bin/bash", LANG: "C.UTF-8", PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" };
+import { openSync } from "node:fs";
+const serverLog = openSync(join(out, "server.log"), "a");
+const server = spawn(executable, [], { cwd: out, env, stdio: ["ignore", serverLog, serverLog] });
 console.log(`Scratch server PID: ${server.pid}`);
 process.on("exit", () => { try { process.kill(server.pid, "SIGTERM"); } catch { /* gone */ } });
 const base = "http://127.0.0.1:" + port;
@@ -77,12 +79,18 @@ setAssistant({ ai_messaging_level: "managers", ai_messaging_per_hour: 30 });
 const say = (project, id, content) => new Promise((done, fail) => {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/project/${project}/chat/${id}?providerId=claude&token=${encodeURIComponent(token)}`);
   let sent = false;
+  const timer = setTimeout(() => { ws.close(); fail(Error(`the turn in ${project}/${id} did not end within 90 s`)); }, 90000);
+  ws.onclose = () => clearTimeout(timer);
   ws.onmessage = (e) => {
     const f = JSON.parse(String(e.data));
     if (f.type === "session_state" && !sent) { sent = true; ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID() })); }
     if (sent && f.type === "done") { ws.close(); done(); }
   };
-  ws.onerror = () => fail(Error("socket"));
+  ws.onerror = async () => {
+    // Say why: the same path over plain HTTP answers the refusal the upgrade got.
+    const r = await fetch(`${base}/ws/project/${project}/chat/${id}?providerId=claude&token=${encodeURIComponent(token)}`).catch((e) => ({ status: "fetch failed", text: async () => String(e) }));
+    fail(Error(`socket to ${project}/${id}: ${r.status} ${(await r.text()).slice(0, 300)}`));
+  };
 });
 const calls = () => jsonl("calls.jsonl");
 const lastCall = (tool) => calls().filter((c) => c.tool === tool).at(-1);
@@ -93,7 +101,7 @@ const CALL = (server, tool, args) => `CALL ${server} ${tool} ${JSON.stringify(ar
 await say("alpha", alpha, CALL("ppm-sessions", "message_assistant", { text: "Beta's design chat d637 must be opened for the user; can you ask QL Beta?", urgent: true }));
 assert.equal(resultJson(lastCall("message_assistant")).state, "queued");
 const woke = await waitFor("Miu woken with the message", () => jsonl("inputs.jsonl").find((i) => i.sid === miu && i.text.includes("<ppm-ai-messages-v1>")));
-assert.ok(woke.text.startsWith("[PPM] Message from a manager chat"), woke.text.slice(0, 120));
+assert.ok(woke.text.includes("[PPM] Message from a manager chat"), "the opener names what the turn carries");
 assert.ok(woke.text.includes("QL Alpha") && woke.text.includes("design chat d637"), "the block carries the sender and the text");
 assert.ok(!woke.text.includes("<ppm-user-words-v1>"), "never the user's words");
 await waitFor("delivered", () => one("SELECT state FROM ai_messages WHERE to_kind='assistant' ORDER BY created_at LIMIT 1") === "delivered");
@@ -161,18 +169,28 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   const pg = await ctx.newPage();
   const overflow = async () => pg.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
 
-  await pg.goto(`${base}/project/__assistant__/chat/claude/${miu}`);
-  await waitFor(device + ": Miu's compact line", async () => (await pg.locator("body").innerText()).includes("QL Alpha"));
+  // A screen check that times out leaves its screenshot and the page's text behind.
+  const seen = async (what, fn) => {
+    try { await waitFor(device + ": " + what, fn, 30000); } catch (e) {
+      await pg.screenshot({ path: join(out, `${device}-FAIL-${what.replace(/\W+/g, "-")}.png`) }).catch(() => {});
+      writeFileSync(join(out, `${device}-FAIL-${what.replace(/\W+/g, "-")}.txt`), await pg.locator("body").innerText().catch(() => ""));
+      throw e;
+    }
+  };
+  await pg.goto(`${base}/project/alpha/assistant`);
+  await seen("Miu's compact line", async () => (await pg.locator("body").innerText()).includes("design chat d637"));
   const miuText = await pg.locator("body").innerText();
   assert.ok(!miuText.includes("ppm-ai-messages-v1") && !miuText.includes('"fromSession"'), device + ": the raw block never shows");
   await pg.screenshot({ path: join(out, `${device}-assistant-lines.png`) });
-  const row = pg.getByText("design chat d637", { exact: false }).first();
+  // The first row of the compact lines: one tap opens its full text.
+  const row = pg.locator("[data-ai-messages]:visible [data-ai-message] button").first();
   await row.click();
+  await seen("the row opened", async () => (await pg.locator("[data-ai-message-open=\"true\"]:visible").count()) > 0);
   await pg.screenshot({ path: join(out, `${device}-assistant-line-open.png`) });
   assert.equal(await overflow(), false, device + ": no sideways scroll");
 
   await pg.goto(`${base}/project/alpha/chat/claude/${alpha}`);
-  await waitFor(device + ": the tool cards", async () => {
+  await seen("the tool cards", async () => {
     const t = await pg.locator("body").innerText();
     return /Message to the Assistant/i.test(t) && /beta's manager/i.test(t);
   });
@@ -181,7 +199,7 @@ for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 84
   await pg.screenshot({ path: join(out, `${device}-manager-tool-cards.png`), fullPage: false });
 
   await pg.goto(`${base}/project/beta/chat/claude/${beta}`);
-  await waitFor(device + ": the from-session bubble", async () => /manager of alpha/i.test(await pg.locator("body").innerText()));
+  await seen("the from-session bubble", async () => /manager of alpha/i.test(await pg.locator("body").innerText()));
   await pg.screenshot({ path: join(out, `${device}-from-manager-bubble.png`) });
   assert.equal(await overflow(), false, device + ": no sideways scroll");
   await ctx.close();

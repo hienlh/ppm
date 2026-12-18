@@ -49,6 +49,24 @@ def read():
         sys.exit(0)
     return json.loads(line)
 
+# The transcript the real CLI keeps, which PPM reads a chat's history from once a turn is over:
+# <CLAUDE_CONFIG_DIR or ~/.claude>/projects/<cwd with every non-alphanumeric as ->/<session>.jsonl, one parent-chained line per message.
+last_uuid = {}
+def transcript(sid, role, content):
+    import re, uuid, datetime
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    folder = os.path.join(base, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(os.getcwd())))
+    os.makedirs(folder, exist_ok=True)
+    me = str(uuid.uuid4())
+    line = {"type": role, "uuid": me, "parentUuid": last_uuid.get(sid), "sessionId": sid, "cwd": os.getcwd(),
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "message": {"role": role, "content": content}}
+    if role == "assistant":
+        line["message"].update({"id": "msg_" + me[:8], "type": "message", "model": "fake"})
+    with open(os.path.join(folder, sid + ".jsonl"), "a") as f:
+        f.write(json.dumps(line) + "\n")
+    last_uuid[sid] = me
+
 n = 0
 while True:
     m = read()
@@ -60,6 +78,7 @@ while True:
     sid = m.get("session_id")
     text = text_of(m["message"]["content"])
     log("inputs.jsonl", {"sid": sid, "text": text, "servers": sorted(servers.keys())})
+    transcript(sid, "user", m["message"]["content"])
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("CALL "):
@@ -70,12 +89,18 @@ while True:
         prefix = "mcp__%s__" % server
         send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "t-%d" % n,
               "message": {"id": "mt-%d" % n, "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_%d" % n, "name": prefix + tool, "input": arguments}]}})
+        transcript(sid, "assistant", [{"type": "tool_use", "id": "toolu_%d" % n, "name": prefix + tool, "input": arguments}])
         result = call(server, tool, arguments)
         log("calls.jsonl", {"sid": sid, "tool": tool, "args": arguments, "result": result})
+        transcript(sid, "user", [{"type": "tool_result", "tool_use_id": "toolu_%d" % n, "content": result.get("content", []), "is_error": bool(result.get("isError"))}])
         send({"type": "user", "session_id": sid, "parent_tool_use_id": None, "uuid": "r-%d" % n,
               "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_%d" % n,
                                                         "content": result.get("content", []), "is_error": bool(result.get("isError"))}]}})
     n += 1
+    # The answer streams first, as the real CLI's does: PPM reads a turn's final text from these deltas.
+    send({"type": "stream_event", "session_id": sid, "parent_tool_use_id": None,
+          "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "noted"}}})
     send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-%d" % n,
           "message": {"id": "m-%d" % n, "role": "assistant", "content": [{"type": "text", "text": "noted"}]}})
+    transcript(sid, "assistant", [{"type": "text", "text": "noted"}])
     send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "result": "noted", "num_turns": 1})
