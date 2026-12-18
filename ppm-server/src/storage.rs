@@ -754,9 +754,6 @@ fn merge_task_project_rows(db: &Connection) -> rusqlite::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_rs_database, pick_windows_home};
-    use std::path::{Path, PathBuf};
-
     /// Windows: the data folder hangs from USERPROFILE as 0.27's did, unless only HOME\.ppm already holds this build's
     /// database (an existing Rust install there); with one of the two unset, the other; with both the same, no note.
     #[test]
