@@ -87,6 +87,18 @@ test("a refusal from the host is said under the buttons, and a dismissed bar sta
   } finally { await view.unmount(); }
 });
 
+test("a refusal frees the Show desktop button for another try", async () => {
+  const view = await mount(<RemoteDesktopInputBlockedBar blocked={BLOCKED} onShowDesktop={() => {}} />);
+  try {
+    const show = () => q(view.container, "remote-desktop-show-desktop") as HTMLButtonElement;
+    await click(show());
+    expect(show().disabled).toBe(true);
+    await view.rerender(<RemoteDesktopInputBlockedBar blocked={BLOCKED} onShowDesktop={() => {}} showDesktopError="The taskbar is not running on this PC." />);
+    expect(show().disabled).toBe(false);
+    expect(show().textContent).toBe(SHOW_DESKTOP_LABEL);
+  } finally { await view.unmount(); }
+});
+
 test("the buttons are as tall as the chip row above the chat composer: 28px, 26px on a phone", async () => {
   const view = await mount(<RemoteDesktopInputBlockedBar blocked={BLOCKED} onShowDesktop={() => {}} onUnlockAdmin={() => {}} />);
   try {

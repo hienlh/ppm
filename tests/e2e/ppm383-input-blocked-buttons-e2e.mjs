@@ -93,6 +93,8 @@ async function scenarios(env, { width, tag }) {
   const err = page.getByTestId('remote-desktop-show-desktop-error');
   await err.waitFor({ timeout: 10000 });
   assert.equal(await err.innerText(), 'The taskbar is not running on this PC.');
+  assert.equal(await showBtn.isDisabled(), false, 'a refusal frees the button for another try');
+  assert.equal(await showBtn.innerText(), 'Show desktop');
   await shot(env, `${tag}-02-banner-refusal.png`);
   record(`${tag}: a refusal from the host shows under the buttons`);
 

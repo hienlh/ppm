@@ -42,13 +42,15 @@ export function inputBlockedText(app: string | null): string {
 const SHOW_DESKTOP_PENDING_MS = 2500;
 
 /** Minimises every window on the PC. A text button over the picture, so `pointer-events-auto`. */
-function ShowDesktopButton({ onClick }: { onClick: () => void }) {
+function ShowDesktopButton({ onClick, error }: { onClick: () => void; error?: string | null }) {
   const [pending, setPending] = useState(false);
   useEffect(() => {
     if (!pending) return;
     const t = setTimeout(() => setPending(false), SHOW_DESKTOP_PENDING_MS);
     return () => clearTimeout(t);
   }, [pending]);
+  // The host refused: nothing is working any more, so the button is ready for another try.
+  useEffect(() => { if (error) setPending(false); }, [error]);
   return (
     <button
       type="button"
@@ -112,7 +114,7 @@ export function RemoteDesktopInputBlockedBar({
       {(onShowDesktop || onUnlockAdmin) && (
         // Under the sentence, indented past the icon: two text buttons do not fit beside it on a phone.
         <div className="flex flex-wrap items-center gap-1.5 pl-6" data-testid="remote-desktop-input-blocked-actions">
-          {onShowDesktop && <ShowDesktopButton onClick={onShowDesktop} />}
+          {onShowDesktop && <ShowDesktopButton onClick={onShowDesktop} error={showDesktopError} />}
           {onUnlockAdmin && <UnlockAdminButton onClick={onUnlockAdmin} testId="remote-desktop-input-blocked-unlock" />}
         </div>
       )}
