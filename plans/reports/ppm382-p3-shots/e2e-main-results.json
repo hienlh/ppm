@@ -1,0 +1,62 @@
+[
+  {
+    "name": "desktop: Settings shows \"Admin screens\" with the Tailscale choice open when the ceiling allows it",
+    "pass": true
+  },
+  {
+    "name": "desktop: choosing Tailscale devices asks first, then the service's own pipe stores it and the row shows it in force",
+    "pass": true
+  },
+  {
+    "name": "desktop: Unlock signs in as the Tailscale device with no scan, shows the device's name and lands with Control on",
+    "pass": true
+  },
+  {
+    "name": "desktop: with the preference on passkey the framed page asks for a scan again and offers no device sign-in",
+    "pass": true
+  },
+  {
+    "name": "desktop: PUT /api/console-host/admin-unlock needs the owner, refuses an AI chat and an unknown mode, and reports the previous mode",
+    "pass": true
+  },
+  {
+    "name": "phone: Settings shows \"Admin screens\" with the Tailscale choice open when the ceiling allows it",
+    "pass": true
+  },
+  {
+    "name": "phone: choosing Tailscale devices asks first, then the service's own pipe stores it and the row shows it in force",
+    "pass": true
+  },
+  {
+    "name": "phone: Unlock signs in as the Tailscale device with no scan, shows the device's name and lands with Control on",
+    "pass": true
+  },
+  {
+    "name": "phone: with the preference on passkey the framed page asks for a scan again and offers no device sign-in",
+    "pass": true
+  },
+  {
+    "name": "phone: PUT /api/console-host/admin-unlock needs the owner, refuses an AI chat and an unknown mode, and reports the previous mode",
+    "pass": true
+  },
+  {
+    "name": "ceiling-desktop: below the ceiling the choice is off with the elevated command, and the endpoint answers 409 without asking the service",
+    "pass": true
+  },
+  {
+    "name": "ceiling-phone: below the ceiling the choice is off with the elevated command, and the endpoint answers 409 without asking the service",
+    "pass": true
+  },
+  {
+    "name": "old service: no setting row, the endpoint says to update the service, and Unlock still asks for a passkey",
+    "pass": true
+  },
+  {
+    "name": "offnet-desktop: off the tailnet the admin door says it opens only from a device on the user's Tailscale and does not open the relay",
+    "pass": true
+  },
+  {
+    "name": "offnet-phone: off the tailnet the admin door says it opens only from a device on the user's Tailscale and does not open the relay",
+    "pass": true
+  }
+]

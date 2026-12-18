@@ -1,0 +1,25 @@
+{
+  "type": "approval_request",
+  "requestId": "24a1a014-0adf-42f0-b5ce-c75e1a69af55",
+  "tool": "remote_desktop_admin_unlock_set",
+  "input": {
+    "mode": "tailscale-device"
+  },
+  "summary": {
+    "headline": "Change how admin screens open",
+    "facts": [
+      {
+        "label": "Now",
+        "value": "Passkey"
+      },
+      {
+        "label": "After",
+        "value": "Your own Tailscale devices, no passkey",
+        "tone": "warning"
+      }
+    ],
+    "warning": "Any device on your own Tailscale account can then open the sign-in, lock and administrator screens of this machine without a passkey. A stolen unlocked phone or a taken-over Tailscale login would be enough. Keep Tailscale device approval and key expiry on."
+  },
+  "origin": "endpoint",
+  "streamSeq": 1
+}
