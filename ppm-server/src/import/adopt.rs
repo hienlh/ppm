@@ -206,6 +206,30 @@ pub(crate) fn adopt(home: &Path, rust_db: &str, running: &dyn Fn(&Path) -> Optio
     import(home, rust_db, &ts_db, &mut lock)
 }
 
+/// `Err` naming the first of `names` (in `home`) that another process holds open. Windows only: there a file opened
+/// with no sharing at all fails while any other handle to it is open, which is exactly what a rename would meet. Every
+/// other system renames open files, and this answers `Ok`.
+pub(crate) fn files_not_held(home: &Path, names: &[String]) -> Result<()> {
+    #[cfg(windows)]
+    for name in names {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = home.join(name);
+        if !path.exists() {
+            continue;
+        }
+        if let Err(e) = fs::OpenOptions::new().read(true).share_mode(0).open(&path) {
+            return Err(format!(
+                "{name} is still open in another process ({e}): close any PPM 0.27 command, MCP server or database \
+                 browser using it, then start PPM again; nothing was changed"
+            )
+            .into());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (home, names);
+    Ok(())
+}
+
 /// A test or contract run never renames the user's real `~/.ppm`, whatever environment it forgot to scrub.
 pub(crate) fn refuse_real_folder_under_test(home: &Path) -> Result<()> {
     match test_harness_marker() {
@@ -388,6 +412,9 @@ fn import(home: &Path, rust_db: &str, ts_db: &str, lock: &mut DestImportLock) ->
     if fingerprint(home, ts_db) != before {
         return Err(format!("{ts_db} changed during the import: stop every PPM 0.27 command and start again; nothing was changed").into());
     }
+    // Windows will not rename a file another process holds open, and the renames come after the commit point: anything
+    // still holding 0.27's database (a 0.27 command, an MCP server it left, a database browser) must let go first.
+    files_not_held(home, &[ts_db.to_owned(), format!("{ts_db}-wal"), format!("{ts_db}-shm")])?;
 
     // 5. Record, publish (the commit point), then rename TS's files to their backups.
     let date = chrono::Utc::now().format("%Y%m%d").to_string();
@@ -921,5 +948,22 @@ mod tests {
         assert!(h.join("ppm-rs.dev.db").exists() && !h.join("ppm.dev.db").exists());
         assert!(h.join("vault-files.dev").join(VAULT_FILE).exists());
         assert!(names(h).iter().any(|n| n.starts_with("vault-files.dev.bak-v90-")));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod held_file_tests {
+    use super::files_not_held;
+
+    #[test]
+    fn a_file_another_handle_holds_is_named_and_a_free_one_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ppm.db"), "x").unwrap();
+        let names = ["ppm.db".to_owned(), "ppm.db-wal".to_owned()];
+        assert!(files_not_held(dir.path(), &names).is_ok());
+        let held = std::fs::File::open(dir.path().join("ppm.db")).unwrap();
+        assert!(files_not_held(dir.path(), &names).unwrap_err().to_string().contains("ppm.db is still open"));
+        drop(held);
+        assert!(files_not_held(dir.path(), &names).is_ok());
     }
 }
