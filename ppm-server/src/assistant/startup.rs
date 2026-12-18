@@ -280,11 +280,6 @@ fn quiet_now(s: &Server) -> Result<bool, String> {
     Ok(super::quiet_hours::in_quiet(now_ms(), &super::quiet_hours::Quiet::from_settings(&settings), settings["timezone"].as_str()))
 }
 
-/// Whether the user's quiet hours hold PPM's own turns now (settings that cannot be read count as quiet).
-pub(crate) fn in_quiet_hours(s: &Server) -> bool {
-    quiet_now(s).unwrap_or(true)
-}
-
 pub fn wake_deps(s: &Server, control: Arc<dyn ChatControl>) -> WakeDeps {
     let mut deps = WakeDeps::new(control, Arc::new(now_ms));
     let (p, c, q, w) = (s.clone(), s.clone(), s.clone(), s.clone());
