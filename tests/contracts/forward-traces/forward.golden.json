@@ -14,6 +14,23 @@
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
    },
    {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "Please wait."
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
+   },
+   {
     "deliver": {
      "targetSessionId": "mgr-1",
      "providerId": "claude",
@@ -44,23 +61,6 @@
       "fetchSite": "same-origin"
      }
     }
-   },
-   {
-    "note": {
-     "session": "main-1",
-     "note": {
-      "kind": "card",
-      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
-      "at": 1796119200000,
-      "channel": "ppm",
-      "answer": {
-       "type": "reply",
-       "text": "Please wait."
-      },
-      "projectName": "ppm",
-      "to": "manager"
-     }
-    }
    }
   ]
  },
@@ -77,6 +77,23 @@
   "calls": [
    {
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "telegram",
+      "answer": {
+       "type": "reply",
+       "text": "No, not like that."
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
    },
    {
     "deliver": {
@@ -108,23 +125,6 @@
       "telegramChatId": "42"
      }
     }
-   },
-   {
-    "note": {
-     "session": "main-1",
-     "note": {
-      "kind": "card",
-      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
-      "at": 1796119200000,
-      "channel": "telegram",
-      "answer": {
-       "type": "reply",
-       "text": "No, not like that."
-      },
-      "projectName": "ppm",
-      "to": "manager"
-     }
-    }
    }
   ]
  },
@@ -141,6 +141,23 @@
   "calls": [
    {
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "ok",
+       "draftTo": "client@example.com"
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
    },
    {
     "deliver": {
@@ -174,23 +191,6 @@
       "ok": true
      }
     }
-   },
-   {
-    "note": {
-     "session": "main-1",
-     "note": {
-      "kind": "card",
-      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
-      "at": 1796119200000,
-      "channel": "ppm",
-      "answer": {
-       "type": "ok",
-       "draftTo": "client@example.com"
-      },
-      "projectName": "ppm",
-      "to": "manager"
-     }
-    }
    }
   ]
  },
@@ -207,6 +207,24 @@
   "calls": [
    {
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "telegram",
+      "answer": {
+       "type": "choice",
+       "id": "a",
+       "label": "Ship now"
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
    },
    {
     "deliver": {
@@ -243,24 +261,6 @@
       "telegramChatId": "42"
      }
     }
-   },
-   {
-    "note": {
-     "session": "main-1",
-     "note": {
-      "kind": "card",
-      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
-      "at": 1796119200000,
-      "channel": "telegram",
-      "answer": {
-       "type": "choice",
-       "id": "a",
-       "label": "Ship now"
-      },
-      "projectName": "ppm",
-      "to": "manager"
-     }
-    }
    }
   ]
  },
@@ -285,6 +285,24 @@
   "calls": [
    {
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "look",
+       "images": 2
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
    },
    {
     "deliver": {
@@ -313,6 +331,24 @@
     }
    },
    {
+    "unnote": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "look",
+       "images": 2
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
+   },
+   {
     "discard": [
      "/up/card-0.png",
      "/up/card-1.png"
@@ -328,6 +364,24 @@
   "calls": [
    {
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "look",
+       "images": 1
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
    },
    {
     "deliver": {
@@ -349,6 +403,24 @@
        "mediaType": "image/png"
       }
      ]
+    }
+   },
+   {
+    "unnote": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "look",
+       "images": 1
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
     }
    },
    {
@@ -383,6 +455,24 @@
   "calls": [
    {
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "telegram",
+      "answer": {
+       "type": "reply",
+       "text": "",
+       "images": 1
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
    },
    {
     "deliver": {
@@ -421,24 +511,6 @@
       "telegramChatId": "42"
      }
     }
-   },
-   {
-    "note": {
-     "session": "main-1",
-     "note": {
-      "kind": "card",
-      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
-      "at": 1796119200000,
-      "channel": "telegram",
-      "answer": {
-       "type": "reply",
-       "text": "",
-       "images": 1
-      },
-      "projectName": "ppm",
-      "to": "manager"
-     }
-    }
    }
   ]
  },
@@ -455,6 +527,24 @@
   "calls": [
    {
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "telegram",
+      "answer": {
+       "type": "reply",
+       "text": "spoken words",
+       "voice": true
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
    },
    {
     "deliver": {
@@ -491,24 +581,6 @@
       "telegramChatId": "42"
      }
     }
-   },
-   {
-    "note": {
-     "session": "main-1",
-     "note": {
-      "kind": "card",
-      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
-      "at": 1796119200000,
-      "channel": "telegram",
-      "answer": {
-       "type": "reply",
-       "text": "spoken words",
-       "voice": true
-      },
-      "projectName": "ppm",
-      "to": "manager"
-     }
-    }
    }
   ]
  },
@@ -525,6 +597,22 @@
   "calls": [
    {
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "ok"
+      },
+      "projectName": "ppm",
+      "to": "manager"
+     }
+    }
    },
    {
     "deliver": {
@@ -570,22 +658,6 @@
       "ok": true
      }
     }
-   },
-   {
-    "note": {
-     "session": "main-1",
-     "note": {
-      "kind": "card",
-      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
-      "at": 1796119200000,
-      "channel": "ppm",
-      "answer": {
-       "type": "ok"
-      },
-      "projectName": "ppm",
-      "to": "manager"
-     }
-    }
    }
   ]
  },
@@ -602,6 +674,23 @@
   "calls": [
    {
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "the first"
+      },
+      "projectName": "ppm",
+      "to": "chat"
+     }
+    }
    },
    {
     "deliver": {
@@ -630,23 +719,6 @@
       "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
       "channel": "ppm",
       "ok": false
-     }
-    }
-   },
-   {
-    "note": {
-     "session": "main-1",
-     "note": {
-      "kind": "card",
-      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
-      "at": 1796119200000,
-      "channel": "ppm",
-      "answer": {
-       "type": "reply",
-       "text": "the first"
-      },
-      "projectName": "ppm",
-      "to": "chat"
      }
     }
    }
@@ -771,6 +843,23 @@
     "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
    },
    {
+    "note": {
+     "session": "main-1",
+     "note": {
+      "kind": "card",
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "at": 1796119200000,
+      "channel": "ppm",
+      "answer": {
+       "type": "reply",
+       "text": "go"
+      },
+      "projectName": "other",
+      "to": "manager"
+     }
+    }
+   },
+   {
     "deliver": {
      "targetSessionId": "mgr-2",
      "providerId": "codex",
@@ -797,23 +886,6 @@
       "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
       "channel": "ppm",
       "ok": false
-     }
-    }
-   },
-   {
-    "note": {
-     "session": "main-1",
-     "note": {
-      "kind": "card",
-      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
-      "at": 1796119200000,
-      "channel": "ppm",
-      "answer": {
-       "type": "reply",
-       "text": "go"
-      },
-      "projectName": "other",
-      "to": "manager"
      }
     }
    }

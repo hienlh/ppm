@@ -2204,6 +2204,9 @@ struct Preview {
     task_ends: Vec<super::background_wake::TaskEnd>,
     /// Whether this chat owes the user a "Chat completed" (ppm/108).
     done_gate: crate::notifications::chat_notify::DoneGate,
+    /// The answered-card notes each Assistant message's context told, taken off the queue when that message's turn
+    /// starts (`shared_context::card_notes_pending`).
+    card_notes: super::shared_context::card_notes_pending::PendingCardNotes,
     /// What the CLI's last `init` said of each MCP server, and which refused calls this chat was already told about
     /// (TS `chat-mcp-blocked-calls.ts`): a sign-in notice is made only when the chat really calls a tool that is refused.
     mcp_calls: crate::assistant::mcp_sign_in_notice::CallState,
@@ -5308,6 +5311,13 @@ impl Turn {
                 .context_added(ctx, "provider", trace_origin(msg));
         }
         super::shared_context::commit_turn(&self.server, &prepared).await;
+        if let Some(commit) = prepared.card_notes_commit {
+            let client = msg["clientMessageId"].as_str().unwrap_or("");
+            let now = self.preview.lock().unwrap().card_notes.hold(client, commit);
+            if let Some(commit) = now {
+                super::shared_context::acknowledge_card_notes(&commit);
+            }
+        }
         prepared.shared_context
     }
     /// `stop`: how an error ended the turn (the state's `turnStop`, which the caller reads under its own state lock).
@@ -5973,6 +5983,14 @@ impl Turn {
         };
         if runs {
             self.preview.lock().unwrap().done_gate.ran();
+        }
+        // The model now has this message's prompt: the answered cards its context told are delivered. Taken here, before
+        // the chat's state is locked, as the queue is persisted.
+        if event["type"] == "turn_started" {
+            let started = self.preview.lock().unwrap().card_notes.started(event["clientMessageId"].as_str());
+            if let Some(commit) = started {
+                super::shared_context::acknowledge_card_notes(&commit);
+            }
         }
         let mut s = self.state.lock().unwrap();
         if matches!(event["type"].as_str(), Some("text" | "thinking" | "tool_use")) && event["parentToolUseId"].is_null() {

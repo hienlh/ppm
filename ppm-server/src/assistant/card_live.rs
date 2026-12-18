@@ -212,6 +212,10 @@ impl ForwardEnv for Live {
         note_card_answered(main_session, note);
     }
 
+    fn unnote(&self, main_session: &str, note: &CardAnswerNote) {
+        crate::assistant::card_notes::acknowledge_card_answer_notes(main_session, std::slice::from_ref(note));
+    }
+
     fn trace(&self, session_id: &str, provider_id: &str, payload: Value) {
         if let Some(p) = ports::get() {
             p.control.server_trace(session_id, provider_id, "user_words_forwarded", &payload);

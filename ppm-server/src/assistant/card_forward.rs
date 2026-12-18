@@ -41,6 +41,8 @@ pub trait ForwardEnv: Send + Sync {
     fn main_session(&self) -> BoxFut<Option<String>>;
     /// One answer for the main Assistant session's next turn (`card_notes`).
     fn note(&self, main_session: &str, note: CardAnswerNote);
+    /// Takes back a note whose words never reached the chat (the send failed).
+    fn unnote(&self, main_session: &str, note: &CardAnswerNote);
     fn trace(&self, session_id: &str, provider_id: &str, payload: Value);
     /// Writes a reply's images where the manager chat can read them.
     fn write_images(&self, images: &[ValidImage]) -> std::io::Result<Vec<WrittenImage>>;
@@ -141,6 +143,17 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
         if let Err(error) = env.record_request(input) { discard(env, &written); return Forwarded::Failed(error); }
     }
     let following = request.and_then(|input| env.expect_followup(input));
+    // Noted for the main Assistant session before the words leave: the manager can act on them and report back within
+    // seconds, and the turn that report opens must already know what the user answered (ppm/385: noted only after
+    // `deliver` returned, a news turn 13 s later could start without it). Taken back if the send fails.
+    let noted = match env.main_session().await {
+        Some(main) => {
+            let note = answer_note(card, text, &how, &target, written.len(), env.now());
+            env.note(&main, note.clone());
+            Some((main, note))
+        }
+        None => None,
+    };
     let delivered = env
         .deliver(DeliverWords {
             target_session_id: target.session_id.clone(),
@@ -161,6 +174,10 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
     let delivered = match delivered {
         Ok(d) => d,
         Err(error) => {
+            // Nothing reached the chat, so the user's answer did not happen as far as the Assistant is concerned.
+            if let Some((main, note)) = &noted {
+                env.unnote(main, note);
+            }
             // A send that failed delivered nothing: a reply left followed would wait 12 hours for a turn.
             env.request_delivered(&client_message_id, false);
             if let Some(f) = &following {
@@ -217,36 +234,35 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
         }
     }
     env.trace(&delivered.session_id, &target.provider_id, trace);
-    if let Some(main) = env.main_session().await {
-        let answer = if how.ok {
-            let draft_to = how.draft_sha256.as_deref().is_some_and(|sha| !sha.is_empty()).then(|| {
-                how.draft_to.clone().unwrap_or_else(|| card["payload"]["draft"]["to"].as_str().unwrap_or("").to_owned())
-            });
-            NotedCardAnswer::Ok { draft_to }
-        } else if let Some((id, label)) = &how.choice {
-            NotedCardAnswer::Choice { id: id.clone(), label: label.clone() }
-        } else if !how.choices.is_empty() {
-            // The note names the whole set in one line: ids and labels joined in the card's order.
-            NotedCardAnswer::Choice {
-                id: how.choices.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", "),
-                label: how.choices.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>().join(", "),
-            }
-        } else {
-            NotedCardAnswer::Reply { text: text.to_owned(), voice: how.voice.is_some(), images: written.len() }
-        };
-        env.note(
-            &main,
-            CardAnswerNote::Card {
-                card_id: card_id.to_owned(),
-                at: env.now(),
-                channel: NoteChannel::of(&actor.channel),
-                answer,
-                project_name: target.project_name.clone(),
-                to_chat: truthy(&card["payload"]["chat"]),
-            },
-        );
-    }
     Forwarded::Manager { project_name: target.project_name, session_id: delivered.session_id, delivered: Some(delivered.delivered), client_message_id: Some(delivered.client_message_id) }
+}
+
+/// What the main Assistant session is told the user did on `card`: the OK, the choice (or set of choices) or their words.
+fn answer_note(card: &Value, text: &str, how: &How, target: &ForwardTarget, images: usize, at: i64) -> CardAnswerNote {
+    let answer = if how.ok {
+        let draft_to = how.draft_sha256.as_deref().is_some_and(|sha| !sha.is_empty()).then(|| {
+            how.draft_to.clone().unwrap_or_else(|| card["payload"]["draft"]["to"].as_str().unwrap_or("").to_owned())
+        });
+        NotedCardAnswer::Ok { draft_to }
+    } else if let Some((id, label)) = &how.choice {
+        NotedCardAnswer::Choice { id: id.clone(), label: label.clone() }
+    } else if !how.choices.is_empty() {
+        // The note names the whole set in one line: ids and labels joined in the card's order.
+        NotedCardAnswer::Choice {
+            id: how.choices.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", "),
+            label: how.choices.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>().join(", "),
+        }
+    } else {
+        NotedCardAnswer::Reply { text: text.to_owned(), voice: how.voice.is_some(), images }
+    };
+    CardAnswerNote::Card {
+        card_id: card["id"].as_str().unwrap_or("").to_owned(),
+        at,
+        channel: NoteChannel::of(&how.actor.channel),
+        answer,
+        project_name: target.project_name.clone(),
+        to_chat: truthy(&card["payload"]["chat"]),
+    }
 }
 
 /// The card actions' `Forward` over a live environment.
@@ -430,6 +446,9 @@ mod tests {
         fn note(&self, main: &str, note: CardAnswerNote) {
             self.push(json!({"note":{"session":main,"note":note_json(&note)}}));
         }
+        fn unnote(&self, main: &str, note: &CardAnswerNote) {
+            self.push(json!({"unnote":{"session":main,"note":note_json(note)}}));
+        }
         fn trace(&self, session_id: &str, provider_id: &str, payload: Value) {
             self.push(json!({"trace":{"session":session_id,"provider":provider_id,"payload":payload}}));
         }
@@ -521,6 +540,29 @@ mod tests {
             }
             assert_eq!(got, want, "{}", case["name"]);
         }
+    }
+
+    /// ppm/385: the manager acts on a choice and reports to the Assistant within seconds, so the answer is noted for the
+    /// Assistant before the words go out (a news turn that starts while `deliver` is still running already has it), and
+    /// taken back when the send fails.
+    #[tokio::test]
+    async fn the_answer_is_noted_before_the_words_leave_and_taken_back_when_they_cannot() {
+        let cases = resolve(serde_json::from_str(include_str!("../../../tests/contracts/forward-traces/forward.json")).unwrap());
+        let case = |name: &str| cases.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
+        let run = |case: Value| async move {
+            let fake = Fake { case: case.clone(), calls: Mutex::new(vec![]), tracker: None };
+            forward_user_words(&case["card"], case["text"].as_str().unwrap(), how_of(&case), &fake).await;
+            let calls = fake.calls.lock().unwrap().clone();
+            calls.iter().map(|c| c.as_object().unwrap().keys().next().unwrap().clone()).collect::<Vec<_>>()
+        };
+        let sent = run(case("choice on Telegram")).await;
+        let at = |calls: &[String], k: &str| calls.iter().position(|c| c == k).unwrap_or_else(|| panic!("{k}: {calls:?}"));
+        assert!(at(&sent, "note") < at(&sent, "deliver"), "{sent:?}");
+        assert!(!sent.contains(&"unnote".to_owned()), "{sent:?}");
+        let refused = run(case("the chat refuses and the images are discarded")).await;
+        assert!(at(&refused, "note") < at(&refused, "deliver") && at(&refused, "deliver") < at(&refused, "unnote"), "{refused:?}");
+        let nobody = run(case("no main session, no note")).await;
+        assert!(!nobody.contains(&"note".to_owned()), "{nobody:?}");
     }
 
     /// A tracker whose chat is idle, clock fixed and timers inert; what it delivers is kept.

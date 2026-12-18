@@ -1,6 +1,7 @@
 //! Server-built `<ppm-shared-context>` block assembly, per-session snapshot deduplication, and
 //! channel tracking (`provider-context.ts`, `shared-context-snapshots.ts`, `chat.service.ts:600-725`
 //! of pinned TS `b22b8718`).
+pub(crate) mod card_notes_pending;
 pub(crate) mod entries;
 pub(crate) mod provider;
 
@@ -393,6 +394,9 @@ pub(crate) struct PreparedTurn {
     pub shared_context: Option<String>,
     pub sent: SentParts,
     pub task_news_commit: Option<(String, (i64, i64))>,
+    /// The Assistant session whose answered-card notes this turn's context told, and those notes: taken from the queue
+    /// once the turn has started ([`acknowledge_card_notes`]), never at build time.
+    pub card_notes_commit: Option<card_notes_pending::CardNotesCommit>,
 }
 
 struct DbContextData {
@@ -809,20 +813,29 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         // Rules proposal validation is a large future; keep it out of every chat turn's stack frame.
         Box::pin(crate::assistant::standing_instruction::suggest(server, &input)).await;
     }
-    // 5. Card answer notes: only a real user turn consumes them.
+    // 5. Card answer notes, on every Assistant turn: one the user typed, and one PPM opened itself (manager news, restart
+    // news, a watch, a wait, a schedule). A news turn is exactly when the Assistant must know what the user just answered
+    // (ppm/385: a manager reported acting on an answer the news turn had not been told of). Those turns live in the same
+    // transcript, so the next turn still has what they were told; the notes are only taken once the turn has started
+    // (`PreparedTurn::card_notes_commit`).
     // A turn that answers on the phone (from Telegram, or one PPM started) leaves private projects' details out.
-    let card_notes = if is_assistant && !slash && input.wake_context.is_none()
-        && matches!(input.origin, Some("ws" | "telegram")) {
-        let from_phone = input.from_telegram || input.wake_context.is_some();
-        match crate::assistant::card_notes::entry::take_card_answers_entry(server, input.session_id, from_phone).await {
-            Some(text) => Some(text),
+    let card_notes = if is_assistant && !slash {
+        let from_phone = input.from_telegram || input.wake_context.is_some() || !matches!(input.origin, Some("ws"));
+        match crate::assistant::card_notes::entry::card_answers_entry_for_turn(server, input.session_id, from_phone).await {
+            Some((text, notes)) => Some((text, (input.session_id.to_owned(), notes))),
             None if active_sid != input.session_id => {
-                crate::assistant::card_notes::entry::take_card_answers_entry(server, &active_sid, from_phone).await
+                crate::assistant::card_notes::entry::card_answers_entry_for_turn(server, &active_sid, from_phone)
+                    .await
+                    .map(|(text, notes)| (text, (active_sid.clone(), notes)))
             }
             None => None,
         }
     } else {
         None
+    };
+    let (card_notes, card_notes_commit) = match card_notes {
+        Some((text, commit)) => (Some(text), Some(commit)),
+        None => (None, None),
     };
 
     // 6. Spec block (per-turn, never snapshotted).
@@ -892,7 +905,14 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
             features: features_entry,
         },
         task_news_commit,
+        card_notes_commit,
     }
+}
+
+/// Takes the answered-card notes a turn's context told off the queue: called once that turn has started, so the model
+/// has its prompt. Notes noted since the context was built stay for the next turn.
+pub(crate) fn acknowledge_card_notes(commit: &card_notes_pending::CardNotesCommit) {
+    crate::assistant::card_notes::acknowledge_card_answer_notes(&commit.0, &commit.1);
 }
 
 /// Records the snapshotted entries that were sent and advances the manager task-news cursor once
@@ -993,19 +1013,91 @@ mod tests {
             ui_summary: None,
             attached: None,
         };
-        ok("assistant-self-turn-wake", "e9bcb482-0000-4000-8000-000000000001");
-        let ctx = prepare_for_turn(&r.server, turn("assistant-self-turn-wake", "ppm", Some(restart))).await.shared_context.unwrap_or_default();
-        assert!(ctx.contains(restart), "{ctx}");
-        assert!(!ctx.contains(CARD_ANSWERS_HEADING), "wake must not consume answers: {ctx}");
-        let user = prepare_for_turn(&r.server, turn("assistant-self-turn-wake", "ws", None)).await.shared_context.unwrap_or_default();
-        assert!(user.contains(CARD_ANSWERS_HEADING), "next real user gets answers: {user}");
-        // Told once: the next turn has nothing new to say.
-        let next = prepare_for_turn(&r.server, turn("assistant-self-turn-wake", "ppm", Some(restart))).await.shared_context.unwrap_or_default();
-        assert!(!next.contains(CARD_ANSWERS_HEADING), "{next}");
-        // A schedule's message into the Assistant carries it too.
-        ok("assistant-self-turn-schedule", "069414ca-0000-4000-8000-000000000002");
-        let ctx = prepare_for_turn(&r.server, turn("assistant-self-turn-schedule", "scheduler", None)).await.shared_context.unwrap_or_default();
-        assert!(!ctx.contains(CARD_ANSWERS_HEADING), "schedule must not consume answers: {ctx}");
+        // Builds a turn's context and, like the chat on `turn_started`, takes what it told off the queue.
+        let started = |prepared: PreparedTurn| {
+            if let Some(commit) = &prepared.card_notes_commit {
+                acknowledge_card_notes(commit);
+            }
+            prepared.shared_context.unwrap_or_default()
+        };
+        let news = "Manager news: PPM started this turn on its own.\n- Nxsys: told the chat to go on with Jim's account.";
+        let memory = "PPM woke you: free memory is back above the floor.";
+        // Each kind of turn PPM opens itself: restart news, manager news and a memory wait (wake turns), a schedule's
+        // message, a message another chat sent; and the turn the user types, on PPM and on Telegram.
+        let kinds: [(&'static str, &'static str, Option<&'static str>); 7] = [
+            ("assistant-385-restart", "ppm", Some(restart)),
+            ("assistant-385-news", "ppm", Some(news)),
+            ("assistant-385-wait", "ppm", Some(memory)),
+            ("assistant-385-schedule", "scheduler", None),
+            ("assistant-385-session", "session", None),
+            ("assistant-385-typed", "ws", None),
+            ("assistant-385-telegram", "telegram", None),
+        ];
+        for (sid, origin, wake) in kinds {
+            ok(sid, "7dc143d8-0000-4000-8000-000000000001");
+            let ctx = started(prepare_for_turn(&r.server, turn(sid, origin, wake)).await);
+            if let Some(w) = wake {
+                assert!(ctx.contains(w), "{sid}: {ctx}");
+            }
+            assert!(ctx.contains(CARD_ANSWERS_HEADING) && ctx.contains("7dc143d8"), "{sid} must carry the answer: {ctx}");
+            // Told once: the next turn, whoever opens it, has nothing new to say.
+            let next = started(prepare_for_turn(&r.server, turn(sid, "ppm", Some(news))).await);
+            assert!(!next.contains(CARD_ANSWERS_HEADING), "{sid}: {next}");
+        }
+    }
+
+    /// ppm/385: the user answers a card, and 13 s later PPM opens a manager-news turn for the Assistant about the work that
+    /// answer set off. That turn must name the card; building a context takes nothing, so a turn that never starts (the
+    /// provider failed before the model read its prompt) leaves the answer for the next one, and an answer noted while a
+    /// turn was being built is kept for the turn after it.
+    #[tokio::test]
+    async fn a_news_turn_right_after_an_answer_carries_it_and_only_a_started_turn_takes_it() {
+        use crate::assistant::card_notes::{note_card_answered, peek_card_answer_notes, CardAnswerNote, NoteChannel, NotedCardAnswer};
+        use crate::assistant::card_notes::text::CARD_ANSWERS_HEADING;
+        let r = crate::tasks::child_alerts::target_tests::rig();
+        let path = Path::new(&r.path);
+        let sid = "assistant-385-race";
+        let answered_at = 1_797_597_083_000; // 2026-12-18T12:31:23Z
+        let choice = |id: &str, at: i64| CardAnswerNote::Card {
+            card_id: id.into(),
+            at,
+            channel: NoteChannel::Ppm,
+            answer: NotedCardAnswer::Choice { id: "signed-in".into(), label: "Đã đăng nhập tài khoản Jim, điền tiếp".into() },
+            project_name: "Nxsys".into(),
+            to_chat: false,
+        };
+        let news_turn = || TurnInput {
+            provider_id: "claude",
+            session_id: sid,
+            project: crate::assistant::sessions::PROJECT,
+            project_path: path,
+            message: "[PPM] Manager news",
+            message_id: None,
+            origin: Some("ppm"),
+            is_design: false,
+            is_extension_bound: false,
+            from_telegram: false,
+            telegram_recent: None,
+            wake_context: Some("Manager news: PPM started this turn on its own.\n- Nxsys: told the chat to go on with Jim's account."),
+            ui_summary: None,
+            attached: None,
+        };
+        note_card_answered(sid, choice("7dc143d8-1111-4000-8000-000000000001", answered_at));
+        // 13 s later: the news turn is built, and its provider fails before the turn starts.
+        let failed = prepare_for_turn(&r.server, news_turn()).await;
+        let ctx = failed.shared_context.clone().unwrap_or_default();
+        assert!(ctx.contains(CARD_ANSWERS_HEADING) && ctx.contains("7dc143d8"), "{ctx}");
+        assert_eq!(peek_card_answer_notes(sid).len(), 1, "building a context takes nothing");
+        // PPM tries again; meanwhile the user answers another card.
+        let retry = prepare_for_turn(&r.server, news_turn()).await;
+        assert!(retry.shared_context.clone().unwrap_or_default().contains("7dc143d8"), "the failed turn lost nothing");
+        note_card_answered(sid, choice("5be0aa01-2222-4000-8000-000000000002", answered_at + 20_000));
+        // The retry starts: what it told is taken, the answer noted after it was built is not.
+        acknowledge_card_notes(retry.card_notes_commit.as_ref().expect("the retry told the cards"));
+        let left = peek_card_answer_notes(sid);
+        assert_eq!(left, vec![choice("5be0aa01-2222-4000-8000-000000000002", answered_at + 20_000)]);
+        let next = prepare_for_turn(&r.server, news_turn()).await.shared_context.unwrap_or_default();
+        assert!(next.contains("5be0aa01") && !next.contains("7dc143d8"), "{next}");
     }
 
     #[test]

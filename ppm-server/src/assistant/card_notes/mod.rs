@@ -1,8 +1,10 @@
 //! Silent news for the main PPM Assistant session: the cards the user answered themselves since its last turn (an OK, a
 //! choice, their own words forwarded to a manager chat, Allow or Deny on a card asking to run a tool, a card they
 //! dismissed) and the tasks they wrote about (`card-answer-notes.ts`). Nothing starts a turn for it; the entry rides on
-//! the session's next real user turn, so intervening news or schedules cannot swallow it and the Assistant knows which card the user means ("I pressed the wrong
-//! one") and does not ask a manager about something the user already settled.
+//! the session's next turn, whoever starts it (the user, or PPM with manager news, restart news, a wait or a schedule),
+//! so the Assistant knows which card the user means ("I pressed the wrong one") and does not ask a manager about
+//! something the user already settled. The notes leave the queue only once that turn has started
+//! (`chat::shared_context::card_notes_pending`): a turn that fails before the model reads its prompt loses none.
 //!
 //! Each answer is kept as what PPM saw happen (the card, the time, the channel, what was pressed or typed); the entry is
 //! written when the turn starts, from the card as stored then (`text.rs`).
