@@ -82,6 +82,14 @@ fn exe_dir() -> Option<PathBuf> {
 
 /// Written into a folder once PPM has completed it, so it is known as PPM's own from then on.
 pub(crate) const MARKER: &str = ".ppm-install";
+/// Inside `app/`: the version it belongs to. An `app/` that says another version is fetched again; one that says
+/// nothing (a folder laid out by hand) is left as it is.
+pub(crate) const APP_VERSION_FILE: &str = ".ppm-version";
+
+fn app_is_stale(exe_dir: &Path) -> bool {
+    std::fs::read_to_string(exe_dir.join("app").join(APP_VERSION_FILE))
+        .is_ok_and(|v| v.trim() != crate::ops::upgrade::VERSION)
+}
 
 /// True when `dir` holds PPM's own `app/` (its SDK host and extension host), which nothing else ships.
 pub(crate) fn has_ppm_app(dir: &Path) -> bool {
@@ -150,7 +158,7 @@ pub(crate) fn missing_parts(
         return out;
     }
     let walk = exe_dir.join(if cfg!(windows) { "ppm-walk.exe" } else { "ppm-walk" });
-    if !exe_dir.join("app/scripts/extension-host/main.js").is_file() || !walk.is_file() {
+    if !exe_dir.join("app/scripts/extension-host/main.js").is_file() || !walk.is_file() || app_is_stale(exe_dir) {
         out.push(Part::App);
     }
     let sdk = sdk_dir(exe_dir);
@@ -213,6 +221,7 @@ async fn fetch_part(part: Part, exe_dir: &Path, home: &Path, platform: &str, sta
         Part::App => {
             let name = format!("{}-{platform}", crate::ops::upgrade::NPM_PACKAGE);
             let root = npm::fetch(REGISTRY, &name, crate::ops::upgrade::VERSION, stage, progress).await?;
+            let _ = std::fs::write(root.join("app").join(APP_VERSION_FILE), crate::ops::upgrade::VERSION);
             take(&root, exe_dir, "app")?;
             take(&root, exe_dir, if cfg!(windows) { "ppm-walk.exe" } else { "ppm-walk" })
         }

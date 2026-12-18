@@ -117,9 +117,62 @@ fn only_the_build_the_swap_named_serves_the_probation() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     write_json(&dir.join(PROBATION_FILE), &json!({ "from": "0.0.1", "to": crate::ops::upgrade::VERSION })).unwrap();
-    assert_eq!(on_probation(dir).map(|(f, _)| f).as_deref(), Some("0.0.1"));
+    assert_eq!(on_probation(dir).map(|(f, _, n)| (f, n)), Some(("0.0.1".to_owned(), 1)));
+    assert_eq!(on_probation(dir).map(|(_, _, n)| n), Some(2), "each start is counted");
     write_json(&dir.join(PROBATION_FILE), &json!({ "from": "0.0.1", "to": "9.9.9" })).unwrap();
     assert_eq!(on_probation(dir), None);
     end_probation(dir);
     assert!(!dir.join(PROBATION_FILE).exists());
+}
+
+#[test]
+fn a_part_that_cannot_move_leaves_the_folder_whole_and_no_stage_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", true).unwrap();
+    let (stage, _, _) = staged(&live).unwrap();
+    // `web` cannot go in: a file stands where the staged folder's index would be read from.
+    fs::remove_dir_all(stage.join("web")).unwrap();
+    fs::write(stage.join("web"), "not a folder").unwrap();
+    assert_eq!(swap_in(&live).unwrap(), None, "an incomplete stage is dropped, not applied");
+    assert!(!live.join(STAGE_DIR).exists());
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+}
+
+#[test]
+fn an_exchange_that_cannot_start_moves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, incoming, outgoing) = (tmp.path().join("bin"), tmp.path().join("in"), tmp.path().join("out"));
+    build(&live, "old");
+    build(&incoming, "new");
+    // `outgoing` is a file, so not even the first live part can be moved aside.
+    fs::write(&outgoing, "not a folder").unwrap();
+    assert!(exchange(&live, &incoming, &outgoing).is_err());
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+    assert_eq!(tag_of(&incoming), ("new".into(), "new".into()));
+}
+
+#[test]
+fn a_stage_older_than_its_lifetime_is_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    let stage = lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", true).unwrap();
+    write_json(&stage.join(STAGE_RECORD), &json!({ "from": "0.28.0", "to": "0.28.1", "at": 1 })).unwrap();
+    assert_eq!(swap_in(&live).unwrap(), None);
+    assert!(!live.join(STAGE_DIR).exists());
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+}
+
+#[test]
+fn a_staged_app_records_the_version_it_belongs_to() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    let stage = lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", true).unwrap();
+    assert_eq!(read(&stage.join("app").join(crate::install_parts::APP_VERSION_FILE)), "0.28.1");
 }

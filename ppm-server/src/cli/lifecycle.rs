@@ -2376,12 +2376,17 @@ pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
     println!("  Upgrading from v{VERSION} to v{target_ver}...");
     match upgrade::apply_binary_upgrade(&ctx.home, channel).await {
         Ok(new_ver) => {
-            println!("  ✓  Upgraded to v{new_ver}");
             let _ = record_restart_caller(&ctx.home, "upgrade", None);
-            if upgrade::signal_supervisor_upgrade(&ctx.home).is_ok() {
-                println!("  Restarting PPM...");
-            } else {
-                println!("  Restart PPM manually with `ppm restart`");
+            match upgrade::signal_supervisor_upgrade(&ctx.home) {
+                Ok(()) => println!("  ✓  v{new_ver} is ready. Restarting PPM..."),
+                // A staged release folder or a pending Windows install is applied only by the supervisor.
+                Err(e) if upgrade::undo_pending_upgrade(&ctx.home) => {
+                    fail(&format!("PPM's supervisor could not be told ({e}); nothing was changed. Start PPM and run this again"))
+                }
+                Err(_) => {
+                    println!("  ✓  Upgraded to v{new_ver}");
+                    println!("  Restart PPM manually with `ppm restart`");
+                }
             }
         }
         Err(e) => fail(&format!("Upgrade failed: {e}")),
@@ -2394,14 +2399,18 @@ fn cmd_upgrade_rollback(ctx: &CliContext) {
     let Some(dir) = std::env::current_exe().ok().and_then(|exe| crate::ops::release_upgrade::release_folder(&exe)) else {
         fail("Going back is offered for a release folder only; reinstall the previous version with the tool that installed PPM");
     };
+    if crate::ops::release_upgrade::staged(&dir).is_some() {
+        fail("An upgrade is already waiting for the supervisor; try again in a minute");
+    }
     match crate::ops::release_upgrade::stage_previous(&dir) {
         Ok(version) => {
-            println!("  Going back to v{version}...");
             let _ = record_restart_caller(&ctx.home, "upgrade", None);
-            if upgrade::signal_supervisor_upgrade(&ctx.home).is_ok() {
-                println!("  Restarting PPM...");
-            } else {
-                println!("  v{version} is staged. Restart PPM with `ppm restart` to use it");
+            match upgrade::signal_supervisor_upgrade(&ctx.home) {
+                Ok(()) => println!("  Going back to v{version}. Restarting PPM..."),
+                Err(e) => {
+                    crate::ops::release_upgrade::drop_stage(&dir);
+                    fail(&format!("PPM's supervisor could not be told ({e}); nothing was changed. Start PPM and run this again"));
+                }
             }
         }
         Err(e) => fail(&format!("Cannot go back: {e}")),

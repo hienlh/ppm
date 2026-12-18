@@ -199,6 +199,18 @@ async fn parts_retry(State(s): State<Server>) -> Response {
     }
 }
 
+/// Drops what only the supervisor would have applied (a staged release folder, a pending Windows install), for an
+/// upgrade whose supervisor could not be told. True when there was something to drop.
+pub(crate) fn undo_pending_upgrade(home: &Path) -> bool {
+    let mut dropped = false;
+    if let Some(dir) = running_release_folder().filter(|d| super::release_upgrade::staged(d).is_some()) {
+        super::release_upgrade::drop_stage(&dir);
+        dropped = true;
+    }
+    dropped |= super::pm_upgrade::drop_pending(home);
+    dropped
+}
+
 fn running_release_folder() -> Option<PathBuf> {
     let exe = EXEC_PATH.get().cloned().or_else(|| std::env::current_exe().ok())?;
     super::release_upgrade::release_folder(&exe)
@@ -219,20 +231,24 @@ async fn rollback(State(s): State<Server>) -> Response {
     let _reset = ResetFlag;
     let staged = running_release_folder()
         .ok_or_else(|| "Going back is offered for a release folder only; reinstall the previous version instead".to_owned())
-        .and_then(|dir| super::release_upgrade::stage_previous(&dir));
+        .and_then(|dir| match super::release_upgrade::staged(&dir) {
+            Some(_) => Err("An upgrade is already waiting for the supervisor; try again in a minute".to_owned()),
+            None => super::release_upgrade::stage_previous(&dir),
+        });
     let version = match staged {
         Ok(v) => v,
         Err(e) => return (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
     };
     match signal_supervisor_upgrade(&s.home) {
         Ok(()) => ok(json!({ "success": true, "version": version, "restart": true })).into_response(),
-        Err(err) => ok(json!({
-            "success": true,
-            "version": version,
-            "restart": false,
-            "message": format!("v{version} is staged. Restart PPM to use it: ppm restart (signal failed: {err})"),
-        }))
-        .into_response(),
+        Err(err) => {
+            undo_pending_upgrade(&s.home);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("The supervisor could not be told ({err}); nothing was changed") })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1701,6 +1717,13 @@ async fn apply(State(s): State<Server>) -> Response {
             "restart": true,
         }))
         .into_response(),
+        // Only the supervisor applies a staged release folder or a pending Windows install: with no supervisor told,
+        // nothing changed, and a stage left behind would be applied by some later restart instead.
+        Err(err) if undo_pending_upgrade(&s.home) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("The supervisor could not be told ({err}); nothing was changed") })),
+        )
+            .into_response(),
         Err(err) => ok(json!({
             "success": true,
             "newVersion": new_version,

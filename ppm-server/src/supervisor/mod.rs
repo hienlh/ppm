@@ -1496,7 +1496,7 @@ impl Supervisor {
         let mut new_child = match spawn_result {
             Ok(c) => c,
             Err(e) => {
-                self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped));
+                self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped), None, cur_edge);
                 self.recover_failed_self_replace(&format!("spawn failed: {e}"));
                 return;
             }
@@ -1537,25 +1537,32 @@ impl Supervisor {
                 std::process::exit(0);
             }
             ReplacementOutcome::Exited(code) => {
+                let new_pid = new_child.id();
                 let _ = new_child.start_kill();
-                self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped));
+                self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped), new_pid, cur_edge);
                 self.recover_failed_self_replace(&format!(
                     "New supervisor exited (code {:?}) before taking over",
                     code
                 ));
             }
             ReplacementOutcome::Timeout => {
+                let new_pid = new_child.id();
                 let _ = new_child.start_kill();
-                self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped));
+                self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped), new_pid, cur_edge);
                 self.recover_failed_self_replace("New supervisor failed to start within 30s");
             }
         }
     }
 
-    /// The new build never took over: its parts go back out of the release folder before this supervisor restarts its
-    /// own server, which would otherwise start the build that just failed.
-    fn swap_back_failed_release(&self, dir: Option<&Path>) {
+    /// The new build never took over: everything it started is stopped (a server it began would hold `app/` open, and
+    /// Windows will not move a folder whose files are open), then its parts go back out of the release folder before
+    /// this supervisor restarts its own server, which would otherwise start the build that just failed.
+    fn swap_back_failed_release(&self, dir: Option<&Path>, new_supervisor: Option<u32>, edge: Option<u32>) {
         let Some(dir) = dir else { return };
+        if let Some(pid) = new_supervisor {
+            let protect: Vec<u32> = std::iter::once(std::process::id()).chain(edge).collect();
+            kill_process_tree_protecting(pid, &protect);
+        }
         match crate::ops::release_upgrade::swap_back(dir) {
             Ok(v) => self.log("WARN", &format!("Upgrade did not take over: v{v} is back in the release folder")),
             Err(e) => self.log("ERROR", &format!("Upgrade did not take over, and putting the previous build back failed: {e}")),
@@ -1567,14 +1574,19 @@ impl Supervisor {
     /// hands over to it, as an upgrade does.
     fn start_upgrade_probation(self: &Arc<Self>) {
         let Some(dir) = crate::ops::release_upgrade::release_folder(&self.exe_path) else { return };
-        let Some((from, to)) = crate::ops::release_upgrade::on_probation(&dir) else {
+        let Some((from, to, starts)) = crate::ops::release_upgrade::on_probation(&dir) else {
             crate::ops::release_upgrade::sweep(&dir);
             return;
         };
-        self.log("INFO", &format!("v{to} replaced v{from}: on probation until its server answers"));
+        self.log("INFO", &format!("v{to} replaced v{from}: on probation until its server answers (start {starts})"));
         let sup = self.clone();
         tokio::spawn(async move {
-            let deadline = Instant::now() + crate::ops::release_upgrade::PROBATION;
+            // Started this often without passing (a crash at start, brought back by systemd or launchd): give it up now.
+            let deadline = if starts > crate::ops::release_upgrade::PROBATION_STARTS {
+                Instant::now()
+            } else {
+                Instant::now() + crate::ops::release_upgrade::PROBATION
+            };
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let Some(port) = resolve_target_port(&sup.home) else { continue };
@@ -1587,12 +1599,14 @@ impl Supervisor {
             if sup.inner.lock().unwrap_or_else(|e| e.into_inner()).shutting_down {
                 return;
             }
-            match crate::ops::release_upgrade::swap_back(&dir) {
+            // Back through the same path as an upgrade: the previous parts are staged, and the self-replace stops this
+            // build's server and everything under it before it swaps them in (Windows will not move open files).
+            match crate::ops::release_upgrade::stage_previous(&dir) {
                 Ok(v) => {
-                    sup.log("ERROR", &format!("v{to} never answered a health check: v{v} is back, handing over to it"));
+                    sup.log("ERROR", &format!("v{to} never answered a health check: going back to v{v}"));
                     sup.self_replace().await;
                 }
-                Err(e) => sup.log("ERROR", &format!("v{to} never answered a health check, and putting v{from} back failed: {e}")),
+                Err(e) => sup.log("ERROR", &format!("v{to} never answered a health check, and v{from} cannot be staged: {e}")),
             }
         });
     }

@@ -120,7 +120,12 @@ fn lay_out_stage(dir: &Path, from_root: &Path, from: &str, to: &str, take: bool)
             }
         }
     }
-    write_json(&stage.join(STAGE_RECORD), &json!({ "from": from, "to": to }))?;
+    // The version `app/` belongs to, which `install_parts` checks so a stale `app/` is fetched again.
+    if stage.join("app").is_dir() {
+        let _ = fs::write(stage.join("app").join(crate::install_parts::APP_VERSION_FILE), to);
+    }
+    let at = crate::supervisor::start_reason::now_ms();
+    write_json(&stage.join(STAGE_RECORD), &json!({ "from": from, "to": to, "at": at }))?;
     Ok(stage)
 }
 
@@ -181,86 +186,131 @@ pub(crate) fn stage_previous(dir: &Path) -> Result<String, String> {
     Ok(version)
 }
 
-/// Step 2, in the supervisor with the server stopped: moves each live part to `.upgrade-prev` and the staged one into
-/// its place. `Ok(None)` when nothing is staged. A part that cannot move puts back every part moved before it.
+/// How long a staged release stays good: a stage that no supervisor applied in that time (its signal was lost, PPM was
+/// not running) is dropped rather than applied by some later restart or memory recycle, days on.
+const STAGE_TTL_MS: u64 = 30 * 60 * 1000;
+
+/// Puts `incoming/<part>` in place of `dir/<part>` for every part `incoming` holds, moving what was there into
+/// `outgoing/<part>`: all of them or none. A part that cannot move puts back every part moved before it, so the folder
+/// is never left with one build's binary and another's `app/` or `web/`. `Err` says what failed, and also what could
+/// not be put back, if anything.
+fn exchange(dir: &Path, incoming: &Path, outgoing: &Path) -> Result<(), String> {
+    use crate::install_parts::rename_with_retry as mv;
+    let mut done: Vec<(&str, bool)> = Vec::new();
+    let mut failure = None;
+    for part in parts() {
+        if !incoming.join(part).exists() {
+            continue;
+        }
+        let live = dir.join(part);
+        let had_live = live.exists();
+        if had_live {
+            if let Err(e) = mv(&live, &outgoing.join(part)) {
+                failure = Some(e);
+                break;
+            }
+        }
+        if let Err(e) = mv(&incoming.join(part), &live) {
+            if had_live {
+                let _ = mv(&outgoing.join(part), &live);
+            }
+            failure = Some(e);
+            break;
+        }
+        done.push((part, had_live));
+    }
+    let Some(failure) = failure else { return Ok(()) };
+    let mut stuck = Vec::new();
+    for (part, had_live) in done.into_iter().rev() {
+        let live = dir.join(part);
+        if let Err(e) = mv(&live, &incoming.join(part)) {
+            stuck.push(e);
+            continue;
+        }
+        if had_live {
+            if let Err(e) = mv(&outgoing.join(part), &live) {
+                stuck.push(e);
+            }
+        }
+    }
+    Err(if stuck.is_empty() {
+        failure
+    } else {
+        format!("{failure}; and putting the folder back failed too, it may hold parts of two builds: {}", stuck.join("; "))
+    })
+}
+
+/// Step 2, in the supervisor with the server and every process under it stopped: the staged parts go in, the live ones
+/// into a new `.upgrade-prev-<id>`, all or none (`exchange`). `Ok(None)` when nothing usable is staged. Whatever the
+/// outcome, the stage is gone afterwards, so a failed swap is never finished later as a mixed build.
 pub(crate) fn swap_in(dir: &Path) -> Result<Option<(String, String)>, String> {
     let Some((stage, from, to)) = staged(dir) else { return Ok(None) };
+    let stage_root = dir.join(STAGE_DIR);
+    let at = read_json(&stage.join(STAGE_RECORD)).and_then(|r| r["at"].as_u64()).unwrap_or(0);
+    let complete = stage.join(parts()[0]).is_file() && stage.join("web/index.html").is_file();
+    if !complete || crate::supervisor::start_reason::now_ms().saturating_sub(at) > STAGE_TTL_MS {
+        let _ = fs::remove_dir_all(&stage_root);
+        return Ok(None);
+    }
     let prev = unique(dir, PREV_PREFIX);
     fs::create_dir_all(&prev).map_err(|e| format!("cannot create {}: {e}", prev.display()))?;
-    let mut moved: Vec<&str> = Vec::new();
-    let result = (|| {
-        for part in parts() {
-            if !stage.join(part).exists() {
-                continue;
-            }
-            let live = dir.join(part);
-            if live.exists() {
-                crate::install_parts::rename_with_retry(&live, &prev.join(part))?;
-            }
-            moved.push(part);
-            crate::install_parts::rename_with_retry(&stage.join(part), &live)?;
-        }
-        Ok::<(), String>(())
-    })();
-    if let Err(e) = result {
-        for part in moved.into_iter().rev() {
-            let (live, kept) = (dir.join(part), prev.join(part));
-            if kept.exists() {
-                let _ = crate::install_parts::rename_with_retry(&kept, &live);
-            }
-        }
+    if let Err(e) = exchange(dir, &stage, &prev) {
+        let _ = fs::remove_dir_all(&stage_root);
         let _ = fs::remove_dir_all(&prev);
-        return Err(format!("could not put v{to} in place ({e}); v{from} is back"));
+        return Err(format!("could not put v{to} in place ({e}); v{from} stays"));
     }
     let name = prev.file_name().unwrap_or_default().to_string_lossy().into_owned();
     write_json(&dir.join(PREV_POINTER), &json!({ "dir": name, "version": from }))?;
-    write_json(&dir.join(PROBATION_FILE), &json!({ "from": from, "to": to, "at": crate::supervisor::start_reason::now_ms() }))?;
-    let _ = fs::remove_dir_all(dir.join(STAGE_DIR));
+    write_json(
+        &dir.join(PROBATION_FILE),
+        &json!({ "from": from, "to": to, "at": crate::supervisor::start_reason::now_ms(), "starts": 0 }),
+    )?;
+    let _ = fs::remove_dir_all(&stage_root);
     sweep(dir);
     Ok(Some((from, to)))
 }
 
-/// Puts the previous parts back (a new build that failed to start or to serve), keeping the failed ones in a
-/// `.upgrade-failed-<id>` folder until the next sweep, and ends the probation. Returns the version restored.
+/// Puts the previous parts back, all or none, keeping the failed ones in a `.upgrade-failed-<id>` folder until the next
+/// sweep, and ends the probation. Only for a folder whose new build has nothing running (its replacement never took
+/// over, and was stopped with everything under it); a running build goes back through [`stage_previous`] and the
+/// supervisor's self-replace, which stops it first. Returns the version restored.
 pub(crate) fn swap_back(dir: &Path) -> Result<String, String> {
     let (prev, version) = previous(dir).ok_or("there is no previous build to go back to")?;
     let failed = unique(dir, FAILED_PREFIX);
     fs::create_dir_all(&failed).map_err(|e| e.to_string())?;
-    let mut errors = Vec::new();
-    for part in parts() {
-        let kept = prev.join(part);
-        if !kept.exists() {
-            continue;
-        }
-        let live = dir.join(part);
-        if live.exists() {
-            if let Err(e) = crate::install_parts::rename_with_retry(&live, &failed.join(part)) {
-                errors.push(e);
-                continue;
-            }
-        }
-        if let Err(e) = crate::install_parts::rename_with_retry(&kept, &live) {
-            errors.push(e);
-        }
-    }
+    exchange(dir, &prev, &failed)?;
     let _ = fs::remove_file(dir.join(PROBATION_FILE));
-    if !errors.is_empty() {
-        return Err(errors.join("; "));
-    }
     let _ = fs::remove_file(dir.join(PREV_POINTER));
     sweep(dir);
     Ok(version)
 }
 
-/// The probation this build serves, when it is the `to` of the last swap.
-pub(crate) fn on_probation(dir: &Path) -> Option<(String, String)> {
-    let rec = read_json(&dir.join(PROBATION_FILE))?;
+/// The probation this build serves, when it is the `to` of the last swap, with how many times it has started on it
+/// (this start included): a supervisor that never gets as far as its probation check (a crash at start, restarted by
+/// systemd or launchd) is still caught by the count.
+pub(crate) fn on_probation(dir: &Path) -> Option<(String, String, u64)> {
+    let path = dir.join(PROBATION_FILE);
+    let mut rec = read_json(&path)?;
     let (from, to) = (rec["from"].as_str()?.to_owned(), rec["to"].as_str()?.to_owned());
-    (to == crate::ops::upgrade::VERSION).then_some((from, to))
+    if to != crate::ops::upgrade::VERSION {
+        return None;
+    }
+    let starts = rec["starts"].as_u64().unwrap_or(0) + 1;
+    rec["starts"] = json!(starts);
+    let _ = write_json(&path, &rec);
+    Some((from, to, starts))
 }
+
+/// How many starts a build on probation may take before it is given up as crashing.
+pub(crate) const PROBATION_STARTS: u64 = 3;
 
 pub(crate) fn end_probation(dir: &Path) {
     let _ = fs::remove_file(dir.join(PROBATION_FILE));
+}
+
+/// Drops a stage nothing will apply (its supervisor could not be told).
+pub(crate) fn drop_stage(dir: &Path) {
+    let _ = fs::remove_dir_all(dir.join(STAGE_DIR));
 }
 
 #[cfg(test)]

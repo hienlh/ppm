@@ -88,6 +88,11 @@ pub(crate) fn write_pending(home: &Path, install: &NpmInstall, exe: &Path, packa
     write(&record_path(home), &rec)
 }
 
+/// Drops a pending install nothing will run (its supervisor could not be told). True when there was one.
+pub(crate) fn drop_pending(home: &Path) -> bool {
+    fs::remove_file(record_path(home)).is_ok()
+}
+
 /// Step 2, in the supervisor with its server stopped: when an install is pending, starts the helper and returns
 /// `Ok(true)`; the caller then stops the edge and exits. `Ok(false)` when nothing is pending.
 pub(crate) fn hand_over(home: &Path, own_exe: &Path, argv: &[String], wait_for: &[u32]) -> Result<bool, String> {
