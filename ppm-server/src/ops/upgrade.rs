@@ -229,12 +229,17 @@ async fn rollback(State(s): State<Server>) -> Response {
         return (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": "Upgrade already in progress" }))).into_response();
     }
     let _reset = ResetFlag;
-    let staged = running_release_folder()
-        .ok_or_else(|| "Going back is offered for a release folder only; reinstall the previous version instead".to_owned())
-        .and_then(|dir| match super::release_upgrade::staged(&dir) {
-            Some(_) => Err("An upgrade is already waiting for the supervisor; try again in a minute".to_owned()),
-            None => super::release_upgrade::stage_previous(&dir),
-        });
+    let home = s.home.to_path_buf();
+    let staged = tokio::task::spawn_blocking(move || {
+        running_release_folder()
+            .ok_or_else(|| "Going back is offered for a release folder only; reinstall the previous version instead".to_owned())
+            .and_then(|dir| match super::release_upgrade::staged(&dir) {
+                Some(_) => Err("An upgrade is already waiting for the supervisor; try again in a minute".to_owned()),
+                None => super::release_upgrade::stage_previous(&dir, &home),
+            })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
     let version = match staged {
         Ok(v) => v,
         Err(e) => return (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -1587,7 +1592,7 @@ pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) ->
             // staged beside it here and swapped in by the supervisor once the server has stopped (`release_upgrade`).
             if let Some(dir) = exe.as_deref().and_then(super::release_upgrade::release_folder) {
                 let platform_package = format!("{package}-{}", npm_platform()?);
-                super::release_upgrade::stage(&dir, &platform_package, &new_version).await?;
+                super::release_upgrade::stage(&dir, home, &platform_package, &new_version).await?;
                 return Ok(new_version);
             }
             return Err(upgrade_refusal(exe.as_deref(), &package, &new_version));

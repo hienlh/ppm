@@ -33,14 +33,14 @@ fn a_staged_release_swaps_in_and_the_previous_build_is_kept_whole() {
     assert_eq!(staged(&live).map(|(_, f, t)| (f, t)), Some(("0.28.0".into(), "0.28.1".into())));
     assert_eq!(tag_of(&live), ("old".into(), "old".into()), "staging touches nothing live");
 
-    assert_eq!(swap_in(&live).unwrap(), Some(("0.28.0".into(), "0.28.1".into())));
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), Some(("0.28.0".into(), "0.28.1".into())));
     assert_eq!(tag_of(&live), ("new".into(), "new".into()));
     assert!(live.join("node_modules/@anthropic-ai/claude-agent-sdk/package.json").is_file(), "the SDK is not swapped");
     assert!(staged(&live).is_none() && !live.join(STAGE_DIR).exists());
     assert_eq!(previous_version(&live).as_deref(), Some("0.28.0"));
     let rec: Value = serde_json::from_str(&read(&live.join(PROBATION_FILE))).unwrap();
     assert_eq!((rec["from"].as_str(), rec["to"].as_str()), (Some("0.28.0"), Some("0.28.1")));
-    assert_eq!(swap_in(&live).unwrap(), None, "nothing staged any more");
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), None, "nothing staged any more");
 }
 
 #[test]
@@ -50,7 +50,7 @@ fn a_failed_new_build_is_swapped_back_and_its_parts_are_set_aside() {
     build(&live, "old");
     build(&pkg, "new");
     lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", true).unwrap();
-    swap_in(&live).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
 
     assert_eq!(swap_back(&live).unwrap(), "0.28.0");
     assert_eq!(tag_of(&live), ("old".into(), "old".into()));
@@ -66,12 +66,12 @@ fn going_back_by_hand_stages_the_previous_build_and_keeps_the_one_it_leaves() {
     build(&live, "old");
     build(&pkg, "new");
     lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", true).unwrap();
-    swap_in(&live).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
 
-    let version = stage_previous(&live).unwrap();
+    let version = stage_previous(&live, tmp.path()).unwrap();
     assert_eq!(version, "0.28.0");
     assert_eq!(previous_version(&live).as_deref(), Some("0.28.0"), "copied, so the previous build stays whole until the swap");
-    swap_in(&live).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
     assert_eq!(tag_of(&live), ("old".into(), "old".into()));
     // `VERSION` is what the running build calls itself; the stage recorded it as `from`.
     assert_eq!(previous_version(&live).as_deref(), Some(crate::ops::upgrade::VERSION));
@@ -96,7 +96,7 @@ fn a_sweep_removes_old_builds_and_keeps_the_one_the_pointer_names() {
     put(&live.join(".upgrade-failed-stale/ppm"), "x");
     put(&live.join(".upgrade-something-else/keep"), "x");
     lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", true).unwrap();
-    swap_in(&live).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
     assert!(!live.join(".upgrade-prev-stale").exists() && !live.join(".upgrade-failed-stale").exists());
     assert!(live.join(".upgrade-something-else/keep").exists());
     assert_eq!(previous_version(&live).as_deref(), Some("0.28.0"));
@@ -136,7 +136,7 @@ fn a_part_that_cannot_move_leaves_the_folder_whole_and_no_stage_behind() {
     // `web` cannot go in: a file stands where the staged folder's index would be read from.
     fs::remove_dir_all(stage.join("web")).unwrap();
     fs::write(stage.join("web"), "not a folder").unwrap();
-    assert_eq!(swap_in(&live).unwrap(), None, "an incomplete stage is dropped, not applied");
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), None, "an incomplete stage is dropped, not applied");
     assert!(!live.join(STAGE_DIR).exists());
     assert_eq!(tag_of(&live), ("old".into(), "old".into()));
 }
@@ -162,7 +162,7 @@ fn a_stage_older_than_its_lifetime_is_dropped() {
     build(&pkg, "new");
     let stage = lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", true).unwrap();
     write_json(&stage.join(STAGE_RECORD), &json!({ "from": "0.28.0", "to": "0.28.1", "at": 1 })).unwrap();
-    assert_eq!(swap_in(&live).unwrap(), None);
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), None);
     assert!(!live.join(STAGE_DIR).exists());
     assert_eq!(tag_of(&live), ("old".into(), "old".into()));
 }

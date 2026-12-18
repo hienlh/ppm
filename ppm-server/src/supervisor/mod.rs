@@ -1441,7 +1441,7 @@ impl Supervisor {
         let release_dir = crate::ops::release_upgrade::release_folder(&self.exe_path);
         let mut swapped = false;
         if let Some(dir) = &release_dir {
-            match crate::ops::release_upgrade::swap_in(dir) {
+            match crate::ops::release_upgrade::swap_in(dir, &self.home) {
                 Ok(Some((from, to))) => {
                     swapped = true;
                     self.log("INFO", &format!("Release folder upgraded in place: v{from} -> v{to}; the previous build is kept"));
@@ -1612,7 +1612,7 @@ impl Supervisor {
             }
             // Back through the same path as an upgrade: the previous parts are staged, and the self-replace stops this
             // build's server and everything under it before it swaps them in (Windows will not move open files).
-            match crate::ops::release_upgrade::stage_previous(&dir) {
+            match crate::ops::release_upgrade::stage_previous(&dir, &sup.home) {
                 Ok(v) => {
                     sup.log("ERROR", &format!("v{to} never answered a health check: going back to v{v}"));
                     sup.self_replace().await;

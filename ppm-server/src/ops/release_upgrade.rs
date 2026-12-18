@@ -160,16 +160,22 @@ fn check_runs(exe: &Path, version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Step 1, in the server: downloads `package@version`'s platform package and stages it in `dir`.
-pub(crate) async fn stage(dir: &Path, platform_package: &str, version: &str) -> Result<(), String> {
+/// Step 1, in the server: downloads `package@version`'s platform package and stages it in `dir`. Refused while another
+/// PPM (not this home's, `folder_users`) runs from `dir`: its files are not this one's to replace.
+pub(crate) async fn stage(dir: &Path, home: &Path, platform_package: &str, version: &str) -> Result<(), String> {
+    let (d, h) = (dir.to_path_buf(), home.to_path_buf());
+    tokio::task::spawn_blocking(move || super::folder_users::refuse_if_shared(&d, &h)).await.map_err(|e| e.to_string())??;
     let tmp = dir.join(format!(".upgrade-download-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir_all(&tmp).map_err(|e| format!("cannot write {}: {e}", dir.display()))?;
     let result = async {
         let root = crate::install_parts::npm::fetch(crate::ops::upgrade::NPM_REGISTRY, platform_package, version, &tmp, |_, _| {}).await?;
-        let stage = lay_out_stage(dir, &root, crate::ops::upgrade::VERSION, version, true)?;
-        let exe = stage.join(parts()[0]);
-        let v = version.to_owned();
-        tokio::task::spawn_blocking(move || check_runs(&exe, &v)).await.map_err(|e| e.to_string())?
+        let (d, v) = (dir.to_path_buf(), version.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let stage = lay_out_stage(&d, &root, crate::ops::upgrade::VERSION, &v, true)?;
+            check_runs(&stage.join(parts()[0]), &v)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
     .await;
     let _ = fs::remove_dir_all(&tmp);
@@ -180,7 +186,8 @@ pub(crate) async fn stage(dir: &Path, platform_package: &str, version: &str) -> 
 }
 
 /// Going back by hand: stages the previous build's parts (copied, so `.upgrade-prev` stays whole until the swap).
-pub(crate) fn stage_previous(dir: &Path) -> Result<String, String> {
+pub(crate) fn stage_previous(dir: &Path, home: &Path) -> Result<String, String> {
+    super::folder_users::refuse_if_shared(dir, home)?;
     let (prev, version) = previous(dir).ok_or("there is no previous build to go back to")?;
     lay_out_stage(dir, &prev, crate::ops::upgrade::VERSION, &version, false)?;
     Ok(version)
@@ -243,8 +250,12 @@ fn exchange(dir: &Path, incoming: &Path, outgoing: &Path) -> Result<(), String> 
 /// Step 2, in the supervisor with the server and every process under it stopped: the staged parts go in, the live ones
 /// into a new `.upgrade-prev-<id>`, all or none (`exchange`). `Ok(None)` when nothing usable is staged. Whatever the
 /// outcome, the stage is gone afterwards, so a failed swap is never finished later as a mixed build.
-pub(crate) fn swap_in(dir: &Path) -> Result<Option<(String, String)>, String> {
+pub(crate) fn swap_in(dir: &Path, home: &Path) -> Result<Option<(String, String)>, String> {
     let Some((stage, from, to)) = staged(dir) else { return Ok(None) };
+    if let Err(e) = super::folder_users::refuse_if_shared(dir, home) {
+        let _ = fs::remove_dir_all(dir.join(STAGE_DIR));
+        return Err(e);
+    }
     let stage_root = dir.join(STAGE_DIR);
     let at = read_json(&stage.join(STAGE_RECORD)).and_then(|r| r["at"].as_u64()).unwrap_or(0);
     let complete = stage.join(parts()[0]).is_file() && stage.join("web/index.html").is_file();

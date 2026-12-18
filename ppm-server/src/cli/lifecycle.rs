@@ -2402,7 +2402,7 @@ fn cmd_upgrade_rollback(ctx: &CliContext) {
     if crate::ops::release_upgrade::staged(&dir).is_some() {
         fail("An upgrade is already waiting for the supervisor; try again in a minute");
     }
-    match crate::ops::release_upgrade::stage_previous(&dir) {
+    match crate::ops::release_upgrade::stage_previous(&dir, &ctx.home) {
         Ok(version) => {
             let _ = record_restart_caller(&ctx.home, "upgrade", None);
             match upgrade::signal_supervisor_upgrade(&ctx.home) {
