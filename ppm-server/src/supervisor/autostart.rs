@@ -180,16 +180,68 @@ fn normalize_path_for_compare(p: &Path) -> String {
 /// somewhere other than its default folder under `user_home`.
 /// Service-manager files live under `$HOME` and are machine-global, so isolated runs refuse to modify them.
 pub fn isolated_home_override(user_home: &Path) -> Option<String> {
-    let raw = env::var(home_var()).ok()?;
-    if raw.trim().is_empty() {
-        return None;
+    let raw = env::var(home_var()).ok().filter(|raw| !raw.trim().is_empty());
+    // Windows: the `\PPM` task is one per account, wherever `HOME` points. A run is only allowed to touch it when its
+    // data folder is the account's own (`<profile>\.ppm`), the profile read from Windows rather than from `HOME` or
+    // `USERPROFILE`, which a scratch run sets to its own folder (ppm/285).
+    #[cfg(windows)]
+    {
+        let data_dir = raw.as_ref().map_or_else(|| default_data_dir(user_home), PathBuf::from);
+        if let Some(why) = not_the_accounts_folder(&data_dir, account_profile_dir().as_deref(), home_dir_name()) {
+            return Some(why);
+        }
     }
+    let raw = raw?;
     let override_path = PathBuf::from(&raw);
     let default_dir = default_data_dir(user_home);
     if normalize_path_for_compare(&override_path) != normalize_path_for_compare(&default_dir) {
         Some(raw)
     } else {
         None
+    }
+}
+
+/// Why `data_dir` is not the account's own data folder (`<profile>/<dir_name>`), or `None` when it is. An unknown
+/// profile counts as not the account's: refusing to touch the task is safe, rewriting the wrong one is not.
+pub(crate) fn not_the_accounts_folder(data_dir: &Path, profile: Option<&Path>, dir_name: &str) -> Option<String> {
+    let Some(profile) = profile else {
+        return Some("the account's profile folder cannot be read".into());
+    };
+    let own = profile.join(dir_name);
+    (normalize_path_for_compare(data_dir) != normalize_path_for_compare(&own))
+        .then(|| format!("{} is not this account's {}", data_dir.display(), own.display()))
+}
+
+/// The account's profile folder as Windows records it (`SHGetKnownFolderPath(FOLDERID_Profile)`), which neither `HOME`
+/// nor `USERPROFILE` changes.
+#[cfg(windows)]
+pub(crate) fn account_profile_dir() -> Option<PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    // FOLDERID_Profile {5E6C858F-0E22-4760-9AFE-EA3317B67173}
+    const FOLDERID_PROFILE: Guid = Guid(0x5E6C_858F, 0x0E22, 0x4760, [0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73]);
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut c_void, path: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(p: *mut c_void);
+    }
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the out pointer is written by the call and freed with CoTaskMemFree, as the API requires, even on failure.
+    unsafe {
+        let hr = SHGetKnownFolderPath(&FOLDERID_PROFILE, 0, std::ptr::null_mut(), &mut raw);
+        let path = (hr >= 0 && !raw.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len)))
+        });
+        if !raw.is_null() {
+            CoTaskMemFree(raw.cast());
+        }
+        path
     }
 }
 
@@ -1409,6 +1461,29 @@ fn shell_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scratch run (its own `HOME`, `USERPROFILE` and `PPM_HOME`) may never touch the account's `\PPM` task: only the
+    /// account's own `<profile>\.ppm` may, and an unreadable profile refuses (ppm/285).
+    #[test]
+    fn only_the_accounts_own_data_folder_may_touch_the_windows_task() {
+        let profile = Path::new("/Users/pc");
+        assert_eq!(not_the_accounts_folder(&profile.join(".ppm"), Some(profile), ".ppm"), None);
+        let scratch = Path::new("/scratch/ppm285/.ppm");
+        assert!(not_the_accounts_folder(scratch, Some(profile), ".ppm").unwrap().contains("not this account's"));
+        assert!(not_the_accounts_folder(&profile.join(".ppm-rs"), Some(profile), ".ppm").is_some());
+        assert!(not_the_accounts_folder(&profile.join(".ppm"), None, ".ppm").is_some());
+    }
+
+    /// On Windows the profile comes from Windows itself, so a scratch `HOME`/`USERPROFILE` cannot move it, and a
+    /// scratch data folder is refused whatever those variables say.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_profile_is_read_from_windows_and_a_scratch_folder_is_refused() {
+        let profile = account_profile_dir().expect("Windows names the account's profile");
+        assert!(profile.join("NTUSER.DAT").exists() || profile.is_dir(), "{}", profile.display());
+        let scratch = tempfile::tempdir().unwrap();
+        assert!(not_the_accounts_folder(&scratch.path().join(".ppm"), Some(&profile), ".ppm").is_some());
+    }
 
     /// A unit or plist TS 0.27 wrote (the generator's own output, with an npm global path) is told apart from one
     /// this binary wrote, so the supervisor rewrites the first and leaves the second alone (ppm/95 T3).
