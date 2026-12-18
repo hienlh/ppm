@@ -99,6 +99,8 @@ export interface RemoteDesktopCapabilities {
   clipboard: ClipboardSupport;
   audio: AudioSupport;
   privacy: PrivacySupport;
+  /** Whether the host can minimise every window for the viewer's "Show desktop" button (Windows). */
+  showDesktop: { available: boolean };
   resolutions: HostResolutions;
 }
 
@@ -124,6 +126,7 @@ export function normalizeCapabilities(raw: RemoteDesktopCapabilities): RemoteDes
     clipboard: raw.clipboard ?? { available: false, action: null },
     audio: raw.audio ?? { available: false, reason: null },
     privacy: raw.privacy ?? { available: false, reason: null, canBlank: false },
+    showDesktop: raw.showDesktop ?? { available: false },
     resolutions: raw.resolutions ?? { output: null, modes: [], reason: null },
   };
 }

@@ -58,6 +58,8 @@ export interface RemoteViewerConnection {
   resolutionError: string | null;
   setHostMode: (modeId: string) => void;
   inputBlocked: InputBlocked | null;
+  /** Why the host could not show the desktop when asked, or null (PPM's own path only). */
+  showDesktopError: string | null;
   /** The PC shows a secure screen this connection cannot capture (PPM's own path only); the
    *  picture comes back by itself when it closes. */
   secureScreen: boolean;
@@ -129,6 +131,11 @@ export interface RemoteViewerHost {
   clipboardFix: HostFixCommand | null;
   /** Runs a fix command on the host. Only PPM's viewer has a terminal to do it in. */
   onRunCommand?: (command: string) => void;
+  /** The host can minimise every window on request (`showDesktop` message): the way out of the
+   *  "Windows is ignoring input" banner when an administrator window is in front. Given only by
+   *  PPM's viewer, from `/capabilities`; absent or false hides the button (Linux, macOS, the
+   *  console host's page). */
+  canShowDesktop?: boolean;
   /** Opens the admin door (the Console Host's paths) for the UAC, lock and sign-in screens and
    *  Ctrl+Alt+Del, which this connection cannot reach. Given only by PPM's viewer, and only when
    *  the service is on; absent everywhere else, and then nothing offers it. */

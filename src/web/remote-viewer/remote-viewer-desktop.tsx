@@ -50,7 +50,7 @@ export function RemoteViewerDesktop({
     getFrameCount, getTotalBytes, frameSize, quality, setQuality, setCustomQuality,
     showCursor, setShowCursor, codec, setCodec, audioOn, setAudioOn, getAudioTracks,
     privacyOn, privacyError, setPrivacyOn,
-    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked, secureScreen,
+    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked, showDesktopError, secureScreen,
     pendingHostClipboard, clearHostClipboard, sendClipboard, requestHostClipboard,
   } = connection;
   const { viewStyle, customScale, clipboardSync } = settings;
@@ -172,7 +172,12 @@ export function RemoteViewerDesktop({
         getTotalBytes={getTotalBytes}
         extra={host.statsExtra}
       />
-      <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
+      <RemoteDesktopInputBlockedBar
+        blocked={inputBlocked}
+        onShowDesktop={host.canShowDesktop ? () => sendMessage({ type: "showDesktop" }) : undefined}
+        showDesktopError={showDesktopError}
+        onUnlockAdmin={host.onUnlockAdmin}
+      />
       <RemoteDesktopSecureScreenPanel active={secureScreen} onUnlockAdmin={host.onUnlockAdmin} />
       {/* Only after a real paste attempt: a host with no clipboard tool is not worth a warning
           until the user actually reaches for it. */}

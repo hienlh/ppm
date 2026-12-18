@@ -1,6 +1,7 @@
 /**
- * The header lines of the PPM Assistant's two admin-unlock tools: how Remote Desktop's admin screens open
- * (a passkey scan, or the owner's own Tailscale devices with no passkey).
+ * The header lines of the PPM Assistant's Remote Desktop tools. Two are about admin unlock: how Remote
+ * Desktop's admin screens open (a passkey scan, or the owner's own Tailscale devices with no passkey).
+ * The third, `remote_desktop_show_desktop`, minimises every window on the PC ("Showed desktop").
  *
  * - `remote_desktop_admin_unlock_get`: "Read admin screens setting", with what is in force.
  * - `remote_desktop_admin_unlock_set`: "Changed admin screens", "passkey → Tailscale devices", and, once the
@@ -40,6 +41,10 @@ export function remoteDesktopToolSummary(ctx: PpmToolContext): PpmToolSummary | 
       }
       if (ctx.ok && outcome === "unchanged" && after) return { label: "Admin screens unchanged", detail: `already ${words(after)}` };
       return { label: labelFor(ctx, "Change admin screens", "Changed admin screens"), detail: wanted ? `to ${words(wanted)}` : undefined };
+    }
+    case "remote_desktop_show_desktop": {
+      const label = labelFor(ctx, "Show desktop", "Showed desktop");
+      return ctx.ok && str(answer?.outcome) === "shown" ? { label, detail: "every window minimised" } : { label };
     }
     default:
       return null;

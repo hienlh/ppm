@@ -686,9 +686,66 @@ mod imp {
         ok
     }
 
+    /// `WM_COMMAND` the taskbar answers with "minimise all windows" (the Shell's `MinimizeAll`,
+    /// what Win+M does). Its own process owns the minimising, so an app running as administrator
+    /// goes down too, which a `SendInput` Win+D cannot make it do.
+    const WM_COMMAND: u32 = 0x0111;
+    const TRAY_MINIMIZE_ALL: usize = 419;
+    /// Minimising animates; the foreground is read again only after it has settled.
+    const SHOW_DESKTOP_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    enum Job {
+        Send(Vec<WinInput>),
+        ShowDesktop,
+    }
+
     struct SendReq {
-        inputs: Vec<WinInput>,
-        reply: mpsc::SyncSender<()>,
+        job: Job,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    }
+
+    /// Asks the input desktop's taskbar to minimise every window.
+    fn minimise_all_windows() -> Result<(), String> {
+        let class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+        let tray = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        if tray.is_null() {
+            return Err("The taskbar is not running on this PC, so there is nothing to minimise the windows.".into());
+        }
+        if unsafe { PostMessageW(tray, WM_COMMAND, TRAY_MINIMIZE_ALL, 0) } == 0 {
+            return Err("Windows did not accept the request to show the desktop.".into());
+        }
+        Ok(())
+    }
+
+    /// Works out whether input gets through now and tells the viewers when that changed.
+    fn refresh_block(attached: bool, sent: u32, count: u32, last_block: &mut Option<String>) {
+        let foreground = if attached { foreground_process() } else { None };
+        let reason = classify_input_block(attached, sent, count, foreground.as_ref(), own_integrity());
+        let key = reason.map(|r| {
+            let pid = foreground.as_ref().map(|f| f.pid.to_string()).unwrap_or_default();
+            format!("{}:{pid}", r.as_str())
+        });
+        if key == *last_block {
+            return;
+        }
+        let was_blocked = last_block.is_some();
+        *last_block = key;
+        publish_input_block(notice_for(reason, foreground.as_ref()));
+        match reason {
+            None if was_blocked => {
+                log_info!("remote-desktop", "input reaches the input desktop again");
+            }
+            None => {}
+            Some(r) => {
+                log_warn!("remote-desktop", "{}", describe_input_block(r, sent, count, foreground.as_ref()));
+            }
+        }
     }
 
     fn input_worker() -> &'static mpsc::Sender<SendReq> {
@@ -706,45 +763,34 @@ mod imp {
                     let mut last_block: Option<String> = None;
 
                     while let Ok(req) = rx.recv() {
-                        if !req.inputs.is_empty() {
-                            let attached = attach_to_input_desktop(&mut attached_desktop);
-                            let count = req.inputs.len() as u32;
-                            let sent = unsafe {
-                                SendInput(count, req.inputs.as_ptr(), size_of::<WinInput>() as i32)
-                            };
-                            let foreground = if attached { foreground_process() } else { None };
-                            let reason = classify_input_block(
-                                attached,
-                                sent,
-                                count,
-                                foreground.as_ref(),
-                                own_integrity(),
-                            );
-                            let key = reason.map(|r| {
-                                let pid = foreground
-                                    .as_ref()
-                                    .map(|f| f.pid.to_string())
-                                    .unwrap_or_default();
-                                format!("{}:{pid}", r.as_str())
-                            });
-                            if key != last_block {
-                                let was_blocked = last_block.is_some();
-                                last_block = key;
-                                publish_input_block(notice_for(reason, foreground.as_ref()));
-                                match reason {
-                                    None if was_blocked => {
-                                        log_info!("remote-desktop", "input reaches the input desktop again");
-                                    }
-                                    None => {}
-                                    Some(r) => {
-                                        log_warn!("remote-desktop", "{}",
-                                            describe_input_block(r, sent, count, foreground.as_ref())
-                                        );
-                                    }
-                                }
+                        let outcome = match req.job {
+                            Job::Send(inputs) if inputs.is_empty() => Ok(()),
+                            Job::Send(inputs) => {
+                                let attached = attach_to_input_desktop(&mut attached_desktop);
+                                let count = inputs.len() as u32;
+                                let sent = unsafe {
+                                    SendInput(count, inputs.as_ptr(), size_of::<WinInput>() as i32)
+                                };
+                                refresh_block(attached, sent, count, &mut last_block);
+                                Ok(())
                             }
-                        }
-                        let _ = req.reply.send(());
+                            Job::ShowDesktop => {
+                                let attached = attach_to_input_desktop(&mut attached_desktop);
+                                let outcome = if attached {
+                                    minimise_all_windows()
+                                } else {
+                                    Err("PPM cannot reach the screen the PC shows right now (a lock or sign-in screen?).".into())
+                                };
+                                if outcome.is_ok() {
+                                    thread::sleep(SHOW_DESKTOP_SETTLE);
+                                }
+                                // The elevated window is gone from the front: say so now instead of
+                                // waiting for the next pointer move to find out.
+                                refresh_block(attached, 1, 1, &mut last_block);
+                                outcome
+                            }
+                        };
+                        let _ = req.reply.send(outcome);
                     }
 
                     if !attached_desktop.is_null() {
@@ -755,20 +801,30 @@ mod imp {
         })
     }
 
-    fn send_raw(inputs: Vec<WinInput>) -> Result<(), String> {
-        if inputs.is_empty() {
-            return Ok(());
-        }
+    fn run_job(job: Job) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         input_worker()
             .send(SendReq {
-                inputs,
+                job,
                 reply: reply_tx,
             })
             .map_err(|_| "Windows input worker stopped".to_string())?;
         reply_rx
             .recv()
-            .map_err(|_| "Windows input worker exited before completing SendInput".to_string())
+            .map_err(|_| "Windows input worker exited before completing the request".to_string())?
+    }
+
+    fn send_raw(inputs: Vec<WinInput>) -> Result<(), String> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        run_job(Job::Send(inputs))
+    }
+
+    /// Minimises every window on the PC and reports whether input reaches the front window now.
+    /// Blocks for about half a second while the windows go down.
+    pub(crate) fn show_desktop() -> Result<(), String> {
+        run_job(Job::ShowDesktop)
     }
 
     pub(crate) fn inject_pointer(
@@ -820,7 +876,7 @@ mod imp {
 
 #[cfg(windows)]
 pub(crate) use imp::{
-    inject_key, inject_pointer, inject_text, inject_wheel, release_all_modifiers,
+    inject_key, inject_pointer, inject_text, inject_wheel, release_all_modifiers, show_desktop,
 };
 
 #[cfg(test)]

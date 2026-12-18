@@ -56,6 +56,7 @@ export function usePpmRemoteViewerHost(display: RemoteDesktopDisplayChoice): Rem
     audioReason: caps && !caps.audio.available ? caps.audio.reason : null,
     privacyReason: caps && !caps.privacy.available ? caps.privacy.reason : null,
     privacyCanBlank: caps?.privacy?.canBlank ?? false,
+    canShowDesktop: caps?.showDesktop?.available ?? false,
     clipboardFix: caps && !caps.clipboard.available && caps.clipboard.action ? hostFixCommand(caps.clipboard.action) : null,
     onRunCommand: runInTerminal,
   }), [caps, display]);

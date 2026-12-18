@@ -1386,6 +1386,8 @@ mod tests {
         assert_eq!(caps_x11["inputReady"], true);
         assert_eq!(caps_x11["privacy"]["available"], true);
         assert_eq!(caps_x11["privacy"]["canBlank"], true);
+        // A host that cannot minimise its windows says so, and the viewer hides the button.
+        assert_eq!(caps_x11["showDesktop"]["available"], false);
         assert_eq!(caps_x11["resolutions"]["output"], "DP-1");
         assert_eq!(caps_x11["resolutions"]["modes"].as_array().unwrap().len(), 2);
         assert_eq!(caps_x11["displays"].as_array().unwrap().len(), 1);

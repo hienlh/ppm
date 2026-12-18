@@ -1455,7 +1455,34 @@ impl RemoteDesktopSession {
                 }
                 self.release_held_keys();
             }
+            "showDesktop" => self.show_desktop().await,
             _ => {}
+        }
+    }
+
+    /// The viewer's "Show desktop" button, for a window running as administrator that Windows will
+    /// not take input for. Only this session's own socket reaches it (the viewer authenticated with
+    /// the owner's token and this session's nonce), and it is logged, because it changes what the
+    /// person at the PC sees. The answer is always sent, so the button never waits in silence.
+    async fn show_desktop(self: &Arc<Self>) {
+        if self.state.lock().unwrap().closed {
+            return;
+        }
+        let result = if !self.backend.show_desktop_available() || !self.backend.input_available() {
+            Err("Show desktop is not available on this host.".to_string())
+        } else {
+            log_info!("remote-desktop", "show desktop requested from the viewer");
+            let backend = self.backend.clone();
+            tokio::task::spawn_blocking(move || backend.show_desktop())
+                .await
+                .unwrap_or_else(|e| Err(format!("show desktop task failed: {e}")))
+        };
+        match result {
+            Ok(()) => self.ws.send_json(&json!({ "type": "showDesktop", "ok": true })),
+            Err(error) => {
+                log_warn!("remote-desktop", "show desktop failed: {error}");
+                self.ws.send_json(&json!({ "type": "showDesktop", "ok": false, "error": error }));
+            }
         }
     }
 
@@ -1839,6 +1866,15 @@ impl RemoteDesktopSessionHub {
         self.open_sockets.load(Ordering::SeqCst)
     }
 
+    /// Whether someone is watching this PC through PPM's viewer right now.
+    pub fn has_open_session(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| !s.state.lock().unwrap().closed)
+    }
+
     pub async fn start_session(
         &self,
         home: PathBuf,
@@ -1953,6 +1989,10 @@ impl RemoteDesktopSessionHub {
 #[cfg(test)]
 #[path = "input_order_tests.rs"]
 mod input_order_tests;
+
+#[cfg(test)]
+#[path = "show_desktop_tests.rs"]
+mod show_desktop_tests;
 
 #[cfg(test)]
 mod tests {

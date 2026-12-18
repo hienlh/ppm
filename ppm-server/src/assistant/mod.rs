@@ -3,6 +3,7 @@ pub(crate) mod persona;
 pub(crate) mod remote_desktop_admin_unlock;
 pub(crate) mod remote_desktop_links;
 pub(crate) mod remote_desktop_passkeys;
+pub(crate) mod remote_desktop_show_desktop;
 pub(crate) mod reply_language;
 mod reply_language_detect;
 pub(crate) mod mcp_tokens;

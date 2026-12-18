@@ -76,7 +76,7 @@ export function RemoteViewerMobile({
     connState, decoderStatus, sendMessage, reconnect,
     getTotalBytes, getFrameCount, setQuality, showCursor, setShowCursor,
     audioOn, setAudioOn, getAudioTracks, privacyOn, privacyError, setPrivacyOn,
-    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked, secureScreen,
+    hostModeId, hostOriginalModeId, resolutionError, setHostMode, inputBlocked, showDesktopError, secureScreen,
     pendingHostClipboard, clearHostClipboard, sendClipboard, requestHostClipboard,
   } = connection;
   const { clipboardSync, qualityChoice, cursorSize } = settings;
@@ -229,7 +229,12 @@ export function RemoteViewerMobile({
         )}
 
         {/* Top of the stage: the bottom belongs to the toolbar and the on-screen keyboard. */}
-        <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
+        <RemoteDesktopInputBlockedBar
+          blocked={inputBlocked}
+          onShowDesktop={host.canShowDesktop ? () => sendMessage({ type: "showDesktop" }) : undefined}
+          showDesktopError={showDesktopError}
+          onUnlockAdmin={onUnlockAdmin}
+        />
         {/* Low on the stage on a phone: the thumb zone, just above the key bar. */}
         <RemoteDesktopSecureScreenPanel active={secureScreen} onUnlockAdmin={onUnlockAdmin} className={onUnlockAdmin ? "items-end pb-3" : undefined} />
         <UnlockAdminCadPrompt

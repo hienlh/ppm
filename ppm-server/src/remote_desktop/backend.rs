@@ -552,6 +552,18 @@ pub trait HostBackend: Send + Sync {
     fn release_all_modifiers(&self) -> Result<(), String>;
     fn release_input(&self);
 
+    /// Whether `show_desktop` can run on this host (Windows only today); hosts that cannot say no
+    /// and the viewer hides the button.
+    fn show_desktop_available(&self) -> bool {
+        false
+    }
+    /// Minimises every window of the signed-in user's desktop, as Win+D does. Injected input is
+    /// ignored by an app running as administrator (Windows' UIPI), the taskbar is not, so this is
+    /// the way out when such a window is in front and nobody is at the PC.
+    fn show_desktop(&self) -> Result<(), String> {
+        Err("Show desktop is only available on a Windows host.".into())
+    }
+
     fn engage_privacy(&self) -> Result<PrivacyGuard, String>;
     fn list_resolutions(&self) -> HostResolutions;
     fn set_resolution(&self, mode_id: &str) -> SetResolutionResult;
@@ -2482,6 +2494,19 @@ impl HostBackend for SystemHostBackend {
     fn release_input(&self) {
         #[cfg(not(windows))]
         linux_real::uinput_release();
+    }
+
+    fn show_desktop_available(&self) -> bool {
+        cfg!(windows)
+    }
+
+    fn show_desktop(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            super::win32_input::show_desktop()
+        }
+        #[cfg(not(windows))]
+        Err("Show desktop is only available on a Windows host.".into())
     }
 
     fn engage_privacy(&self) -> Result<PrivacyGuard, String> {

@@ -121,6 +121,9 @@ export interface UseRemoteDesktopConnectionResult {
   /** The host is dropping this viewer's input because an administrator app has focus there;
    *  null once input gets through again (the host says so). */
   inputBlocked: InputBlocked | null;
+  /** Why the host could not minimise its windows when the viewer asked (`showDesktop`); null
+   *  after a success and on every new session. */
+  showDesktopError: string | null;
   /** The PC shows a secure screen (UAC prompt, lock or sign-in screen) this path cannot capture;
    *  the host keeps the session and captures again once it closes. */
   secureScreen: boolean;
@@ -216,6 +219,7 @@ export function useRemoteDesktopConnection(
   const [hostOriginalModeId, setHostOriginalModeId] = useState<string | null>(null);
   const [resolutionError, setResolutionError] = useState<string | null>(null);
   const [inputBlocked, setInputBlocked] = useState<InputBlocked | null>(null);
+  const [showDesktopError, setShowDesktopError] = useState<string | null>(null);
   const [secureScreen, setSecureScreen] = useState(false);
 
   const sendMessage = useCallback((msg: Record<string, unknown>) => {
@@ -332,6 +336,7 @@ export function useRemoteDesktopConnection(
     setPrivacyError(null);
     // A new session is told the block in force when it starts; until then, nothing is known.
     setInputBlocked(null);
+    setShowDesktopError(null);
     totalBytesRef.current = 0;
     decoder.reset();
 
@@ -407,6 +412,8 @@ export function useRemoteDesktopConnection(
             setSecureScreen(msg.active === true);
           } else if (msg.type === "inputBlocked") {
             setInputBlocked(parseInputBlocked(msg.blocked));
+          } else if (msg.type === "showDesktop") {
+            setShowDesktopError(msg.ok === true ? null : (typeof msg.error === "string" ? msg.error : "The PC did not show its desktop."));
           } else if (msg.type === "privacy") {
             setPrivacyOn(msg.enabled === true);
             setPrivacyError(typeof msg.reason === "string" ? msg.reason : null);
@@ -515,6 +522,7 @@ export function useRemoteDesktopConnection(
     hostOriginalModeId,
     resolutionError,
     inputBlocked,
+    showDesktopError,
     secureScreen,
     setHostMode,
     pendingHostClipboard,

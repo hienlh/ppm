@@ -1644,6 +1644,7 @@ async fn build_capabilities_for_platform(
         "clipboard": clipboard,
         "audio": audio,
         "privacy": privacy,
+        "showDesktop": { "available": input_ready && backend.show_desktop_available() },
         "resolutions": resolutions,
     })
 }

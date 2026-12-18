@@ -469,6 +469,7 @@ export function useConsoleHostConnection(
     setHostMode: () => {},
     // Refusals are shown by the console host's own notice, which knows the surface and the path.
     inputBlocked: null,
+    showDesktopError: null,
     // The service captures every screen itself; it explains refusals with its own panel.
     secureScreen: false,
     pendingHostClipboard,
