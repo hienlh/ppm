@@ -29,6 +29,45 @@ to a scratch folder. Test: `tests/packaging/live-home-guard.sh <ppm-server binar
 Code: `ppm-server/src/import/adopt.rs` (`storage::ts_adopt`). Test against the real TS builds:
 `tests/packaging/ts-adopt-real.sh <ppm-server binary>`.
 
+## How each kind of 0.27 install gets here (ppm/285)
+
+0.27 offers 0.28 only when this machine can install it (0.27.4's check; older 0.27s offer whatever `latest` is). Then:
+
+| 0.27 install | What 0.27's updater does | What starts 0.28 |
+|---|---|---|
+| npm or bun (`npm i -g`, `bun add -g`), every platform | installs `@hienlh/ppm`, whose platform package holds the binary | 0.27's supervisor runs its entry again: now the package's launcher of this binary |
+| compiled binary (`install.sh`, `install.ps1`, in `~/.ppm/bin`) | swaps `ppm[.exe]` and `web/` for the release archive's (`ppm-<os>-<arch>.tar.gz`/`.zip`) | 0.27's supervisor runs its own path again: now this binary, its direct child |
+
+Either way the first start hands over from 0.27's supervisor (it writes its PID into 0.27's `status.json`), waits for
+it to exit, stops 0.27's edge, share host and tunnels by PID, and only then imports. On Windows that order matters:
+0.27's supervisor and edge keep `ppm.db` open, and Windows will not rename an open file. 0.27's processes are told
+apart from this build's by their executable (`bun`, or a Linux binary marked deleted) or, where the path is the same
+(a binary install on macOS or Windows), by having started before this process in a folder with no database of this
+build yet. A Windows `\PPM` task whose `run-ppm.vbs` still runs 0.27's entry through bun is rewritten to run this
+binary (`supervisor/ts_upgrade.rs`, `take_over_ts_autostart`).
+
+A binary install arrives with only `ppm[.exe]` and `web/`. The server fetches the rest in the background: `app/` and
+`ppm-walk` from this release's platform package, the Claude Agent SDK and its Claude CLI at the versions the SDK host
+pins, and Bun 1.4.4 into `<home>/runtime/` when the `bun` on `PATH` is missing or too old (Windows needs 1.4.4). Each
+part is checked against npm's `dist.integrity` or the pinned SHA-256 before it is moved into place; when all are there
+the supervisor restarts the server once. Until then a chat says PPM is finishing its install.
+`GET /api/upgrade/parts` shows the progress, `POST /api/upgrade/parts/retry` tries again after a failure
+(`ppm-server/src/install_parts/`).
+
+### Upgrading 0.28 after that
+
+- **npm or bun on macOS and Linux:** the package manager installs over the running build (`ops/upgrade.rs`).
+- **npm or bun on Windows:** the package manager cannot replace the folder a running `ppm.exe` lives in. The
+  supervisor hands the install to a copy of itself in `<home>/upgrade/`, stops the edge and exits; the copy waits for
+  them, installs, puts the previous version back if that failed, and starts the supervisor again (`ops/pm_upgrade.rs`).
+  The public address is down for the length of the install.
+- **A release folder** (a binary install after its upgrade, or a folder laid out by hand): the server stages the new
+  platform package beside the running build, and the supervisor swaps it in once the server has stopped, keeping the
+  previous build in `.upgrade-prev-<id>/`. A new build whose server does not answer its health check within three
+  minutes puts the previous one back by itself. `ppm upgrade --rollback` (or `POST /api/upgrade/rollback`) goes back
+  by hand; `GET /api/upgrade/previous` names the build it would go back to (`ops/release_upgrade.rs`). The SDK is not
+  part of the swap: a release that pins another one fetches it at its first start, as above.
+
 ## What the first start does
 
 It runs before anything opens this version's database, and only from `ppm start`: in the command itself (unless 0.27
