@@ -18,9 +18,10 @@ import {
   type InstallMethod,
 } from "./upgrade-install-location.ts";
 import { createLogger } from "./logger.ts";
+import { versionInstallableHere, logNotOffered } from "./upgrade-platform-support.ts";
 import { getConfigValue } from "./db.service.ts";
 import { compareSemver } from "../shared/semver.ts";
-import { channelTarget, parseUpdateChannel, type DistTags, type UpdateChannel } from "../shared/update-channel.ts";
+import { channelAllows, channelTarget, parseUpdateChannel, type DistTags, type UpdateChannel } from "../shared/update-channel.ts";
 
 export { compareSemver };
 
@@ -51,6 +52,8 @@ export interface UpdateCheck {
   /** The newest version this machine's channel follows (not necessarily dist-tag `latest`). */
   latest: string | null;
   channel: UpdateChannel;
+  /** Set when the channel's newest version exists but this machine cannot install it: which, and why. */
+  notOffered?: { version: string; reason: string };
 }
 
 export type { InstallMethod };
@@ -71,10 +74,19 @@ export function getInstallMethod(loc: InstallLocation = currentInstallLocation()
   return detectInstallMethod(loc);
 }
 
-/** Ask the npm registry for the version this machine's channel follows. */
+/**
+ * Ask the npm registry for the version this machine's channel follows, and offer it only when this
+ * machine can install it (`upgrade-platform-support.ts`). A version it cannot take is reported as
+ * `available: false, latest: null` with `notOffered` saying why: every caller reads `latest` as
+ * "what to install", so it must never name a version that would not install.
+ */
 export async function checkForUpdate(opts?: {
   channel?: UpdateChannel;
   fetchFn?: typeof fetch;
+  /** Tests stand in for the machine: its install method, platform and CPU. */
+  installMethod?: InstallMethod;
+  platform?: NodeJS.Platform;
+  arch?: string;
 }): Promise<UpdateCheck> {
   const channel = opts?.channel ?? readUpdateChannel();
   const fetchFn = opts?.fetchFn ?? fetch;
@@ -86,15 +98,28 @@ export async function checkForUpdate(opts?: {
     if (!res.ok) httpStatus = res.status;
     const tags = (await res.json()) as DistTags;
     if (typeof tags?.latest !== "string") throw new Error("registry answer has no latest dist-tag");
-    const latest = channelTarget(channel, tags);
-    const result = {
-      available: !!latest && compareSemver(VERSION, latest) < 0,
-      current: VERSION,
-      latest,
-      channel,
-    };
+    const target = channelTarget(channel, tags);
     noteRegistryCheck(null);
-    return result;
+    // A beta machine whose `next` has no build for it still follows `latest`.
+    const candidates = [target];
+    if (channel === "beta" && tags.latest !== target && channelAllows(channel, tags.latest)) candidates.push(tags.latest);
+
+    let notOffered: UpdateCheck["notOffered"];
+    for (const version of candidates) {
+      if (!version || compareSemver(VERSION, version) >= 0) continue;
+      const verdict = await versionInstallableHere({
+        version,
+        method: opts?.installMethod ?? getInstallMethod(),
+        platform: opts?.platform ?? process.platform,
+        arch: opts?.arch ?? process.arch,
+        fetchFn,
+      });
+      if (verdict.ok) return { available: true, current: VERSION, latest: version, channel };
+      logNotOffered(version, verdict.reason, VERSION);
+      notOffered ??= { version, reason: verdict.reason };
+    }
+    if (notOffered) return { available: false, current: VERSION, latest: null, channel, notOffered };
+    return { available: false, current: VERSION, latest: target, channel };
   } catch (e) {
     // A 429/5xx body has no version, so it fails here too — name the status, not the parse.
     noteRegistryCheck(httpStatus !== null ? `HTTP ${httpStatus}` : e instanceof Error ? e.message : String(e));
@@ -187,6 +212,16 @@ function resolveNpmBin(): string {
 
 let upgradeInProgress = false;
 
+/** The `version` in `<root>/package.json`, or null when there is none to read. */
+function readPackageVersion(root: string): string | null {
+  try {
+    const v = (JSON.parse(readFileSync(resolve(root, "package.json"), "utf-8")) as { version?: unknown }).version;
+    return typeof v === "string" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Build the global-install command. Absolute runtime path (not a bare
  *  "bun"/"npm") because autostart (launchd/systemd) may not have the runtime's
  *  bin dir on $PATH, where a bare name fails with "Executable not found".
@@ -252,6 +287,8 @@ export async function applyUpgrade(deps?: {
   spawnFn?: typeof Bun.spawn;
   /** Where this copy is installed; tests stand one up in a temporary folder. */
   location?: InstallLocation;
+  /** The version of the package at `root`, or null when it cannot be read. */
+  readInstalledVersion?: (root: string) => string | null;
 }): Promise<{
   success: boolean;
   error?: string;
@@ -294,6 +331,17 @@ export async function applyUpgrade(deps?: {
       const where = npmPrefix ? ` (npm_config_prefix=${npmPrefix})` : "";
       log.warn(`Upgrade install via ${method} failed (exit ${exitCode}): ${cmd.join(" ")}${where}\n${stderr}`);
       return { success: false, error: describeInstallFailure(exitCode, stderr, pkg, method, npmPrefix) };
+    }
+    // bun (and npm for a package it cannot place) can exit 0 without installing anything: the
+    // restart would then run the old version and the same upgrade would be offered again.
+    const root = method === "bun" ? location.bunGlobalRoot : location.packageRoot;
+    const installed = (deps?.readInstalledVersion ?? readPackageVersion)(root);
+    if (installed === null) {
+      log.warn(`Could not read the installed version at ${root} after the ${method} install; taking it as installed`);
+    } else if (installed !== update.latest) {
+      const error = `Install skipped: ${method} finished without an error but ${root} holds v${installed}, not v${update.latest} — v${update.latest} may have no build for this machine. Staying on v${VERSION}.`;
+      log.warn(error);
+      return { success: false, error };
     }
     log.info(`Upgrade installed via ${method}: v${VERSION} → v${update.latest} in ${Date.now() - startedAt}ms`);
     return { success: true, newVersion: update.latest };

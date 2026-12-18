@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import "../../tests/test-setup.ts";
 
+import type { InstallLocation } from "../../src/services/upgrade-install-location.ts";
 import {
   compareSemver,
   getInstallMethod,
@@ -174,9 +175,49 @@ describe("applyUpgrade regression (bun/npm)", () => {
     const res = await applyUpgrade({
       checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
       spawnFn: spy,
+      readInstalledVersion: () => "9.9.9",
     });
     expect(res).toEqual({ success: true, newVersion: "9.9.9" });
     expect(spawnedCmd).toEqual([process.execPath, "install", "-g", "--no-cache", "@hienlh/ppm@9.9.9"]);
+  });
+
+  it("fails with 'install skipped' when the install exits 0 but the version did not change", async () => {
+    // bun skips a package whose `os` leaves this machine out and still exits 0.
+    let spawned = 0;
+    const spy = (() => { spawned++; return { exited: Promise.resolve(0), stderr: null }; }) as unknown as typeof Bun.spawn;
+    const res = await applyUpgrade({
+      checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
+      spawnFn: spy,
+      readInstalledVersion: () => "1.0.0",
+    });
+    expect(spawned).toBe(1);
+    expect(res.success).toBe(false);
+    expect(res.newVersion).toBeUndefined();
+    expect(res.error).toMatch(/Install skipped.*v1\.0\.0.*not v9\.9\.9/);
+  });
+
+  it("reads the version from bun's global root for bun and from the package root for npm", async () => {
+    const asked: string[] = [];
+    const base = {
+      checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
+      spawnFn: okSpawn,
+      readInstalledVersion: (root: string) => { asked.push(root); return "9.9.9"; },
+    };
+    const loc = (packageRoot: string): InstallLocation => ({
+      packageRoot, bunGlobalRoot: "/bun/global/@hienlh/ppm", execPath: "/usr/bin/bun", compiled: false, platform: "linux",
+    });
+    await applyUpgrade({ ...base, location: loc("/bun/global/@hienlh/ppm") });
+    await applyUpgrade({ ...base, location: loc("/usr/lib/node" + "_modules/@hienlh/ppm") });
+    expect(asked).toEqual(["/bun/global/@hienlh/ppm", "/usr/lib/node" + "_modules/@hienlh/ppm"]);
+  });
+
+  it("takes an unreadable installed package.json as installed rather than failing the upgrade", async () => {
+    const res = await applyUpgrade({
+      checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
+      spawnFn: okSpawn,
+      readInstalledVersion: () => null,
+    });
+    expect(res).toEqual({ success: true, newVersion: "9.9.9" });
   });
 
   it("returns 'already on latest' when no update available", async () => {
@@ -194,11 +235,13 @@ describe("applyUpgrade regression (bun/npm)", () => {
     const p1 = applyUpgrade({
       checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
       spawnFn: slow,
+      readInstalledVersion: () => "9.9.9",
     });
     await new Promise((r) => setTimeout(r, 20)); // let p1 set the in-progress flag + start the slow spawn
     const r2 = await applyUpgrade({
       checkFn: async () => ({ available: true, current: "1.0.0", latest: "9.9.9" }),
       spawnFn: okSpawn,
+      readInstalledVersion: () => "9.9.9",
     });
     expect(r2.success).toBe(false);
     expect(r2.error).toMatch(/in progress/);

@@ -1,7 +1,7 @@
 import { describe, it, expect, mock, beforeEach, afterEach } from "bun:test";
 
 // Mock the upgrade service BEFORE importing the command (dynamic import below).
-let checkResult: { available: boolean; current: string; latest: string | null };
+let checkResult: { available: boolean; current: string; latest: string | null; notOffered?: { version: string; reason: string } };
 let applyResult: { success: boolean; error?: string; newVersion?: string };
 let signalResult: { sent: boolean; error?: string };
 const calls = { check: 0, apply: 0, signal: 0 };
@@ -72,6 +72,18 @@ describe("upgradeCmd", () => {
     const code = await run({});
     expect(code).toBe(0);
     expect(calls.apply).toBe(0);
+  });
+
+  it("(e) a newer version this machine cannot install is explained, not called up to date", async () => {
+    checkResult = { available: false, current: "0.27.4", latest: null, notOffered: { version: "0.28.0", reason: "v0.28.0 has no build for win32-x64 yet" } };
+    const lines: string[] = [];
+    console.log = (...a: unknown[]) => { lines.push(a.join(" ")); };
+    const code = await run({ check: true });
+    expect(code).toBe(0);
+    expect(calls.apply).toBe(0);
+    const text = lines.join("\n");
+    expect(text).toContain("v0.28.0 has no build for win32-x64 yet");
+    expect(text).not.toContain("Already on the newest");
   });
 
   it("(d) apply failure exits 1, does not signal restart", async () => {

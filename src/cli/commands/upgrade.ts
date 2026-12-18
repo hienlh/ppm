@@ -81,7 +81,10 @@ export async function upgradeCmd(options: UpgradeOptions) {
   const update = await checkForUpdate();
   // Older mocks and callers may not carry the channel; stable is the default.
   const channel = update.channel ?? "stable";
-  const upToDate = `  Already on the newest ${channel} version (v${VERSION})`;
+  // A newer version that this machine cannot install is not "up to date": say why it is not offered.
+  const upToDate = update.notOffered
+    ? `  v${update.notOffered.version} is out but not offered: ${update.notOffered.reason}. Staying on v${VERSION}.`
+    : `  Already on the newest ${channel} version (v${VERSION})`;
 
   if (options.check) {
     if (update.available) {
