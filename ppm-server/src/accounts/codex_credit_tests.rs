@@ -88,6 +88,8 @@ async fn healthy_pin_without_allowlist_is_unchanged_but_depleted_pin_never_rotat
     {
         let db=s._db_anchor.lock().unwrap();
         db.execute("INSERT INTO project_settings(name,extra) VALUES('Nxsys','{\"codexFallbackAccounts\":[\"personal\",\"other\"]}')",[]).unwrap();
+        assert!(codex_fallback::allowed(&db,"Nxsys",&store::account(&db,"codex","personal").unwrap().unwrap()),"a project's name alone restricts nothing");
+        db.execute("UPDATE project_settings SET extra='{\"codexFallbackAccounts\":[\"personal\",\"other\"],\"codexBusinessOnly\":true}' WHERE name='Nxsys'",[]).unwrap();
         assert!(!codex_fallback::allowed(&db,"Nxsys",&store::account(&db,"codex","personal").unwrap().unwrap()));
     }
     assert_eq!(crate::accounts::session_login(s.clone(),"fixture-session".into(),"codex").await.unwrap().unwrap().0,"other");
@@ -120,4 +122,44 @@ fn a_cleared_or_expired_incident_is_not_recreated_from_cached_evidence() {
         assert!(!reading_current(&account,&stale,cutoff));
         assert!(reading_current(&account,&fresh,cutoff));
     }
+}
+
+#[tokio::test]
+async fn business_only_is_a_per_project_flag_off_by_default_and_the_assistant_reads_and_sets_it() {
+    let temp=tempfile::tempdir().unwrap(); let s=crate::test_server(temp.path().to_path_buf());
+    {
+        let db=s._db_anchor.lock().unwrap();
+        account(&db,"work","business"); account(&db,"personal","plus");
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('Client Work','/fixture/client',0)",[]).unwrap();
+    }
+    let put=|body:Value| codex_fallback::set_route(axum::extract::State(s.clone()),axum::Json(body));
+    // Off by default: a personal account may be approved and is allowed.
+    let r=put(json!({"project":"Client Work","accountIds":["personal"]})).await.unwrap();
+    assert_eq!(r.0["businessOnly"],json!(false));
+    {
+        let db=s._db_anchor.lock().unwrap();
+        assert!(!codex_fallback::business_only(&db,"Client Work"));
+        assert!(codex_fallback::allowed(&db,"Client Work",&store::account(&db,"codex","personal").unwrap().unwrap()));
+    }
+    // Turning it on alone keeps the approved list, and the personal account no longer qualifies.
+    let r=put(json!({"project":"Client Work","businessOnly":true})).await.unwrap();
+    assert_eq!((r.0["accountIds"].clone(),r.0["businessOnly"].clone()),(json!(["personal"]),json!(true)));
+    {
+        let db=s._db_anchor.lock().unwrap();
+        assert!(codex_fallback::business_only(&db,"Client Work"));
+        assert!(!codex_fallback::allowed(&db,"Client Work",&store::account(&db,"codex","personal").unwrap().unwrap()));
+    }
+    // While it is on, a personal account cannot be approved; a Business one can.
+    assert!(put(json!({"project":"Client Work","accountIds":["personal"]})).await.is_err());
+    put(json!({"project":"Client Work","accountIds":["work"]})).await.unwrap();
+    assert!(put(json!({"project":"Client Work"})).await.is_err(),"nothing to change");
+    assert!(put(json!({"project":"Client Work","businessOnly":"yes"})).await.is_err());
+    // The Assistant sees one card-tier row per project, read from and written to the same flag.
+    let db=s._db_anchor.lock().unwrap();
+    let row=crate::assistant::settings_accounts::account_rows(&db).into_iter().find(|e|e.key=="accounts.codex.business_only.Client Work").unwrap();
+    assert_eq!(row.tier,crate::assistant::settings_catalog::Tier::Card);
+    assert_eq!((row.read)(&db),json!(true));
+    let call=(row.write)(&db,&json!(false));
+    assert_eq!((call.method,call.path.as_str(),call.body),("PUT","/api/codex-fallback",json!({"project":"Client Work","businessOnly":false})));
+    assert!(!row.note.unwrap_or_default().to_ascii_lowercase().contains("nxsys"));
 }

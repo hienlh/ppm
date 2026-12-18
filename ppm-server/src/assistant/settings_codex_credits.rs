@@ -49,7 +49,12 @@ pub(super) fn rows(db: &Connection) -> Vec<Entry> {
         rows.push(Base::card(format!("accounts.codex.fallback.{project}"),"accounts",format!("Accounts → Codex → {project} → Approved fallback accounts"),Spec::IdList{max_items:100})
             .with(move|db|crate::accounts::codex_fallback::list(db,&read),move|_,v|WriteCall{method:"PUT",path:"/api/codex-fallback".into(),body:json!({"project":write,"accountIds":v})})
             .reason("It changes which account receives this project's data and spending")
-            .noted("Empty keeps the normal account but disables fallback. Nxsys requires Business accounts; no ambient fallback."));
+            .noted("Empty keeps the normal account but disables fallback. A project marked Business accounts only accepts Business or Team accounts; no ambient fallback."));
+        let (read,write)=(project.clone(),project.clone());
+        rows.push(Base::card(format!("accounts.codex.business_only.{project}"),"accounts",format!("Accounts → Codex → {project} → Business accounts only"),Spec::Boolean)
+            .with(move|db|json!(crate::accounts::codex_fallback::business_only(db,&read)),move|_,v|WriteCall{method:"PUT",path:"/api/codex-fallback".into(),body:json!({"project":write,"businessOnly":v})})
+            .reason("It decides which kind of account may receive this project's data and spending")
+            .noted("When on, this project falls back only to Business or Team Codex accounts. Off by default."));
     }
     rows
 }
