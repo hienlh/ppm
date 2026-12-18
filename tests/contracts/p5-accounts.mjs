@@ -46,7 +46,9 @@ async function lifecycle(call) {
   const names=new Map();
   function normal(value) {
     if(Array.isArray(value)) return value.map(normal);
-    if(value && typeof value==="object") return Object.fromEntries(Object.entries(value).map(([key,v]) => [key,key==="createdAt" && Number.isInteger(v) ? "timestamp" : normal(v)]));
+    // Fields hienlh's 0.28.0-beta.2 added to an account (usage caps ppm/273, duplicate login + usage cooldown ppm/327): the
+    // TS reference checkout has none of them, and `docs/deviations.md` records each.
+    if(value && typeof value==="object") return Object.fromEntries(Object.entries(value).filter(([key]) => !["capState","sameAccountAs","usageCooldownSeconds"].includes(key)).map(([key,v]) => [key,key==="createdAt" && Number.isInteger(v) ? "timestamp" : normal(v)]));
     return names.get(value) ?? value;
   }
   for(const name of ["alice","bob"]){
