@@ -379,3 +379,26 @@ mod caller_tests {
         assert_eq!(cli.oauth_token().as_deref(), Some("sk-ant-oat-test-token-p26"));
     }
 }
+
+#[cfg(test)]
+mod prompt_language_tests {
+    const PROJECT: &str = include_str!("project-prompt.txt");
+    const ALL: &str = include_str!("all-prompt.txt");
+
+    /// The summary follows the language of the day's records, with English as the fallback: no install is told to
+    /// write in one person's language.
+    #[test]
+    fn the_summary_prompts_follow_the_records_language_and_fall_back_to_english() {
+        for prompt in [PROJECT, ALL] {
+            assert!(!prompt.to_lowercase().contains("vietnamese"), "{prompt}");
+            assert!(prompt.contains("When that is unclear, write in English."), "{prompt}");
+            assert!(prompt.is_ascii() || !prompt.chars().any(|c| ('\u{0100}'..='\u{1EFF}').contains(&c)), "no fixed non-English labels: {prompt}");
+        }
+        for label in ["**Done**", "**Results**", "**Still open**"] {
+            assert!(PROJECT.contains(label), "{label}");
+        }
+        for label in ["**Overview**", "**By project**"] {
+            assert!(ALL.contains(label), "{label}");
+        }
+    }
+}
