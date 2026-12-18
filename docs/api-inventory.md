@@ -1265,6 +1265,7 @@ src/server/ws/remote-desktop.ts + src/services/remote-desktop/remote-desktop-ses
 
 - Browser → server (16): `audio`, `auth`, `clipboard`, `clipboardRead`, `codec`, `cursor`, `key`, `ping`, `pointer`, `privacy`, `quality`, `releaseAll`, `resolution`, `stop`, `text`, `wheel`
 - Server → browser (11): `audio`, `clipboard`, `codec`, `config`, `error`, `inputBlocked`, `privacy`, `quality`, `resolution`, `resolutionError`, `webrtc`
+- Rust adds `showDesktop` both ways (Windows hosts; `/api/remote-desktop/capabilities` carries `showDesktop.available`): the viewer asks, the host minimises every window through the taskbar and answers `{ok}` or `{ok:false, error}`; `inputBlocked` is re-evaluated right after, so the "Windows is ignoring input" banner clears when the elevated window is no longer in front. The PPM Assistant tool `remote_desktop_show_desktop` does the same (a card unless a viewer session is open).
 
 ### `/ws/console-host-relay`
 
