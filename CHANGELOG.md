@@ -12,7 +12,11 @@
 - An AI can make an existing chat an agent; you are told on the team-change note.
 - Telegram: a free message gives the Assistant the cards the bot just sent, so "that card" is understood.
 - Remote Desktop types text on a Linux X11 host, including Return and Tab.
-- Waiting on you opens as its own window: a compact inbox where reports can be answered.
+- Waiting on you is its own window, redesigned as a grouped inbox: a key for every action, Enter to send, replies in a pinned area, and a layout that follows the window's width.
+- A reply answers its card for good, and PPM makes sure the manager's answer comes back as a card; a card shows the earlier card it answers.
+- Cards can ask for several choices at once, on Telegram too; a decision card is withdrawn when its task closes.
+- The Assistant is one status-bar pill with a breakdown popover (a narrow cell on phones), and waiting cards show as compact rows in its stream.
+- Open on a card's file opens PPM's ordinary editor tab; Markdown opens read-only with no raw HTML or outside pictures.
 - Done and failed reports can be dismissed in bulk, and reports left unseen for 3 days (a setting) leave the waiting counts.
 - Cards say what each button does, ask before an irreversible choice, offer Cancel, and update in place; fewer urgent cards.
 - Tasks waiting on you are flagged and their manager is reminded, with a switch for the daily reminder.
@@ -27,6 +31,14 @@
 - Remote Desktop on Windows reaches UAC prompts and the lock screen through Console Host; the Assistant can list and remove its passkeys after a card.
 - The Assistant reads PowerShell commands with PowerShell's own parser before running one unasked.
 - The composer shows when a Claude chat's prompt cache has gone cold; a cold chat may move to another account.
+- Remote Desktop opens on PPM's own viewer at once; admin screens (UAC, lock screen) sit behind an Unlock button, and can open over Tailscale with no passkey where the machine allows it.
+- Remote Desktop's "ignoring input" banner offers Show desktop and Unlock admin screens.
+- Design share links from the CLI (`ppm design share create|list|revoke`) and from chats, which ask on a card first.
+- PPM wakes a chat that stopped while still on duty, and one left waiting on another chat's answer (Settings → AI Provider); the Assistant lists background work and recent wakes.
+- A chat is told which background task ended when PPM closes the CLI that was answering it.
+- Codex accounts can keep a share of each week for work only Codex does (images, video, scripts); off unless an account sets it.
+- A manager card that looks like one already open is filed only once it says how the two relate.
+- The Assistant's own sends to manager chats have an hourly and daily budget (a setting, on by default).
 
 ### Fixed
 - Org chart lists each manager's newest and in-use chats first, and hides "0 agents · 0 chats".
@@ -46,6 +58,16 @@
 - Windows: PPM's Chrome starts, supervisor helpers open no console window, orphaned quick tunnels are cleaned up, and the CLI no longer calls a free port taken.
 - Windows: clearer passkey errors and simpler Console Host enrolment in the Remote Desktop viewer.
 - macOS: PPM's Chrome no longer asks for the keychain and is closed when no longer used.
+- The free-memory warning and hold levels scale to the machine when you have not set them, instead of a fixed 15 and 10 GB.
+- Bypass permission mode and remembered design approvals are honoured, and question cards still show in bypass.
+- A chat created by another chat keeps the model and effort it was given.
+- Usage shows a stale reset as stale and retries once early; two token refreshes no longer collide.
+- The account-switch notice stays until the CLI answers.
+- A refused attempt is replayed only after its CLI has exited, so a retry never runs beside it.
+- The secret guard knows more names for a key, including Vietnamese ones, and refuses only values that look like secrets.
+- A typed reply keeps its result on the card it answered; closed reply cards leave Waiting on you and reminders stop.
+- Every Assistant turn sees the cards you answered.
+- Remote Desktop keeps its checklist when a fix is one tap away.
 
 ## 0.28.0-beta.2
 
