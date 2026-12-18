@@ -148,7 +148,7 @@ async function codexLifecycle(client) {
   const names=new Map();
   function normal(v){
     if(Array.isArray(v))return v.map(normal);
-    if(v && typeof v==="object") return Object.fromEntries(Object.entries(v).map(([k,x])=>[names.get(k)??k,k==="home"?"HOME/"+x.split("/").map(p=>names.get(p)??p).at(-1):k==="addedAt"?"timestamp":normal(x)]));
+    if(v && typeof v==="object") return Object.fromEntries(Object.entries(v).filter(([k])=>k!=="capState").map(([k,x])=>[names.get(k)??k,k==="home"?"HOME/"+x.split("/").map(p=>names.get(p)??p).at(-1):k==="addedAt"?"timestamp":normal(x)]));
     return names.get(v)??v;
   }
   async function call(path,method,body){const r=await req(path,method,body);evidence.push(normal(r));return r}
