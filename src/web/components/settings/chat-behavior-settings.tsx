@@ -3,14 +3,23 @@
  * Device-local, like word wrap: a phone has no Escape key worth trusting.
  */
 import { MessageSquare } from "@/lib/icons";
+import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { useSettingsStore } from "@/stores/settings-store";
+import { cn } from "@/lib/utils";
+import { useSettingsStore, type ShellCommandStyle } from "@/stores/settings-store";
+
+const SHELL_COMMAND_STYLE_OPTIONS: { value: ShellCommandStyle; label: string }[] = [
+  { value: "card", label: "Card" },
+  { value: "terminal", label: "Terminal block" },
+];
 
 export function ChatBehaviorSettings() {
   const escapeStopsTurn = useSettingsStore((s) => s.escapeStopsTurn);
   const setEscapeStopsTurn = useSettingsStore((s) => s.setEscapeStopsTurn);
   const compactToolRows = useSettingsStore((s) => s.compactToolRows);
   const setCompactToolRows = useSettingsStore((s) => s.setCompactToolRows);
+  const shellCommandStyle = useSettingsStore((s) => s.shellCommandStyle);
+  const setShellCommandStyle = useSettingsStore((s) => s.setShellCommandStyle);
   return (
     <section className="space-y-3" aria-label="Chat">
       <div className="flex items-center gap-3">
@@ -35,6 +44,30 @@ export function ChatBehaviorSettings() {
         </span>
         <Switch checked={compactToolRows} onCheckedChange={setCompactToolRows} aria-label="Compact tool rows" />
       </label>
+      <div className="space-y-2">
+        <div>
+          <span className="block text-sm">Shell commands in chat</span>
+          <span className="block text-xs text-muted-foreground">
+            Card keeps Bash and PowerShell collapsed until opened. Terminal block shows the command and output inline.
+          </span>
+        </div>
+        <div className="flex gap-2" role="radiogroup" aria-label="Shell commands in chat">
+          {SHELL_COMMAND_STYLE_OPTIONS.map((opt) => (
+            <Button
+              key={opt.value}
+              type="button"
+              role="radio"
+              aria-checked={shellCommandStyle === opt.value}
+              variant={shellCommandStyle === opt.value ? "default" : "outline"}
+              size="sm"
+              onClick={() => setShellCommandStyle(opt.value)}
+              className={cn("flex-1 cursor-pointer", shellCommandStyle === opt.value && "ring-2 ring-primary")}
+            >
+              {opt.label}
+            </Button>
+          ))}
+        </div>
+      </div>
     </section>
   );
 }

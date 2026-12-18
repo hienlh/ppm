@@ -39,6 +39,8 @@ export type DockPosition = "left" | "bottom" | "right";
 export type ExplorerSkinPref = "auto" | "windows" | "macos";
 /** Speech-to-text for the chat box: the browser's own recogniser, or Whisper on the PPM host. */
 export type VoiceEngine = "browser" | "whisper";
+/** Chat: how Bash and PowerShell calls are drawn — bordered card (default) or terminal block. */
+export type ShellCommandStyle = "card" | "terminal";
 /** Settings is deliberately absent: it opens as its own floating window (or a tab on mobile),
  *  never as a sidebar panel. See `settings/use-open-settings.ts`. */
 export type SidebarActiveTab = "explorer" | "git" | "database" | "search" | "jira" | "ai-resources" | "history" | "tunnels" | "teams" | "designs" | "tasks" | "journal" | "specs" | `ext:${string}`;
@@ -133,6 +135,9 @@ interface SettingsState {
   /** Chat: MCP, web and Grep calls as one row with their output's first lines under it;
    *  off brings back the bordered card. Device-local. */
   compactToolRows: boolean;
+  /** Chat: how Bash and PowerShell calls are drawn — bordered card (default, as before ppm/152)
+   *  or expanded terminal block on a timeline. Device-local. */
+  shellCommandStyle: ShellCommandStyle;
   /** User ticked "don't show again" on the remote-desktop warning that precedes every open
    *  (`remote-desktop-warning-gate.tsx`); once true the viewer connects straight away. */
   remoteDesktopWarningDismissed: boolean;
@@ -264,6 +269,7 @@ interface SettingsState {
   setLogsBadge: (on: boolean) => void;
   setEscapeStopsTurn: (on: boolean) => void;
   setCompactToolRows: (on: boolean) => void;
+  setShellCommandStyle: (style: ShellCommandStyle) => void;
   setRemoteDesktopWarningDismissed: (dismissed: boolean) => void;
   dismissMcpSignIn: (serverNames: string[]) => void;
   undismissMcpSignIn: (serverName: string) => void;
@@ -332,6 +338,7 @@ interface PersistedSettings {
   logsBadge?: boolean;
   escapeStopsTurn?: boolean;
   compactToolRows?: boolean;
+  shellCommandStyle?: ShellCommandStyle;
 }
 
 const VALID_STYLES: PpmThemeStyle[] = ["aurora", "slate", "precision", "custom"];
@@ -581,6 +588,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   logsBadge: _initial.logsBadge !== false,
   escapeStopsTurn: _initial.escapeStopsTurn !== false,
   compactToolRows: _initial.compactToolRows !== false,
+  shellCommandStyle: _initial.shellCommandStyle === "terminal" ? "terminal" : "card",
   remoteDesktopWarningDismissed: _initial.remoteDesktopWarningDismissed ?? false,
   mcpSignInDismissed: sanitizeNameList(_initial.mcpSignInDismissed) ?? [],
   unlinkedSessions: isUnlinkMap(_initial.unlinkedSessions) ? _initial.unlinkedSessions : {},
@@ -851,6 +859,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   setCompactToolRows: (on) => {
     persistDevicePref({ compactToolRows: on });
     set({ compactToolRows: on });
+  },
+
+  setShellCommandStyle: (style) => {
+    persistDevicePref({ shellCommandStyle: style });
+    set({ shellCommandStyle: style });
   },
 
   setLogsBadge: (on) => {

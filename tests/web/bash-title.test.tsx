@@ -12,6 +12,7 @@ const { commandTitle } = await import("../../src/web/lib/command-title");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
 const { useSettingsStore } = await import("../../src/web/stores/settings-store");
 const realCompactRows = useSettingsStore.getState().compactToolRows;
+const realShellStyle = useSettingsStore.getState().shellCommandStyle;
 
 describe("commandTitle", () => {
   const cases: [string, string | undefined][] = [
@@ -169,8 +170,8 @@ describe("commandTitle", () => {
 
 describe("the title on the card", () => {
   let view: Mounted | null = null;
-  beforeEach(() => useSettingsStore.setState({ compactToolRows: true }));
-  afterEach(async () => { await view?.unmount(); view = null; useSettingsStore.setState({ compactToolRows: realCompactRows }); });
+  beforeEach(() => useSettingsStore.setState({ compactToolRows: true, shellCommandStyle: "terminal" }));
+  afterEach(async () => { await view?.unmount(); view = null; useSettingsStore.setState({ compactToolRows: realCompactRows, shellCommandStyle: realShellStyle }); });
   const call = (tool: string, input: Record<string, unknown>) => <ToolCard tool={{ type: "tool_use", tool, toolUseId: "t1", input } as never} completed />;
   const title = () => document.querySelector("[data-bash-title]");
 

@@ -26,6 +26,7 @@ const answer = (id: string, output: string) => ({ type: "tool_result", toolUseId
 // it found, or the files that run after it (verbose mode opens every block) fail with nothing pointing here.
 const realWidth = window.innerWidth;
 const realCompactRows = useSettingsStore.getState().compactToolRows;
+const realShellStyle = useSettingsStore.getState().shellCommandStyle;
 const realViewMode = useChatViewMode.getState().mode;
 const setWidth = async (w: number) => {
   Object.defineProperty(window, "innerWidth", { value: w, configurable: true });
@@ -34,7 +35,7 @@ const setWidth = async (w: number) => {
 
 let view: Mounted | null = null;
 beforeEach(() => {
-  useSettingsStore.setState({ compactToolRows: true });
+  useSettingsStore.setState({ compactToolRows: true, shellCommandStyle: "terminal" });
   useChatViewMode.setState({ mode: "normal" });
   Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
 });
@@ -42,7 +43,7 @@ afterEach(async () => {
   await view?.unmount();
   view = null;
   Object.defineProperty(window, "innerWidth", { value: realWidth, configurable: true });
-  useSettingsStore.setState({ compactToolRows: realCompactRows });
+  useSettingsStore.setState({ compactToolRows: realCompactRows, shellCommandStyle: realShellStyle });
   useChatViewMode.setState({ mode: realViewMode });
 });
 
