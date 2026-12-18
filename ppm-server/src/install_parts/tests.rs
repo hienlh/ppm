@@ -6,6 +6,11 @@ fn put(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
 }
 
+/// Marks `dir` as owned by `home`, as `claim` does for the account's own data folder.
+fn own(dir: &Path, home: &Path) {
+    put(&dir.join(MARKER), &serde_json::json!({ "home": home }).to_string());
+}
+
 fn walk_name() -> &'static str {
     if cfg!(windows) { "ppm-walk.exe" } else { "ppm-walk" }
 }
@@ -26,22 +31,32 @@ fn full_folder(dir: &Path, platform: &str) {
 fn only_a_folder_shown_to_be_ppms_from_a_release_build_is_completed() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join(".ppm");
-    let own = home.join("bin");
-    fs::create_dir_all(&own).unwrap();
-    assert!(completable(&own, &home, true), "<home>/bin, where install.sh and install.ps1 put 0.27");
-    assert!(!completable(&own, &home, false), "a debug build");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    own(&bin, &home);
+    assert!(completable(&bin, &home, true), "<home>/bin, where install.sh and install.ps1 put 0.27");
+    assert!(!completable(&bin, &home, false), "a debug build");
+    // Another data home (a scratch run from the same binary) never completes it.
+    assert!(!completable(&bin, &dir.path().join("scratch/.ppm"), true));
 
     // A ppm.exe dropped into a project folder beside an app/ of its own: never PPM's to complete.
     let project = dir.path().join("project");
     put(&project.join("app/index.js"), "theirs");
     assert!(!completable(&project, &home, true));
-    // Marked by PPM, or holding PPM's own app/: PPM's.
-    put(&project.join(MARKER), "{}");
+    // Marked by PPM for this home, or holding PPM's own app/: PPM's.
+    own(&project, &home);
     assert!(completable(&project, &home, true));
     let folder = dir.path().join("ppm-rs");
     put(&folder.join("app/scripts/sdk-host/main.js"), "");
     put(&folder.join("app/scripts/extension-host/main.js"), "");
+    own(&folder, &home);
     assert!(completable(&folder, &home, true));
+    // An unclaimed folder is claimed only by the account's default data folder, which a test's scratch home is not.
+    let unclaimed = dir.path().join("unclaimed");
+    put(&unclaimed.join("app/scripts/sdk-host/main.js"), "");
+    put(&unclaimed.join("app/scripts/extension-host/main.js"), "");
+    assert!(!may_act(&unclaimed, &home));
+    assert_eq!(owner(&folder), Some(home.clone()));
 
     let npm = dir.path().join("node_modules/@hienlh/ppm-win32-x64");
     put(&npm.join(MARKER), "{}");
@@ -63,6 +78,32 @@ fn an_app_folder_that_is_not_ppms_is_never_replaced() {
     put(&bin.join("app/index.js"), "theirs");
     assert!(take(&root, &bin, "app").unwrap_err().contains("not PPM's"));
     assert_eq!(fs::read_to_string(bin.join("app/index.js")).unwrap(), "theirs");
+}
+
+#[test]
+fn a_folder_is_replaced_whole_through_a_move_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let (new, live) = (dir.path().join("new"), dir.path().join("live"));
+    put(&new.join("a.js"), "new");
+    put(&live.join("a.js"), "old");
+    put(&live.join("b.js"), "old");
+    replace(&new, &live).unwrap();
+    assert_eq!(fs::read_to_string(live.join("a.js")).unwrap(), "new");
+    assert!(!live.join("b.js").exists());
+    assert!(fs::read_dir(dir.path()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".parts-old-")));
+}
+
+#[test]
+fn only_a_part_that_was_absent_restarts_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    full_folder(&bin, "linux-x64");
+    // Out of date: there, so chats may be running on it.
+    assert!(!needs_restart(&absent_parts(&[Part::App, Part::Sdk, Part::ClaudeCli], &bin)));
+    // Bun the SDK host refuses counts as absent: no chat ran on it.
+    assert!(needs_restart(&absent_parts(&[Part::Bun], &bin)));
+    fs::remove_dir_all(bin.join("app")).unwrap();
+    assert!(needs_restart(&absent_parts(&[Part::App], &bin)));
 }
 
 #[test]

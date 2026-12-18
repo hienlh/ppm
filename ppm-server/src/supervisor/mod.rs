@@ -1228,6 +1228,17 @@ impl Supervisor {
     }
 
     async fn spawn_server_child(&self, start: &StartReason) -> std::io::Result<Child> {
+        // A release folder left holding parts of two builds by a failed swap (`release_upgrade::BROKEN_FILE`) is put
+        // back first; while it cannot be, no server starts from it.
+        if let Some(dir) = crate::ops::release_upgrade::release_folder(&self.exe_path) {
+            let repaired = tokio::task::spawn_blocking(move || crate::ops::release_upgrade::repair(&dir))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(e) = repaired {
+                self.log("ERROR", &e);
+                return Err(std::io::Error::other(e));
+            }
+        }
         let log_out = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1406,11 +1417,14 @@ impl Supervisor {
             let edge = cur_edge;
             // The npm package's launcher, when it started this supervisor, and the share host run from the folder
             // being replaced too.
-            let share_host = read_status(&self.home)
-                .get("shareHostPid")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&p| p > 1);
+            // The share host this supervisor runs (in memory, not a status field that can be stale), and only while
+            // that PID is still a `__share_host__` process.
+            let share_host = self.share_host.protected_pids().into_iter().find(|&pid| {
+                crate::platform::ProcessId::from_raw(pid as i32)
+                    .and_then(crate::platform::PinnedProcess::open)
+                    .and_then(|p| p.cmdline_args())
+                    .is_some_and(|a| a.iter().any(|t| t == "__share_host__"))
+            });
             let wait_for: Vec<u32> = std::iter::once(std::process::id())
                 .chain(edge)
                 .chain(share_host)
@@ -1512,6 +1526,8 @@ impl Supervisor {
                 return;
             }
         };
+        // Read now: once `try_wait` has reaped the child, tokio no longer reports its PID.
+        let new_pid = new_child.id();
 
         let old_pid = std::process::id();
         let home_clone = self.home.clone();
@@ -1548,7 +1564,6 @@ impl Supervisor {
                 std::process::exit(0);
             }
             ReplacementOutcome::Exited(code) => {
-                let new_pid = new_child.id();
                 let _ = new_child.start_kill();
                 self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped), new_pid, cur_edge);
                 self.recover_failed_self_replace(&format!(
@@ -1557,7 +1572,6 @@ impl Supervisor {
                 ));
             }
             ReplacementOutcome::Timeout => {
-                let new_pid = new_child.id();
                 let _ = new_child.start_kill();
                 self.swap_back_failed_release(release_dir.as_deref().filter(|_| swapped), new_pid, cur_edge);
                 self.recover_failed_self_replace("New supervisor failed to start within 30s");
@@ -1585,8 +1599,10 @@ impl Supervisor {
     /// hands over to it, as an upgrade does.
     fn start_upgrade_probation(self: &Arc<Self>) {
         let Some(dir) = crate::ops::release_upgrade::release_folder(&self.exe_path) else { return };
-        let Some((from, to, starts)) = crate::ops::release_upgrade::on_probation(&dir) else {
-            crate::ops::release_upgrade::sweep(&dir);
+        let Some((from, to, starts)) = crate::ops::release_upgrade::on_probation(&dir, &self.home) else {
+            if crate::install_parts::may_act(&dir, &self.home) {
+                crate::ops::release_upgrade::sweep(&dir);
+            }
             return;
         };
         self.log("INFO", &format!("v{to} replaced v{from}: on probation until its server answers (start {starts})"));
@@ -1611,8 +1627,14 @@ impl Supervisor {
                 return;
             }
             // Back through the same path as an upgrade: the previous parts are staged, and the self-replace stops this
-            // build's server and everything under it before it swaps them in (Windows will not move open files).
-            match crate::ops::release_upgrade::stage_previous(&dir, &sup.home) {
+            // build's server and everything under it before it swaps them in (Windows will not move open files). Staged
+            // as a failed build's way back: no probation for the build gone back to, and the failed one is never offered
+            // as the one to go back to, so two builds never take turns failing.
+            let (d, h) = (dir.clone(), sup.home.clone());
+            let staged = tokio::task::spawn_blocking(move || crate::ops::release_upgrade::stage_after_failed_probation(&d, &h))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            match staged {
                 Ok(v) => {
                     sup.log("ERROR", &format!("v{to} never answered a health check: going back to v{v}"));
                     sup.self_replace().await;
@@ -2951,6 +2973,9 @@ pub async fn run_supervisor(
     }
     let _ = fs::remove_file(restarting_flag(&home));
     let _ = fs::remove_file(server_shutdown_file(&home));
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| crate::ops::release_upgrade::release_folder(&exe)) {
+        crate::ops::release_upgrade::count_probation_start(&dir, &home);
+    }
 
     // The first start after PPM 0.27 (ppm/95 T4): hand over from its supervisor and stop the edge, share host and
     // tunnels it left running, before anything here binds the port. Once per data home.

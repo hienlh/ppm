@@ -91,6 +91,45 @@ fn app_is_stale(exe_dir: &Path) -> bool {
         .is_ok_and(|v| v.trim() != crate::ops::upgrade::VERSION)
 }
 
+fn canonical(p: &Path) -> PathBuf {
+    let real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(windows)]
+    let real = crate::storage::without_verbatim_prefix(real);
+    real
+}
+
+/// The data home that owns the folder, from its [`MARKER`].
+pub(crate) fn owner(dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read(dir.join(MARKER)).ok()?;
+    serde_json::from_slice::<Value>(&raw).ok()?["home"].as_str().map(PathBuf::from)
+}
+
+/// True when `home` is the account's own default data folder, the only one that may claim an unowned folder: a scratch
+/// run (`PPM_HOME`/`PPM_RS_HOME` elsewhere, or on Windows a data folder outside the account's profile) never can.
+fn home_is_default(home: &Path) -> bool {
+    let Ok(user) = crate::supervisor::autostart::user_home_dir() else { return false };
+    !crate::supervisor::autostart::is_isolated_home(&user)
+        && canonical(home) == canonical(&crate::supervisor::autostart::default_data_dir(&user))
+}
+
+/// Whether `home`'s PPM may change the folder its binary runs from (complete it, stage, swap, count probation, sweep):
+/// the home its marker names, or, for a folder no home has claimed yet, the account's default data folder. A scratch
+/// run from the same binary (on HIEN-PC, from the live install) changes nothing in the folder.
+pub(crate) fn may_act(dir: &Path, home: &Path) -> bool {
+    match owner(dir) {
+        Some(o) => canonical(&o) == canonical(home),
+        None => home_is_default(home),
+    }
+}
+
+/// Records `home` as the folder's owner, with the version that wrote it, when it may act there.
+pub(crate) fn claim(dir: &Path, home: &Path) {
+    if may_act(dir, home) {
+        let rec = serde_json::json!({ "home": canonical(home), "version": crate::ops::upgrade::VERSION });
+        let _ = std::fs::write(dir.join(MARKER), format!("{rec:#}\n"));
+    }
+}
+
 /// True when `dir` holds PPM's own `app/` (its SDK host and extension host), which nothing else ships.
 pub(crate) fn has_ppm_app(dir: &Path) -> bool {
     let app = dir.join("app/scripts");
@@ -116,6 +155,7 @@ pub(crate) fn completable(exe_dir: &Path, home: &Path, release_build: bool) -> b
     release_build
         && !excluded_folder(exe_dir)
         && (same(exe_dir, &home.join("bin")) || exe_dir.join(MARKER).is_file() || has_ppm_app(exe_dir))
+        && may_act(exe_dir, home)
 }
 
 fn sdk_dir(exe_dir: &Path) -> PathBuf {
@@ -205,10 +245,27 @@ fn take(root: &Path, exe_dir: &Path, name: &str) -> Result<(), String> {
         return Ok(());
     }
     let to = exe_dir.join(name);
-    if name == "app" && to.exists() && !has_ppm_app(exe_dir) {
+    if name == "app" && to.exists() && !has_ppm_app(exe_dir) && !exe_dir.join(MARKER).is_file() {
         return Err(format!("{} is not PPM's; it is left alone", to.display()));
     }
-    rename_with_retry(&from, &to)
+    replace(&from, &to)
+}
+
+/// Puts `from` at `to`, moving what is there aside first and back again if the move fails: a folder in use (a file held
+/// open on Windows) is never half deleted, it either stays whole or is replaced whole.
+fn replace(from: &Path, to: &Path) -> Result<(), String> {
+    if !to.exists() {
+        return rename_with_retry(from, to);
+    }
+    let parent = to.parent().ok_or("no folder")?;
+    let aside = parent.join(format!(".parts-old-{}", uuid::Uuid::new_v4().simple()));
+    rename_with_retry(to, &aside)?;
+    if let Err(e) = rename_with_retry(from, to) {
+        let _ = rename_with_retry(&aside, to);
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&aside).or_else(|_| std::fs::remove_file(&aside));
+    Ok(())
 }
 
 const REGISTRY: &str = crate::ops::upgrade::NPM_REGISTRY;
@@ -240,7 +297,7 @@ async fn fetch_part(part: Part, exe_dir: &Path, home: &Path, platform: &str, sta
             let to = sdk_dir(exe_dir);
             blocking(move || {
                 std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
-                rename_with_retry(&root, &to)
+                replace(&root, &to)
             })
             .await
         }
@@ -256,7 +313,7 @@ async fn fetch_part(part: Part, exe_dir: &Path, home: &Path, platform: &str, sta
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(root.join("claude"), std::fs::Permissions::from_mode(0o755));
                 }
-                rename_with_retry(&root, &to)
+                replace(&root, &to)
             })
             .await
         }
@@ -308,11 +365,27 @@ fn failed_recently(home: &Path) -> Option<String> {
         .then(|| rec["error"].as_str().unwrap_or("an earlier fetch failed").to_owned())
 }
 
-/// Whether the server must restart once `missing` is in place: only when a part the hosts start from was missing
-/// (`app/`, the SDK, Bun). Without them no chat could have run, so the restart cuts none; a missing Claude CLI alone
-/// is found by the next chat without one.
-fn needs_restart(missing: &[Part]) -> bool {
-    missing.iter().any(|p| *p != Part::ClaudeCli)
+/// Whether the server must restart once the parts are in place: only when one the hosts start from was absent, not
+/// merely out of date: without `app/`, the SDK or a Bun the SDK host accepts, no chat could have run, so the restart
+/// cuts none. A part that was only out of date (chats may be running on it) takes effect at the next restart, and a
+/// missing Claude CLI alone is found by the next chat.
+fn needs_restart(absent: &[Part]) -> bool {
+    absent.iter().any(|p| *p != Part::ClaudeCli)
+}
+
+/// The parts of `missing` that were not there at all (as opposed to there at another version).
+fn absent_parts(missing: &[Part], exe_dir: &Path) -> Vec<Part> {
+    missing
+        .iter()
+        .copied()
+        .filter(|p| match p {
+            Part::App => !exe_dir.join("app/scripts/extension-host/main.js").is_file(),
+            Part::Sdk => !sdk_dir(exe_dir).join("package.json").is_file(),
+            Part::ClaudeCli => true,
+            // A Bun older than the SDK host accepts is as good as none: no chat ran on it.
+            Part::Bun => true,
+        })
+        .collect()
 }
 
 /// Asks the supervisor for the restart, again while another command holds it ("busy"), for up to ten minutes.
@@ -345,11 +418,15 @@ fn start(home: PathBuf, retried: bool) {
             let cli_overridden = std::env::var_os("PPM_RS_CLAUDE_CLI").is_some_and(|v| !v.is_empty());
             let path_bun_ok = cfg!(debug_assertions) || bun::path_bun_ok();
             sweep_stale_stages(&[dir.clone(), h.join("runtime")]);
+            if completable {
+                claim(&dir, &h);
+            }
             let missing = missing_parts(&dir, &h, platform, completable, path_bun_ok, cli_overridden);
-            (completable, cli_overridden, path_bun_ok, missing)
+            let absent = absent_parts(&missing, &dir);
+            (completable, cli_overridden, path_bun_ok, missing, absent)
         })
         .await;
-        let Ok((completable, cli_overridden, path_bun_ok, missing)) = detected else { return };
+        let Ok((completable, cli_overridden, path_bun_ok, missing, absent)) = detected else { return };
         if missing.is_empty() {
             let _ = std::fs::remove_file(failure_record(&home));
             update(|s| *s = Status { done: true, ..Status::default() });
@@ -388,9 +465,9 @@ fn start(home: PathBuf, retried: bool) {
             Ok(()) => {
                 let _ = std::fs::remove_file(failure_record(&home));
                 if completable {
-                    let _ = std::fs::write(exe_dir.join(MARKER), format!("{{\"version\":\"{}\"}}\n", crate::ops::upgrade::VERSION));
+                    claim(&exe_dir, &home);
                 }
-                if needs_restart(&missing) {
+                if needs_restart(&absent) {
                     let asked = ask_restart(&home).await;
                     log_info!("install-parts", "every part is in place; server restart: {asked}");
                 } else {
