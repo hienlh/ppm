@@ -2301,7 +2301,8 @@ fn spawn_open_url(url: &str, wait_status: bool) -> bool {
 }
 
 pub(crate) fn cmd_open(ctx: &CliContext, args: &[String]) {
-    for a in args {
+    // Only the first argument is read: help leaves, anything else is refused.
+    if let Some(a) = args.first() {
         match a.as_str() {
             "-h" | "--help" => {
                 println!("Usage: ppm open [options]\n\nOpen PPM in browser\n\nOptions:\n  -h, --help  display help for command");
@@ -2483,7 +2484,8 @@ pub(crate) fn build_report_url(home: &Path) -> String {
 }
 
 pub(crate) fn cmd_report(ctx: &CliContext, args: &[String]) {
-    for a in args {
+    // Only the first argument is read: help leaves, anything else is refused.
+    if let Some(a) = args.first() {
         match a.as_str() {
             "-h" | "--help" => {
                 print!("{}", super::family_help::report());

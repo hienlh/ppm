@@ -3286,7 +3286,7 @@ fn neutralize_fences(text: &str) -> String {
             }
             for _ in 1..run {
                 if run >= 3 {
-                    quoted.push('​')
+                    quoted.push('\u{200B}')
                 }
                 quoted.push(c)
             }
