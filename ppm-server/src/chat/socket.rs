@@ -469,6 +469,20 @@ impl Chats {
         }
         id.to_owned()
     }
+    /// A chat renamed: the live chat named `id` (by the id it is open under or its canonical one) greets every later socket
+    /// with the new title. Its state is built once, when the chat is first opened, so without this a tab that reconnects or is
+    /// reloaded is told the title the chat had then, and puts it back over the rename (tab bar and chat list alike).
+    pub(crate) fn retitle(&self, project: &str, id: &str, title: &str) {
+        let prefix = format!("{project}/");
+        for (_, handle) in self.entries().into_iter().filter(|(k, _)| k.starts_with(&prefix)) {
+            // The two locks are taken one after the other, never nested (see `canonical_of`).
+            let canonical = handle.preview.lock().unwrap().canonical.clone();
+            let mut state = handle.state.lock().unwrap();
+            if state["sessionId"] == id || canonical.as_deref() == Some(id) {
+                state["sessionTitle"] = json!(title);
+            }
+        }
+    }
     /// What `chatTargetMode` reads of each live chat: its provider, whether its provider session is alive, the mode that
     /// session started in and the mode the latest message asked for. Keyed by the id the chat is open under and by its canonical id.
     pub(crate) fn chat_target_states(&self) -> HashMap<String, crate::schedules::scheduler::ChatTargetState> {
@@ -10794,6 +10808,39 @@ fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status(
     for _ in 0..4{finished.recv_timeout(std::time::Duration::from_secs(20)).expect("a status read and canonical_of deadlocked");}
     for t in threads{t.join().unwrap();}
     assert_eq!(chats.canonical_of("nobody"),"nobody");
+}
+
+#[cfg(test)]
+fn live_chat_for_title_test(chats: &Chats, project: &str, id: &str, canonical: Option<&str>, title: Option<&str>) {
+    let (commands, _commands_rx) = mpsc::channel(1);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    let preview: Arc<Mutex<Preview>> = Default::default();
+    preview.lock().unwrap().canonical = canonical.map(str::to_owned);
+    let delete_scope = chats.begin_scope();
+    let handle = Handle{server:std::sync::Weak::new(),project:project.into(),project_path:PathBuf::from("/tmp/app"),provider:Provider::Claude,wakes,deleted_signal:tokio::sync::watch::channel(false).0,acks:Default::default(),ack_timeout:std::time::Duration::from_secs(10),cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+        state:Arc::new(Mutex::new(idle_session_state(id, title, None, None))),
+        deleted:Arc::new(std::sync::atomic::AtomicBool::new(false)),delete_scope};
+    chats.0.lock().unwrap().insert(format!("{project}/{id}"), handle);
+}
+
+/// A tab that reconnects or reloads is greeted with the live chat's `sessionTitle`; that state is built when the chat is first
+/// opened, so a rename must reach it or the tab shows the title the chat had then (here: its first message, a link).
+#[test]
+fn a_rename_reaches_the_title_a_live_chat_greets_with() {
+    let chats = Chats::default();
+    live_chat_for_title_test(&chats, "app", "c1", None, Some("https://nxsys-tech.slack.com/archives/x"));
+    live_chat_for_title_test(&chats, "app", "c2", None, Some("Other chat"));
+    live_chat_for_title_test(&chats, "other", "c1", None, Some("Same id, other project"));
+    live_chat_for_title_test(&chats, "app", "thread-1", Some("c3"), Some("Codex first prompt"));
+
+    chats.retitle("app", "c1", "Slack triage");
+    chats.retitle("app", "c3", "Renamed by canonical id");
+
+    let title = |key: &str| chats.handle(key).unwrap().state.lock().unwrap()["sessionTitle"].clone();
+    assert_eq!(title("app/c1"), "Slack triage");
+    assert_eq!(title("app/thread-1"), "Renamed by canonical id");
+    assert_eq!(title("app/c2"), "Other chat", "another chat is left alone");
+    assert_eq!(title("other/c1"), "Same id, other project", "another project's chat of the same id is left alone");
 }
 
 /// The lookups that hold a chat's `state` while they take its `preview` let go of the chats map first (lock order at the top of
