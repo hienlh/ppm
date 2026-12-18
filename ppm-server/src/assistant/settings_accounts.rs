@@ -7,8 +7,9 @@
 //! direction asks too. A name, the retry count and cooldown parking are direct. Signing in, adding, removing,
 //! exporting and importing accounts stay refused (`accounts.sign_in`).
 //!
-//! Usage caps (5-hour, weekly, and Claude's Fable weekly) protect an account someone lent: lowering one is direct,
-//! raising one asks, since it lets PPM spend more of that account.
+//! Usage caps (5-hour, weekly, Claude's Fable weekly, and the two per-day caps) protect an account someone lent:
+//! lowering one is direct, raising one asks, since it lets PPM spend more of that account. Antigravity's caps are
+//! per model group (Gemini, Claude & GPT). Taking the per-day 5-hour cap off (null) is the highest raise there is.
 use super::settings_catalog::{Entry, Spec, WriteCall};
 use super::settings_entries::{put, Base};
 use rusqlite::Connection;
@@ -26,18 +27,40 @@ fn patch(path: String, body: Value) -> WriteCall {
 fn raised(before: &Value, after: &Value) -> bool {
     after.as_i64().unwrap_or(100) > before.as_i64().unwrap_or(100)
 }
-fn cap_spec() -> Spec {
-    Spec::Int { min: 1, max: 100, unit: Some("%") }
+/// The per-day 5-hour cap: null is off, and off lets the most be spent.
+fn raised_daily_5h(before: &Value, after: &Value) -> bool {
+    let eff = |v: &Value| v.as_i64().unwrap_or(i64::MAX);
+    eff(after) > eff(before)
 }
-/// One cap entry: `window` is `session`, `weekly` or `fable`; `route` the account's PATCH path.
+fn cap_spec(window: &str) -> Spec {
+    if window == "daily5h" {
+        Spec::OptionalInt { min: 1, max: 1000, unit: Some("% of a 5-hour window, added up since midnight"), unset: "No cap" }
+    } else {
+        Spec::Int { min: 1, max: 100, unit: Some("%") }
+    }
+}
+/// A window's cap as the entry reads it.
+fn cap_value(caps: &crate::accounts::usage_caps::Caps, window: &str) -> Value {
+    match window {
+        "session" => json!(caps.session),
+        "weekly" => json!(caps.weekly),
+        "dailyWeek" => json!(caps.daily_week),
+        "daily5h" => json!(caps.daily_5h),
+        _ => json!(caps.fable),
+    }
+}
+/// The entry's `when` for a window: raising a cap asks.
+fn raised_for(window: &'static str) -> impl Fn(&Value, &Value) -> bool + Send + Sync + 'static {
+    move |before, after| if window == "daily5h" { raised_daily_5h(before, after) } else { raised(before, after) }
+}
+/// One cap entry: `window` is `session`, `weekly`, `fable`, `dailyWeek` or `daily5h`; `route` the account's PATCH path.
 fn cap_entry(provider: &'static str, id: &str, name: &str, window: &'static str, title: &str, route: String) -> Entry {
     let (read_id, record_provider) = (id.to_owned(), provider);
-    Base::direct(format!("accounts.{provider}.{id}.cap_{window}"), CATEGORY, format!("Accounts → {} → {name} → {title} cap", if provider == "codex" { "Codex" } else { "Claude" }), cap_spec()) // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
+    Base::direct(format!("accounts.{provider}.{id}.cap_{window}"), CATEGORY, format!("Accounts → {} → {name} → {title} cap", if provider == "codex" { "Codex" } else { "Claude" }), cap_spec(window)) // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
         .with(
             move |db| {
                 let record = crate::accounts::store::account(db, record_provider, &read_id).ok().flatten().unwrap_or(Value::Null);
-                let caps = crate::accounts::usage_caps::Caps::of(&record);
-                json!(match window { "session" => caps.session, "weekly" => caps.weekly, _ => caps.fable })
+                cap_value(&crate::accounts::usage_caps::Caps::of(&record), window)
             },
             move |_, v| {
                 let mut caps = serde_json::Map::new();
@@ -45,9 +68,30 @@ fn cap_entry(provider: &'static str, id: &str, name: &str, window: &'static str,
                 patch(route.clone(), json!({"usageCaps": Value::Object(caps)}))
             },
         )
-        .when(raised, "when it raises the cap")
+        .when(raised_for(window), "when it raises the cap")
         .reason("It lets PPM spend more of this account")
         .noted("A cap the account's last usage reading has no figure for is not checked; the account's Usage reading says so.")
+}
+/// One Antigravity cap: a model group's window on a signed-in account (the ambient `default` account takes none).
+fn agy_cap_entry(id: &str, name: &str, group: &'static str, window: &'static str, title: &str) -> Entry {
+    let (read_id, route) = (id.to_owned(), format!("/api/antigravity-accounts/{id}"));
+    let label = format!("Accounts → Antigravity → {name} → {} → {title} cap", crate::accounts::usage_caps::agy_group_label(group));
+    Base::direct(format!("accounts.antigravity.{id}.{group}.cap_{window}"), CATEGORY, label, cap_spec(window))
+        .with(
+            move |db| {
+                let record = crate::antigravity::get_account(db, &read_id).ok().flatten().unwrap_or(Value::Null);
+                cap_value(&crate::accounts::usage_caps::agy_caps(&record, group), window)
+            },
+            move |_, v| {
+                let (mut caps, mut groups) = (serde_json::Map::new(), serde_json::Map::new());
+                caps.insert(window.to_owned(), v.clone());
+                groups.insert(group.to_owned(), Value::Object(caps));
+                patch(route.clone(), json!({"usageCaps": {"groups": Value::Object(groups)}}))
+            },
+        )
+        .when(raised_for(window), "when it raises the cap")
+        .reason("It lets PPM spend more of this account")
+        .noted("A cap with no usage figure for that model group to check it against is not checked; the account card says so.")
 }
 /// Whether the account's last reading names this window: a Fable cap only for an account that reports Fable, a Codex
 /// 5-hour cap unless the account is known to have only a weekly window.
@@ -160,6 +204,8 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
         );
         out.push(cap_entry("claude", &id, &name, "session", "5-hour", format!("/api/accounts/{id}")));
         out.push(cap_entry("claude", &id, &name, "weekly", "Weekly", format!("/api/accounts/{id}")));
+        out.push(cap_entry("claude", &id, &name, "dailyWeek", "Weekly per day", format!("/api/accounts/{id}")));
+        out.push(cap_entry("claude", &id, &name, "daily5h", "5-hour per day", format!("/api/accounts/{id}")));
         // A Fable cap set before the account's reading lost its Fable figure (a 1-year token's has none) stays
         // readable and removable, as on the card.
         if claude_has_fable(db, &id) || crate::accounts::usage_caps::Caps::of(&a).fable < 100 {
@@ -186,6 +232,8 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
             out.push(cap_entry("codex", &id, &name, "session", "5-hour", format!("/api/codex-accounts/{id}")));
         }
         out.push(cap_entry("codex", &id, &name, "weekly", "Weekly", format!("/api/codex-accounts/{id}")));
+        out.push(cap_entry("codex", &id, &name, "dailyWeek", "Weekly per day", format!("/api/codex-accounts/{id}")));
+        out.push(cap_entry("codex", &id, &name, "daily5h", "5-hour per day", format!("/api/codex-accounts/{id}")));
         out.push(usage_status_entry("codex", &id, &name, codex_usage_status));
     }
     for (id, name) in antigravity_accounts(db) {
@@ -198,6 +246,13 @@ pub(super) fn account_rows(db: &Connection) -> Vec<Entry> {
                 )
                 .reason(CHARGED),
         );
+        if id != crate::antigravity::DEFAULT_ACCOUNT_ID {
+            for group in [crate::accounts::usage_caps::AGY_GEMINI, crate::accounts::usage_caps::AGY_CLAUDE_GPT] {
+                for (window, title) in [("session", "5-hour"), ("weekly", "Weekly"), ("dailyWeek", "Weekly per day"), ("daily5h", "5-hour per day")] {
+                    out.push(agy_cap_entry(&id, &name, group, window, title));
+                }
+            }
+        }
     }
     out
 }
@@ -241,10 +296,11 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE managed_accounts(provider TEXT NOT NULL, id TEXT NOT NULL, metadata TEXT NOT NULL, credentials TEXT NOT NULL, PRIMARY KEY(provider,id));
-             CREATE TABLE antigravity_accounts(id TEXT PRIMARY KEY, label TEXT, email TEXT, plan_type TEXT, home TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', added_at TEXT NOT NULL DEFAULT (datetime('now')));
+             CREATE TABLE antigravity_accounts(id TEXT PRIMARY KEY, label TEXT, email TEXT, plan_type TEXT, home TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', added_at TEXT NOT NULL DEFAULT (datetime('now')), usage_caps TEXT);
              INSERT INTO managed_accounts VALUES('claude','c-1','{\"id\":\"c-1\",\"label\":\"Work\",\"status\":\"disabled\"}','x');
              INSERT INTO managed_accounts VALUES('codex','x-1','{\"id\":\"x-1\",\"label\":\"Plus\",\"status\":\"active\",\"dailyGuardEnabled\":true}','x');
-             INSERT INTO antigravity_accounts(id,label,home) VALUES('default','Google','/h');",
+             INSERT INTO antigravity_accounts(id,label,home) VALUES('default','Google','/h');
+             INSERT INTO antigravity_accounts(id,label,home,usage_caps) VALUES('g-1','Lan','/h1','{\"groups\":{\"claudeGpt\":{\"weekly\":70,\"daily5h\":150}}}');",
         )
         .unwrap();
         db
@@ -293,6 +349,37 @@ mod tests {
         assert_eq!((codex.write)(&db, &json!(80)).path, "/api/codex-accounts/x-1");
         assert_eq!(change_tier(&codex, &json!(80), &json!(85)), Tier::Card);
         assert!(matches!(lookup(&db, "accounts.codex.x-1.cap_fable"), Lookup::Unknown));
+    }
+
+    #[test]
+    fn the_daily_caps_and_an_antigravity_account_s_group_caps_are_settings_too() {
+        let db = scratch();
+        db.execute("UPDATE managed_accounts SET metadata='{\"id\":\"c-1\",\"label\":\"Work\",\"status\":\"active\",\"usageCaps\":{\"dailyWeek\":20,\"daily5h\":150}}' WHERE id='c-1'", []).unwrap();
+        let week = entry(&db, "accounts.claude.c-1.cap_dailyWeek");
+        assert_eq!(week.label, "Accounts → Claude → Work → Weekly per day cap");
+        assert_eq!((week.read)(&db), json!(20));
+        assert_eq!((week.write)(&db, &json!(10)).body, json!({"usageCaps":{"dailyWeek":10}}));
+        assert_eq!(change_tier(&week, &json!(20), &json!(10)), Tier::Direct);
+        assert_eq!(change_tier(&week, &json!(20), &json!(100)), Tier::Card);
+        let five = entry(&db, "accounts.claude.c-1.cap_daily5h");
+        assert_eq!((five.read)(&db), json!(150));
+        assert_eq!((five.write)(&db, &Value::Null).body, json!({"usageCaps":{"daily5h":null}}));
+        assert_eq!(change_tier(&five, &json!(150), &json!(100)), Tier::Direct);
+        assert_eq!(change_tier(&five, &json!(150), &json!(300)), Tier::Card);
+        assert_eq!(change_tier(&five, &json!(150), &Value::Null), Tier::Card, "no cap is the highest");
+        assert_eq!(change_tier(&five, &Value::Null, &json!(400)), Tier::Direct, "from no cap any cap is lower");
+        assert_eq!((entry(&db, "accounts.codex.x-1.cap_daily5h").read)(&db), Value::Null);
+
+        let gpt = entry(&db, "accounts.antigravity.g-1.claudeGpt.cap_weekly");
+        assert_eq!(gpt.label, "Accounts → Antigravity → Lan → Claude and GPT models → Weekly cap");
+        assert_eq!((gpt.read)(&db), json!(70));
+        assert_eq!((entry(&db, "accounts.antigravity.g-1.gemini.cap_weekly").read)(&db), json!(100));
+        assert_eq!((entry(&db, "accounts.antigravity.g-1.claudeGpt.cap_daily5h").read)(&db), json!(150));
+        let w = (gpt.write)(&db, &json!(60));
+        assert_eq!((w.method, w.path.as_str()), ("PATCH", "/api/antigravity-accounts/g-1"));
+        assert_eq!(w.body, json!({"usageCaps":{"groups":{"claudeGpt":{"weekly":60}}}}));
+        assert_eq!(change_tier(&gpt, &json!(70), &json!(80)), Tier::Card);
+        assert!(matches!(lookup(&db, "accounts.antigravity.default.gemini.cap_weekly"), Lookup::Unknown), "the ambient account takes no caps");
     }
 
     /// What the card says about an account's usage reading is the Assistant's to read too, and nothing it can set.

@@ -1,4 +1,4 @@
-import type { CapState, UsageCaps } from "../../shared/account-usage-caps";
+import type { CapState, UsageCaps, UsageCapsPatch } from "../../shared/account-usage-caps";
 import { api } from "./api-client";
 import { clearChatPreparationCache } from "./chat-preparation-cache";
 import { writeChatPreparationSettings } from "./chat-preference-local-cache";
@@ -120,7 +120,7 @@ export function deleteAccount(id: string): Promise<void> {
   return api.del(`/api/accounts/${id}`);
 }
 
-export function patchAccount(id: string, updates: { status?: string; label?: string; usageCaps?: UsageCaps }): Promise<AccountInfo | null> {
+export function patchAccount(id: string, updates: { status?: string; label?: string; usageCaps?: UsageCapsPatch }): Promise<AccountInfo | null> {
   return api.patch<AccountInfo | null>(`/api/accounts/${id}`, updates);
 }
 

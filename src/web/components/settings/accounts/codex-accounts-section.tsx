@@ -33,11 +33,11 @@ import { codexPlanLabel } from "../../../../shared/codex-plan-label.ts";
 import { dailyGuardState } from "../../../../shared/codex-daily-guard.ts";
 import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
 import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
-import type { CapWindow } from "../../../../shared/account-usage-caps";
+import { DAILY_WINDOWS, type CapWindow } from "../../../../shared/account-usage-caps";
 
 /** A Codex account's cap windows: a plan with only a weekly quota has no 5-hour cap to set. */
 function codexCapWindows(u: { session?: unknown; weekly?: unknown }): CapWindow[] {
-  return u.session == null && u.weekly != null ? ["weekly"] : ["session", "weekly"];
+  return u.session == null && u.weekly != null ? ["weekly", ...DAILY_WINDOWS] : ["session", "weekly", ...DAILY_WINDOWS];
 }
 
 /** Codex multi-account management, separate from Claude accounts because codex auth is owned
