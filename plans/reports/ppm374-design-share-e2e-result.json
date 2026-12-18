@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "binary": "D:\\ppm-rs-0e024d01b-stage\\ppm-server.exe",
+  "binary": "D:\\ppm-rs-480662dff-stage\\ppm-server.exe",
   "port": 3375,
   "steps": [
     "design create gives a design to share",
@@ -8,7 +8,7 @@
     "the address route reads where PPM is reachable",
     "--mode review refuses when the review-only address is off",
     "--days takes only 1, 7 or 30",
-    "create: link 8373c0247179, 30 days, http://127.0.0.1:3375/s/<code>",
+    "create: link 42d07e74d36a, 30 days, http://127.0.0.1:3375/s/<code>",
     "list (table) shows the id, label and url",
     "list --json: the one active link with its url and design",
     "the link opens: /info 200, page served",
