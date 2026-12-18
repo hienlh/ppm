@@ -22,7 +22,7 @@ A blocker PPM files for a manager's `report_reply outcome=blocked` (`card_owed_a
 ## Settings (Assistant settings row)
 - `ai_messaging_level`: `off` | `assistant` (managers → Assistant; **default**) | `managers` (also manager ↔ manager). An AI raising it asks a card; lowering does not.
 - `ai_messaging_per_hour`: 1–30, default 8. Raising asks a card.
-- To change the level from outside the UI, GET `/api/assistant/settings` and PUT the same body back with only the level changed. A PUT with only the key resets the instructions, providers and MCP servers to their defaults.
+- `PUT /api/assistant/settings {"ai_messaging_level":"managers"}` changes only that key: since ppm/398 a body that leaves out the instructions, providers or MCP servers keeps the saved ones.
 
 ## Tests
 Rust unit tests sit in each module. `tests/web/ai-message-tool-cards.test.tsx`, `ai-messages-line.test.tsx`, `from-session-manager-kind.test.ts`. End to end: `tests/e2e/ai-messaging-e2e.mjs` (fake Claude CLI making real MCP calls; desktop and a 390px phone).

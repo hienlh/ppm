@@ -39,8 +39,9 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
     ("memory", "Low memory"),
 ];
 
-/// Keys the Assistant's settings route keeps as stored when a body leaves them out. The rest — instructions,
-/// providers, MCP servers — must always be sent.
+/// Keys the Assistant's settings route keeps as stored when a body leaves them out, which `write_assistant` therefore
+/// leaves out when unchanged. The instructions, providers and MCP servers are kept too when left out (ppm/398), but
+/// `write_assistant` still sends them as stored.
 const KEPT_WHEN_UNNAMED: [&str; 23] = [
     "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
     "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai",

@@ -73,13 +73,24 @@ fn fill(pairs: &Value, saved: Option<&Value>, name: &str, what: &str, why: &str,
 pub(crate) fn save(db: &mut Connection, input: &Value) -> Result<(), Vec<String>> {
     let fail = |e: Failure| vec![e.1];
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| fail(e.into()))?;
-    let (mut value, mut errors) = read::read(input);
+    let saved = current(&tx).map_err(fail)?;
+    // A body that leaves out the instructions, the providers or the MCP servers keeps the saved ones (ppm/398): a
+    // one-field save, such as switching `ai_messaging_level`, used to put them back to their defaults. Naming a key
+    // (an empty list included) still decides it.
+    let mut merged = input.clone();
+    if let Some(body) = merged.as_object_mut() {
+        for key in ["instructions", "default_provider", "providers", "mcp_servers"] {
+            if let Some(kept) = saved.get(key).filter(|v| !v.is_null() && !body.contains_key(key)) {
+                body.insert(key.into(), kept.clone());
+            }
+        }
+    }
+    let (mut value, mut errors) = read::read(&merged);
     if let Some(id) = value["default_provider"].as_str() {
         if !assistant_providers().iter().any(|p| p["id"] == id) {
             errors.push(format!("\"{id}\" cannot run PPM Assistant sessions"));
         }
     }
-    let saved = current(&tx).map_err(fail)?;
     let stored_servers: std::collections::HashMap<String, Value> = saved["mcp_servers"].as_array().into_iter().flatten().filter_map(|s| Some((s["id"].as_str()?.to_owned(), s.clone()))).collect();
     let mut used = std::collections::HashSet::new();
     let mut servers: Vec<Value> = vec![];
@@ -232,6 +243,27 @@ mod tests {
         assert_eq!(now["settings_tools"], false);
         assert!(now.get("timezone").is_none());
         assert_eq!(now["digest"]["time"], "06:30", "a key the body does not name is kept");
+    }
+
+    /// ppm/398: a save that names one field leaves the instructions, providers and MCP servers (with their secret
+    /// values) as they were.
+    #[test]
+    fn a_one_field_save_keeps_instructions_providers_and_mcp_servers() {
+        let mut db = scratch();
+        save(&mut db, &json!({"instructions":"Be brief.","mcp_servers":[{"name":"docs","transport":"http","url":"https://docs.example","headers":{"Authorization":"Bearer abc123"}}]})).unwrap();
+        let before = current(&db).unwrap();
+        save(&mut db, &json!({"ai_messaging_level":"managers"})).unwrap();
+        let after = current(&db).unwrap();
+        assert_eq!(after["ai_messaging_level"], "managers");
+        assert_eq!(after["instructions"], "Be brief.");
+        assert_eq!(after["mcp_servers"], before["mcp_servers"], "servers, ids and header values kept");
+        assert_eq!(after["mcp_servers"][0]["headers"]["Authorization"], "Bearer abc123");
+        assert_eq!(after["providers"], before["providers"]);
+        assert_eq!(after["default_provider"], before["default_provider"]);
+        // Naming a key still decides it: an empty list clears the servers.
+        save(&mut db, &json!({"mcp_servers":[]})).unwrap();
+        assert_eq!(current(&db).unwrap()["mcp_servers"], json!([]));
+        assert_eq!(current(&db).unwrap()["instructions"], "Be brief.");
     }
 
     #[test]

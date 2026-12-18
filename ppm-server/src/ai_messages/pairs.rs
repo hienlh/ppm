@@ -89,7 +89,7 @@ pub(crate) async fn file_pause_card(s: &Server, a: (&str, &str), b: (&str, &str)
         let id = uuid::Uuid::new_v4().to_string();
         let title: String = format!("{a_title} and {b_title} paused talking").chars().take(120).collect();
         let body = format!(
-            "They sent each other {PAIR_CAP} messages in a row with no message from you in between, so PPM paused them. Write in either chat to let them go on; nothing else reopens it."
+            "They sent each other {PAIR_CAP} messages in a row without a word from you, so PPM paused them. To let them go on, write a message in either chat. Nothing else reopens it."
         );
         let payload = json!({"aiPair": {"key": k, "a": a_id, "b": b_id, "aTitle": a_title, "bTitle": b_title}});
         db.execute(
