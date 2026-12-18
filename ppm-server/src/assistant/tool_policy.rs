@@ -138,6 +138,8 @@ pub(crate) static OWN_MCP_TOOLS: LazyLock<HashSet<&'static str>> = LazyLock::new
         // SESSION_COLLAB_TOOLS (mcp__ppm-sessions__*)
         "mcp__ppm-sessions__create_session",
         "mcp__ppm-sessions__send_to_session",
+        "mcp__ppm-sessions__message_assistant",
+        "mcp__ppm-sessions__message_manager",
         "mcp__ppm-sessions__session_status",
         "mcp__ppm-sessions__design_screenshot",
         // Review links of a design: creating one asks the user on a card inside the tool.

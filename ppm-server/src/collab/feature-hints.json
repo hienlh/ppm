@@ -17,16 +17,6 @@
       "text": "A question or decision for the user → report_to_assistant (a card on their phone). Not a question left in your reply."
     },
     {
-      "id": "message-assistant",
-      "requires": ["message_assistant", "message_manager"],
-      "text": "Something another project must do (\"nhờ QL Nxsys\", one of its chats) → message_manager {project}; something the PPM Assistant should know or do → message_assistant. Neither files a card. A blocker someone else can lift → `needs` on the card. Not for the user's decisions."
-    },
-    {
-      "id": "message-assistant",
-      "requires": ["message_assistant"],
-      "text": "Something the PPM Assistant or another project's manager should know or do, not the user (\"nhờ Miu\", another project's chat) → message_assistant (wakes the Assistant, files no card). A blocker someone else can lift → `needs` on the card. Not for the user's decisions."
-    },
-    {
       "id": "tasks",
       "requires": ["ppm_task_create"],
       "text": "Work to track or do later (\"nhắc\", \"để sau\") → ppm_task_create (the task list the user sees). Not your own todo list."
@@ -62,6 +52,8 @@
     "design_share_list": "Follows design_share_create.",
     "design_share_revoke": "Follows design_share_create.",
     "session_status": "Part of working with other chats; the delegate line and send_to_session's description cover it.",
+    "message_assistant": "Manager chats only; its description says when (the Assistant must act, not the user), and the entry has no room left.",
+    "message_manager": "Manager chats only; its description says when (another project must act), and the entry has no room left.",
     "report_withdraw": "Follows report_to_assistant.",
     "report_update": "Follows report_to_assistant.",
     "report_reply": "Answers a durable card reply; IDs are attached to manager context.",
