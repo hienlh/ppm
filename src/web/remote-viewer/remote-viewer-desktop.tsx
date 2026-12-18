@@ -22,6 +22,7 @@ import { saveCanvasScreenshot } from "./remote-desktop-recording";
 import { RemoteDesktopCustomQualityDialog } from "./remote-desktop-custom-quality-dialog";
 import { RemoteDesktopInputBlockedBar } from "./remote-desktop-input-blocked-bar";
 import { RemoteDesktopSecureScreenPanel } from "./remote-desktop-secure-screen-panel";
+import { UnlockAdminToolbarButton } from "./remote-desktop-unlock-admin";
 import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "./remote-viewer-contract";
 
 export interface RemoteViewerDesktopProps {
@@ -101,6 +102,7 @@ export function RemoteViewerDesktop({
         {controlsStart}
         <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
           {controlsEnd}
+          {host.onUnlockAdmin && <UnlockAdminToolbarButton onClick={host.onUnlockAdmin} />}
           <RemoteDesktopToolbar
             displays={host.display.displays}
             currentDisplayId={host.display.current?.id}
@@ -171,7 +173,7 @@ export function RemoteViewerDesktop({
         extra={host.statsExtra}
       />
       <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
-      <RemoteDesktopSecureScreenPanel active={secureScreen} />
+      <RemoteDesktopSecureScreenPanel active={secureScreen} onUnlockAdmin={host.onUnlockAdmin} />
       {/* Only after a real paste attempt: a host with no clipboard tool is not worth a warning
           until the user actually reaches for it. */}
       <RemoteDesktopClipboardNotice

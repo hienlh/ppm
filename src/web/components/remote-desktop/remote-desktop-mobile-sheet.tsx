@@ -17,20 +17,15 @@
  * (`remote-viewer-mobile.tsx`) reads `visualViewport` itself and floats just its toolbar/key-bar
  * row above the keyboard.
  *
- * The heavy viewer (canvas, WebCodecs decoder, gesture engine) is a nested lazy import, same as
- * `TeamMemberSheet` does for its content — nothing here loads until the sheet actually opens,
- * and the lazy chunk itself sits behind `RemoteDesktopWarningGate`, so it isn't even fetched
- * until the user continues past the warning.
+ * The heavy viewer (canvas, WebCodecs decoder, gesture engine) is a nested lazy import
+ * (`remote-desktop-doors.tsx`), same as `TeamMemberSheet` does for its content — nothing here
+ * loads until the sheet actually opens, and the lazy chunk itself sits behind
+ * `RemoteDesktopWarningGate`, so it isn't even fetched until the user continues past the warning.
  */
-import { Suspense, lazy } from "react";
 import { createPortal } from "react-dom";
 import { usePortalContainer } from "@/components/ui/portal-container-context";
 import { useRemoteDesktopMobileOpenState } from "./use-remote-desktop-mobile-open-state";
-import { RemoteDesktopWarningGate } from "./remote-desktop-warning-gate";
-import { RemoteDesktopReadinessGate } from "./remote-desktop-readiness-gate";
-import { ConsoleHostContainer } from "@/components/console-host/console-host-container";
-
-const PpmRemoteViewer = lazy(() => import("./remote-desktop-ppm-viewer"));
+import { RemoteDesktopDoors } from "./remote-desktop-doors";
 
 export function RemoteDesktopMobileSheet() {
   const isOpen = useRemoteDesktopMobileOpenState((s) => s.isOpen);
@@ -41,20 +36,8 @@ export function RemoteDesktopMobileSheet() {
 
   return createPortal(
     <div className="fixed inset-0 z-[45] bg-black" data-testid="remote-desktop-mobile-sheet">
-      {/* The same box as the desktop window: the Console Host's paths when it is installed, the
-          old phone viewer otherwise. */}
-      <ConsoleHostContainer
-        onClose={close}
-        legacy={
-          <RemoteDesktopWarningGate onCancel={close}>
-            <RemoteDesktopReadinessGate onCancel={close}>
-              <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-text-2">Loading…</div>}>
-                <PpmRemoteViewer onClose={close} container="sheet" />
-              </Suspense>
-            </RemoteDesktopReadinessGate>
-          </RemoteDesktopWarningGate>
-        }
-      />
+      {/* The same box as the desktop window: PPM's own viewer, admin screens one press away. */}
+      <RemoteDesktopDoors onClose={close} container="sheet" />
     </div>,
     portalContainer ?? document.getElementById("root") ?? document.body,
   );

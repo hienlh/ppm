@@ -129,6 +129,10 @@ export interface RemoteViewerHost {
   clipboardFix: HostFixCommand | null;
   /** Runs a fix command on the host. Only PPM's viewer has a terminal to do it in. */
   onRunCommand?: (command: string) => void;
+  /** Opens the admin door (the Console Host's paths) for the UAC, lock and sign-in screens and
+   *  Ctrl+Alt+Del, which this connection cannot reach. Given only by PPM's viewer, and only when
+   *  the service is on; absent everywhere else, and then nothing offers it. */
+  onUnlockAdmin?: () => void;
 }
 
 /** What the host reports about its own stream, shown under the viewer's own figures. */

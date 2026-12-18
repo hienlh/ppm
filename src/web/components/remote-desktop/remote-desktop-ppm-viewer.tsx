@@ -12,7 +12,7 @@
  * sheet (`remote-desktop-mobile-sheet.tsx`). The sheet has no window chrome, so the desktop
  * screen gets a close button of its own there.
  */
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import { X } from "@/lib/icons";
 import { RemoteViewerDesktop } from "@/remote-viewer/remote-viewer-desktop";
 import { RemoteViewerMobile } from "@/remote-viewer/remote-viewer-mobile";
@@ -25,16 +25,19 @@ import { usePpmRemoteViewerHost, usePpmRemoteViewerSettings } from "./use-ppm-re
 export interface PpmRemoteViewerProps {
   onClose: () => void;
   container: "window" | "sheet";
+  /** Opens the admin door; given only while the Console Host is on (`remote-desktop-doors.tsx`). */
+  onUnlockAdmin?: () => void;
 }
 
-export function PpmRemoteViewer({ onClose, container }: PpmRemoteViewerProps) {
+export function PpmRemoteViewer({ onClose, container, onUnlockAdmin }: PpmRemoteViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const display = useRemoteDesktopDisplayChoice();
   const connection = useRemoteDesktopConnection(canvasRef, { displayId: display.displayId });
   // A picture that keeps coming is what confirms the Windows safety net (the gate does the call).
   usePictureProof(connection.connState === "streaming", connection.getFrameCount);
   const settings = usePpmRemoteViewerSettings();
-  const host = usePpmRemoteViewerHost(display);
+  const ppmHost = usePpmRemoteViewerHost(display);
+  const host = useMemo(() => ({ ...ppmHost, onUnlockAdmin }), [ppmHost, onUnlockAdmin]);
   const screenSwitch = useViewerScreenSwitch(settings.viewerScreen, settings.setViewerScreen);
 
   if (screenSwitch.screen === "mobile") {

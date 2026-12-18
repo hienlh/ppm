@@ -10,8 +10,8 @@
  * PPM's tooltips are hidden while the frame is on screen.
  */
 import { useState } from "react";
-import { Download, ExternalLink, Power, X } from "@/lib/icons";
-import { ICON_CONTROL_SIZE } from "@/lib/control-size";
+import { ArrowLeft, Download, ExternalLink, Power, X } from "@/lib/icons";
+import { ICON_CONTROL_SIZE, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { CopiedFilesDialog, RestartMachineDialog } from "./console-host-machine-dialogs";
 
@@ -19,7 +19,7 @@ export interface BarNote { text: string; tone: "info" | "error" }
 
 const ICON_BUTTON = cn(ICON_CONTROL_SIZE, "inline-flex shrink-0 items-center justify-center rounded-md hover:bg-white/10");
 
-export function ConsoleHostBar({ label, actions, note, filesOpen, onFilesOpenChange, onClose, onOpenWindow }: {
+export function ConsoleHostBar({ label, actions, note, filesOpen, onFilesOpenChange, onClose, onOpenWindow, onBackToOrdinary }: {
   label: string;
   /** Files and restart, once a session can be opened (they make no sense before that). */
   actions: boolean;
@@ -31,6 +31,8 @@ export function ConsoleHostBar({ label, actions, note, filesOpen, onFilesOpenCha
   onClose?: () => void;
   /** Moves the session to a browser window of its own (absent in that window itself). */
   onOpenWindow?: () => void;
+  /** Given on the admin door: closes it and returns to PPM's own viewer. */
+  onBackToOrdinary?: () => void;
 }) {
   const [restartOpen, setRestartOpen] = useState(false);
   return (
@@ -38,6 +40,13 @@ export function ConsoleHostBar({ label, actions, note, filesOpen, onFilesOpenCha
     // it is hidden while a frame is shown, and kept clear of the rest of the time.
     <div className="flex h-7 shrink-0 items-center pt-[env(safe-area-inset-top,0px)] box-content gap-2 border-b border-white/10 bg-neutral-900 px-2 max-md:pr-10 text-[11.5px] text-white/80" data-testid="console-host-bar">
       <span className="shrink-0">{label}</span>
+      {onBackToOrdinary && (
+        // Text, because an arrow alone does not say back to what.
+        <button type="button" onClick={onBackToOrdinary} data-testid="console-host-back-to-ordinary"
+          className={cn(TEXT_CONTROL_HEIGHT, "inline-flex shrink-0 items-center gap-1 rounded-full bg-white/10 px-2.5 text-[11.5px] text-white hover:bg-white/20")}>
+          <ArrowLeft className="size-3.5" />Back to normal view
+        </button>
+      )}
       <span
         className={cn("min-w-0 flex-1 truncate", note?.tone === "error" ? "text-red-300" : "text-white/60")}
         role="status"

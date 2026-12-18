@@ -15,10 +15,7 @@ import { LoginScreen } from "@/components/auth/login-screen";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useTheme } from "@/theme/use-theme";
 import { getAuthToken } from "@/lib/api-client";
-import { ConsoleHostContainer } from "@/components/console-host/console-host-container";
-import { RemoteDesktopWarningGate } from "./remote-desktop-warning-gate";
-import { RemoteDesktopReadinessGate } from "./remote-desktop-readiness-gate";
-import { PpmRemoteViewer } from "./remote-desktop-ppm-viewer";
+import { RemoteDesktopDoors } from "./remote-desktop-doors";
 
 type AuthState = "checking" | "authenticated" | "unauthenticated";
 
@@ -57,17 +54,7 @@ export default function RemoteDesktopWindowApp() {
   return (
     <TooltipProvider>
       <div className="h-dvh w-full overflow-hidden bg-black text-foreground" data-testid="remote-desktop-window-app">
-        <ConsoleHostContainer
-          holderWindow
-          onClose={close}
-          legacy={
-            <RemoteDesktopWarningGate onCancel={close}>
-              <RemoteDesktopReadinessGate onCancel={close}>
-                <PpmRemoteViewer onClose={close} container="window" />
-              </RemoteDesktopReadinessGate>
-            </RemoteDesktopWarningGate>
-          }
-        />
+        <RemoteDesktopDoors holderWindow onClose={close} container="window" />
         <Toaster position="top-center" closeButton toastOptions={{ className: "bg-surface border-border text-foreground" }} />
       </div>
     </TooltipProvider>

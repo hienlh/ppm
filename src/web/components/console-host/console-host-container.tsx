@@ -1,11 +1,15 @@
 /**
- * PPM's Remote Desktop box. It picks the way in by itself (`use-console-host-path.ts`) and has
- * no switch for it:
- * - the service's own page over Tailscale, framed here (or in its own window when PPM is on
- *   plain HTTP), which is the only way to the sign-in, lock and UAC screens;
- * - PPM's copy of the viewer through the relay, which acts with the signed-in user's rights:
- *   the sign-in and lock screens, administrator prompts and Ctrl+Alt+Del need the direct path;
- * - the old Remote Desktop (`legacy`), only while the service is not installed or is off.
+ * PPM's Remote Desktop box. Which door is open (`use-remote-desktop-door.ts`) decides what it
+ * shows:
+ * - the ordinary door: PPM's own viewer (`renderOrdinary`), at once, whether or not the service
+ *   is installed; the service's paths below only take over if that viewer cannot show a picture;
+ * - the admin door, which the person asked for, picks the way in by itself
+ *   (`use-console-host-path.ts`) and has no switch for it:
+ *   - the service's own page over Tailscale, framed here (or in its own window when PPM is on
+ *     plain HTTP), which is the only way to the sign-in, lock and UAC screens;
+ *   - PPM's copy of the viewer through the relay, which acts with the signed-in user's rights:
+ *     the sign-in and lock screens, administrator prompts and Ctrl+Alt+Del need the direct path;
+ *   - PPM's own viewer again, while the service is not installed or is off.
  *
  * The frame is only ever told its size (`fit`); everything a person does happens inside it.
  *
@@ -19,9 +23,12 @@ import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { useConsoleHostPath } from "./use-console-host-path";
+import { useRemoteDesktopDoor } from "@/components/remote-desktop/use-remote-desktop-door";
 import { FRAME_ALLOW, FRAME_SANDBOX, fitMessage } from "./console-host-frame-messages";
 import type { PathChoiceReason } from "./console-host-path-choice";
 import { ConsoleHostRelayView } from "./console-host-relay-view";
+import { useAdminDoorAutoReturn } from "@/components/remote-desktop/use-admin-door-auto-return";
+import type { SurfaceKind } from "@/remote-viewer/transport/sealed-channel-format";
 import { ConsoleHostBar, type BarNote } from "./console-host-bar";
 import { parseFrameFileMessage, sendFilesToMachine } from "./console-host-file-actions";
 import { onToastHiddenOverConsoleHost, useConsoleHostFrameMark } from "./console-host-frame-presence";
@@ -40,30 +47,43 @@ const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
     "This PPM address changes every time PPM starts, so a passkey cannot be kept for it. Set up a fixed address in Settings → Remote Access, or use a device on your tailnet.",
 };
 
-export function ConsoleHostContainer({ legacy, onClose, holderWindow = false }: {
-  legacy: ReactNode;
+/** What the ordinary door's content is told about the machine. */
+export interface OrdinaryDoorContext {
+  /** The service is installed and on: "Unlock admin screens" has somewhere to go. */
+  adminAvailable: boolean;
+}
+
+export function ConsoleHostContainer({ renderOrdinary, onClose, holderWindow = false }: {
+  renderOrdinary: (ctx: OrdinaryDoorContext) => ReactNode;
   onClose?: () => void;
   /** This box is the separate Remote Desktop window: it holds the session, offers no new window. */
   holderWindow?: boolean;
 }) {
   const handoff = useRemoteDesktopWindowHandoff({ holder: holderWindow });
   if (handoff.elsewhere) return <ElsewhereBox handoff={handoff} holderWindow={holderWindow} onClose={onClose} />;
-  return <ConsoleHostBox legacy={legacy} onClose={onClose} onOpenWindow={holderWindow ? undefined : handoff.popOut} />;
+  return <ConsoleHostBox renderOrdinary={renderOrdinary} onClose={onClose} onOpenWindow={holderWindow ? undefined : handoff.popOut} />;
 }
 
-function ConsoleHostBox({ legacy, onClose, onOpenWindow }: {
-  legacy: ReactNode;
+function ConsoleHostBox({ renderOrdinary, onClose, onOpenWindow }: {
+  renderOrdinary: (ctx: OrdinaryDoorContext) => ReactNode;
   onClose?: () => void;
   onOpenWindow?: () => boolean;
 }) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
-  const { state, retry } = useConsoleHostPath(frameRef);
+  const door = useRemoteDesktopDoor((s) => s.door);
+  const ordinaryUnavailable = useRemoteDesktopDoor((s) => s.ordinaryUnavailable);
+  const backToOrdinary = useRemoteDesktopDoor((s) => s.backToOrdinary);
+  const { state, retry } = useConsoleHostPath(frameRef, door, ordinaryUnavailable);
   const choice = state.phase === "decided" ? state.choice : null;
   const showFrame = choice?.path === "direct";
   const origin = state.status?.directOrigin;
   const [filesOpen, setFilesOpen] = useState(false);
   const [note, setNote] = useState<BarNote | null>(null);
+  // The admin door on the relay goes back to PPM's own viewer after two quiet minutes on the desktop.
+  const [relaySurface, setRelaySurface] = useState<SurfaceKind | null>(null);
+  useEffect(() => { if (choice?.path !== "relay") setRelaySurface(null); }, [choice?.path]);
+  useAdminDoorAutoReturn({ enabled: door === "admin" && choice?.path === "relay", surface: relaySurface, onReturn: backToOrdinary });
   // Nothing of PPM's may paint over the frame while it is on screen. A toast that cannot move
   // clear of it is hidden, and said here on PPM's strip instead.
   useConsoleHostFrameMark(showFrame, frameRef);
@@ -103,7 +123,10 @@ function ConsoleHostBox({ legacy, onClose, onOpenWindow }: {
     return () => ro.disconnect();
   }, [showFrame, origin]);
 
-  if (choice?.path === "legacy") return <>{legacy}</>;
+  if (choice?.path === "legacy") {
+    const status = state.status;
+    return <>{renderOrdinary({ adminAvailable: !!status?.supported && status.service === "on" })}</>;
+  }
   // Always there outside the old path: on a phone it holds the only way to close the sheet.
   const label = choice?.path === "direct" ? "Over Tailscale"
     : choice?.path === "relay" ? "Through PPM"
@@ -116,6 +139,7 @@ function ConsoleHostBox({ legacy, onClose, onOpenWindow }: {
       filesOpen={filesOpen}
       onFilesOpenChange={setFilesOpen}
       onClose={onClose}
+      onBackToOrdinary={door === "admin" ? backToOrdinary : undefined}
       onOpenWindow={onOpenWindow && (choice?.path === "direct" || choice?.path === "relay")
         ? () => { if (!onOpenWindow()) setNote({ text: POPUP_BLOCKED_TEXT, tone: "error" }); }
         : undefined}
@@ -128,6 +152,8 @@ function ConsoleHostBox({ legacy, onClose, onOpenWindow }: {
         <div className="min-h-0 flex-1">
           <ConsoleHostRelayView
             onClose={onClose}
+            startWithControl={door === "admin"}
+            onSurface={setRelaySurface}
             directOrigin={state.status?.directOrigin}
             files={{ onSendFiles: (f) => void sendFilesToMachine(f, setNote), onPullCopiedFiles: () => setFilesOpen(true) }}
           />

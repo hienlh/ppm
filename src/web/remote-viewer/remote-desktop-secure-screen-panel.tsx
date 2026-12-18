@@ -9,10 +9,16 @@
  * card, so the person can see where they were, and the toolbars stay usable.
  *
  * Text only: on a phone the Remote Desktop sheet covers the whole screen, so a link into Settings
- * would open behind it.
+ * would open behind it. With the Console Host on (`onUnlockAdmin`), the card instead carries the
+ * way to those screens, "Unlock admin screens", and stays five seconds after the prompt closes so
+ * a prompt that flashes by still leaves the button under the finger.
  */
 import { ShieldAlert } from "@/lib/icons";
 import { cn } from "@/lib/utils";
+import { UnlockAdminButton, useLingering } from "./remote-desktop-unlock-admin";
+
+/** How long the unlock button outlives the secure screen that showed it. */
+export const UNLOCK_LINGER_MS = 5_000;
 
 export const SECURE_SCREEN_TITLE = "The PC is showing a secure screen";
 export const SECURE_SCREEN_BODY =
@@ -21,8 +27,15 @@ export const SECURE_SCREEN_BODY =
 export const SECURE_SCREEN_HINT =
   "To answer these screens from here, set up the sign-in screen service in Settings → Remote Desktop.";
 
-export function RemoteDesktopSecureScreenPanel({ active, className }: { active: boolean; className?: string }) {
-  if (!active) return null;
+export const SECURE_SCREEN_UNLOCK_HINT = "Unlock admin screens to answer it from here.";
+
+export function RemoteDesktopSecureScreenPanel({ active, className, onUnlockAdmin }: {
+  active: boolean;
+  className?: string;
+  onUnlockAdmin?: () => void;
+}) {
+  const shown = useLingering(active && !!onUnlockAdmin, UNLOCK_LINGER_MS) || active;
+  if (!shown) return null;
   return (
     <div
       role="status"
@@ -37,7 +50,14 @@ export function RemoteDesktopSecureScreenPanel({ active, className }: { active: 
         <ShieldAlert className="size-6 text-amber-300" />
         <p className="font-medium">{SECURE_SCREEN_TITLE}</p>
         <p className="text-xs text-white/80">{SECURE_SCREEN_BODY}</p>
-        <p className="text-xs text-white/60">{SECURE_SCREEN_HINT}</p>
+        {onUnlockAdmin ? (
+          <>
+            <p className="text-xs text-white/60">{SECURE_SCREEN_UNLOCK_HINT}</p>
+            <UnlockAdminButton onClick={onUnlockAdmin} />
+          </>
+        ) : (
+          <p className="text-xs text-white/60">{SECURE_SCREEN_HINT}</p>
+        )}
       </div>
     </div>
   );

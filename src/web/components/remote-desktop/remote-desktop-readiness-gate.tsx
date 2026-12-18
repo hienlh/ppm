@@ -8,8 +8,12 @@
  * from a phone; `host` asks the server to prompt/open Settings on the host; `link` opens on the
  * client). Same dark chrome as the warning gate; buttons take the standard sizes from
  * `docs/design-guidelines.md` rule 3 (28px with text, 26px below `md`).
+ *
+ * `onVideoUnavailable` is for a machine with the Console Host on: when the host cannot show a
+ * picture at all (`videoReady` false: no ffmpeg), the checklist is not the answer, the service's
+ * own paths are, so the box is told once and takes over (`remote-desktop-doors.tsx`).
  */
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Loader2, MonitorSmartphone } from "@/lib/icons";
 import { runInTerminal } from "@/lib/run-in-terminal";
 import {
@@ -24,12 +28,18 @@ export { GATE_BUTTON } from "./remote-desktop-requirement-row";
 
 export interface RemoteDesktopReadinessGateProps {
   onCancel: () => void;
+  /** Called once when the host reports it cannot show a picture. Absent: the checklist stays. */
+  onVideoUnavailable?: () => void;
   children: ReactNode;
 }
 
-export function RemoteDesktopReadinessGate({ onCancel, children }: RemoteDesktopReadinessGateProps) {
+export function RemoteDesktopReadinessGate({ onCancel, onVideoUnavailable, children }: RemoteDesktopReadinessGateProps) {
   const [accepted, setAccepted] = useState(false);
   const { caps, failed, runHostAction: runOnHost } = useRemoteDesktopReadiness(!accepted);
+  const videoUnavailable = !!caps && !caps.videoReady;
+  useEffect(() => {
+    if (videoUnavailable && !accepted) onVideoUnavailable?.();
+  }, [videoUnavailable, accepted, onVideoUnavailable]);
   // The viewer below reports a proven picture; with one, the safety net is confirmed by itself.
   const [pictureProven, setPictureProven] = useState(false);
   const rescue = useHeadlessRescue(caps?.platform === "win32", pictureProven);

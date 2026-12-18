@@ -12,7 +12,7 @@ import { RemoteViewerMobile } from "../remote-viewer-mobile";
 import { useViewerScreenSwitch } from "../use-remote-viewer-screen";
 import type { RemoteViewerConnection, RemoteViewerHost, RemoteViewerSettings } from "../remote-viewer-contract";
 import type { QualityChoice } from "../../../shared/remote-desktop-quality";
-import type { Path } from "../transport/sealed-channel-format";
+import type { Path, SurfaceKind } from "../transport/sealed-channel-format";
 import { localStoragePinStore, type ServicePinStore } from "../transport/service-key-pins";
 import { useConsoleHostConnection } from "./use-console-host-connection";
 import { consoleStatsExtra } from "./console-host-stats";
@@ -58,10 +58,16 @@ export interface ConsoleHostViewerProps {
   /** The PPM address a new device should open with an "Add a device" code. Left out, it is worked
    *  out from where the viewer runs (`addDevicePpmOrigin`). */
   addDeviceOrigin?: string | null;
+  /** Turn control on once, right after the session opens: the person just asked for this view to
+   *  act on the machine (PPM's "Unlock admin screens"), so a Control tap would be a second ask. */
+  startWithControl?: boolean;
+  /** Told each time the service reports which screen it is on (`desktop`, `uac`, `lock`, …). */
+  onSurface?: (kind: SurfaceKind) => void;
 }
 
 export function ConsoleHostViewer({
   url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays, escapeRoutes, belowBar = false, addDeviceOrigin,
+  startWithControl = false, onSurface,
 }: ConsoleHostViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -72,6 +78,21 @@ export function ConsoleHostViewer({
     customFps: settings.customFps, clipboardSync: settings.clipboardSync,
   });
   const guard = useClickGuard(rootRef, ch.surface, embedded);
+  // Once per session, never again: a person who turns control off keeps it off.
+  const controlAsked = useRef(false);
+  const setControlRef = useRef(ch.setControlEnabled);
+  setControlRef.current = ch.setControlEnabled;
+  useEffect(() => {
+    if (ch.transportState !== "session") { controlAsked.current = false; return; }
+    if (!startWithControl || controlAsked.current) return;
+    controlAsked.current = true;
+    setControlRef.current(true);
+  }, [ch.transportState, startWithControl]);
+  const onSurfaceRef = useRef(onSurface);
+  onSurfaceRef.current = onSurface;
+  useEffect(() => {
+    if (ch.transportState === "session") onSurfaceRef.current?.(ch.surface);
+  }, [ch.surface, ch.transportState]);
   useFullscreenKeyboardLock();
   // `auto` follows the main pointer as well as the width: a foldable opened flat is tablet-wide
   // but driven by a finger (remote-viewer-screen-choice.ts). Swapping screens keeps the session.

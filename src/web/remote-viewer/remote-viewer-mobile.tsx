@@ -23,6 +23,7 @@ import { useRemoteDesktopRecorder } from "./use-remote-desktop-recorder";
 import { saveCanvasScreenshot } from "./remote-desktop-recording";
 import { RemoteDesktopInputBlockedBar } from "./remote-desktop-input-blocked-bar";
 import { RemoteDesktopSecureScreenPanel } from "./remote-desktop-secure-screen-panel";
+import { UnlockAdminCadPrompt } from "./remote-desktop-unlock-admin";
 import { RemoteDesktopStatsOverlay } from "./remote-desktop-stats-overlay";
 import { letterboxedContentRect } from "./remote-desktop-coords";
 import { CURSOR_SIZE_PX } from "./remote-desktop-cursor-size";
@@ -66,6 +67,10 @@ export function RemoteViewerMobile({
   const [keyBarOpen, setKeyBarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const display = host.display;
+  // Without a real Ctrl+Alt+Del (`onSas`), the key offers the way to one when the host has it.
+  const { onUnlockAdmin } = host;
+  const [cadPromptOpen, setCadPromptOpen] = useState(false);
+  const keyBarSas = onSas ?? (onUnlockAdmin ? () => setCadPromptOpen(true) : undefined);
 
   const {
     connState, decoderStatus, sendMessage, reconnect,
@@ -225,7 +230,13 @@ export function RemoteViewerMobile({
 
         {/* Top of the stage: the bottom belongs to the toolbar and the on-screen keyboard. */}
         <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
-        <RemoteDesktopSecureScreenPanel active={secureScreen} />
+        {/* Low on the stage on a phone: the thumb zone, just above the key bar. */}
+        <RemoteDesktopSecureScreenPanel active={secureScreen} onUnlockAdmin={onUnlockAdmin} className={onUnlockAdmin ? "items-end pb-3" : undefined} />
+        <UnlockAdminCadPrompt
+          open={cadPromptOpen && !!onUnlockAdmin}
+          onUnlock={() => { setCadPromptOpen(false); onUnlockAdmin?.(); }}
+          onDismiss={() => setCadPromptOpen(false)}
+        />
 
         {/* Hidden input the toolbar's Keyboard button focuses to bring up the soft keyboard —
             kept in normal layout flow (not display:none) since a hidden element cannot receive
@@ -312,7 +323,7 @@ export function RemoteViewerMobile({
             sendMessage={sendMessage}
             onCopyCombo={clipboardSync ? requestHostClipboard : undefined}
             onHeldChange={onStickyHeldChange}
-            onSas={onSas}
+            onSas={keyBarSas}
           />
         )}
         <RemoteDesktopMobileToolbar

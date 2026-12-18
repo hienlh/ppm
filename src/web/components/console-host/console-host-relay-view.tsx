@@ -6,15 +6,20 @@
  */
 import { useMemo } from "react";
 import { ConsoleHostViewer, type ConsoleHostViewerSettings } from "@/remote-viewer/console-host/console-host-viewer";
+import type { SurfaceKind } from "@/remote-viewer/transport/sealed-channel-format";
 import { usePpmRemoteViewerSettings } from "@/components/remote-desktop/use-ppm-remote-viewer-inputs";
 import { useSettingsStore } from "@/stores/settings-store";
 import { consoleHostRelayUrl } from "./console-host-relay-url";
 
 export interface RelayFileHandlers { onSendFiles: (files: File[]) => void; onPullCopiedFiles: () => void }
 
-export function ConsoleHostRelayView({ onClose, files, directOrigin }: {
+export function ConsoleHostRelayView({ onClose, files, directOrigin, startWithControl, onSurface }: {
   onClose?: () => void;
   files?: RelayFileHandlers;
+  /** The person just asked for admin screens: act at once, no Control tap. */
+  startWithControl?: boolean;
+  /** The screen the service says it is on (`desktop`, `uac`, …). */
+  onSurface?: (kind: SurfaceKind) => void;
   /** The service's own page over Tailscale, offered when the relay refuses something that needs it. */
   directOrigin?: string;
 }) {
@@ -30,7 +35,7 @@ export function ConsoleHostRelayView({ onClose, files, directOrigin }: {
   const escapeRoutes = useMemo(() => ({ directOrigin }), [directOrigin]);
   return (
     <div className="h-full w-full" data-testid="console-host-relay-view">
-      <ConsoleHostViewer url={url} path="relay" settings={settings} embedded={false} onClose={onClose} files={files} escapeRoutes={escapeRoutes} belowBar />
+      <ConsoleHostViewer url={url} path="relay" settings={settings} embedded={false} onClose={onClose} files={files} escapeRoutes={escapeRoutes} belowBar startWithControl={startWithControl} onSurface={onSurface} />
     </div>
   );
 }

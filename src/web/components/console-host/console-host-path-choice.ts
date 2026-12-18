@@ -2,7 +2,11 @@
  * Which way a Remote Desktop opening goes. A pure function so every case is a table test; the
  * container (`console-host-container.tsx`) gathers the inputs and acts on the answer.
  *
- * There is no switch for the person to pick a path. In order:
+ * There is no switch for the person to pick a path. The `ordinary` door (every opening starts
+ * there) goes to PPM's own viewer at once, with the signed-in user's rights; it only falls
+ * through to the order below when that viewer cannot show a picture (`ordinaryUnavailable`) on a
+ * host whose service is on. The `admin` door (the person asked for admin screens) always takes
+ * the order below. In order:
  * 1. the service's own page over Tailscale, if it said `ready` in time: framed when PPM is on
  *    HTTPS, otherwise in its own window, because a frame inside an insecure page gets no
  *    passkeys (a secure context needs every ancestor to be secure);
@@ -14,7 +18,14 @@
  */
 import { isStablePasskeyHost, type ConsoleHostOpenPath, type ConsoleHostServiceState } from "../../../shared/console-host";
 
+/** `ordinary`: PPM's own viewer. `admin`: the service's paths, for UAC, lock and sign-in screens. */
+export type RemoteDesktopDoor = "ordinary" | "admin";
+
 export interface PathChoiceInput {
+  /** Which door this opening is for. */
+  door: RemoteDesktopDoor;
+  /** The ordinary door's viewer reported the host cannot show a picture (no ffmpeg, say). */
+  ordinaryUnavailable?: boolean;
   /** False on hosts with no service yet (Linux, macOS). */
   supported: boolean;
   service: ConsoleHostServiceState;
@@ -29,6 +40,7 @@ export interface PathChoiceInput {
 
 export type PathChoiceReason =
   | "no-service-here" | "not-installed" | "switched-off" | "status-unknown"
+  | "ordinary"
   | "tailscale" | "tailscale-insecure-page"
   | "relay"
   | "relay-off" | "insecure-page" | "temporary-address";
@@ -38,6 +50,10 @@ export interface PathChoice {
   reason: PathChoiceReason;
   /** The old path was used on a host that has (or could have) the service. */
   fallback: boolean;
+  /** Set when the ordinary viewer could not show a picture and the service's paths took over:
+   *  what is counted in place of `reason`, which still says why this path was picked (and why
+   *  a blocked one is blocked). */
+  countedAs?: "ordinary-unavailable";
 }
 
 export function choosePath(i: PathChoiceInput): PathChoice {
@@ -48,6 +64,15 @@ export function choosePath(i: PathChoiceInput): PathChoice {
   // person in, and the counter shows it happened.
   if (i.service === "error") return { path: "legacy", reason: "status-unknown", fallback: true };
 
+  // The service is on. Ordinary use does not need it: PPM's viewer opens at once.
+  if (i.door === "ordinary" && !i.ordinaryUnavailable) return { path: "legacy", reason: "ordinary", fallback: false };
+  const viaService = serviceChoice(i);
+  // Counted apart, so Settings shows how often the ordinary viewer could not show a picture.
+  return i.door === "ordinary" ? { ...viaService, countedAs: "ordinary-unavailable" } : viaService;
+}
+
+/** The service's own ways in, used by the admin door and when the ordinary viewer cannot work. */
+function serviceChoice(i: PathChoiceInput): PathChoice {
   if (i.directReady) {
     return i.pageSecure
       ? { path: "direct", reason: "tailscale", fallback: false }
