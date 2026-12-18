@@ -9,9 +9,10 @@
  * client). Same dark chrome as the warning gate; buttons take the standard sizes from
  * `docs/design-guidelines.md` rule 3 (28px with text, 26px below `md`).
  *
- * `onVideoUnavailable` is for a machine with the Console Host on: when the host cannot show a
- * picture at all (`videoReady` false: no ffmpeg), the checklist is not the answer, the service's
- * own paths are, so the box is told once and takes over (`remote-desktop-doors.tsx`).
+ * `onViewerCannotWork` is for a machine with the Console Host on: when PPM's own viewer truly cannot
+ * work and the checklist has nothing to offer (`ordinaryViewerCannotWork`), the box is told and the
+ * service's own paths take over (`remote-desktop-doors.tsx`). A host that merely is not ready yet
+ * (a disconnected Windows session, no ffmpeg) keeps its checklist: those have a button that fixes them.
  */
 import { useEffect, useState, type ReactNode } from "react";
 import { Loader2, MonitorSmartphone } from "@/lib/icons";
@@ -20,6 +21,7 @@ import {
   useRemoteDesktopReadiness, type HostAction, type HostActionResult, type RemoteDesktopCapabilities,
 } from "./use-remote-desktop-readiness";
 import { useHeadlessRescue } from "./use-headless-rescue";
+import { ordinaryViewerCannotWork } from "./remote-desktop-viewer-cannot-work";
 import { RescueNoticeBar } from "./remote-desktop-rescue-notice";
 import { PictureProofContext } from "./use-picture-proof";
 import { GATE_BUTTON, RequirementRow } from "./remote-desktop-requirement-row";
@@ -28,18 +30,18 @@ export { GATE_BUTTON } from "./remote-desktop-requirement-row";
 
 export interface RemoteDesktopReadinessGateProps {
   onCancel: () => void;
-  /** Called once when the host reports it cannot show a picture. Absent: the checklist stays. */
-  onVideoUnavailable?: () => void;
+  /** Called when PPM's viewer cannot work here at all. Absent: the checklist stays whatever happens. */
+  onViewerCannotWork?: () => void;
   children: ReactNode;
 }
 
-export function RemoteDesktopReadinessGate({ onCancel, onVideoUnavailable, children }: RemoteDesktopReadinessGateProps) {
+export function RemoteDesktopReadinessGate({ onCancel, onViewerCannotWork, children }: RemoteDesktopReadinessGateProps) {
   const [accepted, setAccepted] = useState(false);
   const { caps, failed, runHostAction: runOnHost } = useRemoteDesktopReadiness(!accepted);
-  const videoUnavailable = !!caps && !caps.videoReady;
+  const cannotWork = ordinaryViewerCannotWork(caps, failed);
   useEffect(() => {
-    if (videoUnavailable && !accepted) onVideoUnavailable?.();
-  }, [videoUnavailable, accepted, onVideoUnavailable]);
+    if (cannotWork && !accepted) onViewerCannotWork?.();
+  }, [cannotWork, accepted, onViewerCannotWork]);
   // The viewer below reports a proven picture; with one, the safety net is confirmed by itself.
   const [pictureProven, setPictureProven] = useState(false);
   const rescue = useHeadlessRescue(caps?.platform === "win32", pictureProven);

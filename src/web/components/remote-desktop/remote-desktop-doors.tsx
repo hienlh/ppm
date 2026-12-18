@@ -50,7 +50,7 @@ function OrdinaryDoor({ ctx, onClose, container }: { ctx: OrdinaryDoorContext; o
   const adminOpen = ctx.adminAvailable;
   return (
     <RemoteDesktopWarningGate onCancel={onClose}>
-      <RemoteDesktopReadinessGate onCancel={onClose} onVideoUnavailable={adminOpen ? markUnavailable : undefined}>
+      <RemoteDesktopReadinessGate onCancel={onClose} onViewerCannotWork={adminOpen ? markUnavailable : undefined}>
         <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-text-2">Loading…</div>}>
           <PpmRemoteViewer onClose={onClose} container={container} onUnlockAdmin={adminOpen ? unlockAdmin : undefined} />
         </Suspense>

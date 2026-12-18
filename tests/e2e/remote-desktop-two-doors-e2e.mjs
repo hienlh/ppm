@@ -28,8 +28,16 @@ const onContext = async (ctx, { caps }) => {
       + 'Console Host page (stand-in)<script>parent.postMessage({type:"ppm-console-host",event:"ready"},"*")</script></body>',
   }));
   // The host as the ordinary door needs it: a picture is possible, or (one scenario) it is not.
+  // `session-off` is this machine's real state on 18/12: ffmpeg fine, the Windows session disconnected, a
+  // button that fixes it. `no-fix` is a failing video row with nothing to press.
+  const row = (actions) => ({
+    id: 'win-session', ok: false, gates: 'video', title: 'Windows session on screen',
+    detail: 'Your Windows session is disconnected, so there is no picture to send here.', actions,
+  });
+  const requirementsFor = () => (capsMode === 'session-off' ? [row([{ kind: 'host', label: 'Bring session back', action: 'reattach' }])]
+    : capsMode === 'no-fix' ? [row([])] : []);
   await ctx.route('**/api/remote-desktop/capabilities', (r) => r.fulfill({
-    json: { ok: true, data: { ...caps, requirements: [], videoReady: capsMode === 'ready', inputReady: true } },
+    json: { ok: true, data: { ...caps, requirements: requirementsFor(), videoReady: capsMode === 'ready', inputReady: true } },
   }));
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -129,15 +137,29 @@ await run('desktop', {
   await shot(env, '05-desktop-no-service-unchanged.png');
   record('desktop: without the service nothing offers Unlock and the card keeps its old text');
 
-  // The host cannot show a picture, and the service is on: the service's paths take the opening.
-  svc = 'on'; capsMode = 'no-video';
+  // The live bug: the Windows session is disconnected (videoReady false), the service is on. The checklist,
+  // with its fix, is the answer: the opening must NOT leave for the service's passkey page.
+  svc = 'on'; capsMode = 'session-off';
+  await page.reload();
+  await page.getByTestId('remote-desktop-readiness-gate').waitFor({ timeout: 15000 });
+  await page.getByRole('button', { name: /Bring session back/ }).waitFor();
+  await sleep(4000);
+  assert.equal(await page.locator('iframe').count(), 0, 'no frame: the opening stayed on the ordinary door');
+  assert.equal(await page.getByTestId('console-host-shell').count(), 0);
+  assert.deepEqual(env.pathUsed.at(-1), { path: 'legacy', reason: 'ordinary', fallback: false });
+  assert.ok(!env.pathUsed.some((p) => p.reason === 'ordinary-unavailable'), 'not counted as unavailable');
+  await shot(env, '07-desktop-session-disconnected-checklist.png');
+  record('desktop: a disconnected Windows session with the service on shows the checklist and its Bring session back button, not the passkey page');
+
+  // A failing video row with nothing to press: the checklist cannot help, so the service's paths take the opening.
+  capsMode = 'no-fix';
   await page.reload();
   await page.getByTestId('console-host-frame').waitFor({ timeout: 15000 });
   assert.equal(await page.getByTestId('console-host-back-to-ordinary').count(), 0, 'no door to go back to');
   await until(() => env.pathUsed.some((p) => p.reason === 'ordinary-unavailable'), 'fallback path-used report');
   assert.ok(env.pathUsed.some((p) => p.reason === 'ordinary-unavailable' && p.path === 'direct' && p.fallback === false), 'counted as ordinary-unavailable');
   await shot(env, '06-desktop-fallback-no-picture.png');
-  record('desktop: videoReady false with the service on falls back to the service page, counted as ordinary-unavailable');
+  record('desktop: a failing video row with no action falls back to the service page, counted as ordinary-unavailable');
   capsMode = 'ready';
 });
 

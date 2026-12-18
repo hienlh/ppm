@@ -26,7 +26,8 @@ export type RemoteDesktopDoor = "ordinary" | "admin";
 export interface PathChoiceInput {
   /** Which door this opening is for. */
   door: RemoteDesktopDoor;
-  /** The ordinary door's viewer reported the host cannot show a picture (no ffmpeg, say). */
+  /** The ordinary door's viewer cannot work here at all and its checklist has nothing to offer
+   *  (`ordinaryViewerCannotWork`): not a host that is merely not ready, which keeps its checklist. */
   ordinaryUnavailable?: boolean;
   /** False on hosts with no service yet (Linux, macOS). */
   supported: boolean;

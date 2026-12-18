@@ -7,9 +7,9 @@
  * - `admin`: the Console Host's paths, for UAC, lock and sign-in screens and Ctrl+Alt+Del. The
  *   person asked for it (`unlockAdmin`) and can go back (`backToOrdinary`).
  *
- * `ordinaryUnavailable` is set by the ordinary door's readiness gate when the host cannot show a
- * picture at all (no ffmpeg) on a machine whose service is on: the service's paths then take the
- * opening, as they did before the doors existed.
+ * `ordinaryUnavailable` is set by the ordinary door's readiness gate when PPM's viewer cannot work here
+ * and its checklist has nothing to offer (`ordinaryViewerCannotWork`), on a machine whose service is on:
+ * the service's paths then take the opening, as they did before the doors existed.
  */
 import { create } from "zustand";
 import type { RemoteDesktopDoor } from "@/components/console-host/console-host-path-choice";
