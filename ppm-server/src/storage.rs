@@ -11,7 +11,7 @@ use std::{
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 // Bump whenever `open_known` adds tables, columns, indexes, triggers, or data migrations.
-pub const SCHEMA_VERSION: i64 = 10; // 10: `learn_items.replaces_item` and the rest of ppm/154 D (ppm-rs only); 9: `overnight_*` (ppm/162, ppm-rs only); 8: `learn_effects`, `run_outcomes.in_force_json` (ppm/154 C, ppm-rs only); 7: `learn_items`, `learn_spend`, `learn_backoff`, the `lesson` card kind (ppm/154 B, ppm-rs only); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
+pub const SCHEMA_VERSION: i64 = 11; // 11: `approval_rules_removed` (from Hiển's 0.28.0-beta.2, whose own schema number did not move); 10: `learn_items.replaces_item` and the rest of ppm/154 D (ppm-rs only); 9: `overnight_*` (ppm/162, ppm-rs only); 8: `learn_effects`, `run_outcomes.in_force_json` (ppm/154 C, ppm-rs only); 7: `learn_items`, `learn_spend`, `learn_backoff`, the `lesson` card kind (ppm/154 B, ppm-rs only); 6: `run_outcomes` (ppm/154, ppm-rs only); 5: `schedule_runs.turn_id` (TS migration 90)
 // `None` = unset (fall back to `PPM_PROFILE`); `Some(None)` = explicit default (`ppm-rs.db`);
 // `Some(Some(name))` = explicit named profile (`ppm.<name>.db`).
 static DB_PROFILE: OnceLock<Option<String>> = OnceLock::new();
@@ -587,6 +587,34 @@ mod tests {
         let db = super::open(dir.path()).unwrap().detach();
         assert!(has_turn(&db), "a database from before version 5 gets the column at its next open");
         assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), super::SCHEMA_VERSION);
+    }
+
+    /// Hiển's `approval_rules_removed` is added by `basic::schema` with no number of his own, so it needs this one: a
+    /// database already at 10 skips every `CREATE TABLE` and would answer "no such table" on Undo of a removed rule.
+    #[test]
+    fn a_version_10_database_gains_approval_rules_removed_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let has_table = |c: &rusqlite::Connection| -> bool {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='approval_rules_removed')", [], |r| r.get(0)).unwrap()
+        };
+        let path = {
+            let db = super::open(dir.path()).unwrap().detach();
+            assert!(has_table(&db));
+            db.execute(
+                "INSERT INTO approval_rules(id,project_key,project_name,kind,pattern,label,created_at,created_via) VALUES('r1','/p','p','bash','bun test','Run bun test',1,'ws')",
+                [],
+            )
+            .unwrap();
+            db.execute_batch("DROP TABLE approval_rules_removed; PRAGMA user_version = 10;").unwrap();
+            assert!(!has_table(&db));
+            db.path().map(std::path::PathBuf::from).unwrap()
+        };
+        let db = super::open(dir.path()).unwrap().detach();
+        assert!(has_table(&db), "a version 10 database gets the table at its next open");
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 11);
+        assert_eq!(db.query_row("SELECT count(*) FROM approval_rules WHERE id='r1'", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "old rows stay");
+        drop(db);
+        assert!(path.exists());
     }
 
     #[test]

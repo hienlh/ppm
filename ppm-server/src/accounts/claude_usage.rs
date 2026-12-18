@@ -609,18 +609,6 @@ pub(super) async fn history(
         }Ok(api::ok(json!(arr)))
     }).await
 }
-/// The extra JSON of a history row, as TS's `serializeUsageExtra` writes it: the per-model limits and the resets.
-fn history_extra(u: &Value) -> Option<String> {
-    let mut extra = json!({});
-    if let Some(scoped) = u["weeklyScoped"].as_array().filter(|s| !s.is_empty()) {
-        extra["scoped"] = json!(scoped.iter().map(|b| json!({"label":b["label"],"utilization":b["utilization"],"resetsAt":b["resetsAt"]})).collect::<Vec<_>>());
-    }
-    if let Some(v) = u.get("limitResets") {
-        extra["limitResets"] = v.clone();
-    }
-    (extra.as_object().is_some_and(|o| !o.is_empty())).then(|| extra.to_string())
-}
-
 pub(super) async fn reset(
     State(s): State<Server>,
     Path(id): Path<String>,
