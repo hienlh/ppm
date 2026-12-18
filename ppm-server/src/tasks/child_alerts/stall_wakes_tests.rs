@@ -14,11 +14,18 @@ const PROMISE_TEXT: &str = "The three Waiting e2e scripts are running one after 
 
 #[test]
 fn promises_are_found_in_english_and_vietnamese() {
-    assert_eq!(promise_in(PROMISE_TEXT).as_deref(), Some("The three Waiting e2e scripts are running one after another."));
+    assert_eq!(promise_in(PROMISE_TEXT).as_deref(), Some("I'll continue when they finish."));
     assert!(promise_in("The Mac build runs; I’ll get notified when it ends.").is_some(), "a typographic apostrophe");
     assert!(promise_in("Focused tests pass. The full run is going; I'll report back once it completes").is_some());
     assert!(promise_in("Bản build trên Mac đang chạy, xong em sẽ tiếp tục.").is_some());
-    assert!(promise_in("Em đang chờ build Mac.").is_some());
+    assert!(promise_in("Chạy xong thì em làm tiếp.").is_some());
+    assert!(promise_in("I'm waiting for the build on the Mac.").is_some());
+    assert!(promise_in("The e2e is still running.").is_some());
+    // An ordinary end-of-work summary is no promise.
+    assert_eq!(promise_in("Done. The dev server is running at :5173."), None);
+    assert_eq!(promise_in("Waiting for your decision on option A or B."), None);
+    assert_eq!(promise_in("The installer will proceed with the gate."), None);
+    assert_eq!(promise_in("Server đang chạy ở cổng 5173, em đang chờ anh quyết định."), None);
     assert_eq!(promise_in("Done: all 113 tests pass and the branch is committed."), None);
     assert_eq!(promise_in("Here is the summary you asked for."), None);
 }
@@ -32,7 +39,7 @@ fn a_delegated_chat_that_promised_is_woken_after_the_quiet_minutes() {
     let [StallAction::Wake { session_id, text, n, project_name, .. }] = due.as_slice() else { panic!("{due:?}") };
     assert_eq!((session_id.as_str(), *n, project_name.as_str()), ("c", 1, "ppm"));
     assert!(text.starts_with(STALL_WAKE_HEAD), "{text}");
-    assert!(text.contains("saying 'The three Waiting e2e scripts are running"), "{text}");
+    assert!(text.contains("saying 'I'll continue when they finish.'"), "{text}");
     assert!(text.contains("stall wake 1 of 2"), "{text}");
     assert!(s.due(30 * MIN, 10, &|_| Some(child())).is_empty(), "one wake per turn end");
 }
@@ -59,7 +66,7 @@ fn a_promise_counts_only_for_a_chat_opened_by_a_chat_or_woken_by_a_schedule() {
     s.turn_ended("c", 0, false, false, false, Some(PROMISE_TEXT), Some("ppm"));
     assert!(s.due(10 * MIN, 10, &|_| Some(user_chat.clone())).is_empty());
     // The same chat, woken by a schedule: yes.
-    s.message("c", "scheduled check", "schedule");
+    s.message("c", "scheduled check", "schedule", 0);
     s.turn_ended("c", 0, false, false, false, Some(PROMISE_TEXT), Some("ppm"));
     assert_eq!(s.due(10 * MIN, 10, &|_| Some(user_chat.clone())).len(), 1);
 }
@@ -102,7 +109,7 @@ fn two_wakes_in_a_row_then_the_owner_is_told_once_and_ppm_stops() {
         let [StallAction::Wake { n: got, text, .. }] = due.as_slice() else { panic!("{due:?}") };
         assert_eq!(*got, n);
         // The wake's own message keeps the count.
-        s.message("c", text, "ppm");
+        s.message("c", text, "ppm", t);
     }
     s.turn_ended("c", t, false, false, false, Some(PROMISE_TEXT), Some("ppm"));
     t += 10 * MIN;
@@ -113,11 +120,39 @@ fn two_wakes_in_a_row_then_the_owner_is_told_once_and_ppm_stops() {
     // Told once: quiet again changes nothing.
     s.turn_ended("c", t, false, false, false, Some(PROMISE_TEXT), Some("ppm"));
     assert!(s.due(t + 10 * MIN, 10, &|_| Some(child())).is_empty());
-    // Someone else's message is the chat's next real turn: the count starts again.
-    s.message("c", "Carry on with step 2.", "session");
+    // The owner's nudge does not start another round: the hold lasts until the user writes, or six hours.
+    s.message("c", "Carry on with step 2.", "session", t);
     s.turn_ended("c", t, false, false, false, Some(PROMISE_TEXT), Some("session"));
-    let due = s.due(t + 10 * MIN, 10, &|_| Some(child()));
-    assert!(matches!(due.as_slice(), [StallAction::Wake { n: 1, .. }]), "{due:?}");
+    assert!(s.due(t + 10 * MIN, 10, &|_| Some(child())).is_empty(), "held after the owner was told");
+    let later = t + TOLD_HOLD_MS;
+    s.message("c", "Carry on with step 2.", "session", later);
+    s.turn_ended("c", later, false, false, false, Some(PROMISE_TEXT), Some("session"));
+    let due = s.due(later + 10 * MIN, 10, &|_| Some(child()));
+    assert!(matches!(due.as_slice(), [StallAction::Wake { n: 1, .. }]), "six hours later: {due:?}");
+}
+
+#[test]
+fn the_users_own_message_lifts_the_hold_at_once() {
+    let mut s = StallWakes::default();
+    for n in 0..3 {
+        s.turn_ended("c", n * 10 * MIN, false, false, false, Some(PROMISE_TEXT), Some("ppm"));
+        let _ = s.due((n + 1) * 10 * MIN, 10, &|_| Some(child()));
+    }
+    s.turn_ended("c", 30 * MIN, false, false, false, Some(PROMISE_TEXT), Some("ppm"));
+    assert!(s.due(40 * MIN, 10, &|_| Some(child())).is_empty(), "held");
+    s.message("c", "Go on please.", "ws", 41 * MIN);
+    s.turn_ended("c", 41 * MIN, false, false, false, Some(PROMISE_TEXT), Some("session"));
+    assert_eq!(s.due(51 * MIN, 10, &|_| Some(child())).len(), 1);
+}
+
+#[test]
+fn a_turn_the_user_typed_that_ends_asking_the_user_waits_on_the_user() {
+    let mut s = StallWakes::default();
+    s.turn_ended("c", 0, false, false, false, Some("Option A or B?"), Some("ws"));
+    assert!(s.due(10 * MIN, 10, &|_| Some(on_task())).is_empty());
+    // A delegated turn that ends with a question is not the user's to answer: the task signal still counts.
+    s.turn_ended("c", 0, false, false, false, Some("Option A or B?"), Some("session"));
+    assert_eq!(s.due(10 * MIN, 10, &|_| Some(on_task())).len(), 1);
 }
 
 #[test]

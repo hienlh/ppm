@@ -133,9 +133,15 @@ fn active_task_ref(db: &Connection, key: &str, session: &str, project_name: &str
     number.map(|n| crate::assistant::telegram::tasks_deck::format_task_ref(n, project_name))
 }
 
-/// Whether an enabled session schedule will start a turn of this chat.
+/// Whether an enabled session schedule will start a turn of this chat within the hour (one whose next run cannot be
+/// read counts too: PPM would rather not wake a chat that may be woken anyway).
 fn has_session_schedule(db: &Connection, session: &str) -> bool {
-    exists(db, "SELECT EXISTS(SELECT 1 FROM schedules WHERE kind='session' AND enabled=1 AND session_id IN ALIASES)", session)
+    exists(
+        db,
+        "SELECT EXISTS(SELECT 1 FROM schedules WHERE kind='session' AND enabled=1 AND session_id IN ALIASES
+           AND coalesce(julianday(next_fire_at) <= julianday('now', '+60 minutes'), 1))",
+        session,
+    )
 }
 
 /// What PPM's own wakes read about a chat from the database (ppm/371): its project, its In-progress task, who opened

@@ -473,6 +473,8 @@ async fn call_inner(
             .settle(&to.original, Some(&from.original), reply)
             > 0
         {
+            // The answer to a chat blocked in `wait: true`: it settles any wait chain and opens none (ppm/371).
+            crate::tasks::child_alerts::chat_message_sent(&from.id, &to.id, message, true);
             return Ok(("inserted", None));
         }
         let wait = if args["wait"] == true {
@@ -503,6 +505,8 @@ async fn call_inner(
             None,
         )
         .await?;
+        // A message that asks for an answer opens a wait chain; any message answers the receiver's (ppm/371).
+        crate::tasks::child_alerts::chat_message_sent(&from.id, &to.id, message, args["wait"] == true);
         let title: String = from.title.chars().scan(0, |units, c| {
             *units += c.len_utf16();
             (*units <= 160).then_some(c)
@@ -542,8 +546,6 @@ async fn call_inner(
     .await;
     let (delivered, wait) = match outcome {
         Ok(v) => {
-            // A message that asks for an answer opens a wait chain; any message answers the receiver's (ppm/371).
-            crate::tasks::child_alerts::chat_message_sent(&from.id, &to.id, message, args["wait"] == true);
             if let Some(claim) = manager_body_claim {
                 claim.keep();
             }

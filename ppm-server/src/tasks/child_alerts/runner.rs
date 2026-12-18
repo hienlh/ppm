@@ -50,6 +50,9 @@ pub(crate) trait Env: AlertDeps + TellerEnv + Send + Sync {
 struct OwnWakes {
     stalls: StallWakes,
     chains: WaitChains,
+    /// What the managers must hear of these wakes and have not heard yet: given to the teller every tick until it
+    /// tells them (a busy manager is asked again, then gets a card), as the alerts' own findings are.
+    untold: Vec<Finding>,
 }
 
 pub(crate) struct Runner {
@@ -105,12 +108,13 @@ impl Runner {
             Lifecycle::TurnEnded { session_id, outcome, cancelled_by, turn_still_running, final_text, origin, .. } => {
                 let id = env.resolve(session_id);
                 let stopped = cancelled_by.is_some() || *outcome == Outcome::Stopped;
-                w.stalls.turn_ended(&id, now, *turn_still_running, stopped, *outcome == Outcome::Failed, final_text.as_deref(), origin.as_deref());
-                w.chains.turn_ended(&id, now, *turn_still_running);
+                let failed = *outcome == Outcome::Failed;
+                w.stalls.turn_ended(&id, now, *turn_still_running, stopped, failed, final_text.as_deref(), origin.as_deref());
+                w.chains.turn_ended(&id, now, *turn_still_running, stopped || failed);
             }
             Lifecycle::UserMessage { session_id, text, origin, .. } => {
                 let id = env.resolve(session_id);
-                w.stalls.message(&id, text, origin);
+                w.stalls.message(&id, text, origin, now);
                 w.chains.message(&id);
             }
             Lifecycle::Woken { session_id, .. } => w.stalls.woken(&env.resolve(session_id)),
@@ -155,7 +159,16 @@ impl Runner {
         if !news.is_empty() {
             env.tell_assistant(news);
         }
-        findings.extend(self.own_wakes(now).await);
+        let fresh = self.own_wakes(now).await;
+        {
+            let mut w = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+            for f in fresh {
+                let key = finding_key(&f);
+                w.untold.retain(|u| finding_key(u) != key);
+                w.untold.push(f);
+            }
+            findings.extend(w.untold.iter().cloned());
+        }
         // A finding no longer due (its chat moved on) is not asked about again.
         let keys: HashSet<String> = findings.iter().map(finding_key).collect();
         teller.retry.retain(|k, _| keys.contains(k));
@@ -166,7 +179,11 @@ impl Runner {
                 None => projects.push((f.project_key.clone(), vec![f])),
             }
         }
-        let told = |f: &Finding| self.alerts.lock().unwrap_or_else(|e| e.into_inner()).told(f);
+        let told = |f: &Finding| {
+            self.alerts.lock().unwrap_or_else(|e| e.into_inner()).told(f);
+            let key = finding_key(f);
+            self.wakes.lock().unwrap_or_else(|e| e.into_inner()).untold.retain(|u| finding_key(u) != key);
+        };
         for (key, list) in projects {
             teller.tell(env, &key, list, &told).await;
         }

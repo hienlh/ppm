@@ -150,7 +150,10 @@ impl Env for LiveEnv {
             Some("card")
         } else if let Some(blocker) = self.0.chats.wake_blocker(session_id) {
             Some(blocker)
-        } else if self.0.memory_waits.is_waiting(session_id) {
+        } else if self.0.memory_waits.is_waiting(session_id)
+            // A wait asked under another id the chat went by (a Codex thread id) is the same chat's.
+            || self.0.memory_waits.list().iter().any(|w| self.0.chats.canonical_of(&w.session_id) == session_id)
+        {
             Some("memory_wait")
         } else {
             facts.waker

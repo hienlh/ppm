@@ -24,7 +24,7 @@ fn messages_that_ask_for_an_answer_are_told_from_those_that_do_not() {
 fn b_quiet_past_the_minutes_is_woken_once_saying_who_waits() {
     let mut w = WaitChains::default();
     w.sent("a", "b", "Install it, then report back.", false, 0);
-    w.turn_ended("b", 2 * MIN, false);
+    w.turn_ended("b", 2 * MIN, false, false);
     assert!(w.due(16 * MIN, 15, &|_| Some(idle()), &title).is_empty(), "quiet since b's turn end at 2 min");
     let due = w.due(17 * MIN, 15, &|_| Some(idle()), &title);
     let [wake] = due.as_slice() else { panic!("{due:?}") };
@@ -88,4 +88,16 @@ fn edges_follow_renamed_chats_and_expire_after_a_day() {
     assert_eq!(w.open(), vec![("a".to_owned(), "b".to_owned(), 0)]);
     assert!(w.due(25 * 60 * MIN, 15, &|_| Some(ChatFacts { waker: Some("card"), ..idle() }), &title).is_empty());
     assert!(w.open().is_empty(), "a day old");
+}
+
+#[test]
+fn b_stopped_or_failed_after_the_message_is_never_woken() {
+    let mut w = WaitChains::default();
+    w.sent("a", "b", "Done yet?", false, 0);
+    w.turn_ended("b", MIN, false, true);
+    assert!(w.due(30 * MIN, 15, &|_| Some(idle()), &title).is_empty(), "the user stopped b");
+    assert!(w.open().is_empty(), "that edge is dropped");
+    // A stop before the message does not count against a later one.
+    w.sent("a", "b", "Now?", false, 2 * MIN);
+    assert_eq!(w.due(30 * MIN, 15, &|_| Some(idle()), &title).len(), 1);
 }

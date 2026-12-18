@@ -50,11 +50,11 @@ pub(crate) struct ChatFacts {
 static PROMISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)
-        \b(i['’]?ll|i\s+will|will)\s+(continue|carry\s+on|resume|report\s+back|get\s+back|check\s+back|pick\s+(it|this|that)\s+up|follow\s+up|be\s+notified|get\s+notified|proceed)\b
+        \b(i['’]?ll|i\s+will)\s+(continue|carry\s+on|resume|report\s+back|get\s+back|check\s+back|pick\s+(it|this|that)\s+up|follow\s+up|be\s+notified|get\s+notified)\b
         | \b(once|when|after)\s+(it|they|the\s+\w+|this|that|both|all|each)\b[^.\n]{0,60}\b(finish(es|ed)?|done|complete[sd]?|ends?|returns?|arrives?|lands?|pass(es)?)\b
-        | \b(still|now|is|are)\s+running\b
-        | \bwaiting\s+(for|on)\b
-        | sẽ\s+tiếp\s+tục | khi\s+(nào\s+)?(chạy\s+)?xong | xong\s+(thì|rồi)\s+(em|tôi|mình) | đang\s+chạy | đang\s+(chờ|đợi) | báo\s+lại\s+khi
+        | \bstill\s+running\b
+        | \b(i['’]?m|i\s+am)\s+waiting\s+(for|on)\s+(it|them|the\s+(build|run|tests?|job|e2e|copy|upload|install|mac|gate|results?))\b
+        | sẽ\s+tiếp\s+tục | khi\s+(nào\s+)?(chạy\s+)?xong | xong\s+(thì|rồi)\s+(em|tôi|mình) | báo\s+lại\s+khi
         ",
     )
     .expect("promise pattern")
@@ -80,14 +80,25 @@ struct Watch {
     origin: Option<String>,
 }
 
+/// After its owner was told, a chat is not stall-woken again until the user writes to it or this long has passed: the
+/// owner's own nudge must not start another round of wakes, or a chat stuck on something that never ends is woken all
+/// night.
+pub(crate) const TOLD_HOLD_MS: i64 = 6 * 60 * 60_000;
+
 #[derive(Clone, Debug, Default)]
 struct ChatState {
     watch: Option<Watch>,
     streak: u32,
-    /// The owner was told; nothing more until the chat's next real turn.
-    told: bool,
+    /// When the owner was told; see [`TOLD_HOLD_MS`].
+    told_at: Option<i64>,
     /// The last thing that started a turn was a schedule.
     by_schedule: bool,
+}
+
+impl ChatState {
+    fn held(&self, now: i64) -> bool {
+        self.told_at.is_some_and(|t| now - t < TOLD_HOLD_MS)
+    }
 }
 
 /// What the runner should do for one chat.
@@ -118,8 +129,10 @@ impl StallWakes {
         if still_running {
             return;
         }
+        // A turn the user typed that ends asking the user something waits on the user, as a card would.
+        let asks_user = by_user(origin) && final_text.is_some_and(|t| t.trim_end().ends_with('?'));
         let st = self.state(id);
-        st.watch = if stopped || failed {
+        st.watch = if stopped || failed || asks_user {
             None
         } else {
             Some(Watch { ended_at: now, promise: final_text.and_then(promise_in), origin: origin.map(str::to_owned) })
@@ -127,15 +140,17 @@ impl StallWakes {
     }
 
     /// A message reached the chat. PPM's own stall wake keeps the count; anything else is someone else's turn and
-    /// starts it again.
-    pub(crate) fn message(&mut self, id: &str, text: &str, origin: &str) {
+    /// starts it again. Only the user's own message lifts the hold after the owner was told.
+    pub(crate) fn message(&mut self, id: &str, text: &str, origin: &str, now: i64) {
         let st = self.state(id);
         st.watch = None;
         if text.starts_with(STALL_WAKE_HEAD) {
             return;
         }
         st.streak = 0;
-        st.told = false;
+        if by_user(Some(origin)) || !st.held(now) {
+            st.told_at = None;
+        }
         st.by_schedule = origin == "schedule";
     }
 
@@ -143,7 +158,6 @@ impl StallWakes {
     pub(crate) fn woken(&mut self, id: &str) {
         if let Some(st) = self.chats.get_mut(id) {
             st.streak = 0;
-            st.told = false;
         }
     }
 
@@ -174,7 +188,7 @@ impl StallWakes {
                 s.watch = None;
             }
             let Some(f) = facts(&id) else { continue };
-            if f.excluded || f.waker.is_some() || st.told {
+            if f.excluded || f.waker.is_some() || st.held(now) {
                 continue;
             }
             // The promise counts for a chat another chat opened or a schedule woke, never for a turn the user typed.
@@ -185,7 +199,8 @@ impl StallWakes {
             let why = duty_words(f.active_task.as_deref(), promise.as_deref());
             if st.streak >= MAX_STALL_WAKES {
                 if let Some(s) = self.chats.get_mut(&id) {
-                    s.told = true;
+                    s.told_at = Some(now);
+                    s.streak = 0;
                 }
                 let reason = format!(
                     "went quiet {} min ago {why}, with nothing that will wake it; PPM woke it {} times and it went quiet again each time, so PPM stopped waking it",

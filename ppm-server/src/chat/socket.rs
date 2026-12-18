@@ -1812,6 +1812,17 @@ impl Chats {
                     s
                 })
                 .collect();
+            let tasks: Vec<Value> = p
+                .live_tasks
+                .iter()
+                .cloned()
+                .map(|mut t| {
+                    if let Some(d) = t["description"].as_str().map(crate::logs::redact::redact_log_text) {
+                        t["description"] = json!(d);
+                    }
+                    t
+                })
+                .collect();
             let background = !p.running_tasks.is_empty() || !p.live_tasks.is_empty() || !shells.is_empty();
             if !background && !p.background_followup_active && !p.warm {
                 continue;
@@ -1829,7 +1840,7 @@ impl Chats {
                 "provider": handle.provider.as_str(),
                 "phase": state["phase"],
                 "cliHeld": held,
-                "backgroundTasks": p.live_tasks,
+                "backgroundTasks": tasks,
                 "runningShells": shells,
                 "taskEndsNotYetAnswered": p.task_ends.len(),
             });
@@ -6650,6 +6661,8 @@ impl Turn {
         // The running turn was opened by a background task's notification (an ended turn the CLI carries on with),
         // not by a prompt: its result is that turn's end, even an empty one.
         let mut notification_turn=false;
+        // The task ends a notification turn opened to answer: only those are settled by its result (ppm/371).
+        let mut followup_ids=Vec::<String>::new();
         let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
         struct PendingClaudeApproval {
             hook: bool,
@@ -7457,6 +7470,7 @@ impl Turn {
                                     self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
                                     return Ok(());
                                 }
+                                followup_ids=self.preview.lock().unwrap().task_ends.iter().map(|e|e.task_id.clone()).collect();
                                 self.note_turn_without_message(); turn=uuid::Uuid::new_v4().to_string(); ended=false; notification_turn=true;
                             }
                         }
@@ -8106,7 +8120,8 @@ impl Turn {
                             continue 'frames;
                         }
                         // The CLI answered the task ends itself: nothing is left for PPM's own note (ppm/371).
-                        if notification_turn {self.preview.lock().unwrap().task_ends.clear();}
+                        // A task that ended during this turn may still get a follow-up of its own: it is kept.
+                        if notification_turn {self.preview.lock().unwrap().task_ends.retain(|e|!followup_ids.contains(&e.task_id));}
                         notification_turn=false;
                         grace=None;background_request=None;progressed=false;
                         let ended_in_error=std::mem::take(&mut turn_ended_in_error);
@@ -8572,6 +8587,11 @@ impl Turn {
             let mut p = self.preview.lock().unwrap();
             (std::mem::take(&mut p.task_ends), p.canonical.clone().unwrap_or_else(|| self.id.clone()))
         };
+        if ends.is_empty() {
+            // The CLI started a turn of its own for something else PPM did not hear of: nothing true to tell the chat.
+            log_info!("chat", "session={session} CLI closed ({why}) with no background task end heard: no note sent");
+            return;
+        }
         let now = jiff::Timestamp::now().as_millisecond();
         let reason_text = if why == "idle_output" {
             "your CLI could not answer it: PPM had already set your CLI aside between turns and closed it when it started a turn of its own"

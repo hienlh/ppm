@@ -31,6 +31,8 @@ struct Fake {
     notes: Mutex<Vec<(String, String)>>,
     /// Lines of the manager's wakes.
     manager_lines: Mutex<Vec<String>>,
+    /// How the manager's wake goes.
+    manager_answer: Mutex<WakeOutcome>,
 }
 
 impl AlertDeps for Fake {
@@ -54,7 +56,8 @@ impl TellerEnv for Fake {
     }
     fn wake(&self, _: &str, lines: Vec<String>) -> BoxFut<WakeOutcome> {
         self.manager_lines.lock().unwrap().extend(lines);
-        Box::pin(async { WakeOutcome::Sent })
+        let answer = self.manager_answer.lock().unwrap().clone();
+        Box::pin(async move { answer })
     }
     fn post_card(&self, _: &str, _: &str, _: Option<String>, _: String, _: String, _: Vec<Value>) {}
 }
@@ -97,6 +100,7 @@ fn rig() -> (Arc<Fake>, Arc<Runner>) {
         waker: Mutex::new(None),
         notes: Mutex::default(),
         manager_lines: Mutex::default(),
+        manager_answer: Mutex::new(WakeOutcome::Sent),
     });
     let runner = Runner::new(fake.clone());
     (fake, runner)
@@ -221,4 +225,24 @@ async fn the_manager_waiting_on_its_child_is_not_told_about_itself() {
     runner.tick().await;
     assert_eq!(fake.notes.lock().unwrap().len(), 1);
     assert!(runner.watch_snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn a_busy_manager_hears_of_it_at_a_later_tick() {
+    let (fake, runner) = rig();
+    *fake.manager_answer.lock().unwrap() = WakeOutcome::Busy;
+    runner.on_send(PEER, CHILD, "Which tip? Reply please.", false);
+    advance(&fake, 15 * MIN);
+    runner.tick().await;
+    assert_eq!(fake.notes.lock().unwrap().len(), 1, "the child is woken at once");
+    let said = |f: &Fake| f.manager_lines.lock().unwrap().iter().filter(|l| l.contains("has waited")).count();
+    assert_eq!(said(&fake), 1, "tried while the manager was busy");
+    *fake.manager_answer.lock().unwrap() = WakeOutcome::Sent;
+    advance(&fake, MIN);
+    runner.tick().await;
+    assert_eq!(said(&fake), 2, "asked again once the manager is free");
+    advance(&fake, MIN);
+    runner.tick().await;
+    assert_eq!(said(&fake), 2, "told: not again");
+    assert_eq!(fake.notes.lock().unwrap().len(), 1, "and the child is not woken again");
 }

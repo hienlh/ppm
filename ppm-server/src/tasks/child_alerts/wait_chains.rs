@@ -62,8 +62,8 @@ pub(crate) struct ChainWake {
 #[derive(Default)]
 pub(crate) struct WaitChains {
     edges: Vec<Edge>,
-    /// When each chat's last turn ended.
-    ended_at: Ordered<i64>,
+    /// When each chat's last turn ended, and whether it was stopped or failed.
+    ended_at: Ordered<(i64, bool)>,
 }
 
 impl WaitChains {
@@ -87,9 +87,11 @@ impl WaitChains {
         self.edges.retain(|e| e.from != id);
     }
 
-    pub(crate) fn turn_ended(&mut self, id: &str, now: i64, still_running: bool) {
+    /// `cut`: the turn was stopped (by the user or anyone) or failed; a chat left like that is never woken for an
+    /// edge that was open by then.
+    pub(crate) fn turn_ended(&mut self, id: &str, now: i64, still_running: bool, cut: bool) {
         if !still_running {
-            self.ended_at.note(id, now);
+            self.ended_at.note(id, (now, cut));
             self.ended_at.bound(MAX_EDGES);
         }
     }
@@ -121,7 +123,13 @@ impl WaitChains {
         let mut out = Vec::new();
         let mut done = Vec::new();
         for (i, e) in self.edges.iter().enumerate() {
-            let quiet_since = self.ended_at.get(&e.to).copied().map_or(e.at, |end| end.max(e.at));
+            let last_end = self.ended_at.get(&e.to).copied();
+            // B's turn after the message was stopped or failed: waking it would undo a stop or re-run a failure.
+            if last_end.is_some_and(|(at, cut)| cut && at >= e.at) {
+                done.push(i);
+                continue;
+            }
+            let quiet_since = last_end.map_or(e.at, |(end, _)| end.max(e.at));
             if now - quiet_since < quiet_ms {
                 continue;
             }
