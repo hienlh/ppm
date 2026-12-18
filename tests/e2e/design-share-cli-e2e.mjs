@@ -27,6 +27,7 @@ for (const k of Object.keys(env)) if (/^(PPM_|CLAUDE|ANTHROPIC)/i.test(k)) delet
 Object.assign(env, { HOME: home, USERPROFILE: home, PPM_RS_HOME: rsHome, PPM_RS_PORT: String(port), RUST_BACKTRACE: "1" });
 
 const server = spawn(bin, [], { cwd: out, env, stdio: ["ignore", "inherit", "inherit"] });
+console.log("scratch server pid", server.pid);
 let exited = false;
 server.on("exit", () => { exited = true; });
 process.on("exit", () => { if (!exited) { try { process.kill(server.pid); } catch { /* gone */ } } });
