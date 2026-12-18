@@ -277,33 +277,88 @@ fn leftover_name(key: &str) -> &'static str {
     }
 }
 
-/// True when `pid` runs 0.27's `mode` (`__edge__`, `__serve__`…): see [`ts_mode_from`].
+/// True when `pid` provably runs PPM 0.27's `mode` (`__edge__`, `__serve__`…): see [`ts_mode_from`].
 fn is_ts_mode(pid: u32, mode: &str, h: &Handover) -> bool {
     let seen = proc_info::args(pid).map(|args| Seen {
         args,
-        other_binary: proc_info::runs_other_binary(pid, h.own_exe.as_deref()),
-        started_before_self: h.fresh && proc_info::started_before(pid, h.own_pid),
+        exe: proc_info::exe(pid),
+        started_before_self: proc_info::started_before(pid, h.own_pid),
     });
-    ts_mode_from(seen.as_ref(), mode)
+    ts_mode_from(seen.as_ref(), mode, h.own_exe.as_deref(), h.fresh, &in_ppm_package)
 }
 
 /// What the takeover learns about one PID that 0.27's status names.
 #[derive(Clone, Debug, Default)]
 struct Seen {
     args: Vec<String>,
-    /// Its executable is not this binary (`bun` running 0.27's code, a Linux binary marked `(deleted)`).
-    other_binary: bool,
-    /// It was started before this process, in a folder where this build has never run (`Handover::fresh`). A 0.27
-    /// install made from its compiled binary runs from the path the release archive has just put this binary at, so on
-    /// macOS and Windows its executable reads the same as this one's; only its age tells it apart. Once this build has a
-    /// database there, an older PPM process is as likely this build's own running server, and age says nothing.
+    /// The executable's path as the process table gives it (Linux marks a replaced file ` (deleted)`; Windows gives the
+    /// renamed path, `ppm.exe.old` after 0.27's own updater swapped it).
+    exe: Option<PathBuf>,
     started_before_self: bool,
 }
 
-/// A PID runs 0.27's `mode` when the word is one of its arguments and it is not this build: another binary, or one
-/// older than this process.
-fn ts_mode_from(seen: Option<&Seen>, mode: &str) -> bool {
-    seen.is_some_and(|s| s.args.iter().any(|a| a == mode) && (s.other_binary || s.started_before_self))
+/// Whether a process is PPM 0.27 running `mode`. The mode word must be one of its arguments, and one of two proofs must
+/// hold; neither a process's age nor the folder alone ever counts:
+/// - **its code is 0.27's TypeScript**: an argument is a `.ts` file under `src/` of an installed `@hienlh/ppm` package
+///   (`bun run <pkg>/src/services/edge-forwarder.ts __edge__ …`, `<pkg>/src/server/index.ts __serve__ …`), checked
+///   against that package's own `package.json` (`is_ppm_entry`);
+/// - **its executable is this binary's path**, which 0.27 installed from its compiled binary (`install.sh`,
+///   `install.ps1`) ran from until its updater put this binary there: the same path once ` (deleted)` (Linux) or `.old`
+///   (Windows) is taken off. This build's own processes run from that path too, so this proof also needs the process to
+///   have started before this one, in a folder where this build has no database yet (`Handover::fresh`): the takeover
+///   runs before this supervisor starts anything.
+fn ts_mode_from(
+    seen: Option<&Seen>,
+    mode: &str,
+    own_exe: Option<&Path>,
+    fresh: bool,
+    is_ppm_entry: &dyn Fn(&Path) -> bool,
+) -> bool {
+    let Some(s) = seen else { return false };
+    if !s.args.iter().any(|a| a == mode) {
+        return false;
+    }
+    let ts_code = s.args.iter().any(|a| is_ts_entry(a) && is_ppm_entry(Path::new(a)));
+    let same_binary = || match (s.exe.as_deref(), own_exe) {
+        (Some(exe), Some(own)) => same_path(&strip_replaced_marks(exe), own),
+        _ => false,
+    };
+    ts_code || (fresh && s.started_before_self && same_binary())
+}
+
+/// A TypeScript entry file of a source tree (`…/src/…/*.ts`).
+fn is_ts_entry(arg: &str) -> bool {
+    let a = arg.replace('\\', "/");
+    a.ends_with(".ts") && a.contains("/src/")
+}
+
+/// True when `entry` lies in an installed `@hienlh/ppm` package: the folder holding its `src/` has a `package.json`
+/// naming that package.
+fn in_ppm_package(entry: &Path) -> bool {
+    entry.ancestors().skip(1).take(8).any(|dir| {
+        dir.join("src").is_dir()
+            && fs::read(dir.join("package.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .is_some_and(|pkg| pkg["name"] == crate::ops::upgrade::NPM_PACKAGE)
+    })
+}
+
+/// A replaced executable's path as the process table shows it, with the mark of the replacement taken off.
+fn strip_replaced_marks(exe: &Path) -> PathBuf {
+    let s = exe.to_string_lossy();
+    let s = s.strip_suffix(" (deleted)").unwrap_or(&s);
+    let s = s.strip_suffix(".old").unwrap_or(s);
+    PathBuf::from(s)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = s.strip_prefix("//?/").unwrap_or(&s).to_owned();
+        if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s }
+    };
+    norm(a) == norm(b)
 }
 
 fn stop(pid: u32) -> bool {
@@ -370,7 +425,7 @@ fn pid_at(status: &Map<String, Value>, key: &str) -> Option<u32> {
 /// What the process table says about one PID.
 #[cfg(unix)]
 mod proc_info {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     /// Unix always has a process table to read (`/proc`, or `ps`).
     pub fn readable() -> bool {
@@ -457,13 +512,6 @@ mod proc_info {
         exe(pid).is_some_and(|p| p.file_name().is_some_and(|n| n == "cloudflared"))
     }
 
-    /// Its executable is not `own_exe` (an unknown one counts as another).
-    pub fn runs_other_binary(pid: u32, own_exe: Option<&Path>) -> bool {
-        match (exe(pid), own_exe) {
-            (Some(exe), Some(own)) => exe != own,
-            _ => true,
-        }
-    }
 }
 
 /// Windows: one read of the process table (`NtQuerySystemInformation`) per question, and a process's command line read
@@ -471,7 +519,7 @@ mod proc_info {
 #[cfg(windows)]
 mod proc_info {
     use crate::win_proc_tree::reaper::{read_windows_process_list, ProcessEntry};
-    use std::path::Path;
+    use std::path::PathBuf;
 
     fn entry(pid: u32) -> Option<ProcessEntry> {
         read_windows_process_list()?.into_iter().find(|e| e.pid == pid)
@@ -501,14 +549,40 @@ mod proc_info {
         entry(pid).is_some_and(|e| e.name == "cloudflared")
     }
 
-    /// The process table names images, not paths (`bun`, `ppm`): 0.27 run through Bun is another binary, and 0.27's
-    /// own compiled `ppm.exe` reads the same as this one (its age tells it apart, `Seen::started_before_self`).
-    pub fn runs_other_binary(pid: u32, own_exe: Option<&Path>) -> bool {
-        let own = own_exe
-            .and_then(Path::file_stem)
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_else(|| "ppm".into());
-        entry(pid).is_none_or(|e| e.name != own)
+    /// The executable's full path (`QueryFullProcessImageNameW`, which follows a rename: 0.27's updater leaves its
+    /// running `ppm.exe` as `ppm.exe.old`), read on a handle whose creation time matches the table's, so a PID reused
+    /// since the table was read is never described.
+    pub fn exe(pid: u32) -> Option<PathBuf> {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStringExt;
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime(u32, u32);
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn CloseHandle(h: *mut c_void) -> i32;
+            fn QueryFullProcessImageNameW(h: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+            fn GetProcessTimes(h: *mut c_void, c: *mut FileTime, e: *mut FileTime, k: *mut FileTime, u: *mut FileTime) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let created = entry(pid)?.create_time_100ns;
+        // SAFETY: plain Win32 calls on a handle opened and closed here; the buffer outlives the call that fills it.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let (mut c, mut e, mut k, mut u) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+            let same = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0
+                && created != 0
+                && ((c.1 as u64) << 32 | c.0 as u64) == created;
+            let mut buf = vec![0u16; 32_768];
+            let mut len = buf.len() as u32;
+            let ok = same && QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(h);
+            ok.then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])))
+        }
     }
 }
 
@@ -556,19 +630,53 @@ fn split_windows_args(line: &str) -> Vec<String> {
 mod identity_tests {
     use super::*;
 
-    fn seen(args: &[&str], other_binary: bool, started_before_self: bool) -> Seen {
-        Seen { args: args.iter().map(|a| (*a).to_owned()).collect(), other_binary, started_before_self }
+    fn seen(args: &[&str], exe: Option<&str>, started_before_self: bool) -> Seen {
+        Seen { args: args.iter().map(|a| (*a).to_owned()).collect(), exe: exe.map(PathBuf::from), started_before_self }
     }
 
-    /// 0.27 through Bun, or 0.27's own compiled binary at the path this one now has (older than this process), is
-    /// 0.27's; this build's own processes (same binary, not older) and anything without the mode word are not.
+    const OWN: &str = "/home/u/.ppm/bin/ppm";
+    fn judge(s: &Seen, fresh: bool) -> bool {
+        // Only `/opt/g/@hienlh/ppm/src/…` is an installed `@hienlh/ppm` package here.
+        ts_mode_from(Some(s), "__edge__", Some(Path::new(OWN)), fresh, &|p| p.starts_with("/opt/g/@hienlh/ppm"))
+    }
+
+    /// 0.27 run by Bun from an installed `@hienlh/ppm` package, or 0.27's compiled binary at the very path this binary
+    /// now has (marked replaced, older than this process, no database of this build yet): 0.27's, and nothing else.
     #[test]
-    fn a_ts_mode_is_the_word_plus_another_binary_or_an_older_process() {
-        assert!(ts_mode_from(Some(&seen(&["bun", "run", "x/src/index.ts", "__edge__"], true, false)), "__edge__"));
-        assert!(ts_mode_from(Some(&seen(&[r"C:\Users\u\.ppm\bin\ppm.exe", "__edge__"], false, true)), "__edge__"));
-        assert!(!ts_mode_from(Some(&seen(&["ppm", "__edge__"], false, false)), "__edge__"));
-        assert!(!ts_mode_from(Some(&seen(&["sleep", "60"], true, true)), "__edge__"));
-        assert!(!ts_mode_from(None, "__edge__"));
+    fn only_a_proof_of_027s_code_or_binary_counts() {
+        let bun = ["/usr/bin/bun", "run", "/opt/g/@hienlh/ppm/src/services/edge-forwarder.ts", "__edge__", "8080"];
+        assert!(judge(&seen(&bun, Some("/usr/bin/bun"), false), false));
+        assert!(judge(&seen(&[OWN, "__edge__", "8080"], Some("/home/u/.ppm/bin/ppm (deleted)"), true), true));
+        assert!(judge(&seen(&[OWN, "__edge__"], Some("/home/u/.ppm/bin/ppm.old"), true), true));
+        assert!(judge(&seen(&[OWN, "__edge__"], Some(OWN), true), true));
+
+        // An unrelated older process: the mode word, older than this one, in a fresh folder, but another program.
+        assert!(!judge(&seen(&["/usr/bin/sh", "-c", "x", "__edge__"], Some("/usr/bin/sh"), true), true));
+        // Bun running a .ts file that is not in a `@hienlh/ppm` package.
+        let other_ts = ["/usr/bin/bun", "run", "/home/u/app/src/edge.ts", "__edge__"];
+        assert!(!judge(&seen(&other_ts, Some("/usr/bin/bun"), true), true));
+        // This binary's path, but not older than this process, or in a folder this build already uses: this build's own.
+        assert!(!judge(&seen(&[OWN, "__edge__"], Some(OWN), false), true));
+        assert!(!judge(&seen(&[OWN, "__edge__"], Some(OWN), true), false));
+        // An unknown executable never proves the second case; no mode word, nothing at all.
+        assert!(!judge(&seen(&[OWN, "__edge__"], None, true), true));
+        assert!(!judge(&seen(&bun[..3], Some("/usr/bin/bun"), true), true));
+        assert!(!ts_mode_from(None, "__edge__", Some(Path::new(OWN)), true, &|_| true));
+    }
+
+    #[test]
+    fn a_ppm_package_is_read_from_its_own_package_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("node_modules/@hienlh/ppm");
+        fs::create_dir_all(pkg.join("src/services")).unwrap();
+        let entry = pkg.join("src/services/edge-forwarder.ts");
+        assert!(!in_ppm_package(&entry), "no package.json");
+        fs::write(pkg.join("package.json"), r#"{"name":"left-pad"}"#).unwrap();
+        assert!(!in_ppm_package(&entry), "another package");
+        fs::write(pkg.join("package.json"), r#"{"name":"@hienlh/ppm","version":"0.27.3"}"#).unwrap();
+        assert!(in_ppm_package(&entry));
+        assert!(is_ts_entry(r"C:\Users\u\.bun\install\global\node_modules\@hienlh\ppm\src\index.ts"));
+        assert!(!is_ts_entry("/opt/x/src/index.js") && !is_ts_entry("/opt/x/lib/index.ts"));
     }
 
     #[test]
@@ -669,9 +777,29 @@ mod tests {
         p
     }
 
-    /// A process whose arguments carry a 0.27 mode word (`sh -c 'sleep 60; :' __edge__ …`: `$0` is the word, and the
-    /// `:` keeps sh from exec'ing sleep in its place).
+    /// An installed `@hienlh/ppm` package of 0.27 (its `package.json` and `src/`), shared by the tests of this process.
+    fn ts_package() -> PathBuf {
+        static PKG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        PKG.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("ppm285-ts-pkg-{}", std::process::id())).join("node_modules/@hienlh/ppm");
+            fs::create_dir_all(dir.join("src/services")).unwrap();
+            fs::write(dir.join("package.json"), r#"{"name":"@hienlh/ppm","version":"0.27.3"}"#).unwrap();
+            dir
+        })
+        .clone()
+    }
+
+    /// 0.27 running a mode the way Bun runs it, `<runtime> <pkg>/src/services/edge-forwarder.ts __edge__ …`: here
+    /// `sh -c 'sleep 60; :' <entry> __edge__ 8080` (`$0` is the entry, `$1` the word; the `:` keeps sh from exec'ing
+    /// sleep in its place).
     fn ts_mode(mode: &str) -> Proc {
+        let entry = ts_package().join("src/services/edge-forwarder.ts");
+        let entry = entry.to_string_lossy().into_owned();
+        settled(Proc(Command::new("sh").args(["-c", "sleep 60; :", &entry, mode, "8080"]).stdin(Stdio::null()).spawn().unwrap()))
+    }
+
+    /// A program that merely has the mode word among its arguments, as anything on the machine could.
+    fn lookalike(mode: &str) -> Proc {
         settled(Proc(Command::new("sh").args(["-c", "sleep 60; :", mode, "8080"]).stdin(Stdio::null()).spawn().unwrap()))
     }
 
@@ -721,6 +849,26 @@ mod tests {
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert!(lines[0].starts_with("Stopped PPM 0.27's edge forwarder"), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains(&format!("shareHostPid {} is now another process", stranger.pid()))));
+    }
+
+    /// The safety case: a process older than this one, in a folder where this build has no database yet, carrying the
+    /// mode word and named by 0.27's status, is still left alone when nothing proves it is 0.27's (not 0.27's code, not
+    /// this binary's path). Age and folder never count on their own.
+    #[test]
+    fn an_unrelated_older_process_survives_the_takeover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let older = lookalike("__edge__");
+        // A process started after it plays this supervisor, so `older` really is the older one.
+        let me = settled(Proc(Command::new("sleep").arg("60").spawn().unwrap()));
+        let mut h = handover(tmp.path());
+        h.own_pid = me.pid();
+        h.fresh = true;
+        assert!(proc_info::started_before(older.pid(), me.pid()));
+        let status = status_of(serde_json::json!({ "edgePid": older.pid(), "pid": older.pid() }));
+        let lines = stop_leftovers(&status, &h);
+        assert!(super::super::is_pid_running(older.pid()), "{lines:?}");
+        assert_eq!(lines, vec![format!("PPM 0.27's edgePid {} is now another process; left alone", older.pid())]);
+        assert_eq!(still_running(&status, &h), None);
     }
 
     /// A live 0.27 server or supervisor stops the start; a dead PID, or one that is no longer 0.27's, does not.
