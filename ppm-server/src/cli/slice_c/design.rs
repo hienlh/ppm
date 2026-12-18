@@ -30,7 +30,7 @@ fn design_leaf(spec: &str, desc: &str) -> Cmd {
 pub(super) fn family() -> Cmd {
     Cmd::new(
         "design",
-        "A project's designs: list, create, rename, delete, history, restore, export, share",
+        "A project's designs: list, create, rename, delete, history, restore, export",
     )
     .sub(design_leaf("list", "List the project's designs, newest first"))
     .sub(super::design_share::command())

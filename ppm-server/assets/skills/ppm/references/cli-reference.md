@@ -610,7 +610,7 @@ Execute a SQL file against a saved connection
 
 ## `ppm design`
 
-A project's designs: list, create, rename, delete, history, restore, export, share
+A project's designs: list, create, rename, delete, history, restore, export
 
 **Usage:** `ppm design [options] [command]`
 

@@ -1116,7 +1116,7 @@ ppm system service <nameOrAction> [name]
   --log — Print its recent log lines too
   --json — Print JSON
 ```
-## ppm design — A project's designs: list, create, rename, delete, history, restore, export, share
+## ppm design — A project's designs: list, create, rename, delete, history, restore, export
 ```
 ppm design list
   List the project's designs, newest first

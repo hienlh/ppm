@@ -7,6 +7,7 @@ const RUST_ONLY_HELP = {
   db: [/^  history \[options\] <name> /],
   schedule: [/^  logs \[options\] <id> /],
   spec: [/^  reset \[options\] <slug> <task-id> /],
+  design: [/^  share \[options\] \[command\] /],
   status: [/^  --runs /],
   start: [/^  --reason <text> /],
   stop: [/^  --reason <text> /],
