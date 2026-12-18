@@ -79,7 +79,7 @@ pub(super) fn voice_more_rows(db: &rusqlite::Connection) -> Vec<super::settings_
                 ),
         );
     }
-    let reply = |db: &rusqlite::Connection| crate::speech::tts::reply_settings::normalize(&crate::notifications::read(db, "voice_reply").unwrap_or(Value::Null));
+    let reply = |db: &rusqlite::Connection| crate::speech::tts::settings::normalize(&crate::notifications::read(db, "voice_reply").unwrap_or(Value::Null));
     let put_reply = |field: &'static str| move |_: &rusqlite::Connection, v: &Value| put("/api/speech/voice-reply-settings", json!({ field: v }));
     out.push(Base::direct("voice.reply.enabled", VOICE, "Voice Input → Read answers aloud", Spec::Boolean).with(move |db| json!(reply(db)["enabled"] == true), put_reply("enabled")));
     out.push(

@@ -149,7 +149,6 @@ fn app(s: &Server) -> Router {
         .merge(crate::basic::routes())
         .merge(crate::notifications::routes())
         .merge(crate::chat::prepare::routes())
-        .merge(crate::suggestions::routes())
         .merge(crate::files::routes())
         .merge(crate::assistant::routes())
         .merge(crate::network::routes())

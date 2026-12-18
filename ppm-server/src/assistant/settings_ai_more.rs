@@ -80,7 +80,7 @@ pub(super) fn ai_more_rows(db: &Connection) -> Vec<Entry> {
 }
 
 fn suggestion(db: &Connection, field: &str) -> Value {
-    crate::suggestions::settings::Settings::of_ai(&ai(db)).to_json()[field].clone()
+    crate::suggestions::from_ai(&ai(db)).to_json()[field].clone()
 }
 fn put_suggestion(field: &'static str) -> impl Fn(&Connection, &Value) -> super::settings_catalog::WriteCall + Send + Sync {
     move |_, v| put("/api/settings/next-message-suggestions", json!({ field: v }))
