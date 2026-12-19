@@ -150,6 +150,12 @@ too, and 0.28 never writes or prunes it.
 
 What you get back is 0.27's data **as it was at the upgrade**. What was done in 0.28 since then is not in it.
 
+Before upgrading at all (ppm/394's e2e, 20/12): on Linux arm64, and from 0.27.0–0.27.3, do not press Upgrade in the app
+until those cases are fixed; 0.27.4 on the other platforms is the tested path. Until ppm/419 is fixed, `ppm stop --kill`
+run with a scratch `HOME` also stops the real service.
+
+Folders that never existed (no vault files, no `-wal`) are skipped by the commands below.
+
 1. Stop PPM 0.28 (`ppm stop`), and disable its autostart if 0.27 is to be started by hand.
 2. In `~/.ppm`, move 0.28's database and vault folder aside, and rename the backups back. For example, after an
    upgrade on 22/12/2026 from 0.27.0 (schema v90):
@@ -160,8 +166,8 @@ What you get back is 0.27's data **as it was at the upgrade**. What was done in 
    [ -e ppm-rs.db-wal ] && mv ppm-rs.db-wal ppm-rs.db.after-0.28-wal
    [ -e ppm-rs.db-shm ] && mv ppm-rs.db-shm ppm-rs.db.after-0.28-shm
    rm -f ts-handover.json
-   mv vault-files vault-files.after-0.28
-   mv vault-files.bak-v90-20261222 vault-files
+   [ -e vault-files ] && mv vault-files vault-files.after-0.28
+   [ -e vault-files.bak-v90-20261222 ] && mv vault-files.bak-v90-20261222 vault-files
    mv ppm.db.bak-v90-20261222 ppm.db
    [ -e ppm.db.bak-v90-20261222-wal ] && mv ppm.db.bak-v90-20261222-wal ppm.db-wal
    [ -e ppm.db.bak-v90-20261222-shm ] && mv ppm.db.bak-v90-20261222-shm ppm.db-shm
@@ -180,8 +186,8 @@ What you get back is 0.27's data **as it was at the upgrade**. What was done in 
    cd $env:USERPROFILE\.ppm
    foreach ($s in '', '-wal', '-shm') { if (Test-Path "ppm-rs.db$s") { Rename-Item "ppm-rs.db$s" "ppm-rs.db.after-0.28$s" } }
    Remove-Item ts-handover.json -ErrorAction SilentlyContinue
-   Rename-Item vault-files vault-files.after-0.28
-   Rename-Item vault-files.bak-v90-20261222 vault-files
+   if (Test-Path vault-files) { Rename-Item vault-files vault-files.after-0.28 }
+   if (Test-Path vault-files.bak-v90-20261222) { Rename-Item vault-files.bak-v90-20261222 vault-files }
    foreach ($s in '', '-wal', '-shm') { if (Test-Path "ppm.db.bak-v90-20261222$s") { Rename-Item "ppm.db.bak-v90-20261222$s" "ppm.db$s" } }
    ```
 3. Install 0.27 (`bun add -g @hienlh/ppm@0.27.0`, or `npm i -g`) and start it.
