@@ -11,7 +11,7 @@
 #
 #   docker run --rm -v <repo>:/repo:ro -v <dir with hienlh-ppm-0.28.0.tgz>:/t:ro -v <log dir>:/out <image with node, npm,
 #     bun, openssl, curl, git, jq>  bash /repo/tests/packaging/npm-selfheal-e2e.sh /t /out
-#   env: FROM_VERSION (0.27.3)  PPM_PORT (18418)
+#   env: FROM_VERSION (0.27.3)  PPM_PORT (18418)  UPGRADE_WAIT_STEPS (150 two-second polls; more under emulation)
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 tarballs=$1
@@ -114,10 +114,10 @@ check "$from offers $newv" '[ "$(echo "$offer" | jq -r .data.availableVersion)" 
 old_sup=$(supervisor_pid)
 say "pressing Upgrade (supervisor $old_sup)"
 API_TIMEOUT=600 api /api/upgrade/apply -X POST | tee "$out/apply.json"; echo
-if wait_version "$target" 150; then ok "the server reports $target after the upgrade"; else bad "the server does not report $target"; fi
+if wait_version "$target" "${UPGRADE_WAIT_STEPS:-150}"; then ok "the server reports $target after the upgrade"; else bad "the server does not report $target"; fi
 check "PPM answers health" 'wait_health 30'
 check "npm's package is now $target" '[ "$(pkgver)" = "$target" ]'
-check "no @hienlh/ppm-$plat was installed" '[ ! -e "$w/npm-global/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-$plat" ]'
+check "0.27.4 started as an upgrade: it took over the tunnel the old supervisor kept" 'grep -q "Startup: isUpgrade=true" "$PPM_HOME/ppm.log"'
 check "project, config and 0.27 database intact; no 0.28 database" data_intact
 check "the marker says the heal worked" 'jq -e ".ok == true and .fromVersion == \"$newv\" and .toVersion == \"$target\" and .method == \"npm\"" "$PPM_HOME/selfheal-0.28.json" >/dev/null'
 check "ppm.log says why" 'grep -q "\[selfheal\] 0.28 has no build for this machine yet; PPM went back to $target" "$PPM_HOME/ppm.log"'
@@ -133,7 +133,7 @@ stop_ppm
 
 say "=== B. $newv installed again with 0.28 data present: no heal"
 npm install -g "@hienlh/ppm@$newv" >"$out/npm-install-$newv.log" 2>&1
-check "npm installed $newv without its platform package" '[ "$(pkgver)" = "$newv" ]'
+check "npm installed $newv without its platform package" '[ "$(pkgver)" = "$newv" ] && [ ! -e "$w/npm-global/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-$plat" ]'
 touch "$PPM_HOME/ppm-rs.db"
 outB=$(ppm --version 2>&1); codeB=$?
 echo "$outB"
