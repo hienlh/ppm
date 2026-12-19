@@ -9,3 +9,6 @@ pub mod log;
 pub mod process;
 pub mod state;
 pub mod tick;
+
+/// How long saving a script's `ctx.state` keeps trying while the database is busy.
+pub const STATE_SAVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);

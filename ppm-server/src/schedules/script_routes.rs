@@ -97,7 +97,7 @@ pub async fn put_state(State(s): State<Server>, Path(id): Path<String>, bytes: B
             if json.contains(super::secrets::MASK) {
                 return Ok(Some(fail(StatusCode::BAD_REQUEST, &format!("This state has masked secrets ({}) in it; put the real values back or leave them out", super::secrets::MASK))));
             }
-            if let Err(e) = state::save(db, id, &json) {
+            if let Err(e) = state::save(db, id, &json)? {
                 return Ok(Some(fail(StatusCode::BAD_REQUEST, &e)));
             }
         }

@@ -145,7 +145,8 @@ fn next_fires(row: &Value, count: usize) -> Vec<String> {
     while fires.len() < count {
         let Some(last) = chrono::DateTime::parse_from_rfc3339(fires.last().unwrap()).ok() else { break };
         let from = last.with_timezone(&chrono::Utc) + chrono::Duration::seconds(1);
-        match cron::next_fire_at(row["cron_expr"].as_str().unwrap_or(""), row["timezone"].as_str(), from) {
+        // With the schedule's offset, as the scheduler moves it on (`cron::next_fire_for`).
+        match cron::next_fire_for(row, from) {
             Ok(Some(next)) => fires.push(next),
             _ => break,
         }

@@ -25,6 +25,11 @@ const BACKOFF: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(300
 /// Idle looks a message still said to be queued survives before it is taken as lost.
 const QUEUED_IDLE_CHECKS: u32 = 3;
 const OUTPUT_KEEP: usize = 2000;
+/// How long one piece of delivery's database work keeps trying while the database is busy. Not long: the dispatcher
+/// pumps one chat after another.
+const DB_BUDGET: Duration = Duration::from_secs(30);
+/// When a chat is tried again after its schedule could not go in because the database was busy.
+const BUSY_RETRY: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 struct Chat {
@@ -155,12 +160,21 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-async fn q<T: Send + 'static>(s: &Server, f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static) -> Option<T> {
-    match api::db(s.clone(), move |db| Ok(f(db)?)).await {
-        Ok(v) => Some(v),
-        Err(e) => {
-            plog!(Warn, "scheduler", "", "schedule delivery: database error: {}", e.1);
-            None
+/// Delivery's database work, tried again while the database is busy; `None` (logged) when it still fails. `f` may run
+/// more than once, so it must be one statement, one transaction, or reads before a single write.
+#[track_caller]
+fn q<T: Send + 'static>(
+    s: &Server,
+    f: impl Fn(&Connection) -> rusqlite::Result<T> + Send + Sync + 'static,
+) -> impl std::future::Future<Output = Option<T>> + Send {
+    let work = api::db_retry(s.clone(), DB_BUDGET, move |db| Ok(f(db)?));
+    async move {
+        match work.await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                plog!(Warn, "scheduler", "", "schedule delivery: database error: {}", e.1);
+                None
+            }
         }
     }
 }
@@ -238,8 +252,8 @@ pub async fn pump(s: &Server, asked: String) {
     }
     let rows = q(s, move |db| {
         let mut out = Vec::new();
-        for id in ids {
-            if let Some(r) = store::get(db, id)? {
+        for id in &ids {
+            if let Some(r) = store::get(db, *id)? {
                 out.push(r);
             }
         }
@@ -585,15 +599,18 @@ async fn begin(s: &Server, session: &str) {
     let turn = s.schedules.dispatch().0.lock().unwrap().flights.get(session).and_then(|f| f.turn_id.clone());
     // Read again: the schedule may have been edited or deleted while its message went in.
     let run_id = q(s, move |db| {
-        let Some(current) = store::get(db, id)? else { return Ok(None) };
+        // One transaction: tried again after a busy answer, it must not leave a second run row behind.
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        let Some(current) = store::get(&tx, id)? else { return Ok(None) };
         if current["recurring"].as_i64() == Some(1) {
-            db.execute("UPDATE schedules SET pending_since=NULL, updated_at=datetime('now') WHERE id=?", [id])?;
+            tx.execute("UPDATE schedules SET pending_since=NULL, updated_at=datetime('now') WHERE id=?", [id])?;
         }
-        db.execute("UPDATE schedules SET last_run_at=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![store::iso_now(), id])?;
-        let run = store::insert_run(db, id, Some(&sid), "running")?;
+        tx.execute("UPDATE schedules SET last_run_at=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![store::iso_now(), id])?;
+        let run = store::insert_run(&tx, id, Some(&sid), "running")?;
         if let Some(turn) = turn.as_deref() {
-            store::set_run_turn(db, run, turn)?;
+            store::set_run_turn(&tx, run, turn)?;
         }
+        tx.commit()?;
         Ok(Some(run))
     })
     .await
@@ -632,7 +649,7 @@ async fn end_flight(s: &Server, session: &str, end: End, unheard: bool) {
         q(s, move |db| {
             db.execute(
                 "UPDATE schedule_runs SET status=?, ended_at=?, output_truncated=?, error=? WHERE id=?",
-                rusqlite::params![if ok { "done" } else { "error" }, store::iso_now(), (!output.is_empty()).then_some(output), error, run_id],
+                rusqlite::params![if ok { "done" } else { "error" }, store::iso_now(), (!output.is_empty()).then_some(output.as_str()), error, run_id],
             )?;
             Ok(())
         })
@@ -742,6 +759,9 @@ fn describe_wait(d: Duration) -> String {
 /// A failure that may pass: the fire stays pending and the chat is tried again after a wait that grows
 /// with each failure in a row; once the waits are spent the chat's pending schedules pause together.
 async fn failed(s: &Server, session: &str, schedule: Value, chat: Chat, reason: String, tell_first: bool) {
+    if crate::storage::busy_wait::is_busy_message(&reason) {
+        return wait_for_database(s, session, &schedule, &reason);
+    }
     let d = s.schedules.dispatch().clone();
     let (failures, delay) = {
         let mut g = d.0.lock().unwrap();
@@ -778,19 +798,7 @@ async fn failed(s: &Server, session: &str, schedule: Value, chat: Chat, reason: 
         }
         Some(delay) => {
             plog!(Warn, "scheduler", "", "session={session} schedule {} ({}) failure {failures} in a row: {reason} Trying the chat again in {}", schedule["id"], schedule["name"].as_str().unwrap_or(""), describe_wait(delay));
-            let (server, key) = (s.clone(), session.to_owned());
-            let timer = tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let key = q(&server, { let k = key.clone(); move |db| Ok(canonical(db, &k)) }).await.unwrap_or(key);
-                if let Some(b) = server.schedules.dispatch().0.lock().unwrap().backoff.get_mut(&key) {
-                    b.timer = None;
-                    b.until_ms = None;
-                }
-                server.schedules.dispatch().send(&key);
-            });
-            if let Some(b) = d.0.lock().unwrap().backoff.get_mut(session) {
-                b.timer = Some(timer.abort_handle());
-            }
+            arm_retry(s, session, delay);
             if tell_first && failures == 1 {
                 notify(
                     s,
@@ -805,6 +813,41 @@ async fn failed(s: &Server, session: &str, schedule: Value, chat: Chat, reason: 
             }
         }
     }
+    announce(s);
+}
+
+/// Tries the chat again after `delay`: the wait is kept in its backoff entry, so nothing else pumps it meanwhile.
+fn arm_retry(s: &Server, session: &str, delay: Duration) {
+    let (server, key) = (s.clone(), session.to_owned());
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let key = q(&server, { let k = key.clone(); move |db| Ok(canonical(db, &k)) }).await.unwrap_or(key);
+        if let Some(b) = server.schedules.dispatch().0.lock().unwrap().backoff.get_mut(&key) {
+            b.timer = None;
+            b.until_ms = None;
+        }
+        server.schedules.dispatch().send(&key);
+    });
+    if let Some(b) = s.schedules.dispatch().0.lock().unwrap().backoff.get_mut(session) {
+        b.timer = Some(timer.abort_handle());
+    }
+}
+
+/// The schedule could not go in because PPM's database was busy (its turn never started): nothing ran, so it is not
+/// a failure of the schedule. It is not counted, nobody is told, and the chat is tried again shortly; the fire stays
+/// pending.
+fn wait_for_database(s: &Server, session: &str, schedule: &Value, reason: &str) {
+    {
+        let mut g = s.schedules.dispatch().0.lock().unwrap();
+        g.waiting.entry(session.to_owned()).or_default().insert(schedule["id"].as_i64().unwrap_or(0));
+        let b = g.backoff.entry(session.to_owned()).or_default();
+        if let Some(t) = b.timer.take() {
+            t.abort();
+        }
+        b.until_ms = Some(now_ms() + BUSY_RETRY.as_millis() as i64);
+    }
+    plog!(Info, "scheduler", "", "session={session} schedule {} ({}) waits for the database ({reason}); trying the chat again in {} s", schedule["id"], schedule["name"].as_str().unwrap_or(""), BUSY_RETRY.as_secs());
+    arm_retry(s, session, BUSY_RETRY);
     announce(s);
 }
 
@@ -868,8 +911,8 @@ async fn take_all(s: &Server, session: &str) -> Vec<Value> {
     let ids: Vec<i64> = s.schedules.dispatch().0.lock().unwrap().waiting.remove(session).map(|w| w.into_iter().collect()).unwrap_or_default();
     q(s, move |db| {
         let mut out = Vec::new();
-        for id in ids {
-            if let Some(r) = store::get(db, id)?.filter(deliverable) {
+        for id in &ids {
+            if let Some(r) = store::get(db, *id)?.filter(deliverable) {
                 out.push(r);
             }
         }
@@ -994,5 +1037,30 @@ mod tests {
         assert_eq!(canonical(&db, thread), thread);
         assert_eq!(session::resolve_target(&db, orig).unwrap().session_id, thread);
         assert_eq!(session::resolve_target(&db, thread).unwrap().session_id, thread);
+    }
+
+    #[tokio::test]
+    async fn a_delivery_that_met_a_busy_database_is_not_a_failure_and_tells_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let target = "00000000-0000-4000-8000-000000003333";
+        let schedule = json!({"id": 5, "name": "watch", "kind": "session", "recurring": 1});
+        let chat = Chat { session_id: target.into(), project: "demo".into(), provider: "claude".into() };
+        failed(&server, target, schedule.clone(), chat.clone(), "Its turn failed: database is locked.".into(), true).await;
+        {
+            let g = server.schedules.dispatch().0.lock().unwrap();
+            assert!(g.waiting.get(target).is_some_and(|w| w.contains(&5)), "the fire still waits for the chat");
+            let b = g.backoff.get(target).expect("the chat is tried again after a pause");
+            assert_eq!(b.failures, 0, "a busy database is not counted as a failure");
+            assert!(b.timer.is_some() && b.until_ms.is_some());
+        }
+        // Any other reason still counts.
+        failed(&server, target, schedule, chat, "Its turn failed: the provider crashed.".into(), false).await;
+        let mut g = server.schedules.dispatch().0.lock().unwrap();
+        let b = g.backoff.get_mut(target).unwrap();
+        assert_eq!(b.failures, 1);
+        if let Some(t) = b.timer.take() {
+            t.abort();
+        }
     }
 }

@@ -1162,7 +1162,6 @@ pub(crate) fn record_answer_sync(
     let Ok(db) = storage::open_known(&server.home, Some(server.db_id)) else {
         return;
     };
-    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
     let req = RememberRequest {
         tool,
         input,

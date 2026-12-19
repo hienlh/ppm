@@ -154,18 +154,19 @@ pub fn masked(home: &Path, row: &Value) -> Option<String> {
     Some(secrets::Masker::new(keys.values().filter_map(Value::as_str)).mask(&text, false))
 }
 
-/// Replaces the schedule's state with `json`, or says why not and leaves the one it had.
-pub fn save(db: &Connection, id: i64, json: &str) -> Result<(), String> {
+/// Replaces the schedule's state with `json`, or says why the state cannot be kept (the inner error) and leaves the one
+/// it had. A database error is the outer one, so a caller can tell a busy database (try again) from a bad state.
+pub fn save(db: &Connection, id: i64, json: &str) -> rusqlite::Result<Result<(), String>> {
     let bytes = json.len();
     if bytes > STATE_MAX_BYTES {
-        return Err(format!("ctx.state is {:.1} MB; a schedule keeps at most 2 MB", bytes as f64 / 1024.0 / 1024.0));
+        return Ok(Err(format!("ctx.state is {:.1} MB; a schedule keeps at most 2 MB", bytes as f64 / 1024.0 / 1024.0)));
     }
     if serde_json::from_str::<Value>(json).is_err() {
-        return Err("ctx.state is not valid JSON".into());
+        return Ok(Err("ctx.state is not valid JSON".into()));
     }
     // Not `store::update`: a state written every tick is not an edit of the schedule (updated_at).
-    db.execute("UPDATE schedules SET state_json=? WHERE id=?", rusqlite::params![json, id]).map_err(|e| e.to_string())?;
-    Ok(())
+    db.execute("UPDATE schedules SET state_json=? WHERE id=?", rusqlite::params![json, id])?;
+    Ok(Ok(()))
 }
 
 /// Forgets the state: the next process starts from `{}`.

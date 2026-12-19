@@ -5241,7 +5241,33 @@ fn trace_origin(msg: &Value) -> &'static str {
         _ => "session",
     }
 }
+/// How long a turn's own start-up writes keep trying while PPM's database is busy, before the turn gives up.
+const TURN_DB_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+/// After this long waiting for the database, the chat says so.
+const TURN_DB_NOTICE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 impl Turn {
+    /// A write this turn needs before it can start, waited out while PPM's database is busy instead of failing the
+    /// turn (`api::db_retry`). After a moment the chat says it is waiting: a status line only, no card and no
+    /// notification. `action` may run more than once, so it must be one statement, one transaction, or reads before a
+    /// single write.
+    #[track_caller]
+    fn turn_db<'a, T: Send + 'static>(
+        &'a self,
+        action: impl Fn(&mut rusqlite::Connection) -> Result<T, api::Failure> + Send + Sync + 'static,
+    ) -> impl std::future::Future<Output = io::Result<T>> + 'a {
+        let at = std::panic::Location::caller();
+        let server = self.server.clone();
+        async move {
+            let work = crate::db_call::retry_at(server, at, TURN_DB_BUDGET, action);
+            tokio::pin!(work);
+            tokio::select! {
+                done = &mut work => return done.map_err(|e| io::Error::other(e.1)),
+                _ = tokio::time::sleep(TURN_DB_NOTICE_AFTER) => {}
+            }
+            self.emit(json!({"type":"status_update","phase":"routing","message":"Waiting for the database..."}));
+            work.await.map_err(|e| io::Error::other(e.1))
+        }
+    }
     /// The trace's view of a message reaching the provider; true when it opened a run.
     fn trace_message(&self, msg: &Value) -> bool {
         let restarted = {
@@ -6272,13 +6298,13 @@ impl Turn {
         let session=self.id.clone();
         let key=client.to_owned();
         let content=msg["content"].as_str().unwrap_or("").to_owned();
-        let (fresh,accepted)=api::db(self.server.clone(),move|db|{
+        let (fresh,accepted)=self.turn_db(move|db|{
             let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let fresh=tx.execute("INSERT OR IGNORE INTO chat_receipts VALUES(?,?,?,?)",rusqlite::params![project,session,key,content])?==1;
             let accepted:String=tx.query_row("SELECT content FROM chat_receipts WHERE project=? AND session=? AND client_id=?",rusqlite::params![project,session,key],|r|r.get(0))?;
             tx.commit()?;
             Ok((fresh,accepted))
-        }).await.map_err(|e|io::Error::other(e.1))?;
+        }).await?;
         let mut accepted_event = json!({"type":"message_accepted","clientMessageId":client,"content":accepted});
         if crate::assistant::full_mode::internal_origin(msg).is_some() {
             accepted_event["queued"] = json!(queued);
@@ -6315,10 +6341,10 @@ impl Turn {
     async fn store_mode(&self,msg:&Value)->io::Result<()> {
         let Some(mode)=msg["permissionMode"].as_str() else{return Ok(())};
         let id=self.id.clone();let selected=mode.to_owned();
-        api::db(self.server.clone(),move|db|{
-            db.execute("INSERT OR REPLACE INTO chat_permission_modes VALUES(?,?)",[id,selected])?;
+        self.turn_db(move|db|{
+            db.execute("INSERT OR REPLACE INTO chat_permission_modes VALUES(?,?)",[&id,&selected])?;
             Ok(())
-        }).await.map_err(|e|io::Error::other(e.1))?;
+        }).await?;
         self.state.lock().unwrap()["permissionMode"]=json!(mode);
         Ok(())
     }
@@ -6364,7 +6390,7 @@ impl Turn {
             if let Some(p)=moved{self.project=p;}
         }
         let project=self.project.clone();
-        let (ai,recovery_on,design,binding,ext_bound,sessions_on,tabs_on,assistant_cfg)=api::db(self.server.clone(),move|db|{
+        let (ai,recovery_on,design,binding,ext_bound,sessions_on,tabs_on,assistant_cfg)=self.turn_db(move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,CASE WHEN ?2 IN ('__assistant__','__internal__') THEN NULL ELSE ?2 END,coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT coalesce(project,CASE WHEN id IN (SELECT id FROM internal_chats) THEN '__internal__' ELSE '__assistant__' END) FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
@@ -6396,7 +6422,7 @@ impl Turn {
             let recovery_on = ai["resume_recovery"] != false;
             let tabs_on = crate::tab_tools::any_on(&ai);
             Ok((ai, recovery_on, design, binding, ext_bound, sessions_on, tabs_on, assistant_cfg))
-        }).await.map_err(|e|io::Error::other(e.1))?;
+        }).await?;
         let provider = &ai["providers"]["claude"];
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -15936,6 +15962,10 @@ mod notify_done_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_send_now_tests.rs"]
 mod send_now_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_database_busy_tests.rs"]
+mod database_busy_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_mode_tests.rs"]

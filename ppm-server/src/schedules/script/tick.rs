@@ -31,22 +31,25 @@ pub async fn run(s: &Server, schedule: &Value) {
     let mut errors: Vec<String> = exit.error.iter().map(|e| launched.mask.mask(e, false)).collect();
     let saved = {
         let state_json = exit.state.clone();
-        api::db(s.clone(), move |db| {
+        // A busy database is waited out: a state that is not kept makes the next tick redo its work.
+        api::db_retry(s.clone(), super::STATE_SAVE_BUDGET, move |db| {
             // Deleted while it ran: there is no schedule left to keep anything for.
             if store::get(db, id)?.is_none() {
                 return Ok(None);
             }
             let saved = match &state_json {
-                Some(json) => state::save(db, id, json).err(),
+                Some(json) => state::save(db, id, json)?.err(),
                 None => None,
             };
             Ok(Some(saved))
         })
         .await
-        .ok()
-        .flatten()
     };
-    let Some(save_error) = saved else { return };
+    let save_error = match saved {
+        Ok(None) => return,
+        Ok(Some(e)) => e,
+        Err(failure) => Some(failure.1),
+    };
     if let Some(e) = save_error {
         errors.push(format!("ctx.state was not saved: {e}"));
     }
@@ -55,7 +58,7 @@ pub async fn run(s: &Server, schedule: &Value) {
         plog!(Warn, "scheduler", "", "Schedule {id} ({name}) tick failed after {} ms: {}", chrono::Utc::now().timestamp_millis() - started, e.lines().next().unwrap_or(""));
     }
     let (output, lines, cost) = (launched.log.text(), launched.log.count(), launched.cost_usd());
-    let _ = api::db(s.clone(), move |db| {
+    let _ = api::db_retry(s.clone(), super::STATE_SAVE_BUDGET, move |db| {
         // A quiet tick right after a failed one is kept: it is what tells the list the failure is over.
         let newest_failed = store::runs(db, id, 1)?.first().is_some_and(|r| r["status"] == "error");
         if error.is_none() && lines == 0 && !newest_failed {

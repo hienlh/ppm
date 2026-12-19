@@ -29,11 +29,9 @@ use std::{
     io::Read,
     path::Path,
     sync::LazyLock,
-    time::Duration,
 };
 
 pub const SHOT_META_MAX_BYTES: u64 = 64 * 1024;
-const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const NOT_A_MANAGER: &str =
     "Only a project's manager chat can report to PPM Assistant. Answer the user in this chat instead.";
@@ -1876,7 +1874,6 @@ fn execute_report_tx(
     now: i64,
     staged_by_path: &HashMap<String, Result<CardFile, String>>,
 ) -> Result<ReportOutcome, Failure> {
-    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut taken_files = HashSet::new();
     let mut announcements: Vec<(Value, bool, &'static str)> = Vec::new();
@@ -2403,7 +2400,6 @@ fn execute_withdraw_tx(
     turn_id: Option<&str>,
     now: i64,
 ) -> Result<(String, bool, Vec<(Value, bool)>), Failure> {
-    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(caller) = manager_for_session(&tx, sid)? else {
         return Ok((NOT_A_MANAGER.to_owned(), true, Vec::new()));
@@ -2578,7 +2574,6 @@ pub(crate) async fn call_assistant_withdraw(
             Ok(r) => r,
             Err(e) => return Ok(Err(e)),
         };
-        db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let superseded_by = if let Some(raw_by) = args.get("supersededBy") {
             let row = raw_by

@@ -33,6 +33,7 @@ mod bootstrap;
 mod terminal;
 mod agent_transcript;
 mod api;
+mod db_call;
 mod body;
 mod basic;
 mod cli;

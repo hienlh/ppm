@@ -1,5 +1,6 @@
 #[path = "platform_win.rs"]
 pub(crate) mod platform_win;
+pub(crate) mod busy_wait;
 pub(crate) mod keep_language_and_business_only;
 mod keep_running_choices;
 
@@ -447,9 +448,13 @@ pub fn open_at(path: &Path, known: Option<(u64, u64)>) -> Result<Db> {
 }
 
 fn open_new(path: &Path, known_match: bool) -> Result<Connection> {
-    let db = Connection::open(path)?;
-    // Set busy_timeout before any pragma or statement so concurrent openers never fail in 0 ms.
-    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    let mut db = Connection::open(path)?;
+    // The busy handler goes on before any pragma or statement so concurrent openers never fail in 0 ms.
+    busy_wait::install(&mut db)?;
+    // In WAL, NORMAL syncs at checkpoints rather than at every commit. A commit then holds the write lock only while
+    // it writes, not while Windows flushes the file to disk (seconds when the machine is paging), and the database
+    // cannot be corrupted by it: only the last commits before a power cut or an OS crash can be lost.
+    db.execute_batch("PRAGMA synchronous=NORMAL;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if known_match && version >= SCHEMA_VERSION {
         // Initial open already switched the file to WAL, ran schema init, and seeded auth.
@@ -832,13 +837,14 @@ mod tests {
     }
 
     #[test]
-    fn open_sets_busy_timeout_wal_and_foreign_keys() {
+    fn open_sets_wal_normal_sync_and_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path()).unwrap();
-        let timeout: i64 = db.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        // The busy handler is PPM's own (`busy_wait`), so SQLite's `busy_timeout` reads 0.
+        let sync: i64 = db.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
         let journal: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         let fk: i64 = db.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
-        assert_eq!(timeout, 5000);
+        assert_eq!(sync, 1, "synchronous=NORMAL");
         assert_eq!(journal.to_ascii_lowercase(), "wal");
         assert_eq!(fk, 1);
     }
@@ -878,8 +884,8 @@ mod tests {
         let other = open_known(dir.path(), known).unwrap();
         assert!(!seen(&other));
         let fk: i64 = other.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
-        let timeout: i64 = other.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
-        assert_eq!((fk, timeout), (1, 5000));
+        let sync: i64 = other.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+        assert_eq!((fk, sync), (1, 1));
         drop(other);
         // Dropped inside a transaction: closed (rolled back), never handed out again.
         again.execute_batch("BEGIN; INSERT INTO settings(key,value) VALUES('half','1');").unwrap();
@@ -912,10 +918,10 @@ mod tests {
 
         // Opening an initialized server handle must succeed immediately without colliding on DDL or auth writes.
         let reader = open_known(dir.path(), Some(db_id)).expect("open_known while external writer active");
-        let timeout: i64 = reader.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        let sync: i64 = reader.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
         let fk: i64 = reader.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
         let seen: String = reader.query_row("SELECT token FROM auth", [], |r| r.get(0)).unwrap();
-        assert_eq!(timeout, 5000);
+        assert_eq!(sync, 1);
         assert_eq!(fk, 1);
         assert_eq!(seen, token);
 

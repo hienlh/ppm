@@ -171,6 +171,27 @@ pub fn to_iso(at: DateTime<Utc>) -> String {
     iso(at)
 }
 
+/// Seconds after its cron time a recurring schedule fires: 0 to 15, fixed for each schedule (taken from its id). Every
+/// schedule set for :00 or :30 used to fire in the same millisecond, and their turns and ticks all wrote the database
+/// at once; spread over a few seconds they no longer queue behind each other's writes. A one-time session schedule (a
+/// reminder for a set moment) keeps its exact time.
+pub fn fire_offset_secs(schedule: &serde_json::Value) -> i64 {
+    if schedule["kind"] == "session" && schedule["recurring"].as_i64() != Some(1) {
+        return 0;
+    }
+    let id = schedule["id"].as_i64().unwrap_or(0) as u64;
+    // The top four bits of a multiplicative hash: neighbouring ids land far apart.
+    (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as i64
+}
+
+/// The schedule's next fire after `from`, its offset included (`fire_offset_secs`): the cron's next time after
+/// `from - offset`, plus the offset, so a fire still a few seconds ahead of `from` is not skipped.
+pub fn next_fire_for(schedule: &serde_json::Value, from: DateTime<Utc>) -> Result<Option<String>, String> {
+    let shift = chrono::Duration::seconds(fire_offset_secs(schedule));
+    let expr = schedule["cron_expr"].as_str().unwrap_or("");
+    Ok(next_fires(expr, schedule["timezone"].as_str(), from - shift, 1)?.first().map(|d| iso(*d + shift)))
+}
+
 /// Why `expr` cannot drive a schedule of `kind`, or `None` (`cronProblem`).
 pub fn problem(expr: &str, kind: &str, zone: Option<&str>) -> Option<String> {
     let fields = field_count(expr);
@@ -197,6 +218,40 @@ pub fn problem(expr: &str, kind: &str, zone: Option<&str>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn a_recurring_schedule_fires_a_fixed_few_seconds_after_its_cron_time() {
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let mut spread = std::collections::HashSet::new();
+        for id in 1..=200 {
+            let row = serde_json::json!({"id": id, "kind": "script", "cron_expr": "*/30 * * * *", "timezone": "UTC"});
+            let offset = fire_offset_secs(&row);
+            assert!((0..=15).contains(&offset));
+            assert_eq!(offset, fire_offset_secs(&row), "the same schedule always gets the same offset");
+            spread.insert(offset);
+            let first = next_fire_for(&row, at("2026-12-18T19:29:50Z")).unwrap().unwrap();
+            assert_eq!(at(&first), at("2026-12-18T19:30:00Z") + chrono::Duration::seconds(offset));
+            // Just after the cron time but before its own fire: that fire is not skipped.
+            let soon = next_fire_for(&row, at("2026-12-18T19:30:00.500Z")).unwrap().unwrap();
+            if offset >= 1 {
+                assert_eq!(soon, first);
+            }
+            // Once it has fired, the next one is the following cron time, offset again.
+            let after = next_fire_for(&row, at(&first) + chrono::Duration::milliseconds(10)).unwrap().unwrap();
+            assert_eq!(at(&after), at("2026-12-18T20:00:00Z") + chrono::Duration::seconds(offset));
+        }
+        assert!(spread.len() >= 12, "200 ids use most of the 16 offsets: {spread:?}");
+    }
+
+    #[test]
+    fn a_one_time_reminder_keeps_its_exact_moment() {
+        let row = serde_json::json!({"id": 7, "kind": "session", "recurring": 0, "cron_expr": "0 18 19 12 *", "timezone": "UTC"});
+        assert_eq!(fire_offset_secs(&row), 0);
+        let from = DateTime::parse_from_rfc3339("2026-12-19T17:00:00Z").unwrap().with_timezone(&Utc);
+        assert_eq!(next_fire_for(&row, from).unwrap().as_deref(), Some("2026-12-19T18:00:00.000Z"));
+        let recurring = serde_json::json!({"id": 7, "kind": "session", "recurring": 1, "cron_expr": "0 18 * * *", "timezone": "UTC"});
+        assert_eq!(fire_offset_secs(&recurring), fire_offset_secs(&serde_json::json!({"id": 7, "kind": "script"})));
+    }
 
     /// The oracle recorded schedules without an explicit zone on a UTC host.
     #[test]
