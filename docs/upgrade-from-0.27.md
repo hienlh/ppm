@@ -4,6 +4,19 @@ PPM 0.28 keeps its data in the same folder as 0.26/0.27: `~/.ppm`, or the folder
 use 0.27's database: it has its own (`ppm-rs.db`, or `ppm-rs.<profile>.db` with a profile), built once from a copy
 of 0.27's `ppm.db` the first time it starts. 0.27's database is then renamed to a backup and never written again.
 
+## Which machines get 0.28.0, and which version to be on first
+
+| Machine | 0.28.0 |
+|---|---|
+| macOS (arm64, x64), Linux x64 | Yes. |
+| Windows x64 | Yes once the `@hienlh/ppm-win32-x64` package is published with 0.28.0. Until then Windows stays on 0.27.4, and `install.ps1` installs 0.27.4. Switching by hand is in `docs/windows-switch.md`. |
+| Linux arm64 | No 0.28 build. It stays on 0.27.4, and `install.sh` installs 0.27.4. Not decided whether to build one. |
+
+0.27.2 and older must go to **0.27.4 first** (press Upgrade, or `bun add -g @hienlh/ppm@0.27.4`), then upgrade to 0.28.
+Going straight from 0.27.0–0.27.2 can install the new build beside the running one and restart into the old one, and a
+Linux arm64 machine on those versions may install the main package with no binary for it (not yet tested). 0.26 must be on 0.26.52 first
+(schema v88). `install.sh` and `install.ps1` refuse the direct jump and say so.
+
 `PPM_RS_HOME` still names a folder only ppm-rs uses (this machine's `~/.ppm-rs`), with the names it always had
 (`ppm-rs.db`, `ppm.<profile>.db`). Nothing below happens there.
 
@@ -113,7 +126,7 @@ What you get back is 0.27's data **as it was at the upgrade**. What was done in 
 
 1. Stop PPM 0.28 (`ppm stop`), and disable its autostart if 0.27 is to be started by hand.
 2. In `~/.ppm`, move 0.28's database and vault folder aside, and rename the backups back. For example, after an
-   upgrade on 22/12/2026 from 0.27.0 (schema v90):
+   upgrade on 22/12/2026 from a 0.27 build whose schema was v90 (use the number in your own backup's name):
 
    ```sh
    cd ~/.ppm
@@ -126,7 +139,10 @@ What you get back is 0.27's data **as it was at the upgrade**. What was done in 
    ```
 
    Rename all three database files back. The `-wal` file can hold the last changes 0.27 made.
-3. Install 0.27 (`bun add -g @hienlh/ppm@0.27.0`, or `npm i -g`) and start it.
+3. Install 0.27.4 (`bun add -g @hienlh/ppm@0.27.4`, or `npm i -g @hienlh/ppm@0.27.4`) and start it.
+4. **Do not press Upgrade afterwards.** While 0.28.0 is the newest stable version, 0.27.4 offers it again on a machine
+   that can install it. Pressing Upgrade installs 0.28 and imports 0.27's current `ppm.db` a second time (see
+   "Upgrading again after going back"); nothing installs unless you press Upgrade or run `ppm upgrade`.
 
 Things that do not go back:
 - **Claude sign-ins.** A Claude account whose token 0.28 refreshed has a refresh token that Anthropic revoked. 0.27

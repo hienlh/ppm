@@ -16,7 +16,7 @@ set -e
 
 PACKAGE="@hienlh/ppm"
 FALLBACK_VERSION="${PPM_FALLBACK_VERSION:-0.27.4}"
-# The oldest Bun the Rust build runs under (npm-packages.ts README; docs/windows-switch.md has the Windows figure).
+# The oldest Bun the Rust build runs under: BUN_FLOOR in ppm-sdk-host/src/host.rs (1.4.4 on Windows).
 MIN_BUN="1.3.11"
 # The oldest 0.27 that upgrades straight to 0.28: older ones can install the new build beside the running one and
 # restart into the old one (docs/upgrade-from-0.27.md), so they go through FALLBACK_VERSION first.

@@ -9,8 +9,10 @@ and the same npm package, and reads your 0.27 data the first time it starts.
 
 ## Install
 
-You need [Bun](https://bun.sh) on your `PATH`: 1.3.11 or newer, 1.4.4 or newer on Windows. PPM runs its chat host and
-extensions under it. The install scripts check this and stop with the command to install Bun if it is missing.
+You need [Bun](https://bun.sh) on your `PATH`: 1.3.11 or newer, 1.4.4 or newer on Windows. Claude chats run in a Bun
+process that hosts the Claude Agent SDK, and extensions, DOCX previews, chat drafts and voice replies run under it
+too: without Bun, chats do not work at all, and PPM refuses to use a Bun older than that. The install scripts check
+for it and stop with the command to install Bun when it is missing or too old; they never install it for you.
 
 | Machine | 0.28 |
 |---|---|

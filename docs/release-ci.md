@@ -159,10 +159,14 @@ once with every platform binary; copy to HIEN-PC and check each sha256), with th
    `dist.integrity` against the local tarballs and install into a scratch prefix.
 6. **Tag after publish.** Only now push the annotated tag `v0.28.0`, no force. The tag starts `publish.yml`, which would
    build and publish on its own if it ran before the manual publish. Then push the release branch fast-forward.
-7. **GitHub release.** Mark it Latest only when `https://ppm.sh/install` and `install.ps1` serve this repository's
-   `scripts/install.sh` and `scripts/install.ps1`. TS's `install.sh` reads `releases/latest` and downloads
-   `ppm-<os>-<arch>.tar.gz`, which a Rust release does not attach, so a Rust release marked Latest would break it.
-   Until then `v0.27.4` stays Latest.
+7. **GitHub release.** `ppm.sh` is on Cloudflare (zone `ppm.sh`, name servers `*.ns.cloudflare.com`) and answers
+   `/install` and `/install.ps1` with a 302 to `https://raw.githubusercontent.com/hienlh/ppm/main/scripts/install.sh`
+   and `.../install.ps1` (checked 2026-12-19). Nothing on `ppm.sh` has to change: it serves whatever is at those
+   paths on `main`. So the Rust scripts go live when `main` becomes the Rust code (raw.githubusercontent caches for
+   a few minutes), and not before. Until then `ppm.sh` still serves TS's `install.sh`, which reads `releases/latest`
+   and downloads `ppm-<os>-<arch>.tar.gz`, a name a Rust release does not attach. So **mark `v0.28.0` as Latest only
+   after `main` holds the Rust `scripts/install.*`**; until then `v0.27.4` stays Latest. The Rust scripts do not read
+   GitHub releases at all, so which release is Latest does not matter to them.
 
 `NPM_DIST_TAG` is only for prereleases: leave it unset for a stable, or set it to `latest`, as step 3 does.
 

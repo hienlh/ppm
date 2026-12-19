@@ -20,7 +20,7 @@ $ProgressPreference = "SilentlyContinue"
 
 $Package = "@hienlh/ppm"
 $FallbackVersion = if ($env:PPM_FALLBACK_VERSION) { $env:PPM_FALLBACK_VERSION } else { "0.27.4" }
-# The oldest Bun the Rust build runs under on Windows (docs/windows-switch.md)
+# The oldest Bun the Rust build runs under on Windows: BUN_FLOOR in ppm-sdk-host/src/host.rs
 $MinBun = [version]"1.4.4"
 # The oldest 0.27 that upgrades straight to 0.28 (docs/upgrade-from-0.27.md); older ones go through $FallbackVersion.
 $MinTsForDirectUpgrade = [version]"0.27.3"
