@@ -641,9 +641,14 @@ impl NpmInstall {
             NpmInstall::Npm { .. } => Vec::new(),
             NpmInstall::Bun { .. } => env.iter().map(|(k, v)| format!("{k}={}", shell_word(v))).collect(),
         };
+        // The name a person types, not the file the install runs: on Windows that is the `npm.cmd` found beside Node.
+        let program = match self {
+            NpmInstall::Npm { .. } => "npm".to_owned(),
+            NpmInstall::Bun { .. } => program.to_string_lossy().into_owned(),
+        };
         prefix
             .into_iter()
-            .chain(std::iter::once(shell_word(&program.to_string_lossy())))
+            .chain(std::iter::once(shell_word(&program)))
             .chain(args.iter().map(|a| shell_word(a)))
             .collect::<Vec<_>>()
             .join(" ")
