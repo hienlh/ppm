@@ -162,20 +162,34 @@ function manualCommand(method, target) {
   return `npm install -g ${spec}   (or: bun install -g ${spec}, whichever installed PPM)`;
 }
 
+/** Flags asking for the version: the launcher prints it on stdout, as a working `ppm --version` would. */
+const VERSION_FLAGS = new Set(["--version", "-v", "-V", "version"]);
 /** Commands that only look: they never reinstall anything, and still end well (exit 0). */
-const READ_ONLY = new Set(["--version", "-v", "-V", "version", "--help", "-h", "help", "status", "logs"]);
+const READ_ONLY = new Set([...VERSION_FLAGS, "--help", "-h", "help", "status", "logs"]);
 /** What starts PPM: `ppm start`, the supervisor 0.27's systemd/launchd units and self-replace run, Windows' task. */
 const STARTS_PPM = new Set(["start", "__supervise__", "__ensure_supervisor__"]);
+/** 0.27's global options that take a value, so `ppm --profile dev start` still reads as `start`. */
+const OPTIONS_WITH_VALUE = new Set(["--profile", "-p", "--port", "--host", "-c", "--config"]);
+
+/** The command the arguments name: the first word that is not an option or an option's value. */
+function commandOf(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (OPTIONS_WITH_VALUE.has(a)) i++;
+    else if (!a.startsWith("-") || READ_ONLY.has(a)) return a;
+  }
+  return undefined;
+}
 
 /**
  * What the launcher was asked to do: "start" (it runs PPM, the only case that may heal), "read-only" or "other".
- * The supervisor entry counts only with `__supervise__`, as 0.27 runs it; the `ppm` command and src/index.ts go by
- * their first argument, and no argument at all (help) only looks.
+ * The supervisor's `__supervise__`, Windows' `__ensure_supervisor__` and `ppm start` are starts; no command at all
+ * (help) only looks.
  */
 function commandKind(entry, args) {
-  const first = args[0];
-  if (first === undefined || READ_ONLY.has(first)) return "read-only";
-  return STARTS_PPM.has(first) ? "start" : "other";
+  const command = commandOf(args);
+  if (command === undefined || READ_ONLY.has(command)) return "read-only";
+  return STARTS_PPM.has(command) ? "start" : "other";
 }
 
 /** 0.27's own database in the PPM folder (`ppm.db`, `ppm.<profile>.db`): this machine is upgrading, not new. */
@@ -202,11 +216,10 @@ function decide(facts) {
   if (facts.rustData.length > 0) return { action: "refuse", why: "rust-data" };
   if (!facts.upgrading) return { action: "refuse", why: "fresh" };
   if (!facts.method) return { action: "refuse", why: "unknown-install" };
+  // One heal per 0.28 version, whatever came of it: a second one means this version keeps coming back without its
+  // binary (npm set to omit optional dependencies), and reinstalling every time it does helps no one.
   const m = facts.marker;
-  if (m && m.fromVersion === facts.installedVersion) {
-    if (m.ok !== true) return { action: "refuse", why: "failed-before" };
-    if (facts.now - m.at < REPEAT_WINDOW_MS) return { action: "refuse", why: "healed-recently" };
-  }
+  if (m && m.fromVersion === facts.installedVersion) return { action: "refuse", why: m.ok === true ? "healed-before" : "failed-before" };
   return { action: "heal" };
 }
 
@@ -234,8 +247,13 @@ function refusalText(why, ctx) {
         `ppm: going back to ${ctx.target} already failed once for ${PACKAGE} ${ctx.installedVersion} (${ctx.markerPath}); it is not tried again.`,
         `ppm: run it by hand: ${cmd}   then: ppm start`,
       ];
-    case "healed-recently":
-      return [head, `ppm: PPM went back to ${ctx.target} a few minutes ago and ${ctx.installedVersion} came back since; not trying again now.`, `ppm: run it by hand: ${cmd}   then: ppm start`];
+    case "healed-before":
+      return [
+        head,
+        `ppm: PPM already went back to ${ctx.target} once from ${PACKAGE} ${ctx.installedVersion}, and ${ctx.installedVersion} is here again without its binary: it does not go back twice.`,
+        `ppm: if npm is set to skip optional dependencies (omit=optional), the binary is never installed; clear that setting before upgrading again.`,
+        `ppm: run it by hand: ${cmd}   then: ppm start   (or delete ${ctx.markerPath} to let PPM go back by itself once more)`,
+      ];
     case "chain":
       return [head, `ppm: this was started right after going back to ${ctx.target}, so it does not try again.`, `ppm: run it by hand: ${cmd}   then: ppm start`];
     case "bad-target":
@@ -344,6 +362,7 @@ function realDeps() {
       return { status: r.status, error: r.error ? r.error.message : null, output: `${r.stdout || ""}${r.stderr || ""}` };
     },
     print: (line) => console.error(line),
+    printOut: (line) => console.log(line),
   };
 }
 
@@ -365,7 +384,7 @@ function heal(opts, deps = realDeps()) {
   const ctx = { problem: opts.problem, method: install.method, target, installedVersion: opts.installedVersion, rustData, markerPath, lockPath, writeError: null };
   const log = (level, text) => {
     try {
-      deps.appendFile(path.join(dir, "ppm.log"), `[${new Date(now).toISOString()}] [${level}] [selfheal] ${text}\n`);
+      deps.appendFile(path.join(dir, "ppm.log"), `[${new Date(deps.now()).toISOString()}] [${level}] [selfheal] ${text}\n`);
     } catch {}
   };
   // A refusal is logged once per reason and version: systemd restarts a failing unit every 3 s, forever, and with no
@@ -387,6 +406,8 @@ function heal(opts, deps = realDeps()) {
         deps.writeFile(refusedPath, `${key}\n`);
       } catch {}
     }
+    // `ppm --version` still answers on stdout (scripts read it); the notice above went to stderr.
+    if (why === "read-only" && VERSION_FLAGS.has(commandOf(opts.args))) deps.printOut(opts.installedVersion);
     return { exitCode: why === "read-only" ? 0 : 1 };
   };
 
@@ -428,6 +449,13 @@ function heal(opts, deps = realDeps()) {
       return refuse("busy");
     }
   }
+
+  // Two launchers that both found a stale lock can each remove it and take it: only the one it names goes on.
+  const ours = () => {
+    const holder = readJson(deps.readFile, lockPath);
+    return !!holder && holder.pid === deps.pid;
+  };
+  if (!ours()) return refuse("busy");
 
   try {
     const verdict = decide({ ...facts, marker: readJson(deps.readFile, markerPath) });
@@ -476,7 +504,7 @@ function heal(opts, deps = realDeps()) {
     deps.remove(refusedPath);
     return { run: [bun, file, ...opts.args], env: { ...env, [CHAIN_ENV]: `${opts.installedVersion}@${now}` } };
   } finally {
-    deps.remove(lockPath);
+    if (ours()) deps.remove(lockPath);
   }
 }
 

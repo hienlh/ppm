@@ -135,10 +135,12 @@ stop_ppm
 say "=== B. $newv installed again with 0.28 data present: no heal"
 npm install -g "@hienlh/ppm@$newv" >"$out/npm-install-$newv.log" 2>&1
 check "npm installed $newv without its platform package" '[ "$(pkgver)" = "$newv" ] && [ ! -e "$w/npm-global/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-$plat" ]'
-outV=$(ppm --version 2>&1); codeV=$?
-echo "$outV"
-check "ppm --version only says it: exit 0, the install command, nothing reinstalled" \
-  '[ "$codeV" -eq 0 ] && echo "$outV" | grep -q "PPM $target runs here: npm install -g @hienlh/ppm@$target" && [ "$(pkgver)" = "$newv" ] && [ ! -e "$PPM_HOME/selfheal-0.28.json" ]'
+marker_before=$(cat "$PPM_HOME/selfheal-0.28.json")
+outV=$(ppm --version 2>"$w/version.err"); codeV=$?
+errV=$(cat "$w/version.err")
+echo "$errV"; echo "stdout: $outV"
+check "ppm --version: $newv on stdout, the install command on stderr, exit 0, nothing reinstalled or written" \
+  '[ "$codeV" -eq 0 ] && [ "$outV" = "$newv" ] && echo "$errV" | grep -q "PPM $target runs here: npm install -g @hienlh/ppm@$target" && [ "$(pkgver)" = "$newv" ] && [ "$(cat "$PPM_HOME/selfheal-0.28.json")" = "$marker_before" ]'
 outS=$(ppm stop 2>&1); codeS=$?
 check "another command (ppm stop) does not run and does not heal: exit 1" '[ "$codeS" -ne 0 ] && echo "$outS" | grep -q "this command did not run" && [ "$(pkgver)" = "$newv" ]'
 touch "$PPM_HOME/ppm-rs.db"

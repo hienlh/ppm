@@ -154,7 +154,8 @@ It reinstalls by itself only for a command that starts PPM (`ppm start`, the sup
 units and self-replace run, Windows' `__ensure_supervisor__`) on a machine that already has 0.27 data (`ppm.db` or
 `ppm.<profile>.db` in the PPM folder):
 - a read-only command (`--version`, `--help`, `status`, `logs`, no argument) prints "0.28 has no build for this machine
-  yet. PPM 0.27.4 runs here: npm install -g @hienlh/ppm@0.27.4" (or the bun command) and exits 0;
+  yet. PPM 0.27.4 runs here: npm install -g @hienlh/ppm@0.27.4" (or the bun command) on stderr and exits 0;
+  `--version` still prints the installed version on stdout;
 - any other command prints the same and "this command did not run", exit 1;
 - `ppm start` on a fresh machine (no 0.27 data) prints the same install command, then "ppm init, ppm start", and
   exits 1. Nothing is written there. `scripts/install.sh` already picks 0.27.4 on such a machine.
@@ -182,8 +183,9 @@ prints the way back instead, exiting 1, when:
   `ppm.<profile>.db` live there).
   Follow "Going back to 0.27" above;
 - this copy is not an npm or bun global install, or `PPM_SELFHEAL_VERSION` is not an exact version below 0.28;
-- it already tried for this 0.28 version and failed (or was killed half-way), or succeeded less than 10 minutes ago:
-  it never retries by itself. Delete `selfheal-0.28.json` to let it try again, or run the printed command;
+- it already went back once from this 0.28 version, whatever came of it (failed, killed half-way, or worked and the
+  same version came back without its binary, as with npm's `omit=optional`): one heal per 0.28 version. Delete
+  `selfheal-0.28.json` to let it try again, or run the printed command;
 - it was started by a heal minutes ago (`PPM_SELFHEAL_FROM`), or a live process holds `selfheal-0.28.lock`.
 
 A refusal is written to `ppm.log` once (systemd repeats it every 3 s; the journal has each one).

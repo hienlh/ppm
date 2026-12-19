@@ -28,9 +28,9 @@ describe("decide", () => {
       expect(decide({ ...base, marker: { fromVersion: "0.28.0", at: NOW - 86_400_000, ok } })).toEqual({ action: "refuse", why: "failed-before" });
     }
   });
-  test("a heal that worked minutes ago is not repeated; later, or for another version, it may run again", () => {
-    expect(decide({ ...base, marker: { fromVersion: "0.28.0", at: NOW - 60_000, ok: true } })).toEqual({ action: "refuse", why: "healed-recently" });
-    expect(decide({ ...base, marker: { fromVersion: "0.28.0", at: NOW - 3_600_000, ok: true } })).toEqual({ action: "heal" });
+  test("one heal per 0.28 version, even after a success and however long ago; another version may heal once", () => {
+    expect(decide({ ...base, marker: { fromVersion: "0.28.0", at: NOW - 60_000, ok: true } })).toEqual({ action: "refuse", why: "healed-before" });
+    expect(decide({ ...base, marker: { fromVersion: "0.28.0", at: NOW - 30 * 86_400_000, ok: true } })).toEqual({ action: "refuse", why: "healed-before" });
     expect(decide({ ...base, marker: { fromVersion: "0.28.0", at: NOW, ok: false }, installedVersion: "0.28.1" })).toEqual({ action: "heal" });
   });
   test("a target that is not an exact version", () => {
@@ -152,6 +152,7 @@ describe("installCommand", () => {
 function machine(opts: { files?: Record<string, string>; installOk?: boolean; env?: Record<string, string>; fresh?: boolean } = {}) {
   const files = new Map(Object.entries(opts.files ?? {}));
   const printed: string[] = [];
+  const stdout: string[] = [];
   const spawned: { cmd: string[]; env: Record<string, string> }[] = [];
   const notified: string[] = [];
   const livePids = new Set<number>([4242]);
@@ -202,8 +203,9 @@ function machine(opts: { files?: Record<string, string>; installOk?: boolean; en
       return { status: 0, error: null, output: "added 1 package" };
     },
     print: (line: string) => void printed.push(line),
+    printOut: (line: string) => void stdout.push(line),
   };
-  return { deps, files, printed, spawned, notified, livePids, pkg };
+  return { deps, files, printed, stdout, spawned, notified, livePids, pkg };
 }
 const problem = "@hienlh/ppm 0.28.0 has no prebuilt binary for linux arm64 (built: linux x64)";
 
@@ -328,6 +330,52 @@ describe("heal", () => {
       expect(m.files).toEqual(before);
       expect(m.printed.join("\n")).toContain("0.28 has no build for this machine yet. PPM 0.27.4 runs here: npm install -g @hienlh/ppm@0.27.4");
     }
+  });
+
+  test("ppm --version answers the installed version on stdout; the notice stays on stderr", () => {
+    for (const args of [["--version"], ["-v"], ["-V"], ["version"]]) {
+      const m = machine();
+      heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args }, m.deps);
+      expect(m.stdout).toEqual(["0.28.0"]);
+      expect(m.printed.join("\n")).not.toContain("0.28.0\n");
+    }
+    const help = machine();
+    heal({ packageRoot: help.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["--help"] }, help.deps);
+    expect(help.stdout).toEqual([]);
+  });
+
+  test("ppm --profile dev start is a start; ppm -p 9000 start too", () => {
+    expect(commandKind("bin", ["--profile", "dev", "start"])).toBe("start");
+    expect(commandKind("bin", ["-p", "9000", "start"])).toBe("start");
+    expect(commandKind("bin", ["--profile", "dev", "--version"])).toBe("read-only");
+    expect(commandKind("bin", ["--profile", "dev", "stop"])).toBe("other");
+    expect(commandKind("bin", ["chat", "start"])).toBe("other");
+  });
+
+  test("a heal that worked is not repeated for that version, and says why (omit=optional)", () => {
+    const m = machine();
+    const opts = { packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] };
+    expect(heal(opts, m.deps).run).toBeDefined();
+    // npm put 0.28.0 back without its binary again.
+    m.files.set(`${m.pkg}/package.json`, JSON.stringify({ name: "@hienlh/ppm", version: "0.28.0" }));
+    expect(heal(opts, m.deps)).toEqual({ exitCode: 1 });
+    expect(m.spawned).toHaveLength(1);
+    expect(m.printed.join("\n")).toContain("omit=optional");
+  });
+
+  test("a lock taken from under us (two launchers took over a stale one) stops the one it does not name", () => {
+    const m = machine();
+    const create = m.deps.createExclusive;
+    m.deps.createExclusive = (p: string, s: string) => {
+      create(p, s);
+      // Another launcher removes it and takes it just after.
+      m.files.set(p.replace(/\\/g, "/"), JSON.stringify({ pid: 5555, at: NOW }));
+    };
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(m.spawned).toHaveLength(0);
+    expect(m.files.has(`/h/.ppm/${MARKER}`)).toBe(false);
+    // Its lock is left to its holder.
+    expect(JSON.parse(m.files.get("/h/.ppm/selfheal-0.28.lock")!).pid).toBe(5555);
   });
 
   test("another command (ppm stop, config set): the line and the command, exit 1, nothing installed", () => {
