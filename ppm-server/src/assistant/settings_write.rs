@@ -183,7 +183,12 @@ mod card_grant_round_trip_tests {
             crate::assistant::settings_catalog::Lookup::Setting(e) => (e.read)(&db()),
             _ => panic!("the zone is a setting"),
         };
+        // A zone to start from (Undo puts back a value; it does not clear one that was never set).
+        let ctx = ToolContext { session_id: Some("miu".into()), origin: "ppm" };
+        let SetPlan::Ready(start) = plan_set(&db(), &json!({"changes":[{"key":"assistant.timezone","value":"Asia/Saigon"}]})).unwrap() else { panic!("a change") };
+        crate::assistant::settings_tools::apply_set(&server, &in_process(server.clone()), &ctx, &start, true).await.unwrap();
         let was = zone();
+        assert_eq!(was, json!("Asia/Saigon"));
         {
             let db = db();
             db.execute("INSERT INTO projects(name,path,sort_order) VALUES('ppm','/p/ppm',0)", []).unwrap();
@@ -199,7 +204,6 @@ mod card_grant_round_trip_tests {
             .unwrap();
         }
         let cited = || vec![Cited { card: CARD[..8].into(), from_session: "mgr-ppm".into() }];
-        let ctx = ToolContext { session_id: Some("miu".into()), origin: "ppm" };
         let SetPlan::Ready(plan) = plan_set(&db(), &json!({"changes":[{"key":"assistant.timezone","value":LONDON}]})).unwrap() else { panic!("a change") };
 
         let Ok(done) = apply_card_grant(&server, "miu", &plan, &in_process(server.clone()), &ctx, cited()).await else { panic!("the press allows it") };
