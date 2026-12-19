@@ -71,13 +71,29 @@ fn task_row(db: &Connection, id: &str) -> rusqlite::Result<Option<TaskRow>> {
 /// The manager sets both the working chat and the times, so a working chat that runs with more permissions than the
 /// manager is never woken: that would start a turn there that a message from the manager could only start after the
 /// user's card. The manager is woken instead, and can ask.
-fn target_for(db: &Connection, task: &TaskRow) -> rusqlite::Result<Option<String>> {
+fn target_for(db: &Connection, task: &TaskRow, chats: &mut Chats) -> rusqlite::Result<Option<String>> {
     let manager: Option<String> = db.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [&task.project_key], |r| r.get(0)).optional()?;
     let working = task.working.as_deref().filter(|w| match &manager {
         Some(m) => w == m || crate::collab::send::no_more_rights(db, w, m),
         None => true,
     });
-    Ok(working.into_iter().chain(manager.as_deref()).find_map(|chat| session::resolve_target(db, chat).ok().map(|t| t.session_id)))
+    Ok(working.into_iter().chain(manager.as_deref()).find_map(|chat| chats.wakeable(db, chat)))
+}
+
+/// What one pass learned about the chats it may wake. Every future task time asks for its chat, and a project's
+/// times mostly name the same few chats; resolving one (`session::resolve_target`, about seven queries) once per
+/// pass instead of once per time keeps the pass short (it took about 1.7 s on 19/12).
+#[derive(Default)]
+struct Chats(std::collections::HashMap<String, Option<String>>);
+
+impl Chats {
+    /// The chat's current id when a session schedule can wake it, else `None`.
+    fn wakeable(&mut self, db: &Connection, chat: &str) -> Option<String> {
+        self.0
+            .entry(chat.to_owned())
+            .or_insert_with(|| session::resolve_target(db, chat).ok().map(|t| t.session_id))
+            .clone()
+    }
 }
 
 /// `text` held to `max` UTF-16 units with an ellipsis, never cutting a character in two.
@@ -124,6 +140,7 @@ fn write_if(db: &Connection, rows: &str, sql: &str) -> rusqlite::Result<usize> {
 
 pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> {
     let mut changes = Changes::default();
+    let mut chats = Chats::default();
     let orphans = "FROM schedules WHERE milestone_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM task_milestones m WHERE m.id=schedules.milestone_id)";
     changes.removed += write_if(db, &format!("SELECT 1 {orphans}"), &format!("DELETE {orphans}"))?;
     let finished = "SELECT m.id FROM task_milestones m LEFT JOIN tasks t ON t.id=m.task_id LEFT JOIN task_statuses s ON s.id=t.status_id
@@ -147,7 +164,7 @@ pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> 
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (id, task_id, aimed) in lost {
-        let chat_gone = aimed.as_deref().is_none_or(|chat| session::resolve_target(db, chat).is_err());
+        let chat_gone = aimed.as_deref().is_none_or(|chat| chats.wakeable(db, chat).is_none());
         if chat_gone {
             db.execute("UPDATE task_milestones SET schedule_id=NULL,schedule_target=NULL,scheduled_at=NULL WHERE id=?", [&id])?;
         } else {
@@ -178,7 +195,7 @@ pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> 
         .collect::<rusqlite::Result<_>>()?;
     for m in pending {
         let Some(task) = task_row(db, &m.task_id)? else { continue };
-        let target = target_for(db, &task)?;
+        let target = target_for(db, &task, &mut chats)?;
         let project = task_reminder::project_name(db, &task.project_key);
         let reference = format!("{project}/{}", task.number);
         // Not fired yet and aimed at a chat that no longer wakes for the task: moved by making it again, and the old one
