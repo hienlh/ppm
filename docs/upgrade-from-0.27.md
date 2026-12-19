@@ -149,7 +149,17 @@ installs the main package and skips the platform package, and the same happens a
 main package but not yet the platform package. 0.28's launchers (`bin/ppm.js`, and `src/services/supervisor.ts` /
 `src/index.ts`, which 0.27's autostart runs) would have nothing to start.
 
-Instead they call `bin/missing-platform-selfheal.cjs` (source: `scripts/npm-launcher/missing-platform-selfheal.cjs`):
+Instead they call `bin/missing-platform-selfheal.cjs` (source: `scripts/npm-launcher/missing-platform-selfheal.cjs`).
+It reinstalls by itself only for a command that starts PPM (`ppm start`, the supervisor's `__supervise__` that 0.27's
+units and self-replace run, Windows' `__ensure_supervisor__`) on a machine that already has 0.27 data (`ppm.db` or
+`ppm.<profile>.db` in the PPM folder):
+- a read-only command (`--version`, `--help`, `status`, `logs`, no argument) prints "0.28 has no build for this machine
+  yet. PPM 0.27.4 runs here: npm install -g @hienlh/ppm@0.27.4" (or the bun command) and exits 0;
+- any other command prints the same and "this command did not run", exit 1;
+- `ppm start` on a fresh machine (no 0.27 data) prints the same install command, then "ppm init, ppm start", and
+  exits 1. Nothing is written there. `scripts/install.sh` already picks 0.27.4 on such a machine.
+
+On an upgrade machine, a start:
 
 1. It installs `@hienlh/ppm@0.27.4` (or the exact version in `PPM_SELFHEAL_VERSION`) with the manager that installed
    this copy, decided as 0.27.3+ decides it: bun's global folder means `bun install -g`, an npm prefix (with npm's

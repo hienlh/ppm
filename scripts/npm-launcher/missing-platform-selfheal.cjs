@@ -162,15 +162,45 @@ function manualCommand(method, target) {
   return `npm install -g ${spec}   (or: bun install -g ${spec}, whichever installed PPM)`;
 }
 
+/** Commands that only look: they never reinstall anything, and still end well (exit 0). */
+const READ_ONLY = new Set(["--version", "-v", "-V", "version", "--help", "-h", "help", "status", "logs"]);
+/** What starts PPM: `ppm start`, the supervisor 0.27's systemd/launchd units and self-replace run, Windows' task. */
+const STARTS_PPM = new Set(["start", "__supervise__", "__ensure_supervisor__"]);
+
 /**
- * Whether to heal, from facts gathered beforehand. Pure, so every refusal is a table row in the tests.
- *   facts: { installedVersion, target, method, chainFrom, rustData: string[], marker: {fromVersion, at, ok}|null, now }
+ * What the launcher was asked to do: "start" (it runs PPM, the only case that may heal), "read-only" or "other".
+ * The supervisor entry counts only with `__supervise__`, as 0.27 runs it; the `ppm` command and src/index.ts go by
+ * their first argument, and no argument at all (help) only looks.
+ */
+function commandKind(entry, args) {
+  const first = args[0];
+  if (first === undefined || READ_ONLY.has(first)) return "read-only";
+  return STARTS_PPM.has(first) ? "start" : "other";
+}
+
+/** 0.27's own database in the PPM folder (`ppm.db`, `ppm.<profile>.db`): this machine is upgrading, not new. */
+function has027Data(env, home, listDir) {
+  try {
+    return listDir(ppmDir(env, home)).some((n) => /^ppm(\.[^.]+)?\.db$/.test(n) && !n.startsWith("ppm-rs"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether to heal, from facts gathered beforehand. Pure, so every refusal is a table row in the tests. Only a
+ * command that starts PPM, on a machine that has 0.27 data, ever reinstalls by itself.
+ *   facts: { kind, upgrading, installedVersion, target, method, chainFrom, rustData: string[],
+ *            marker: {fromVersion, at, ok}|null, now }
  *   → { action: "heal" } | { action: "refuse", why }
  */
 function decide(facts) {
+  if (facts.kind === "read-only") return { action: "refuse", why: "read-only" };
+  if (facts.kind !== "start") return { action: "refuse", why: "not-a-start" };
   if (facts.chainFrom) return { action: "refuse", why: "chain" };
   if (!facts.target) return { action: "refuse", why: "bad-target" };
   if (facts.rustData.length > 0) return { action: "refuse", why: "rust-data" };
+  if (!facts.upgrading) return { action: "refuse", why: "fresh" };
   if (!facts.method) return { action: "refuse", why: "unknown-install" };
   const m = facts.marker;
   if (m && m.fromVersion === facts.installedVersion) {
@@ -184,7 +214,14 @@ function decide(facts) {
 function refusalText(why, ctx) {
   const cmd = manualCommand(ctx.method, ctx.target);
   const head = `ppm: ${ctx.problem}.`;
+  const noBuild = `ppm: 0.28 has no build for this machine yet. PPM ${ctx.target || DEFAULT_TARGET} runs here: ${cmd}`;
   switch (why) {
+    case "read-only":
+      return [head, noBuild];
+    case "not-a-start":
+      return [head, noBuild, "ppm: this command did not run."];
+    case "fresh":
+      return [head, noBuild, "ppm: then: ppm init, ppm start"];
     case "rust-data":
       return [
         head,
@@ -341,16 +378,28 @@ function heal(opts, deps = realDeps()) {
     try {
       last = deps.readFile(refusedPath).trim();
     } catch {}
-    if (why !== "busy" && last !== key) {
+    // Nothing is written for a command that does not start PPM, nor on a machine with no 0.27 data (no PPM folder
+    // to write in), nor while another heal runs.
+    const quiet = ["read-only", "not-a-start", "fresh", "busy"].includes(why);
+    if (!quiet && last !== key) {
       log("ERROR", `${opts.problem}; not going back to 0.27 by itself (${why})`);
       try {
         deps.writeFile(refusedPath, `${key}\n`);
       } catch {}
     }
-    return { exitCode: 1 };
+    return { exitCode: why === "read-only" ? 0 : 1 };
   };
 
-  const facts = { installedVersion: opts.installedVersion, target, method: install.method, chainFrom: inChain(env[CHAIN_ENV], now), rustData, now };
+  const facts = {
+    kind: commandKind(opts.entry, opts.args),
+    upgrading: has027Data(env, home, deps.listDir),
+    installedVersion: opts.installedVersion,
+    target,
+    method: install.method,
+    chainFrom: inChain(env[CHAIN_ENV], now),
+    rustData,
+    now,
+  };
   // The marker is read under the lock: a heal running now has written one that says "not done", not "failed".
   const early = decide({ ...facts, marker: null });
   if (early.action === "refuse") return refuse(early.why);
@@ -459,4 +508,4 @@ function binEntry(pkg, packageRoot) {
   return bin ? path.join(packageRoot, bin) : null;
 }
 
-module.exports = { heal, decide, detectInstall, installCommand, manualCommand, findRustData, inChain, targetVersion, refusalText, CHAIN_ENV, TARGET_ENV, MARKER, DEFAULT_TARGET };
+module.exports = { heal, decide, commandKind, has027Data, detectInstall, installCommand, manualCommand, findRustData, inChain, targetVersion, refusalText, CHAIN_ENV, TARGET_ENV, MARKER, DEFAULT_TARGET };

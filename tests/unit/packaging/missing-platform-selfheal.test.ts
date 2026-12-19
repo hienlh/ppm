@@ -5,10 +5,10 @@ import { describe, expect, test } from "bun:test";
 import { join, posix, win32 } from "node:path";
 
 const selfheal = require("../../../scripts/npm-launcher/missing-platform-selfheal.cjs");
-const { heal, decide, detectInstall, installCommand, findRustData, inChain, targetVersion, CHAIN_ENV, MARKER } = selfheal;
+const { heal, decide, commandKind, has027Data, detectInstall, installCommand, findRustData, inChain, targetVersion, CHAIN_ENV, MARKER } = selfheal;
 
 const NOW = 1_800_000_000_000;
-const base = { installedVersion: "0.28.0", target: "0.27.4", method: "npm", chainFrom: undefined, rustData: [], marker: null, now: NOW };
+const base = { kind: "start", upgrading: true, installedVersion: "0.28.0", target: "0.27.4", method: "npm", chainFrom: undefined, rustData: [], marker: null, now: NOW };
 
 describe("decide", () => {
   test("heals a plain 0.27 machine", () => {
@@ -35,6 +35,26 @@ describe("decide", () => {
   });
   test("a target that is not an exact version", () => {
     expect(decide({ ...base, target: null })).toEqual({ action: "refuse", why: "bad-target" });
+  });
+});
+
+describe("only a start on an upgrade machine heals", () => {
+  test("commandKind: what starts PPM, what only looks, the rest", () => {
+    for (const a of [["start"], ["start", "-p", "8080"], ["__supervise__", "8080", "0.0.0.0"], ["__ensure_supervisor__"]]) expect(commandKind("x", a)).toBe("start");
+    for (const a of [[], ["--version"], ["-v"], ["-V"], ["--help"], ["-h"], ["help"], ["status"], ["logs"]]) expect(commandKind("x", a)).toBe("read-only");
+    for (const a of [["stop"], ["init"], ["config", "set", "port", "1"], ["restart"]]) expect(commandKind("x", a)).toBe("other");
+  });
+  test("decide: read-only, other commands and a fresh machine never heal", () => {
+    expect(decide({ ...base, kind: "read-only" })).toEqual({ action: "refuse", why: "read-only" });
+    expect(decide({ ...base, kind: "other" })).toEqual({ action: "refuse", why: "not-a-start" });
+    expect(decide({ ...base, upgrading: false })).toEqual({ action: "refuse", why: "fresh" });
+  });
+  test("has027Data: ppm.db or a profile's ppm.<profile>.db, not 0.28's", () => {
+    const at = (names: string[]) => (d: string) => (d.replace(/\\/g, "/") === "/h/.ppm" ? names : []);
+    expect(has027Data({}, "/h", at(["ppm.db"]))).toBe(true);
+    expect(has027Data({}, "/h", at(["ppm.dev.db"]))).toBe(true);
+    expect(has027Data({}, "/h", at(["ppm-rs.db", "ppm.log"]))).toBe(false);
+    expect(has027Data({}, "/h", () => { throw new Error("ENOENT"); })).toBe(false);
   });
 });
 
@@ -129,7 +149,7 @@ describe("installCommand", () => {
 });
 
 /** An in-memory machine: files, a clock, an installer that writes the package it was asked for (or fails). */
-function machine(opts: { files?: Record<string, string>; installOk?: boolean; env?: Record<string, string> } = {}) {
+function machine(opts: { files?: Record<string, string>; installOk?: boolean; env?: Record<string, string>; fresh?: boolean } = {}) {
   const files = new Map(Object.entries(opts.files ?? {}));
   const printed: string[] = [];
   const spawned: { cmd: string[]; env: Record<string, string> }[] = [];
@@ -137,6 +157,8 @@ function machine(opts: { files?: Record<string, string>; installOk?: boolean; en
   const livePids = new Set<number>([4242]);
   const pkg = "/n/lib/node_modules/@hienlh/ppm";
   files.set("/n/bin/ppm", "");
+  // An upgrade machine by default: 0.27's database is in the PPM folder.
+  if (!opts.fresh) files.set(opts.env?.PPM_HOME ? `${opts.env.PPM_HOME}/ppm.db` : "/h/.ppm/ppm.db", "");
   files.set(`${pkg}/package.json`, JSON.stringify({ name: "@hienlh/ppm", version: "0.28.0", bin: { ppm: "bin/ppm.js" } }));
   const norm = (p: string) => p.replace(/\\/g, "/");
   const deps = {
@@ -241,7 +263,7 @@ describe("heal", () => {
 
   test("0.28 data present: nothing installed, the way back printed, exit 1", () => {
     const m = machine({ files: { "/h/.ppm/ppm-rs.db": "" } });
-    const r = heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps);
+    const r = heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps);
     expect(r).toEqual({ exitCode: 1 });
     expect(m.spawned).toHaveLength(0);
     expect(m.printed.join("\n")).toContain("PPM 0.28 data is already here");
@@ -251,7 +273,7 @@ describe("heal", () => {
 
   test("the reinstall fails: the manual command printed, exit 1, and the next launch does not try again", () => {
     const m = machine({ installOk: false });
-    const opts = { packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] };
+    const opts = { packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] };
     expect(heal(opts, m.deps)).toEqual({ exitCode: 1 });
     expect(m.printed.join("\n")).toContain("npm ERR! 404 Not Found");
     expect(m.printed.at(-1)).toContain("Run it by hand: npm install -g @hienlh/ppm@0.27.4");
@@ -265,19 +287,19 @@ describe("heal", () => {
   test("an install that exits 0 but leaves another version is a failure", () => {
     const m = machine();
     m.deps.spawnSync = () => ({ status: 0, error: null, output: "" });
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
     expect(JSON.parse(m.files.get(`/h/.ppm/${MARKER}`)!).error).toContain("left 0.28.0");
   });
 
   test("started by a heal: never heals again", () => {
     const m = machine({ env: { [CHAIN_ENV]: `0.28.0@${NOW - 1000}` } });
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
     expect(m.spawned).toHaveLength(0);
   });
 
   test("another heal holds the lock: no second install", () => {
     const m = machine({ files: { "/h/.ppm/selfheal-0.28.lock": String(NOW) } });
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
     expect(m.spawned).toHaveLength(0);
     expect(m.printed.join("\n")).toContain("right now");
   });
@@ -285,33 +307,71 @@ describe("heal", () => {
   test("a heal in progress (lock held, marker not done yet) reads as busy, never as a failure", () => {
     const marker = JSON.stringify({ fromVersion: "0.28.0", toVersion: "0.27.4", at: NOW, ok: null });
     const m = machine({ files: { "/h/.ppm/selfheal-0.28.lock": String(NOW), [`/h/.ppm/${MARKER}`]: marker } });
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
     expect(m.printed.join("\n")).toContain("right now");
     expect(m.printed.join("\n")).not.toContain("failed");
     // The lock of a heal that was killed goes stale: then the half-done marker counts as a failure.
     m.deps.mtime = () => NOW - 20 * 60_000;
     m.printed.length = 0;
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
     expect(m.printed.join("\n")).toContain("already failed once");
     expect(m.spawned).toHaveLength(0);
     expect(m.files.has("/h/.ppm/selfheal-0.28.lock")).toBe(false);
   });
 
+  test("ppm --version / --help / status: the line, exit 0, nothing installed or written", () => {
+    for (const args of [["--version"], ["--help"], ["status"], []]) {
+      const m = machine();
+      const before = new Map(m.files);
+      expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args }, m.deps)).toEqual({ exitCode: 0 });
+      expect(m.spawned).toHaveLength(0);
+      expect(m.files).toEqual(before);
+      expect(m.printed.join("\n")).toContain("0.28 has no build for this machine yet. PPM 0.27.4 runs here: npm install -g @hienlh/ppm@0.27.4");
+    }
+  });
+
+  test("another command (ppm stop, config set): the line and the command, exit 1, nothing installed", () => {
+    const m = machine();
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["stop"] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(m.spawned).toHaveLength(0);
+    expect(m.printed.join("\n")).toContain("this command did not run");
+  });
+
+  test("the supervisor entry run without __supervise__ is not a start", () => {
+    const m = machine();
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: `${m.pkg}/src/services/supervisor.ts`, args: ["--version"] }, m.deps)).toEqual({ exitCode: 0 });
+    expect(m.spawned).toHaveLength(0);
+  });
+
+  test("a fresh machine (no 0.27 data): ppm start prints the exact install command, exit 1, writes nothing", () => {
+    for (const [root, bunEnv, cmd] of [
+      ["/n/lib/node_modules/@hienlh/ppm", {}, "npm install -g @hienlh/ppm@0.27.4"],
+      ["/b/install/global/node_modules/@hienlh/ppm", { BUN_INSTALL: "/b" }, "bun install -g @hienlh/ppm@0.27.4"],
+    ] as const) {
+      const m = machine({ fresh: true, env: { ...bunEnv } });
+      const before = new Map(m.files);
+      expect(heal({ packageRoot: root, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
+      expect(m.spawned).toHaveLength(0);
+      expect(m.files).toEqual(before);
+      expect(m.printed.join("\n")).toContain(`PPM 0.27.4 runs here: ${cmd}`);
+    }
+  });
+
   test("a scratch PPM_HOME does not hide a 0.28 running in the real ~/.ppm", () => {
     const m = machine({ env: { PPM_HOME: "/tmp/scratch" }, files: { "/h/.ppm/ppm-rs.db": "" } });
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
     expect(m.spawned).toHaveLength(0);
   });
 
   test("a profile's 0.28 database counts as 0.28 data", () => {
     const m = machine({ files: { "/h/.ppm/ppm.db": "", "/h/.ppm/ppm-rs.dev.db": "" } });
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
     expect(m.printed.join("\n")).toContain("ppm-rs.dev.db");
   });
 
   test("a refusal repeated by systemd every 3 s reaches ppm.log once", () => {
     const m = machine({ files: { "/h/.ppm/ppm-rs.db": "" } });
-    for (let i = 0; i < 5; i++) heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps);
+    for (let i = 0; i < 5; i++) heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps);
     expect(m.files.get("/h/.ppm/ppm.log")!.trim().split("\n")).toHaveLength(1);
     // Every run still says why on stderr (the journal).
     expect(m.printed.filter((l) => l.includes("0.28 data is already here"))).toHaveLength(5);
@@ -319,7 +379,7 @@ describe("heal", () => {
 
   test("the lock of a holder that died is taken over at once", () => {
     const m = machine({ files: { "/h/.ppm/selfheal-0.28.lock": JSON.stringify({ pid: 999, at: NOW }) } });
-    const r = heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps);
+    const r = heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps);
     expect(r.run).toBeDefined();
     expect(m.spawned).toHaveLength(1);
   });
@@ -327,7 +387,7 @@ describe("heal", () => {
   test("a live holder keeps its lock", () => {
     const m = machine({ files: { "/h/.ppm/selfheal-0.28.lock": JSON.stringify({ pid: 777, at: NOW }) } });
     m.livePids.add(777);
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
     expect(m.printed.join("\n")).toContain("right now");
   });
 
@@ -336,19 +396,19 @@ describe("heal", () => {
     m.deps.createExclusive = () => {
       throw Object.assign(new Error("EROFS: read-only file system"), { code: "EROFS" });
     };
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps)).toEqual({ exitCode: 1 });
     expect(m.printed.join("\n")).toContain("cannot write");
     expect(m.spawned).toHaveLength(0);
   });
 
   test("a chain variable 0.27.4 handed on long ago does not block a heal", () => {
     const m = machine({ env: { [CHAIN_ENV]: `0.28.0@${NOW - 30 * 86_400_000}` } });
-    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps).run).toBeDefined();
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps).run).toBeDefined();
   });
 
   test("PPM_HOME is where the marker and the log go", () => {
     const m = machine({ env: { PPM_HOME: "/data/p" } });
-    heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps);
+    heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: ["start"] }, m.deps);
     expect(m.files.has(join("/data/p", MARKER).replace(/\\/g, "/"))).toBe(true);
   });
 });

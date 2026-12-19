@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # End to end, in a throwaway Linux container: a TS 0.27.3 install (npm -g) is offered 0.28.0 whose platform package for
 # this machine npm cannot get, presses Upgrade, and must end up running 0.27.4 with its data, through the 0.28 launcher's
-# self-heal (scripts/npm-launcher/missing-platform-selfheal.cjs). Then the refusals, for real: 0.28 data present, a
-# reinstall that fails (and is not tried twice), and the `ppm` command's own heal after the marker is cleared.
+# self-heal (scripts/npm-launcher/missing-platform-selfheal.cjs). Then, for real: `ppm --version` and `ppm stop` never
+# heal, 0.28 data present, a reinstall that fails (and is not tried twice), a fresh machine (only the command to run),
+# and `ppm start`'s own heal after the marker is cleared.
 #
 # The registry is tests/packaging/fake-npm-registry.mjs with --passthrough: it holds the 0.28.0 main package (repacked
 # with this checkout's launchers by selfheal-repack-main.ts), withholds @hienlh/ppm-<this platform>, and reads 0.27.x
@@ -134,8 +135,14 @@ stop_ppm
 say "=== B. $newv installed again with 0.28 data present: no heal"
 npm install -g "@hienlh/ppm@$newv" >"$out/npm-install-$newv.log" 2>&1
 check "npm installed $newv without its platform package" '[ "$(pkgver)" = "$newv" ] && [ ! -e "$w/npm-global/lib/node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-$plat" ]'
+outV=$(ppm --version 2>&1); codeV=$?
+echo "$outV"
+check "ppm --version only says it: exit 0, the install command, nothing reinstalled" \
+  '[ "$codeV" -eq 0 ] && echo "$outV" | grep -q "PPM $target runs here: npm install -g @hienlh/ppm@$target" && [ "$(pkgver)" = "$newv" ] && [ ! -e "$PPM_HOME/selfheal-0.28.json" ]'
+outS=$(ppm stop 2>&1); codeS=$?
+check "another command (ppm stop) does not run and does not heal: exit 1" '[ "$codeS" -ne 0 ] && echo "$outS" | grep -q "this command did not run" && [ "$(pkgver)" = "$newv" ]'
 touch "$PPM_HOME/ppm-rs.db"
-outB=$(ppm --version 2>&1); codeB=$?
+outB=$(ppm start 2>&1); codeB=$?
 echo "$outB"
 check "exit non-zero" '[ "$codeB" -ne 0 ]'
 check "says 0.28 data is here and how to go back" 'echo "$outB" | grep -q "PPM 0.28 data is already here" && echo "$outB" | grep -q "npm install -g @hienlh/ppm@$target"'
@@ -144,15 +151,21 @@ rm -f "$PPM_HOME/ppm-rs.db"
 
 say "=== C. the reinstall fails: the manual command, once"
 rm -f "$PPM_HOME/selfheal-0.28.json"
-outC=$(PPM_SELFHEAL_VERSION=0.27.99 ppm --version 2>&1); codeC=$?
+outC=$(PPM_SELFHEAL_VERSION=0.27.99 ppm start 2>&1); codeC=$?
 echo "$outC" | tail -6
 check "exit non-zero" '[ "$codeC" -ne 0 ]'
 check "prints the manual command" 'echo "$outC" | grep -q "Run it by hand: npm install -g @hienlh/ppm@0.27.99"'
 check "marker records the failure" 'jq -e ".ok == false" "$PPM_HOME/selfheal-0.28.json" >/dev/null'
-t0=$(date +%s); outC2=$(ppm --version 2>&1); codeC2=$?
+t0=$(date +%s); outC2=$(ppm start 2>&1); codeC2=$?
 echo "$outC2"
 check "the next launch does not try again (exit non-zero, fast)" '[ "$codeC2" -ne 0 ] && [ $(( $(date +%s) - t0 )) -lt 10 ] && echo "$outC2" | grep -q "already failed once"'
 check "still $newv: nothing half-installed" '[ "$(pkgver)" = "$newv" ]'
+
+say "=== E. a fresh machine (no 0.27 data): ppm start says what to install, installs nothing"
+outE=$(HOME=$w/fresh PPM_HOME=$w/fresh/.ppm PPM_RS_HOME=$w/fresh/.ppm ppm start 2>&1); codeE=$?
+echo "$outE"
+check "exit non-zero, the exact npm command" '[ "$codeE" -ne 0 ] && echo "$outE" | grep -q "PPM $target runs here: npm install -g @hienlh/ppm@$target" && echo "$outE" | grep -q "ppm init, ppm start"'
+check "nothing reinstalled, no PPM folder made" '[ "$(pkgver)" = "$newv" ] && [ ! -e "$w/fresh/.ppm" ]'
 
 say "=== D. marker removed by hand: \`ppm start\` heals through bin/ppm.js"
 rm -f "$PPM_HOME/selfheal-0.28.json"
