@@ -171,7 +171,8 @@ pub fn pressed(card: &Value, option_id: Option<&str>) -> Option<Value> {
         Some(id) => card["payload"]["options"].as_array()?.iter().find(|o| o["id"] == id)?.get("effects")?.clone(),
         None => card["payload"]["effects"].clone(),
     };
-    effects.as_array().filter(|l| !l.is_empty()).map(|_| effects)
+    let pressed = effects.as_array().is_some_and(|l| !l.is_empty());
+    pressed.then_some(effects)
 }
 
 /// The line under a button, as each surface shows it: an option's, or the OK's.

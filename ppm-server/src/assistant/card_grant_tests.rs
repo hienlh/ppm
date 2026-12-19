@@ -228,6 +228,6 @@ fn the_preview_says_what_the_card_allows_or_why_not() {
     assert_eq!(ok["card"], "29bb22be");
     assert_eq!(ok["choice"], "Move all to London");
     assert_eq!(ok["changes"], json!(["Time zone → Europe/London", "Second time zone → Asia/Saigon"]));
-    let no = preview(&rig.db(), &from_ppm("deadbeef-0000"), NOW);
+    let no = preview(&rig.db(), &from_ppm("deadbeef-0000")[0], NOW);
     assert_eq!((no["ok"].clone(), no["why"].clone()), (json!(false), json!("no card has that id")));
 }
