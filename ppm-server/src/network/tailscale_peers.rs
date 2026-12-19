@@ -55,7 +55,9 @@ pub(crate) fn find<'a>(peers: &'a [Peer], name: &str) -> Option<&'a Peer> {
     peers.iter().find(|p| p.host.to_ascii_lowercase() == want || (!p.dns.is_empty() && p.dns == want))
 }
 
-static CACHE: Mutex<Option<(Instant, Result<Vec<Peer>, String>)>> = Mutex::new(None);
+/// The last read and when it was taken.
+type Cached = Option<(Instant, Result<Vec<Peer>, String>)>;
+static CACHE: Mutex<Cached> = Mutex::new(None);
 
 /// The peers, read at most once a minute. `Err` says why they could not be read (no `tailscale` binary, a timeout, an
 /// error from the CLI), so the caller can say "unknown" rather than guess.

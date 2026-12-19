@@ -461,8 +461,11 @@ pub(crate) async fn refresh(server: &Server, on_back: &(dyn Fn(&str, Option<&str
         Snapshot { host: host_name(), memory: Some(memory), disks: Some(disks), machines, warn_gb: floors.warn_free_gb, block_gb: floors.block_free_gb };
 }
 
+/// Told of a watched machine back online: its listed name, Tailscale's host name for it, how long it was offline (ms).
+pub(crate) type OnBack = std::sync::Arc<dyn Fn(&str, Option<&str>, i64) + Send + Sync>;
+
 /// Refreshes the snapshot now and then every minute, until the returned task is aborted.
-pub(crate) fn start(server: Server, on_back: std::sync::Arc<dyn Fn(&str, Option<&str>, i64) + Send + Sync>) -> tokio::task::JoinHandle<()> {
+pub(crate) fn start(server: Server, on_back: OnBack) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             refresh(&server, on_back.as_ref()).await;
