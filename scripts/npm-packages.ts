@@ -25,9 +25,13 @@
 //
 //   bun scripts/npm-packages.ts --bin linux-x64=target/release/ppm-server \
 //       [--walk linux-x64=target/release/ppm-walk] [--bin win32-x64=…] [--web dist/web] [--out DIR] [--dry-run | --pack]
+//       [--partial]
 //
 // `--pack` (with `--out`) packs the packages into `<out>/tarballs` as `--dry-run` does: the tarballs the publish
-// workflow publishes, with `scripts/npm-publish.sh`.
+// workflow publishes, with `scripts/npm-publish.sh`. It needs a `--bin` for every platform in `PLATFORMS`: a main package
+// missing one would install, on that platform, a launcher with no binary, and PPM 0.27.0-0.27.3 offer such a release
+// with no check of their own (ppm/393 decided the release refuses it). `--partial` lifts that for a test candidate or a
+// CI artifact that is never published as it is.
 //
 // `--stage` (with `--out`, never with `--dry-run`) makes each platform folder a release folder that runs as it is, the
 // way one is staged under ~/.local/share/ppm-rs-release/: npm is not there to install the main package's dependency,
@@ -55,12 +59,12 @@ type Platform = keyof typeof PLATFORMS;
 const BIN_NAME = "ppm";
 
 /**
- * The systems the main package installs on. Windows waits for 0.28.x (Victor, 2026-12-09): without it here, a TS 0.27
- * machine on Windows following the beta channel would be offered 0.28 and install a package with no binary for it.
- * npm refuses the install (EBADPLATFORM) and leaves the TS install in place; `bun install -g` skips the package, also
- * leaving it in place, but exits 0 (tests/packaging/npm-main-os-refusal.sh).
+ * The systems the main package installs on: every system a platform package exists for. Windows joined with its
+ * win32-x64 package (ppm/285, route B: 0.28.0 ships for Windows too). A system left out here is refused by npm
+ * (EBADPLATFORM) and skipped by `bun install -g` (which exits 0; tests/packaging/npm-main-os-refusal.sh), leaving its TS
+ * install in place; `--pack` refuses a main package that lists a system without every platform package (`requireEvery`).
  */
-export const MAIN_OS = ["darwin", "linux"];
+export const MAIN_OS = ["darwin", "linux", "win32"];
 
 /**
  * The TS build's entry files, kept at the same paths in the main package. TS 0.27's autostart runs them under bun:
@@ -116,6 +120,7 @@ function parseArgs(argv: string[]) {
   let dryRun = false;
   let stage = false;
   let packOut = false;
+  let partial = false;
   const pair = (flag: string, value: string | undefined): [Platform, string] => {
     const m = value?.match(/^([a-z0-9]+-[a-z0-9]+)=(.+)$/);
     if (!m || !(m[1] in PLATFORMS)) {
@@ -132,6 +137,7 @@ function parseArgs(argv: string[]) {
     else if (a === "--dry-run") dryRun = true;
     else if (a === "--pack") packOut = true;
     else if (a === "--stage") stage = true;
+    else if (a === "--partial") partial = true;
     else throw new Error(`unknown argument ${a}`);
   }
   if (bins.size === 0) throw new Error("no --bin given");
@@ -140,7 +146,20 @@ function parseArgs(argv: string[]) {
   if (!out && !dryRun) throw new Error("--out is required unless --dry-run (which packs into a scratch folder)");
   if (stage && (dryRun || !out)) throw new Error("--stage lays out release folders: it needs --out and cannot be a --dry-run (packages never carry the SDK)");
   if (packOut && (!out || stage)) throw new Error("--pack packs the packages into <out>/tarballs: it needs --out and cannot be a --stage");
+  if (packOut && !partial) requireEvery(bins);
   return { bins, walks, web, out, dryRun, stage, pack: packOut };
+}
+
+/** A packed release has a binary for every platform (see `--pack` in the header); `--partial` lifts this. */
+export function requireEvery(bins: Map<string, string>) {
+  const missing = (Object.keys(PLATFORMS) as Platform[]).filter((p) => !bins.has(p));
+  if (missing.length) {
+    throw new Error(
+      `--pack needs a --bin for every platform, and ${missing.join(", ")} has none: a main package without them installs a ` +
+        "launcher with no binary there, and PPM 0.27.0-0.27.3 offer it without checking. Build them, or pass --partial for " +
+        "a candidate that is never published as it is",
+    );
+  }
 }
 
 function requireFile(path: string, what: string) {

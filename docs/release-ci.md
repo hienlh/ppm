@@ -47,8 +47,10 @@ the Mac script checks the version, the architecture and `minos 11.0`. `ppm-serve
 
 Once: `bun install --frozen-lockfile`, `bun run build:web` (vite, Monaco staged, `.br`/`.gz` siblings), then
 `scripts/npm-packages.ts --bin … --walk … --web dist/web --out npm --pack`, which also bundles `app/`. The result
-is the `npm-tarballs` artifact: `@hienlh/ppm` and the four `@hienlh/ppm-<platform>` packages. Windows (`win32-x64`)
-waits for 0.28.x; the main package's `os` leaves it out.
+is `@hienlh/ppm` and the five `@hienlh/ppm-<platform>` packages, Windows (`win32-x64`) included: the main package's `os`
+is darwin, linux and win32. `--pack` refuses to pack a release without a `--bin` for every platform (a main package
+missing one installs a launcher with no binary there, and 0.27.0-0.27.3 offer it unchecked); `--partial` lifts that for
+the CI artifact (no win32 build in this workflow yet) and test candidates, which are never published as they are.
 
 Toolchain pins: rustc 1.100.1 (the workflow and `release-darwin.sh`, which installs it with both darwin targets),
 bun 1.3.11 (what the shared PC builds and gates with), zig 0.17.1, cargo-zigbuild 0.24.1,
