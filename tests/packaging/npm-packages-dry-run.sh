@@ -60,6 +60,7 @@ grep -q '^package/ppm-walk' "$scratch/win.list" && fail "win32 package has a ppm
 grep -qx package/bin/ppm.js "$scratch/main.list" || fail "shim not in the main package"
 grep -qx package/README.md "$scratch/main.list" || fail "README not in the main package"
 grep -q "npm install -g @hienlh/ppm" <(tar -xzOf "$main_tgz" package/README.md) || fail "README does not give the install command"
+cmp -s "$repo/README.md" <(tar -xzOf "$main_tgz" package/README.md) || fail "the main package's README is not the repository's README.md"
 grep -q "npm uninstall" <(tar -xzOf "$main_tgz" package/README.md) && fail "README still says to uninstall the package it is"
 # The TS build's entry files, which TS 0.27 autostart units run under bun, are in the main package at their TS paths.
 for e in package/src/services/supervisor.ts package/src/index.ts; do
