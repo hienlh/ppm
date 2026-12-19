@@ -211,16 +211,18 @@ fn utc_day(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn note_line(note: &NoteRow) -> String {
+/// `- #id · YYYY-MM-DD (N days ago) · text`: the age moves once a day, so this snapshotted entry is not resent every turn.
+fn note_line(note: &NoteRow, now_ms: i64) -> String {
     format!(
-        "- #{} · {} · {}",
+        "- #{} · {} ({}) · {}",
         note.id,
         utc_day(note.updated_at),
+        crate::assistant::age_text::age_in_days(now_ms, note.updated_at),
         clean_event_text(&note.text, NOTE_MAX_CHARS * 10)
     )
 }
 
-pub(crate) fn notebook_context_entry(notes: &[NoteRow]) -> Option<String> {
+pub(crate) fn notebook_context_entry(notes: &[NoteRow], now_ms: i64) -> Option<String> {
     if notes.is_empty() {
         return None;
     }
@@ -235,7 +237,7 @@ pub(crate) fn notebook_context_entry(notes: &[NoteRow]) -> Option<String> {
     ] {
         if !list.is_empty() {
             let mut section = vec![heading.to_owned()];
-            section.extend(list.into_iter().map(note_line));
+            section.extend(list.into_iter().map(|n| note_line(n, now_ms)));
             parts.push(section.join("\n"));
         }
     }

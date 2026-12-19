@@ -56,7 +56,8 @@ pub(crate) struct ChatTarget {
     pub chat_title: Option<String>,
 }
 
-/// One line for the PPM Assistant about a memory wait.
+/// One line for the PPM Assistant about a memory wait. `text` is the line as noticed; the parts after it let the
+/// Assistant's news re-measure it when it is delivered (quiet hours and the hourly cap can hold it for an hour).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryWaitNews {
     pub key: String,
@@ -64,6 +65,14 @@ pub(crate) struct MemoryWaitNews {
     pub project_name: String,
     pub text: String,
     pub at: i64,
+    /// `"Title" (id)` or the bare id: the chat the line is about.
+    pub chat: String,
+    /// The free memory the chat asked for, as said ("12").
+    pub needs_gb: String,
+    /// When the wait (the chain of waits) began.
+    pub since: i64,
+    /// "; its note: '…'" or "".
+    pub note: String,
 }
 
 /// What the alerts read about chats.
@@ -115,11 +124,29 @@ fn gb(mb: i64) -> String {
 /// "waiting for free memory (memory_wait) for 35 min: needs 12 GB free, 7.5 GB free now; its note: '…'".
 pub(crate) fn memory_wait_text(w: &MemoryWait, waited_ms: i64, free_mb: Option<i64>) -> String {
     let free = free_mb.map_or_else(|| "free memory unknown".to_owned(), |mb| format!("{} GB free now", gb(mb)));
-    let note = match w.note.as_deref().map(str::trim) {
+    format!("waiting for free memory (memory_wait) for {} min: needs {} GB free, {free}{}", minutes(waited_ms), fmt_gb_number(w.free_gb), note_suffix(w))
+}
+
+/// "; its note: '…'" when the chat left a note with its wait, else "".
+fn note_suffix(w: &MemoryWait) -> String {
+    match w.note.as_deref().map(str::trim) {
         Some(n) if !n.is_empty() => format!("; its note: '{}'", cleaned_detail(w.note.as_deref().unwrap_or(""), MAX_QUOTED_CHARS)),
         _ => String::new(),
-    };
-    format!("waiting for free memory (memory_wait) for {} min: needs {} GB free, {free}{note}", minutes(waited_ms), fmt_gb_number(w.free_gb))
+    }
+}
+
+/// The Assistant's line about a memory wait, measured when the news is delivered rather than when it was noticed
+/// (ppm/404: news held an hour by quiet hours said "7.5 GB free now", and the Assistant told the user the machine was out
+/// of memory while 10.8 GB were free). It says the amount is the chat's own gate, not a machine limit.
+pub(crate) fn memory_wait_news_text(n: &MemoryWaitNews, now: i64, free_mb_now: Option<i64>) -> String {
+    let free = free_mb_now.map_or_else(|| "free memory could not be read just now".to_owned(), |mb| format!("{} GB are free as this news is delivered", gb(mb)));
+    format!(
+        "Chat {}: still waiting for free memory (memory_wait) after {} min. It asked for {} GB free before its heavy job: that is the chat's own safety gate, not the machine running out of memory; {free}{}",
+        n.chat,
+        minutes(now - n.since),
+        n.needs_gb,
+        n.note
+    )
 }
 
 #[derive(Default)]
@@ -282,6 +309,10 @@ impl ChatAlerts {
                                 project_name: t.project_name.clone(),
                                 text: format!("Chat {chat}: {text}"),
                                 at: now,
+                                chat,
+                                needs_gb: fmt_gb_number(w.free_gb),
+                                since: chain.chain_start,
+                                note: note_suffix(w),
                             });
                             chain.assistant_level = chain.due_level;
                         }

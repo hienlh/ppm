@@ -642,7 +642,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     let raw_sid_db = input.session_id.to_owned();
     let now_ms = jiff::Timestamp::now().as_millisecond();
 
-    let (mut manager_entry, mut org_entry, task_news, mut managers_entry, mut notebook_entry) =
+    let (mut manager_entry, mut org_entry, task_news, mut managers_entry, mut notebook_entry, zone) =
         api::db(server.clone(), move |db| {
             let manager_entry = if !slash {
                 if let Some((ref proj_key, ref proj_path, ref proj_name)) = manager_row {
@@ -776,17 +776,20 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                         .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
                     });
                 notes.and_then(|list| {
-                    entries::notebook_context_entry(&list)
+                    entries::notebook_context_entry(&list, now_ms)
                         .or_else(|| has_notebook_before.then(|| entries::NOTEBOOK_EMPTY_ENTRY.to_owned()))
                 })
             } else {
                 None
             };
 
-            Ok((manager_entry, org_entry, task_news, managers_entry, notebook_entry))
+            // The user's zone, for the Assistant's `Now:` line.
+            let zone = if is_assistant && !slash { crate::assistant::card_notes::entry::assistant_zone(db) } else { None };
+
+            Ok((manager_entry, org_entry, task_news, managers_entry, notebook_entry, zone))
         })
         .await
-        .unwrap_or((None, None, None, None, None));
+        .unwrap_or((None, None, None, None, None, None));
 
     if let Some(ref text) = manager_entry {
         if server.shared_context.unchanged(&key, Part::Manager, text) {
@@ -864,6 +867,11 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         None
     };
 
+    // 7. The Assistant's clock, on every turn it takes (user turns and turns PPM starts), never snapshotted: a long
+    // conversation otherwise repeats an old report ("the Mac is out of battery") as if it were current (ppm/404). Last in
+    // the block, so the cached prefix before it does not change.
+    let now_entry = (is_assistant && !slash).then(|| crate::assistant::age_text::now_entry(now_ms, zone.as_deref()));
+
     let (task_news_text, task_news_commit) = match task_news {
         Some((text, commit)) => (Some(text), Some(commit)),
         None => (None, None),
@@ -888,6 +896,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         card_notes,
         spec_block,
         language_reminder,
+        now_entry,
     ]);
 
     PreparedTurn {
@@ -973,6 +982,12 @@ mod tests {
         assert!(!slash.contains(recent), "{slash}");
         let typed = prepare_for_turn(&r.server, assistant_turn(path, "check it", false, recent)).await.shared_context.unwrap_or_default();
         assert!(!typed.contains(recent), "{typed}");
+        // ppm/404: every Assistant turn says what time it is, last in the block; a slash command does not.
+        for ctx in [&ctx, &again, &typed] {
+            let now = ctx.rfind("\n\nNow: ").unwrap_or_else(|| panic!("the Now line: {ctx}"));
+            assert!(!ctx[now + 2..].contains("\n\n"), "the Now line comes last: {ctx}");
+        }
+        assert!(!slash.contains("Now: "), "{slash}");
     }
 
     /// Every turn PPM opens on its own — a wake turn (restart news, a watch report, manager news, a memory wait, the
@@ -1394,16 +1409,18 @@ mod tests {
         assert!(with(None).contains(&manager_language_rule(None)));
         assert_ne!(with(Some(ReplyLanguage::English)), vi);
 
+        // Read three days after the notes were written: each line says its date and its age in days.
+        let read_at = 1_767_225_600_000 + 3 * 86_400_000;
         let nb = entries::notebook_context_entry(&[
             entries::NoteRow { id: 1, text: "User <tag>".into(), source: "user".into(), unverified: false, updated_at: 1_767_225_600_000 },
             entries::NoteRow { id: 2, text: "Own fact".into(), source: "assistant".into(), unverified: false, updated_at: 1_767_225_600_000 },
             entries::NoteRow { id: 3, text: "Away\u{200b} note".into(), source: "assistant".into(), unverified: true, updated_at: 1_767_225_600_000 },
-        ])
+        ], read_at)
         .unwrap();
-        assert!(nb.contains("- #1 · 2026-01-01 · User ‹tag›"));
-        assert!(nb.contains("Your notes:\n- #2 · 2026-01-01 · Own fact"));
-        assert!(nb.contains("Unverified notes (written while the user was away, from reports):\n- #3 · 2026-01-01 · Away⟨U+200B⟩ note"));
-        assert_eq!(entries::notebook_context_entry(&[]), None);
+        assert!(nb.contains("- #1 · 2026-01-01 (3 days ago) · User ‹tag›"));
+        assert!(nb.contains("Your notes:\n- #2 · 2026-01-01 (3 days ago) · Own fact"));
+        assert!(nb.contains("Unverified notes (written while the user was away, from reports):\n- #3 · 2026-01-01 (3 days ago) · Away⟨U+200B⟩ note"));
+        assert_eq!(entries::notebook_context_entry(&[], read_at), None);
 
         let empty_mgrs = entries::assistant_managers_context_entry(&[]);
         assert!(empty_mgrs.contains("No project has a manager chat yet."));

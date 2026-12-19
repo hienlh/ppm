@@ -78,7 +78,9 @@ impl ChatControl for Control {
     fn send_wake(&self, request: WakeSend) -> BoxFut<Result<String, WakeError>> {
         let server = self.0.clone();
         Box::pin(async move {
+            // News can wait for quiet hours or the hourly cap: each time PPM wrote says how old it is when read (ppm/404).
             let context = super::wake_context::render(&request.watch_events, &request.wake_news)
+                .map(|text| super::age_text::with_ages(&text, jiff::Timestamp::now().as_millisecond()))
                 .ok_or_else(|| WakeError::Other("No wake notices".into()))?;
             let chat = socket::open_assistant(server.clone(), request.session_id.clone(), request.provider_id == "codex")
                 .await.map_err(|e| WakeError::Other(e.1))?;

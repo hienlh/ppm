@@ -331,6 +331,10 @@ async fn a_memory_wait_is_told_to_the_manager_and_the_assistant_once_at_30_minut
             project_name: "demo".into(),
             text: format!("Chat \"Build the release\" ({CHILD}): {WAIT_LINE}"),
             at: T0 + MEMORY_WAIT_ALERT_MS,
+            chat: format!("\"Build the release\" ({CHILD})"),
+            needs_gb: "12".into(),
+            since: T0,
+            note: "; its note: 'run the full tsc'".into(),
         }]
     );
     let mut at = T0 + MEMORY_WAIT_ALERT_MS + MIN;

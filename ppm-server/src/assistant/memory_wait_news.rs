@@ -5,8 +5,12 @@
 //!
 //! Lines arrive before the Assistant services may have started: until [`MemoryWaitNewsSource::bind`] names the main
 //! session they are dropped, since there is nobody to tell.
+//!
+//! A line is measured again when it is handed to a turn (ppm/404): a wait that ended meanwhile is dropped, and the free
+//! memory is read then, worded as the chat's own gate. Quiet hours and the hourly cap can hold news for an hour, and a
+//! frozen "7.5 GB free now" read an hour later made the Assistant tell the user the machine was out of memory.
 use super::wake::{WakeItem, WakeSource};
-use crate::tasks::child_alerts::alerts::MemoryWaitNews;
+use crate::tasks::child_alerts::alerts::{memory_wait_news_text, MemoryWaitNews};
 use serde_json::json;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -21,6 +25,12 @@ pub(crate) struct Binding {
     pub canon: Arc<dyn Fn(&str) -> String + Send + Sync>,
     /// Called with the main session when news arrives, so the queue looks for it now.
     pub on_news: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Whether this chat still waits for free memory now.
+    pub still_waiting: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// The machine's free memory now, in MB (`None` when it cannot be read).
+    pub free_mb: Arc<dyn Fn() -> Option<i64> + Send + Sync>,
+    /// The clock, in ms.
+    pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 struct Pending {
@@ -81,6 +91,11 @@ impl MemoryWaitNewsSource {
     fn remove(&self, gone: &[WakeItem]) {
         self.items.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| !gone.iter().any(|g| g.key == p.news.key));
     }
+
+    /// Drops the lines about chats that no longer wait: there is nothing left to tell about them.
+    fn prune(&self, binding: &Binding) {
+        self.items.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| (binding.still_waiting)(&p.news.session_id));
+    }
 }
 
 impl WakeSource for MemoryWaitNewsSource {
@@ -88,16 +103,17 @@ impl WakeSource for MemoryWaitNewsSource {
         "memory-waits"
     }
     fn sessions(&self) -> Vec<String> {
-        match self.main() {
-            Some((main, _)) if self.size() > 0 => vec![main],
-            _ => vec![],
-        }
+        let Some((main, binding)) = self.main() else { return vec![] };
+        self.prune(&binding);
+        if self.size() > 0 { vec![main] } else { vec![] }
     }
     fn pending(&self, session_id: &str) -> Vec<WakeItem> {
         let Some((main, binding)) = self.main() else { return vec![] };
         if (binding.canon)(session_id) != (binding.canon)(&main) {
             return vec![];
         }
+        self.prune(&binding);
+        let (now, free) = ((binding.now)(), (binding.free_mb)());
         self.items
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -110,7 +126,7 @@ impl WakeSource for MemoryWaitNewsSource {
                     urgent: false,
                     cap_exempt: false,
                     watch: None,
-                    news: Some(json!({"kind": "memory_wait", "key": n.key, "project": n.project_name, "sessionId": n.session_id, "at": n.at, "text": n.text})),
+                    news: Some(json!({"kind": "memory_wait", "key": n.key, "project": n.project_name, "sessionId": n.session_id, "at": n.at, "text": memory_wait_news_text(n, now, free)})),
                 }
             })
             .collect()
@@ -152,15 +168,30 @@ mod tests {
             project_name: "demo".into(),
             text: "Chat \"Build\" (child-chat-1): waiting for free memory (memory_wait) for 30 min: needs 12 GB free, 7.5 GB free now".into(),
             at: AT,
+            chat: "\"Build\" (child-chat-1)".into(),
+            needs_gb: "12".into(),
+            since: AT - 30 * 60_000,
+            note: String::new(),
         }
     }
 
-    fn bound(source: &MemoryWaitNewsSource, scheduled: Arc<Mutex<Vec<String>>>) {
+    /// Delivered an hour after it was noticed, with 10.8 GB free by then (11059 MB).
+    const DELIVERED: i64 = AT + 60 * 60_000;
+    const DELIVERED_TEXT: &str = "Chat \"Build\" (child-chat-1): still waiting for free memory (memory_wait) after 90 min. It asked for 12 GB free before its heavy job: that is the chat's own safety gate, not the machine running out of memory; 10.8 GB are free as this news is delivered";
+
+    fn bound_with(source: &MemoryWaitNewsSource, scheduled: Arc<Mutex<Vec<String>>>, waiting: Arc<Mutex<bool>>) {
         source.bind(Some(Binding {
             main_session: Arc::new(|| Some("assistant-main-1".into())),
             canon: Arc::new(|id| id.to_owned()),
             on_news: Arc::new(move |id| scheduled.lock().unwrap().push(id.to_owned())),
+            still_waiting: Arc::new(move |_| *waiting.lock().unwrap()),
+            free_mb: Arc::new(|| Some(11_059)),
+            now: Arc::new(|| DELIVERED),
         }));
+    }
+
+    fn bound(source: &MemoryWaitNewsSource, scheduled: Arc<Mutex<Vec<String>>>) {
+        bound_with(source, scheduled, Arc::new(Mutex::new(true)));
     }
 
     #[test]
@@ -180,7 +211,7 @@ mod tests {
         assert!(!items[0].urgent);
         assert_eq!(
             items[0].news,
-            Some(json!({"kind": "memory_wait", "key": line().key, "project": "demo", "sessionId": "child-chat-1", "at": AT, "text": line().text}))
+            Some(json!({"kind": "memory_wait", "key": line().key, "project": "demo", "sessionId": "child-chat-1", "at": AT, "text": DELIVERED_TEXT}))
         );
         source.delivered("assistant-main-1", &items, "");
         assert_eq!(source.size(), 0);
@@ -196,6 +227,20 @@ mod tests {
         assert!(source.failed("assistant-main-1", &items, "x"));
         assert!(source.failed("assistant-main-1", &items, "x"));
         assert!(!source.failed("assistant-main-1", &items, "x"));
+        assert_eq!(source.size(), 0);
+    }
+
+    /// ppm/404: a wait that ended before the news could be told is dropped, and no turn is opened for it.
+    #[test]
+    fn a_wait_that_ended_before_delivery_is_not_told() {
+        let source = MemoryWaitNewsSource::default();
+        let waiting = Arc::new(Mutex::new(true));
+        bound_with(&source, Arc::default(), waiting.clone());
+        source.add(vec![line()]);
+        assert_eq!(source.sessions(), vec!["assistant-main-1"]);
+        *waiting.lock().unwrap() = false;
+        assert!(source.sessions().is_empty());
+        assert!(source.pending("assistant-main-1").is_empty());
         assert_eq!(source.size(), 0);
     }
 

@@ -1,6 +1,6 @@
 ## Your notebook
 - You keep a small notebook for what you must not forget in this long conversation. PPM shows it
-  to you in the shared-context block under "Your notebook", each line as `#id · date · text`, and
+  to you in the shared-context block under "Your notebook", each line as `#id · date (age) · text`, and
   again whenever it changes or the conversation was compacted.
 - Write a line with `notebook_add` when the user states a standing preference, when you learn a
   deadline, or when you will need something after the conversation is compacted. One fact per

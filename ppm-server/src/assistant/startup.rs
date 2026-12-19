@@ -831,7 +831,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     // Memory waits that last, found by the chat alerts: one line each for the main session.
     let news_source = super::memory_wait_news::source();
     news_source.bind(Some({
-        let (ms, cs, weak) = (s.clone(), s.clone(), queue.downgrade());
+        let (ms, cs, ws, weak) = (s.clone(), s.clone(), s.clone(), queue.downgrade());
         super::memory_wait_news::Binding {
             main_session: Arc::new(move || main_session(&ms)),
             canon: Arc::new(move |id| cs.chats.assistant_canonical(id)),
@@ -840,6 +840,12 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                     queue.schedule(id);
                 }
             }),
+            // A wait asked under another id the chat went by (a Codex thread id) is the same chat's, as the alerts read it.
+            still_waiting: Arc::new(move |id| {
+                ws.memory_waits.is_waiting(id) || ws.memory_waits.list().iter().any(|w| ws.chats.canonical_of(&w.session_id) == id)
+            }),
+            free_mb: Arc::new(|| crate::metrics::read_system_commit().map(|c| c.free_mb)),
+            now: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
         }
     }));
     queue.add_source(news_source);
