@@ -111,7 +111,7 @@ pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Respo
 }
 // A closure run against the server's database on the blocking pool; `db_retry` tries it again while the database is
 // busy. Both are timed and log a slow call with the place it was made (`db_call.rs`).
-pub(crate) use crate::db_call::{db, db_retry, is_busy as is_busy_failure};
+pub(crate) use crate::db_call::{db, db_retry};
 pub async fn list(State(s): State<Server>) -> Reply {
     db(s, |c| {
         let mut st = c.prepare("SELECT name,path,color,image FROM projects ORDER BY sort_order,rowid")?;

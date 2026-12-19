@@ -68,11 +68,6 @@ pub(crate) fn is_busy_message(message: &str) -> bool {
     message.contains("database is locked") || message.contains("database is busy") || message.contains("database table is locked")
 }
 
-/// Whether a rusqlite error is the database being busy (see [`is_busy_message`]).
-pub(crate) fn is_busy(error: &rusqlite::Error) -> bool {
-    matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
-}
-
 /// For tests: another connection takes the write lock of the database at `path` and keeps it for `held`, the way a
 /// long write elsewhere would. Answers once the lock is taken; join the handle to know it was given back.
 #[cfg(test)]
@@ -130,7 +125,8 @@ mod tests {
         let (done, _) = with_limit(Duration::from_millis(250), || waiter.execute("INSERT INTO t VALUES(2)", []));
         let took = started.elapsed();
         let error = done.unwrap_err();
-        assert!(is_busy(&error) && is_busy_message(&error.to_string()), "{error}");
+        assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy), "{error}");
+        assert!(is_busy_message(&error.to_string()), "{error}");
         assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(3), "took {took:?}");
         holder.execute_batch("COMMIT").unwrap();
         // The limit was the call's own: the thread is back to the default.
