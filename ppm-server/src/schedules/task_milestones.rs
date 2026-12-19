@@ -131,7 +131,7 @@ fn prompt_of(reference: &str, title: &str, label: &str, at: &str, zone: &str, du
 /// and reads every future task time, so an unconditional write made it hold the lock for over a second each time
 /// (ppm.log on 19/12: `task_milestones.rs` every few seconds, every other writer waiting behind it).
 fn write_if(db: &Connection, rows: &str, sql: &str) -> rusqlite::Result<usize> {
-    if db.query_row(&format!("SELECT EXISTS({rows})"), [], |r| r.get::<_, bool>(0))? {
+    if crate::storage::write_guard::any_row(db, rows)? {
         db.execute(sql, [])
     } else {
         Ok(0)

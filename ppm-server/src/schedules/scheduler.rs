@@ -277,12 +277,16 @@ fn resync(s: &Server) {
 
 async fn start(s: &Server) -> Result<(), api::Failure> {
     api::db(s.clone(), |db| {
-        // A run still "running" two hours on belongs to a server that is gone; runs older than 30 days go.
-        db.execute_batch(
-            "UPDATE schedule_runs SET status='error', error='orphaned: server restart', ended_at=datetime('now')
-               WHERE status='running' AND started_at < datetime('now','-2 hours') AND schedule_id NOT IN (SELECT id FROM schedules WHERE kind='script');
-             DELETE FROM schedule_runs WHERE started_at < datetime('now','-30 days');",
-        )?;
+        // A run still "running" two hours on belongs to a server that is gone; runs older than 30 days go. Each is
+        // asked first: an UPDATE or DELETE takes the write lock for its whole scan even when it changes nothing.
+        use crate::storage::write_guard::any_row;
+        let orphaned = "WHERE status='running' AND started_at < datetime('now','-2 hours') AND schedule_id NOT IN (SELECT id FROM schedules WHERE kind='script')";
+        if any_row(db, &format!("SELECT 1 FROM schedule_runs {orphaned}"))? {
+            db.execute(&format!("UPDATE schedule_runs SET status='error', error='orphaned: server restart', ended_at=datetime('now') {orphaned}"), [])?;
+        }
+        if any_row(db, "SELECT 1 FROM schedule_runs WHERE started_at < datetime('now','-30 days')")? {
+            db.execute("DELETE FROM schedule_runs WHERE started_at < datetime('now','-30 days')", [])?;
+        }
         for row in store::query(db, "SELECT * FROM schedules WHERE enabled=1 ORDER BY id", [])? {
             if row["kind"] == "session" {
                 catch_up(db, &row);

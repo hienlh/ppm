@@ -1,6 +1,7 @@
 #[path = "platform_win.rs"]
 pub(crate) mod platform_win;
 pub(crate) mod busy_wait;
+pub(crate) mod write_guard;
 pub(crate) mod keep_language_and_business_only;
 mod keep_running_choices;
 

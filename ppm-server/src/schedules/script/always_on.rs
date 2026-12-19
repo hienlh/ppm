@@ -104,10 +104,14 @@ async fn wait(mut rx: watch::Receiver<bool>) {
 pub async fn prepare(s: &Server) {
     // A process that was running when the server went away has ended with it — not failed.
     let _ = api::db(s.clone(), |db| {
-        db.execute(
-            "UPDATE schedule_runs SET status='done', ended_at=? WHERE status='running' AND schedule_id IN (SELECT id FROM schedules WHERE kind='script')",
-            [store::iso_now()],
-        )?;
+        // Asked first: the UPDATE would take the write lock for its whole scan even with nothing to settle.
+        let running = "SELECT 1 FROM schedule_runs WHERE status='running' AND schedule_id IN (SELECT id FROM schedules WHERE kind='script')";
+        if crate::storage::write_guard::any_row(db, running)? {
+            db.execute(
+                "UPDATE schedule_runs SET status='done', ended_at=? WHERE status='running' AND schedule_id IN (SELECT id FROM schedules WHERE kind='script')",
+                [store::iso_now()],
+            )?;
+        }
         super::chat::cleanup_turns(db)?;
         Ok(())
     })

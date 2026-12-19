@@ -436,8 +436,14 @@ pub async fn finished(s: &Server, id: i64) -> Result<Value, String> {
 /// Boot hygiene: a turn still `running` belonged to the server that went away, so it ends as
 /// interrupted (the script hears of it through `finished()`); turns over 30 days old go.
 pub fn cleanup_turns(db: &Connection) -> rusqlite::Result<()> {
-    db.execute("UPDATE schedule_ai_turns SET status='error',error='interrupted: PPM restarted',finished_at=datetime('now') WHERE status='running'", [])?;
-    db.execute("DELETE FROM schedule_ai_turns WHERE started_at < datetime('now','-30 days')", [])?;
+    use crate::storage::write_guard::any_row;
+    // Each asked first: an UPDATE or DELETE takes the write lock for its whole scan even when it changes nothing.
+    if any_row(db, "SELECT 1 FROM schedule_ai_turns WHERE status='running'")? {
+        db.execute("UPDATE schedule_ai_turns SET status='error',error='interrupted: PPM restarted',finished_at=datetime('now') WHERE status='running'", [])?;
+    }
+    if any_row(db, "SELECT 1 FROM schedule_ai_turns WHERE started_at < datetime('now','-30 days')")? {
+        db.execute("DELETE FROM schedule_ai_turns WHERE started_at < datetime('now','-30 days')", [])?;
+    }
     Ok(())
 }
 
