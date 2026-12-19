@@ -61,8 +61,8 @@ procs() { ps -eo pid,ppid,args | grep -E "__supervise__|__serve__|__edge__|bin/p
 data_intact() {
   local projects device
   projects=$(api /api/projects)
-  # `ppm config get` prints `device_name=<value>` in colour.
-  device=$(ppm config get device_name 2>/dev/null | tail -1 | sed 's/\x1b\[[0-9;]*m//g; s/^.*device_name=//' | tr -d '[:space:]')
+  # `ppm config get` prints `device_name = <value>` in colour.
+  device=$(ppm config get device_name 2>/dev/null | tail -1 | sed 's/\x1b\[[0-9;]*m//g; s/^.*=//' | tr -d '[:space:]')
   echo "$projects" | jq -e '[.data[]?.name] | index("alpha418") != null' >/dev/null || { say "  projects: $(echo "$projects" | cut -c1-300)"; return 1; }
   [ "$device" = "ppm418-box" ] || { say "  device_name: '$device'"; return 1; }
   [ -f "$PPM_HOME/ppm.db" ] || { say "  no ppm.db"; return 1; }
