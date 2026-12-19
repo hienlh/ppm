@@ -160,13 +160,25 @@ Instead they call `bin/missing-platform-selfheal.cjs` (source: `scripts/npm-laun
    writes `selfheal-0.28.json` in the PPM folder (from, to, method, result), and leaves a `.restart-reason` so
    0.27.4's restart news gives the same reason.
 
+When it is started as the supervisor of 0.27's own upgrade, it first keeps that hand-over waiting: it writes its PID
+into `status.json` (0.27.0–0.27.3 kill a replacement that has not done so within 30 s), and under systemd asks for
+more start time (`EXTEND_TIMEOUT_USEC`; the 0.27 unit allows 60 s).
+
 The data is not touched: 0.28 never started, so the folder still holds 0.27's `ppm.db`. It does **not** heal, and
 prints the way back instead, exiting 1, when:
-- 0.28 data exists (`ppm-rs.db` in `PPM_RS_HOME`, the PPM folder or `~/.ppm-rs`): follow "Going back to 0.27" above;
-- this copy is not an npm or bun global install;
+- 0.28 data exists: `ppm-rs.db` or `ppm-rs.<profile>.db` in the PPM folder or in the real `~/.ppm` (whatever
+  `PPM_HOME` says, since the package serves the whole machine), or any `*.db` in `PPM_RS_HOME` or `~/.ppm-rs`.
+  Follow "Going back to 0.27" above;
+- this copy is not an npm or bun global install, or `PPM_SELFHEAL_VERSION` is not an exact version below 0.28;
 - it already tried for this 0.28 version and failed (or was killed half-way), or succeeded less than 10 minutes ago:
   it never retries by itself. Delete `selfheal-0.28.json` to let it try again, or run the printed command;
-- it was itself started by a heal (`PPM_SELFHEAL_FROM`), or another heal holds `selfheal-0.28.lock`.
+- it was started by a heal minutes ago (`PPM_SELFHEAL_FROM`), or a live process holds `selfheal-0.28.lock`.
+
+A refusal is written to `ppm.log` once (systemd repeats it every 3 s; the journal has each one).
+
+If the install is cut off (`systemctl stop`, a reboot), npm may leave the package half-replaced and the marker says
+the heal did not finish, so it is not retried: run `npm install -g @hienlh/ppm@0.27.4` (or `bun install -g …`) by
+hand, then `ppm start`. A lock left behind is taken over once its process is gone.
 
 Tests: `tests/unit/packaging/missing-platform-selfheal.test.ts` (the decision, npm/bun on Linux and Windows layouts),
 and `tests/packaging/npm-selfheal-e2e.sh` (in a container: 0.27.3 presses Upgrade to a 0.28.0 whose platform package

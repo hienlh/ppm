@@ -37,10 +37,35 @@ function ppmDir(env, home) {
   return env.PPM_HOME || path.join(home, ".ppm");
 }
 
-/** Every place 0.28 keeps its database: PPM_RS_HOME, the PPM folder, and the Rust betas' ~/.ppm-rs. */
-function rustDataPaths(env, home) {
-  const dirs = [env.PPM_RS_HOME, ppmDir(env, home), path.join(home, ".ppm-rs")].filter(Boolean);
-  return [...new Set(dirs.map((d) => path.join(d, "ppm-rs.db")))];
+/**
+ * Where 0.28 keeps databases, and which names: in a PPM folder `ppm-rs.db` or `ppm-rs.<profile>.db`; in a folder only
+ * ppm-rs uses (PPM_RS_HOME, the Rust betas' ~/.ppm-rs) any `*.db` (`ppm-rs.db`, `ppm.<profile>.db`). The real ~/.ppm
+ * is always looked at too, whatever PPM_HOME says: the package put back serves the whole machine, so a 0.28 running
+ * there must never lose its binary because a script ran `ppm` with a scratch PPM_HOME.
+ */
+function rustDataFolders(env, home) {
+  const ppmNamed = /^ppm-rs(\.[^.]+)?\.db$/;
+  const anyDb = /\.db$/;
+  const out = [
+    [ppmDir(env, home), ppmNamed],
+    [path.join(home, ".ppm"), ppmNamed],
+    [path.join(home, ".ppm-rs"), anyDb],
+  ];
+  if (env.PPM_RS_HOME) out.unshift([env.PPM_RS_HOME, anyDb]);
+  return out;
+}
+
+/** The 0.28 databases on this machine (see `rustDataFolders`). */
+function findRustData(env, home, listDir) {
+  const found = new Set();
+  for (const [dir, pattern] of rustDataFolders(env, home)) {
+    let names = [];
+    try {
+      names = listDir(dir);
+    } catch {}
+    for (const n of names) if (pattern.test(n)) found.add(path.join(dir, n));
+  }
+  return [...found];
 }
 
 /** A path as compared here: real when it exists, one separator, case-folded on Windows (0.27.4's rule). */
@@ -100,10 +125,23 @@ function detectInstall({ packageRoot, env, home, platform, exists, realpath }) {
   return { method: null, npmPrefix: null };
 }
 
-/** The exact version to put back, or null when PPM_SELFHEAL_VERSION is not one. */
+/**
+ * The exact version to put back, or null when PPM_SELFHEAL_VERSION is not one, or is not a TS release (below 0.28):
+ * putting back a 0.28 would heal into another launcher, and every restart would install again.
+ */
 function targetVersion(env) {
   const v = (env[TARGET_ENV] || DEFAULT_TARGET).trim();
-  return /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(v) ? v : null;
+  const m = /^0\.(\d+)\.\d+(-[0-9A-Za-z.-]+)?$/.exec(v);
+  return m && Number(m[1]) < 28 ? v : null;
+}
+
+/**
+ * Whether this process was started by a heal minutes ago. The variable is `<version>@<ms>`: 0.27.4 hands it on to
+ * everything it starts (its server, terminals), so a `ppm` typed there weeks later must not read as part of the heal.
+ */
+function inChain(value, now) {
+  const at = Number(String(value || "").split("@")[1]);
+  return Number.isFinite(at) && now - at >= 0 && now - at < REPEAT_WINDOW_MS;
 }
 
 /** What to type by hand to go back: the manager that installed this copy, or both when that is unknown. */
@@ -154,9 +192,11 @@ function refusalText(why, ctx) {
     case "chain":
       return [head, `ppm: this was started right after going back to ${ctx.target}, so it does not try again.`, `ppm: run it by hand: ${cmd}   then: ppm start`];
     case "bad-target":
-      return [head, `ppm: ${TARGET_ENV} is not an exact version; PPM did not go back by itself.`, `ppm: run it by hand: ${cmd}   then: ppm start`];
+      return [head, `ppm: ${TARGET_ENV} is not an exact 0.27 (or older) version; PPM did not go back by itself.`, `ppm: run it by hand: ${cmd}   then: ppm start`];
     case "busy":
       return [head, `ppm: another PPM process is going back to ${ctx.target} right now (${ctx.lockPath}). Run your command again in a minute.`];
+    case "unwritable":
+      return [head, `ppm: PPM cannot write in ${path.dirname(ctx.lockPath)} (${ctx.writeError}), so it did not go back by itself.`, `ppm: run it by hand: ${cmd}   then: ppm start`];
     default:
       return [head, `ppm: this copy was not installed with npm -g or bun -g, so PPM did not go back by itself.`, `ppm: run it by hand: ${cmd}   then: ppm start`];
   }
@@ -225,6 +265,15 @@ function realDeps() {
         fs.unlinkSync(p);
       } catch {}
     },
+    listDir: (p) => fs.readdirSync(p),
+    alive: (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (e) {
+        return e.code === "EPERM";
+      }
+    },
     mtime: (p) => fs.statSync(p).mtimeMs,
     which: (name) => (typeof Bun !== "undefined" ? Bun.which(name) : null),
     spawnSync: (cmd, opts) => {
@@ -264,36 +313,58 @@ function heal(opts, deps = realDeps()) {
   const lockPath = path.join(dir, LOCK);
   const target = targetVersion(env);
   const install = detectInstall({ packageRoot: opts.packageRoot, env, home, platform, exists: deps.exists, realpath: deps.realpath });
-  const rustData = rustDataPaths(env, home).filter((p) => deps.exists(p));
-  const ctx = { problem: opts.problem, method: install.method, target, installedVersion: opts.installedVersion, rustData, markerPath, lockPath, chainFrom: env[CHAIN_ENV] };
+  const rustData = findRustData(env, home, deps.listDir);
+  const now = deps.now();
+  const ctx = { problem: opts.problem, method: install.method, target, installedVersion: opts.installedVersion, rustData, markerPath, lockPath, writeError: null };
   const log = (level, text) => {
     try {
-      deps.appendFile(path.join(dir, "ppm.log"), `[${new Date(deps.now()).toISOString()}] [${level}] [selfheal] ${text}\n`);
+      deps.appendFile(path.join(dir, "ppm.log"), `[${new Date(now).toISOString()}] [${level}] [selfheal] ${text}\n`);
     } catch {}
   };
+  // A refusal is logged once per reason and version: systemd restarts a failing unit every 3 s, forever, and with no
+  // supervisor running nothing rotates ppm.log. The journal still gets every refusal (stderr).
+  const refusedPath = path.join(dir, "selfheal-0.28.refused");
   const refuse = (why) => {
     for (const line of refusalText(why, ctx)) deps.print(line);
-    log("ERROR", `${opts.problem}; not going back to 0.27 by itself (${why})`);
+    const key = `${why} ${opts.installedVersion}`;
+    let last = null;
+    try {
+      last = deps.readFile(refusedPath).trim();
+    } catch {}
+    if (why !== "busy" && last !== key) {
+      log("ERROR", `${opts.problem}; not going back to 0.27 by itself (${why})`);
+      try {
+        deps.writeFile(refusedPath, `${key}\n`);
+      } catch {}
+    }
     return { exitCode: 1 };
   };
 
-  const facts = { installedVersion: opts.installedVersion, target, method: install.method, chainFrom: env[CHAIN_ENV], rustData, now: deps.now() };
+  const facts = { installedVersion: opts.installedVersion, target, method: install.method, chainFrom: inChain(env[CHAIN_ENV], now), rustData, now };
   // The marker is read under the lock: a heal running now has written one that says "not done", not "failed".
   const early = decide({ ...facts, marker: null });
   if (early.action === "refuse") return refuse(early.why);
 
   // One heal at a time: systemd restarting the supervisor and a `ppm start` typed meanwhile would run two installs.
+  // The lock names its holder; a dead holder's lock, or one older than LOCK_STALE_MS, is taken over.
+  const take = () => deps.createExclusive(lockPath, JSON.stringify({ pid: deps.pid, at: now }));
   try {
-    deps.createExclusive(lockPath, String(deps.now()));
-  } catch {
+    take();
+  } catch (e) {
+    if (!e || e.code !== "EEXIST") {
+      ctx.writeError = (e && e.message) || String(e);
+      return refuse("unwritable");
+    }
+    const held = readJson(deps.readFile, lockPath);
     let age = Infinity;
     try {
-      age = deps.now() - deps.mtime(lockPath);
+      age = now - deps.mtime(lockPath);
     } catch {}
-    if (age < LOCK_STALE_MS) return refuse("busy");
+    const holderGone = held && Number.isInteger(held.pid) && !deps.alive(held.pid);
+    if (age < LOCK_STALE_MS && !holderGone) return refuse("busy");
     deps.remove(lockPath);
     try {
-      deps.createExclusive(lockPath, String(deps.now()));
+      take();
     } catch {
       return refuse("busy");
     }
@@ -305,7 +376,12 @@ function heal(opts, deps = realDeps()) {
     const note = (ok, extra = {}) =>
       deps.writeFile(markerPath, `${JSON.stringify({ fromVersion: opts.installedVersion, toVersion: target, platform: `${platform}-${deps.arch}`, method: install.method, problem: opts.problem, at: deps.now(), ok, ...extra }, null, 2)}\n`);
     // Written before the install: a heal killed half-way counts as a failure, never as a reason to try again.
-    note(null);
+    try {
+      note(null);
+    } catch (e) {
+      ctx.writeError = e.message;
+      return refuse("unwritable");
+    }
     deps.print(`ppm: ${opts.problem}. Going back to PPM ${target} with ${install.method} (your data is not touched)…`);
     log("WARN", `${opts.problem}; reinstalling ${PACKAGE}@${target} with ${install.method}`);
     holdTheStart({ opts, deps, dir, log });
@@ -338,7 +414,8 @@ function heal(opts, deps = realDeps()) {
       deps.writeFile(path.join(dir, ".restart-reason"), JSON.stringify({ kind: "upgrade", detail: `${said} (${opts.problem})`.slice(0, 200), at: deps.now() }));
     } catch {}
     const bun = /(^|[\\/])bun(\.exe)?$/i.test(deps.execPath) ? deps.execPath : deps.which("bun") || "bun";
-    return { run: [bun, file, ...opts.args], env: { ...env, [CHAIN_ENV]: opts.installedVersion } };
+    deps.remove(refusedPath);
+    return { run: [bun, file, ...opts.args], env: { ...env, [CHAIN_ENV]: `${opts.installedVersion}@${now}` } };
   } finally {
     deps.remove(lockPath);
   }
@@ -372,4 +449,4 @@ function binEntry(pkg, packageRoot) {
   return bin ? path.join(packageRoot, bin) : null;
 }
 
-module.exports = { heal, decide, detectInstall, installCommand, manualCommand, rustDataPaths, targetVersion, refusalText, CHAIN_ENV, TARGET_ENV, MARKER, DEFAULT_TARGET };
+module.exports = { heal, decide, detectInstall, installCommand, manualCommand, findRustData, inChain, targetVersion, refusalText, CHAIN_ENV, TARGET_ENV, MARKER, DEFAULT_TARGET };

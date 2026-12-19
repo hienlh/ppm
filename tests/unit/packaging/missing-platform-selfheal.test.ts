@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { join, posix, win32 } from "node:path";
 
 const selfheal = require("../../../scripts/npm-launcher/missing-platform-selfheal.cjs");
-const { heal, decide, detectInstall, installCommand, rustDataPaths, targetVersion, CHAIN_ENV, MARKER } = selfheal;
+const { heal, decide, detectInstall, installCommand, findRustData, inChain, targetVersion, CHAIN_ENV, MARKER } = selfheal;
 
 const NOW = 1_800_000_000_000;
 const base = { installedVersion: "0.28.0", target: "0.27.4", method: "npm", chainFrom: undefined, rustData: [], marker: null, now: NOW };
@@ -44,13 +44,39 @@ describe("targetVersion", () => {
     expect(targetVersion({ PPM_SELFHEAL_VERSION: "0.27.5" })).toBe("0.27.5");
     expect(targetVersion({ PPM_SELFHEAL_VERSION: "latest" })).toBeNull();
     expect(targetVersion({ PPM_SELFHEAL_VERSION: "0.27.4 && rm -rf /" })).toBeNull();
+    // A 0.28 would heal into another launcher: every restart would install again.
+    expect(targetVersion({ PPM_SELFHEAL_VERSION: "0.28.1" })).toBeNull();
+    expect(targetVersion({ PPM_SELFHEAL_VERSION: "1.0.0" })).toBeNull();
   });
 });
 
-describe("rustDataPaths", () => {
-  test("PPM_RS_HOME, the PPM folder and ~/.ppm-rs", () => {
-    const paths = rustDataPaths({ PPM_RS_HOME: "/rs", PPM_HOME: "/p" }, "/h");
-    expect(paths.map((p: string) => p.replace(/\\/g, "/"))).toEqual(["/rs/ppm-rs.db", "/p/ppm-rs.db", "/h/.ppm-rs/ppm-rs.db"]);
+describe("findRustData", () => {
+  const dirs: Record<string, string[]> = {
+    "/rs": ["ppm.work.db", "notes.txt"],
+    "/p": ["ppm.db", "ppm-rs.dev.db"],
+    "/h/.ppm": ["ppm.db", "ppm.db.bak-v90-20261222", "ppm-rs.db"],
+    "/h/.ppm-rs": ["ppm-rs.db"],
+  };
+  const list = (d: string) => {
+    const v = dirs[d.replace(/\\/g, "/")];
+    if (!v) throw new Error("ENOENT");
+    return v;
+  };
+  test("ppm-rs[.<profile>].db in PPM folders (the real ~/.ppm too), any .db where only ppm-rs lives", () => {
+    const found = findRustData({ PPM_RS_HOME: "/rs", PPM_HOME: "/p" }, "/h", list).map((p: string) => p.replace(/\\/g, "/"));
+    expect(found.sort()).toEqual(["/h/.ppm-rs/ppm-rs.db", "/h/.ppm/ppm-rs.db", "/p/ppm-rs.dev.db", "/rs/ppm.work.db"]);
+  });
+  test("0.27's own ppm.db and its backups are not 0.28 data", () => {
+    expect(findRustData({}, "/h", (d: string) => (d.replace(/\\/g, "/") === "/h/.ppm" ? ["ppm.db", "ppm.dev.db", "ppm.db.bak-v90-20261222"] : []))).toEqual([]);
+  });
+});
+
+describe("inChain", () => {
+  test("only a heal minutes ago, not a variable 0.27.4 handed on to a terminal weeks later", () => {
+    expect(inChain(`0.28.0@${NOW - 60_000}`, NOW)).toBe(true);
+    expect(inChain(`0.28.0@${NOW - 86_400_000}`, NOW)).toBe(false);
+    expect(inChain("0.28.0", NOW)).toBe(false);
+    expect(inChain(undefined, NOW)).toBe(false);
   });
 });
 
@@ -102,6 +128,7 @@ function machine(opts: { files?: Record<string, string>; installOk?: boolean; en
   const printed: string[] = [];
   const spawned: { cmd: string[]; env: Record<string, string> }[] = [];
   const notified: string[] = [];
+  const livePids = new Set<number>([4242]);
   const pkg = "/n/lib/node_modules/@hienlh/ppm";
   files.set("/n/bin/ppm", "");
   files.set(`${pkg}/package.json`, JSON.stringify({ name: "@hienlh/ppm", version: "0.28.0", bin: { ppm: "bin/ppm.js" } }));
@@ -125,10 +152,17 @@ function machine(opts: { files?: Record<string, string>; installOk?: boolean; en
     writeFile: (p: string, s: string) => void files.set(norm(p), s),
     appendFile: (p: string, s: string) => void files.set(norm(p), (files.get(norm(p)) ?? "") + s),
     createExclusive: (p: string, s: string) => {
-      if (files.has(norm(p))) throw new Error("EEXIST");
+      if (files.has(norm(p))) throw Object.assign(new Error("EEXIST: file already exists"), { code: "EEXIST" });
       files.set(norm(p), s);
     },
     remove: (p: string) => void files.delete(norm(p)),
+    listDir: (d: string) => {
+      const dir = `${norm(d).replace(/\/$/, "")}/`;
+      const names = [...files.keys()].filter((k) => k.startsWith(dir) && !k.slice(dir.length).includes("/")).map((k) => k.slice(dir.length));
+      if (names.length === 0) throw new Error("ENOENT");
+      return names;
+    },
+    alive: (pid: number) => livePids.has(pid),
     mtime: () => NOW,
     which: () => null,
     spawnSync: (cmd: string[], o: { env: Record<string, string> }) => {
@@ -141,7 +175,7 @@ function machine(opts: { files?: Record<string, string>; installOk?: boolean; en
     },
     print: (line: string) => void printed.push(line),
   };
-  return { deps, files, printed, spawned, notified, pkg };
+  return { deps, files, printed, spawned, notified, livePids, pkg };
 }
 const problem = "@hienlh/ppm 0.28.0 has no prebuilt binary for linux arm64 (built: linux x64)";
 
@@ -153,7 +187,7 @@ describe("heal", () => {
     expect(m.spawned[0].cmd.slice(1)).toEqual(["install", "-g", "@hienlh/ppm@0.27.4"]);
     expect(m.spawned[0].env.npm_config_prefix).toBe("/n");
     expect(r.run.map((p: string) => p.replace(/\\/g, "/"))).toEqual(["/b/bun", `${m.pkg}/src/index.ts`, "start"]);
-    expect(r.env[CHAIN_ENV]).toBe("0.28.0");
+    expect(r.env[CHAIN_ENV]).toBe(`0.28.0@${NOW}`);
     expect(m.printed.at(-1)).toBe("ppm: 0.28 has no build for this machine yet; PPM went back to 0.27.4.");
     const marker = JSON.parse(m.files.get(`/h/.ppm/${MARKER}`)!);
     expect(marker).toMatchObject({ fromVersion: "0.28.0", toVersion: "0.27.4", ok: true, method: "npm", platform: "linux-arm64" });
@@ -230,7 +264,7 @@ describe("heal", () => {
   });
 
   test("started by a heal: never heals again", () => {
-    const m = machine({ env: { [CHAIN_ENV]: "0.28.0" } });
+    const m = machine({ env: { [CHAIN_ENV]: `0.28.0@${NOW - 1000}` } });
     expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
     expect(m.spawned).toHaveLength(0);
   });
@@ -255,6 +289,55 @@ describe("heal", () => {
     expect(m.printed.join("\n")).toContain("already failed once");
     expect(m.spawned).toHaveLength(0);
     expect(m.files.has("/h/.ppm/selfheal-0.28.lock")).toBe(false);
+  });
+
+  test("a scratch PPM_HOME does not hide a 0.28 running in the real ~/.ppm", () => {
+    const m = machine({ env: { PPM_HOME: "/tmp/scratch" }, files: { "/h/.ppm/ppm-rs.db": "" } });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(m.spawned).toHaveLength(0);
+  });
+
+  test("a profile's 0.28 database counts as 0.28 data", () => {
+    const m = machine({ files: { "/h/.ppm/ppm.db": "", "/h/.ppm/ppm-rs.dev.db": "" } });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(m.printed.join("\n")).toContain("ppm-rs.dev.db");
+  });
+
+  test("a refusal repeated by systemd every 3 s reaches ppm.log once", () => {
+    const m = machine({ files: { "/h/.ppm/ppm-rs.db": "" } });
+    for (let i = 0; i < 5; i++) heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps);
+    expect(m.files.get("/h/.ppm/ppm.log")!.trim().split("\n")).toHaveLength(1);
+    // Every run still says why on stderr (the journal).
+    expect(m.printed.filter((l) => l.includes("0.28 data is already here"))).toHaveLength(5);
+  });
+
+  test("the lock of a holder that died is taken over at once", () => {
+    const m = machine({ files: { "/h/.ppm/selfheal-0.28.lock": JSON.stringify({ pid: 999, at: NOW }) } });
+    const r = heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps);
+    expect(r.run).toBeDefined();
+    expect(m.spawned).toHaveLength(1);
+  });
+
+  test("a live holder keeps its lock", () => {
+    const m = machine({ files: { "/h/.ppm/selfheal-0.28.lock": JSON.stringify({ pid: 777, at: NOW }) } });
+    m.livePids.add(777);
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(m.printed.join("\n")).toContain("right now");
+  });
+
+  test("a folder PPM cannot write: says so (not 'busy'), installs nothing", () => {
+    const m = machine();
+    m.deps.createExclusive = () => {
+      throw Object.assign(new Error("EROFS: read-only file system"), { code: "EROFS" });
+    };
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps)).toEqual({ exitCode: 1 });
+    expect(m.printed.join("\n")).toContain("cannot write");
+    expect(m.spawned).toHaveLength(0);
+  });
+
+  test("a chain variable 0.27.4 handed on long ago does not block a heal", () => {
+    const m = machine({ env: { [CHAIN_ENV]: `0.28.0@${NOW - 30 * 86_400_000}` } });
+    expect(heal({ packageRoot: m.pkg, installedVersion: "0.28.0", problem, entry: "bin", args: [] }, m.deps).run).toBeDefined();
   });
 
   test("PPM_HOME is where the marker and the log go", () => {
