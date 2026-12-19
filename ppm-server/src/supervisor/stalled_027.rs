@@ -123,7 +123,7 @@ mod tests {
 
     const OWN: &str = r"C:\Users\u\.ppm\bin\ppm.exe";
 
-    fn images(map: &[(u32, &str)]) -> impl Fn(u32) -> Option<PathBuf> + '_ {
+    fn images<'a>(map: &'a [(u32, &'a str)]) -> impl Fn(u32) -> Option<PathBuf> + 'a {
         move |pid| map.iter().find(|(p, _)| *p == pid).map(|(_, i)| PathBuf::from(*i))
     }
 
