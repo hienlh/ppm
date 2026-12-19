@@ -816,13 +816,31 @@ mod identity_tests {
         assert!(no_rs_database(&dir.path().join("missing")));
     }
 
-    /// The test process is younger than its parent: the order this build reads ages in.
+    /// A child started more than a second after this process reads as younger, and this process as its parent: the order
+    /// this build reads ages in. (Its own parent is no good here: a `timeout` or shell that execs the test binary starts
+    /// in the same clock tick, and a tie is rightly not "started before". macOS counts whole seconds.)
     #[test]
     fn a_parent_started_before_its_child() {
         let me = std::process::id();
-        let parent = proc_info::parent(me).expect("the test process has a parent");
-        assert!(proc_info::started_before(parent, me) || cfg!(target_os = "macos"), "macOS counts whole seconds");
-        assert!(!proc_info::started_before(me, parent));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "6", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        let mut child = cmd.stdout(std::process::Stdio::null()).spawn().expect("a child process");
+        let kid = child.id();
+        let (older, younger, parent) =
+            (proc_info::started_before(me, kid), proc_info::started_before(kid, me), proc_info::parent(kid));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(older, "this process started before its child");
+        assert!(!younger, "the child did not start before this process");
+        assert_eq!(parent, Some(me));
         assert!(proc_info::readable());
     }
 }

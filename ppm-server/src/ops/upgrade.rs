@@ -641,10 +641,11 @@ impl NpmInstall {
             NpmInstall::Npm { .. } => Vec::new(),
             NpmInstall::Bun { .. } => env.iter().map(|(k, v)| format!("{k}={}", shell_word(v))).collect(),
         };
-        // The name a person types, not the file the install runs: on Windows that is the `npm.cmd` found beside Node.
+        // As on unix (`<prefix>/bin/npm` when the prefix has its own, else `npm`): on Windows an `npm.cmd` found on PATH,
+        // beside Node rather than in the prefix, is shown as the `npm` a person types.
         let program = match self {
-            NpmInstall::Npm { .. } => "npm".to_owned(),
-            NpmInstall::Bun { .. } => program.to_string_lossy().into_owned(),
+            NpmInstall::Npm { prefix } if cfg!(windows) && program.parent() != Some(prefix.as_path()) => "npm".to_owned(),
+            _ => program.to_string_lossy().into_owned(),
         };
         prefix
             .into_iter()
