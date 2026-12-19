@@ -45,24 +45,13 @@ fn key(m: &MachineBack) -> String {
     format!("machine-back:{}:{}", m.name.to_ascii_lowercase(), m.at)
 }
 
-fn offline_text(ms: i64) -> String {
-    let m = ms.max(0) / 60_000;
-    match (m / 60, m % 60) {
-        (0, m) => format!("{m} min"),
-        (h, 0) => format!("{h} h"),
-        (h, m) if h < 10 => format!("{h} h {m} min"),
-        (h, _) if h < 48 => format!("{h} h"),
-        (h, _) => format!("{} days", h / 24),
-    }
-}
-
 /// "Hieren's MacBook Pro (hienlh-mbp) is reachable again after 8 h 25 min offline".
 pub(crate) fn text(m: &MachineBack) -> String {
     let name = match &m.host {
         Some(h) if !h.eq_ignore_ascii_case(&m.name) => format!("{h} ({})", m.name),
         _ => m.name.clone(),
     };
-    format!("{name} is reachable again after {} offline", offline_text(m.offline_ms))
+    format!("{name} is reachable again after {} offline", super::live_state::duration_text(m.offline_ms))
 }
 
 impl MachineBackNewsSource {

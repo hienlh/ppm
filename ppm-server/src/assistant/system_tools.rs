@@ -1882,7 +1882,8 @@ fn read_linux_processes() -> Option<Vec<ProcessRow>> {
     }
 }
 
-async fn disk_space(path: String) -> Option<(i64, i64)> {
+/// `(total MB, free MB)` of the drive at `path`, or `None` when it cannot be read in time.
+pub(crate) async fn disk_space(path: String) -> Option<(i64, i64)> {
     let task = tokio::task::spawn_blocking(move || crate::platform::disk_space_mb(&path));
     tokio::time::timeout(Duration::from_millis(DISK_TIMEOUT_MS), task)
         .await

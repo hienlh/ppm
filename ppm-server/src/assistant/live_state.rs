@@ -28,10 +28,17 @@ const MAX_GATES_SHOWN: usize = 3;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Memory {
+    /// The figure the memory guard and the chats' gates measure (`metrics::read_system_commit`): free commit on
+    /// Windows, free RAM plus free swap on Linux; `None` where the platform has none (macOS).
     pub free_commit_mb: Option<f64>,
     pub commit_limit_mb: Option<f64>,
     pub available_mb: Option<f64>,
     pub total_mb: Option<f64>,
+}
+
+/// What the guard's figure is called on this platform.
+pub(crate) fn gate_figure_name() -> &'static str {
+    if cfg!(windows) { "free commit" } else { "free memory (RAM + swap)" }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,15 +100,19 @@ fn floor_text(g: f64) -> String {
 }
 
 /// The reading of a memory figure against the memory guard's floors: the one sentence the Assistant must not get wrong.
+/// The block floor is checked first, so a warn floor that is off (0) or set below it never reads as "NOT short" while
+/// heavy jobs are held.
 pub(crate) fn memory_hint(free_gb: f64, warn_gb: f64, block_gb: f64) -> String {
-    if warn_gb <= 0.0 && block_gb <= 0.0 {
-        "no memory floor is set, so PPM does not judge it".to_owned()
-    } else if free_gb >= warn_gb {
-        format!("the warn floor is {} GB, so the machine is NOT short of memory", floor_text(warn_gb))
-    } else if free_gb >= block_gb {
-        format!("under the warn floor of {} GB: memory is low", floor_text(warn_gb))
-    } else {
+    if block_gb > 0.0 && free_gb < block_gb {
         format!("under the block floor of {} GB: memory is very low, and heavy jobs are held", floor_text(block_gb))
+    } else if warn_gb > 0.0 && free_gb < warn_gb {
+        format!("under the warn floor of {} GB: memory is low", floor_text(warn_gb))
+    } else if warn_gb <= 0.0 && block_gb <= 0.0 {
+        "no memory floor is set, so PPM does not judge it".to_owned()
+    } else if warn_gb > 0.0 {
+        format!("the warn floor is {} GB, so the machine is NOT short of memory", floor_text(warn_gb))
+    } else {
+        format!("the block floor is {} GB, so the machine is NOT short of memory", floor_text(block_gb))
     }
 }
 
@@ -110,29 +121,31 @@ pub(crate) fn disk_low(free_mb: f64, total_mb: Option<f64>) -> bool {
     free_mb / 1024.0 < LOW_DISK_GB || total_mb.is_some_and(|t| t > 0.0 && free_mb * 100.0 / t < LOW_DISK_PERCENT)
 }
 
-/// The free figure the hint judges: free commit, which is what the memory guard and the chats' gates measure; free RAM
-/// where the platform has no commit figure.
+/// The free figure the hint judges: the guard's own figure; free RAM where the platform has none.
 fn judged_free_mb(m: &Memory) -> Option<(f64, &'static str)> {
-    m.free_commit_mb.map(|f| (f, "free commit")).or(m.available_mb.map(|f| (f, "free RAM")))
+    m.free_commit_mb.map(|f| (f, gate_figure_name())).or(m.available_mb.map(|f| (f, "free RAM")))
 }
 
-pub(crate) fn memory_from_json(v: &Value) -> Memory {
-    let n = |k: &str| v.get(k).and_then(Value::as_f64);
+/// The guard's figure (`metrics::read_system_commit`, what the memory guard and the chats' gates compare against their
+/// floors) plus free and total RAM from `system_resources`' memory JSON.
+pub(crate) fn memory_from(gate: Option<&crate::metrics::SystemCommit>, ram: Option<&Value>) -> Memory {
+    let n = |k: &str| ram.and_then(|v| v.get(k)).and_then(Value::as_f64);
     Memory {
-        free_commit_mb: n("commitLimitMB").zip(n("commitUsedMB")).map(|(l, u)| (l - u).max(0.0)),
-        commit_limit_mb: n("commitLimitMB"),
+        free_commit_mb: gate.map(|c| c.free_mb as f64),
+        commit_limit_mb: gate.map(|c| c.limit_mb as f64),
         available_mb: n("availableMB"),
         total_mb: n("totalMB"),
     }
 }
 
-pub(crate) fn disks_from_json(list: &[Value]) -> Vec<Disk> {
+/// Only fixed drives: a network, removable or unknown drive can hang a read, and is not this machine's own space.
+pub(crate) fn fixed_drives(list: &[Value]) -> Vec<(String, String)> {
     list.iter()
-        .filter(|d| d["kind"].as_str().unwrap_or("local") == "local")
-        .map(|d| Disk {
-            name: d["name"].as_str().filter(|s| !s.is_empty()).or(d["mount"].as_str()).unwrap_or("?").to_owned(),
-            free_mb: d["freeMB"].as_f64(),
-            total_mb: d["totalMB"].as_f64(),
+        .filter(|d| d["kind"].as_str() == Some("fixed"))
+        .filter_map(|d| {
+            let path = d["path"].as_str().filter(|s| !s.is_empty())?.to_owned();
+            let name = d["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(&path).to_owned();
+            Some((name, path))
         })
         .collect()
 }
@@ -141,7 +154,8 @@ fn clock(ms: i64, tz: &TimeZone) -> String {
     Timestamp::from_millisecond(ms).unwrap_or(Timestamp::UNIX_EPOCH).to_zoned(tz.clone()).strftime("%H:%M").to_string()
 }
 
-fn duration_text(ms: i64) -> String {
+/// "31 min", "8 h 25 min", "14 h", "3 days".
+pub(crate) fn duration_text(ms: i64) -> String {
     let m = ms.max(0) / 60_000;
     match (m / 60, m % 60) {
         (0, m) => format!("{m} min"),
@@ -165,7 +179,7 @@ fn memory_line(s: &Snapshot, r: &Reading<Memory>, gates: &[Gate], now: i64, tz: 
     };
     let mut parts = Vec::new();
     if let (Some(f), Some(l)) = (m.free_commit_mb, m.commit_limit_mb) {
-        parts.push(format!("{} GB free commit of {} GB", gb(f), gb(l)));
+        parts.push(format!("{} GB {} of {} GB", gb(f), gate_figure_name(), gb(l)));
     }
     if let (Some(a), Some(t)) = (m.available_mb, m.total_mb) {
         parts.push(format!("{} GB free RAM of {} GB", gb(a), gb(t)));
@@ -226,7 +240,7 @@ fn machine_lines(r: &Reading<Vec<Machine>>, now: i64, tz: &TimeZone) -> Vec<Stri
             };
             let at = measured(r.at, now, tz);
             match m.online {
-                None => format!("- {name}: not found among the Tailscale machines (check the watched machines setting)."),
+                None => format!("- {name}: not found among the Tailscale machines (check the watched_machines setting)."),
                 Some(true) => match (m.since, m.back_after_ms) {
                     (Some(since), Some(off)) => format!("- {name}{at}: online, back since {} after {} offline.", clock(since, tz), duration_text(off)),
                     _ => format!("- {name}{at}: online."),
@@ -306,7 +320,7 @@ pub(crate) fn status_json(s: &Snapshot, gates: &[Gate], now: i64) -> Value {
         "host": s.host,
         "memory": memory.unwrap_or_else(|| json!({ "error": "not read yet" })),
         "disks": disks.unwrap_or_else(|| json!({ "error": "not read yet" })),
-        "watchedMachines": machines.unwrap_or_else(|| json!({ "note": "No machine is watched: Settings → PPM Assistant, watched_machines." })),
+        "watchedMachines": machines.unwrap_or_else(|| json!({ "note": "No machine is watched: the watched_machines setting (you can set it) lists Tailscale machine names." })),
         "memoryWaits": gates.iter().map(|g| json!({
             "chat": g.chat, "needsGB": g.needs_gb, "since": iso(g.since), "waitingMinutes": (now - g.since).max(0) / 60_000,
             "note": "the chat's own threshold, not a machine shortage",
@@ -415,22 +429,47 @@ fn watched_and_ai(db: &rusqlite::Connection) -> (Vec<String>, Value) {
     (watched, read("ai"))
 }
 
+/// The fixed drives, listed again at most every ten minutes: listing drives starts PowerShell on Windows, which a
+/// once-a-minute refresh must not do (reading a listed drive's free space is a cheap system call).
+static DRIVES: LazyLock<Mutex<Option<(std::time::Instant, Vec<(String, String)>)>>> = LazyLock::new(Default::default);
+const RELIST_DRIVES_EVERY: Duration = Duration::from_secs(600);
+
+async fn fixed_drive_list() -> Vec<(String, String)> {
+    if let Some((at, list)) = DRIVES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if at.elapsed() < RELIST_DRIVES_EVERY {
+            return list.clone();
+        }
+    }
+    let list = fixed_drives(&crate::basic::system_info::host_drives().await);
+    *DRIVES.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), list.clone()));
+    list
+}
+
+async fn read_disks() -> Vec<Disk> {
+    let reads = fixed_drive_list().await.into_iter().map(|(name, path)| async move {
+        let space = super::system_tools::disk_space(path).await;
+        Disk { name, free_mb: space.map(|(_, f)| f as f64), total_mb: space.map(|(t, _)| t as f64) }
+    });
+    futures_util::future::join_all(reads).await
+}
+
 /// Takes one reading of everything and stores it. Machines that came back are handed to `on_back(name, host, offline_ms)`.
 pub(crate) async fn refresh(server: &Server, on_back: &(dyn Fn(&str, Option<&str>, i64) + Send + Sync)) {
     let platform = super::system_tools::platform_os();
-    let (mem, disks) = tokio::join!(super::system_tools::host_memory_and_uptime(platform), super::system_tools::host_disks());
+    let (mem, disks) = tokio::join!(super::system_tools::host_memory_and_uptime(platform), read_disks());
+    let gate = tokio::task::spawn_blocking(crate::metrics::read_system_commit).await.ok().flatten();
     let read_at = super::startup::now_ms();
     let (watched, ai) = crate::api::db(server.clone(), |db| Ok(watched_and_ai(db))).await.unwrap_or_else(|_| (Vec::new(), json!({})));
     let floors = crate::memory_guard::config::memory_guard_settings(&ai);
     let memory = Reading {
         at: read_at,
-        value: match mem {
-            Ok((Some(v), _)) => Ok(memory_from_json(&v)),
-            Ok((None, _)) => Err("this platform gives no memory figures".to_owned()),
-            Err(e) => Err(e),
+        value: match (mem, gate) {
+            (Ok((None, _)), None) => Err("this platform gives no memory figures".to_owned()),
+            (Err(e), None) => Err(e),
+            (mem, gate) => Ok(memory_from(gate.as_ref(), mem.ok().and_then(|(v, _)| v).as_ref())),
         },
     };
-    let disks = Reading { at: read_at, value: Ok(disks_from_json(&disks)) };
+    let disks = Reading { at: read_at, value: Ok(disks) };
     let machines = if watched.is_empty() {
         None
     } else {
@@ -508,6 +547,11 @@ mod tests {
         assert_eq!(memory_hint(6.0, 6.0, 3.0), "the warn floor is 6 GB, so the machine is NOT short of memory", "at the floor is not under it");
         assert_eq!(memory_hint(1.0, 0.0, 0.0), "no memory floor is set, so PPM does not judge it");
         assert_eq!(memory_hint(5.0, 5.5, 0.0), "under the warn floor of 5.5 GB: memory is low");
+        // The block floor first: a warn floor that is off, or set below the block floor, never reads as "NOT short"
+        // while heavy jobs are held.
+        assert_eq!(memory_hint(2.0, 0.0, 3.0), "under the block floor of 3 GB: memory is very low, and heavy jobs are held");
+        assert_eq!(memory_hint(2.5, 2.0, 3.0), "under the block floor of 3 GB: memory is very low, and heavy jobs are held");
+        assert_eq!(memory_hint(4.0, 0.0, 3.0), "the block floor is 3 GB, so the machine is NOT short of memory");
     }
 
     #[test]
@@ -518,7 +562,10 @@ mod tests {
         assert_eq!(lines[0], "Live state (read by PPM just now, not remembered: trust it over anything older in this conversation):");
         assert_eq!(
             lines[1],
-            "- HIEN-PC memory at 03:39: 10.8 GB free commit of 64.0 GB, 9.5 GB free RAM of 31.9 GB; the warn floor is 6 GB, so the machine is NOT short of memory. Chats waiting on their own memory gate (their own threshold, not a machine shortage): a ppm chat (c1d2e3f4) needs 16 GB (waiting 31 min)."
+            format!(
+                "- HIEN-PC memory at 03:39: 10.8 GB {} of 64.0 GB, 9.5 GB free RAM of 31.9 GB; the warn floor is 6 GB, so the machine is NOT short of memory. Chats waiting on their own memory gate (their own threshold, not a machine shortage): a ppm chat (c1d2e3f4) needs 16 GB (waiting 31 min).",
+                gate_figure_name()
+            )
         );
         assert_eq!(lines[2], "- HIEN-PC disks at 03:39: C: 16.8 GB free of 237.3 GB (7%); D: 3.0 GB free of 930.7 GB (0%), LOW.");
         assert_eq!(lines.len(), 3, "no watched machine, no machine line");
@@ -568,16 +615,25 @@ mod tests {
     }
 
     #[test]
-    fn memory_and_disks_come_from_the_system_resources_json() {
-        let m = memory_from_json(&json!({"totalMB": 32686.0, "availableMB": 9728.0, "commitUsedMB": 54477, "commitLimitMB": 65536}));
-        assert_eq!(m.free_commit_mb, Some(11_059.0));
-        assert_eq!(memory_from_json(&json!({"totalMB": 8.0, "availableMB": 2.0})).free_commit_mb, None, "no commit figure on this platform");
-        let d = disks_from_json(&[
-            json!({"name": "C:", "mount": "C:\\", "kind": "local", "totalMB": 100, "freeMB": 10}),
-            json!({"name": "Z:", "mount": "Z:\\", "kind": "network", "totalMB": 100, "freeMB": 1}),
-            json!({"name": "", "mount": "/", "kind": "local", "unreadable": true}),
+    fn memory_is_the_guards_own_figure_plus_ram_and_only_fixed_drives_are_read() {
+        // The guard's figure (read_system_commit), not system_resources' commit fields, so the reading matches the
+        // guard's verdict on every platform.
+        let gate = crate::metrics::SystemCommit { free_mb: 11_059, limit_mb: 65_536 };
+        let ram = json!({"totalMB": 32686.0, "availableMB": 9728.0, "commitUsedMB": 1, "commitLimitMB": 2});
+        let m = memory_from(Some(&gate), Some(&ram));
+        assert_eq!((m.free_commit_mb, m.commit_limit_mb, m.available_mb, m.total_mb), (Some(11_059.0), Some(65_536.0), Some(9_728.0), Some(32_686.0)));
+        let mac = memory_from(None, Some(&json!({"totalMB": 8192.0, "availableMB": 2048.0})));
+        assert_eq!(mac.free_commit_mb, None, "no guard figure on this platform");
+        assert_eq!(judged_free_mb(&mac), Some((2048.0, "free RAM")), "then free RAM is judged");
+        // The kinds PPM's drive readers give (basic/system_info.rs): only fixed drives are read.
+        let d = fixed_drives(&[
+            json!({"name": "C:", "path": "C:\\", "kind": "fixed", "label": "OS"}),
+            json!({"name": "D:", "path": "D:\\", "kind": "removable"}),
+            json!({"name": "Z:", "path": "Z:\\", "kind": "network"}),
+            json!({"name": "E:", "path": "E:\\", "kind": "unknown"}),
+            json!({"name": "", "path": "/", "kind": "fixed"}),
         ]);
-        assert_eq!(d, vec![Disk { name: "C:".into(), free_mb: Some(10.0), total_mb: Some(100.0) }, Disk { name: "/".into(), free_mb: None, total_mb: None }]);
+        assert_eq!(d, vec![("C:".to_owned(), "C:\\".to_owned()), ("/".to_owned(), "/".to_owned())]);
     }
 
     fn peer(online: bool, last_seen: Option<i64>) -> Peer {
@@ -613,7 +669,7 @@ mod tests {
         let gates = vec![Gate { chat: "a ppm chat (c1d2e3f4)".into(), needs_gb: 16.0, since: NOW - 31 * 60_000 }];
         let v = status_json(&snap(), &gates, NOW);
         assert_eq!(v["memory"]["hint"], "the warn floor is 6 GB, so the machine is NOT short of memory");
-        assert_eq!(v["memory"]["judged"], "free commit");
+        assert_eq!(v["memory"]["judged"], gate_figure_name());
         assert_eq!(v["disks"]["drives"][1]["low"], true);
         assert_eq!(v["memoryWaits"][0]["waitingMinutes"], 31);
         assert!(v["watchedMachines"]["note"].as_str().unwrap().contains("No machine is watched"));

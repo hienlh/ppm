@@ -1042,6 +1042,7 @@ pub fn stop() {
     }
     manager_signals::install(None);
     super::memory_wait_news::source().bind(None);
+    super::machine_back_news::source().bind(None);
     for task in started.mirror.lock().unwrap().drain(..) {
         task.abort();
     }

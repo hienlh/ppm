@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 const out = resolve(process.argv[2] ?? assert.fail("out dir"));
@@ -22,7 +22,8 @@ const need = (k) => process.env[k] || assert.fail(k + " is not set");
 const port = Number(need("PORT"));
 assert.ok(port % 2 === 1 && ![3210, 8080, 8081, 8082, 8291, 3291, 8451].includes(port), "an odd scratch port");
 const watch = need("WATCH");
-const { chromium } = await import(need("PLAYWRIGHT_MODULE"));
+// A Windows path is imported as a file:// URL.
+const { chromium } = await import(pathToFileURL(need("PLAYWRIGHT_MODULE")).href);
 
 const home = join(out, "home"), rsHome = join(out, "rust"), ppmHome = join(out, "ppm"), bin = join(out, "bin"), cli = join(out, "cli"), failing = join(out, "failing-tailscale"), alphaDir = join(out, "alpha");
 for (const d of [home, rsHome, ppmHome, bin, cli, failing, alphaDir, join(home, "AppData", "Roaming"), join(home, "AppData", "Local")]) mkdirSync(d, { recursive: true });
@@ -103,6 +104,8 @@ try {
     ws.onclose = () => clearTimeout(timer);
     ws.onmessage = (e) => {
       const f = JSON.parse(String(e.data));
+      // Every frame of the turn, so a turn that ends without reaching the CLI says why.
+      writeFileSync(join(out, "ws-frames.jsonl"), JSON.stringify(f).slice(0, 2000) + "\n", { flag: "a" });
       if (f.type === "session_state" && !sent) { sent = true; ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID() })); }
       if (sent && f.type === "done") { ws.close(); done(); }
     };
