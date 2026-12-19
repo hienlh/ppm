@@ -49,10 +49,11 @@ impl Rig {
     }
 }
 
+/// The effects a press stored: each with the value its setting held then (`before`; nothing set, here).
 fn effects() -> Value {
     json!([
-        {"setting": "assistant.timezone", "value": LONDON, "label": "Time zone", "shown": LONDON},
-        {"setting": "assistant.timezone_secondary", "value": "Asia/Saigon", "label": "Second time zone", "shown": "Asia/Saigon"},
+        {"setting": "assistant.timezone", "value": LONDON, "label": "Time zone", "shown": LONDON, "before": null},
+        {"setting": "assistant.timezone_secondary", "value": "Asia/Saigon", "label": "Second time zone", "shown": "Asia/Saigon", "before": null},
     ])
 }
 
@@ -181,6 +182,32 @@ fn an_old_press_another_projects_card_or_a_multi_select_answer_allows_nothing() 
 }
 
 #[test]
+fn a_setting_changed_since_the_press_cancels_the_press_for_it() {
+    let rig = Rig::new();
+    rig.card(CARD, "/p/ppm", "answered", pressed_london());
+    // The user set the zone to Tokyo by hand after pressing "London": the old press does not put London back.
+    let since = vec![Planned { key: "assistant.timezone".into(), before: json!("Asia/Tokyo"), after: json!(LONDON) }];
+    let why = rig.find(&from_ppm(CARD), &since).unwrap_err();
+    assert!(why.contains("changed since the user pressed") && why.contains("Asia/Tokyo"), "{why}");
+    // A press PPM recorded no value for allows nothing either.
+    let blind = "99999999-1111-4222-8333-444455556666";
+    let mut answer = pressed_london();
+    answer["effects"] = json!([{"setting": "assistant.timezone", "value": LONDON, "label": "Time zone", "shown": LONDON}]);
+    rig.card(blind, "/p/ppm", "answered", answer);
+    assert!(rig.find(&from_ppm(blind), &[planned("assistant.timezone", LONDON)]).unwrap_err().contains("did not record"));
+}
+
+#[test]
+fn an_ok_answer_that_also_lists_several_choices_is_refused() {
+    let rig = Rig::new();
+    let mut odd = pressed_london();
+    odd["ok"] = json!(true);
+    odd["choices"] = json!([{"id": "london"}, {"id": "keep"}]);
+    rig.card(CARD, "/p/ppm", "answered", odd);
+    assert!(rig.find(&from_ppm(CARD), &both()).unwrap_err().contains("by pressing one of its buttons"));
+}
+
+#[test]
 fn a_change_that_asks_on_its_own_card_is_never_granted() {
     let rig = Rig::new();
     rig.card(CARD, "/p/ppm", "answered", pressed_london());
@@ -212,8 +239,10 @@ fn a_released_grant_stays_available_and_a_failed_one_stays_spent() {
     finish(&rig.db(), CARD, Finish::Release, NOW).unwrap();
     assert!(rig.find(&from_ppm(CARD), &both()).is_ok(), "a value moved meanwhile and nothing was written: still the user's choice");
     assert!(claim(&rig.db(), CARD, "miu", NOW).unwrap());
-    finish(&rig.db(), CARD, Finish::Failed("the write failed"), NOW).unwrap();
+    finish(&rig.db(), CARD, Finish::Failed { note: "the write failed", change_ids: &[11] }, NOW).unwrap();
     assert!(rig.find(&from_ppm(CARD), &both()).unwrap_err().contains("failed"));
+    let failed = card_store::read(&rig.db(), CARD).unwrap().unwrap();
+    assert_eq!(failed["answer"]["grant"]["changeIds"], json!([11]), "the changes that landed before the failure are named");
     // A later note PPM adds to the answer (how it was delivered) never drops the mark.
     assert!(card_store::amend_answer(&rig.db(), CARD, &json!({"delivery": "delivered", "grant": null}), NOW).unwrap());
     assert_eq!(card_store::read(&rig.db(), CARD).unwrap().unwrap()["answer"]["grant"]["state"], "failed");

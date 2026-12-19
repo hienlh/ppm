@@ -1,7 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import { ppmToolSummary } from "../../src/web/lib/ppm-tool-call";
-import { approvalLabel } from "../../src/web/lib/settings-tool-call";
-import { changeHowBadges } from "../../src/web/components/settings/assistant/assistant-settings-changes-view";
 
 const input = {
   kind: "needs_decision",
@@ -38,13 +36,5 @@ describe("report_to_assistant with effects", () => {
     expect(plain?.detail ?? "").not.toContain("press changes");
     const odd = ppmToolSummary("mcp__ppm-sessions__report_to_assistant", { kind: "needs_decision", title: "x", options: [{ id: "a", effects: "nope" }, null] }, { isError: false });
     expect(odd?.detail ?? "").not.toContain("press changes");
-  });
-});
-
-describe("a settings change the user's card press allowed", () => {
-  it("is named on the tool card and in the settings history", () => {
-    expect(approvalLabel("user_card")).toBe("Your choice on a manager's card");
-    const badges = changeHowBadges({ origin: "ppm", approval: "user_card", undoes: null } as never);
-    expect(badges.map((b) => b.label)).toContain("Your choice on a manager's card");
   });
 });

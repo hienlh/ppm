@@ -406,54 +406,84 @@ pub async fn apply_set(s: &Server, route: &CallRoute, ctx: &ToolContext, plan: &
     apply_set_as(s, route, ctx, plan, if auto { "full" } else { "card" }, None).await
 }
 
-/// `apply_set`, recorded in the settings history with `approval` (`full`, `card`, or `user_card`: the user's press on a
-/// manager's card allowed it, `card_grant`) and `note` (which card).
+/// `apply_set`, recorded in the settings history with `approval` (`full` or `card`) and `note` (say, which card the
+/// user pressed).
 pub async fn apply_set_as(s: &Server, route: &CallRoute, ctx: &ToolContext, plan: &Plan, approval: &'static str, note: Option<String>) -> Result<Value, String> {
-    let planned = plan.planned.clone();
+    apply_set_tracked(s, route, ctx, plan, approval, note).await.map_err(|failed| failed.error)
+}
+
+/// Why `apply_set_tracked` stopped, and the history ids of the changes made before it did (they stay made, each with its
+/// row and its Undo).
+pub struct SetFailed {
+    pub error: String,
+    pub change_ids: Vec<i64>,
+}
+
+/// The history row of one planned change, built from the catalog.
+fn change_row(entry: &Entry, p: &Planned, ctx: &ToolContext, approval: &'static str, note: Option<String>) -> NewChange {
+    NewChange {
+        session_id: ctx.session_id.clone(), origin: ctx.origin, approval, kind: "setting", key: p.key.clone(), label: entry.label.clone(),
+        before_text: Some(format_value(entry, &p.before)), after_text: Some(format_value(entry, &p.after)), before: p.before.clone(), after: p.after.clone(),
+        note, undoes: None,
+    }
+}
+
+/// `apply_set_as`, telling the caller which changes landed when it stops part way. A change is never left without its
+/// history row: every row is tried (and rolled back) before the first value is written, and a row that still fails after
+/// its write puts the old value back.
+pub async fn apply_set_tracked(s: &Server, route: &CallRoute, ctx: &ToolContext, plan: &Plan, approval: &'static str, note: Option<String>) -> Result<Value, SetFailed> {
+    let fail = |error: String, done: &[Value]| SetFailed { error, change_ids: done.iter().filter_map(|d| d["changeId"].as_i64()).collect() };
+    let (planned, check_ctx, check_note) = (plan.planned.clone(), ctx.clone(), note.clone());
     let stale = api::db(s.clone(), move |db| {
+        let now = crate::notifications::now_ms();
         for p in &planned {
             let Lookup::Setting(entry) = lookup(db, &p.key) else { return Ok(Some(format!("{} can no longer be changed from here, so nothing was changed.", p.key))) };
-            let now = (entry.read)(db);
-            if !same_value(&now, &p.before) {
-                return Ok(Some(format!("{} changed while the card waited (now {}), so nothing was changed. Do not retry unless the user asks.", entry.label, format_value(&entry, &now))));
+            let current = (entry.read)(db);
+            if !same_value(&current, &p.before) {
+                return Ok(Some(format!("{} changed while the card waited (now {}), so nothing was changed. Do not retry unless the user asks.", entry.label, format_value(&entry, &current))));
             }
+            log::would_record(db, &change_row(&entry, p, &check_ctx, approval, check_note.clone()), now)?;
         }
         Ok::<_, Failure>(None)
     })
     .await
-    .map_err(|e| e.1)?;
+    .map_err(|e| fail(format!("Nothing was changed: {}", e.1), &[]))?;
     if let Some(note) = stale {
         return Ok(answer("stale", None, vec![], Some(&note)));
     }
     let mut done: Vec<Value> = vec![];
     for p in &plan.planned {
-        let key = p.key.clone();
-        let after = p.after.clone();
-        let write = api::db(s.clone(), move |db| apply::write_call(db, &key, &after)).await.map_err(|e| e.1)?;
+        let label = label_of(s, &p.key).await;
+        let applied = |done: &[Value]| if done.is_empty() { String::new() } else { format!(" Already changed: {}.", done.iter().filter_map(|d| d["label"].as_str()).collect::<Vec<_>>().join(", ")) };
+        let (key, after) = (p.key.clone(), p.after.clone());
+        let write = api::db(s.clone(), move |db| apply::write_call(db, &key, &after)).await.map_err(|e| fail(format!("{label} was not changed: {}.{}", e.1, applied(&done)), &done))?;
         let result = apply::call(route, write).await;
         if !result.ok {
-            let label = label_of(s, &p.key).await;
-            let applied = if done.is_empty() { String::new() } else { format!(" Already changed: {}.", done.iter().filter_map(|d| d["label"].as_str()).collect::<Vec<_>>().join(", ")) };
-            return Err(format!("{label} was not changed: {}.{applied}", result.error_text()));
+            return Err(fail(format!("{label} was not changed: {}.{}", result.error_text(), applied(&done)), &done));
         }
-        let (key, before, after, ctx, note) = (p.key.clone(), p.before.clone(), p.after.clone(), ctx.clone(), note.clone());
+        let (planned, row_ctx, row_note) = (p.clone(), ctx.clone(), note.clone());
         let events = s.clone();
-        let row = api::db(s.clone(), move |db| {
-            let Lookup::Setting(entry) = lookup(db, &key) else { return Err(api::bad("The setting is gone")) };
-            let row = log::record(
-                db,
-                &NewChange {
-                    session_id: ctx.session_id, origin: ctx.origin, approval, kind: "setting", key, label: entry.label.clone(), before_text: Some(format_value(&entry, &before)),
-                    after_text: Some(format_value(&entry, &after)), before, after, note, undoes: None,
-                },
-                crate::notifications::now_ms(),
-            )?;
+        let recorded = api::db(s.clone(), move |db| {
+            let Lookup::Setting(entry) = lookup(db, &planned.key) else { return Err(api::bad("The setting is gone")) };
+            let row = log::record(db, &change_row(&entry, &planned, &row_ctx, approval, row_note), crate::notifications::now_ms())?;
             log::announce(&events);
             Ok(row)
         })
-        .await
-        .map_err(|e| e.1)?;
-        done.push(change_view(&row));
+        .await;
+        match recorded {
+            Ok(row) => done.push(change_view(&row)),
+            Err(e) => {
+                // The value changed but its history did not: put the old value back, so nothing stays changed without Undo.
+                let (key, before) = (p.key.clone(), p.before.clone());
+                let undo = api::db(s.clone(), move |db| apply::write_call(db, &key, &before)).await;
+                let restored = match undo {
+                    Ok(write) => apply::call(route, write).await.ok,
+                    Err(_) => false,
+                };
+                let what = if restored { "so it was put back" } else { "and putting it back failed too: it holds the new value with no history row" };
+                return Err(fail(format!("{label}: its history could not be recorded ({}), {what}.{}", e.1, applied(&done)), &done));
+            }
+        }
     }
     Ok(answer("changed", Some(approval), done, Some("Each change can be undone with settings_undo and its changeId, or from the card's Undo.")))
 }

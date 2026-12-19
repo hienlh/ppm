@@ -108,6 +108,12 @@ async fn set_by_card_grant(s: &Server, session: &str, plan: &tools::Plan, route:
     if cited.is_empty() {
         return None;
     }
+    Some(apply_card_grant(s, session, plan, route, ctx, cited).await)
+}
+
+/// The grant itself, once the turn is known to be PPM's own and to carry `cited`: find the card whose press names every
+/// planned change, mark it used, make the changes (history approval `card`, noting the card) and record how it ended.
+pub(crate) async fn apply_card_grant(s: &Server, session: &str, plan: &tools::Plan, route: &settings_route::CallRoute, ctx: &ToolContext, cited: Vec<card_grant::Cited>) -> Answer {
     let now = crate::notifications::now_ms();
     let (planned, always_ask, sid) = (plan.planned.clone(), plan.always_ask.clone(), session.to_owned());
     let found = api::db(s.clone(), move |db| {
@@ -122,34 +128,102 @@ async fn set_by_card_grant(s: &Server, session: &str, plan: &tools::Plan, route:
     .await;
     let grant = match found {
         Ok(Ok(grant)) => grant,
-        Ok(Err(why)) => return Some(Err(Refusal::Text(format!("{UNATTENDED_REFUSAL} No card the user answered allows this change: {why}.")))),
-        Err(e) => return Some(Err(Refusal::Text(e.1))),
+        Ok(Err(why)) => return Err(Refusal::Text(format!("{UNATTENDED_REFUSAL} No card the user answered allows this change: {why}."))),
+        Err(e) => return Err(Refusal::Text(e.1)),
     };
+    // Recorded as a change allowed on a card (the history table takes `full`, `card` or `user`), naming the card.
     let note = format!("The user's choice “{}” on card {}", grant.choice, card_grant::short(&grant.card_id));
-    let result = tools::apply_set_as(s, route, ctx, plan, "user_card", Some(note)).await;
+    let result = tools::apply_set_tracked(s, route, ctx, plan, "card", Some(note)).await;
     let (card_id, planned) = (grant.card_id.clone(), plan.planned.clone());
-    let outcome: Result<(bool, Vec<i64>), String> = match &result {
+    let outcome: Result<(bool, Vec<i64>), (String, Vec<i64>)> = match &result {
         Ok(v) => Ok((v["outcome"] == "changed", v["changes"].as_array().into_iter().flatten().filter_map(|r| r["changeId"].as_i64()).collect())),
-        Err(error) => Err(error.clone()),
+        Err(failed) => Err((failed.error.clone(), failed.change_ids.clone())),
     };
-    let _ = api::db(s.clone(), move |db| {
+    let finished = api::db(s.clone(), move |db| {
         let how = match &outcome {
             Ok((true, ids)) => card_grant::Finish::Used { change_ids: ids, changes: &planned },
             Ok((false, _)) => card_grant::Finish::Release,
-            Err(error) => card_grant::Finish::Failed(error),
+            Err((error, ids)) => card_grant::Finish::Failed { note: error, change_ids: ids },
         };
         Ok(card_grant::finish(db, &card_id, how, crate::notifications::now_ms())?)
     })
     .await;
+    if let Err(e) = finished {
+        // The grant stays claimed, which refuses it again (fails closed); the log says why the card is stuck.
+        plog!(Warn, "assistant-cards", session, "card grant {}: recording how it ended failed: {}", card_grant::short(&grant.card_id), e.1);
+    }
     plog!(Info, "assistant-cards", session, "card grant {}: settings_set {}", card_grant::short(&grant.card_id), result.as_ref().map_or("failed", |v| v["outcome"].as_str().unwrap_or("?")));
-    Some(
-        result
-            .map(|mut v| {
-                v["grant"] = json!({"card": grant.card_id, "choice": grant.choice, "note": "Made because the user pressed this answer on the card. It allows this once, and nothing else in this turn."});
-                v
-            })
-            .map_err(Refusal::Text),
-    )
+    result
+        .map(|mut v| {
+            v["grant"] = json!({"card": grant.card_id, "choice": grant.choice, "note": "Made because the user pressed this answer on the card. It allows this once, and nothing else in this turn."});
+            v
+        })
+        .map_err(|failed| Refusal::Text(failed.error))
+}
+
+/// The card-verified grant end to end, against the real schema and the real settings routes: the user's press on a
+/// manager's card lets one `settings_set` through, the change lands with its history row and its Undo, and the card
+/// is spent.
+#[cfg(test)]
+mod card_grant_round_trip_tests {
+    use super::*;
+    use crate::assistant::card_grant::Cited;
+    use crate::assistant::settings_route::in_process;
+    use crate::assistant::settings_tools::{apply_undo, plan_set, plan_undo, SetPlan};
+
+    const CARD: &str = "29bb22be-1111-4222-8333-444455556666";
+    const LONDON: &str = "Europe/London";
+
+    #[tokio::test]
+    async fn a_pressed_card_lets_its_change_through_once_with_history_and_undo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = crate::test_server(tmp.path());
+        let db = || crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)).unwrap();
+        let zone = || match crate::assistant::settings_entries::lookup(&db(), "assistant.timezone") {
+            crate::assistant::settings_catalog::Lookup::Setting(e) => (e.read)(&db()),
+            _ => panic!("the zone is a setting"),
+        };
+        let was = zone();
+        {
+            let db = db();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('ppm','/p/ppm',0)", []).unwrap();
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('mgr-ppm','ppm','QL PPM','now')", []).unwrap();
+            let now = crate::notifications::now_ms();
+            let effects = json!([{"setting":"assistant.timezone","value":LONDON,"label":"Time zone","shown":LONDON,"before":was}]);
+            let answer = json!({"by":"user","channel":"telegram","at":now - 60_000,"choice":{"id":"london","label":"Move all to London"},"effects":effects});
+            db.execute(
+                "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,answer_json,created_at,updated_at)
+                 VALUES(?1,'needs_decision','/p/ppm','mgr-ppm','Zone?','','{}','answered',?2,?3,?3)",
+                rusqlite::params![CARD, answer.to_string(), now - 120_000],
+            )
+            .unwrap();
+        }
+        let cited = || vec![Cited { card: CARD[..8].into(), from_session: "mgr-ppm".into() }];
+        let ctx = ToolContext { session_id: Some("miu".into()), origin: "ppm" };
+        let SetPlan::Ready(plan) = plan_set(&db(), &json!({"changes":[{"key":"assistant.timezone","value":LONDON}]})).unwrap() else { panic!("a change") };
+
+        let Ok(done) = apply_card_grant(&server, "miu", &plan, &in_process(server.clone()), &ctx, cited()).await else { panic!("the press allows it") };
+        assert_eq!(done["outcome"], "changed", "{done}");
+        assert_eq!(done["approval"], "card");
+        assert_eq!(done["grant"]["card"], CARD);
+        assert_eq!(zone(), json!(LONDON));
+        let id = done["changes"][0]["changeId"].as_i64().expect("a history row");
+        let row = crate::assistant::settings_log::get(&db(), id).unwrap().unwrap();
+        assert_eq!(row["approval"], "card");
+        assert!(row["note"].as_str().unwrap().contains("on card 29bb22be"), "{row}");
+        let card = crate::assistant::card_store::read(&db(), CARD).unwrap().unwrap();
+        assert_eq!(card["answer"]["grant"]["state"], "used");
+        assert_eq!(card["answer"]["grant"]["changeIds"], json!([id]));
+
+        // Used once: the same call again is refused, and nothing else is written.
+        let Err(Refusal::Text(again)) = apply_card_grant(&server, "miu", &plan, &in_process(server.clone()), &ctx, cited()).await else { panic!("used once") };
+        assert!(again.contains("already made once"), "{again}");
+
+        // The user's Undo puts the old zone back, from the history row the grant wrote.
+        let undo = plan_undo(&db(), &json!({"changeId": id})).unwrap();
+        apply_undo(&server, &in_process(server.clone()), &ctx, &undo, false).await.unwrap();
+        assert_eq!(zone(), was);
+    }
 }
 
 #[cfg(test)]

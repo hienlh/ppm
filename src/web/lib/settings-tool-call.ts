@@ -37,7 +37,7 @@ export function settingsToolCall(toolName: string, input: unknown): SettingsTool
   return { tool: name.tool as SettingsToolName, keys, install, target, action: name.tool === "settings_run" ? str(args.action) : null };
 }
 
-const APPROVALS: readonly SettingChangeApproval[] = ["full", "card", "user", "user_card"];
+const APPROVALS: readonly SettingChangeApproval[] = ["full", "card", "user"];
 const OUTCOMES: readonly SettingsToolResult["outcome"][] = ["changed", "unchanged", "stale", "installing", "installed", "uninstalled", "undone", "done"];
 
 function parseChange(v: unknown): SettingsToolChange | null {
@@ -116,4 +116,4 @@ export function settingsToolMessage(output: string, isError: boolean, result: Se
 }
 
 export const approvalLabel = (a: SettingChangeApproval | undefined): string | null =>
-  a === "full" ? "Full mode, no card" : a === "card" ? "Allowed on card" : a === "user" ? "Your undo" : a === "user_card" ? "Your choice on a manager's card" : null;
+  a === "full" ? "Full mode, no card" : a === "card" ? "Allowed on card" : a === "user" ? "Your undo" : null;

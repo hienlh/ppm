@@ -85,20 +85,25 @@ pub(crate) fn of_card(db: &Connection, c: &Cited, now: i64) -> rusqlite::Result<
     if card["status"] != "answered" {
         return Ok(Err(format!("the user has not answered it (it is {})", card["status"].as_str().unwrap_or("unknown"))));
     }
-    let from_project = chat_project(db, &c.from_session)?;
-    if card["projectName"].as_str().is_none() || card["projectName"].as_str() != from_project.as_deref() {
+    let from_project = chat_project_key(db, &c.from_session)?;
+    if card["projectKey"].as_str().is_none() || card["projectKey"].as_str() != from_project.as_deref() {
         return Ok(Err("it is not a card of the project whose manager chat wrote the message".into()));
     }
     let answer = &card["answer"];
     if answer["by"] != "user" {
         return Ok(Err("the user did not answer it".into()));
     }
+    const NOT_ONE_PRESS: &str = "the user did not answer it by pressing one of its buttons (a reply in words, or several ticked at once)";
+    // Several ticked at once is refused whatever else the answer says, not only because filing refuses such cards.
+    if answer.get("choices").is_some() || answer["choice"]["id"].as_str().is_some_and(|id| id.contains(',')) {
+        return Ok(Err(NOT_ONE_PRESS.into()));
+    }
     let choice = if answer["ok"] == true {
         "OK".to_owned()
     } else {
-        match answer["choice"]["id"].as_str().filter(|id| !id.contains(',') && answer.get("choices").is_none()) {
+        match answer["choice"]["id"].as_str() {
             Some(_) => answer["choice"]["label"].as_str().unwrap_or("").to_owned(),
-            None => return Ok(Err("the user did not answer it by pressing one of its buttons (a reply in words, or several ticked at once)".into())),
+            None => return Ok(Err(NOT_ONE_PRESS.into())),
         }
     };
     let Some(effects) = answer["effects"].as_array().filter(|e| !e.is_empty()) else {
@@ -114,9 +119,41 @@ pub(crate) fn of_card(db: &Connection, c: &Cited, now: i64) -> rusqlite::Result<
     Ok(Ok(Grant { card_id: id, choice, at, effects: effects.clone() }))
 }
 
+/// The path of the project a chat (or a Codex thread) belongs to, as cards store it (`project_key`).
+fn chat_project_key(db: &Connection, chat: &str) -> rusqlite::Result<Option<String>> {
+    let Some(name) = chat_project(db, chat)? else { return Ok(None) };
+    db.query_row("SELECT path FROM projects WHERE name=?1", [name], |r| r.get(0)).optional()
+}
+
 /// Whether every planned change is one the effects name, setting and value.
 fn covers(effects: &[Value], planned: &[Planned]) -> bool {
     !planned.is_empty() && planned.iter().all(|p| effects.iter().any(|e| e["setting"] == p.key.as_str() && same_value(&e["value"], &p.after)))
+}
+
+/// Why a planned change no longer matches what the user saw, or `None`: each setting must still hold the value it had
+/// when the user pressed (`before`, recorded at the press). A setting changed since (by hand, say) cancels the press for
+/// it: the user's later choice wins.
+fn moved_since_press(effects: &[Value], planned: &[Planned]) -> Option<String> {
+    for p in planned {
+        let e = effects.iter().find(|e| e["setting"] == p.key.as_str())?;
+        let label = e["label"].as_str().unwrap_or(&p.key);
+        match e.get("before") {
+            None => return Some(format!("PPM did not record what {label} held when the user pressed, so it cannot tell whether it changed since")),
+            Some(was) if !same_value(was, &p.before) => {
+                return Some(format!("{label} changed since the user pressed (it held {}, it holds {} now), and the later change stands", one(was), one(&p.before)));
+            }
+            Some(_) => {}
+        }
+    }
+    None
+}
+
+fn one(v: &Value) -> String {
+    match v {
+        Value::Null => "nothing".into(),
+        Value::String(s) => format!("\u{201c}{}\u{201d}", s.chars().take(60).collect::<String>()),
+        other => other.to_string().chars().take(60).collect(),
+    }
 }
 
 fn names(effects: &[Value]) -> String {
@@ -132,7 +169,10 @@ pub(crate) fn find(db: &Connection, cited: &[Cited], planned: &[Planned], always
     let mut whys = vec![];
     for c in cited {
         match of_card(db, c, now)? {
-            Ok(g) if covers(&g.effects, planned) => return Ok(Ok(g)),
+            Ok(g) if covers(&g.effects, planned) => match moved_since_press(&g.effects, planned) {
+                None => return Ok(Ok(g)),
+                Some(why) => whys.push(format!("card {}: {why}", short(&g.card_id))),
+            },
             Ok(g) => whys.push(format!("card {}: the user chose \u{201c}{}\u{201d}, which changes only {}", short(&g.card_id), g.choice, names(&g.effects))),
             Err(why) => whys.push(format!("card {}: {why}", short(&c.card))),
         }
@@ -157,8 +197,8 @@ pub(crate) enum Finish<'a> {
     Used { change_ids: &'a [i64], changes: &'a [Planned] },
     /// Nothing was written (a value moved meanwhile): the user's choice stays available.
     Release,
-    /// A write failed part way: the grant stays spent, so nothing is applied twice.
-    Failed(&'a str),
+    /// A write failed part way: the grant stays spent, so nothing is applied twice. The changes that landed before it.
+    Failed { note: &'a str, change_ids: &'a [i64] },
 }
 
 pub(crate) fn finish(db: &Connection, card_id: &str, how: Finish, now: i64) -> rusqlite::Result<()> {
@@ -178,8 +218,8 @@ pub(crate) fn finish(db: &Connection, card_id: &str, how: Finish, now: i64) -> r
                 params![now, card_id],
             )?;
         }
-        Finish::Failed(note) => {
-            set(json!({"state": "failed", "at": now, "note": note}))?;
+        Finish::Failed { note, change_ids } => {
+            set(json!({"state": "failed", "at": now, "note": note, "changeIds": change_ids}))?;
         }
     }
     Ok(())

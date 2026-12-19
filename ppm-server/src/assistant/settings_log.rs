@@ -68,6 +68,15 @@ fn view(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 /// Stores one change, prunes what is past retention, tells the listeners; answers the stored row.
 pub fn record(db: &Connection, change: &NewChange, now: i64) -> Result<Value, Failure> {
     db.execute("DELETE FROM assistant_setting_changes WHERE at < ?1", [now - RETENTION_DAYS * DAY_MS])?;
+    let id = insert(db, change, now)?;
+    let row = get(db, id)?.expect("the row just written");
+    for (_, listener) in LISTENERS.lock().unwrap().iter() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(&row)));
+    }
+    Ok(row)
+}
+
+fn insert(db: &Connection, change: &NewChange, now: i64) -> rusqlite::Result<i64> {
     db.execute(
         "INSERT INTO assistant_setting_changes (at, session_id, origin, approval, kind, key, label, before_json, after_json, before_text, after_text, note, undoes) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
@@ -76,11 +85,17 @@ pub fn record(db: &Connection, change: &NewChange, now: i64) -> Result<Value, Fa
             change.before_text, change.after_text, change.note, change.undoes
         ],
     )?;
-    let row = get(db, db.last_insert_rowid())?.expect("the row just written");
-    for (_, listener) in LISTENERS.lock().unwrap().iter() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(&row)));
-    }
-    Ok(row)
+    Ok(db.last_insert_rowid())
+}
+
+/// Whether `change` would be stored, without storing it or telling anyone: the insert runs in a transaction that is
+/// rolled back. A setting is checked this way before it is written, so a row the table refuses never leaves a change
+/// without its history (and its Undo).
+pub fn would_record(db: &Connection, change: &NewChange, now: i64) -> Result<(), Failure> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Deferred)?;
+    insert(&tx, change, now)?;
+    tx.rollback()?;
+    Ok(())
 }
 
 pub fn get(db: &Connection, id: i64) -> Result<Option<Value>, Failure> {

@@ -140,6 +140,11 @@ pub trait Env: Send + Sync {
     fn uploads(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// The value a PPM setting holds now (`settings_get` key), recorded beside a pressed button's `effects` so a later use
+    /// can tell whether it changed since; none: unknown here, and such a press then allows no change.
+    fn setting_now(&self, _key: &str) -> Option<Value> {
+        None
+    }
 }
 
 pub trait Forward: Send + Sync {
@@ -501,6 +506,22 @@ pub const CARD_CHANGED: &str = "This card was updated after you saw it; look at 
 pub const CONFIRM_IRREVERSIBLE: &str = "confirm_irreversible";
 
 /// A press that names a version (`rev`) other than the card's own is refused. Absent: an older surface, taken as is.
+/// What a press on a button that changes PPM Settings stores in the answer: the button's effects, each with the value its
+/// setting holds at the press (`before`). Such a press must name the card version it was drawn for (`rev`): an older
+/// surface that sends none could otherwise press effects the user never saw.
+fn pressed_effects<E: Env>(card: &Value, option_id: Option<&str>, body: &Value, env: &E) -> Result<Option<Value>, Fail> {
+    let Some(mut effects) = super::card_effects::pressed(card, option_id) else { return Ok(None) };
+    if body.get("rev").and_then(Value::as_i64).is_none() {
+        return Err(Fail { status: 409, error: CARD_CHANGED.into(), card: Some(card.clone()), question: None });
+    }
+    for e in effects.as_array_mut().into_iter().flatten() {
+        if let Some(now) = e["setting"].as_str().and_then(|key| env.setting_now(key)) {
+            e["before"] = now;
+        }
+    }
+    Ok(Some(effects))
+}
+
 fn stale_press(card: &Value, body: &Value) -> Result<(), Fail> {
     let Some(seen) = body.get("rev").and_then(Value::as_i64) else { return Ok(()) };
     let now = card["payload"]["rev"].as_i64().unwrap_or(0);
@@ -636,7 +657,7 @@ pub async fn ok_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor
     let checker = !has_draft && card["kind"] == "needs_decision" && card["payload"]["detected"] == true && card["payload"]["tasks"].as_array().is_some_and(|t| !t.is_empty());
     let via = if checker && forward.has_checker_wake() { Via::Checker } else { Via::Forward };
     let mut answer = json!({"ok":true,"note":note});
-    if let Some(effects) = super::card_effects::pressed(&card, None) {
+    if let Some(effects) = pressed_effects(&card, None, body, env)? {
         answer["effects"] = effects;
     }
     answer_by_press(&card, answer, "OK", how, via, cards, env, forward).await
@@ -668,7 +689,7 @@ pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &V
     let how = How { actor: actor.clone(), choice: Some((option_id.to_owned(), label.clone())), ..How::default() };
     let mut answer = json!({"choice":{"id":option_id,"label":label},"note":format!("Chose \"{label}\" {}", actor.where_())});
     // The settings this press names, as the card showed them: a later rewrite of the card cannot change them (`card_grant`).
-    if let Some(effects) = super::card_effects::pressed(&card, Some(option_id)) {
+    if let Some(effects) = pressed_effects(&card, Some(option_id), body, env)? {
         answer["effects"] = effects;
     }
     answer_by_press(&card, answer, &choice_text(&label), how, Via::Forward, cards, env, forward).await
@@ -977,6 +998,9 @@ mod tests {
         }
         fn turn_started(&self, id: &str) -> bool {
             self.forwards.lock().unwrap().started.iter().any(|s| s == id)
+        }
+        fn setting_now(&self, key: &str) -> Option<Value> {
+            (key == "assistant.timezone").then(|| json!("Asia/Saigon"))
         }
     }
 
@@ -1294,21 +1318,30 @@ mod tests {
             {"id":"london","label":"Move to London","description":"Switches now","effects":london,"effectsText":"Changes in Settings: Time zone → Europe/London."},
             {"id":"keep","label":"Keep Saigon","description":"Nothing changes"}]});
         let actor = Actor::telegram("5");
+        // What the press stores: the button's effects, each with the value its setting held at the press.
+        let mut pressed = london.clone();
+        pressed[0]["before"] = json!("Asia/Saigon");
         let a = "00000000-0000-4000-8000-0000000000e1";
         insert(a, choices.clone());
-        let sent = choose_card_option(a, &json!({"optionId":"london"}), actor.clone(), &rig, &rig, &rig).await.unwrap();
-        assert_eq!(sent.card["answer"]["effects"], london);
+        // A press that names no card version cannot press a button that changes settings (an older surface).
+        let Err(no_rev) = choose_card_option(a, &json!({"optionId":"london"}), actor.clone(), &rig, &rig, &rig).await else { panic!("needs rev") };
+        assert_eq!((no_rev.status, no_rev.error.as_str()), (409, CARD_CHANGED));
+        assert_eq!(read(&rig.db.lock().unwrap(), a).unwrap().unwrap()["status"], "open", "nothing happened");
+        let sent = choose_card_option(a, &json!({"optionId":"london","rev":0}), actor.clone(), &rig, &rig, &rig).await.unwrap();
+        assert_eq!(sent.card["answer"]["effects"], pressed);
         assert_eq!(sent.card["answer"]["by"], "user");
 
         let b = "00000000-0000-4000-8000-0000000000e2";
         insert(b, choices);
+        // A button that changes no setting is pressed as before, with or without a version.
         let kept = choose_card_option(b, &json!({"optionId":"keep"}), actor.clone(), &rig, &rig, &rig).await.unwrap();
         assert!(kept.card["answer"].get("effects").is_none(), "the other button named no setting: {}", kept.card["answer"]);
 
         let c = "00000000-0000-4000-8000-0000000000e3";
         insert(c, json!({"does":"Switches now","effects":london}));
-        let ok = ok_card(c, &json!({}), actor, &rig, &rig, &rig).await.unwrap();
-        assert_eq!(ok.card["answer"]["effects"], london);
+        assert!(ok_card(c, &json!({}), actor.clone(), &rig, &rig, &rig).await.is_err(), "an OK that changes settings names the version too");
+        let ok = ok_card(c, &json!({"rev":0}), actor, &rig, &rig, &rig).await.unwrap();
+        assert_eq!(ok.card["answer"]["effects"], pressed);
     }
 
     /// A button that cannot be undone acts only on the second, confirming press, and a press drawn for an older

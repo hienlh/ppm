@@ -121,6 +121,13 @@ impl Env for Live {
     fn uploads(&self) -> Option<std::path::PathBuf> {
         Some(super::telegram::documents::uploads_dir(&self.s.home))
     }
+    fn setting_now(&self, key: &str) -> Option<Value> {
+        let db = crate::storage::open_known(&self.s.home, Some(self.s.db_id)).ok()?;
+        match super::settings_entries::lookup(&db, key) {
+            super::settings_catalog::Lookup::Setting(entry) => Some((entry.read)(&db)),
+            _ => None,
+        }
+    }
 }
 
 impl Chats for Live {
