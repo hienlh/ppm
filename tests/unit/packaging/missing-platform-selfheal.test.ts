@@ -66,6 +66,12 @@ describe("findRustData", () => {
     const found = findRustData({ PPM_RS_HOME: "/rs", PPM_HOME: "/p" }, "/h", list).map((p: string) => p.replace(/\\/g, "/"));
     expect(found.sort()).toEqual(["/h/.ppm-rs/ppm-rs.db", "/h/.ppm/ppm-rs.db", "/p/ppm-rs.dev.db", "/rs/ppm.work.db"]);
   });
+  test("PPM_RS_HOME naming the 0.27 folder itself: 0.27's ppm.db and ppm.<profile>.db there are not 0.28 data", () => {
+    const list = (d: string) => (d.replace(/\\/g, "/").endsWith("/h/.ppm") ? ["ppm.db", "ppm.dev.db", "ppm.db-wal"] : []);
+    expect(findRustData({ PPM_HOME: "/h/.ppm", PPM_RS_HOME: "/h/.ppm" }, "/h", list)).toEqual([]);
+    expect(findRustData({ PPM_RS_HOME: "/h/.ppm/" }, "/h", list)).toEqual([]);
+  });
+
   test("0.27's own ppm.db and its backups are not 0.28 data", () => {
     expect(findRustData({}, "/h", (d: string) => (d.replace(/\\/g, "/") === "/h/.ppm" ? ["ppm.db", "ppm.dev.db", "ppm.db.bak-v90-20261222"] : []))).toEqual([]);
   });

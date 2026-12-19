@@ -167,7 +167,9 @@ more start time (`EXTEND_TIMEOUT_USEC`; the 0.27 unit allows 60 s).
 The data is not touched: 0.28 never started, so the folder still holds 0.27's `ppm.db`. It does **not** heal, and
 prints the way back instead, exiting 1, when:
 - 0.28 data exists: `ppm-rs.db` or `ppm-rs.<profile>.db` in the PPM folder or in the real `~/.ppm` (whatever
-  `PPM_HOME` says, since the package serves the whole machine), or any `*.db` in `PPM_RS_HOME` or `~/.ppm-rs`.
+  `PPM_HOME` says, since the package serves the whole machine), or also `ppm.<profile>.db` in `PPM_RS_HOME` or
+  `~/.ppm-rs` (a `PPM_RS_HOME` that is the 0.27 folder itself is read like the PPM folder: 0.27's own `ppm.db` and
+  `ppm.<profile>.db` live there).
   Follow "Going back to 0.27" above;
 - this copy is not an npm or bun global install, or `PPM_SELFHEAL_VERSION` is not an exact version below 0.28;
 - it already tried for this 0.28 version and failed (or was killed half-way), or succeeded less than 10 minutes ago:

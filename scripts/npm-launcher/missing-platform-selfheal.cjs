@@ -38,20 +38,30 @@ function ppmDir(env, home) {
 }
 
 /**
- * Where 0.28 keeps databases, and which names: in a PPM folder `ppm-rs.db` or `ppm-rs.<profile>.db`; in a folder only
- * ppm-rs uses (PPM_RS_HOME, the Rust betas' ~/.ppm-rs) any `*.db` (`ppm-rs.db`, `ppm.<profile>.db`). The real ~/.ppm
- * is always looked at too, whatever PPM_HOME says: the package put back serves the whole machine, so a 0.28 running
- * there must never lose its binary because a script ran `ppm` with a scratch PPM_HOME.
+ * Where 0.28 keeps databases, and which names:
+ * - in a PPM folder (the one PPM_HOME names, and the real ~/.ppm) `ppm-rs.db` or `ppm-rs.<profile>.db`: 0.27 keeps
+ *   `ppm.db` and `ppm.<profile>.db` there itself;
+ * - in a folder only ppm-rs uses (PPM_RS_HOME, the Rust betas' ~/.ppm-rs) also `ppm.<profile>.db`, never a plain
+ *   `ppm.db`. A PPM_RS_HOME that is one of the PPM folders is read as a PPM folder.
+ * The real ~/.ppm is always looked at, whatever PPM_HOME says: the package put back serves the whole machine, so a
+ * 0.28 living there must never lose its binary because a script ran `ppm` with a scratch PPM_HOME.
  */
 function rustDataFolders(env, home) {
   const ppmNamed = /^ppm-rs(\.[^.]+)?\.db$/;
-  const anyDb = /\.db$/;
-  const out = [
-    [ppmDir(env, home), ppmNamed],
-    [path.join(home, ".ppm"), ppmNamed],
-    [path.join(home, ".ppm-rs"), anyDb],
-  ];
-  if (env.PPM_RS_HOME) out.unshift([env.PPM_RS_HOME, anyDb]);
+  const rsNamed = /^(ppm-rs|ppm)(\.[^.]+)?\.db$/;
+  const out = [];
+  const seen = new Set();
+  const add = (dir, pattern) => {
+    const resolved = path.resolve(dir).replace(/[\\/]+$/, "");
+    const key = path.sep === "\\" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push([dir, pattern === rsNamed ? { test: (n) => rsNamed.test(n) && n !== "ppm.db" } : pattern]);
+  };
+  add(ppmDir(env, home), ppmNamed);
+  add(path.join(home, ".ppm"), ppmNamed);
+  if (env.PPM_RS_HOME) add(env.PPM_RS_HOME, rsNamed);
+  add(path.join(home, ".ppm-rs"), rsNamed);
   return out;
 }
 
