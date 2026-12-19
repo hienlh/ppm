@@ -4,6 +4,7 @@
 // registry, with no network. Anything it does not hold is a 404 (npm skips an optional dependency it cannot get).
 //
 //   bun tests/packaging/fake-npm-registry.mjs <tarball dir> <port> [--writable] [--passthrough] [--withhold <name,…>]
+//     [--slow <path text>=<ms>]
 //
 // `--writable` (npm-publish.sh's test) also takes `npm publish`: a PUT with a bearer token adds the version and moves
 // the dist-tag it names, a version it already has is refused as the real registry refuses it (403), and every publish
@@ -21,6 +22,8 @@ const [dir, port, ...flags] = process.argv.slice(2);
 const writable = flags.includes("--writable");
 const passthrough = flags.includes("--passthrough");
 const withheld = new Set(flags.includes("--withhold") ? (flags[flags.indexOf("--withhold") + 1] ?? "").split(",").filter(Boolean) : []);
+// `--slow <text>=<ms>`: answers whose path contains <text> wait <ms> first (a slow install, for timeout tests).
+const [slowText, slowMs] = flags.includes("--slow") ? (flags[flags.indexOf("--slow") + 1] ?? "").split("=") : [];
 const UPSTREAM = "https://registry.npmjs.org";
 const packuments = new Map();
 const tarballs = new Map();
@@ -46,8 +49,11 @@ for (const file of readdirSync(dir).filter((f) => f.endsWith(".tgz"))) {
 Bun.serve({
   hostname: "127.0.0.1",
   port: Number(port),
+  // Bun closes a connection idle for 10 s by default; a --slow answer must outlast that (255 s is the most Bun allows).
+  idleTimeout: slowText ? 255 : 10,
   async fetch(req) {
     const path = decodeURIComponent(new URL(req.url).pathname);
+    if (slowText && path.includes(slowText)) await Bun.sleep(Number(slowMs));
     if (req.method === "PUT" && writable) return publish(path.slice(1), req);
     if (tarballs.has(path)) return new Response(tarballs.get(path), { headers: { "content-type": "application/octet-stream" } });
     const notFound = () => new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: { "content-type": "application/json" } });
