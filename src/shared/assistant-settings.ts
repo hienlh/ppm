@@ -96,6 +96,8 @@ export interface AssistantSettings {
   digest: DigestSettings;
   /** The user's IANA time zone, saved with the quiet hours and the digest time; absent means the server's own. */
   timezone?: string;
+  /** A second IANA zone the Assistant's clock line shows beside the first (the Rust server); absent means none. */
+  timezone_secondary?: string;
   /** After every server restart, wake the Assistant with why it restarted and which chats it cut off. */
   restart_news: boolean;
   /**
@@ -379,6 +381,7 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
   const actOnOwn = readSwitch(raw, "act_on_own", errors);
 
   const timezone = readTimeZone(raw.timezone, errors);
+  const timezoneSecondary = readTimeZone(raw.timezone_secondary, errors, "timezone_secondary");
   const permissionMode = readPermissionMode(raw.permission_mode, errors);
   const dbWriteConnections = readConnectionIds(raw.db_write_connections, errors);
   let settingsTools: boolean | undefined;
@@ -397,6 +400,7 @@ export function readAssistantSettings(raw: unknown): { value: AssistantSettings;
       quiet_hours: readQuietHours(raw.quiet_hours, errors),
       digest: readDigestSettings(raw.digest, errors),
       ...(timezone ? { timezone } : {}),
+      ...(timezoneSecondary ? { timezone_secondary: timezoneSecondary } : {}),
       restart_news: restartNews,
       waiting_task_reminders: waitingTaskReminders,
       card_button_ai: cardButtonAi,

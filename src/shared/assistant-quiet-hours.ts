@@ -58,10 +58,10 @@ export function readQuietHours(raw: unknown, errors: string[]): QuietHours {
 }
 
 /** A stored or sent time zone, or undefined for "the server's own". */
-export function readTimeZone(raw: unknown, errors: string[]): string | undefined {
+export function readTimeZone(raw: unknown, errors: string[], name = "timezone"): string | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
   if (typeof raw === "string" && isTimeZone(raw)) return raw;
-  errors.push("timezone must be an IANA time zone name");
+  errors.push(`${name} must be an IANA time zone name`);
   return undefined;
 }
 

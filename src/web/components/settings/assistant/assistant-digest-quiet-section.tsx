@@ -1,7 +1,8 @@
 /**
  * Settings → PPM Assistant → Digest & quiet hours: when PPM wakes or holds the Assistant on its
- * own, plus the restart-news switch. There is no time zone field: saving a time also sends this
- * browser's IANA zone, and the zone the times are read in is shown as plain text under them.
+ * own, the zone those times are read in, and a second clock for the Assistant, plus the
+ * restart-news switch. Saving a time sets this browser's IANA zone only while no zone is saved;
+ * a saved zone changes only when it is picked here (or by the Assistant), never as a side effect.
  */
 import { useEffect, useState } from "react";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
@@ -10,6 +11,8 @@ import { Coffee, Loader2, RotateCcw, TriangleAlert } from "@/lib/icons";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { browserTimeZone, getAssistantSettings, patchAssistantSettings, type AssistantSettingsResponse } from "@/lib/assistant-settings-api";
+import { zoneOptionLabel, zoneOptions } from "@/lib/ppm-tasks/time-zones";
+import { zoneForTimeSave, zoneLine } from "@/lib/assistant-zone-text";
 import { isClockTime, type QuietHours } from "../../../../shared/assistant-quiet-hours";
 import type { DigestSettings } from "../../../../shared/assistant-digest";
 import { SettingLine, SettingsCard } from "./assistant-settings-card";
@@ -26,19 +29,36 @@ export const CARD_BUTTON_AI_HINT = "Before a manager's decision card reaches you
 export const REPORT_EXPIRY_LABEL = "Reports leave Waiting on you after";
 export const REPORT_EXPIRY_HINT = "Done and failed reports you never dismissed stop counting after this many days: they leave the counts, the project chips and Waiting on you, and stay in the history. 0 keeps them until you dismiss them.";
 
-interface Saved { digest: DigestSettings; quiet: QuietHours; timezone: string | undefined; restartNews: boolean; cardButtonAi: boolean; reportExpiryDays: number }
+export const ZONE_LABEL = "Time zone";
+export const ZONE_HINT = "Quiet hours, the morning digest and the Assistant's clock read times in this zone.";
+export const SECOND_ZONE_LABEL = "Second clock";
+export const SECOND_ZONE_HINT = "The Assistant also sees the time in this zone, beside the first.";
+
+interface Saved {
+  digest: DigestSettings; quiet: QuietHours; timezone: string | undefined; timezoneSecondary: string | undefined;
+  restartNews: boolean; cardButtonAi: boolean; reportExpiryDays: number;
+}
 
 function savedFrom(res: AssistantSettingsResponse): Saved {
   const s = res.settings;
   // A server older than the switch sends none; the news is on unless switched off.
-  return { digest: s.digest, quiet: s.quiet_hours, timezone: s.timezone, restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false, reportExpiryDays: s.report_expiry_days ?? DEFAULT_REPORT_EXPIRY_DAYS };
+  return {
+    digest: s.digest, quiet: s.quiet_hours, timezone: s.timezone, timezoneSecondary: s.timezone_secondary,
+    restartNews: s.restart_news !== false, cardButtonAi: s.card_button_ai !== false, reportExpiryDays: s.report_expiry_days ?? DEFAULT_REPORT_EXPIRY_DAYS,
+  };
 }
 
-/** The read-only line naming the zone the times are in. */
-export function zoneLine(saved: string | undefined, device: string | undefined): string {
-  if (!saved) return "Times are in the server's time zone until you save one of them here.";
-  const base = `Times are in ${saved} (this device's zone when you saved)`;
-  return device && device !== saved ? `${base}. This device is on ${device}; saving again switches to it.` : `${base}.`;
+const ZONE_SELECT = `${TEXT_CONTROL_HEIGHT} w-56 max-w-full min-w-0 rounded-md border border-border-soft bg-transparent px-1 text-xs text-text outline-none focus:border-ring`;
+
+/** An IANA zone picker; `noneLabel` adds an empty choice that clears the zone. */
+function ZoneSelect({ label, value, disabled, noneLabel, onPick }: { label: string; value: string | undefined; disabled: boolean; noneLabel: string; onPick: (zone: string) => void }) {
+  const zones = zoneOptions(value || browserTimeZone() || "UTC");
+  return (
+    <select aria-label={label} value={value ?? ""} disabled={disabled} onChange={(e) => { if (e.target.value !== (value ?? "")) onPick(e.target.value); }} className={ZONE_SELECT}>
+      <option value="">{noneLabel}</option>
+      {zones.map((z) => <option key={z} value={z}>{zoneOptionLabel(z)}</option>)}
+    </select>
+  );
 }
 
 function TimeField({ label, value, disabled, onCommit }: { label: string; value: string; disabled: boolean; onCommit: (v: string) => void }) {
@@ -112,13 +132,15 @@ export function AssistantDigestQuietSection() {
   if (error) return <p className="text-xs text-error" role="alert">{error}</p>;
   if (!saved) return <div className="flex justify-center py-8 text-muted-foreground"><Loader2 className="size-4 animate-spin" /></div>;
 
-  // A time is read in the zone it was saved in, so saving one sends this browser's zone; the
-  // restart-news switch holds no time and leaves the saved zone alone.
-  const save = async (patch: { digest?: DigestSettings; quiet_hours?: QuietHours; restart_news?: boolean; card_button_ai?: boolean; report_expiry_days?: number }) => {
+  // A time needs a zone to be read in: the first time saved with none chosen takes this browser's.
+  // After that the zone changes only through its picker, so saving from a phone in another zone
+  // never moves quiet hours or the digest.
+  const save = async (patch: { digest?: DigestSettings; quiet_hours?: QuietHours; timezone?: string; timezone_secondary?: string; restart_news?: boolean; card_button_ai?: boolean; report_expiry_days?: number }) => {
     setSaving(true);
     try {
       const holdsTime = patch.digest !== undefined || patch.quiet_hours !== undefined;
-      const res = await patchAssistantSettings(holdsTime ? { ...patch, timezone: browserTimeZone() } : patch);
+      const zone = holdsTime && patch.timezone === undefined ? zoneForTimeSave(saved.timezone, browserTimeZone()) : undefined;
+      const res = await patchAssistantSettings(zone ? { ...patch, timezone: zone } : patch);
       setSaved(savedFrom(res));
     } catch (e) {
       toast.error("Could not save", { description: e instanceof Error ? e.message : String(e) });
@@ -142,6 +164,14 @@ export function AssistantDigestQuietSection() {
           <TimeField label="Quiet hours end" value={quiet.end} disabled={saving} onCommit={(end) => void save({ quiet_hours: { ...quiet, end } })} />
           <Switch aria-label="Quiet hours" checked={quiet.enabled} disabled={saving}
             onCheckedChange={(enabled) => void save({ quiet_hours: { ...quiet, enabled } })} />
+        </SettingLine>
+        <SettingLine label={ZONE_LABEL} note={ZONE_HINT}>
+          <ZoneSelect label={ZONE_LABEL} value={saved.timezone} disabled={saving} noneLabel="Server's zone"
+            onPick={(timezone) => void save({ timezone })} />
+        </SettingLine>
+        <SettingLine label={SECOND_ZONE_LABEL} note={SECOND_ZONE_HINT}>
+          <ZoneSelect label={SECOND_ZONE_LABEL} value={saved.timezoneSecondary} disabled={saving} noneLabel="None"
+            onPick={(timezone_secondary) => void save({ timezone_secondary })} />
         </SettingLine>
       </SettingsCard>
       <p className="px-1 text-xs text-text-subtle" data-testid="assistant-time-zone">{zoneLine(saved.timezone, browserTimeZone())}</p>
