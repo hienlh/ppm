@@ -54,17 +54,11 @@ pub(crate) fn quoted(value: &str, max: usize, fallback: &str) -> String {
     }
 }
 
-/// "20:33 1 Dec (Asia/Saigon) = 2026-12-01T13:33:12.000Z": the user's clock first, then the exact time. A zone that
-/// cannot be used reads as UTC; with no zone at all the host's clock is shown under the label UTC, as the TS does.
+/// "20:33 1 Dec (Asia/Saigon) = 2026-12-01T13:33:12.000Z": the user's clock first, then the exact time. With no zone,
+/// an empty one or one that cannot be used, the computer's clock under its own name, as on the `Now:` line
+/// (`age_text::user_zone`): a label never names a zone the time is not in.
 pub(crate) fn answer_time_text(at: i64, zone: Option<&str>) -> String {
-    let (tz, label) = match zone {
-        Some("") => (jiff::tz::TimeZone::system(), String::new()),
-        Some(z) => match jiff::tz::TimeZone::get(z) {
-            Ok(tz) => (tz, z.to_owned()),
-            Err(_) => (jiff::tz::TimeZone::UTC, "UTC".to_owned()),
-        },
-        None => (jiff::tz::TimeZone::system(), "UTC".to_owned()),
-    };
+    let (tz, label) = crate::assistant::age_text::user_zone(zone);
     let ts = jiff::Timestamp::from_millisecond(at).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     let local = ts.to_zoned(tz);
     format!(
@@ -521,7 +515,14 @@ mod tests {
     }
 
     #[test]
-    fn a_zone_that_cannot_be_used_reads_as_utc() {
-        assert_eq!(answer_time_text(AT, Some("Not/AZone")), "13:33 1 Dec (UTC) = 2026-12-01T13:33:12.000Z");
+    fn a_missing_or_unusable_zone_reads_as_the_computers_zone_under_its_own_name() {
+        assert_eq!(answer_time_text(AT, Some("UTC")), "13:33 1 Dec (UTC) = 2026-12-01T13:33:12.000Z");
+        assert_eq!(answer_time_text(AT, Some("Asia/Saigon")), "20:33 1 Dec (Asia/Saigon) = 2026-12-01T13:33:12.000Z");
+        let (sys, label) = crate::assistant::age_text::system_zone();
+        let local = jiff::Timestamp::from_millisecond(AT).unwrap().to_zoned(sys);
+        let want = format!("{:02}:{:02} {} Dec ({label}) = 2026-12-01T13:33:12.000Z", local.hour(), local.minute(), local.day());
+        for zone in [None, Some(""), Some("Not/AZone")] {
+            assert_eq!(answer_time_text(AT, zone), want);
+        }
     }
 }

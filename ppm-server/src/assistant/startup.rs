@@ -831,7 +831,7 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     // Memory waits that last, found by the chat alerts: one line each for the main session.
     let news_source = super::memory_wait_news::source();
     news_source.bind(Some({
-        let (ms, cs, ws, weak) = (s.clone(), s.clone(), s.clone(), queue.downgrade());
+        let (ms, cs, ws, ls, weak) = (s.clone(), s.clone(), s.clone(), s.clone(), queue.downgrade());
         super::memory_wait_news::Binding {
             main_session: Arc::new(move || main_session(&ms)),
             canon: Arc::new(move |id| cs.chats.assistant_canonical(id)),
@@ -851,9 +851,15 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                 })
             }),
             free_mb: Arc::new(|| crate::metrics::read_system_commit().map(|c| c.free_mb)),
-            // The memory guard's warning floor for this machine (its defaults, scaled to the machine's commit limit).
-            machine_low: Arc::new(|mb| {
-                let floor = crate::memory_guard::config::memory_guard_settings(&serde_json::json!({})).warn_free_gb;
+            // The memory guard's own warning floor: the user's `ai.memory_warn_free_gb` when set, else the guard's
+            // default scaled to this machine's commit limit (read as the guard reads it, once per delivered news).
+            machine_low: Arc::new(move |mb| {
+                let ai = open(&ls)
+                    .ok()
+                    .and_then(|db| db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get::<_, String>(0)).optional().ok().flatten())
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                let floor = crate::memory_guard::config::memory_guard_settings(&ai).warn_free_gb;
                 crate::memory_guard::config::below_free_gb(mb, floor)
             }),
             now: Arc::new(|| jiff::Timestamp::now().as_millisecond()),

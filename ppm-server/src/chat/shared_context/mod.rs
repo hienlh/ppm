@@ -1413,14 +1413,14 @@ mod tests {
         assert!(with(None).contains(&manager_language_rule(None)));
         assert_ne!(with(Some(ReplyLanguage::English)), vi);
 
-        // Read three days after the notes were written (2026-01-01T00:00Z; no zone set, so UTC): each line says its date
-        // and its age in calendar days.
+        // Read three days after the notes were written (2026-01-01T00:00Z, zone UTC): each line says its date and its
+        // age in calendar days.
         let read_at = 1_767_225_600_000 + 3 * 86_400_000;
         let nb = entries::notebook_context_entry(&[
             entries::NoteRow { id: 1, text: "User <tag>".into(), source: "user".into(), unverified: false, updated_at: 1_767_225_600_000 },
             entries::NoteRow { id: 2, text: "Own fact".into(), source: "assistant".into(), unverified: false, updated_at: 1_767_225_600_000 },
             entries::NoteRow { id: 3, text: "Away\u{200b} note".into(), source: "assistant".into(), unverified: true, updated_at: 1_767_225_600_000 },
-        ], read_at, None)
+        ], read_at, Some("UTC"))
         .unwrap();
         assert!(nb.contains("- #1 · 2026-01-01 (3 days ago) · User ‹tag›"));
         assert!(nb.contains("Your notes:\n- #2 · 2026-01-01 (3 days ago) · Own fact"));

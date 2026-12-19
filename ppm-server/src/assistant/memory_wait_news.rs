@@ -11,7 +11,7 @@
 //! frozen "7.5 GB free now" read an hour later made the Assistant tell the user the machine was out of memory.
 use super::wake::{WakeItem, WakeSource};
 use crate::tasks::child_alerts::alerts::{memory_wait_news_text, LiveWait, MemoryWaitNews};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use serde_json::json;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -96,18 +96,19 @@ impl MemoryWaitNewsSource {
     }
 
     /// Reads each pending chat's live wait (with the items lock released: the lookup takes other locks), drops the
-    /// chats that no longer wait, and keeps only the newest line per chat, since one line is told per chat.
+    /// lines of chats that no longer wait, and keeps only the newest line per chat, since one line is told per chat.
+    /// A line added while the lookups ran was not looked up: it is kept for the next pass, never dropped unread.
     fn prune(&self, binding: &Binding) -> HashMap<String, LiveWait> {
-        let ids: Vec<String> = {
+        let (looked_up, ids): (HashSet<String>, Vec<String>) = {
             let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
             let mut ids: Vec<String> = items.iter().map(|p| p.news.session_id.clone()).collect();
             ids.sort();
             ids.dedup();
-            ids
+            (items.iter().map(|p| p.news.key.clone()).collect(), ids)
         };
         let live: HashMap<String, LiveWait> = ids.into_iter().filter_map(|id| (binding.live_wait)(&id).map(|w| (id, w))).collect();
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        items.retain(|p| live.contains_key(&p.news.session_id));
+        items.retain(|p| !looked_up.contains(&p.news.key) || live.contains_key(&p.news.session_id));
         let mut newest: HashMap<String, (i64, String)> = HashMap::new();
         for p in items.iter() {
             let e = newest.entry(p.news.session_id.clone()).or_insert((p.news.at, p.news.key.clone()));
@@ -284,6 +285,41 @@ mod tests {
         assert!(source.sessions().is_empty());
         assert!(source.pending("assistant-main-1").is_empty());
         assert_eq!(source.size(), 0);
+    }
+
+    /// A line added while the live waits are being looked up (the lookup runs without the items lock) was not looked
+    /// up: it waits for the next pass instead of being dropped with the ended wait it raced.
+    #[test]
+    fn a_line_added_during_the_lookup_is_kept_for_the_next_pass() {
+        let source = Arc::new(MemoryWaitNewsSource::default());
+        let weak = Arc::downgrade(&source);
+        let added = Arc::new(Mutex::new(false));
+        let other = MemoryWaitNews { session_id: "child-chat-2".into(), key: "memory-wait:child-chat-2:1".into(), at: AT + 1, ..line() };
+        let (added2, other2) = (added.clone(), other.clone());
+        source.bind(Some(Binding {
+            main_session: Arc::new(|| Some("assistant-main-1".into())),
+            canon: Arc::new(|id| id.to_owned()),
+            on_news: Arc::new(|_| {}),
+            // child-chat-1's wait has ended; while it is looked up, child-chat-2 starts waiting and its line arrives.
+            live_wait: Arc::new(move |id| {
+                if id == "child-chat-1" && !std::mem::replace(&mut *added2.lock().unwrap(), true) {
+                    if let Some(s) = weak.upgrade() {
+                        s.add(vec![other2.clone()]);
+                    }
+                }
+                (id == "child-chat-2").then(|| LiveWait { needs_gb: "12".into(), note: String::new() })
+            }),
+            free_mb: Arc::new(|| Some(11_059)),
+            machine_low: Arc::new(|mb| mb < 6 * 1024),
+            now: Arc::new(|| DELIVERED),
+        }));
+        source.add(vec![line()]);
+        assert!(source.pending("assistant-main-1").is_empty(), "child-chat-1 ended; child-chat-2 was not looked up yet");
+        assert_eq!(source.size(), 1, "the new line is kept");
+        let items = source.pending("assistant-main-1");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, other.key);
+        source.bind(None);
     }
 
     /// A real shortage is still said as one, and a reading that failed says so: the gate wording never hides either.

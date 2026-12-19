@@ -13,13 +13,21 @@ const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
 
-/// The user's zone from the Assistant settings, and the name to print for it. A missing, empty or unknown zone is UTC,
-/// labelled UTC: the time printed and its label always agree.
+/// The user's zone from the Assistant settings, and the name to print for it. A missing, empty or unknown zone is the
+/// computer's own zone, the one quiet hours, the morning digest and card times already fall back to, printed under its
+/// real name: every Assistant clock agrees, and the time printed and its label always match.
 pub(crate) fn user_zone(zone: Option<&str>) -> (TimeZone, String) {
     match zone.filter(|z| !z.is_empty()).and_then(|z| TimeZone::get(z).ok().map(|tz| (tz, z.to_owned()))) {
         Some(found) => found,
-        None => (TimeZone::UTC, "UTC".to_owned()),
+        None => system_zone(),
     }
+}
+
+/// The computer's zone and its IANA name ("this computer's zone" when the system gives it no name).
+pub(crate) fn system_zone() -> (TimeZone, String) {
+    let tz = TimeZone::system();
+    let label = tz.iana_name().map(str::to_owned).unwrap_or_else(|| "this computer's zone".to_owned());
+    (tz, label)
 }
 
 fn local_date(at_ms: i64, tz: &TimeZone) -> Date {
@@ -61,9 +69,14 @@ pub(crate) fn date_and_day_age(now_ms: i64, at_ms: i64, tz: &TimeZone) -> String
     format!("{then} ({age})")
 }
 
-fn clock_in(ts: Timestamp, tz: TimeZone, label: &str) -> String {
+/// The local time and UTC offset of `ts` in `tz`: "Sat 19 Dec 2026 15:36", "+00:00".
+fn clock_parts(ts: Timestamp, tz: TimeZone) -> (String, String) {
     let local = ts.to_zoned(tz);
-    format!("{} ({label}, UTC{})", local.strftime("%a %d %b %Y %H:%M"), local.strftime("%:z"))
+    (local.strftime("%a %d %b %Y %H:%M").to_string(), local.strftime("%:z").to_string())
+}
+
+fn clock_in((time, offset): &(String, String), label: &str) -> String {
+    format!("{time} ({label}, UTC{offset})")
 }
 
 /// The clock line every Assistant turn ends its context with, in the user's zone and, when one is set and differs, a
@@ -72,10 +85,13 @@ fn clock_in(ts: Timestamp, tz: TimeZone, label: &str) -> String {
 pub(crate) fn now_entry(now_ms: i64, zone: Option<&str>, second_zone: Option<&str>) -> String {
     let ts = Timestamp::from_millisecond(now_ms).unwrap_or(Timestamp::UNIX_EPOCH);
     let (tz, label) = user_zone(zone);
-    let mut line = format!("Now: {}", clock_in(ts, tz, &label));
-    let second = second_zone.filter(|z| !z.is_empty()).and_then(|z| TimeZone::get(z).ok().map(|tz| (tz, z.to_owned())));
-    if let Some((tz2, label2)) = second.filter(|(_, l)| *l != label) {
-        line.push_str(&format!(" · {}", clock_in(ts, tz2, &label2)));
+    let first = clock_parts(ts, tz);
+    let mut line = format!("Now: {}", clock_in(&first, &label));
+    // A second clock that reads exactly like the first (the same zone, or an alias such as Asia/Ho_Chi_Minh beside
+    // Asia/Saigon) adds nothing and is left out.
+    let second = second_zone.filter(|z| !z.is_empty()).and_then(|z| TimeZone::get(z).ok().map(|tz| (clock_parts(ts, tz), z.to_owned())));
+    if let Some((clock2, label2)) = second.filter(|(c, _)| *c != first) {
+        line.push_str(&format!(" · {}", clock_in(&clock2, &label2)));
     }
     format!("{line} = {}.", ts.strftime("%Y-%m-%dT%H:%M:%SZ"))
 }
@@ -130,9 +146,13 @@ mod tests {
     fn the_now_line_labels_the_zone_it_prints_and_its_offset() {
         assert_eq!(now_entry(NOW, Some("Asia/Saigon"), None), "Now: Sat 19 Dec 2026 22:36 (Asia/Saigon, UTC+07:00) = 2026-12-19T15:36:03Z.");
         assert_eq!(now_entry(NOW, Some("Europe/London"), None), "Now: Sat 19 Dec 2026 15:36 (Europe/London, UTC+00:00) = 2026-12-19T15:36:03Z.");
-        // No zone, an empty one or an unknown one: UTC, labelled UTC (never the host's clock under a UTC label).
+        // No zone, an empty one or an unknown one: the computer's zone, under its own name (never under a UTC label it
+        // is not), the same fallback quiet hours and the digest use.
+        let (sys, sys_label) = system_zone();
+        let ts = Timestamp::from_millisecond(NOW).unwrap();
+        let want = format!("Now: {} = 2026-12-19T15:36:03Z.", clock_in(&clock_parts(ts, sys), &sys_label));
         for zone in [None, Some(""), Some("Not/AZone")] {
-            assert_eq!(now_entry(NOW, zone, None), "Now: Sat 19 Dec 2026 15:36 (UTC, UTC+00:00) = 2026-12-19T15:36:03Z.");
+            assert_eq!(now_entry(NOW, zone, None), want);
         }
     }
 
@@ -148,7 +168,11 @@ mod tests {
             now_entry(late, Some("Europe/London"), Some("Asia/Saigon")),
             "Now: Sat 19 Dec 2026 20:30 (Europe/London, UTC+00:00) · Sun 20 Dec 2026 03:30 (Asia/Saigon, UTC+07:00) = 2026-12-19T20:30:00Z."
         );
-        // No second clock when it is unset, empty, unknown or the same zone.
+        // No second clock when it is unset, empty, unknown, the same zone or an alias of it.
+        assert_eq!(
+            now_entry(NOW, Some("Asia/Saigon"), Some("Asia/Ho_Chi_Minh")),
+            "Now: Sat 19 Dec 2026 22:36 (Asia/Saigon, UTC+07:00) = 2026-12-19T15:36:03Z."
+        );
         for second in [None, Some(""), Some("Not/AZone"), Some("Europe/London")] {
             assert_eq!(now_entry(NOW, Some("Europe/London"), second), "Now: Sat 19 Dec 2026 15:36 (Europe/London, UTC+00:00) = 2026-12-19T15:36:03Z.");
         }

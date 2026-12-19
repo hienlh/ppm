@@ -359,7 +359,7 @@ fn assistant_rows() -> Vec<Entry> {
         // The clocks the Assistant reads on every turn (ppm/404): the user's zone, and an optional second one shown
         // beside it. An IANA name ("Europe/London"); "" clears it. The settings route refuses an unknown name.
         assistant_row(
-            "timezone", "Time zone (IANA name, e.g. Europe/London; empty = UTC)", direct, Spec::Text { max_length: 64, multiline: false },
+            "timezone", "Time zone for the clock, notebook, quiet hours and digest (IANA name, e.g. Europe/London; empty = this computer's zone)", direct, Spec::Text { max_length: 64, multiline: false },
             |s| s.get("timezone").cloned().unwrap_or(Value::Null), |s, v| s["timezone"] = v.clone(),
         ),
         assistant_row(
