@@ -6,13 +6,15 @@
 // written to inputs.jsonl and every call to calls.jsonl beside this file, with the chat id, and the transcript the real
 // CLI keeps is written too (PPM reads a finished turn's history from it).
 import { appendFileSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
-const here = dirname(fileURLToPath(import.meta.url));
+// Beside this script, or beside the executable when it is compiled into one (`bun build --compile`): PPM starts the CLI
+// itself on Windows, so there it must be an .exe.
+const here = /^(node|bun)(\.exe)?$/i.test(basename(process.execPath)) ? dirname(fileURLToPath(import.meta.url)) : dirname(process.execPath);
 const servers = {};
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
@@ -60,7 +62,8 @@ function transcript(sid, role, content) {
 
 let n = 0;
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-for await (const raw of rl) {
+for await (const line of rl) {
+  const raw = line.replace(/^﻿/, "");
   if (!raw.trim()) continue;
   const m = JSON.parse(raw);
   if (m.type === "control_request") {

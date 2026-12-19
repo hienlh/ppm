@@ -9,7 +9,8 @@
 //      says unknown, and memory and disks still show;
 //   5. the machines_status card on desktop and on a 390px phone, by Playwright against the scratch server.
 // Usage (HIEN-PC, PowerShell): $env:PORT=<odd>; $env:WATCH="<tailscale machine>"; $env:PPM_RS_BINARY="<ppm-server.exe>";
-//   $env:PPM_RS_WEB="<dist web>"; $env:PLAYWRIGHT_MODULE="<playwright-core index.mjs>"; node live-state-e2e.mjs <out dir>
+//   $env:PPM_RS_WEB="<dist web>"; $env:PLAYWRIGHT_MODULE="<playwright-core index.mjs>"; $env:FAKE_CLAUDE_EXE="<compiled fake>";
+//   node live-state-e2e.mjs <out dir>
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
@@ -27,8 +28,11 @@ const { chromium } = await import(pathToFileURL(need("PLAYWRIGHT_MODULE")).href)
 
 const home = join(out, "home"), rsHome = join(out, "rust"), ppmHome = join(out, "ppm"), bin = join(out, "bin"), cli = join(out, "cli"), failing = join(out, "failing-tailscale"), alphaDir = join(out, "alpha");
 for (const d of [home, rsHome, ppmHome, bin, cli, failing, alphaDir, join(home, "AppData", "Roaming"), join(home, "AppData", "Local")]) mkdirSync(d, { recursive: true });
-const fake = join(cli, "fake-claude-cli.mjs");
-writeFileSync(fake, readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-claude-cli.mjs")));
+// PPM starts the Claude CLI directly, so on Windows the fake must be an .exe: `bun build --compile
+// fixtures/fake-claude-cli.mjs --outfile fake-claude.exe`, passed as FAKE_CLAUDE_EXE. Elsewhere the script itself runs.
+const fake = process.env.FAKE_CLAUDE_EXE ? join(cli, "fake-claude.exe") : join(cli, "fake-claude-cli.mjs");
+if (process.env.FAKE_CLAUDE_EXE) copyFileSync(process.env.FAKE_CLAUDE_EXE, fake);
+else writeFileSync(fake, readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-claude-cli.mjs")));
 // A `tailscale` that always fails, put first on PATH for the second server start.
 writeFileSync(join(failing, "tailscale.cmd"), "@echo off\r\necho tailscale: not running (e2e) 1>&2\r\nexit /b 1\r\n");
 const executable = join(bin, process.platform === "win32" ? "ppm-server.exe" : "ppm-server");
