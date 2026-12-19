@@ -61,13 +61,23 @@ pub(crate) fn date_and_day_age(now_ms: i64, at_ms: i64, tz: &TimeZone) -> String
     format!("{then} ({age})")
 }
 
-/// The clock line every Assistant turn ends its context with: "Now: Sat 19 Dec 2026 22:36 (Asia/Saigon, UTC+07:00) =
-/// 2026-12-19T15:36:03Z."
-pub(crate) fn now_entry(now_ms: i64, zone: Option<&str>) -> String {
-    let (tz, label) = user_zone(zone);
-    let ts = Timestamp::from_millisecond(now_ms).unwrap_or(Timestamp::UNIX_EPOCH);
+fn clock_in(ts: Timestamp, tz: TimeZone, label: &str) -> String {
     let local = ts.to_zoned(tz);
-    format!("Now: {} ({label}, UTC{}) = {}.", local.strftime("%a %d %b %Y %H:%M"), local.strftime("%:z"), ts.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    format!("{} ({label}, UTC{})", local.strftime("%a %d %b %Y %H:%M"), local.strftime("%:z"))
+}
+
+/// The clock line every Assistant turn ends its context with, in the user's zone and, when one is set and differs, a
+/// second zone beside it: "Now: Sat 19 Dec 2026 15:36 (Europe/London, UTC+00:00) · Sat 19 Dec 2026 22:36 (Asia/Saigon,
+/// UTC+07:00) = 2026-12-19T15:36:03Z." Each zone carries its own label and offset, so daylight saving shows.
+pub(crate) fn now_entry(now_ms: i64, zone: Option<&str>, second_zone: Option<&str>) -> String {
+    let ts = Timestamp::from_millisecond(now_ms).unwrap_or(Timestamp::UNIX_EPOCH);
+    let (tz, label) = user_zone(zone);
+    let mut line = format!("Now: {}", clock_in(ts, tz, &label));
+    let second = second_zone.filter(|z| !z.is_empty()).and_then(|z| TimeZone::get(z).ok().map(|tz| (tz, z.to_owned())));
+    if let Some((tz2, label2)) = second.filter(|(_, l)| *l != label) {
+        line.push_str(&format!(" · {}", clock_in(ts, tz2, &label2)));
+    }
+    format!("{line} = {}.", ts.strftime("%Y-%m-%dT%H:%M:%SZ"))
 }
 
 static AT_ISO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(at) (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z)").unwrap());
@@ -118,12 +128,45 @@ mod tests {
 
     #[test]
     fn the_now_line_labels_the_zone_it_prints_and_its_offset() {
-        assert_eq!(now_entry(NOW, Some("Asia/Saigon")), "Now: Sat 19 Dec 2026 22:36 (Asia/Saigon, UTC+07:00) = 2026-12-19T15:36:03Z.");
-        assert_eq!(now_entry(NOW, Some("Europe/London")), "Now: Sat 19 Dec 2026 15:36 (Europe/London, UTC+00:00) = 2026-12-19T15:36:03Z.");
+        assert_eq!(now_entry(NOW, Some("Asia/Saigon"), None), "Now: Sat 19 Dec 2026 22:36 (Asia/Saigon, UTC+07:00) = 2026-12-19T15:36:03Z.");
+        assert_eq!(now_entry(NOW, Some("Europe/London"), None), "Now: Sat 19 Dec 2026 15:36 (Europe/London, UTC+00:00) = 2026-12-19T15:36:03Z.");
         // No zone, an empty one or an unknown one: UTC, labelled UTC (never the host's clock under a UTC label).
         for zone in [None, Some(""), Some("Not/AZone")] {
-            assert_eq!(now_entry(NOW, zone), "Now: Sat 19 Dec 2026 15:36 (UTC, UTC+00:00) = 2026-12-19T15:36:03Z.");
+            assert_eq!(now_entry(NOW, zone, None), "Now: Sat 19 Dec 2026 15:36 (UTC, UTC+00:00) = 2026-12-19T15:36:03Z.");
         }
+    }
+
+    #[test]
+    fn a_second_zone_is_shown_beside_the_first_with_its_own_offset() {
+        assert_eq!(
+            now_entry(NOW, Some("Europe/London"), Some("Asia/Saigon")),
+            "Now: Sat 19 Dec 2026 15:36 (Europe/London, UTC+00:00) · Sat 19 Dec 2026 22:36 (Asia/Saigon, UTC+07:00) = 2026-12-19T15:36:03Z."
+        );
+        // The day boundary: 20:30 in London is already Sunday 03:30 in Saigon.
+        let late = NOW + 4 * HOUR + 54 * MINUTE - 3_000; // 2026-12-19T20:30:00Z
+        assert_eq!(
+            now_entry(late, Some("Europe/London"), Some("Asia/Saigon")),
+            "Now: Sat 19 Dec 2026 20:30 (Europe/London, UTC+00:00) · Sun 20 Dec 2026 03:30 (Asia/Saigon, UTC+07:00) = 2026-12-19T20:30:00Z."
+        );
+        // No second clock when it is unset, empty, unknown or the same zone.
+        for second in [None, Some(""), Some("Not/AZone"), Some("Europe/London")] {
+            assert_eq!(now_entry(NOW, Some("Europe/London"), second), "Now: Sat 19 Dec 2026 15:36 (Europe/London, UTC+00:00) = 2026-12-19T15:36:03Z.");
+        }
+    }
+
+    #[test]
+    fn london_daylight_saving_shows_in_the_offset() {
+        // London moves to BST at 01:00 UTC on Sunday 28 March 2027.
+        let before = 1_806_192_800_000; // 2027-03-28T00:13:20Z
+        let after = before + HOUR; // 2027-03-28T01:13:20Z
+        assert_eq!(
+            now_entry(before, Some("Europe/London"), Some("Asia/Saigon")),
+            "Now: Sun 28 Mar 2027 00:13 (Europe/London, UTC+00:00) · Sun 28 Mar 2027 07:13 (Asia/Saigon, UTC+07:00) = 2027-03-28T00:13:20Z."
+        );
+        assert_eq!(
+            now_entry(after, Some("Europe/London"), Some("Asia/Saigon")),
+            "Now: Sun 28 Mar 2027 02:13 (Europe/London, UTC+01:00) · Sun 28 Mar 2027 08:13 (Asia/Saigon, UTC+07:00) = 2027-03-28T01:13:20Z."
+        );
     }
 
     #[test]

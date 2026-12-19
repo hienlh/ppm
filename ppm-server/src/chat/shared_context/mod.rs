@@ -642,7 +642,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     let raw_sid_db = input.session_id.to_owned();
     let now_ms = jiff::Timestamp::now().as_millisecond();
 
-    let (mut manager_entry, mut org_entry, task_news, mut managers_entry, mut notebook_entry, zone) =
+    let (mut manager_entry, mut org_entry, task_news, mut managers_entry, mut notebook_entry, (zone, second_zone)) =
         api::db(server.clone(), move |db| {
             let manager_entry = if !slash {
                 if let Some((ref proj_key, ref proj_path, ref proj_name)) = manager_row {
@@ -758,8 +758,9 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                 None
             };
 
-            // The user's zone: the Assistant's `Now:` line and the notebook's dates and day ages are read in it.
-            let zone = if is_assistant && !slash { crate::assistant::card_notes::entry::assistant_zone(db) } else { None };
+            // The user's zone (the notebook's dates and day ages, the `Now:` line) and the second zone the line also shows.
+            let zones = if is_assistant && !slash { crate::assistant::card_notes::entry::assistant_zones(db) } else { (None, None) };
+            let zone = zones.0.clone();
 
             let notebook_entry = if is_assistant && !slash {
                 let notes = db
@@ -786,10 +787,10 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                 None
             };
 
-            Ok((manager_entry, org_entry, task_news, managers_entry, notebook_entry, zone))
+            Ok((manager_entry, org_entry, task_news, managers_entry, notebook_entry, zones))
         })
         .await
-        .unwrap_or((None, None, None, None, None, None));
+        .unwrap_or((None, None, None, None, None, (None, None)));
 
     if let Some(ref text) = manager_entry {
         if server.shared_context.unchanged(&key, Part::Manager, text) {
@@ -870,7 +871,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     // 7. The Assistant's clock, on every turn it takes (user turns and turns PPM starts), never snapshotted: a long
     // conversation otherwise repeats an old report ("the Mac is out of battery") as if it were current (ppm/404). Last in
     // the block, so the cached prefix before it does not change.
-    let now_entry = (is_assistant && !slash).then(|| crate::assistant::age_text::now_entry(now_ms, zone.as_deref()));
+    let now_entry = (is_assistant && !slash).then(|| crate::assistant::age_text::now_entry(now_ms, zone.as_deref(), second_zone.as_deref()));
 
     let (task_news_text, task_news_commit) = match task_news {
         Some((text, commit)) => (Some(text), Some(commit)),

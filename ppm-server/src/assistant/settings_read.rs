@@ -366,13 +366,13 @@ fn read_digest(raw: Option<&Value>, errors: &mut Vec<String>) -> Value {
     out
 }
 
-fn read_time_zone(raw: Option<&Value>, errors: &mut Vec<String>) -> Option<String> {
+fn read_time_zone(raw: Option<&Value>, name: &str, errors: &mut Vec<String>) -> Option<String> {
     match raw {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.is_empty() => None,
         Some(Value::String(s)) if len16(s) <= 64 && jiff::tz::TimeZone::get(s).is_ok() => Some(s.clone()),
         Some(_) => {
-            errors.push("timezone must be an IANA time zone name".into());
+            errors.push(format!("{name} must be an IANA time zone name"));
             None
         }
     }
@@ -601,7 +601,9 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     let ai_messaging_level = read_ai_messaging_level(raw.get(crate::ai_messages::guard::LEVEL_KEY), &mut errors);
     let ai_messaging_per_hour = read_ai_messaging_per_hour(raw.get(crate::ai_messages::guard::PER_HOUR_KEY), &mut errors);
 
-    let timezone = read_time_zone(raw.get("timezone"), &mut errors);
+    let timezone = read_time_zone(raw.get("timezone"), "timezone", &mut errors);
+    // A second clock the Assistant's `Now:` line also shows (ppm/404); unset for everyone who did not ask for one.
+    let timezone_secondary = read_time_zone(raw.get("timezone_secondary"), "timezone_secondary", &mut errors);
     let permission_mode = match raw.get("permission_mode") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s == "full" || s == "ask" => Some(s.clone()),
@@ -641,6 +643,9 @@ pub fn read(raw: &Value) -> (Value, Vec<String>) {
     }
     if let Some(z) = timezone {
         value["timezone"] = json!(z);
+    }
+    if let Some(z) = timezone_secondary {
+        value["timezone_secondary"] = json!(z);
     }
     if let Some(m) = permission_mode {
         value["permission_mode"] = json!(m);

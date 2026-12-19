@@ -10,9 +10,15 @@ use rusqlite::{Connection, OptionalExtension};
 
 /// The user's time zone from the Assistant's settings; `None` when it cannot be read.
 pub(crate) fn assistant_zone(db: &Connection) -> Option<String> {
-    let stored: Option<String> = db.query_row("SELECT value FROM settings WHERE key='assistant'", [], |r| r.get(0)).optional().ok()?;
-    let value: serde_json::Value = serde_json::from_str(&stored?).ok()?;
-    value["timezone"].as_str().filter(|t| !t.is_empty()).map(str::to_owned)
+    assistant_zones(db).0
+}
+
+/// The user's time zone and the optional second zone the `Now:` line shows beside it (`timezone_secondary`).
+pub(crate) fn assistant_zones(db: &Connection) -> (Option<String>, Option<String>) {
+    let stored: Option<String> = db.query_row("SELECT value FROM settings WHERE key='assistant'", [], |r| r.get(0)).optional().ok().flatten();
+    let Some(value) = stored.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return (None, None) };
+    let zone = |key: &str| value[key].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    (zone("timezone"), zone("timezone_secondary"))
 }
 
 /// Whether what this Assistant session answers can reach the phone: the turn came from Telegram (or PPM started it), or a

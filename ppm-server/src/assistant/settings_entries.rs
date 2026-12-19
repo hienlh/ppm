@@ -42,8 +42,8 @@ const NOTIFICATION_EVENT_LABELS: [(&str, &str); 11] = [
 /// Keys the Assistant's settings route keeps as stored when a body leaves them out, which `write_assistant` therefore
 /// leaves out when unchanged. The instructions, providers and MCP servers are kept too when left out (ppm/398), but
 /// `write_assistant` still sends them as stored.
-const KEPT_WHEN_UNNAMED: [&str; 23] = [
-    "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
+const KEPT_WHEN_UNNAMED: [&str; 24] = [
+    "digest", "quiet_hours", "timezone", "timezone_secondary", "manager_default_mode", "manager_template", "restart_news", "waiting_task_reminders", "persona", "auto_readonly_commands", "act_on_own",
     "permission_mode", "db_write_connections", "settings_tools", "main_session", "report_file_dirs", "rule_changes_need_approval", "card_button_ai",
     "report_expiry_days", "duplicate_card_guard", "duplicate_title_percent", "unattended_budget", "ai_messaging_level", "ai_messaging_per_hour",
 ];
@@ -356,6 +356,16 @@ fn assistant_rows() -> Vec<Entry> {
         assistant_row("quiet_hours.end", "Quiet hours end", direct, Spec::Time, |s| s["quiet_hours"]["end"].clone(), |s, v| s["quiet_hours"]["end"] = v.clone()),
         assistant_row("digest.enabled", "Morning digest", direct, BOOL(), |s| s["digest"]["enabled"].clone(), |s, v| s["digest"]["enabled"] = v.clone()),
         assistant_row("digest.time", "Morning digest time", direct, Spec::Time, |s| s["digest"]["time"].clone(), |s, v| s["digest"]["time"] = v.clone()),
+        // The clocks the Assistant reads on every turn (ppm/404): the user's zone, and an optional second one shown
+        // beside it. An IANA name ("Europe/London"); "" clears it. The settings route refuses an unknown name.
+        assistant_row(
+            "timezone", "Time zone (IANA name, e.g. Europe/London; empty = UTC)", direct, Spec::Text { max_length: 64, multiline: false },
+            |s| s.get("timezone").cloned().unwrap_or(Value::Null), |s, v| s["timezone"] = v.clone(),
+        ),
+        assistant_row(
+            "timezone_secondary", "Second time zone shown beside it (IANA name; empty = none)", direct, Spec::Text { max_length: 64, multiline: false },
+            |s| s.get("timezone_secondary").cloned().unwrap_or(Value::Null), |s, v| s["timezone_secondary"] = v.clone(),
+        ),
         assistant_row("restart_news", "Tell me what happened while PPM restarted", direct, BOOL(), |s| s["restart_news"].clone(), |s, v| s["restart_news"] = v.clone()),
         assistant_row(
             "waiting_task_reminders",

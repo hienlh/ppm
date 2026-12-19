@@ -124,6 +124,7 @@ pub(crate) fn save(db: &mut Connection, input: &Value) -> Result<(), Vec<String>
     let fields = next.as_object_mut().unwrap();
     fields.remove("main_session");
     fields.remove("timezone");
+    fields.remove("timezone_secondary");
     fields.remove("permission_mode");
     fields.remove("settings_tools");
     fields.insert("mcp_servers".into(), json!(servers));
@@ -135,7 +136,7 @@ pub(crate) fn save(db: &mut Connection, input: &Value) -> Result<(), Vec<String>
             fields.insert(key.into(), saved[key].clone());
         }
     }
-    for key in ["timezone", "permission_mode", "settings_tools"] {
+    for key in ["timezone", "timezone_secondary", "permission_mode", "settings_tools"] {
         let chosen = if sent(key) { value.get_mut(key).map(Value::take) } else { saved.get(key).cloned() };
         if let Some(v) = chosen.filter(|v| !v.is_null() && v.as_str() != Some("")) {
             next[key] = v;
@@ -245,6 +246,23 @@ mod tests {
         assert_eq!(now["digest"]["time"], "06:30", "a key the body does not name is kept");
     }
 
+    /// ppm/404: the second clock of the `Now:` line is unset unless chosen, kept when a save leaves it out, and cleared
+    /// with "".
+    #[test]
+    fn the_second_time_zone_is_kept_and_cleared_like_the_first() {
+        let mut db = scratch();
+        save(&mut db, &json!({"instructions":"x"})).unwrap();
+        assert!(current(&db).unwrap().get("timezone_secondary").is_none(), "unset by default");
+        save(&mut db, &json!({"timezone":"Europe/London","timezone_secondary":"Asia/Saigon"})).unwrap();
+        save(&mut db, &json!({"instructions":"y"})).unwrap();
+        let now = current(&db).unwrap();
+        assert_eq!((now["timezone"].as_str(), now["timezone_secondary"].as_str()), (Some("Europe/London"), Some("Asia/Saigon")));
+        save(&mut db, &json!({"timezone_secondary":""})).unwrap();
+        let now = current(&db).unwrap();
+        assert!(now.get("timezone_secondary").is_none());
+        assert_eq!(now["timezone"], "Europe/London");
+    }
+
     /// ppm/398: a save that names one field leaves the instructions, providers and MCP servers (with their secret
     /// values) as they were.
     #[test]
@@ -270,10 +288,11 @@ mod tests {
     fn invalid_bodies_are_listed_and_change_nothing() {
         let mut db = scratch();
         save(&mut db, &json!({"instructions":"keep"})).unwrap();
-        let errors = save(&mut db, &json!({"instructions":5,"permission_mode":"x","timezone":"Nowhere/Land","default_provider":"nope"})).unwrap_err();
+        let errors = save(&mut db, &json!({"instructions":5,"permission_mode":"x","timezone":"Nowhere/Land","timezone_secondary":"Also/Nowhere","default_provider":"nope"})).unwrap_err();
         assert_eq!(errors[0], "instructions must be text");
         assert!(errors.contains(&"permission_mode must be one of full, ask".to_owned()));
         assert!(errors.contains(&"timezone must be an IANA time zone name".to_owned()));
+        assert!(errors.contains(&"timezone_secondary must be an IANA time zone name".to_owned()));
         assert!(errors.contains(&"\"nope\" cannot run PPM Assistant sessions".to_owned()));
         assert_eq!(current(&db).unwrap()["instructions"], "keep");
     }
