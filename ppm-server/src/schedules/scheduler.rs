@@ -284,8 +284,15 @@ async fn start(s: &Server) -> Result<(), api::Failure> {
         if any_row(db, &format!("SELECT 1 FROM schedule_runs {orphaned}"))? {
             db.execute(&format!("UPDATE schedule_runs SET status='error', error='orphaned: server restart', ended_at=datetime('now') {orphaned}"), [])?;
         }
-        if any_row(db, "SELECT 1 FROM schedule_runs WHERE started_at < datetime('now','-30 days')")? {
-            db.execute("DELETE FROM schedule_runs WHERE started_at < datetime('now','-30 days')", [])?;
+        // Found by a read (no index starts with `started_at`, so this scans the table), then deleted by id a few
+        // hundred at a time: each DELETE holds the write lock only as long as its own short batch.
+        let old: Vec<i64> = db
+            .prepare("SELECT id FROM schedule_runs WHERE started_at < datetime('now','-30 days')")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for batch in old.chunks(500) {
+            let ids = batch.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            db.execute(&format!("DELETE FROM schedule_runs WHERE id IN ({ids})"), [])?;
         }
         for row in store::query(db, "SELECT * FROM schedules WHERE enabled=1 ORDER BY id", [])? {
             if row["kind"] == "session" {
