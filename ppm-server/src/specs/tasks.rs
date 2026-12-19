@@ -244,11 +244,14 @@ pub(super) fn start_in_project(
     };
     let state = state.clone();
     let view = handle.block_on(read::view(input))?;
-    // Written once the render is done: no write lock is held across it.
+    // The binding and the state file go together, in a transaction opened once the render is done: a state file that
+    // cannot be written leaves the chat's binding as it was.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if bind {
-        db.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=excluded.task_id",rusqlite::params![session,name,slug,id])?;
+        tx.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=excluded.task_id",rusqlite::params![session,name,slug,id])?;
     }
     persist(s, &path, slug, &state)?;
+    tx.commit()?;
     drop(state_lock);
     let _ = s
         .events

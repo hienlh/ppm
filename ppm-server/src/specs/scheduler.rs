@@ -259,7 +259,12 @@ impl Controller {
                 let slug = self.slug.clone();
                 let name = self.name.clone();
                 let task_id=id.clone();
-                let _=api::db(self.server.clone(),move|db|{db.execute("DELETE FROM spec_session_bindings WHERE session_id=? AND project=? AND slug=? AND task_id=?",rusqlite::params![session,name,slug,task_id])?;Ok(())}).await;
+                let _=api::db(self.server.clone(),move|db|{
+                    // In turn with a spec step that may be writing this binding (`lock_state`).
+                    let _state=super::lock_state();
+                    db.execute("DELETE FROM spec_session_bindings WHERE session_id=? AND project=? AND slug=? AND task_id=?",rusqlite::params![session,name,slug,task_id])?;
+                    Ok(())
+                }).await;
                 let _ = tasks::update(
                     self.server.clone(),
                     self.name.clone(),

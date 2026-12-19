@@ -350,7 +350,7 @@ pub(crate) fn create_in_project(
     fs::create_dir_all(&state_dir).map_err(internal)?;
     let state_lock = lock_state();
     let binding = if session.is_empty() {
-        None
+        false
     } else {
         let previous=db.query_row("SELECT slug FROM spec_session_bindings WHERE project=? AND session_id IN (?,(SELECT id FROM codex_sessions WHERE thread_id=?),(SELECT thread_id FROM codex_sessions WHERE id=?))",rusqlite::params![name,session,session,session],|r|r.get::<_,String>(0)).optional()?;
         if let Some(bound) =
@@ -361,7 +361,7 @@ pub(crate) fn create_in_project(
                 format!("This chat already drives the spec \"{bound}\""),
             ));
         }
-        Some(())
+        true
     };
     let (slug, dir) = reserve(&parent, &base)?;
     let mut reservation = Reservation {
@@ -412,7 +412,7 @@ pub(crate) fn create_in_project(
     serde_json::to_writer(&mut temp, &state).map_err(internal)?;
     temp.persist(state_dir.join(format!("{slug}.json")))
         .map_err(internal)?;
-    if binding.is_some() {
+    if binding {
         let result=db.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,NULL) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=NULL",rusqlite::params![session,name,slug]);
         if let Err(e) = result {
             fs::remove_file(state_dir.join(format!("{slug}.json"))).map_err(internal)?;
