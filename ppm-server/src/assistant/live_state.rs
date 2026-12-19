@@ -1,0 +1,619 @@
+//! The Assistant's live state (ppm/404 P2): what PPM reads about this machine and the machines the user watches, shown
+//! on every Assistant turn with the time it was read, and through the `machines_status` tool.
+//!
+//! Why: volatile state kept in the conversation goes out of date ("the Mac is out of battery" hours after it was back),
+//! so it is read, not remembered (Anthropic, "Components of agent memory", Nov 2026). And a number alone was misread:
+//! the Assistant quoted "10.8 GB free" and still said the machine was short of memory, so each number carries its
+//! reading, computed here from the memory guard's own floors ("the warn floor is 6 GB, so the machine is NOT short").
+//!
+//! A background task refreshes one snapshot every minute; a turn only reads it, so it never waits on a slow reader. A
+//! reader that failed is shown as "unknown", never as a guess, and a reading older than five minutes says so.
+use super::age_text::{age, user_zone};
+use crate::network::tailscale_peers::{self, Peer};
+use crate::Server;
+use jiff::{tz::TimeZone, Timestamp};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, RwLock};
+use std::time::Duration;
+
+pub(crate) const REFRESH_EVERY: Duration = Duration::from_secs(60);
+/// A reading older than this is marked as old in the block.
+const OLD_AFTER_MS: i64 = 5 * 60_000;
+/// A machine offline longer than this, then online again, is news (`machine_back_news.rs`).
+pub(crate) const BACK_AFTER_MS: i64 = 10 * 60_000;
+const LOW_DISK_GB: f64 = 5.0;
+const LOW_DISK_PERCENT: f64 = 5.0;
+const MAX_GATES_SHOWN: usize = 3;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Memory {
+    pub free_commit_mb: Option<f64>,
+    pub commit_limit_mb: Option<f64>,
+    pub available_mb: Option<f64>,
+    pub total_mb: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Disk {
+    pub name: String,
+    /// `None` when the drive could not be read in time.
+    pub free_mb: Option<f64>,
+    pub total_mb: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Machine {
+    /// As the user listed it.
+    pub name: String,
+    /// Tailscale's host name for it, when found.
+    pub host: Option<String>,
+    /// `None`: not found among the Tailscale peers.
+    pub online: Option<bool>,
+    /// Since when it is in that state, when known.
+    pub since: Option<i64>,
+    /// When it came back online after being offline: how long it had been offline.
+    pub back_after_ms: Option<i64>,
+}
+
+/// One reading and when it was taken; `Err` says why it could not be read.
+#[derive(Clone, Debug)]
+pub(crate) struct Reading<T> {
+    pub at: i64,
+    pub value: Result<T, String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Snapshot {
+    /// This machine's name ("HIEN-PC").
+    pub host: String,
+    pub memory: Option<Reading<Memory>>,
+    pub disks: Option<Reading<Vec<Disk>>>,
+    /// `None`: no machine is watched.
+    pub machines: Option<Reading<Vec<Machine>>>,
+    /// The memory guard's floors in GB (the user's own when set).
+    pub warn_gb: f64,
+    pub block_gb: f64,
+}
+
+/// A chat waiting on its own memory gate (`memory_wait`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Gate {
+    pub chat: String,
+    pub needs_gb: f64,
+    pub since: i64,
+}
+
+fn gb(mb: f64) -> String {
+    format!("{:.1}", mb / 1024.0)
+}
+
+fn floor_text(g: f64) -> String {
+    if g.fract() == 0.0 { format!("{g:.0}") } else { format!("{g}") }
+}
+
+/// The reading of a memory figure against the memory guard's floors: the one sentence the Assistant must not get wrong.
+pub(crate) fn memory_hint(free_gb: f64, warn_gb: f64, block_gb: f64) -> String {
+    if warn_gb <= 0.0 && block_gb <= 0.0 {
+        "no memory floor is set, so PPM does not judge it".to_owned()
+    } else if free_gb >= warn_gb {
+        format!("the warn floor is {} GB, so the machine is NOT short of memory", floor_text(warn_gb))
+    } else if free_gb >= block_gb {
+        format!("under the warn floor of {} GB: memory is low", floor_text(warn_gb))
+    } else {
+        format!("under the block floor of {} GB: memory is very low, and heavy jobs are held", floor_text(block_gb))
+    }
+}
+
+/// "LOW" when a drive has under 5 GB or under 5% free.
+pub(crate) fn disk_low(free_mb: f64, total_mb: Option<f64>) -> bool {
+    free_mb / 1024.0 < LOW_DISK_GB || total_mb.is_some_and(|t| t > 0.0 && free_mb * 100.0 / t < LOW_DISK_PERCENT)
+}
+
+/// The free figure the hint judges: free commit, which is what the memory guard and the chats' gates measure; free RAM
+/// where the platform has no commit figure.
+fn judged_free_mb(m: &Memory) -> Option<(f64, &'static str)> {
+    m.free_commit_mb.map(|f| (f, "free commit")).or(m.available_mb.map(|f| (f, "free RAM")))
+}
+
+pub(crate) fn memory_from_json(v: &Value) -> Memory {
+    let n = |k: &str| v.get(k).and_then(Value::as_f64);
+    Memory {
+        free_commit_mb: n("commitLimitMB").zip(n("commitUsedMB")).map(|(l, u)| (l - u).max(0.0)),
+        commit_limit_mb: n("commitLimitMB"),
+        available_mb: n("availableMB"),
+        total_mb: n("totalMB"),
+    }
+}
+
+pub(crate) fn disks_from_json(list: &[Value]) -> Vec<Disk> {
+    list.iter()
+        .filter(|d| d["kind"].as_str().unwrap_or("local") == "local")
+        .map(|d| Disk {
+            name: d["name"].as_str().filter(|s| !s.is_empty()).or(d["mount"].as_str()).unwrap_or("?").to_owned(),
+            free_mb: d["freeMB"].as_f64(),
+            total_mb: d["totalMB"].as_f64(),
+        })
+        .collect()
+}
+
+fn clock(ms: i64, tz: &TimeZone) -> String {
+    Timestamp::from_millisecond(ms).unwrap_or(Timestamp::UNIX_EPOCH).to_zoned(tz.clone()).strftime("%H:%M").to_string()
+}
+
+fn duration_text(ms: i64) -> String {
+    let m = ms.max(0) / 60_000;
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) if h < 48 => format!("{h} h"),
+        (h, m) if h < 10 => format!("{h} h {m} min"),
+        (h, _) if h < 48 => format!("{h} h"),
+        (h, _) => format!("{} days", h / 24),
+    }
+}
+
+/// " at 20:40", plus how old the reading is when it is older than five minutes.
+fn measured(at: i64, now: i64, tz: &TimeZone) -> String {
+    let old = if now - at > OLD_AFTER_MS { format!(" (old reading, {})", age(now, at)) } else { String::new() };
+    format!(" at {}{old}", clock(at, tz))
+}
+
+fn memory_line(s: &Snapshot, r: &Reading<Memory>, gates: &[Gate], now: i64, tz: &TimeZone) -> String {
+    let m = match &r.value {
+        Err(e) => return format!("- {} memory: unknown (could not read: {e}).", s.host),
+        Ok(m) => m,
+    };
+    let mut parts = Vec::new();
+    if let (Some(f), Some(l)) = (m.free_commit_mb, m.commit_limit_mb) {
+        parts.push(format!("{} GB free commit of {} GB", gb(f), gb(l)));
+    }
+    if let (Some(a), Some(t)) = (m.available_mb, m.total_mb) {
+        parts.push(format!("{} GB free RAM of {} GB", gb(a), gb(t)));
+    }
+    let mut line = format!("- {} memory{}: {}", s.host, measured(r.at, now, tz), if parts.is_empty() { "no figures".to_owned() } else { parts.join(", ") });
+    if let Some((free, _)) = judged_free_mb(m) {
+        line.push_str(&format!("; {}.", memory_hint(free / 1024.0, s.warn_gb, s.block_gb)));
+    } else {
+        line.push('.');
+    }
+    if !gates.is_empty() {
+        let shown: Vec<String> = gates
+            .iter()
+            .take(MAX_GATES_SHOWN)
+            .map(|g| format!("{} needs {} GB (waiting {})", g.chat, floor_text(g.needs_gb), duration_text(now - g.since)))
+            .collect();
+        let more = gates.len().saturating_sub(MAX_GATES_SHOWN);
+        line.push_str(&format!(
+            " Chats waiting on their own memory gate (their own threshold, not a machine shortage): {}{}.",
+            shown.join("; "),
+            if more > 0 { format!("; and {more} more") } else { String::new() }
+        ));
+    }
+    line
+}
+
+fn disks_line(s: &Snapshot, r: &Reading<Vec<Disk>>, now: i64, tz: &TimeZone) -> Option<String> {
+    let disks = match &r.value {
+        Err(e) => return Some(format!("- {} disks: unknown (could not read: {e}).", s.host)),
+        Ok(d) if d.is_empty() => return None,
+        Ok(d) => d,
+    };
+    let each: Vec<String> = disks
+        .iter()
+        .map(|d| match d.free_mb {
+            None => format!("{} unreadable", d.name),
+            Some(f) => {
+                let pct = d.total_mb.filter(|t| *t > 0.0).map(|t| format!(" ({:.0}%)", f * 100.0 / t)).unwrap_or_default();
+                let of = d.total_mb.map(|t| format!(" of {} GB", gb(t))).unwrap_or_default();
+                format!("{} {} GB free{of}{pct}{}", d.name, gb(f), if disk_low(f, d.total_mb) { ", LOW" } else { "" })
+            }
+        })
+        .collect();
+    Some(format!("- {} disks{}: {}.", s.host, measured(r.at, now, tz), each.join("; ")))
+}
+
+fn machine_lines(r: &Reading<Vec<Machine>>, now: i64, tz: &TimeZone) -> Vec<String> {
+    let machines = match &r.value {
+        Err(e) => return vec![format!("- Watched machines: unknown (could not read Tailscale: {e}).")],
+        Ok(m) => m,
+    };
+    machines
+        .iter()
+        .map(|m| {
+            let name = match &m.host {
+                Some(h) if !h.eq_ignore_ascii_case(&m.name) => format!("{} ({})", h, m.name),
+                _ => m.name.clone(),
+            };
+            let at = measured(r.at, now, tz);
+            match m.online {
+                None => format!("- {name}: not found among the Tailscale machines (check the watched machines setting)."),
+                Some(true) => match (m.since, m.back_after_ms) {
+                    (Some(since), Some(off)) => format!("- {name}{at}: online, back since {} after {} offline.", clock(since, tz), duration_text(off)),
+                    _ => format!("- {name}{at}: online."),
+                },
+                Some(false) => match m.since {
+                    Some(since) => format!("- {name}{at}: OFFLINE since {} ({}).", clock(since, tz), age(now, since)),
+                    None => format!("- {name}{at}: OFFLINE."),
+                },
+            }
+        })
+        .collect()
+}
+
+/// The live-state entry of an Assistant turn, or `None` before the first reading.
+pub(crate) fn render(s: &Snapshot, gates: &[Gate], now: i64, zone: Option<&str>) -> Option<String> {
+    if s.memory.is_none() && s.disks.is_none() && s.machines.is_none() {
+        return None;
+    }
+    let (tz, _) = user_zone(zone);
+    let mut lines = vec!["Live state (read by PPM just now, not remembered: trust it over anything older in this conversation):".to_owned()];
+    if let Some(r) = &s.memory {
+        lines.push(memory_line(s, r, gates, now, &tz));
+    }
+    if let Some(line) = s.disks.as_ref().and_then(|r| disks_line(s, r, now, &tz)) {
+        lines.push(line);
+    }
+    if let Some(r) = &s.machines {
+        lines.extend(machine_lines(r, now, &tz));
+    }
+    Some(lines.join("\n"))
+}
+
+fn iso(ms: i64) -> String {
+    Timestamp::from_millisecond(ms).map(|t| t.to_string()).unwrap_or_default()
+}
+
+/// What `machines_status` answers: the same readings in full, with the same hints.
+pub(crate) fn status_json(s: &Snapshot, gates: &[Gate], now: i64) -> Value {
+    let err_or = |at: i64, e: &str| json!({ "measuredAt": iso(at), "error": e });
+    let memory = s.memory.as_ref().map(|r| match &r.value {
+        Err(e) => err_or(r.at, e),
+        Ok(m) => {
+            let judged = judged_free_mb(m);
+            json!({
+                "measuredAt": iso(r.at),
+                "freeCommitMB": m.free_commit_mb, "commitLimitMB": m.commit_limit_mb,
+                "freeRamMB": m.available_mb, "totalRamMB": m.total_mb,
+                "warnFloorGB": s.warn_gb, "blockFloorGB": s.block_gb,
+                "judged": judged.map(|(_, what)| what),
+                "hint": judged.map(|(f, _)| memory_hint(f / 1024.0, s.warn_gb, s.block_gb)),
+            })
+        }
+    });
+    let disks = s.disks.as_ref().map(|r| match &r.value {
+        Err(e) => err_or(r.at, e),
+        Ok(list) => json!({
+            "measuredAt": iso(r.at),
+            "drives": list.iter().map(|d| json!({
+                "name": d.name, "freeMB": d.free_mb, "totalMB": d.total_mb,
+                "low": d.free_mb.is_some_and(|f| disk_low(f, d.total_mb)),
+            })).collect::<Vec<_>>(),
+        }),
+    });
+    let machines = s.machines.as_ref().map(|r| match &r.value {
+        Err(e) => err_or(r.at, e),
+        Ok(list) => json!({
+            "measuredAt": iso(r.at),
+            "machines": list.iter().map(|m| json!({
+                "name": m.name, "tailscaleHost": m.host,
+                "state": match m.online { Some(true) => "online", Some(false) => "offline", None => "not found" },
+                "since": m.since.map(iso),
+                "backAfterMinutes": m.back_after_ms.map(|ms| ms / 60_000),
+            })).collect::<Vec<_>>(),
+        }),
+    });
+    json!({
+        "host": s.host,
+        "memory": memory.unwrap_or_else(|| json!({ "error": "not read yet" })),
+        "disks": disks.unwrap_or_else(|| json!({ "error": "not read yet" })),
+        "watchedMachines": machines.unwrap_or_else(|| json!({ "note": "No machine is watched: Settings → PPM Assistant, watched_machines." })),
+        "memoryWaits": gates.iter().map(|g| json!({
+            "chat": g.chat, "needsGB": g.needs_gb, "since": iso(g.since), "waitingMinutes": (now - g.since).max(0) / 60_000,
+            "note": "the chat's own threshold, not a machine shortage",
+        })).collect::<Vec<_>>(),
+        "note": "Read by PPM; each part has its own measuredAt. Never repeat an older figure from the conversation as current.",
+    })
+}
+
+// ---- machine state over time (for "since" and the "machine is back" notice) ----
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Track {
+    pub online: Option<bool>,
+    pub since: Option<i64>,
+    pub back_after_ms: Option<i64>,
+}
+
+/// The next state of a watched machine from a new peer reading. Returns it and, when the machine came back online after
+/// being offline for more than [`BACK_AFTER_MS`], how long it was offline.
+pub(crate) fn track(prev: Option<&Track>, peer: Option<&Peer>, now: i64) -> (Track, Option<i64>) {
+    let Some(peer) = peer else {
+        return (Track::default(), None);
+    };
+    match prev.and_then(|p| p.online.map(|o| (o, p))) {
+        // First reading: an offline machine has been offline since Tailscale last saw it; an online one since unknown.
+        None => (
+            Track { online: Some(peer.online), since: (!peer.online).then(|| peer.last_seen_ms.unwrap_or(now).min(now)), back_after_ms: None },
+            None,
+        ),
+        Some((was, p)) if was == peer.online => (p.clone(), None),
+        Some((false, p)) => {
+            let off = p.since.map(|s| now - s);
+            (Track { online: Some(true), since: Some(now), back_after_ms: off }, off.filter(|ms| *ms > BACK_AFTER_MS))
+        }
+        Some((true, _)) => (Track { online: Some(false), since: Some(peer.last_seen_ms.unwrap_or(now).min(now)), back_after_ms: None }, None),
+    }
+}
+
+// ---- the process-wide snapshot and its refresher ----
+
+static SNAPSHOT: LazyLock<RwLock<Snapshot>> = LazyLock::new(Default::default);
+static TRACKS: LazyLock<Mutex<HashMap<String, Track>>> = LazyLock::new(Default::default);
+
+pub(crate) fn snapshot() -> Snapshot {
+    // Tests read their own snapshot, so a test that starts the Assistant services (and so the refresher) cannot put
+    // readings into another test's context.
+    #[cfg(test)]
+    {
+        TEST_SNAPSHOT.with(|s| s.borrow().clone().unwrap_or_default())
+    }
+    #[cfg(not(test))]
+    {
+        SNAPSHOT.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SNAPSHOT: std::cell::RefCell<Option<Snapshot>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What this test thread's turns read as the live state.
+#[cfg(test)]
+pub(crate) fn set_test_snapshot(s: Option<Snapshot>) {
+    TEST_SNAPSHOT.with(|cell| *cell.borrow_mut() = s);
+}
+
+fn host_name() -> String {
+    ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "This machine".to_owned())
+}
+
+/// The chats waiting on their own memory gate now.
+pub(crate) fn gates(server: &Server) -> Vec<Gate> {
+    server
+        .memory_waits
+        .list()
+        .into_iter()
+        .map(|w| Gate {
+            chat: format!("a {} chat ({})", if w.project_name.is_empty() { "PPM" } else { &w.project_name }, w.session_id.chars().take(8).collect::<String>()),
+            needs_gb: w.free_gb,
+            since: w.since,
+        })
+        .collect()
+}
+
+/// The entry for an Assistant turn: the current snapshot plus the live memory waits.
+pub(crate) fn entry(server: &Server, now: i64, zone: Option<&str>) -> Option<String> {
+    render(&snapshot(), &gates(server), now, zone)
+}
+
+fn watched_and_ai(db: &rusqlite::Connection) -> (Vec<String>, Value) {
+    use rusqlite::OptionalExtension;
+    let read = |key: &str| -> Value {
+        db.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| json!({}))
+    };
+    let assistant = read("assistant");
+    let watched = assistant["watched_machines"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+    (watched, read("ai"))
+}
+
+/// Takes one reading of everything and stores it. Machines that came back are handed to `on_back(name, host, offline_ms)`.
+pub(crate) async fn refresh(server: &Server, on_back: &(dyn Fn(&str, Option<&str>, i64) + Send + Sync)) {
+    let platform = super::system_tools::platform_os();
+    let (mem, disks) = tokio::join!(super::system_tools::host_memory_and_uptime(platform), super::system_tools::host_disks());
+    let read_at = super::startup::now_ms();
+    let (watched, ai) = crate::api::db(server.clone(), |db| Ok(watched_and_ai(db))).await.unwrap_or_else(|_| (Vec::new(), json!({})));
+    let floors = crate::memory_guard::config::memory_guard_settings(&ai);
+    let memory = Reading {
+        at: read_at,
+        value: match mem {
+            Ok((Some(v), _)) => Ok(memory_from_json(&v)),
+            Ok((None, _)) => Err("this platform gives no memory figures".to_owned()),
+            Err(e) => Err(e),
+        },
+    };
+    let disks = Reading { at: read_at, value: Ok(disks_from_json(&disks)) };
+    let machines = if watched.is_empty() {
+        None
+    } else {
+        let peers = tailscale_peers::peers().await;
+        let at = super::startup::now_ms();
+        Some(Reading {
+            at,
+            value: peers.map(|peers| {
+                let mut tracks = TRACKS.lock().unwrap_or_else(|e| e.into_inner());
+                watched
+                    .iter()
+                    .map(|name| {
+                        let peer = tailscale_peers::find(&peers, name);
+                        let key = name.to_ascii_lowercase();
+                        let (next, back) = track(tracks.get(&key), peer, at);
+                        if let Some(off) = back {
+                            on_back(name, peer.map(|p| p.host.as_str()), off);
+                        }
+                        let m = Machine { name: name.clone(), host: peer.map(|p| p.host.clone()), online: next.online, since: next.since, back_after_ms: next.back_after_ms };
+                        tracks.insert(key, next);
+                        m
+                    })
+                    .collect()
+            }),
+        })
+    };
+    *SNAPSHOT.write().unwrap_or_else(|e| e.into_inner()) =
+        Snapshot { host: host_name(), memory: Some(memory), disks: Some(disks), machines, warn_gb: floors.warn_free_gb, block_gb: floors.block_free_gb };
+}
+
+/// Refreshes the snapshot now and then every minute, until the returned task is aborted.
+pub(crate) fn start(server: Server, on_back: std::sync::Arc<dyn Fn(&str, Option<&str>, i64) + Send + Sync>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            refresh(&server, on_back.as_ref()).await;
+            tokio::time::sleep(REFRESH_EVERY).await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_712_800_000; // 2026-12-19T20:40:00Z
+
+    fn snap() -> Snapshot {
+        Snapshot {
+            host: "HIEN-PC".into(),
+            memory: Some(Reading {
+                at: NOW - 30_000,
+                value: Ok(Memory { free_commit_mb: Some(11_059.0), commit_limit_mb: Some(65_536.0), available_mb: Some(9_728.0), total_mb: Some(32_686.0) }),
+            }),
+            disks: Some(Reading {
+                at: NOW - 30_000,
+                value: Ok(vec![
+                    Disk { name: "C:".into(), free_mb: Some(17_203.0), total_mb: Some(243_000.0) },
+                    Disk { name: "D:".into(), free_mb: Some(3_072.0), total_mb: Some(953_000.0) },
+                ]),
+            }),
+            machines: None,
+            warn_gb: 6.0,
+            block_gb: 3.0,
+        }
+    }
+
+    #[test]
+    fn the_memory_number_carries_its_reading_against_the_guard_floors() {
+        assert_eq!(memory_hint(10.8, 6.0, 3.0), "the warn floor is 6 GB, so the machine is NOT short of memory");
+        assert_eq!(memory_hint(4.5, 6.0, 3.0), "under the warn floor of 6 GB: memory is low");
+        assert_eq!(memory_hint(2.0, 6.0, 3.0), "under the block floor of 3 GB: memory is very low, and heavy jobs are held");
+        assert_eq!(memory_hint(6.0, 6.0, 3.0), "the warn floor is 6 GB, so the machine is NOT short of memory", "at the floor is not under it");
+        assert_eq!(memory_hint(1.0, 0.0, 0.0), "no memory floor is set, so PPM does not judge it");
+        assert_eq!(memory_hint(5.0, 5.5, 0.0), "under the warn floor of 5.5 GB: memory is low");
+    }
+
+    #[test]
+    fn the_block_shows_memory_disks_and_gates_with_their_time_in_the_users_zone() {
+        let gates = vec![Gate { chat: "a ppm chat (c1d2e3f4)".into(), needs_gb: 16.0, since: NOW - 31 * 60_000 }];
+        let text = render(&snap(), &gates, NOW, Some("Asia/Saigon")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Live state (read by PPM just now, not remembered: trust it over anything older in this conversation):");
+        assert_eq!(
+            lines[1],
+            "- HIEN-PC memory at 03:39: 10.8 GB free commit of 64.0 GB, 9.5 GB free RAM of 31.9 GB; the warn floor is 6 GB, so the machine is NOT short of memory. Chats waiting on their own memory gate (their own threshold, not a machine shortage): a ppm chat (c1d2e3f4) needs 16 GB (waiting 31 min)."
+        );
+        assert_eq!(lines[2], "- HIEN-PC disks at 03:39: C: 16.8 GB free of 237.3 GB (7%); D: 3.0 GB free of 930.7 GB (0%), LOW.");
+        assert_eq!(lines.len(), 3, "no watched machine, no machine line");
+    }
+
+    #[test]
+    fn a_failed_reader_says_unknown_and_an_old_reading_says_how_old() {
+        let mut s = snap();
+        s.memory = Some(Reading { at: NOW - 30_000, value: Err("the commit counter could not be read".into()) });
+        s.disks = Some(Reading { at: NOW - 12 * 60_000, value: Ok(vec![Disk { name: "C:".into(), free_mb: None, total_mb: None }]) });
+        s.machines = Some(Reading { at: NOW, value: Err("tailscale is not installed".into()) });
+        let text = render(&s, &[], NOW, Some("UTC")).unwrap();
+        assert!(text.contains("- HIEN-PC memory: unknown (could not read: the commit counter could not be read)."), "{text}");
+        assert!(text.contains("- HIEN-PC disks at 20:28 (old reading, 12 min ago): C: unreadable."), "{text}");
+        assert!(text.contains("- Watched machines: unknown (could not read Tailscale: tailscale is not installed)."), "{text}");
+        assert!(!text.contains("NOT short"), "no reading, no verdict");
+    }
+
+    #[test]
+    fn nothing_is_shown_before_the_first_reading() {
+        assert_eq!(render(&Snapshot::default(), &[], NOW, None), None);
+    }
+
+    #[test]
+    fn watched_machines_show_online_offline_back_and_not_found() {
+        let mut s = snap();
+        s.machines = Some(Reading {
+            at: NOW,
+            value: Ok(vec![
+                Machine { name: "hienlh-mbp".into(), host: Some("Hieren's MacBook Pro".into()), online: Some(true), since: Some(NOW - 8 * 3_600_000), back_after_ms: Some(30_300_000) },
+                Machine { name: "contabo".into(), host: Some("contabo".into()), online: Some(false), since: Some(NOW - 3 * 3_600_000), back_after_ms: None },
+                Machine { name: "nas".into(), host: None, online: None, since: None, back_after_ms: None },
+            ]),
+        });
+        let text = render(&s, &[], NOW, Some("UTC")).unwrap();
+        assert!(text.contains("- Hieren's MacBook Pro (hienlh-mbp) at 20:40: online, back since 12:40 after 8 h 25 min offline."), "{text}");
+        assert!(text.contains("- contabo at 20:40: OFFLINE since 17:40 (3 h ago)."), "{text}");
+        assert!(text.contains("- nas: not found among the Tailscale machines (check the watched machines setting)."), "{text}");
+    }
+
+    #[test]
+    fn low_disk_is_under_5_gb_or_under_5_percent() {
+        assert!(disk_low(4_000.0, Some(1_000_000.0)));
+        assert!(disk_low(40_000.0, Some(1_000_000.0)), "4% of a large drive");
+        assert!(!disk_low(60_000.0, Some(1_000_000.0)));
+        assert!(!disk_low(6_000.0, None));
+    }
+
+    #[test]
+    fn memory_and_disks_come_from_the_system_resources_json() {
+        let m = memory_from_json(&json!({"totalMB": 32686.0, "availableMB": 9728.0, "commitUsedMB": 54477, "commitLimitMB": 65536}));
+        assert_eq!(m.free_commit_mb, Some(11_059.0));
+        assert_eq!(memory_from_json(&json!({"totalMB": 8.0, "availableMB": 2.0})).free_commit_mb, None, "no commit figure on this platform");
+        let d = disks_from_json(&[
+            json!({"name": "C:", "mount": "C:\\", "kind": "local", "totalMB": 100, "freeMB": 10}),
+            json!({"name": "Z:", "mount": "Z:\\", "kind": "network", "totalMB": 100, "freeMB": 1}),
+            json!({"name": "", "mount": "/", "kind": "local", "unreadable": true}),
+        ]);
+        assert_eq!(d, vec![Disk { name: "C:".into(), free_mb: Some(10.0), total_mb: Some(100.0) }, Disk { name: "/".into(), free_mb: None, total_mb: None }]);
+    }
+
+    fn peer(online: bool, last_seen: Option<i64>) -> Peer {
+        Peer { host: "Mac".into(), dns: "mac".into(), online, last_seen_ms: last_seen }
+    }
+
+    #[test]
+    fn a_machine_back_after_more_than_10_minutes_offline_is_news_once() {
+        let (t0, n0) = track(None, Some(&peer(false, Some(NOW - 3_600_000))), NOW);
+        assert_eq!((t0.online, t0.since, n0), (Some(false), Some(NOW - 3_600_000), None), "offline since Tailscale last saw it");
+        let (t1, n1) = track(Some(&t0), Some(&peer(false, Some(NOW - 3_600_000))), NOW + 60_000);
+        assert_eq!((t1.clone(), n1), (t0.clone(), None));
+        let (t2, n2) = track(Some(&t1), Some(&peer(true, None)), NOW + 120_000);
+        assert_eq!(n2, Some(3_720_000), "back after 62 min");
+        assert_eq!((t2.online, t2.since, t2.back_after_ms), (Some(true), Some(NOW + 120_000), Some(3_720_000)));
+        let (_, n3) = track(Some(&t2), Some(&peer(true, None)), NOW + 180_000);
+        assert_eq!(n3, None, "told once");
+    }
+
+    #[test]
+    fn a_short_drop_or_a_first_online_reading_is_not_news() {
+        let (t0, n0) = track(None, Some(&peer(true, None)), NOW);
+        assert_eq!((t0.online, t0.since, n0), (Some(true), None, None));
+        let (t1, _) = track(Some(&t0), Some(&peer(false, Some(NOW + 60_000))), NOW + 60_000);
+        assert_eq!(t1.since, Some(NOW + 60_000));
+        let (_, n2) = track(Some(&t1), Some(&peer(true, None)), NOW + 5 * 60_000);
+        assert_eq!(n2, None, "4 min offline is under the 10 min threshold");
+        assert_eq!(track(Some(&t1), None, NOW).0, Track::default(), "a machine Tailscale no longer lists has no state");
+    }
+
+    #[test]
+    fn the_tool_answers_the_same_readings_with_the_same_hint() {
+        let gates = vec![Gate { chat: "a ppm chat (c1d2e3f4)".into(), needs_gb: 16.0, since: NOW - 31 * 60_000 }];
+        let v = status_json(&snap(), &gates, NOW);
+        assert_eq!(v["memory"]["hint"], "the warn floor is 6 GB, so the machine is NOT short of memory");
+        assert_eq!(v["memory"]["judged"], "free commit");
+        assert_eq!(v["disks"]["drives"][1]["low"], true);
+        assert_eq!(v["memoryWaits"][0]["waitingMinutes"], 31);
+        assert!(v["watchedMachines"]["note"].as_str().unwrap().contains("No machine is watched"));
+        assert_eq!(status_json(&Snapshot::default(), &[], NOW)["memory"]["error"], "not read yet");
+    }
+}

@@ -11,6 +11,7 @@ pub mod supervisor_state;
 pub mod tailscale;
 pub mod tailscale_cli;
 pub mod tailscale_forward;
+pub(crate) mod tailscale_peers;
 pub mod tunnel;
 pub mod tunnel_registry;
 pub mod tunnel_service;

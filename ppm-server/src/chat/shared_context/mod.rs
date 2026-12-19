@@ -879,6 +879,9 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
     // conversation otherwise repeats an old report ("the Mac is out of battery") as if it were current (ppm/404). Last in
     // the block, so the cached prefix before it does not change.
     let now_entry = (is_assistant && !slash).then(|| crate::assistant::age_text::now_entry(now_ms, zone.as_deref(), second_zone.as_deref()));
+    // 8. What PPM reads about this machine and the watched machines (ppm/404 P2), just before the clock, never snapshotted:
+    // volatile state is read, not remembered, and each number carries its reading ("NOT short of memory").
+    let live_entry = if is_assistant && !slash { crate::assistant::live_state::entry(server, now_ms, zone.as_deref()) } else { None };
 
     let (task_news_text, task_news_commit) = match task_news {
         Some((text, commit)) => (Some(text), Some(commit)),
@@ -904,6 +907,7 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
         card_notes,
         spec_block,
         language_reminder,
+        live_entry,
         now_entry,
     ]);
 
@@ -1000,6 +1004,38 @@ mod tests {
             assert!(!ctx[now + 2..].contains("\n\n"), "the Now line comes last: {ctx}");
         }
         assert!(!slash.contains("Now: "), "{slash}");
+    }
+
+    /// ppm/404 P2: an Assistant turn carries the live state just before the clock, read anew each turn (never
+    /// snapshotted); a slash command does not, and before the first reading there is no entry at all.
+    #[tokio::test]
+    async fn an_assistant_turn_carries_the_live_state_just_before_the_clock() {
+        use crate::assistant::live_state::{set_test_snapshot, Disk, Memory, Reading, Snapshot};
+        let r = crate::tasks::child_alerts::target_tests::rig();
+        let path = Path::new(&r.path);
+        set_test_snapshot(None);
+        let before = prepare_for_turn(&r.server, assistant_turn(path, "hi", false, "")).await.shared_context.unwrap_or_default();
+        assert!(!before.contains("Live state"), "nothing read yet: {before}");
+        let at = crate::assistant::startup::now_ms();
+        set_test_snapshot(Some(Snapshot {
+            host: "HIEN-PC".into(),
+            memory: Some(Reading { at, value: Ok(Memory { free_commit_mb: Some(11_059.0), commit_limit_mb: Some(65_536.0), available_mb: None, total_mb: None }) }),
+            disks: Some(Reading { at, value: Ok(vec![Disk { name: "D:".into(), free_mb: Some(3_072.0), total_mb: Some(953_000.0) }]) }),
+            machines: None,
+            warn_gb: 6.0,
+            block_gb: 3.0,
+        }));
+        for (msg, telegram) in [("máy còn ram ko e", false), ("and on Telegram?", true)] {
+            let ctx = prepare_for_turn(&r.server, assistant_turn(path, msg, telegram, "")).await.shared_context.unwrap_or_default();
+            let live = ctx.find("Live state (read by PPM").unwrap_or_else(|| panic!("the live state: {ctx}"));
+            let now = ctx.rfind("\n\nNow: ").unwrap_or_else(|| panic!("the Now line: {ctx}"));
+            assert!(live < now && !ctx[live..now].contains("\n\n"), "just before the clock: {ctx}");
+            assert!(ctx.contains("10.8 GB free commit of 64.0 GB; the warn floor is 6 GB, so the machine is NOT short of memory."), "{ctx}");
+            assert!(ctx.contains("D: 3.0 GB free of 930.7 GB (0%), LOW."), "{ctx}");
+        }
+        let slash = prepare_for_turn(&r.server, assistant_turn(path, "/compact", false, "")).await.shared_context.unwrap_or_default();
+        assert!(!slash.contains("Live state"), "{slash}");
+        set_test_snapshot(None);
     }
 
     /// Every turn PPM opens on its own — a wake turn (restart news, a watch report, manager news, a memory wait, the

@@ -27,6 +27,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "ppm_logs_search",
     "ppm_memory_report",
     "system_resources",
+    "machines_status",
     "jira_config_get",
     "codex_quota_status",
     "codex_usage_curve",
@@ -222,6 +223,10 @@ pub(crate) async fn call(s: &Server, session: &str, name: &str, args: &Value) ->
         "ppm_logs_search" => ppm_logs_search(s, &args).await,
         "ppm_memory_report" => ppm_memory_report(s, &args).await,
         "system_resources" => system_resources(&args).await,
+        "machines_status" => Ok(bounded_json_32k(
+            super::live_state::status_json(&super::live_state::snapshot(), &super::live_state::gates(s), now_ms()),
+            None,
+        )),
         "jira_config_get" => jira_config_get(s, session, &args).await,
         "codex_quota_status" => super::codex_quota_tools::status(s).await,
         "codex_usage_curve" => super::codex_quota_tools::curve(s, &args).await,
@@ -235,7 +240,7 @@ pub(crate) async fn call(s: &Server, session: &str, name: &str, args: &Value) ->
 // 1. ppm_status
 // ============================================================================
 
-fn platform_os() -> &'static str {
+pub(crate) fn platform_os() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -1964,6 +1969,47 @@ pub(crate) fn format_system_resources(args: &Value, snap: ResourcesSnapshot) -> 
     Ok(bounded_json_32k(Value::Object(payload), None))
 }
 
+/// This host's memory (`system_resources.memory`: totalMB, availableMB, and commitUsedMB / commitLimitMB where the
+/// platform has them) and uptime. Shared with the Assistant's live state (`assistant/live_state.rs`).
+pub(crate) async fn host_memory_and_uptime(platform: &str) -> Result<(Option<Value>, Option<i64>), String> {
+    match platform {
+        "linux" => tokio::task::spawn_blocking(|| {
+            let mem = std::fs::read_to_string("/proc/meminfo").ok().and_then(|raw| memory_json_from_meminfo(&raw));
+            (mem, read_linux_uptime_sec())
+        })
+        .await
+        .map_err(|e| format!("The tool failed: {e}.")),
+        "darwin" => Ok(read_darwin_memory_and_uptime().await),
+        "win32" => tokio::task::spawn_blocking(read_windows_memory_and_uptime).await.map_err(|e| format!("The tool failed: {e}.")),
+        _ => Ok((None, None)),
+    }
+}
+
+async fn host_processes(platform: &str) -> Option<Vec<ProcessRow>> {
+    match platform {
+        "linux" => tokio::task::spawn_blocking(read_linux_processes).await.ok().flatten(),
+        "darwin" => read_darwin_processes().await,
+        "win32" => tokio::task::spawn_blocking(read_windows_processes).await.ok().flatten(),
+        _ => None,
+    }
+}
+
+/// Each drive of this host with its free and total space (`system_resources.disks`); a drive that could not be read
+/// in time says `unreadable`. Shared with the Assistant's live state.
+pub(crate) async fn host_disks() -> Vec<Value> {
+    let drives = basic::system_info::host_drives().await;
+    let disk_futs = drives.into_iter().map(|d| async move {
+        let name = d["name"].as_str().unwrap_or("").to_owned();
+        let mount = d["path"].as_str().unwrap_or("").to_owned();
+        let kind = d["kind"].as_str().unwrap_or("local").to_owned();
+        match disk_space(mount.clone()).await {
+            Some((total_mb, free_mb)) => json!({ "name": name, "mount": mount, "kind": kind, "totalMB": total_mb, "freeMB": free_mb }),
+            None => json!({ "name": name, "mount": mount, "kind": kind, "unreadable": true }),
+        }
+    });
+    futures_util::future::join_all(disk_futs).await
+}
+
 async fn system_resources(args: &Value) -> Result<String, String> {
     // Validate arguments before spawning any host probes.
     let _ = int_arg(args.get("top"), 10, 1, MAX_TOP_PROCESSES)
@@ -1975,62 +2021,8 @@ async fn system_resources(args: &Value) -> Result<String, String> {
     };
 
     let platform = platform_os();
-    let (memory, uptime_sec, drives, procs) = match platform {
-        "linux" => {
-            let (mem_and_up, drives, procs) = tokio::join!(
-                tokio::task::spawn_blocking(|| {
-                    let mem = std::fs::read_to_string("/proc/meminfo")
-                        .ok()
-                        .and_then(|raw| memory_json_from_meminfo(&raw));
-                    let up = read_linux_uptime_sec();
-                    (mem, up)
-                }),
-                basic::system_info::host_drives(),
-                tokio::task::spawn_blocking(read_linux_processes),
-            );
-            let (memory, uptime_sec) = mem_and_up.map_err(|e| format!("The tool failed: {e}."))?;
-            (memory, uptime_sec, drives, procs.ok().flatten())
-        }
-        "darwin" => {
-            let ((memory, uptime_sec), drives, procs) = tokio::join!(
-                read_darwin_memory_and_uptime(),
-                basic::system_info::host_drives(),
-                read_darwin_processes(),
-            );
-            (memory, uptime_sec, drives, procs)
-        }
-        "win32" => {
-            let (mem_and_up, drives, procs) = tokio::join!(
-                tokio::task::spawn_blocking(read_windows_memory_and_uptime),
-                basic::system_info::host_drives(),
-                tokio::task::spawn_blocking(read_windows_processes),
-            );
-            let (memory, uptime_sec) = mem_and_up.map_err(|e| format!("The tool failed: {e}."))?;
-            (memory, uptime_sec, drives, procs.ok().flatten())
-        }
-        _ => {
-            let drives = basic::system_info::host_drives().await;
-            (None, None, drives, None)
-        }
-    };
-
-    let mut disk_futs = Vec::with_capacity(drives.len());
-    for d in drives {
-        disk_futs.push(async move {
-            let name = d["name"].as_str().unwrap_or("").to_owned();
-            let mount = d["path"].as_str().unwrap_or("").to_owned();
-            let kind = d["kind"].as_str().unwrap_or("local").to_owned();
-            match disk_space(mount.clone()).await {
-                Some((total_mb, free_mb)) => {
-                    json!({ "name": name, "mount": mount, "kind": kind, "totalMB": total_mb, "freeMB": free_mb })
-                }
-                None => {
-                    json!({ "name": name, "mount": mount, "kind": kind, "unreadable": true })
-                }
-            }
-        });
-    }
-    let disks = futures_util::future::join_all(disk_futs).await;
+    let (mem_and_up, disks, procs) = tokio::join!(host_memory_and_uptime(platform), host_disks(), host_processes(platform));
+    let (memory, uptime_sec) = mem_and_up?;
 
     format_system_resources(
         args,

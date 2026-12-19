@@ -165,6 +165,8 @@ pub(crate) mod sessions;
 pub(crate) mod managers;
 pub(crate) mod manager_signals;
 pub(crate) mod memory_wait_news;
+pub(crate) mod live_state;
+pub(crate) mod machine_back_news;
 pub(crate) mod waiting_cards;
 mod waiting_summary;
 pub(crate) use managers::{
