@@ -14,8 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long a statement waits for the lock on a thread that set nothing else.
-pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(10);
+/// How long a statement waits for the lock on a thread that set nothing else: SQLite's old `busy_timeout`, so a call
+/// made on an async worker thread stalls it no longer than before.
+pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(5);
 /// The longest pause between two looks at the lock.
 const MAX_PAUSE_MS: u64 = 10;
 

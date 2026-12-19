@@ -58,6 +58,8 @@ async fn a_fire_a_script_state_and_a_notice_are_kept_while_the_database_is_held(
     let next = chrono::DateTime::parse_from_rfc3339(fire["next_fire_at"].as_str().unwrap()).unwrap();
     assert!(next.with_timezone(&chrono::Utc) > chrono::Utc::now(), "the next fire moved on: {next}");
     use chrono::Timelike;
-    assert_eq!(i64::from(next.second()), cron::fire_offset_secs(&schedule), "the next fire carries the schedule's offset");
+    assert_eq!(next.second(), 0, "next_fire_at keeps the cron's own time");
+    let due = cron::due_at(&fire).unwrap();
+    assert_eq!(i64::from(due.second()), cron::fire_offset_secs(&fire), "the scheduler takes it as due after its offset");
     assert_eq!(script["state_json"], "{\"seen\":3}");
 }

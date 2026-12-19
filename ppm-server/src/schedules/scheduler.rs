@@ -221,7 +221,7 @@ fn catch_up(db: &rusqlite::Connection, schedule: &Value) {
             db.execute("UPDATE schedules SET pending_since=COALESCE(pending_since,?), next_fire_at=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![schedule["next_fire_at"].as_str(), following, id])?;
             plog!(Info, "scheduler", "", "Schedule {id} ({}) came due while PPM was off; it is delivered once", schedule["name"].as_str().unwrap_or(""));
         } else if schedule["recurring"].as_i64() == Some(1) {
-            let next = cron::next_fire_for(schedule, now).unwrap_or(None);
+            let next = cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), now).unwrap_or(None);
             store::update(db, id, &[("next_fire_at", next.map_or(Sql::Null, Sql::Text))])?;
         }
         Ok(())
@@ -236,7 +236,7 @@ fn following_fire(schedule: &Value, from: chrono::DateTime<chrono::Utc>) -> Opti
     if schedule["recurring"].as_i64() != Some(1) {
         return None;
     }
-    match cron::next_fire_for(schedule, from) {
+    match cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), from) {
         Ok(n) => n,
         Err(e) => {
             plog!(Warn, "scheduler", "", "invalid cron for schedule {} ({}): {e}", schedule["id"], schedule["name"].as_str().unwrap_or(""));
@@ -292,7 +292,7 @@ async fn start(s: &Server) -> Result<(), api::Failure> {
                 continue;
             }
             let id = row["id"].as_i64().unwrap_or(0);
-            match cron::next_fire_for(&row, chrono::Utc::now()) {
+            match cron::next_fire_at(row["cron_expr"].as_str().unwrap_or(""), row["timezone"].as_str(), chrono::Utc::now()) {
                 Ok(next) => store::update(db, id, &[("next_fire_at", next.map_or(Sql::Null, Sql::Text))])?,
                 Err(e) => plog!(Warn, "scheduler", "", "invalid cron for schedule {id} ({}): {e}", row["name"].as_str().unwrap_or("")),
             }
@@ -302,21 +302,20 @@ async fn start(s: &Server) -> Result<(), api::Failure> {
     .await
 }
 
-/// How long the timer sleeps: until the earliest due schedule, within the bounds above.
+/// How long the timer sleeps: until the earliest due schedule (its offset included, `cron::due_at`), within the
+/// bounds above.
 async fn next_delay(s: &Server) -> i64 {
     let earliest = api::db(s.clone(), |db| {
-        Ok(db.query_row(
-            "SELECT MIN(next_fire_at) FROM schedules WHERE enabled=1 AND paused_reason IS NULL AND next_fire_at IS NOT NULL",
+        let rows = store::query(
+            db,
+            "SELECT id,kind,recurring,cron_expr,next_fire_at FROM schedules WHERE enabled=1 AND paused_reason IS NULL AND next_fire_at IS NOT NULL",
             [],
-            |r| r.get::<_, Option<String>>(0),
-        )?)
+        )?;
+        Ok(rows.iter().filter_map(cron::due_at).min())
     })
     .await;
     match earliest {
-        Ok(Some(at)) => {
-            let at = chrono::DateTime::parse_from_rfc3339(&at).map_or(i64::MAX, |d| d.timestamp_millis());
-            (at - chrono::Utc::now().timestamp_millis()).clamp(MIN_SLEEP_MS, MAX_SLEEP_MS)
-        }
+        Ok(Some(at)) => (at.timestamp_millis() - chrono::Utc::now().timestamp_millis()).clamp(MIN_SLEEP_MS, MAX_SLEEP_MS),
         Ok(None) => MAX_SLEEP_MS,
         Err(e) => {
             plog!(Warn, "scheduler", "", "could not read when the next schedule is due: {}", e.1);
@@ -328,11 +327,14 @@ async fn next_delay(s: &Server) -> i64 {
 /// One pass: move each due schedule on to its next fire, then start it or note that it was skipped.
 async fn tick(s: &Server) {
     let due = api::db(s.clone(), |db| {
-        Ok(store::query(
+        let now = chrono::Utc::now();
+        let rows = store::query(
             db,
             "SELECT * FROM schedules WHERE enabled=1 AND paused_reason IS NULL AND next_fire_at IS NOT NULL AND next_fire_at <= ? ORDER BY id",
             [store::iso_now()],
-        )?)
+        )?;
+        // Its cron time has passed; it fires once its offset has passed too.
+        Ok(rows.into_iter().filter(|r| cron::due_at(r).is_some_and(|at| at <= now)).collect::<Vec<_>>())
     })
     .await;
     let due = match due {
@@ -372,7 +374,7 @@ async fn tick(s: &Server) {
 /// A cron that no longer parses gets no next fire.
 async fn advance(s: &Server, schedule: &Value) {
     let id = schedule["id"].as_i64().unwrap_or(0);
-    let next = if schedule["mode"] != "tick" { None } else { match cron::next_fire_for(schedule, chrono::Utc::now()) {
+    let next = if schedule["mode"] != "tick" { None } else { match cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), chrono::Utc::now()) {
         Ok(n) => n,
         Err(e) => {
             plog!(Warn, "scheduler", "", "invalid cron for schedule {id}: {e}");
@@ -424,7 +426,7 @@ async fn after_run(s: &Server, id: i64) {
         let Some(current) = store::get(db, id)? else { return Ok(()) };
         let mut fields: Vec<(&str, Sql)> = vec![("last_run_at", Sql::Text(store::iso_now()))];
         if current["mode"] == "tick" && current["enabled"].as_i64() == Some(1) {
-            let next = cron::next_fire_for(&current, chrono::Utc::now()).unwrap_or(None);
+            let next = cron::next_fire_at(current["cron_expr"].as_str().unwrap_or(""), current["timezone"].as_str(), chrono::Utc::now()).unwrap_or(None);
             fields.push(("next_fire_at", next.map_or(Sql::Null, Sql::Text)));
         }
         Ok(store::update(db, id, &fields)?)

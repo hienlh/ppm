@@ -5245,6 +5245,9 @@ fn trace_origin(msg: &Value) -> &'static str {
 const TURN_DB_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 /// After this long waiting for the database, the chat says so.
 const TURN_DB_NOTICE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+/// A message taken in while a turn runs waits no longer than SQLite used to (5 s): the running turn's own events,
+/// Stop and approvals wait behind it.
+const QUEUED_DB_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 impl Turn {
     /// A write this turn needs before it can start, waited out while PPM's database is busy instead of failing the
     /// turn (`api::db_retry`). After a moment the chat says it is waiting: a status line only, no card and no
@@ -5255,17 +5258,29 @@ impl Turn {
         &'a self,
         action: impl Fn(&mut rusqlite::Connection) -> Result<T, api::Failure> + Send + Sync + 'static,
     ) -> impl std::future::Future<Output = io::Result<T>> + 'a {
+        self.turn_db_within(TURN_DB_BUDGET, action)
+    }
+    /// `turn_db` with its own budget.
+    #[track_caller]
+    fn turn_db_within<'a, T: Send + 'static>(
+        &'a self,
+        budget: std::time::Duration,
+        action: impl Fn(&mut rusqlite::Connection) -> Result<T, api::Failure> + Send + Sync + 'static,
+    ) -> impl std::future::Future<Output = io::Result<T>> + 'a {
         let at = std::panic::Location::caller();
         let server = self.server.clone();
         async move {
-            let work = crate::db_call::retry_at(server, at, TURN_DB_BUDGET, action);
+            let work = crate::db_call::retry_at(server, at, budget, action);
             tokio::pin!(work);
             tokio::select! {
                 done = &mut work => return done.map_err(|e| io::Error::other(e.1)),
                 _ = tokio::time::sleep(TURN_DB_NOTICE_AFTER) => {}
             }
             self.emit(json!({"type":"status_update","phase":"routing","message":"Waiting for the database..."}));
-            work.await.map_err(|e| io::Error::other(e.1))
+            let done = work.await;
+            // The line goes once the wait is over, whatever comes next.
+            self.emit(json!({"type":"status_update","phase":"ready","message":""}));
+            done.map_err(|e| io::Error::other(e.1))
         }
     }
     /// The trace's view of a message reaching the provider; true when it opened a run.
@@ -6298,7 +6313,8 @@ impl Turn {
         let session=self.id.clone();
         let key=client.to_owned();
         let content=msg["content"].as_str().unwrap_or("").to_owned();
-        let (fresh,accepted)=self.turn_db(move|db|{
+        let budget=if queued {QUEUED_DB_BUDGET} else {TURN_DB_BUDGET};
+        let (fresh,accepted)=self.turn_db_within(budget,move|db|{
             let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let fresh=tx.execute("INSERT OR IGNORE INTO chat_receipts VALUES(?,?,?,?)",rusqlite::params![project,session,key,content])?==1;
             let accepted:String=tx.query_row("SELECT content FROM chat_receipts WHERE project=? AND session=? AND client_id=?",rusqlite::params![project,session,key],|r|r.get(0))?;

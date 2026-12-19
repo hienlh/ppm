@@ -171,12 +171,20 @@ pub fn to_iso(at: DateTime<Utc>) -> String {
     iso(at)
 }
 
-/// Seconds after its cron time a recurring schedule fires: 0 to 15, fixed for each schedule (taken from its id). Every
-/// schedule set for :00 or :30 used to fire in the same millisecond, and their turns and ticks all wrote the database
-/// at once; spread over a few seconds they no longer queue behind each other's writes. A one-time session schedule (a
-/// reminder for a set moment) keeps its exact time.
+/// Seconds after its stored cron time a recurring schedule fires: 0 to 15, fixed for each schedule (taken from its
+/// id). Every schedule set for :00 or :30 used to fire in the same millisecond, and their turns and ticks all wrote the
+/// database at once; spread over a few seconds they no longer queue behind each other's writes.
+///
+/// The offset is the scheduler's alone: `next_fire_at` keeps the cron's own time wherever it is written, and the
+/// scheduler takes a schedule as due only `fire_offset_secs` after it (`due_at`). The next fire is then counted from a
+/// moment past that slot, so a slot cannot come due twice. A one-time session schedule (a reminder for a set moment)
+/// keeps its exact time, and so does a cron with a seconds field (a script ticking every few seconds), whose period can
+/// be shorter than the offset.
 pub fn fire_offset_secs(schedule: &serde_json::Value) -> i64 {
     if schedule["kind"] == "session" && schedule["recurring"].as_i64() != Some(1) {
+        return 0;
+    }
+    if field_count(schedule["cron_expr"].as_str().unwrap_or("")) != 5 {
         return 0;
     }
     let id = schedule["id"].as_i64().unwrap_or(0) as u64;
@@ -184,34 +192,10 @@ pub fn fire_offset_secs(schedule: &serde_json::Value) -> i64 {
     (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as i64
 }
 
-/// The schedule's next fire after `from`, its offset included (`fire_offset_secs`): the cron's next time after
-/// `from - offset`, plus the offset, so a fire still a few seconds ahead of `from` is not skipped.
-pub fn next_fire_for(schedule: &serde_json::Value, from: DateTime<Utc>) -> Result<Option<String>, String> {
-    let shift = chrono::Duration::seconds(fire_offset_secs(schedule));
-    let expr = schedule["cron_expr"].as_str().unwrap_or("");
-    Ok(next_fires(expr, schedule["timezone"].as_str(), from - shift, 1)?.first().map(|d| iso(*d + shift)))
-}
-
-/// Why `expr` cannot drive a schedule of `kind`, or `None` (`cronProblem`).
-pub fn problem(expr: &str, kind: &str, zone: Option<&str>) -> Option<String> {
-    let fields = field_count(expr);
-    if kind != "script" && fields != 5 {
-        return Some(format!("A {kind} schedule takes 5 cron fields: minute hour day month weekday"));
-    }
-    if kind == "script" && fields != 5 && fields != 6 {
-        return Some("A script schedule takes 5 cron fields, or 6 with seconds first".into());
-    }
-    let runs = match next_fires(expr, zone, Utc::now(), 20) {
-        Ok(r) => r,
-        Err(e) => return Some(format!("Invalid cron expression: {e}")),
-    };
-    if runs.is_empty() {
-        return Some("This cron expression never fires".into());
-    }
-    if runs.windows(2).any(|w| (w[1] - w[0]).num_milliseconds() < 5_000) {
-        return Some("A schedule may fire at most every 5 seconds".into());
-    }
-    None
+/// When the scheduler takes the schedule as due: its `next_fire_at` plus its offset (`fire_offset_secs`).
+pub fn due_at(schedule: &serde_json::Value) -> Option<DateTime<Utc>> {
+    let next = DateTime::parse_from_rfc3339(schedule["next_fire_at"].as_str()?).ok()?.with_timezone(&Utc);
+    Some(next + chrono::Duration::seconds(fire_offset_secs(schedule)))
 }
 
 #[cfg(test)]
@@ -220,37 +204,33 @@ mod tests {
     use serde_json::Value;
 
     #[test]
-    fn a_recurring_schedule_fires_a_fixed_few_seconds_after_its_cron_time() {
-        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+    fn a_recurring_schedule_is_due_a_fixed_few_seconds_after_its_cron_time() {
         let mut spread = std::collections::HashSet::new();
         for id in 1..=200 {
-            let row = serde_json::json!({"id": id, "kind": "script", "cron_expr": "*/30 * * * *", "timezone": "UTC"});
+            let row = serde_json::json!({"id": id, "kind": "script", "cron_expr": "*/30 * * * *", "next_fire_at": "2026-12-18T19:30:00.000Z"});
             let offset = fire_offset_secs(&row);
             assert!((0..=15).contains(&offset));
             assert_eq!(offset, fire_offset_secs(&row), "the same schedule always gets the same offset");
             spread.insert(offset);
-            let first = next_fire_for(&row, at("2026-12-18T19:29:50Z")).unwrap().unwrap();
-            assert_eq!(at(&first), at("2026-12-18T19:30:00Z") + chrono::Duration::seconds(offset));
-            // Just after the cron time but before its own fire: that fire is not skipped.
-            let soon = next_fire_for(&row, at("2026-12-18T19:30:00.500Z")).unwrap().unwrap();
-            if offset >= 1 {
-                assert_eq!(soon, first);
-            }
-            // Once it has fired, the next one is the following cron time, offset again.
-            let after = next_fire_for(&row, at(&first) + chrono::Duration::milliseconds(10)).unwrap().unwrap();
-            assert_eq!(at(&after), at("2026-12-18T20:00:00Z") + chrono::Duration::seconds(offset));
+            let due = due_at(&row).unwrap();
+            assert_eq!(due, DateTime::parse_from_rfc3339("2026-12-18T19:30:00Z").unwrap().with_timezone(&Utc) + chrono::Duration::seconds(offset));
+            // Counted from the moment it came due, the next fire is the following slot, never the same one again.
+            let next = next_fire_at("*/30 * * * *", Some("UTC"), due).unwrap().unwrap();
+            assert_eq!(next, "2026-12-18T20:00:00.000Z");
         }
         assert!(spread.len() >= 12, "200 ids use most of the 16 offsets: {spread:?}");
     }
 
     #[test]
-    fn a_one_time_reminder_keeps_its_exact_moment() {
-        let row = serde_json::json!({"id": 7, "kind": "session", "recurring": 0, "cron_expr": "0 18 19 12 *", "timezone": "UTC"});
-        assert_eq!(fire_offset_secs(&row), 0);
-        let from = DateTime::parse_from_rfc3339("2026-12-19T17:00:00Z").unwrap().with_timezone(&Utc);
-        assert_eq!(next_fire_for(&row, from).unwrap().as_deref(), Some("2026-12-19T18:00:00.000Z"));
-        let recurring = serde_json::json!({"id": 7, "kind": "session", "recurring": 1, "cron_expr": "0 18 * * *", "timezone": "UTC"});
-        assert_eq!(fire_offset_secs(&recurring), fire_offset_secs(&serde_json::json!({"id": 7, "kind": "script"})));
+    fn a_reminder_and_a_seconds_cron_keep_their_exact_moment() {
+        let reminder = serde_json::json!({"id": 7, "kind": "session", "recurring": 0, "cron_expr": "0 18 19 12 *", "next_fire_at": "2026-12-19T18:00:00.000Z"});
+        assert_eq!(fire_offset_secs(&reminder), 0);
+        assert_eq!(due_at(&reminder).unwrap().to_rfc3339(), "2026-12-19T18:00:00+00:00");
+        let ticking = serde_json::json!({"id": 7, "kind": "script", "cron_expr": "*/15 * * * * *"});
+        assert_eq!(fire_offset_secs(&ticking), 0);
+        let recurring = serde_json::json!({"id": 7, "kind": "session", "recurring": 1, "cron_expr": "0 18 * * *"});
+        assert_eq!(fire_offset_secs(&recurring), fire_offset_secs(&serde_json::json!({"id": 7, "kind": "script", "cron_expr": "0 18 * * *"})));
+        assert!(due_at(&serde_json::json!({"id": 7})).is_none(), "no next fire, never due");
     }
 
     /// The oracle recorded schedules without an explicit zone on a UTC host.

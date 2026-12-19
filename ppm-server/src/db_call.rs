@@ -32,12 +32,13 @@ pub(crate) fn db<T: Send + 'static>(
     s: Server,
     action: impl FnOnce(&mut rusqlite::Connection) -> Result<T, Failure> + Send + 'static,
 ) -> impl Future<Output = Result<T, Failure>> + Send {
-    call(s, Location::caller(), action)
+    call(s, Location::caller(), LOCK_WAIT, action)
 }
 
-/// `db`, run again while the database stays busy, until `budget` has passed since the first try. `action` runs from
-/// the start each time, so it must be one statement, or one transaction, or reads before a single write: a busy
-/// answer then means it changed nothing.
+/// `db`, run again while the database stays busy, until `budget` has passed since the first try; no try waits for the
+/// lock past the budget, so the budget is the longest the call takes. `action` runs from the start each time, so it
+/// must be one statement, or one transaction, or reads before a single write: a busy answer then means it changed
+/// nothing.
 #[track_caller]
 pub(crate) fn db_retry<T: Send + 'static>(
     s: Server,
@@ -60,7 +61,8 @@ pub(crate) async fn retry_at<T: Send + 'static>(
     let mut tries = 1u32;
     loop {
         let this_try = action.clone();
-        match call(s.clone(), at, move |db| this_try(db)).await {
+        let wait = budget.saturating_sub(started.elapsed()).clamp(Duration::from_millis(1), LOCK_WAIT);
+        match call(s.clone(), at, wait, move |db| this_try(db)).await {
             Err(failure) if is_busy(&failure) && started.elapsed() + pause < budget => {
                 if tries == 1 {
                     log_info!("db", "database busy at {}:{}, trying again", at.file(), at.line());
@@ -86,11 +88,12 @@ pub(crate) async fn retry_at<T: Send + 'static>(
 async fn call<T: Send + 'static>(
     s: Server,
     at: &'static Location<'static>,
+    lock_wait: Duration,
     action: impl FnOnce(&mut rusqlite::Connection) -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
     tokio::task::spawn_blocking(move || {
         let started = Instant::now();
-        let ((out, wrote), waited) = storage::busy_wait::with_limit(LOCK_WAIT, || {
+        let ((out, wrote), waited) = storage::busy_wait::with_limit(lock_wait, || {
             let mut conn = match storage::open_db_file(&s.home, &s.db_file, Some(s.db_id)) {
                 Ok(c) => c,
                 Err(e) => return (Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())), false),
@@ -117,4 +120,51 @@ async fn call<T: Send + 'static>(
     })
     .await
     .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_answer_is_tried_again_another_error_is_not_and_the_budget_bounds_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let busy = || Failure(StatusCode::INTERNAL_SERVER_ERROR, "database is locked".into());
+
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let out = db_retry(server.clone(), Duration::from_secs(10), move |db| {
+            if counted.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(busy());
+            }
+            Ok(db.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?)
+        })
+        .await;
+        assert_eq!(out.unwrap(), 1);
+        assert_eq!(tries.load(Ordering::SeqCst), 3, "two busy answers, then the call went through");
+
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let out = db_retry(server.clone(), Duration::from_secs(10), move |_| -> Result<(), Failure> {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "UNIQUE constraint failed: t.v".into()))
+        })
+        .await;
+        assert!(out.is_err());
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "only a busy database is tried again");
+
+        let held = storage::busy_wait::hold_write_lock(&server.home.join("ppm-rs.db"), Duration::from_secs(3));
+        let started = Instant::now();
+        let out = db_retry(server.clone(), Duration::from_secs(1), |db| {
+            db.execute("INSERT INTO settings(key,value) VALUES('probe','1')", [])?;
+            Ok(())
+        })
+        .await;
+        let took = started.elapsed();
+        held.join().unwrap();
+        assert!(out.as_ref().is_err_and(is_busy), "{:?}", out.err().map(|f| f.1));
+        assert!(took < Duration::from_millis(2500), "a 1 s budget is not stretched by the 30 s lock wait: {took:?}");
+    }
 }

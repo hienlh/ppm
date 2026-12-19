@@ -165,12 +165,10 @@ pub struct TurnEnd<'a> {
     pub stop: Option<&'a Value>,
 }
 
-/// Whether a stop was the provider, or PPM's own database, being busy, not the work failing (`isTransientStop`). A turn
-/// whose start found the database busy did nothing; it gets no "Stopped by an error" card.
+/// Whether a stop was the provider being busy, not the work failing (`isTransientStop`).
 pub fn is_transient_stop(stop: Option<&Value>, error: Option<&str>) -> bool {
-    static TRANSIENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)rate.?limit|overloaded|\b429\b|\b529\b|usage limit|too many requests|database is locked|database is busy").unwrap()
-    });
+    static TRANSIENT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)rate.?limit|overloaded|\b429\b|\b529\b|usage limit|too many requests").unwrap());
     TRANSIENT.is_match(&format!("{} {}", stop.and_then(|s| s["message"].as_str()).unwrap_or(""), error.unwrap_or("")))
 }
 

@@ -30,6 +30,10 @@ const OUTPUT_KEEP: usize = 2000;
 const DB_BUDGET: Duration = Duration::from_secs(30);
 /// When a chat is tried again after its schedule could not go in because the database was busy.
 const BUSY_RETRY: Duration = Duration::from_secs(15);
+/// How many tries in a row may meet a busy database (about five minutes) before it counts as an ordinary failure,
+/// told to the user like any other: the database stuck that long is a fault, and a provider's own error that happens to
+/// say "database is locked" must not be sent again forever.
+const BUSY_TRIES: usize = 20;
 
 #[derive(Clone)]
 struct Chat {
@@ -76,6 +80,8 @@ struct Backoff {
     failures: usize,
     until_ms: Option<i64>,
     timer: Option<AbortHandle>,
+    /// Tries in a row that met a busy database (`wait_for_database`), not counted as failures up to `BUSY_TRIES`.
+    busy: usize,
 }
 
 #[derive(Default)]
@@ -250,6 +256,8 @@ pub async fn pump(s: &Server, asked: String) {
     if ids.is_empty() {
         return;
     }
+    // The ids read here; one added meanwhile (another fire of this chat due at the same moment) is not dropped below.
+    let asked: HashSet<i64> = ids.iter().copied().collect();
     let rows = q(s, move |db| {
         let mut out = Vec::new();
         for id in &ids {
@@ -259,14 +267,15 @@ pub async fn pump(s: &Server, asked: String) {
         }
         Ok(out)
     })
-    .await
-    .unwrap_or_default();
+    .await;
+    // Unread (the database still busy after the retries): the fires stay waiting for the next look, not dropped.
+    let Some(rows) = rows else { return };
     let mut ready: Vec<Value> = rows.iter().filter(|r| deliverable(r)).cloned().collect();
     {
         let mut g = d.0.lock().unwrap();
         let keep: HashSet<i64> = ready.iter().filter_map(|r| r["id"].as_i64()).collect();
         if let Some(w) = g.waiting.get_mut(&session) {
-            w.retain(|id| keep.contains(id));
+            w.retain(|id| !asked.contains(id) || keep.contains(id));
             if w.is_empty() {
                 g.waiting.remove(&session);
             }
@@ -759,8 +768,8 @@ fn describe_wait(d: Duration) -> String {
 /// A failure that may pass: the fire stays pending and the chat is tried again after a wait that grows
 /// with each failure in a row; once the waits are spent the chat's pending schedules pause together.
 async fn failed(s: &Server, session: &str, schedule: Value, chat: Chat, reason: String, tell_first: bool) {
-    if crate::storage::busy_wait::is_busy_message(&reason) {
-        return wait_for_database(s, session, &schedule, &reason);
+    if crate::storage::busy_wait::is_busy_message(&reason) && wait_for_database(s, session, &schedule, &reason) {
+        return;
     }
     let d = s.schedules.dispatch().clone();
     let (failures, delay) = {
@@ -836,19 +845,26 @@ fn arm_retry(s: &Server, session: &str, delay: Duration) {
 /// The schedule could not go in because PPM's database was busy (its turn never started): nothing ran, so it is not
 /// a failure of the schedule. It is not counted, nobody is told, and the chat is tried again shortly; the fire stays
 /// pending.
-fn wait_for_database(s: &Server, session: &str, schedule: &Value, reason: &str) {
+/// Answers false once `BUSY_TRIES` tries in a row met a busy database: the caller then counts it as a failure.
+fn wait_for_database(s: &Server, session: &str, schedule: &Value, reason: &str) -> bool {
     {
         let mut g = s.schedules.dispatch().0.lock().unwrap();
-        g.waiting.entry(session.to_owned()).or_default().insert(schedule["id"].as_i64().unwrap_or(0));
         let b = g.backoff.entry(session.to_owned()).or_default();
+        if b.busy >= BUSY_TRIES {
+            b.busy = 0;
+            return false;
+        }
+        b.busy += 1;
         if let Some(t) = b.timer.take() {
             t.abort();
         }
         b.until_ms = Some(now_ms() + BUSY_RETRY.as_millis() as i64);
+        g.waiting.entry(session.to_owned()).or_default().insert(schedule["id"].as_i64().unwrap_or(0));
     }
     plog!(Info, "scheduler", "", "session={session} schedule {} ({}) waits for the database ({reason}); trying the chat again in {} s", schedule["id"], schedule["name"].as_str().unwrap_or(""), BUSY_RETRY.as_secs());
     arm_retry(s, session, BUSY_RETRY);
     announce(s);
+    true
 }
 
 /// Its turn failed after it had already done something visible: not sent again.
@@ -956,7 +972,7 @@ mod tests {
             g.held.insert("orig-1".into());
             g.backoff.insert(
                 "orig-1".into(),
-                Backoff { failures: 2, until_ms: Some(9_999), timer: Some(dummy.clone()) },
+                Backoff { failures: 2, until_ms: Some(9_999), timer: Some(dummy.clone()), busy: 0 },
             );
             g.flights.insert(
                 "orig-1".into(),
@@ -1054,11 +1070,18 @@ mod tests {
             assert_eq!(b.failures, 0, "a busy database is not counted as a failure");
             assert!(b.timer.is_some() && b.until_ms.is_some());
         }
-        // Any other reason still counts.
+        // A database that stays busy for every try is a failure in the end.
+        for _ in 1..BUSY_TRIES {
+            failed(&server, target, schedule.clone(), chat.clone(), "Its turn failed: database is locked.".into(), false).await;
+        }
+        assert_eq!(server.schedules.dispatch().0.lock().unwrap().backoff.get(target).map(|b| (b.failures, b.busy)), Some((0, BUSY_TRIES)));
+        failed(&server, target, schedule.clone(), chat.clone(), "Its turn failed: database is locked.".into(), false).await;
+        assert_eq!(server.schedules.dispatch().0.lock().unwrap().backoff.get(target).map(|b| (b.failures, b.busy)), Some((1, 0)));
+        // Any other reason counts at once.
         failed(&server, target, schedule, chat, "Its turn failed: the provider crashed.".into(), false).await;
         let mut g = server.schedules.dispatch().0.lock().unwrap();
         let b = g.backoff.get_mut(target).unwrap();
-        assert_eq!(b.failures, 1);
+        assert_eq!(b.failures, 2);
         if let Some(t) = b.timer.take() {
             t.abort();
         }

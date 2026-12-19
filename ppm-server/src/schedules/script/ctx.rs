@@ -28,7 +28,7 @@ pub fn host(s: Server, schedule: Value) -> OnCall {
                 "save" => {
                     let json = p.get("state").and_then(Value::as_str).ok_or("ctx.state must be a JSON value")?.to_owned();
                     // A busy database is waited out: a state that is not kept makes the next tick redo its work.
-                    api::db_retry(s, super::STATE_SAVE_BUDGET, move |db| Ok(state::save(db, id, &json)?)).await.map_err(|e| e.1)??;
+                    api::db_retry(s, super::CTX_SAVE_BUDGET, move |db| Ok(state::save(db, id, &json)?)).await.map_err(|e| e.1)??;
                     Ok(Value::Null)
                 }
                 "notify" => {
