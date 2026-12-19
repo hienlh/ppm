@@ -59,6 +59,17 @@ pub(crate) fn foreign(procs: &[Proc], dir: &Path, allowed: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// One row of `ps -axo pid=,ppid=,comm=`. `ps` pads its columns to the widest value, so the fields are split on runs of
+/// whitespace; the command (a path that may hold spaces) is the rest of the row.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_ps_row(row: &str) -> Option<Proc> {
+    let (pid, rest) = row.trim_start().split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let (ppid, comm) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let comm = comm.trim();
+    Some(Proc { pid: pid.parse().ok()?, ppid: ppid.parse().ok()?, exe: (!comm.is_empty()).then(|| PathBuf::from(comm)) })
+}
+
 /// Every process the system lists. On Windows only the images PPM runs from its folders (`ppm`, `ppm-walk`, `claude`) get
 /// their path read.
 pub(crate) fn list() -> Vec<Proc> {
@@ -77,16 +88,7 @@ pub(crate) fn list() -> Vec<Proc> {
     #[cfg(target_os = "macos")]
     {
         let Ok(out) = crate::hidden_spawn::command("ps").args(["-axo", "pid=,ppid=,comm="]).output() else { return Vec::new() };
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| {
-                let mut it = l.trim_start().splitn(3, char::is_whitespace);
-                let pid = it.next()?.parse().ok()?;
-                let ppid = it.next()?.trim().parse().ok()?;
-                let exe = it.next().map(|c| PathBuf::from(c.trim()));
-                Some(Proc { pid, ppid, exe })
-            })
-            .collect()
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(parse_ps_row).collect()
     }
     #[cfg(windows)]
     {
@@ -168,6 +170,18 @@ mod tests {
         let pids = own_pids(tmp.path());
         assert_eq!(pids[0], std::process::id());
         assert_eq!(&pids[1..], &[4100, 4200, 4300], "a tunnel is cloudflared, never from the folder");
+    }
+
+    /// `ps` pads every column to its widest value: a padded parent id or a path with spaces still reads as one row.
+    #[test]
+    fn a_padded_ps_row_is_read_whole() {
+        let p = parse_ps_row("  4200     1 /Users/u/My Apps/ppm/ppm").unwrap();
+        assert_eq!((p.pid, p.ppid), (4200, 1));
+        assert_eq!(p.exe.as_deref(), Some(Path::new("/Users/u/My Apps/ppm/ppm")));
+        let p = parse_ps_row("17976401 12 /opt/ppm/ppm-walk").unwrap();
+        assert_eq!((p.pid, p.ppid), (17976401, 12));
+        assert!(parse_ps_row("   99   7").unwrap().exe.is_none(), "no command");
+        assert!(parse_ps_row("  PID  PPID COMM").is_none(), "a header is no row");
     }
 
     /// The live listing finds this test process's own executable in its folder, and calls it ours when allowed.
