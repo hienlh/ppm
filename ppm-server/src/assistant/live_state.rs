@@ -603,7 +603,7 @@ mod tests {
         let text = render(&s, &[], NOW, Some("UTC")).unwrap();
         assert!(text.contains("- Hieren's MacBook Pro (hienlh-mbp) at 20:40: online, back since 12:40 after 8 h 25 min offline."), "{text}");
         assert!(text.contains("- contabo at 20:40: OFFLINE since 17:40 (3 h ago)."), "{text}");
-        assert!(text.contains("- nas: not found among the Tailscale machines (check the watched machines setting)."), "{text}");
+        assert!(text.contains("- nas: not found among the Tailscale machines (check the watched_machines setting)."), "{text}");
     }
 
     #[test]

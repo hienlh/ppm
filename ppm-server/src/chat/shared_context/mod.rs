@@ -1030,7 +1030,8 @@ mod tests {
             let live = ctx.find("Live state (read by PPM").unwrap_or_else(|| panic!("the live state: {ctx}"));
             let now = ctx.rfind("\n\nNow: ").unwrap_or_else(|| panic!("the Now line: {ctx}"));
             assert!(live < now && !ctx[live..now].contains("\n\n"), "just before the clock: {ctx}");
-            assert!(ctx.contains("10.8 GB free commit of 64.0 GB; the warn floor is 6 GB, so the machine is NOT short of memory."), "{ctx}");
+            let figure = crate::assistant::live_state::gate_figure_name();
+            assert!(ctx.contains(&format!("10.8 GB {figure} of 64.0 GB; the warn floor is 6 GB, so the machine is NOT short of memory.")), "{ctx}");
             assert!(ctx.contains("D: 3.0 GB free of 930.7 GB (0%), LOW."), "{ctx}");
         }
         let slash = prepare_for_turn(&r.server, assistant_turn(path, "/compact", false, "")).await.shared_context.unwrap_or_default();
