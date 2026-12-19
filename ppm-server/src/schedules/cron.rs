@@ -198,6 +198,28 @@ pub fn due_at(schedule: &serde_json::Value) -> Option<DateTime<Utc>> {
     Some(next + chrono::Duration::seconds(fire_offset_secs(schedule)))
 }
 
+/// Why `expr` cannot drive a schedule of `kind`, or `None` (`cronProblem`).
+pub fn problem(expr: &str, kind: &str, zone: Option<&str>) -> Option<String> {
+    let fields = field_count(expr);
+    if kind != "script" && fields != 5 {
+        return Some(format!("A {kind} schedule takes 5 cron fields: minute hour day month weekday"));
+    }
+    if kind == "script" && fields != 5 && fields != 6 {
+        return Some("A script schedule takes 5 cron fields, or 6 with seconds first".into());
+    }
+    let runs = match next_fires(expr, zone, Utc::now(), 20) {
+        Ok(r) => r,
+        Err(e) => return Some(format!("Invalid cron expression: {e}")),
+    };
+    if runs.is_empty() {
+        return Some("This cron expression never fires".into());
+    }
+    if runs.windows(2).any(|w| (w[1] - w[0]).num_milliseconds() < 5_000) {
+        return Some("A schedule may fire at most every 5 seconds".into());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +254,7 @@ mod tests {
         assert_eq!(fire_offset_secs(&recurring), fire_offset_secs(&serde_json::json!({"id": 7, "kind": "script", "cron_expr": "0 18 * * *"})));
         assert!(due_at(&serde_json::json!({"id": 7})).is_none(), "no next fire, never due");
     }
+
 
     /// The oracle recorded schedules without an explicit zone on a UTC host.
     #[test]
