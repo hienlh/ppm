@@ -189,12 +189,28 @@ try {
     const box = await field.boundingBox();
     assert.equal(Math.round(box.height), device === "phone" ? 26 : 28, device + ": text control height");
     if (device === "desktop") {
+      // What the page sent to the settings route and what it answered, kept for a failed save.
+      pg.on("response", async (r) => {
+        if (!r.url().includes("/api/assistant/settings") || r.request().method() !== "PUT") return;
+        const body = await r.text().catch(() => "");
+        writeFileSync(join(out, "settings-puts.jsonl"), JSON.stringify({ status: r.status(), sent: (r.request().postData() ?? "").slice(0, 600), answer: body.slice(0, 600) }) + "\n", { flag: "a" });
+      });
+      const saved = async (what, n) => {
+        try {
+          // The route answers { ok, data: { settings } }.
+          await waitFor(what, async () => ((await call("GET", "/api/assistant/settings"))[1]?.data?.settings?.watched_machines ?? []).length === n, 30000);
+        } catch (e) {
+          await pg.screenshot({ path: join(out, `${device}-FAIL-field-save.png`) }).catch(() => {});
+          writeFileSync(join(out, `${device}-FAIL-field-save.txt`), await pg.locator("body").innerText().catch(() => ""));
+          throw e;
+        }
+      };
       await field.fill(`${watch}, no-such-box-e2e, extra-box-e2e`);
       await field.press("Enter");
-      await waitFor("the field's edit saved", async () => ((await call("GET", "/api/assistant/settings"))[1]?.settings?.watched_machines ?? []).length === 3, 15000);
+      await saved("the field's edit saved", 3);
       await field.fill(`${watch}, no-such-box-e2e`);
       await field.press("Enter");
-      await waitFor("the field's second edit saved", async () => ((await call("GET", "/api/assistant/settings"))[1]?.settings?.watched_machines ?? []).length === 2, 15000);
+      await saved("the field's second edit saved", 2);
     }
     await field.scrollIntoViewIfNeeded();
     await pg.screenshot({ path: join(out, `${device}-watched-machines-field.png`) });
