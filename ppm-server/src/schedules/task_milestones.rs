@@ -110,16 +110,32 @@ fn prompt_of(reference: &str, title: &str, label: &str, at: &str, zone: &str, du
 }
 
 /// Brings the milestone schedules in line with the task store (see the module doc).
+/// Runs `sql` only when `rows` (a SELECT) finds a row. A DELETE or UPDATE takes the database's write lock even when it
+/// changes nothing, and holds it to the end of the transaction; this pass runs after every task and schedule event
+/// and reads every future task time, so an unconditional write made it hold the lock for over a second each time
+/// (ppm.log on 19/12: `task_milestones.rs` every few seconds, every other writer waiting behind it).
+fn write_if(db: &Connection, rows: &str, sql: &str) -> rusqlite::Result<usize> {
+    if db.query_row(&format!("SELECT EXISTS({rows})"), [], |r| r.get::<_, bool>(0))? {
+        db.execute(sql, [])
+    } else {
+        Ok(0)
+    }
+}
+
 pub(crate) fn reconcile(db: &Connection, now: i64) -> rusqlite::Result<Changes> {
     let mut changes = Changes::default();
-    changes.removed += db.execute(
-        "DELETE FROM schedules WHERE milestone_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM task_milestones m WHERE m.id=schedules.milestone_id)",
-        [],
-    )?;
+    let orphans = "FROM schedules WHERE milestone_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM task_milestones m WHERE m.id=schedules.milestone_id)";
+    changes.removed += write_if(db, &format!("SELECT 1 {orphans}"), &format!("DELETE {orphans}"))?;
     let finished = "SELECT m.id FROM task_milestones m LEFT JOIN tasks t ON t.id=m.task_id LEFT JOIN task_statuses s ON s.id=t.status_id
                     WHERE t.id IS NULL OR t.deleted_at IS NOT NULL OR s.base_group='closed'";
-    changes.removed += db.execute(&format!("DELETE FROM schedules WHERE milestone_id IN ({finished})"), [])?;
-    db.execute(&format!("UPDATE task_milestones SET schedule_id=NULL,scheduled_at=NULL WHERE scheduled_at IS NOT NULL AND id IN ({finished})"), [])?;
+    let finished_schedules = format!("FROM schedules WHERE milestone_id IN ({finished})");
+    changes.removed += write_if(db, &format!("SELECT 1 {finished_schedules}"), &format!("DELETE {finished_schedules}"))?;
+    let finished_times = format!("WHERE scheduled_at IS NOT NULL AND id IN ({finished})");
+    write_if(
+        db,
+        &format!("SELECT 1 FROM task_milestones {finished_times}"),
+        &format!("UPDATE task_milestones SET schedule_id=NULL,scheduled_at=NULL {finished_times}"),
+    )?;
     // A schedule that is gone. Deleted with its chat (the chat no longer exists): the time is scheduled again, for the
     // chat that now wakes. Deleted by the user in the Schedules window: its time no longer names it and is not scheduled
     // again, so the task warns.
@@ -234,7 +250,9 @@ pub(crate) async fn run(s: &Server) {
         tx.commit()?;
         Ok(out)
     };
-    match api::db(s.clone(), pass).await {
+    // A pass that only reads takes no write lock; one that then writes can be told "busy" at once (its read is older
+    // than another connection's write): it is run again from the start.
+    match api::db_retry(s.clone(), std::time::Duration::from_secs(30), pass).await {
         Ok(changes) => {
             for (reference, label, id) in &changes.created {
                 plog!(Info, "scheduler", "", "task {reference} time \"{label}\": schedule #{id} will wake its chat");
@@ -343,6 +361,21 @@ mod tests {
         assert_eq!(bound, "t1");
         assert_eq!(first.touched.len(), 2);
         assert_eq!(reconcile(&db, now).unwrap(), Changes::default(), "a second pass changes nothing");
+        // A pass with nothing to do never asks for the write lock: it goes through while another connection holds it,
+        // without waiting (it runs after every task and schedule event).
+        let holder = Connection::open(_dir.path().join("ppm-rs.db")).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let (quiet, waited) = crate::storage::busy_wait::with_limit(std::time::Duration::from_millis(200), || {
+            let tx = db.unchecked_transaction().unwrap();
+            let out = reconcile(&tx, now);
+            tx.commit().unwrap();
+            out
+        });
+        holder.execute_batch("COMMIT").unwrap();
+        assert_eq!(quiet.unwrap(), Changes::default());
+        assert_eq!(waited, std::time::Duration::ZERO, "it did not wait for the lock");
+        assert!(started.elapsed() < std::time::Duration::from_millis(1000), "{:?}", started.elapsed());
 
         // The user deletes one: not put back, and the task's page is told.
         db.execute("DELETE FROM schedules WHERE milestone_id='m1'", []).unwrap();
