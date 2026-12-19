@@ -36,7 +36,16 @@ Code: `ppm-server/src/import/adopt.rs` (`storage::ts_adopt`). Test against the r
 | 0.27 install | What 0.27's updater does | What starts 0.28 |
 |---|---|---|
 | npm or bun (`npm i -g`, `bun add -g`), every platform | installs `@hienlh/ppm`, whose platform package holds the binary | 0.27's supervisor runs its entry again: now the package's launcher of this binary |
-| compiled binary (`install.sh`, `install.ps1`, in `~/.ppm/bin`) | swaps `ppm[.exe]` and `web/` for the release archive's (`ppm-<os>-<arch>.tar.gz`/`.zip`) | 0.27's supervisor runs its own path again: now this binary, its direct child |
+| compiled binary (`install.sh`, `install.ps1`, in `~/.ppm/bin`) | swaps `ppm[.exe]` and `web/` for the release archive's (`ppm-<os>-<arch>.tar.gz`/`.zip`) | under systemd or launchd, the unit starts the new binary once 0.27 exits; on Windows, the `\PPM` task's watchdog (see below) |
+
+**A Windows binary install.** 0.27 compiled with Bun respawns itself from `process.argv`, whose first word in a
+compiled binary is `"bun"`, not its exe, so its respawn fails ("Self-replace failed … keeping this supervisor") and it
+goes on running from `ppm.exe.old`, the name its updater gave the binary it replaced. Within about 2 minutes the
+`\PPM` task runs this binary's watchdog (`__ensure_supervisor__`), which finds that 0.27, proven by its executable being
+this `ppm.exe` plus `.old` (never by age or folder), logs it, stops it through a handle pinned to it, and starts this
+version, which takes over and imports as below. The restart news then says "Finished the upgrade from PPM 0.27"
+(`supervisor/stalled_027.rs`). If PPM still reports 0.27 a few minutes after the upgrade (the task disabled, the
+machine short of memory, which makes the watchdog wait), restart PPM: sign out of Windows and back in, or reboot.
 
 Either way the first start hands over from 0.27's supervisor (it writes its PID into 0.27's `status.json`), waits for
 it to exit, stops 0.27's edge, share host and tunnels by PID, and only then imports. On Windows that order matters:

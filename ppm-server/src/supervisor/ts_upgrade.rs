@@ -416,7 +416,7 @@ fn strip_replaced_marks(exe: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
         let s = p.to_string_lossy().replace('\\', "/");
         let s = s.strip_prefix("//?/").unwrap_or(&s).to_owned();
@@ -425,7 +425,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-fn stop(p: &crate::platform::PinnedProcess) -> bool {
+pub(crate) fn stop(p: &crate::platform::PinnedProcess) -> bool {
     let gone = |limit: Duration| {
         let deadline = Instant::now() + limit;
         loop {

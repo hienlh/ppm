@@ -40,6 +40,8 @@ pub const EXHAUSTED_SHARE: f64 = 0.05;
 pub const EXHAUSTED_MB: i64 = 2048;
 
 const STATE_FILE: &str = "watchdog-state.json";
+/// The start reason of a run that finishes a 0.27 upgrade 0.27 could not hand over (`stalled_027`).
+const FINISH_027_UPGRADE: &str = "finish-027-upgrade";
 const SUPERVISOR_IMAGES: &[&str] = &["bun", "ppm", "ppm-server"];
 
 // ─── Ensure-supervisor decision (pure) ───────────────────────────────────────
@@ -550,7 +552,7 @@ fn write_watchdog_state(home: &Path, state: &WatchdogState) {
     }
 }
 
-fn watchdog_log(home: &Path, level: &str, msg: &str) {
+pub(crate) fn watchdog_log(home: &Path, level: &str, msg: &str) {
     let _ = fs::create_dir_all(home);
     let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let line = format!("[{ts}] [{level}] [watchdog] {msg}\n");
@@ -566,7 +568,17 @@ fn spawn_detached_supervisor(
     boot_at: Option<i64>,
     status_written: Option<i64>,
 ) -> storage::Result<()> {
-    let reason = if why == "boot" {
+    let reason = if why == FINISH_027_UPGRADE {
+        StartReason {
+            kind: "upgrade".into(),
+            detail: Some(
+                "Finished the upgrade from PPM 0.27: the old version could not restart itself, so PPM's watchdog \
+                 stopped it and started this one"
+                    .into(),
+            ),
+            requested_by: Some("PPM's watchdog task (Task Scheduler)".into()),
+        }
+    } else if why == "boot" {
         StartReason {
             kind: "boot".into(),
             detail: None,
@@ -768,7 +780,19 @@ pub fn run_ensure_supervisor_with(
     let status_age_ms = written.map(|w| now - w);
     let state = read_watchdog_state(home);
     let boot_at = machine_uptime_s().map(|up| now - (up * 1000.0) as i64);
-    let supervisor_alive = supervisor_runs(status.get("supervisorPid"), written);
+    let mut supervisor_alive = supervisor_runs(status.get("supervisorPid"), written);
+    // A PPM 0.27 binary install whose upgrade could not hand over keeps running from the binary this one replaced:
+    // stopped here (proven, logged) so this build starts and finishes the upgrade (`stalled_027`). Not while memory is
+    // short: then it would stay down while the start waits; the next run tries again.
+    #[cfg(windows)]
+    let finishing_027 = supervisor_alive
+        && !commit_exhausted(read_system_commit().as_ref())
+        && super::stalled_027::finish(home, &status, status_age_ms);
+    #[cfg(not(windows))]
+    let finishing_027 = false;
+    if finishing_027 {
+        supervisor_alive = false;
+    }
 
     // Fast path when PPM is up: no memory read, no config, no DB.
     let commit = if !supervisor_alive && has_status {
@@ -780,10 +804,12 @@ pub fn run_ensure_supervisor_with(
     let outcome = decide_ensure(&EnsureFacts {
         now,
         boot_at,
-        status_state: status
-            .get("state")
-            .and_then(Value::as_str)
-            .map(String::from),
+        // A 0.27 just stopped to finish its upgrade counts as a run that did not stop, whatever its status says.
+        status_state: if finishing_027 {
+            Some("running".into())
+        } else {
+            status.get("state").and_then(Value::as_str).map(String::from)
+        },
         status_age_ms,
         supervisor_alive,
         state,
@@ -825,6 +851,11 @@ pub fn run_ensure_supervisor_with(
                 "first run since the machine started"
             } else {
                 "its last run did not stop"
+            };
+            let (why, reason_text) = if finishing_027 {
+                (FINISH_027_UPGRADE, "PPM 0.27 could not restart itself after its upgrade")
+            } else {
+                (why.as_str(), reason_text)
             };
             watchdog_log(
                 home,

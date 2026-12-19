@@ -17,6 +17,7 @@ pub mod state;
 pub mod stopped_page;
 pub mod tunnel;
 pub mod ts_upgrade;
+pub(crate) mod stalled_027;
 pub mod watchdog;
 
 use crate::{
