@@ -72,6 +72,7 @@
 - Voice input no longer assumes Vietnamese: it listens for the language set in Settings → Voice; with none set, the chat mic uses your browser's language and voice messages let Whisper detect it. The clean-up's Vietnamese fixes apply to Vietnamese speech only. Existing and imported 0.27 installs keep Vietnamese.
 - The daily journal summary is written in the language of the day's work (English when unclear), not always in Vietnamese.
 - Codex fallback to Business accounts only is a per-project setting, off by default; projects that had the rule keep it.
+- linux-arm64 is not in this beta: Linux ARM machines stay on their current version.
 
 ## 0.28.0-beta.2
 
