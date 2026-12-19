@@ -390,31 +390,54 @@ fn record_owed(dir: &Path, owed: &[(PathBuf, PathBuf)], why: &str) {
     let _ = write_json(&dir.join(BROKEN_FILE), &json!({ "at": now(), "why": why, "moves": moves }));
 }
 
-/// Makes the moves a failed exchange still owes, retrying each for longer than a swap does. `Ok` when the folder is
-/// whole (nothing was owed, or everything owed is done); `Err` while it still holds parts of two builds, in which case
-/// the supervisor starts no server.
+/// A move [`repair`] owes, made without deleting anything: refused while something is at `to` (never replaced), and
+/// retried for about ten seconds while a file stays held open.
+fn move_owed(from: &Path, to: &Path) -> Result<(), String> {
+    if to.exists() {
+        return Err(format!("{} is in the way", to.display()));
+    }
+    let mut last = String::new();
+    for _ in 0..20 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("cannot move {} to {}: {last}", from.display(), to.display()))
+}
+
+/// A path the record may name: inside this folder, with no `..` (the record is a file anyone with write access to the
+/// folder could edit).
+fn inside(dir: &Path, path: &Path) -> bool {
+    path.starts_with(dir) && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Makes the moves a failed exchange still owes, in order, and stops at the first that fails: a later move made before
+/// an earlier one would put parts where the earlier one then moves them away. Nothing is deleted here. `Ok` when the
+/// folder is whole (nothing was owed, or everything owed is done); `Err` while it still holds parts of two builds, in
+/// which case the supervisor starts no server.
 pub(crate) fn repair(dir: &Path) -> Result<(), String> {
     let path = dir.join(BROKEN_FILE);
     let Some(rec) = read_json(&path) else { return Ok(()) };
     let mut left = Vec::new();
+    let mut stopped = None;
     for m in rec["moves"].as_array().cloned().unwrap_or_default() {
         let (Some(from), Some(to)) = (m[0].as_str(), m[1].as_str()) else { continue };
         let (from, to) = (PathBuf::from(from), PathBuf::from(to));
-        // Only moves inside this folder: the record is a file anyone with write access to the folder could edit.
-        if !from.starts_with(dir) || !to.starts_with(dir) {
+        if !inside(dir, &from) || !inside(dir, &to) {
             continue;
         }
+        if stopped.is_some() {
+            left.push(json!([from, to]));
+            continue;
+        }
+        // Made already (an earlier repair got this far).
         if !from.exists() && to.exists() {
             continue;
         }
-        let mut ok = false;
-        for _ in 0..6 {
-            if crate::install_parts::rename_with_retry(&from, &to).is_ok() {
-                ok = true;
-                break;
-            }
-        }
-        if !ok {
+        if let Err(e) = move_owed(&from, &to) {
+            stopped = Some(e);
             left.push(json!([from, to]));
         }
     }
@@ -426,10 +449,11 @@ pub(crate) fn repair(dir: &Path) -> Result<(), String> {
     }
     let _ = write_json(&path, &json!({ "at": now(), "why": rec["why"], "moves": left }));
     Err(format!(
-        "{} holds parts of two builds after a failed upgrade, and {} moves to put it back still fail (a file held open?); \
+        "{} holds parts of two builds after a failed upgrade, and {} moves to put it back are not made yet ({}); \
          close what holds them and start PPM again",
         dir.display(),
-        left.len()
+        left.len(),
+        stopped.unwrap_or_default()
     ))
 }
 
@@ -437,6 +461,10 @@ pub(crate) fn repair(dir: &Path) -> Result<(), String> {
 /// ([`exchange`]). `Ok(None)` when nothing usable is staged. A failed swap removes the stage, so it is never finished
 /// later as a mixed build, unless moves are owed: then nothing is deleted and [`repair`] finishes them.
 pub(crate) fn swap_in(dir: &Path, home: &Path) -> Result<Option<(String, String)>, String> {
+    // While moves are owed, some may lead into the stage: it is left exactly as it is until `repair` has made them.
+    if dir.join(BROKEN_FILE).exists() {
+        return Ok(None);
+    }
     let Some((stage, from, to)) = staged(dir) else { return Ok(None) };
     // Another home's PPM never applies, or drops, this home's stage.
     owned(dir, home)?;
@@ -444,7 +472,7 @@ pub(crate) fn swap_in(dir: &Path, home: &Path) -> Result<Option<(String, String)
     let rec = read_json(&stage.join(STAGE_RECORD)).unwrap_or(Value::Null);
     let kind = Kind::parse(rec["kind"].as_str());
     let at = rec["at"].as_u64().unwrap_or(0);
-    if !has_every_part(&stage) || now().saturating_sub(at) > STAGE_TTL_MS || dir.join(BROKEN_FILE).exists() {
+    if !has_every_part(&stage) || now().saturating_sub(at) > STAGE_TTL_MS {
         let _ = fs::remove_dir_all(&stage_root);
         return Ok(None);
     }

@@ -267,3 +267,48 @@ fn a_staged_app_records_the_version_it_belongs_to() {
     let stage = lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
     assert_eq!(read(&stage.join("app").join(crate::install_parts::APP_VERSION_FILE)), "0.28.1");
 }
+
+/// A repair that gets only half way stops at the move that fails and makes none after it: run later, it finishes in
+/// order, and the old `app/` ends up in the live folder, never moved away again.
+#[test]
+fn a_repair_that_fails_half_way_keeps_its_order_and_loses_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live = tmp.path().join("bin");
+    let (stage, prev) = (live.join(".upgrade-stage/0.28.1"), live.join(".upgrade-prev-x"));
+    build(&live, "new");
+    build(&prev, "old");
+    fs::create_dir_all(&stage).unwrap();
+    // Owed, in order: the new app/ back into the stage, then the old one into the live folder.
+    let owed = vec![(live.join("app"), stage.join("app")), (prev.join("app"), live.join("app"))];
+    record_owed(&live, &owed, "test");
+    // Something sits where the first move goes: it fails, and the second must not run.
+    put(&stage.join("app/blocker"), "x");
+    assert!(repair(&live).is_err());
+    assert_eq!(read(&live.join("app/scripts/extension-host/main.js")), "new", "the second move did not run");
+    assert_eq!(read(&prev.join("app/scripts/extension-host/main.js")), "old", "the old app/ is untouched");
+    assert!(live.join(BROKEN_FILE).exists());
+    // A swap meanwhile leaves the stage alone: the owed move still has somewhere to go.
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), None);
+    assert!(stage.exists());
+    // The blocker gone, the next repair makes both moves in order.
+    fs::remove_dir_all(stage.join("app")).unwrap();
+    repair(&live).unwrap();
+    assert_eq!(read(&live.join("app/scripts/extension-host/main.js")), "old");
+    assert!(!live.join(BROKEN_FILE).exists());
+    // And once more, with nothing owed: nothing moves.
+    repair(&live).unwrap();
+    assert_eq!(read(&live.join("app/scripts/extension-host/main.js")), "old");
+}
+
+/// The record cannot send a move outside the folder, `..` included.
+#[test]
+fn repair_ignores_a_move_that_leaves_the_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live = tmp.path().join("bin");
+    build(&live, "old");
+    let escape = live.join("..").join("elsewhere");
+    record_owed(&live, &[(live.join("web"), escape.clone())], "test");
+    repair(&live).unwrap();
+    assert!(live.join("web/index.html").exists());
+    assert!(!tmp.path().join("elsewhere").exists());
+}

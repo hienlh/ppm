@@ -848,7 +848,7 @@ pub async fn check_for_update(channel: UpdateChannel) -> UpdateCheck {
             super::upgrade_offer::note_not_offered(&version, &why);
             check.available = false;
             check.latest = None;
-            check.not_offered = Some(format!("v{version} is not offered on this machine yet: {why}"));
+            check.not_offered = Some(why.sentence(&version));
         }
     }
     check

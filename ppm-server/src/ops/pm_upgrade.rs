@@ -24,6 +24,10 @@ use std::{
 pub(crate) const RECORD: &str = ".upgrade-pm.json";
 /// How long the helper waits for the PPM processes it was named to exit before stopping them itself.
 const EXIT_WAIT: Duration = Duration::from_secs(60);
+/// How long a pending install stays good. The supervisor hands it over within seconds of the server writing it; one
+/// older than this was left by a signal that did nothing or a hand-over that failed, and a later self-replace (a memory
+/// recycle) must not run it then, when the user may have upgraded by hand since.
+const RECORD_TTL_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +48,9 @@ pub(crate) struct Record {
     /// reused by another process is never waited for or stopped (set by the supervisor).
     #[serde(default)]
     pub wait_for: Vec<Waited>,
+    /// When the server wrote it (ms since the epoch); 0 in a record from before this field, which counts as stale.
+    #[serde(default)]
+    pub at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,8 +104,24 @@ pub(crate) fn write_pending(home: &Path, install: &NpmInstall, exe: &Path, packa
         to: to.into(),
         argv: Vec::new(),
         wait_for: Vec::new(),
+        at_ms: crate::supervisor::start_reason::now_ms(),
     };
     write(&record_path(home), &rec)
+}
+
+/// Why a pending install must not run now, or `None` when it may: it was written by another version than the one
+/// running (the user has upgraded or gone back since), it is older than [`RECORD_TTL_MS`], or it is not an upgrade.
+fn stale_reason(rec: &Record, now_ms: i64, running: &str) -> Option<String> {
+    if rec.from != running {
+        return Some(format!("it was written by v{}, and v{running} runs now", rec.from));
+    }
+    if rec.at_ms <= 0 || now_ms.saturating_sub(rec.at_ms) > RECORD_TTL_MS {
+        return Some("it is older than 30 minutes".into());
+    }
+    if super::upgrade::compare_semver(&rec.from, &rec.to) >= 0 {
+        return Some(format!("v{} is not newer than v{}", rec.to, rec.from));
+    }
+    None
 }
 
 /// Drops a pending install nothing will run (its supervisor could not be told). True when there was one.
@@ -110,7 +133,21 @@ pub(crate) fn drop_pending(home: &Path) -> bool {
 /// `Ok(true)`; the caller then stops the edge and exits. `Ok(false)` when nothing is pending.
 pub(crate) fn hand_over(home: &Path, own_exe: &Path, argv: &[String], wait_for: &[u32]) -> Result<bool, String> {
     let path = record_path(home);
-    let Some(mut rec) = read(&path) else { return Ok(false) };
+    let Some(rec) = read(&path) else { return Ok(false) };
+    if let Some(why) = stale_reason(&rec, crate::supervisor::start_reason::now_ms(), super::upgrade::VERSION) {
+        log(home, "WARN", &format!("dropped a pending install of v{}: {why}", rec.to));
+        let _ = fs::remove_file(&path);
+        return Ok(false);
+    }
+    // A hand-over that fails leaves nothing behind: a later self-replace never runs this install.
+    let started = start_helper(home, &path, rec, own_exe, argv, wait_for);
+    if started.is_err() {
+        let _ = fs::remove_file(&path);
+    }
+    started
+}
+
+fn start_helper(home: &Path, path: &Path, mut rec: Record, own_exe: &Path, argv: &[String], wait_for: &[u32]) -> Result<bool, String> {
     rec.argv = argv.to_vec();
     rec.wait_for = wait_for
         .iter()
@@ -119,7 +156,7 @@ pub(crate) fn hand_over(home: &Path, own_exe: &Path, argv: &[String], wait_for: 
             Some(Waited { pid, birth: p.birth().encode() })
         })
         .collect();
-    write(&path, &rec)?;
+    write(path, &rec)?;
     let dir = home.join("upgrade");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     // Copies left by earlier upgrades (each about the size of PPM itself) go first, as far as they can.
@@ -133,7 +170,7 @@ pub(crate) fn hand_over(home: &Path, own_exe: &Path, argv: &[String], wait_for: 
     let helper = dir.join(format!("ppm-upgrader-{}.exe", rec.to));
     fs::copy(own_exe, &helper).map_err(|e| format!("cannot copy the upgrader: {e}"))?;
     let mut cmd = std::process::Command::new(&helper);
-    cmd.arg("__pm_upgrade__").arg(&path).current_dir(home).stdin(std::process::Stdio::null());
+    cmd.arg("__pm_upgrade__").arg(path).current_dir(home).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -227,6 +264,10 @@ pub(crate) fn run_helper_cli(args: &[String]) -> crate::storage::Result<()> {
 }
 
 async fn run_helper(home: &Path, rec: &Record) -> Result<String, String> {
+    // The helper is a copy of the supervisor that wrote `from`: anything else is a record this run must not act on.
+    if let Some(why) = stale_reason(rec, crate::supervisor::start_reason::now_ms(), super::upgrade::VERSION) {
+        return Err(format!("nothing was installed: the pending install of v{} is stale ({why})", rec.to));
+    }
     log(home, "INFO", &format!("waiting for PPM to exit before installing v{} with {}", rec.to, rec.method));
     let left = wait_gone(&rec.wait_for, EXIT_WAIT);
     for w in &left {
@@ -287,6 +328,7 @@ mod tests {
         assert_eq!((rec.method.as_str(), rec.from.as_str(), rec.to.as_str()), ("npm", "0.28.0", "0.28.1"));
         assert_eq!(rec.install().unwrap(), npm);
         assert!(rec.argv.is_empty() && rec.wait_for.is_empty());
+        assert!(rec.at_ms > 0, "the record says when it was written");
         // A process that is gone, or a PID now held by another process (another birth), is not waited for.
         let gone = Waited { pid: u32::MAX - 7, birth: "1:0".into() };
         assert!(still_running(&gone).is_none());
@@ -302,5 +344,41 @@ mod tests {
     fn nothing_pending_hands_nothing_over() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(hand_over(dir.path(), Path::new("/no/such/exe"), &[], &[]).unwrap(), false);
+    }
+
+    /// A pending install runs only while it is fresh, was written by the running version, and is an upgrade: a record
+    /// left behind (a signal that did nothing, a failed hand-over) is never run by a later self-replace.
+    #[test]
+    fn only_a_fresh_upgrade_written_by_the_running_version_may_run() {
+        let rec = |from: &str, to: &str, at_ms: i64| Record {
+            method: "npm".into(),
+            location: PathBuf::from("/p"),
+            package: "@hienlh/ppm".into(),
+            exe: PathBuf::from("/p/ppm.exe"),
+            from: from.into(),
+            to: to.into(),
+            argv: Vec::new(),
+            wait_for: Vec::new(),
+            at_ms,
+        };
+        let now = 10_000_000_000;
+        assert_eq!(stale_reason(&rec("0.28.1", "0.28.2", now - 5_000), now, "0.28.1"), None);
+        // The user upgraded by hand since: the old record would be a downgrade over 0.28.4.
+        assert!(stale_reason(&rec("0.28.1", "0.28.2", now - 5_000), now, "0.28.4").unwrap().contains("written by v0.28.1"));
+        assert!(stale_reason(&rec("0.28.1", "0.28.2", now - RECORD_TTL_MS - 1), now, "0.28.1").unwrap().contains("30 minutes"));
+        assert!(stale_reason(&rec("0.28.1", "0.28.2", 0), now, "0.28.1").is_some(), "a record with no time is stale");
+        assert!(stale_reason(&rec("0.28.2", "0.28.1", now), now, "0.28.2").unwrap().contains("not newer"));
+    }
+
+    #[test]
+    fn a_stale_record_is_dropped_and_nothing_is_handed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let npm = NpmInstall::Npm { prefix: dir.path().join("npm") };
+        write_pending(dir.path(), &npm, &dir.path().join("ppm.exe"), "@hienlh/ppm", "0.0.1", "0.0.2").unwrap();
+        // Written as if by v0.0.1, which is not this build: dropped, no helper copied or started.
+        let handed = hand_over(dir.path(), &std::env::current_exe().unwrap(), &[], &[]).unwrap();
+        assert!(!handed);
+        assert!(!record_path(dir.path()).exists());
+        assert!(!dir.path().join("upgrade").exists());
     }
 }

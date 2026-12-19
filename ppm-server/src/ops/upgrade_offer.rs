@@ -74,29 +74,55 @@ async fn metadata(registry: &str, name: &str, version: &str) -> Result<Option<Va
     serde_json::from_slice(&reply.body).map(Some).map_err(|e| format!("unreadable metadata for {name}@{version}: {e}"))
 }
 
+/// Why a version is not offered: the registry says it cannot be installed here, or the registry could not be asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotOffered {
+    NotInstallable(String),
+    Unchecked(String),
+}
+
+impl NotOffered {
+    /// The sentence `ppm upgrade --check` and an apply give for `version`.
+    pub(crate) fn sentence(&self, version: &str) -> String {
+        match self {
+            Self::NotInstallable(why) => format!("v{version} is not offered on this machine yet: {why}"),
+            Self::Unchecked(why) => format!("v{version} is not offered: whether it can be installed here could not be checked ({why})"),
+        }
+    }
+}
+
 /// `Ok` when `package@version` can be installed here (see the module comment), else why not.
-pub(crate) async fn installable_here(registry: &str, package: &str, version: &str) -> Result<(), String> {
-    let platform = super::upgrade::npm_platform()?;
-    let main = metadata(registry, package, version).await?.ok_or_else(|| format!("{package}@{version} is not on the registry"))?;
+pub(crate) async fn installable_here(registry: &str, package: &str, version: &str) -> Result<(), NotOffered> {
+    let platform = super::upgrade::npm_platform().map_err(NotOffered::NotInstallable)?;
+    let main = metadata(registry, package, version)
+        .await
+        .map_err(NotOffered::Unchecked)?
+        .ok_or_else(|| NotOffered::NotInstallable(format!("{package}@{version} is not on the registry")))?;
     let name = format!("{package}-{platform}");
     // The one extra request, made only when the main package names this machine's package at this version.
     let platform_meta = if main["optionalDependencies"][name.as_str()].as_str() == Some(version) {
-        metadata(registry, &name, version).await?
+        metadata(registry, &name, version).await.map_err(NotOffered::Unchecked)?
     } else {
         None
     };
-    why_not_installable(package, version, platform, &main, platform_meta.as_ref()).map_or(Ok(()), Err)
+    why_not_installable(package, version, platform, &main, platform_meta.as_ref()).map_or(Ok(()), |w| Err(NotOffered::NotInstallable(w)))
 }
 
 /// The version last logged as not offered, so the supervisor's periodic check says it once, not every time.
 static NOT_OFFERED: Mutex<Option<String>> = Mutex::new(None);
 
-/// Logs, once per version, that `version` is newer but is not offered, and why.
-pub(crate) fn note_not_offered(version: &str, why: &str) {
-    let mut last = NOT_OFFERED.lock().unwrap_or_else(|p| p.into_inner());
-    if last.as_deref() != Some(version) {
-        log_info!("upgrade", "v{version} is published but not offered on this machine: {why}");
-        *last = Some(version.to_owned());
+/// Logs that `version` is newer but is not offered, and why: a refusal once per version, a failed check each time
+/// (it is not remembered, so the refusal a later check finds is still logged).
+pub(crate) fn note_not_offered(version: &str, why: &NotOffered) {
+    match why {
+        NotOffered::NotInstallable(_) => {
+            let mut last = NOT_OFFERED.lock().unwrap_or_else(|p| p.into_inner());
+            if last.as_deref() != Some(version) {
+                log_info!("upgrade", "{}", why.sentence(version));
+                *last = Some(version.to_owned());
+            }
+        }
+        NotOffered::Unchecked(_) => log_warn!("upgrade", "{}", why.sentence(version)),
     }
 }
 

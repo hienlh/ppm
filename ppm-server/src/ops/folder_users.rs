@@ -114,11 +114,11 @@ pub(crate) fn list() -> Vec<Proc> {
 /// renames a running executable anyway.
 const SERVING_MODES: [&str; 4] = ["__supervise__", "__serve__", "__edge__", "__share_host__"];
 
-/// A process gone since the listing does not count; one whose command line cannot be read (another account's,
-/// elevated) does, since nothing shows it is not a serving PPM.
+/// A process gone since the listing does not count; one that cannot be opened or whose command line cannot be read
+/// (another account's, elevated) does while it runs, since nothing shows it is not a serving PPM.
 fn serves(pid: u32) -> bool {
     let Some(p) = crate::platform::ProcessId::from_raw(pid as i32).and_then(crate::platform::PinnedProcess::open) else {
-        return false;
+        return crate::supervisor::is_pid_running(pid);
     };
     p.cmdline_args().is_none_or(|args| args.iter().any(|a| SERVING_MODES.contains(&a.as_str())))
 }
