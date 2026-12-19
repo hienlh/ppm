@@ -58,7 +58,7 @@ fn ppm_checks_each_effect_against_the_catalog_and_writes_its_own_line() {
     let stored = checked(&db, &json!([{"setting": "assistant.timezone", "value": LONDON}, {"setting": "assistant.timezone_secondary", "value": "Asia/Saigon"}])).unwrap();
     assert_eq!(stored[0]["setting"], "assistant.timezone");
     assert_eq!(stored[0]["value"], LONDON);
-    assert!(stored[0]["label"].as_str().unwrap().starts_with("Time zone"), "the catalog's label, not the manager's: {}", stored[0]);
+    assert!(stored[0]["label"].as_str().unwrap().starts_with("PPM Assistant → Time zone"), "the catalog's label, not the manager's: {}", stored[0]);
     let line = text(&stored);
     assert!(line.starts_with(EFFECTS_PREFIX), "{line}");
     assert!(line.contains("→ Europe/London") && line.contains("→ Asia/Saigon"), "{line}");
