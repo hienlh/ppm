@@ -2365,11 +2365,17 @@ pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
             }
         }
         println!("{up_to_date}");
+        if let Some(ref why) = check.not_offered {
+            println!("  {why}");
+        }
         return;
     }
 
     let Some(target_ver) = check.latest.filter(|_| check.available) else {
         println!("{up_to_date}");
+        if let Some(ref why) = check.not_offered {
+            println!("  {why}");
+        }
         return;
     };
 

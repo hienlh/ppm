@@ -4779,6 +4779,7 @@ mod tests {
             current: "0.26.48",
             latest: Some("0.27.0-beta.2".into()),
             channel: crate::ops::upgrade::UpdateChannel::Beta,
+            not_offered: None,
         });
         let status_raw = fs::read_to_string(crate::supervisor::state::status_file(dir.path())).unwrap();
         let status_val: Value = serde_json::from_str(&status_raw).unwrap();
@@ -4794,6 +4795,7 @@ mod tests {
             current: "0.26.48",
             latest: Some("0.26.48".into()),
             channel: crate::ops::upgrade::UpdateChannel::Stable,
+            not_offered: None,
         });
         let status_raw = fs::read_to_string(crate::supervisor::state::status_file(dir.path())).unwrap();
         let status_val: Value = serde_json::from_str(&status_raw).unwrap();

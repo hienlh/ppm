@@ -103,6 +103,9 @@ pub struct UpdateCheck {
     pub current: &'static str,
     pub latest: Option<String>,
     pub channel: UpdateChannel,
+    /// A newer version the registry names but this machine is not offered, and why (`upgrade_offer`): "v0.28.1 is not
+    /// offered on this machine yet: …". `ppm upgrade --check` prints it, and an apply answers with it.
+    pub not_offered: Option<String>,
 }
 
 struct CacheEntry {
@@ -482,6 +485,7 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
                 current: VERSION,
                 latest: None,
                 channel,
+                not_offered: None,
             };
         }
     };
@@ -493,6 +497,7 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
             current: VERSION,
             latest: None,
             channel,
+            not_offered: None,
         };
     }
     // Like TS `checkForUpdate`: a non-2xx answer is only named by its status when its body does not
@@ -523,6 +528,7 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
                 current: VERSION,
                 latest,
                 channel,
+                not_offered: None,
             }
         }
         Err(e) => {
@@ -532,6 +538,7 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
                 current: VERSION,
                 latest: None,
                 channel,
+                not_offered: None,
             }
         }
     }
@@ -831,6 +838,7 @@ pub async fn check_for_update(channel: UpdateChannel) -> UpdateCheck {
             current: VERSION,
             latest: None,
             channel,
+            not_offered: None,
         };
     };
     let mut check = check_for_update_at(channel, &dist_tags_url(&package)).await;
@@ -840,6 +848,7 @@ pub async fn check_for_update(channel: UpdateChannel) -> UpdateCheck {
             super::upgrade_offer::note_not_offered(&version, &why);
             check.available = false;
             check.latest = None;
+            check.not_offered = Some(format!("v{version} is not offered on this machine yet: {why}"));
         }
     }
     check
@@ -1596,7 +1605,7 @@ pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) ->
     };
     let check = check_for_update(channel).await;
     let Some(new_version) = check.latest.filter(|_| check.available) else {
-        return Err("Already on latest version".into());
+        return Err(check.not_offered.unwrap_or_else(|| "Already on latest version".into()));
     };
     // npm owns an npm install: swapping the binary and web/ here would leave its app/ (the extension host and the
     // converters) on the old version, so the package manager that made it installs the release, as TS does.

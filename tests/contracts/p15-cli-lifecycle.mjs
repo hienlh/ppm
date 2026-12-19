@@ -952,6 +952,20 @@ for (const side of SIDES) {
     { upBeta, upBetaDev },
   );
 
+  // The main package published and this machine's platform package not yet (the window seen at 0.28.0-beta.3): Rust
+  // offers nothing until it resolves and says why (ops/upgrade_offer.rs). Rust only; the TS reference has no such check.
+  await setFakePeerState({ npmVersion: ver(1, "101"), platformPublished: false });
+  const upWindow = await runCli("rs", ["upgrade", "--check"]);
+  await setFakePeerState({ npmVersion: ver(1, "100"), platformPublished: true });
+  check(
+    "rs: upgrade --check offers nothing while the platform package is not on npm yet, and says why",
+    upWindow.exitCode === 0 &&
+      upWindow.stdout.includes(`Already on the newest stable version (v${VERSION})`) &&
+      upWindow.stdout.includes(`v${ver(1, "101")} is not offered on this machine yet: `) &&
+      upWindow.stdout.includes(`@${ver(1, "101")} is not on the registry yet`),
+    upWindow,
+  );
+
   // Exercise full binary+web swap ONLY on the writable scratch copy `/scratch/upgrade-stage/ppm-server`.
   const upApply = await runCli("rs", ["upgrade"], {}, "/scratch/upgrade-stage/ppm-server");
   const swappedBin = readFileSync("/scratch/upgrade-stage/ppm-server", "utf8");

@@ -1,46 +1,91 @@
-//! An update is offered only when this machine can install it: the release's main package must name this machine's
-//! platform package (`@hienlh/ppm-<os>-<cpu>`, npm's name for it) at exactly its own version. A release cut without one
-//! platform is then never offered on it, and no install starts that would end in "nothing was upgraded"
-//! (`upgrade_npm_install_within`) or a 404 for the tarball. TS 0.27.4 holds the same rule for the 0.27 → 0.28 offer;
-//! this is the Rust side, for 0.28 → later.
+//! An update is offered only when this machine can install it now:
+//! - the release's main package names this machine's platform package (`@hienlh/ppm-<os>-<cpu>`, npm's name for it) at
+//!   exactly its own version, and
+//! - that platform package resolves on the registry at that version, built for this OS and CPU.
 //!
-//! The platform package itself is not asked for: the release publishes every platform package before the main package
-//! that names them (`docs/release-ci.md`), and one that is missing anyway still fails its install safely.
+//! The second half matters in a real window: at 0.28.0-beta.3 the main package was visible about nine minutes before
+//! the platform packages. Offered then, an install would fail (safely, but not smoothly). A release cut without one
+//! platform is never offered on it either. TS 0.27.4 holds the same rule for the 0.27 → 0.28 offer; this is the Rust
+//! side, for 0.28 → later.
 //!
-//! `check_for_update` (the supervisor's check, `ppm upgrade`, Settings → Updates and `apply`) asks this once dist-tags
-//! name a newer version; a failure to reach the registry counts as "no update yet", like a failed dist-tags read.
+//! Cost: one request for the main package's metadata, and one more for the platform package's only when the main one
+//! names it. Both are part of `check_for_update`, so they are cached wherever its answer is (the status route's
+//! five-minute cache). A failure to reach the registry counts as "no update yet", like a failed dist-tags read.
 use crate::notifications::http;
 use serde_json::Value;
 use std::sync::Mutex;
 
 const META_TIMEOUT_SECS: u64 = 10;
 
-/// Why `package@version` cannot be installed on `platform` (npm's name for this machine, `linux-x64`), read from the main
-/// package's metadata for that version; `None` when it can.
-pub(crate) fn why_not_installable(package: &str, version: &str, platform: &str, main: &Value) -> Option<String> {
+/// The names in an `os`/`cpu` field, which npm allows as one string or an array of them.
+fn listed(field: &Value) -> Vec<&str> {
+    match field {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Why `package@version` cannot be installed on `platform` (npm's name for this machine, `linux-x64`), from the main
+/// package's metadata for that version and the platform package's (`None` when the registry does not have it yet);
+/// `None` when it can.
+pub(crate) fn why_not_installable(
+    package: &str,
+    version: &str,
+    platform: &str,
+    main: &Value,
+    platform_meta: Option<&Value>,
+) -> Option<String> {
     if main["name"].as_str() != Some(package) || main["version"].as_str() != Some(version) {
         return Some(format!("the registry's answer does not describe {package}@{version}"));
     }
     // Exactly the release's own version: a range or another version is not this release's build.
     let name = format!("{package}-{platform}");
-    (main["optionalDependencies"][name.as_str()].as_str() != Some(version))
-        .then(|| format!("v{version} has no build for {platform} yet"))
+    if main["optionalDependencies"][name.as_str()].as_str() != Some(version) {
+        return Some(format!("it has no build for {platform}"));
+    }
+    let Some(meta) = platform_meta else {
+        return Some(format!("{name}@{version} is not on the registry yet (try again in a few minutes)"));
+    };
+    if meta["name"].as_str() != Some(name.as_str()) || meta["version"].as_str() != Some(version) {
+        return Some(format!("the registry's answer does not describe {name}@{version}"));
+    }
+    let (os, cpu) = platform.split_once('-').unwrap_or((platform, ""));
+    for (key, want) in [("os", os), ("cpu", cpu)] {
+        let names = listed(&meta[key]);
+        // A package that lists no os/cpu restricts nothing; one that does must include this machine's.
+        if !names.is_empty() && !names.contains(&want) {
+            return Some(format!("{name}@{version} is not built for {platform}"));
+        }
+    }
+    None
+}
+
+/// `{registry}/<name>/<version>`: `Ok(None)` when the registry has no such version.
+async fn metadata(registry: &str, name: &str, version: &str) -> Result<Option<Value>, String> {
+    let url = format!("{registry}/{}/{version}", name.replace('/', "%2f"));
+    let reply = http::send("GET", &url, &[("Accept", "application/json")], None, META_TIMEOUT_SECS, true).await?;
+    if reply.status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&reply.status) {
+        return Err(format!("the registry answered HTTP {} for {name}@{version}", reply.status));
+    }
+    serde_json::from_slice(&reply.body).map(Some).map_err(|e| format!("unreadable metadata for {name}@{version}: {e}"))
 }
 
 /// `Ok` when `package@version` can be installed here (see the module comment), else why not.
 pub(crate) async fn installable_here(registry: &str, package: &str, version: &str) -> Result<(), String> {
     let platform = super::upgrade::npm_platform()?;
-    let url = format!("{registry}/{}/{version}", package.replace('/', "%2f"));
-    let reply = http::send("GET", &url, &[("Accept", "application/json")], None, META_TIMEOUT_SECS, true).await?;
-    if reply.status == 404 {
-        return Err(format!("v{version} is not on the registry"));
-    }
-    if !(200..300).contains(&reply.status) {
-        return Err(format!("npm metadata for {package}@{version}: HTTP {}", reply.status));
-    }
-    let main: Value =
-        serde_json::from_slice(&reply.body).map_err(|e| format!("npm metadata for {package}@{version}: {e}"))?;
-    why_not_installable(package, version, platform, &main).map_or(Ok(()), Err)
+    let main = metadata(registry, package, version).await?.ok_or_else(|| format!("{package}@{version} is not on the registry"))?;
+    let name = format!("{package}-{platform}");
+    // The one extra request, made only when the main package names this machine's package at this version.
+    let platform_meta = if main["optionalDependencies"][name.as_str()].as_str() == Some(version) {
+        metadata(registry, &name, version).await?
+    } else {
+        None
+    };
+    why_not_installable(package, version, platform, &main, platform_meta.as_ref()).map_or(Ok(()), Err)
 }
 
 /// The version last logged as not offered, so the supervisor's periodic check says it once, not every time.
@@ -68,32 +113,56 @@ mod tests {
         json!({ "name": PKG, "version": version, "optionalDependencies": deps })
     }
 
+    fn platform_meta(platform: &str, version: &str, os: Value, cpu: Value) -> Value {
+        json!({ "name": format!("{PKG}-{platform}"), "version": version, "os": os, "cpu": cpu })
+    }
+
     #[test]
-    fn a_release_naming_this_machines_package_at_its_own_version_is_installable() {
+    fn a_release_with_this_machines_package_published_is_installable() {
         let main = main_with(&["linux-x64", "darwin-arm64", "win32-x64"], "0.28.1");
-        assert_eq!(why_not_installable(PKG, "0.28.1", "win32-x64", &main), None);
-        assert_eq!(why_not_installable(PKG, "0.28.1", "linux-x64", &main), None);
+        let plat = platform_meta("win32-x64", "0.28.1", json!(["win32"]), json!(["x64"]));
+        assert_eq!(why_not_installable(PKG, "0.28.1", "win32-x64", &main, Some(&plat)), None);
+        // npm allows os and cpu as a plain string too.
+        let plat = platform_meta("win32-x64", "0.28.1", json!("win32"), json!("x64"));
+        assert_eq!(why_not_installable(PKG, "0.28.1", "win32-x64", &main, Some(&plat)), None);
+        // A platform package that lists no os/cpu restricts nothing.
+        let plat = json!({ "name": format!("{PKG}-win32-x64"), "version": "0.28.1" });
+        assert_eq!(why_not_installable(PKG, "0.28.1", "win32-x64", &main, Some(&plat)), None);
+    }
+
+    /// The beta.3 window: the main package is on the registry, this machine's platform package not yet.
+    #[test]
+    fn the_main_package_published_before_the_platform_package_is_not_offered_yet() {
+        let main = main_with(&["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64", "win32-x64"], "0.28.1");
+        let why = why_not_installable(PKG, "0.28.1", "linux-x64", &main, None).unwrap();
+        assert!(why.contains("@hienlh/ppm-linux-x64@0.28.1 is not on the registry yet"), "{why}");
     }
 
     #[test]
     fn a_release_cut_without_this_platform_is_not_offered() {
         // The linux-arm64 case: three platforms built, linux in the main package's os, none for this CPU.
         let main = main_with(&["linux-x64", "darwin-arm64", "darwin-x64"], "0.28.1");
-        let why = why_not_installable(PKG, "0.28.1", "linux-arm64", &main).unwrap();
+        let why = why_not_installable(PKG, "0.28.1", "linux-arm64", &main, None).unwrap();
         assert!(why.contains("no build for linux-arm64"), "{why}");
         // A TS-style main package with no platform packages at all.
         let ts = json!({ "name": PKG, "version": "0.28.1" });
-        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &ts).is_some());
+        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &ts, None).is_some());
     }
 
     #[test]
-    fn a_platform_package_named_at_another_version_or_a_wrong_answer_is_not_offered() {
+    fn a_platform_package_at_another_version_or_for_another_system_is_not_offered() {
+        // A range or another version in optionalDependencies is not the release's own build.
         let mut main = main_with(&["linux-x64"], "0.28.1");
         main["optionalDependencies"][format!("{PKG}-linux-x64")] = json!("^0.28.0");
-        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &main).unwrap().contains("no build"));
-        main["optionalDependencies"][format!("{PKG}-linux-x64")] = json!("0.28.0");
-        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &main).is_some());
-        let other = main_with(&["linux-x64"], "0.28.0");
-        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &other).unwrap().contains("does not describe"));
+        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &main, None).unwrap().contains("no build"));
+        let main = main_with(&["linux-x64"], "0.28.1");
+        let wrong_cpu = platform_meta("linux-x64", "0.28.1", json!(["linux"]), json!(["arm64"]));
+        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &main, Some(&wrong_cpu)).unwrap().contains("not built for"));
+        let wrong_os = platform_meta("linux-x64", "0.28.1", json!(["darwin"]), json!(["x64"]));
+        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &main, Some(&wrong_os)).is_some());
+        let other_version = platform_meta("linux-x64", "0.28.0", json!(["linux"]), json!(["x64"]));
+        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &main, Some(&other_version)).is_some());
+        let other_main = main_with(&["linux-x64"], "0.28.0");
+        assert!(why_not_installable(PKG, "0.28.1", "linux-x64", &other_main, None).unwrap().contains("does not describe"));
     }
 }

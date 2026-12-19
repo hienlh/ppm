@@ -15,6 +15,10 @@ const state = {
   npmStatus: 503,
   npmVersion: null,
   npmNext: null,
+  // Whether the platform packages of the versions the dist-tags name resolve on the registry (metadata only). ppm-rs
+  // offers a version only when this machine's does (ops/upgrade_offer.rs), so it is true unless a case opens the window
+  // where the main package is published and the platform packages not yet.
+  platformPublished: true,
   // ppm-rs's release: its platform package at `releaseVersion` (npm, `<NPM_PACKAGE>-<platform>`).
   releasePresent: false,
   releaseBadIntegrity: false,
@@ -126,19 +130,25 @@ Bun.serve({
     if (meta && !meta[3].endsWith(".tgz")) {
       state.releaseMetaHits++;
       const [, base, platform, version] = meta;
-      if (!state.releasePresent || version !== state.releaseVersion) {
+      const released = state.releasePresent && version === state.releaseVersion;
+      const advertised = state.platformPublished && state.npmStatus === 200
+        && (version === state.npmVersion || version === state.npmNext);
+      if (!released && !advertised) {
         return Response.json({ error: "Not found" }, { status: 404 });
       }
-      const art = currentArtifact();
       const name = `${base}-${platform}`;
       const file = `${name.split("/").pop()}-${version}.tgz`;
+      const [os, cpu] = platform.split("-");
+      // An advertised version that is not the release carries no artifact: its tarball is a 404, as before.
+      const integrity = !released
+        ? `sha512-${Buffer.alloc(64).toString("base64")}`
+        : state.releaseBadIntegrity ? `sha512-${Buffer.alloc(64).toString("base64")}` : currentArtifact().integrity;
       return Response.json({
         name,
         version,
-        dist: {
-          tarball: `https://registry.npmjs.org/${name}/-/${file}`,
-          integrity: state.releaseBadIntegrity ? `sha512-${Buffer.alloc(64).toString("base64")}` : art.integrity,
-        },
+        os: [os],
+        cpu: [cpu],
+        dist: { tarball: `https://registry.npmjs.org/${name}/-/${file}`, integrity },
       });
     }
     const main = decodeURIComponent(url.pathname).match(MAIN_PACKAGE);

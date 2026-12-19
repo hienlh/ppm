@@ -2,9 +2,10 @@
 // certificate the server is told to trust (CURL_CA_BUNDLE):
 // - `GET https://registry.npmjs.org/-/package/@hienlh%2fppm/dist-tags`, with the JSON in the file DIST_TAGS_FILE (read
 //   on every request, so a test can move a tag);
-// - `GET https://registry.npmjs.org/@hienlh%2fppm/<version>`, the main package's metadata for that version, read from
-//   the fake registry at REGISTRY (a 404 for a version it does not hold), which ops/upgrade_offer.rs checks names this
-//   machine's platform package before the version is offered.
+// - `GET https://registry.npmjs.org/@hienlh%2fppm/<version>` and `…/@hienlh%2fppm-<platform>/<version>`, a package's
+//   metadata for one version, read from the fake registry at REGISTRY (a 404 for a version it does not hold), which
+//   ops/upgrade_offer.rs checks before the version is offered: the main package names this machine's platform package,
+//   and that package resolves.
 // A CONNECT to any other host is refused and recorded. Every request line is appended to the file in ASKED_LOG.
 //
 //   bun npm-dist-tags-peer.mjs <proxy port> <tls port> <cert> <key>
@@ -24,9 +25,9 @@ Bun.serve({
     // A percent-escape is case-insensitive, and curl sends `%2F`.
     const path = decodeURIComponent(url.pathname);
     if (path === "/-/package/@hienlh/ppm/dist-tags") return new Response(readFileSync(process.env.DIST_TAGS_FILE), { headers: { "content-type": "application/json" } });
-    const version = path.match(/^\/@hienlh\/ppm\/([^/]+)$/)?.[1];
+    const [, name, version] = path.match(/^\/(@hienlh\/ppm(?:-[a-z0-9]+-[a-z0-9]+)?)\/([^/]+)$/) ?? [];
     if (version) {
-      const doc = await fetch(`${process.env.REGISTRY}/@hienlh%2fppm`).then((r) => (r.ok ? r.json() : null));
+      const doc = await fetch(`${process.env.REGISTRY}/${name.replace("/", "%2f")}`).then((r) => (r.ok ? r.json() : null));
       const meta = doc?.versions?.[version];
       if (meta) return Response.json(meta);
     }

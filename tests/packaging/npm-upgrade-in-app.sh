@@ -4,10 +4,13 @@
 # current version A and a next beta B (the same binary, its package versions moved, a marker byte appended). `ppm` is
 # installed globally at A, once with `npm install -g --prefix`, once with `bun install -g`, and started outside the
 # package. Its update check reaches "registry.npmjs.org" through a fake HTTPS peer (npm-dist-tags-peer.mjs) whose
-# `next` tag names B, and which reads the main package's metadata for a version from the fake registry. Then:
-# - with `next` on a version the registry does not have, no update is offered and apply installs nothing (A stays);
-# - with `next` on C, a release whose main package names no package for this machine (a release cut without one
-#   platform), no update is offered either (ops/upgrade_offer.rs, the rule TS 0.27.4 holds too);
+# `next` tag names B, and which reads a package's metadata for a version from the fake registry. Then, before B, no
+# update is offered and apply installs nothing (A stays), with the reason, when `next` is on (ops/upgrade_offer.rs, the
+# rule TS 0.27.4 holds too):
+# - a version the registry does not have;
+# - C, a release whose main package names no package for this machine (a release cut without one platform);
+# - D, a release whose main package names this machine's package but that package is not published yet (the window
+#   seen at 0.28.0-beta.3, when the main package was visible minutes before the platform packages);
 # - with `next` on B, POST /api/upgrade/apply runs that package manager on that same install and answers success, after which the platform
 #   package beside the running binary is B (marker byte included) while the old binary kept running.
 # The server is `__serve__` (no supervisor), so the answer says to restart by hand.
@@ -52,11 +55,21 @@ m.version = v;
 m.optionalDependencies = { [`${m.name}-${process.argv[3]}`]: v };
 require("fs").writeFileSync(f, JSON.stringify(m, null, 2));
 ' "$scratch/c/packages/ppm/package.json" "$c" "$other"
+# D: only a main package, naming this machine's platform package, which is not published.
+d="${a%-*}-beta.996"
+mkdir -p "$scratch/d/packages"
+cp -r "$scratch/a/packages/ppm" "$scratch/d/packages/ppm"
+node -e '
+const f = process.argv[1], v = process.argv[2], m = require(f);
+m.version = v;
+m.optionalDependencies = { [`${m.name}-${process.argv[3]}`]: v };
+require("fs").writeFileSync(f, JSON.stringify(m, null, 2));
+' "$scratch/d/packages/ppm/package.json" "$d" "$here"
 mkdir -p "$scratch/tarballs"
 : >"$scratch/npmrc-empty"
-for d in "$scratch"/a/packages/* "$scratch"/b/packages/* "$scratch"/c/packages/*; do
-  (cd "$d" && NPM_CONFIG_USERCONFIG="$scratch/npmrc-empty" npm pack --offline --ignore-scripts --pack-destination "$scratch/tarballs" >/dev/null 2>&1) \
-    || fail "npm pack $d"
+for p in "$scratch"/a/packages/* "$scratch"/b/packages/* "$scratch"/c/packages/* "$scratch"/d/packages/*; do
+  (cd "$p" && NPM_CONFIG_USERCONFIG="$scratch/npmrc-empty" npm pack --offline --ignore-scripts --pack-destination "$scratch/tarballs" >/dev/null 2>&1) \
+    || fail "npm pack $p"
 done
 bash "$repo/tests/packaging/fake-registry-sdk.sh" "$scratch/tarballs" || fail "packing the SDK"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=registry.npmjs.org -addext subjectAltName=DNS:registry.npmjs.org \
@@ -79,7 +92,7 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --setenv NO_PROXY localhost,127.0.0.1 --setenv no_proxy localhost,127.0.0.1 \
     --setenv CURL_CA_BUNDLE /scratch/peer.pem \
     --setenv DIST_TAGS_FILE /scratch/dist-tags.json --setenv ASKED_LOG /scratch/asked.log \
-    --setenv PORT "$port" --setenv A "$a" --setenv B "$b" --setenv C "$c" --setenv HERE "$here" \
+    --setenv PORT "$port" --setenv A "$a" --setenv B "$b" --setenv C "$c" --setenv D "$d" --setenv HERE "$here" \
     --setenv REGISTRY "http://127.0.0.1:$port" \
     /bin/bash -c '
       set -euo pipefail
@@ -109,17 +122,19 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
         answer=$(curl -fs -H "$auth" "$base/api/upgrade?refresh=1")
         echo "$answer" | grep -q "\"installMethod\":\"$how\"" || fail "$how: installMethod: $answer"
 
-        # A version the registry does not have, and a release with no package for this machine: neither is offered,
-        # and apply installs nothing.
-        for missing in "${A%-*}-beta.998" "$C"; do
+        # A version the registry does not have, a release with no package for this machine, and one whose package for
+        # this machine is not published yet: none is offered, and apply installs nothing and says why.
+        for pair in "${A%-*}-beta.998|is not on the registry" "$C|has no build for $HERE" "$D|@hienlh/ppm-$HERE@$D is not on the registry yet"; do
+          missing=${pair%%|*} why=${pair#*|}
           printf "{\"latest\":\"0.27.9\",\"next\":\"%s\"}" "$missing" >/scratch/dist-tags.json
           answer=$(curl -fs -H "$auth" "$base/api/upgrade?refresh=1")
           echo "$answer" | grep -q "\"availableVersion\":null" || { cat /scratch/asked.log 2>/dev/null | tail -8; fail "$how: $missing was offered: $answer"; }
           answer=$(curl -s -X POST -H "$auth" "$base/api/upgrade/apply")
-          echo "$answer" | grep -q "Already on latest version" || { grep -i -e registry -e upgrade -e npm "$log" | tail -8; fail "$how: apply did not refuse $missing: $answer"; }
+          echo "$answer" | grep -qF "v$missing is not offered on this machine yet" || { grep -i -e registry -e upgrade -e npm "$log" | tail -8; fail "$how: apply did not refuse $missing with the reason: $answer"; }
+          echo "$answer" | grep -qF "$why" || fail "$how: the refusal of $missing does not say \"$why\": $answer"
           grep -q "\"version\": \"$A\"" "$pkg/package.json" || fail "$how: refusing $missing changed the platform package"
           kill -0 "$server" || fail "$how: the server died refusing $missing"
-          echo "PASS $how: $missing is not offered and apply installs nothing; $A stays"
+          echo "PASS $how: $missing is not offered and apply installs nothing, saying \"$why\"; $A stays"
         done
 
         printf "{\"latest\":\"0.27.9\",\"next\":\"%s\"}" "$B" >/scratch/dist-tags.json
@@ -143,7 +158,7 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
       [ -L /scratch/bun/bin/ppm ] || fail "bun installed no ppm command"
       run bun "/scratch/bun/install/global/node_modules/@hienlh/ppm-$HERE" "$((PORT + 4))"
 
-      others=$(grep -vi -e "^CONNECT registry.npmjs.org:443 " -e "^GET /-/package/@hienlh%2fppm/dist-tags$" -e "^GET /@hienlh%2fppm/[^/]*$" /scratch/asked.log || true)
+      others=$(grep -vi -e "^CONNECT registry.npmjs.org:443 " -e "^GET /-/package/@hienlh%2fppm/dist-tags$" -e "^GET /@hienlh%2fppm[^/]*/[^/]*$" /scratch/asked.log || true)
       [ -z "$others" ] || fail "the server asked the HTTPS peer for something else: $others"
     '
 echo "PASS in-app upgrade of npm and bun installs ($a -> $b, offline)"
