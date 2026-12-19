@@ -177,8 +177,30 @@ try {
     await pg.getByText("Machine status").first().scrollIntoViewIfNeeded();
     await pg.screenshot({ path: join(out, `${device}-machine-status-card.png`) });
     assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1), false, device + ": no sideways scroll");
-    await ctx.close();
     ok(device + " card");
+
+    // The watched machines field in Settings → PPM Assistant → Digest & quiet hours: shows the saved list, is the
+    // height design-guidelines §3 gives a text control (28px desktop, 26px phone), and saves an edit.
+    await pg.goto(`${base}/?openSettings=assistant`);
+    await waitFor(device + ": the digest tab", async () => (await pg.locator('[data-testid="assistant-settings-tab-digest"]').count()) > 0, 30000);
+    await pg.locator('[data-testid="assistant-settings-tab-digest"]').first().click();
+    const field = pg.locator("[data-watched-machines]:visible").first();
+    await waitFor(device + ": the watched machines field", async () => (await field.count()) > 0 && (await field.inputValue()) === `${watch}, no-such-box-e2e`, 30000);
+    const box = await field.boundingBox();
+    assert.equal(Math.round(box.height), device === "phone" ? 26 : 28, device + ": text control height");
+    if (device === "desktop") {
+      await field.fill(`${watch}, no-such-box-e2e, extra-box-e2e`);
+      await field.press("Enter");
+      await waitFor("the field's edit saved", async () => ((await call("GET", "/api/assistant/settings"))[1]?.settings?.watched_machines ?? []).length === 3, 15000);
+      await field.fill(`${watch}, no-such-box-e2e`);
+      await field.press("Enter");
+      await waitFor("the field's second edit saved", async () => ((await call("GET", "/api/assistant/settings"))[1]?.settings?.watched_machines ?? []).length === 2, 15000);
+    }
+    await field.scrollIntoViewIfNeeded();
+    await pg.screenshot({ path: join(out, `${device}-watched-machines-field.png`) });
+    assert.equal(await pg.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1), false, device + ": no sideways scroll in Settings");
+    await ctx.close();
+    ok(device + " watched machines field");
   }
 
   // 5. Tailscale failing: the machines line says unknown; memory and disks still show.

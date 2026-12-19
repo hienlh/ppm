@@ -226,32 +226,61 @@ fn disks_line(s: &Snapshot, r: &Reading<Vec<Disk>>, now: i64, tz: &TimeZone) -> 
     Some(format!("- {} disks{}: {}.", s.host, measured(r.at, now, tz), each.join("; ")))
 }
 
+/// At most this many lines for the watched machines, so the whole block stays within six lines.
+const MAX_MACHINE_LINES: usize = 3;
+
+fn machine_name(m: &Machine) -> String {
+    match &m.host {
+        Some(h) if !h.eq_ignore_ascii_case(&m.name) => format!("{} ({})", h, m.name),
+        _ => m.name.clone(),
+    }
+}
+
+fn machine_line(m: &Machine, at: &str, now: i64, tz: &TimeZone) -> String {
+    let name = machine_name(m);
+    match m.online {
+        None => format!("- {name}: not found among the Tailscale machines (check the watched_machines setting)."),
+        Some(true) => match (m.since, m.back_after_ms) {
+            (Some(since), Some(off)) => format!("- {name}{at}: online, back since {} after {} offline.", clock(since, tz), duration_text(off)),
+            _ => format!("- {name}{at}: online."),
+        },
+        Some(false) => match m.since {
+            Some(since) => format!("- {name}{at}: OFFLINE since {} ({}).", clock(since, tz), age(now, since)),
+            None => format!("- {name}{at}: OFFLINE."),
+        },
+    }
+}
+
+/// A line per watched machine while there are at most three. With more, the online ones share one line
+/// ("Online at 20:40: a, b, c"), and only machines offline or not found get a line of their own; past the three-line cap
+/// the rest of those share a last line.
 fn machine_lines(r: &Reading<Vec<Machine>>, now: i64, tz: &TimeZone) -> Vec<String> {
     let machines = match &r.value {
         Err(e) => return vec![format!("- Watched machines: unknown (could not read Tailscale: {e}).")],
         Ok(m) => m,
     };
-    machines
-        .iter()
-        .map(|m| {
-            let name = match &m.host {
-                Some(h) if !h.eq_ignore_ascii_case(&m.name) => format!("{} ({})", h, m.name),
-                _ => m.name.clone(),
-            };
-            let at = measured(r.at, now, tz);
-            match m.online {
-                None => format!("- {name}: not found among the Tailscale machines (check the watched_machines setting)."),
-                Some(true) => match (m.since, m.back_after_ms) {
-                    (Some(since), Some(off)) => format!("- {name}{at}: online, back since {} after {} offline.", clock(since, tz), duration_text(off)),
-                    _ => format!("- {name}{at}: online."),
-                },
-                Some(false) => match m.since {
-                    Some(since) => format!("- {name}{at}: OFFLINE since {} ({}).", clock(since, tz), age(now, since)),
-                    None => format!("- {name}{at}: OFFLINE."),
-                },
-            }
-        })
-        .collect()
+    let at = measured(r.at, now, tz);
+    if machines.len() <= MAX_MACHINE_LINES {
+        return machines.iter().map(|m| machine_line(m, &at, now, tz)).collect();
+    }
+    let online: Vec<String> = machines.iter().filter(|m| m.online == Some(true)).map(machine_name).collect();
+    let others: Vec<&Machine> = machines.iter().filter(|m| m.online != Some(true)).collect();
+    let mut lines = Vec::new();
+    if !online.is_empty() {
+        lines.push(format!("- Online{at}: {}.", online.join(", ")));
+    }
+    let room = MAX_MACHINE_LINES - lines.len();
+    if others.len() <= room {
+        lines.extend(others.iter().map(|m| machine_line(m, &at, now, tz)));
+    } else {
+        lines.extend(others[..room - 1].iter().map(|m| machine_line(m, &at, now, tz)));
+        let rest: Vec<String> = others[room - 1..]
+            .iter()
+            .map(|m| format!("{} ({})", machine_name(m), if m.online.is_none() { "not found" } else { "OFFLINE" }))
+            .collect();
+        lines.push(format!("- Also offline or not found{at}: {}.", rest.join(", ")));
+    }
+    lines
 }
 
 /// The live-state entry of an Assistant turn, or `None` before the first reading.
@@ -605,6 +634,27 @@ mod tests {
         assert!(text.contains("- Hieren's MacBook Pro (hienlh-mbp) at 20:40: online, back since 12:40 after 8 h 25 min offline."), "{text}");
         assert!(text.contains("- contabo at 20:40: OFFLINE since 17:40 (3 h ago)."), "{text}");
         assert!(text.contains("- nas: not found among the Tailscale machines (check the watched_machines setting)."), "{text}");
+    }
+
+    #[test]
+    fn more_than_three_machines_share_lines_so_the_block_stays_within_six() {
+        let m = |name: &str, online: Option<bool>| Machine { name: name.into(), host: None, online, since: None, back_after_ms: None };
+        let mut s = snap();
+        s.machines = Some(Reading { at: NOW, value: Ok(vec![m("a", Some(true)), m("b", Some(false)), m("c", Some(true)), m("d", None), m("e", Some(true))]) });
+        let text = render(&s, &[], NOW, Some("UTC")).unwrap();
+        let machine_lines: Vec<&str> = text.lines().skip(3).collect();
+        assert_eq!(machine_lines, vec!["- Online at 20:40: a, c, e.", "- b at 20:40: OFFLINE.", "- d: not found among the Tailscale machines (check the watched_machines setting)."]);
+        assert!(text.lines().count() <= 6, "{text}");
+        // More problems than room: the rest share the last line.
+        s.machines = Some(Reading { at: NOW, value: Ok(vec![m("a", Some(true)), m("b", Some(false)), m("c", None), m("d", Some(false)), m("e", Some(true))]) });
+        let text = render(&s, &[], NOW, Some("UTC")).unwrap();
+        let machine_lines: Vec<&str> = text.lines().skip(3).collect();
+        assert_eq!(machine_lines, vec!["- Online at 20:40: a, e.", "- b at 20:40: OFFLINE.", "- Also offline or not found at 20:40: c (not found), d (OFFLINE)."]);
+        // None online: three problem lines at most.
+        s.machines = Some(Reading { at: NOW, value: Ok((0..5).map(|i| m(&format!("m{i}"), Some(false))).collect()) });
+        let text = render(&s, &[], NOW, Some("UTC")).unwrap();
+        assert_eq!(text.lines().count(), 6, "{text}");
+        assert!(text.ends_with("- Also offline or not found at 20:40: m2 (OFFLINE), m3 (OFFLINE), m4 (OFFLINE)."), "{text}");
     }
 
     #[test]
