@@ -269,7 +269,7 @@ pub(super) async fn attach_session(
         if session.is_empty() {
             return Err(api::bad("sessionId is required"));
         }
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let state_lock = lock_state();
         let mut input = read::load(&s, &name, &path, &slug)?;
         let state_dir = state_dir(&s, &path);
         fs::create_dir_all(&state_dir).map_err(internal)?;
@@ -288,6 +288,8 @@ pub(super) async fn attach_session(
         let mut temp = tempfile::NamedTempFile::new_in(&state_dir).map_err(internal)?;
         serde_json::to_writer(&mut temp, &input["state"]).map_err(internal)?;
         let view = tokio::runtime::Handle::current().block_on(read::view(input))?;
+        // The binding and the state file go together, in a transaction that holds no render.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,NULL) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=NULL", rusqlite::params![session, name, slug])?;
         temp.persist(&target).map_err(internal)?;
         if let Err(e) = tx.commit() {
@@ -298,6 +300,7 @@ pub(super) async fn attach_session(
             }
             return Err(e.into());
         }
+        drop(state_lock);
         let _ = s.events.send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
         Ok(view)
     }).await
@@ -345,11 +348,11 @@ pub(crate) fn create_in_project(
     let session: String = field(&b, "sessionId").chars().take(200).collect();
     let state_dir = state_dir(s, path);
     fs::create_dir_all(&state_dir).map_err(internal)?;
+    let state_lock = lock_state();
     let binding = if session.is_empty() {
         None
     } else {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let previous=tx.query_row("SELECT slug FROM spec_session_bindings WHERE project=? AND session_id IN (?,(SELECT id FROM codex_sessions WHERE thread_id=?),(SELECT thread_id FROM codex_sessions WHERE id=?))",rusqlite::params![name,session,session,session],|r|r.get::<_,String>(0)).optional()?;
+        let previous=db.query_row("SELECT slug FROM spec_session_bindings WHERE project=? AND session_id IN (?,(SELECT id FROM codex_sessions WHERE thread_id=?),(SELECT thread_id FROM codex_sessions WHERE id=?))",rusqlite::params![name,session,session,session],|r|r.get::<_,String>(0)).optional()?;
         if let Some(bound) =
             previous.filter(|v| valid(v) && state_dir.join(format!("{v}.json")).is_file())
         {
@@ -358,7 +361,7 @@ pub(crate) fn create_in_project(
                 format!("This chat already drives the spec \"{bound}\""),
             ));
         }
-        Some(tx)
+        Some(())
     };
     let (slug, dir) = reserve(&parent, &base)?;
     let mut reservation = Reservation {
@@ -409,14 +412,15 @@ pub(crate) fn create_in_project(
     serde_json::to_writer(&mut temp, &state).map_err(internal)?;
     temp.persist(state_dir.join(format!("{slug}.json")))
         .map_err(internal)?;
-    if let Some(tx) = binding {
-        let result=tx.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,NULL) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=NULL",rusqlite::params![session,name,slug]).and_then(|_|tx.commit());
+    if binding.is_some() {
+        let result=db.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,NULL) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=NULL",rusqlite::params![session,name,slug]);
         if let Err(e) = result {
             fs::remove_file(state_dir.join(format!("{slug}.json"))).map_err(internal)?;
             return Err(e.into());
         }
     }
     reservation.committed = true;
+    drop(state_lock);
     let _ = s
         .events
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
@@ -449,6 +453,17 @@ fn state_dir(s: &Server, path: &str) -> PathBuf {
     s.home
         .join("specs")
         .join(&format!("{:x}", Sha256::digest(path.as_bytes()))[..16])
+}
+
+/// One change of a spec's state at a time: each tool reads the state file, renders it (`read::view` runs bun, up to
+/// 10 s), and writes it back. This used to be the database's write lock (`BEGIN IMMEDIATE` around the whole step), which
+/// made every other write in PPM wait behind a render. Every writer of spec state and of `spec_session_bindings` lives
+/// in this module, so an in-process lock keeps them in turn as before; a step's own database writes take a short
+/// transaction of their own. Never take it twice on one thread (a step that calls another step drops it first).
+static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn lock_state() -> std::sync::MutexGuard<'static, ()> {
+    STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

@@ -308,8 +308,8 @@ pub(super) async fn task_check(
     let run = report(&s, &path, &command, 300).await?;
     let result=api::db(s.clone(),{
         let (s,name,slug,id)=(s.clone(),name.clone(),slug.clone(),id.clone());
-        move|db|{
-            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        move|_db|{
+            let state_lock=super::lock_state();
             let mut input=read::load(&s,&name,&path,&slug)?;
             if input["state"]["tasks"][&id]!=task["run"] || input["state"]["approvals"]!=view["approvals"] || tasks::hash_tests(&s,&name,&path,&task)?!=hashes{
                 return Err(conflict(format!("Task {id} changed state while its tests ran.")));
@@ -330,7 +330,7 @@ pub(super) async fn task_check(
             input["state"]["updatedAt"]=json!(now);
             tasks::persist(&s,&path,&slug,&input["state"])?;
             input["format"]=Value::Null;
-            tx.commit()?;
+            drop(state_lock);
             if let Some(runs)=input["taskRuns"].as_object_mut(){runs.remove(&id);}
             let spec=handle.block_on(read::view(input))?;
             let v=&run["verdict"];

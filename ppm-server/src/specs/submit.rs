@@ -109,7 +109,7 @@ pub(super) fn apply_with_by(
 ) -> Result<Value, Failure> {
     let path = api::project_path(db, name)?;
     if approve && phase == "drawing" {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let state_lock = super::lock_state();
         let mut input = read::load(s, name, &path, slug)?;
         if input["state"]["designSlug"]
             .as_str()
@@ -134,7 +134,7 @@ pub(super) fn apply_with_by(
         let handle = tokio::runtime::Handle::current();
         let spec = handle.block_on(read::view(input))?;
         tasks::persist(s, &path, slug, &state)?;
-        tx.commit()?;
+        drop(state_lock);
         let _ = s
             .events
             .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
@@ -143,7 +143,7 @@ pub(super) fn apply_with_by(
     if !matches!(phase, "requirements" | "design" | "tasks") {
         return Err(api::bad("Unknown phase"));
     }
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let state_lock = super::lock_state();
     let mut input = read::load(s, name, &path, slug)?;
     input["format"] = json!(if approve { "approve" } else { "submit" });
     input["phase"] = json!(phase);
@@ -183,7 +183,7 @@ pub(super) fn apply_with_by(
     input["format"] = Value::Null;
     let spec = handle.block_on(read::view(input))?;
     tasks::persist(s, &path, slug, &state)?;
-    tx.commit()?;
+    drop(state_lock);
     let _ = s
         .events
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
@@ -239,8 +239,8 @@ pub(super) async fn undo_action(
 
 async fn undo(s: Server, name: String, target: UndoTarget) -> api::Reply {
     api::db(s.clone(), move |db| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let path = tx.query_row("SELECT path FROM projects WHERE name=?",[&name],|r|r.get::<_,String>(0))
+        let state_lock = super::lock_state();
+        let path = db.query_row("SELECT path FROM projects WHERE name=?",[&name],|r|r.get::<_,String>(0))
             .optional()?.ok_or_else(||Failure(StatusCode::NOT_FOUND,match target {
                 UndoTarget::Record(_)=>format!("No project named \"{name}\""),
                 _=>format!("Project not found: {name}"),
@@ -248,7 +248,7 @@ async fn undo(s: Server, name: String, target: UndoTarget) -> api::Reply {
         let (slug,phase,record)=match target {
             UndoTarget::Phase{slug,phase}=>(slug,phase,None),
             UndoTarget::Record(id)=>{
-                let (slug,action,phase,undone)=tx.query_row("SELECT spec_slug,action,phase,undone_at FROM manager_approvals WHERE id=? AND project_key=?",rusqlite::params![id,path],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?))).optional()?.ok_or_else(||Failure(StatusCode::NOT_FOUND,"Unknown action".into()))?;
+                let (slug,action,phase,undone)=db.query_row("SELECT spec_slug,action,phase,undone_at FROM manager_approvals WHERE id=? AND project_key=?",rusqlite::params![id,path],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?))).optional()?.ok_or_else(||Failure(StatusCode::NOT_FOUND,"Unknown action".into()))?;
                 let phase=phase.filter(|s|!s.is_empty() && action=="approve").ok_or_else(||Failure(StatusCode::CONFLICT,"Only an approval can be taken back; the rest is done in the Spec pane.".into()))?;
                 if undone.is_some() {return Err(Failure(StatusCode::CONFLICT,"That approval was already taken back.".into()));}
                 if phase=="drawing" {return Err(Failure(StatusCode::CONFLICT,"A drawing's approval is taken back by changing the drawing or approving it again in the Spec pane.".into()));}
@@ -289,6 +289,8 @@ async fn undo(s: Server, name: String, target: UndoTarget) -> api::Reply {
         state["updatedAt"] = json!(format!("{:.3}",jiff::Timestamp::now()));
         let saved = state.clone();
         let spec = handle.block_on(read::view(input))?;
+        // The record and the state file go together, in a transaction that holds no render.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let recorded = tx.execute(
             "UPDATE manager_approvals SET undone_at=?4 WHERE id=(SELECT id FROM manager_approvals
              WHERE project_key=?1 AND spec_slug=?2 AND phase=?3 AND (?5 IS NULL OR id=?5) AND action='approve' AND undone_at IS NULL
@@ -297,6 +299,7 @@ async fn undo(s: Server, name: String, target: UndoTarget) -> api::Reply {
         )? != 0;
         tasks::persist(&s,&path,&slug,&saved)?;
         tx.commit()?;
+        drop(state_lock);
         let _ = s.events.send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
         if recorded {
             let _ = s.events.send(json!({"type":"assistant:manager_spec_actions_changed","projectName":name}).to_string());

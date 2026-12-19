@@ -191,8 +191,13 @@ pub(super) async fn tracked_status(project: &str) -> &'static str {
     }
 }
 
-pub(super) fn update(project: &str, text: &str, change: &str) -> Result<(), Failure> {
-    let status = tokio::runtime::Handle::current().block_on(tracked_status(project));
+/// `known` is `tracked_status(project)` asked before the caller opened its database transaction: git can take up to
+/// 5 s, and every other write in PPM would wait behind it. Without it git is asked here.
+pub(super) fn update(project: &str, text: &str, change: &str, known: Option<&'static str>) -> Result<(), Failure> {
+    let status = match known {
+        Some(status) => status,
+        None => tokio::runtime::Handle::current().block_on(tracked_status(project)),
+    };
     if status != "untracked" {
         return if change == "declined" {
             Ok(())

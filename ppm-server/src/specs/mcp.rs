@@ -494,7 +494,7 @@ async fn call(
         }else if let Some((slug,task))=bound{
             if open_design {
                 if task.is_some(){return Ok(text_result("A task chat does not open the drawing; the spec's own chat does.",true));}
-                let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let state_lock=super::lock_state();
                 let mut input=read::load(&s,&project,&path,&slug)?;
                 let view=tokio::runtime::Handle::current().block_on(read::view(input.clone()))?;
                 if view["needsDrawing"]!=true{return Ok(text_result("The requirements do not say \"UI: yes\", so this spec has no drawing.",true));}
@@ -516,7 +516,7 @@ async fn call(
                     tasks::persist(&s,&path,&slug,&input["state"])?;
                     let _=s.events.send(json!({"type":"spec:changed","projectName":project,"slug":slug}).to_string());
                 }
-                tx.commit()?;
+                drop(state_lock);
                 let _=s.events.send(json!({"type":"spec:open-design","projectName":project,"slug":slug,"designSlug":drawing}).to_string());
                 // ppm-rs improvement (docs/deviations.md): with a manager chat that manages specs, the
                 // drawing goes to it like a document; an existing drawing is ready at once.

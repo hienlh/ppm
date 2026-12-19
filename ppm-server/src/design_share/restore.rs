@@ -122,9 +122,10 @@ pub(crate) async fn apply(
     }
     let _held = crate::design_comments::store::lock_by_name(&s, &name, &slug).await?;
     let state = s.clone();
+    // No database write lock: the design's own lock (`_held`) keeps every change to it and to its share links in turn,
+    // and the whole tree is read, copied and swapped below, which must not hold up every other write in PPM.
     api::db(s, move |db| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let project = api::project_path(&tx, &name)?;
+        let project = api::project_path(db, &name)?;
         let root = snapshots::root(&state, &project, &slug)?;
         recover(&root)?;
         if !snapshots::history(&root)?
@@ -138,7 +139,7 @@ pub(crate) async fn apply(
         }
         let before = Tree::read(&root)?;
         let previous = snapshots::take(
-            &tx,
+            db,
             &project,
             &slug,
             &root,
@@ -168,7 +169,6 @@ pub(crate) async fn apply(
         journal.phase = "swapping".into();
         journal.save(&dot)?;
         finish(&root, &journal)?;
-        tx.commit()?;
         let _=state.events.send(json!({"type":"design:history_changed","projectName":name,"slug":slug}).to_string());
         let _=state.events.send(json!({"type":"design:list_changed","projectName":name}).to_string());
         Ok(api::ok(json!({"restored":id,"previousStateId":previous})))

@@ -133,7 +133,7 @@ pub(super) async fn update(
 ) -> Result<Value, Failure> {
     api::db(s.clone(), move |db| {
         let path = api::project_path(db, &name)?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let state_lock = super::lock_state();
         let mut input = read::load(&s, &name, &path, &slug)?;
         let state = &mut input["state"];
         let changed = apply(state);
@@ -146,7 +146,7 @@ pub(super) async fn update(
         if let Some(state) = pending {
             persist(&s, &path, &slug, &state)?;
         }
-        tx.commit()?;
+        drop(state_lock);
         if changed {
             let _ = s
                 .events
@@ -197,7 +197,7 @@ pub(super) fn start_in_project(
     session: &str,
 ) -> Result<Value, Failure> {
     let path = api::project_path(db, name)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let state_lock = super::lock_state();
     let mut input = read::load(s, name, &path, slug)?;
     let handle = tokio::runtime::Handle::current();
     input["format"] = json!("start");
@@ -228,11 +228,9 @@ pub(super) fn start_in_project(
     let now = format!("{:.3}", jiff::Timestamp::now());
     let state = &mut input["state"];
     let mut run = json!({"status":"running","startedAt":now,"startHashes":hashes});
+    let bind = !session.is_empty() && state["sessionId"] != session;
     if !session.is_empty() {
         run["sessionId"] = json!(session);
-        if state["sessionId"] != session {
-            tx.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=excluded.task_id",rusqlite::params![session,name,slug,id])?;
-        }
     }
     state["tasks"][id] = run;
     state["updatedAt"] = json!(now);
@@ -246,8 +244,12 @@ pub(super) fn start_in_project(
     };
     let state = state.clone();
     let view = handle.block_on(read::view(input))?;
+    // Written once the render is done: no write lock is held across it.
+    if bind {
+        db.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=excluded.task_id",rusqlite::params![session,name,slug,id])?;
+    }
     persist(s, &path, slug, &state)?;
-    tx.commit()?;
+    drop(state_lock);
     let _ = s
         .events
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
@@ -279,7 +281,7 @@ pub(super) fn finish_in_project(
     summary: &str,
 ) -> Result<Value, Failure> {
     let path = api::project_path(db, name)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let state_lock = super::lock_state();
     let mut input = read::load(s, name, &path, slug)?;
     input["format"] = json!("done");
     input["task"] = json!(id);
@@ -301,7 +303,7 @@ pub(super) fn finish_in_project(
         write_tasks(s, name, &path, slug, decision["doc"].as_str().unwrap())?;
     }
     persist(s, &path, slug, &input["state"])?;
-    tx.commit()?;
+    drop(state_lock);
     let _ = s
         .events
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());

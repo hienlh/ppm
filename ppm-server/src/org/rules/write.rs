@@ -164,6 +164,11 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
         Some(key) => Some(s.rules_guard.lock(key).await),
         None => None,
     };
+    // Asked before the transaction, under the same rules lock: git must not run while the write lock is held.
+    let tracked = match lock_key.as_ref().filter(|key| std::path::Path::new(key.as_str()).is_dir()) {
+        Some(key) => Some((key.clone(), managed_file::tracked_status(key).await)),
+        None => None,
+    };
     let result = api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (kind,id,before)=if let Some(name)=&project {
@@ -217,7 +222,8 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
                 Some(text)
             };
             if let Some(disk_text) = disk_text {
-                managed_file::update(&id, disk_text, change)?;
+                let known = tracked.as_ref().filter(|(key, _)| *key == id).map(|(_, status)| *status);
+                managed_file::update(&id, disk_text, change, known)?;
             }
         }
         if managed {

@@ -43,6 +43,11 @@ pub(crate) async fn undo(s: &Server, change_id: i64, opts: UndoOpts) -> Result<U
     let lock = api::db(s.clone(), move |db| Ok(log::get(db, change_id)?
         .and_then(|r| r["after"]["id"].as_str().map(str::to_owned)))).await?;
     let _guard = match &lock { Some(key) => Some(s.rules_guard.lock(key).await), None => None };
+    // Asked before the transaction, under the same rules lock: git must not run while the write lock is held.
+    let tracked = match lock.as_ref().filter(|key| std::path::Path::new(key.as_str()).is_dir()) {
+        Some(key) => Some((key.clone(), managed_file::tracked_status(key).await)),
+        None => None,
+    };
     let result = api::db(s.clone(), move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let row = log::get(&tx, change_id)?.ok_or_else(|| api::bad("No such change"))?;
@@ -57,7 +62,8 @@ pub(crate) async fn undo(s: &Server, change_id: i64, opts: UndoOpts) -> Result<U
         let now = jiff::Timestamp::now().as_millisecond();
         let managed = kind == "project" && tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)", [&id], |r| r.get::<_, bool>(0))?;
         if managed {
-            managed_file::update(&id, text, "user_edit")?;
+            let known = tracked.as_ref().filter(|(key, _)| *key == id).map(|(_, status)| *status);
+            managed_file::update(&id, text, "user_edit", known)?;
             let state = guard::StoredRules { approved: Some(text.into()), accepted: Some(text.into()), approved_at: Some(now), ..Default::default() };
             guard::write_project_rules_tx(&tx, &id, &state, "user_edit", "user", text, now)?;
         } else { write::write_user_layer_tx(&tx, kind, &id, text, "user_edit", now)?; }
