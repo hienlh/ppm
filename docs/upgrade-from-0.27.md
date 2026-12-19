@@ -141,3 +141,33 @@ version reads its project and settings again.
 The folder now has both `ppm.db` (0.27's, newer) and `ppm-rs.db.after-0.28`. 0.28 sees only `ppm.db` and imports it
 again, under a new backup name. If `ppm-rs.db` was left in place, 0.28 refuses to start: it says to rename
 `ppm-rs.db` aside (to import 0.27's data again), or rename `ppm.db` aside (to keep 0.28's data).
+
+## No 0.28 build for this machine: PPM goes back to 0.27.4 by itself
+
+0.27.0–0.27.3 offer 0.28 to any machine, including one 0.28 has no build for (Linux arm64 at 0.28.0). npm then
+installs the main package and skips the platform package, and the same happens anywhere while the registry has the
+main package but not yet the platform package. 0.28's launchers (`bin/ppm.js`, and `src/services/supervisor.ts` /
+`src/index.ts`, which 0.27's autostart runs) would have nothing to start.
+
+Instead they call `bin/missing-platform-selfheal.cjs` (source: `scripts/npm-launcher/missing-platform-selfheal.cjs`):
+
+1. It installs `@hienlh/ppm@0.27.4` (or the exact version in `PPM_SELFHEAL_VERSION`) with the manager that installed
+   this copy, decided as 0.27.3+ decides it: bun's global folder means `bun install -g`, an npm prefix (with npm's
+   `ppm` launcher in it) means that prefix's npm with `npm_config_prefix` set.
+2. It then runs the same entry of 0.27.4 with the same arguments: `ppm start` stays `ppm start`, and the supervisor
+   the autostart unit asked for is 0.27.4's supervisor, so the service comes back as it was.
+3. It prints and logs (`[selfheal]` in `ppm.log`) "0.28 has no build for this machine yet; PPM went back to 0.27.4",
+   writes `selfheal-0.28.json` in the PPM folder (from, to, method, result), and leaves a `.restart-reason` so
+   0.27.4's restart news gives the same reason.
+
+The data is not touched: 0.28 never started, so the folder still holds 0.27's `ppm.db`. It does **not** heal, and
+prints the way back instead, exiting 1, when:
+- 0.28 data exists (`ppm-rs.db` in `PPM_RS_HOME`, the PPM folder or `~/.ppm-rs`): follow "Going back to 0.27" above;
+- this copy is not an npm or bun global install;
+- it already tried for this 0.28 version and failed (or was killed half-way), or succeeded less than 10 minutes ago:
+  it never retries by itself. Delete `selfheal-0.28.json` to let it try again, or run the printed command;
+- it was itself started by a heal (`PPM_SELFHEAL_FROM`), or another heal holds `selfheal-0.28.lock`.
+
+Tests: `tests/unit/packaging/missing-platform-selfheal.test.ts` (the decision, npm/bun on Linux and Windows layouts),
+and `tests/packaging/npm-selfheal-e2e.sh` (in a container: 0.27.3 presses Upgrade to a 0.28.0 whose platform package
+is withheld, and ends on 0.27.4 with its data; then the refusals, for real).
