@@ -196,33 +196,19 @@ pub(crate) struct NoteRow {
     pub updated_at: i64,
 }
 
-/// UTC `YYYY-MM-DD` matching `new Date(ms).toISOString().slice(0, 10)`.
-fn utc_day(ms: i64) -> String {
-    let days = ms.div_euclid(86_400_000);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// `- #id · YYYY-MM-DD (N days ago) · text`: the age moves once a day, so this snapshotted entry is not resent every turn.
-fn note_line(note: &NoteRow, now_ms: i64) -> String {
+/// `- #id · YYYY-MM-DD (yesterday) · text`: the date and the age in calendar days of the user's zone. Every line changes
+/// at local midnight, so this snapshotted entry is sent again at most once a day.
+fn note_line(note: &NoteRow, now_ms: i64, tz: &jiff::tz::TimeZone) -> String {
     format!(
-        "- #{} · {} ({}) · {}",
+        "- #{} · {} · {}",
         note.id,
-        utc_day(note.updated_at),
-        crate::assistant::age_text::age_in_days(now_ms, note.updated_at),
+        crate::assistant::age_text::date_and_day_age(now_ms, note.updated_at, tz),
         clean_event_text(&note.text, NOTE_MAX_CHARS * 10)
     )
 }
 
-pub(crate) fn notebook_context_entry(notes: &[NoteRow], now_ms: i64) -> Option<String> {
+pub(crate) fn notebook_context_entry(notes: &[NoteRow], now_ms: i64, zone: Option<&str>) -> Option<String> {
+    let (tz, _) = crate::assistant::age_text::user_zone(zone);
     if notes.is_empty() {
         return None;
     }
@@ -237,7 +223,7 @@ pub(crate) fn notebook_context_entry(notes: &[NoteRow], now_ms: i64) -> Option<S
     ] {
         if !list.is_empty() {
             let mut section = vec![heading.to_owned()];
-            section.extend(list.into_iter().map(|n| note_line(n, now_ms)));
+            section.extend(list.into_iter().map(|n| note_line(n, now_ms, &tz)));
             parts.push(section.join("\n"));
         }
     }

@@ -10,7 +10,8 @@
 //! memory is read then, worded as the chat's own gate. Quiet hours and the hourly cap can hold news for an hour, and a
 //! frozen "7.5 GB free now" read an hour later made the Assistant tell the user the machine was out of memory.
 use super::wake::{WakeItem, WakeSource};
-use crate::tasks::child_alerts::alerts::{memory_wait_news_text, MemoryWaitNews};
+use crate::tasks::child_alerts::alerts::{memory_wait_news_text, LiveWait, MemoryWaitNews};
+use std::collections::HashMap;
 use serde_json::json;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -25,10 +26,12 @@ pub(crate) struct Binding {
     pub canon: Arc<dyn Fn(&str) -> String + Send + Sync>,
     /// Called with the main session when news arrives, so the queue looks for it now.
     pub on_news: Arc<dyn Fn(&str) + Send + Sync>,
-    /// Whether this chat still waits for free memory now.
-    pub still_waiting: Arc<dyn Fn(&str) -> bool + Send + Sync>,
-    /// The machine's free memory now, in MB (`None` when it cannot be read).
+    /// What this chat's wait asks for now, or `None` when it no longer waits.
+    pub live_wait: Arc<dyn Fn(&str) -> Option<LiveWait> + Send + Sync>,
+    /// The machine's free commit now, in MB (`None` when it cannot be read).
     pub free_mb: Arc<dyn Fn() -> Option<i64> + Send + Sync>,
+    /// Whether that much free commit is below the memory guard's warning floor: the machine itself is short.
+    pub machine_low: Arc<dyn Fn(i64) -> bool + Send + Sync>,
     /// The clock, in ms.
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -92,9 +95,28 @@ impl MemoryWaitNewsSource {
         self.items.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| !gone.iter().any(|g| g.key == p.news.key));
     }
 
-    /// Drops the lines about chats that no longer wait: there is nothing left to tell about them.
-    fn prune(&self, binding: &Binding) {
-        self.items.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| (binding.still_waiting)(&p.news.session_id));
+    /// Reads each pending chat's live wait (with the items lock released: the lookup takes other locks), drops the
+    /// chats that no longer wait, and keeps only the newest line per chat, since one line is told per chat.
+    fn prune(&self, binding: &Binding) -> HashMap<String, LiveWait> {
+        let ids: Vec<String> = {
+            let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<String> = items.iter().map(|p| p.news.session_id.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        let live: HashMap<String, LiveWait> = ids.into_iter().filter_map(|id| (binding.live_wait)(&id).map(|w| (id, w))).collect();
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        items.retain(|p| live.contains_key(&p.news.session_id));
+        let mut newest: HashMap<String, (i64, String)> = HashMap::new();
+        for p in items.iter() {
+            let e = newest.entry(p.news.session_id.clone()).or_insert((p.news.at, p.news.key.clone()));
+            if p.news.at >= e.0 {
+                *e = (p.news.at, p.news.key.clone());
+            }
+        }
+        items.retain(|p| newest.get(&p.news.session_id).is_some_and(|(_, k)| *k == p.news.key));
+        live
     }
 }
 
@@ -104,7 +126,7 @@ impl WakeSource for MemoryWaitNewsSource {
     }
     fn sessions(&self) -> Vec<String> {
         let Some((main, binding)) = self.main() else { return vec![] };
-        self.prune(&binding);
+        let _ = self.prune(&binding);
         if self.size() > 0 { vec![main] } else { vec![] }
     }
     fn pending(&self, session_id: &str) -> Vec<WakeItem> {
@@ -112,22 +134,23 @@ impl WakeSource for MemoryWaitNewsSource {
         if (binding.canon)(session_id) != (binding.canon)(&main) {
             return vec![];
         }
-        self.prune(&binding);
+        let live = self.prune(&binding);
         let (now, free) = ((binding.now)(), (binding.free_mb)());
-        self.items
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|p| {
-                let n = &p.news;
-                WakeItem {
+        let low = free.is_some_and(|mb| (binding.machine_low)(mb));
+        let pending: Vec<MemoryWaitNews> = self.items.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.news.clone()).collect();
+        pending
+            .into_iter()
+            .filter_map(|n| {
+                let w = live.get(&n.session_id)?;
+                let text = memory_wait_news_text(&n, w, now, free, low);
+                Some(WakeItem {
                     key: n.key.clone(),
                     at: n.at,
                     urgent: false,
                     cap_exempt: false,
                     watch: None,
-                    news: Some(json!({"kind": "memory_wait", "key": n.key, "project": n.project_name, "sessionId": n.session_id, "at": n.at, "text": memory_wait_news_text(n, now, free)})),
-                }
+                    news: Some(json!({"kind": "memory_wait", "key": n.key, "project": n.project_name, "sessionId": n.session_id, "at": n.at, "text": text})),
+                })
             })
             .collect()
     }
@@ -175,23 +198,42 @@ mod tests {
         }
     }
 
-    /// Delivered an hour after it was noticed, with 10.8 GB free by then (11059 MB).
+    /// Delivered an hour after it was noticed, with 10.8 GB free commit by then (11059 MB), above the warning floor.
     const DELIVERED: i64 = AT + 60 * 60_000;
-    const DELIVERED_TEXT: &str = "Chat \"Build\" (child-chat-1): still waiting for free memory (memory_wait) after 90 min. It asked for 12 GB free before its heavy job: that is the chat's own safety gate, not the machine running out of memory; 10.8 GB are free as this news is delivered";
+    const HEAD: &str = "Chat \"Build\" (child-chat-1): still waiting for free memory (memory_wait) after 90 min. It asked for 12 GB of free commit before its heavy job: that is the chat's own gate";
+    const DELIVERED_TEXT: &str = "Chat \"Build\" (child-chat-1): still waiting for free memory (memory_wait) after 90 min. It asked for 12 GB of free commit before its heavy job: that is the chat's own gate; the machine is not short of memory: 10.8 GB free commit (what the gate measures) as this news is delivered";
 
-    fn bound_with(source: &MemoryWaitNewsSource, scheduled: Arc<Mutex<Vec<String>>>, waiting: Arc<Mutex<bool>>) {
+    /// The state a test sets: whether the chat still waits (and for how much), and the machine's free commit.
+    #[derive(Clone)]
+    struct World {
+        needs: Arc<Mutex<Option<String>>>,
+        free: Arc<Mutex<Option<i64>>>,
+    }
+
+    fn world() -> World {
+        World { needs: Arc::new(Mutex::new(Some("12".into()))), free: Arc::new(Mutex::new(Some(11_059))) }
+    }
+
+    fn bound_with(source: &MemoryWaitNewsSource, scheduled: Arc<Mutex<Vec<String>>>, w: World) {
+        let (needs, free) = (w.needs.clone(), w.free.clone());
         source.bind(Some(Binding {
             main_session: Arc::new(|| Some("assistant-main-1".into())),
             canon: Arc::new(|id| id.to_owned()),
             on_news: Arc::new(move |id| scheduled.lock().unwrap().push(id.to_owned())),
-            still_waiting: Arc::new(move |_| *waiting.lock().unwrap()),
-            free_mb: Arc::new(|| Some(11_059)),
+            live_wait: Arc::new(move |_| needs.lock().unwrap().clone().map(|n| LiveWait { needs_gb: n, note: String::new() })),
+            free_mb: Arc::new(move || *free.lock().unwrap()),
+            // The memory guard's warning floor in these tests: 6 GB.
+            machine_low: Arc::new(|mb| mb < 6 * 1024),
             now: Arc::new(|| DELIVERED),
         }));
     }
 
     fn bound(source: &MemoryWaitNewsSource, scheduled: Arc<Mutex<Vec<String>>>) {
-        bound_with(source, scheduled, Arc::new(Mutex::new(true)));
+        bound_with(source, scheduled, world());
+    }
+
+    fn text_of(item: &WakeItem) -> String {
+        item.news.as_ref().unwrap()["text"].as_str().unwrap().to_owned()
     }
 
     #[test]
@@ -234,14 +276,46 @@ mod tests {
     #[test]
     fn a_wait_that_ended_before_delivery_is_not_told() {
         let source = MemoryWaitNewsSource::default();
-        let waiting = Arc::new(Mutex::new(true));
-        bound_with(&source, Arc::default(), waiting.clone());
+        let w = world();
+        bound_with(&source, Arc::default(), w.clone());
         source.add(vec![line()]);
         assert_eq!(source.sessions(), vec!["assistant-main-1"]);
-        *waiting.lock().unwrap() = false;
+        *w.needs.lock().unwrap() = None;
         assert!(source.sessions().is_empty());
         assert!(source.pending("assistant-main-1").is_empty());
         assert_eq!(source.size(), 0);
+    }
+
+    /// A real shortage is still said as one, and a reading that failed says so: the gate wording never hides either.
+    #[test]
+    fn a_low_machine_and_an_unreadable_one_are_said_as_they_are() {
+        let source = MemoryWaitNewsSource::default();
+        let w = world();
+        bound_with(&source, Arc::default(), w.clone());
+        source.add(vec![line()]);
+        *w.free.lock().unwrap() = Some(3_174);
+        assert_eq!(text_of(&source.pending("assistant-main-1")[0]), format!("{HEAD}; the machine is low on memory too: 3.1 GB free commit as this news is delivered"));
+        *w.free.lock().unwrap() = None;
+        assert_eq!(text_of(&source.pending("assistant-main-1")[0]), format!("{HEAD}; free memory could not be read just now"));
+    }
+
+    /// The gate is read from the live wait (a chain that asks again with another amount says the new one), and a chat
+    /// with two lines pending (the first telling and the repeat) is told once, with the newest.
+    #[test]
+    fn the_live_gate_is_told_once_per_chat() {
+        let source = MemoryWaitNewsSource::default();
+        let w = world();
+        bound_with(&source, Arc::default(), w.clone());
+        let mut again = line();
+        again.key = "memwait:child-chat-1:1:2".into();
+        again.at = AT + 30 * 60_000;
+        source.add(vec![line(), again.clone()]);
+        *w.needs.lock().unwrap() = Some("16".into());
+        let items = source.pending("assistant-main-1");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, again.key);
+        assert!(text_of(&items[0]).contains("It asked for 16 GB of free commit"), "{}", text_of(&items[0]));
+        assert_eq!(source.size(), 1);
     }
 
     #[test]

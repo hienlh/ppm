@@ -840,11 +840,22 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
                     queue.schedule(id);
                 }
             }),
-            // A wait asked under another id the chat went by (a Codex thread id) is the same chat's, as the alerts read it.
-            still_waiting: Arc::new(move |id| {
-                ws.memory_waits.is_waiting(id) || ws.memory_waits.list().iter().any(|w| ws.chats.canonical_of(&w.session_id) == id)
+            // The chat's live wait. A wait asked under another id the chat went by (a Codex thread id) is the same chat's,
+            // as the alerts read it.
+            live_wait: Arc::new(move |id| {
+                ws.memory_waits.list().into_iter().find(|w| w.session_id == id || ws.chats.canonical_of(&w.session_id) == id).map(|w| {
+                    crate::tasks::child_alerts::alerts::LiveWait {
+                        needs_gb: crate::memory_guard::config::fmt_gb_number(w.free_gb),
+                        note: crate::tasks::child_alerts::alerts::note_suffix(&w),
+                    }
+                })
             }),
             free_mb: Arc::new(|| crate::metrics::read_system_commit().map(|c| c.free_mb)),
+            // The memory guard's warning floor for this machine (its defaults, scaled to the machine's commit limit).
+            machine_low: Arc::new(|mb| {
+                let floor = crate::memory_guard::config::memory_guard_settings(&serde_json::json!({})).warn_free_gb;
+                crate::memory_guard::config::below_free_gb(mb, floor)
+            }),
             now: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
         }
     }));

@@ -128,25 +128,38 @@ pub(crate) fn memory_wait_text(w: &MemoryWait, waited_ms: i64, free_mb: Option<i
 }
 
 /// "; its note: '…'" when the chat left a note with its wait, else "".
-fn note_suffix(w: &MemoryWait) -> String {
+pub(crate) fn note_suffix(w: &MemoryWait) -> String {
     match w.note.as_deref().map(str::trim) {
         Some(n) if !n.is_empty() => format!("; its note: '{}'", cleaned_detail(w.note.as_deref().unwrap_or(""), MAX_QUOTED_CHARS)),
         _ => String::new(),
     }
 }
 
+/// What a wait asks for now: the free memory it needs ("12") and its note suffix, read from the live wait at delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveWait {
+    pub needs_gb: String,
+    pub note: String,
+}
+
 /// The Assistant's line about a memory wait, measured when the news is delivered rather than when it was noticed
 /// (ppm/404: news held an hour by quiet hours said "7.5 GB free now", and the Assistant told the user the machine was out
-/// of memory while 10.8 GB were free). It says the amount is the chat's own gate, not a machine limit.
-pub(crate) fn memory_wait_news_text(n: &MemoryWaitNews, now: i64, free_mb_now: Option<i64>) -> String {
-    let free = free_mb_now.map_or_else(|| "free memory could not be read just now".to_owned(), |mb| format!("{} GB are free as this news is delivered", gb(mb)));
-    format!(
-        "Chat {}: still waiting for free memory (memory_wait) after {} min. It asked for {} GB free before its heavy job: that is the chat's own safety gate, not the machine running out of memory; {free}{}",
+/// of memory while 10.8 GB were free). The figure is free commit, the number the gate measures, named as such. Whether
+/// the machine itself is short comes from the memory guard's own warning floor (`machine_low`), so a real shortage is
+/// still said as one.
+pub(crate) fn memory_wait_news_text(n: &MemoryWaitNews, live: &LiveWait, now: i64, free_mb_now: Option<i64>, machine_low: bool) -> String {
+    let head = format!(
+        "Chat {}: still waiting for free memory (memory_wait) after {} min. It asked for {} GB of free commit before its heavy job: that is the chat's own gate",
         n.chat,
         minutes(now - n.since),
-        n.needs_gb,
-        n.note
-    )
+        live.needs_gb
+    );
+    let state = match free_mb_now {
+        None => "; free memory could not be read just now".to_owned(),
+        Some(mb) if machine_low => format!("; the machine is low on memory too: {} GB free commit as this news is delivered", gb(mb)),
+        Some(mb) => format!("; the machine is not short of memory: {} GB free commit (what the gate measures) as this news is delivered", gb(mb)),
+    };
+    format!("{head}{state}{}", live.note)
 }
 
 #[derive(Default)]

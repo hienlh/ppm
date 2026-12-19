@@ -758,6 +758,9 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                 None
             };
 
+            // The user's zone: the Assistant's `Now:` line and the notebook's dates and day ages are read in it.
+            let zone = if is_assistant && !slash { crate::assistant::card_notes::entry::assistant_zone(db) } else { None };
+
             let notebook_entry = if is_assistant && !slash {
                 let notes = db
                     .prepare("SELECT id, text, source, unverified, updated_at FROM assistant_notes ORDER BY id")
@@ -776,15 +779,12 @@ pub(crate) async fn prepare_for_turn(server: &Server, input: TurnInput<'_>) -> P
                         .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
                     });
                 notes.and_then(|list| {
-                    entries::notebook_context_entry(&list, now_ms)
+                    entries::notebook_context_entry(&list, now_ms, zone.as_deref())
                         .or_else(|| has_notebook_before.then(|| entries::NOTEBOOK_EMPTY_ENTRY.to_owned()))
                 })
             } else {
                 None
             };
-
-            // The user's zone, for the Assistant's `Now:` line.
-            let zone = if is_assistant && !slash { crate::assistant::card_notes::entry::assistant_zone(db) } else { None };
 
             Ok((manager_entry, org_entry, task_news, managers_entry, notebook_entry, zone))
         })
@@ -1055,6 +1055,9 @@ mod tests {
                 assert!(ctx.contains(w), "{sid}: {ctx}");
             }
             assert!(ctx.contains(CARD_ANSWERS_HEADING) && ctx.contains("7dc143d8"), "{sid} must carry the answer: {ctx}");
+            // ppm/404: wake, schedule and session turns carry the clock too, last in the block.
+            let now = ctx.rfind("\n\nNow: ").unwrap_or_else(|| panic!("{sid}: the Now line: {ctx}"));
+            assert!(!ctx[now + 2..].contains("\n\n"), "{sid}: the Now line comes last: {ctx}");
             // Told once: the next turn, whoever opens it, has nothing new to say.
             let next = started(prepare_for_turn(&r.server, turn(sid, "ppm", Some(news))).await);
             assert!(!next.contains(CARD_ANSWERS_HEADING), "{sid}: {next}");
@@ -1409,18 +1412,19 @@ mod tests {
         assert!(with(None).contains(&manager_language_rule(None)));
         assert_ne!(with(Some(ReplyLanguage::English)), vi);
 
-        // Read three days after the notes were written: each line says its date and its age in days.
+        // Read three days after the notes were written (2026-01-01T00:00Z; no zone set, so UTC): each line says its date
+        // and its age in calendar days.
         let read_at = 1_767_225_600_000 + 3 * 86_400_000;
         let nb = entries::notebook_context_entry(&[
             entries::NoteRow { id: 1, text: "User <tag>".into(), source: "user".into(), unverified: false, updated_at: 1_767_225_600_000 },
             entries::NoteRow { id: 2, text: "Own fact".into(), source: "assistant".into(), unverified: false, updated_at: 1_767_225_600_000 },
             entries::NoteRow { id: 3, text: "Away\u{200b} note".into(), source: "assistant".into(), unverified: true, updated_at: 1_767_225_600_000 },
-        ], read_at)
+        ], read_at, None)
         .unwrap();
         assert!(nb.contains("- #1 · 2026-01-01 (3 days ago) · User ‹tag›"));
         assert!(nb.contains("Your notes:\n- #2 · 2026-01-01 (3 days ago) · Own fact"));
         assert!(nb.contains("Unverified notes (written while the user was away, from reports):\n- #3 · 2026-01-01 (3 days ago) · Away⟨U+200B⟩ note"));
-        assert_eq!(entries::notebook_context_entry(&[], read_at), None);
+        assert_eq!(entries::notebook_context_entry(&[], read_at, None), None);
 
         let empty_mgrs = entries::assistant_managers_context_entry(&[]);
         assert!(empty_mgrs.contains("No project has a manager chat yet."));
