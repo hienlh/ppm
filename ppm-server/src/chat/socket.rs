@@ -15991,7 +15991,9 @@ mod mode_tests;
 #[path = "socket_picks_tests.rs"]
 mod picks_tests;
 
-#[cfg(test)]
+// Unix only: its fake Claude CLI is `test_fakes::write_fake`, a Python script made executable, which `test_fakes`
+// (and so this module) builds only on unix. Without the gate no Windows test build compiles (ppm/412).
+#[cfg(all(test, unix))]
 #[path = "socket_refused_attempt_tests.rs"]
 mod refused_attempt_tests;
 

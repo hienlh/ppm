@@ -772,13 +772,14 @@ mod tests {
             .await
         });
 
-        // Wait until first chunk is sent and reported BEFORE releasing the rest.
+        // Wait until first chunk is sent and reported BEFORE releasing the rest. Windows hands a socket's bytes over in
+        // smaller reads, so progress may first report part of the chunk: wait for all of it to be reported.
         chunk1_rx.await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mid_seen = loop {
             let snap = progress.lock().unwrap().clone();
             if let Some(&(r, t)) = snap.last() {
-                if r > 0 && r < payload.len() as u64 && t == payload.len() as u64 {
+                if r >= 16_384 && r < payload.len() as u64 && t == payload.len() as u64 {
                     break (r, t);
                 }
             }

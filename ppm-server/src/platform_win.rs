@@ -1421,8 +1421,17 @@ mod tests {
         assert_eq!(fs::read_to_string(&solo).unwrap(), "fresh");
         #[cfg(unix)]
         assert_eq!(read_perm_snapshot(&solo), "600");
+        // A protected DACL: Windows writes its flags as `D:P(` or, with the auto-inherited flag it also keeps,
+        // `D:PAI(`. What matters is `P` (no inherited entries) and no `ID` (inherited) ACE.
         #[cfg(windows)]
-        assert!(read_perm_snapshot(&solo).starts_with("D:P("));
+        {
+            let sddl = read_perm_snapshot(&solo);
+            let flags = sddl.strip_prefix("D:").and_then(|r| r.split('(').next()).unwrap_or_default();
+            assert!(flags.contains('P'), "the DACL is protected: {sddl}");
+            // Each ACE is `(type;flags;rights;…)`: none may carry the inherited flag `ID`.
+            let inherited = sddl.split('(').skip(1).any(|ace| ace.split(';').nth(1).is_some_and(|f| f.contains("ID")));
+            assert!(!inherited, "no inherited entry: {sddl}");
+        }
     }
 
     #[cfg(unix)]
