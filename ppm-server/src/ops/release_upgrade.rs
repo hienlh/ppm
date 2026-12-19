@@ -108,7 +108,7 @@ fn write_json(path: &Path, v: &Value) -> Result<(), String> {
 }
 
 fn now() -> u64 {
-    crate::supervisor::start_reason::now_ms()
+    crate::supervisor::start_reason::now_ms().max(0) as u64
 }
 
 /// `Err` unless `home`'s PPM may change this folder (`install_parts::may_act`).

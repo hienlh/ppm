@@ -361,7 +361,8 @@ fn failed_recently(home: &Path) -> Option<String> {
     let raw = std::fs::read(failure_record(home)).ok()?;
     let rec: Value = serde_json::from_slice(&raw).ok()?;
     let at = rec["at"].as_u64()?;
-    (crate::supervisor::start_reason::now_ms().saturating_sub(at) < FAILED_BACKOFF_MS)
+    let now = crate::supervisor::start_reason::now_ms().max(0) as u64;
+    (now.saturating_sub(at) < FAILED_BACKOFF_MS)
         .then(|| rec["error"].as_str().unwrap_or("an earlier fetch failed").to_owned())
 }
 
