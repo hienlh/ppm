@@ -13,3 +13,4 @@ pub(crate) mod folder_users;
 pub(crate) mod pm_upgrade;
 pub(crate) mod release_upgrade;
 pub mod upgrade;
+pub(crate) mod upgrade_offer;

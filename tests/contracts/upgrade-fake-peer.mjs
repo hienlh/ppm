@@ -24,6 +24,7 @@ const state = {
   npmHits: 0,
   npmPackagesAsked: [],
   releaseMetaHits: 0,
+  mainMetaHits: 0,
   releaseDownloadHits: 0,
   cloudflaredStatus: 404,
   cloudflaredHits: 0,
@@ -72,6 +73,10 @@ function currentArtifact() {
 }
 
 const PLATFORM_PACKAGE = /^\/(.+)-((?:linux|darwin|win32)-(?:x64|arm64))\/([^/]+)$/;
+// The main package's metadata for one version (`<name>/<version>`): ppm-rs offers a version only when it names this
+// machine's platform package at that version (ops/upgrade_offer.rs), so every version the dist-tags name lists all five.
+const MAIN_PACKAGE = /^\/((?:@[^/]+\/)?[^/@-][^/]*)\/([0-9][^/]*)$/;
+const PLATFORMS = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64", "win32-x64"];
 
 const proxy = http.createServer();
 proxy.on("connect", (req, socket, head) => {
@@ -134,6 +139,19 @@ Bun.serve({
           tarball: `https://registry.npmjs.org/${name}/-/${file}`,
           integrity: state.releaseBadIntegrity ? `sha512-${Buffer.alloc(64).toString("base64")}` : art.integrity,
         },
+      });
+    }
+    const main = decodeURIComponent(url.pathname).match(MAIN_PACKAGE);
+    if (main) {
+      state.mainMetaHits++;
+      const [, name, version] = main;
+      if (state.npmStatus !== 200 || (version !== state.npmVersion && version !== state.npmNext)) {
+        return Response.json({ error: "Not found" }, { status: 404 });
+      }
+      return Response.json({
+        name,
+        version,
+        optionalDependencies: Object.fromEntries(PLATFORMS.map((p) => [`${name}-${p}`, version])),
       });
     }
     if (url.pathname.includes("/-/") && url.pathname.endsWith(".tgz")) {

@@ -832,7 +832,16 @@ pub async fn check_for_update(channel: UpdateChannel) -> UpdateCheck {
             channel,
         };
     };
-    check_for_update_at(channel, &dist_tags_url(&package)).await
+    let mut check = check_for_update_at(channel, &dist_tags_url(&package)).await;
+    // A newer version is offered only when this machine can install it (`upgrade_offer`).
+    if let Some(version) = check.latest.clone().filter(|_| check.available) {
+        if let Err(why) = super::upgrade_offer::installable_here(NPM_REGISTRY, &package, &version).await {
+            super::upgrade_offer::note_not_offered(&version, &why);
+            check.available = false;
+            check.latest = None;
+        }
+    }
+    check
 }
 
 /// The registry's dist-tags of `package`; a scoped name's `/` is escaped as npm escapes it (`@hienlh%2fppm`).
