@@ -157,6 +157,9 @@ What you get back is 0.27's data **as it was at the upgrade**. What was done in 
    ```sh
    cd ~/.ppm
    mv ppm-rs.db ppm-rs.db.after-0.28
+   [ -e ppm-rs.db-wal ] && mv ppm-rs.db-wal ppm-rs.db.after-0.28-wal
+   [ -e ppm-rs.db-shm ] && mv ppm-rs.db-shm ppm-rs.db.after-0.28-shm
+   rm -f ts-handover.json
    mv vault-files vault-files.after-0.28
    mv vault-files.bak-v90-20261222 vault-files
    mv ppm.db.bak-v90-20261222 ppm.db
@@ -164,7 +167,23 @@ What you get back is 0.27's data **as it was at the upgrade**. What was done in 
    [ -e ppm.db.bak-v90-20261222-shm ] && mv ppm.db.bak-v90-20261222-shm ppm.db-shm
    ```
 
-   Rename all three database files back. The `-wal` file can hold the last changes 0.27 made.
+   Move 0.28's database **with its `-wal` and `-shm`**, under the same new name: the `-wal` can hold 0.28's last
+   changes, and one left behind would be read into the next import (0.28 now sets such a leftover aside as
+   `ppm-rs.db-wal.orphan-<date>` instead of reading it, but moving the three together keeps 0.28's data whole).
+   `ts-handover.json` records that 0.28 took over from 0.27; removing it is tidy, and 0.28 runs the takeover again on
+   its own once `ppm-rs.db` is gone. Rename all three of 0.27's database files back too: its `-wal` can hold the last
+   changes 0.27 made.
+
+   On Windows (PowerShell), in `%USERPROFILE%\.ppm`:
+
+   ```powershell
+   cd $env:USERPROFILE\.ppm
+   foreach ($s in '', '-wal', '-shm') { if (Test-Path "ppm-rs.db$s") { Rename-Item "ppm-rs.db$s" "ppm-rs.db.after-0.28$s" } }
+   Remove-Item ts-handover.json -ErrorAction SilentlyContinue
+   Rename-Item vault-files vault-files.after-0.28
+   Rename-Item vault-files.bak-v90-20261222 vault-files
+   foreach ($s in '', '-wal', '-shm') { if (Test-Path "ppm.db.bak-v90-20261222$s") { Rename-Item "ppm.db.bak-v90-20261222$s" "ppm.db$s" } }
+   ```
 3. Install 0.27 (`bun add -g @hienlh/ppm@0.27.0`, or `npm i -g`) and start it.
 
 Things that do not go back:
@@ -177,6 +196,12 @@ version reads its project and settings again.
 
 ## Upgrading again after going back
 
-The folder now has both `ppm.db` (0.27's, newer) and `ppm-rs.db.after-0.28`. 0.28 sees only `ppm.db` and imports it
-again, under a new backup name. If `ppm-rs.db` was left in place, 0.28 refuses to start: it says to rename
-`ppm-rs.db` aside (to import 0.27's data again), or rename `ppm.db` aside (to keep 0.28's data).
+The folder now has both `ppm.db` (0.27's, newer) and `ppm-rs.db.after-0.28`. 0.28 sees only `ppm.db`, takes over from
+the 0.27 that ran in between (its takeover runs again because `ppm-rs.db` is gone, or because 0.27 started it for the
+upgrade), and imports `ppm.db` again, under a new backup name. A `ppm-rs.db-wal`/`-shm` left behind is set aside as
+`*.orphan-<date>`, never read into the new database. If `ppm-rs.db` was left in place, 0.28 refuses to start: it says
+to rename `ppm-rs.db` (with its `-wal` and `-shm`) aside to import 0.27's data again, or rename `ppm.db` aside to keep
+0.28's data. `ppm start` typed while 0.27 still runs stops and says to stop 0.27 first (`ppm stop`, or
+`ppm stop --kill` if it keeps restarting).
+
+`tests/packaging/ts-adopt-real.sh` and the e2e of ppm/394 (upgrade → way back → upgrade) check this chain.

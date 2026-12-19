@@ -5,8 +5,10 @@
 //! which this build cannot do (their code is gone from disk, and they forward to 0.27's server). So the first start
 //! of a data home stops each process 0.27's `~/.ppm/status.json` names as one of those — by that PID, and only once
 //! the PID is shown to be such a process; nothing is stopped by name or pattern — and records that it ran in
-//! `<home>/ts-handover.json`, so it never runs again for that home. Where the data lives, and reading 0.27's
-//! database, is not this module's (ppm/100).
+//! `<home>/ts-handover.json`, so it does not run again for that home while this build's database is there. Going back
+//! to 0.27 (docs/upgrade-from-0.27.md moves that database aside) and upgrading again runs it again, as does a 0.27
+//! supervisor waiting on this process for its handoff (ppm/415). Where the data lives, and reading 0.27's database, is
+//! not this module's (ppm/100).
 //!
 //! The handoff. A 0.27 supervisor that runs without systemd or launchd (always the case on Windows) upgrades by
 //! starting its entry again and waiting 30 s for its `status.json` to name another supervisor; when none does, it kills
@@ -174,7 +176,7 @@ fn no_rs_database(home: &Path) -> bool {
 
 fn take_over_once(h: &Handover) -> Result<Vec<String>, String> {
     let marker = h.rs_home.join(DONE_MARKER);
-    if marker.exists() {
+    if marker.exists() && !takeover_due_again(h) {
         return Ok(Vec::new());
     }
     let lines = run(h)?;
@@ -189,6 +191,14 @@ fn take_over_once(h: &Handover) -> Result<Vec<String>, String> {
     });
     fs::write(&marker, format!("{record:#}\n")).map_err(|e| format!("cannot write {}: {e}", marker.display()))?;
     Ok(lines)
+}
+
+/// The marker says the takeover ran, but 0.27 has run here since: this build's database is gone (the way back moves it
+/// aside, and a takeover that ran before an import that never finished counts the same), or a 0.27 supervisor is waiting
+/// on this process as its handoff, which only a 0.27 that started it does (ppm/415: with the marker trusted, the second
+/// upgrade after a way back never answered that handoff, and 0.27 went on running on files npm had replaced).
+fn takeover_due_again(h: &Handover) -> bool {
+    h.fresh || handoff_target(&read_status(&h.ts_home.join("status.json")), h).is_some()
 }
 
 /// The takeover itself. The order matters on Windows, where a file another process holds open cannot be renamed: the
@@ -1084,6 +1094,37 @@ mod tests {
         fs::write(&status_path, serde_json::json!({ "edgePid": second.pid() }).to_string()).unwrap();
         assert_eq!(take_over_once(&h).unwrap(), Vec::<String>::new());
         assert!(super::super::is_pid_running(second.pid()));
+    }
+
+    /// Upgrade, the documented way back to 0.27 (this build's database moved aside, the marker left behind), upgrade
+    /// again: the takeover runs again and stops the 0.27 that ran in between, instead of trusting the old marker
+    /// (ppm/415). With this build's database there, the marker still holds.
+    #[test]
+    fn after_going_back_to_027_the_next_upgrade_takes_over_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = handover(tmp.path());
+        fs::create_dir_all(&h.ts_home).unwrap();
+        fs::create_dir_all(&h.rs_home).unwrap();
+        fs::write(h.rs_home.join(DONE_MARKER), "{}").unwrap();
+        let status_path = h.ts_home.join("status.json");
+        // The 0.27 that ran after the way back left its edge behind.
+        let mut edge = ts_mode("__edge__");
+        fs::write(&status_path, serde_json::json!({ "edgePid": edge.pid() }).to_string()).unwrap();
+        // This build's database is still there: the marker holds and nothing is stopped.
+        h.fresh = false;
+        assert_eq!(take_over_once(&h).unwrap(), Vec::<String>::new());
+        assert!(super::super::is_pid_running(edge.pid()));
+        // Moved aside, as the way back does: the takeover runs again.
+        h.fresh = true;
+        let lines = take_over_once(&h).unwrap();
+        assert!(edge.reaped(), "{lines:?}");
+        assert_eq!(lines, vec![format!("Stopped PPM 0.27's edge forwarder (PID {})", edge.pid())]);
+        let record: Value = serde_json::from_str(&fs::read_to_string(h.rs_home.join(DONE_MARKER)).unwrap()).unwrap();
+        assert_eq!(record["did"][0], lines[0].as_str(), "the marker is written again");
+        // A 0.27 server running again after the way back stops the start, as on the first upgrade.
+        let server = ts_mode("__serve__");
+        fs::write(&status_path, serde_json::json!({ "pid": server.pid() }).to_string()).unwrap();
+        assert!(take_over_once(&h).unwrap_err().contains("still running"));
     }
 
     #[test]

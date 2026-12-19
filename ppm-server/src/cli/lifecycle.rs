@@ -411,6 +411,19 @@ pub(crate) async fn cmd_start(ctx: &CliContext, args: &[String]) {
         Ok(f) => f,
         Err(e) => fail(&e.to_string()),
     };
+    // 0.27's data still to be moved here means `ppm start`'s own import waited (0.27 still runs): the first-run setup
+    // must not run as if nothing were configured, nor an open of this version's database answer "run `ppm start`" to
+    // the very command typed (ppm/415). Say what to do instead.
+    if storage::home_kind() == storage::HomeKind::TsHome
+        && storage::ts_adopt::adoption_pending(&ctx.home, &db_file).unwrap_or(false)
+    {
+        let why = crate::supervisor::ts_upgrade::ts_still_running(&ctx.home)
+            .unwrap_or_else(|| "PPM 0.27's data has not been moved to this version yet".into());
+        fail(&format!(
+            "{why}. Stop PPM 0.27 first (`ppm stop`; if it keeps restarting, `ppm stop --kill`), then run `ppm start` \
+             again: it moves 0.27's data into this version. Nothing was changed."
+        ));
+    }
     // TS 0.27 runs the setup first when nothing is configured. An unreadable database is not
     // "nothing": setup would offer to overwrite it, so that is refused instead.
     match has_existing_config(&ctx.home, &db_file) {
