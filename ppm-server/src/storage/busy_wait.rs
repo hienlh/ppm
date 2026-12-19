@@ -41,8 +41,10 @@ pub(crate) fn install(db: &mut rusqlite::Connection) -> rusqlite::Result<()> {
             return false;
         }
         let pause = Duration::from_millis((tries.max(0) as u64 + 1).min(MAX_PAUSE_MS));
+        // Counted as slept, not as asked: a loaded machine oversleeps.
+        let slept = Instant::now();
         std::thread::sleep(pause);
-        WAITED.with(|w| w.set(w.get() + pause));
+        WAITED.with(|w| w.set(w.get() + slept.elapsed()));
         true
     }))
 }

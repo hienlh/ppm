@@ -855,11 +855,21 @@ fn wait_for_database(s: &Server, session: &str, schedule: &Value, reason: &str) 
             return false;
         }
         b.busy += 1;
-        if let Some(t) = b.timer.take() {
-            t.abort();
+        let until = now_ms() + BUSY_RETRY.as_millis() as i64;
+        // A longer wait already set after a real failure is kept: a busy database does not cut it short.
+        let longer = b.timer.is_some() && b.until_ms.is_some_and(|at| at > until);
+        if !longer {
+            if let Some(t) = b.timer.take() {
+                t.abort();
+            }
+            b.until_ms = Some(until);
         }
-        b.until_ms = Some(now_ms() + BUSY_RETRY.as_millis() as i64);
         g.waiting.entry(session.to_owned()).or_default().insert(schedule["id"].as_i64().unwrap_or(0));
+        if longer {
+            drop(g);
+            announce(s);
+            return true;
+        }
     }
     plog!(Info, "scheduler", "", "session={session} schedule {} ({}) waits for the database ({reason}); trying the chat again in {} s", schedule["id"], schedule["name"].as_str().unwrap_or(""), BUSY_RETRY.as_secs());
     arm_retry(s, session, BUSY_RETRY);
@@ -1078,10 +1088,14 @@ mod tests {
         failed(&server, target, schedule.clone(), chat.clone(), "Its turn failed: database is locked.".into(), false).await;
         assert_eq!(server.schedules.dispatch().0.lock().unwrap().backoff.get(target).map(|b| (b.failures, b.busy)), Some((1, 0)));
         // Any other reason counts at once.
-        failed(&server, target, schedule, chat, "Its turn failed: the provider crashed.".into(), false).await;
+        failed(&server, target, schedule.clone(), chat.clone(), "Its turn failed: the provider crashed.".into(), false).await;
+        let longer = server.schedules.dispatch().0.lock().unwrap().backoff.get(target).and_then(|b| b.until_ms);
+        // A busy database then does not cut the longer wait short.
+        failed(&server, target, schedule, chat, "Its turn failed: database is locked.".into(), false).await;
         let mut g = server.schedules.dispatch().0.lock().unwrap();
         let b = g.backoff.get_mut(target).unwrap();
         assert_eq!(b.failures, 2);
+        assert_eq!(b.until_ms, longer, "the longer wait is kept");
         if let Some(t) = b.timer.take() {
             t.abort();
         }
