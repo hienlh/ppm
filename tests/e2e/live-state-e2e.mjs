@@ -153,17 +153,8 @@ try {
   assert.equal(status.watchedMachines.machines[1].state, "not found");
   ok("machines_status answers the same readings through MCP");
 
-  // 4. Tailscale failing: the machines line says unknown; memory and disks still show.
-  await stop();
-  await start(failing);
-  const failed = await turnUntil("the failed Tailscale read", (t) => t.includes("Watched machines: unknown (could not read Tailscale:"));
-  writeFileSync(join(out, "turn-input-tailscale-failed.txt"), failed);
-  assert.match(failed, /memory at \d\d:\d\d:/);
-  assert.match(failed, /disks at \d\d:\d\d:/);
-  assert.ok(!/no-such-box-e2e: not found/.test(failed.slice(failed.indexOf("Live state"))), "no guess when the reader failed");
-  ok("a failed Tailscale read says unknown, never a guess");
-
-  // 5. The card, on desktop and on a 390px phone (Playwright, headless, against the scratch server only).
+  // 4. The card, on desktop and on a 390px phone (Playwright, headless, against the scratch server only), before the
+  // restart below, while the turn that called the tool is the chat's latest.
   browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "chrome", headless: true });
   for (const [device, width, height] of [["desktop", 1440, 900], ["phone", 390, 844]]) {
     const ctx = await browser.newContext({ viewport: { width, height }, serviceWorkers: "block" });
@@ -189,6 +180,17 @@ try {
     await ctx.close();
     ok(device + " card");
   }
+
+  // 5. Tailscale failing: the machines line says unknown; memory and disks still show.
+  await stop();
+  await start(failing);
+  const failed = await turnUntil("the failed Tailscale read", (t) => t.includes("Watched machines: unknown (could not read Tailscale:"));
+  writeFileSync(join(out, "turn-input-tailscale-failed.txt"), failed);
+  assert.match(failed, /memory at \d\d:\d\d:/);
+  assert.match(failed, /disks at \d\d:\d\d:/);
+  assert.ok(!/no-such-box-e2e: not found/.test(failed.slice(failed.indexOf("Live state"))), "no guess when the reader failed");
+  ok("a failed Tailscale read says unknown, never a guess");
+
   writeFileSync(join(out, "result.json"), JSON.stringify({ ok: true, passed: results }, null, 2));
   console.log(`ALL PASS (${results.length})`);
 } catch (e) {

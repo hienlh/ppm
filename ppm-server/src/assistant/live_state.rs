@@ -431,7 +431,8 @@ fn watched_and_ai(db: &rusqlite::Connection) -> (Vec<String>, Value) {
 
 /// The fixed drives, listed again at most every ten minutes: listing drives starts PowerShell on Windows, which a
 /// once-a-minute refresh must not do (reading a listed drive's free space is a cheap system call).
-static DRIVES: LazyLock<Mutex<Option<(std::time::Instant, Vec<(String, String)>)>>> = LazyLock::new(Default::default);
+type DriveList = Option<(std::time::Instant, Vec<(String, String)>)>;
+static DRIVES: LazyLock<Mutex<DriveList>> = LazyLock::new(Default::default);
 const RELIST_DRIVES_EVERY: Duration = Duration::from_secs(600);
 
 async fn fixed_drive_list() -> Vec<(String, String)> {
