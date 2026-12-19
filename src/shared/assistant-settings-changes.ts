@@ -15,7 +15,7 @@ export type SettingChangeOrigin = "ppm" | "telegram";
  * How the change was allowed: `full` — Full mode, no card; `card` — the user allowed a card;
  * `user` — the user's own Undo button (never the AI).
  */
-export type SettingChangeApproval = "full" | "card" | "user";
+export type SettingChangeApproval = "full" | "card" | "user" | "user_card";
 
 /** A setting value changed, an install or an uninstall. */
 export type SettingChangeKind = "setting" | "install" | "uninstall";

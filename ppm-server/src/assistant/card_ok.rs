@@ -28,6 +28,7 @@ pub fn card_ok_offered(card: &Value) -> bool {
     if options.is_empty() {
         parts.push(text(&card["body"]));
         parts.push(text(&card["payload"]["does"]));
+        parts.push(text(&card["payload"]["effectsText"]));
     }
     if draft.is_object() {
         parts.push(text(&draft["to"]));
@@ -36,6 +37,7 @@ pub fn card_ok_offered(card: &Value) -> bool {
     for o in &options {
         parts.push(text(&o["label"]));
         parts.push(text(&o["description"]));
+        parts.push(text(&o["effectsText"]));
     }
     let mut hidden = 0;
     let mut shown_length = 0;

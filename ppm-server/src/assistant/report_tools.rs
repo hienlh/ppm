@@ -549,8 +549,8 @@ fn options_error(args: &Map<String, Value>) -> Option<String> {
                     .into(),
             );
         };
-        if o.keys().any(|k| !matches!(k.as_str(), "id" | "label" | "does" | "irreversible" | "description")) {
-            return Some("Each of `options` has only `id`, `label`, `does` and `irreversible` (or the older `description` in place of `does`).".into());
+        if o.keys().any(|k| !matches!(k.as_str(), "id" | "label" | "does" | "irreversible" | "description" | "effects")) {
+            return Some("Each of `options` has only `id`, `label`, `does`, `irreversible` and `effects` (or the older `description` in place of `does`).".into());
         }
         if o.contains_key("does") && o.contains_key("description") {
             return Some("An option has `does` or `description`, not both: use `does`.".into());
@@ -732,6 +732,7 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         "multiple",
         "min",
         "max",
+        "effects",
     ];
     if let Some(extra) = args.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
         return Some(format!("Unknown field `{}`.", prefix(extra, 40)));
@@ -817,6 +818,9 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
     if let Some(err) = report_files_error(args) {
         return Some(err);
     }
+    if let Some(err) = super::card_effects::field_error(args) {
+        return Some(err);
+    }
     if args.contains_key("options") {
         if let Some(err) = options_error(args) {
             return Some(err);
@@ -881,7 +885,7 @@ pub fn field_error(args: &Map<String, Value>) -> Option<String> {
         }
         if let Some(extra) = ["draft", "draft_to", "draft_link", "images", "files", "chat", "task"].iter().find(|k| args.contains_key(**k)) {
             return Some(format!(
-                "`update` rewrites a card in place, so it takes only `title`, `body`, `options`, `does`, `irreversible` and `update_reason`, not `{extra}`."
+                "`update` rewrites a card in place, so it takes only `title`, `body`, `options`, `does`, `irreversible`, `effects` and `update_reason`, not `{extra}`."
             ));
         }
     } else if args.contains_key("update_reason") {
@@ -945,6 +949,7 @@ fn same_report_key(kind: &str, title: &str, body: &str, payload: &Value) -> Valu
         payload["urgentCapped"] == true,
         payload.get("does").cloned().unwrap_or(Value::Null),
         payload["irreversible"] == true,
+        payload.get("effects").cloned().unwrap_or(Value::Null),
     ])
 }
 
@@ -1699,7 +1704,7 @@ async fn call_report_inner(
             .filter(|r| !r.trim_matches(js_space).is_empty())
             .unwrap_or(UPDATE_DEFAULT_REASON);
         update.insert("reason".into(), json!(reason));
-        for key in ["title", "body", "options", "does", "irreversible", "multiple", "min", "max"] {
+        for key in ["title", "body", "options", "does", "irreversible", "multiple", "min", "max", "effects"] {
             if let Some(v) = args.get(key) {
                 update.insert(key.into(), v.clone());
             }
@@ -2258,6 +2263,10 @@ fn execute_report_tx(
     }
     if !replaces.is_empty() {
         payload.insert("supersedes".into(), Value::Array(replaces));
+    }
+    // The settings a choice or the OK changes, checked against the catalog and shown in PPM's own words.
+    if let Err(refusal) = super::card_effects::attach(&tx, args, &mut payload) {
+        return fail(refusal);
     }
     let payload_val = Value::Object(payload.clone());
 

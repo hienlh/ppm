@@ -101,6 +101,8 @@ pub(crate) mod cards;
 pub(crate) mod card_draft_link;
 pub(crate) mod card_task_closure;
 mod card_ok;
+pub(crate) mod card_effects;
+pub(crate) mod card_grant;
 pub(crate) mod card_actions;
 pub(crate) mod card_forward;
 pub(crate) mod card_open_chat;

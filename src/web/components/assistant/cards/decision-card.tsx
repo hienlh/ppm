@@ -101,6 +101,7 @@ export function DecisionCard({ card, onCard }: { card: AssistantCard; onCard?: (
         <p className={irreversible ? "text-[13px] text-error-ink" : "text-[13px] text-text-secondary"} data-card-ok-does="">
           <span className="font-semibold">{okLabel}:</span> {escapeHiddenCharacters(does)}
           {irreversible && <span className="font-medium"> Cannot be undone: asks again.</span>}
+          {card.payload.effectsText && <span className="block text-[12px] italic text-text-subtle" data-card-ok-effects="">{escapeHiddenCharacters(card.payload.effectsText)}</span>}
         </p>
       )}
       {confirmingOk && open && card.okOffered && (

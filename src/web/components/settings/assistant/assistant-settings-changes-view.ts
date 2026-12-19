@@ -21,7 +21,8 @@ export function changeHowBadges(c: SettingChangeView): ChangeBadge[] {
   const via: ChangeBadge = { label: c.origin === "telegram" ? "Telegram" : "PPM", tone: "plain" };
   const how: ChangeBadge = c.approval === "full"
     ? { label: "Full · no card", tone: "full" }
-    : c.approval === "card" ? { label: "Allowed on card", tone: "card" } : { label: "Your undo", tone: "plain" };
+    : c.approval === "card" ? { label: "Allowed on card", tone: "card" }
+    : c.approval === "user_card" ? { label: "Your choice on a manager's card", tone: "card" } : { label: "Your undo", tone: "plain" };
   return c.undoes !== null ? [via, { label: `Undoes #${c.undoes}`, tone: "plain" }, how] : [via, how];
 }
 

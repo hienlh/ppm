@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 pub const REPORT_UPDATE_TOOL: &str = "report_update";
 pub const UPDATE_REASON_MAX: usize = 200;
 const UPDATABLE_KINDS: [&str; 2] = ["needs_decision", "urgent"];
-const CHANGEABLE: [&str; 8] = ["title", "body", "options", "does", "irreversible", "multiple", "min", "max"];
+const CHANGEABLE: [&str; 9] = ["title", "body", "options", "does", "irreversible", "multiple", "min", "max", "effects"];
 
 /// Why the call is refused before any card is looked at, or `None`.
 pub fn update_args_error(args: &Map<String, Value>) -> Option<String> {
@@ -74,6 +74,10 @@ pub fn merged_report(card: &Value, update: &Map<String, Value>) -> Map<String, V
                 if o["irreversible"] == true {
                     item["irreversible"] = json!(true);
                 }
+                // Kept as the manager named them, and checked again against the settings as they are now.
+                if let Some(effects) = super::card_effects::as_args(&o["effects"]) {
+                    item["effects"] = effects;
+                }
                 item
             })
             .collect();
@@ -92,6 +96,9 @@ pub fn merged_report(card: &Value, update: &Map<String, Value>) -> Map<String, V
         if payload["irreversible"] == true {
             args.insert("irreversible".into(), json!(true));
         }
+        if let Some(effects) = super::card_effects::as_args(&payload["effects"]) {
+            args.insert("effects".into(), effects);
+        }
     }
     for key in CHANGEABLE {
         if let Some(v) = update.get(key) {
@@ -107,6 +114,9 @@ pub fn merged_report(card: &Value, update: &Map<String, Value>) -> Map<String, V
         }
     }
     // New options take the place of the OK: what the old OK did no longer applies.
+    if update.contains_key("options") && !update.contains_key("effects") {
+        args.remove("effects");
+    }
     if update.contains_key("options") && !update.contains_key("does") {
         args.remove("does");
         if !update.contains_key("irreversible") {
@@ -223,14 +233,23 @@ async fn call_update_inner(s: Server, session_id: String, raw_args: Value) -> Re
     let rev = payload["rev"].as_i64().unwrap_or(1);
     let id_db = id.clone();
     let after = api::db(s.clone(), move |db| {
+        // The settings a choice or the OK changes, checked again against the catalog as it is now.
+        let mut payload = payload.as_object().cloned().unwrap_or_default();
+        if let Err(refusal) = super::card_effects::attach(db, &merged, &mut payload) {
+            return Ok(Err(refusal));
+        }
         // Compare-and-set on the card still open: an answer that landed meanwhile wins, and nothing is rewritten.
         let changed = db.execute(
             "UPDATE assistant_cards SET title=?1, body=?2, payload_json=?3, updated_at=?4 WHERE id=?5 AND status='open'",
-            params![title, body, payload.to_string(), now, id_db],
+            params![title, body, Value::Object(payload).to_string(), now, id_db],
         )?;
-        Ok(if changed == 1 { card_store::read(db, &id_db)? } else { None })
+        Ok(Ok(if changed == 1 { card_store::read(db, &id_db)? } else { None }))
     })
     .await?;
+    let after = match after {
+        Ok(after) => after,
+        Err(refusal) => return Ok(text_result(&format!("Not updated: {refusal}"), true)),
+    };
     let Some(after) = after else {
         return Ok(text_result("Not updated: the user answered that card a moment ago. Read their answer before anything else.", true));
     };

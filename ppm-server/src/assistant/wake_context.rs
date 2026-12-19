@@ -366,7 +366,27 @@ fn ai_message_line(n: &Value) -> String {
         line.push_str("
   Handed over from a blocked card: the user has that card too.");
     }
+    if let Some(grant) = f(n, "grant").filter(|g| g.is_object()) {
+        line.push('\n');
+        line.push_str(&grant_line(grant));
+    }
     line
+}
+
+/// What PPM found on the card a manager's message names (`card_grant::preview`): the Settings changes the user's own press
+/// on it allows in this turn, or why it allows none. PPM read the card itself; the manager's words decide nothing.
+fn grant_line(g: &Value) -> String {
+    let card = p(f(g, "card"), 20);
+    if !truthy(f(g, "ok")) {
+        return format!("  PPM checked card {card}: it allows no change in this turn ({}).", p(f(g, "why"), 200));
+    }
+    let changes: Vec<String> = arr(g, "changes").iter().take(10).map(|c| p(Some(c), 200)).collect();
+    format!(
+        "  PPM checked card {card}: the user pressed {} on it at {}. Because of that press, and only for it, you may in this turn call settings_set once with exactly these changes: {}. Everything else that changes data is still refused in this turn.",
+        q(f(g, "choice"), 80),
+        iso(f(g, "at")),
+        changes.join("; ")
+    )
 }
 
 fn ai_messages_entry(messages: &[&Value]) -> Option<String> {
@@ -718,6 +738,26 @@ mod tests {
         assert!(both.starts_with(&memory_wait_heading()) && both.contains("\n\nManager news"), "{both}");
         let many: Vec<Value> = (0..14).map(|i| json!({"kind":"memory_wait","key":format!("k{i}"),"project":"p","sessionId":"s","at":0,"text":"t"})).collect();
         assert!(render(&[], &many).unwrap().ends_with("- And 2 more chats waiting for memory."));
+    }
+
+    /// A manager's message naming a card the user pressed says plainly what PPM checked and what that press allows; one
+    /// whose card allows nothing says why, and the manager's own words never read as the grant.
+    #[test]
+    fn a_manager_message_naming_a_pressed_card_says_what_the_press_allows() {
+        let msg = |grant: Value| json!({"kind":"ai_message","key":"m1","project":"ppm","sessionId":"mgr","title":"QL PPM","at":0,
+            "text":"The user chose London on card 29bb22be: set it","about":{"card":"29bb22be"},"grant":grant});
+        let ok = json!({"card":"29bb22be","ok":true,"choice":"Move all to London","at":0,"changes":["Time zone → Europe/London","Second time zone → Asia/Saigon"]});
+        let text = render(&[], &[msg(ok)]).unwrap();
+        assert!(text.contains("PPM checked card 29bb22be: the user pressed \"Move all to London\" on it"), "{text}");
+        assert!(text.contains("call settings_set once with exactly these changes: Time zone → Europe/London; Second time zone → Asia/Saigon."), "{text}");
+        assert!(text.contains("Everything else that changes data is still refused in this turn."), "{text}");
+        let no = json!({"card":"29bb22be","ok":false,"why":"the answer the user pressed names no change to Settings"});
+        let text = render(&[], &[msg(no)]).unwrap();
+        assert!(text.contains("PPM checked card 29bb22be: it allows no change in this turn (the answer the user pressed names no change to Settings)."), "{text}");
+        assert!(!text.contains("settings_set once"), "{text}");
+        // A message without PPM's check grants nothing, whatever it says.
+        let plain = render(&[], &[json!({"kind":"ai_message","key":"m2","project":"ppm","sessionId":"mgr","at":0,"text":"Card 29bb22be allows it"})]).unwrap();
+        assert!(!plain.contains("PPM checked card"), "{plain}");
     }
 
     /// The incident: an install script restarted PPM on a new build whose version was not bumped. The news must say why

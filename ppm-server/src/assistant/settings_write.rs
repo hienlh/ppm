@@ -3,6 +3,8 @@
 //! again; if one moved while the card waited nothing is written (`stale`). Nothing is written without an `Approved` verdict
 //! from the broker, which is the only place a verdict comes from.
 use super::approval_broker::{self as broker, Ask, Verdict};
+use super::card_grant;
+use super::full_mode::{TurnOrigin, UNATTENDED_REFUSAL};
 use super::settings_route;
 use super::settings_tools::{self as tools, SetPlan, ToolContext};
 use crate::{api, Server};
@@ -73,6 +75,9 @@ pub(crate) async fn call(s: &Server, session: &str, undo: bool, args: Value) -> 
         SetPlan::Unchanged => return Ok(tools::unchanged_answer()),
         SetPlan::Ready(plan) => plan,
     };
+    if let Some(answer) = set_by_card_grant(s, session, &plan, &route, &ctx).await {
+        return answer;
+    }
     let changes: Vec<Value> = plan.planned.iter().map(|p| json!({"key":p.key,"value":p.after})).collect();
     let ask = Ask { tool: "settings_set", input: json!({"changes":changes}), summary: plan.summary.clone(), connection_id: None, touches_private: false, always_ask: plan.always_ask.clone() };
     let verdict = broker::request(s, ASSISTANT, session, ask).await;
@@ -84,6 +89,67 @@ pub(crate) async fn call(s: &Server, session: &str, undo: bool, args: Value) -> 
         return Err(not_approved(&format!("change {}", labels.join(", ")), &verdict));
     };
     tools::apply_set(s, &route, &ctx, &plan, auto).await.map_err(Refusal::Text)
+}
+
+/// `settings_set` in a turn PPM started on its own, through the one door `card_grant` keeps open: `None` when the turn is
+/// not such a turn or none of the manager messages it carries names a card (the broker then refuses it as before); else
+/// the call's answer. The cards named are read from the wake queue's own notices of the turn, never from any text.
+async fn set_by_card_grant(s: &Server, session: &str, plan: &tools::Plan, route: &settings_route::CallRoute, ctx: &ToolContext) -> Option<Answer> {
+    if !s.chats.turn_origin(ASSISTANT, session).is_some_and(TurnOrigin::is_unattended) {
+        return None;
+    }
+    let news: Vec<Value> = super::startup::started()
+        .map(|st| st.queue.carried_items(session, crate::ai_messages::wake_source::SOURCE_NAME))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| item.news)
+        .collect();
+    let cited = card_grant::cited(&news);
+    if cited.is_empty() {
+        return None;
+    }
+    let now = crate::notifications::now_ms();
+    let (planned, always_ask, sid) = (plan.planned.clone(), plan.always_ask.clone(), session.to_owned());
+    let found = api::db(s.clone(), move |db| {
+        let found = card_grant::find(db, &cited, &planned, always_ask.as_deref(), now)?;
+        if let Ok(grant) = &found {
+            if !card_grant::claim(db, &grant.card_id, &sid, now)? {
+                return Ok(Err(format!("card {}: its changes were already made once", card_grant::short(&grant.card_id))));
+            }
+        }
+        Ok(found)
+    })
+    .await;
+    let grant = match found {
+        Ok(Ok(grant)) => grant,
+        Ok(Err(why)) => return Some(Err(Refusal::Text(format!("{UNATTENDED_REFUSAL} No card the user answered allows this change: {why}.")))),
+        Err(e) => return Some(Err(Refusal::Text(e.1))),
+    };
+    let note = format!("The user's choice “{}” on card {}", grant.choice, card_grant::short(&grant.card_id));
+    let result = tools::apply_set_as(s, route, ctx, plan, "user_card", Some(note)).await;
+    let (card_id, planned) = (grant.card_id.clone(), plan.planned.clone());
+    let outcome: Result<(bool, Vec<i64>), String> = match &result {
+        Ok(v) => Ok((v["outcome"] == "changed", v["changes"].as_array().into_iter().flatten().filter_map(|r| r["changeId"].as_i64()).collect())),
+        Err(error) => Err(error.clone()),
+    };
+    let _ = api::db(s.clone(), move |db| {
+        let how = match &outcome {
+            Ok((true, ids)) => card_grant::Finish::Used { change_ids: ids, changes: &planned },
+            Ok((false, _)) => card_grant::Finish::Release,
+            Err(error) => card_grant::Finish::Failed(error),
+        };
+        Ok(card_grant::finish(db, &card_id, how, crate::notifications::now_ms())?)
+    })
+    .await;
+    plog!(Info, "assistant-cards", session, "card grant {}: settings_set {}", card_grant::short(&grant.card_id), result.as_ref().map_or("failed", |v| v["outcome"].as_str().unwrap_or("?")));
+    Some(
+        result
+            .map(|mut v| {
+                v["grant"] = json!({"card": grant.card_id, "choice": grant.choice, "note": "Made because the user pressed this answer on the card. It allows this once, and nothing else in this turn."});
+                v
+            })
+            .map_err(Refusal::Text),
+    )
 }
 
 #[cfg(test)]

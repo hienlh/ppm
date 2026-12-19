@@ -635,7 +635,11 @@ pub async fn ok_card<C: Cards, E: Env, F: Forward>(id: &str, body: &Value, actor
     // The checker's card asks "tell the manager about this now?": the OK sends the findings it shows.
     let checker = !has_draft && card["kind"] == "needs_decision" && card["payload"]["detected"] == true && card["payload"]["tasks"].as_array().is_some_and(|t| !t.is_empty());
     let via = if checker && forward.has_checker_wake() { Via::Checker } else { Via::Forward };
-    answer_by_press(&card, json!({"ok":true,"note":note}), "OK", how, via, cards, env, forward).await
+    let mut answer = json!({"ok":true,"note":note});
+    if let Some(effects) = super::card_effects::pressed(&card, None) {
+        answer["effects"] = effects;
+    }
+    answer_by_press(&card, answer, "OK", how, via, cards, env, forward).await
 }
 
 /// The user pressed one of the card's choices. `optionId` names it; the label forwarded is the stored card's, never one
@@ -662,7 +666,11 @@ pub async fn choose_card_option<C: Cards, E: Env, F: Forward>(id: &str, body: &V
         unconfirmed(&card, body, &label, option["description"].as_str().map(str::to_owned))?;
     }
     let how = How { actor: actor.clone(), choice: Some((option_id.to_owned(), label.clone())), ..How::default() };
-    let answer = json!({"choice":{"id":option_id,"label":label},"note":format!("Chose \"{label}\" {}", actor.where_())});
+    let mut answer = json!({"choice":{"id":option_id,"label":label},"note":format!("Chose \"{label}\" {}", actor.where_())});
+    // The settings this press names, as the card showed them: a later rewrite of the card cannot change them (`card_grant`).
+    if let Some(effects) = super::card_effects::pressed(&card, Some(option_id)) {
+        answer["effects"] = effects;
+    }
     answer_by_press(&card, answer, &choice_text(&label), how, Via::Forward, cards, env, forward).await
 }
 
@@ -1261,6 +1269,46 @@ mod tests {
         }
         let want: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("run once with PPM_WRITE_GOLDEN=1 to write the golden")).unwrap();
         same(&got, &want, "reply-cards v10");
+    }
+
+    /// A press copies the settings the pressed button (or the OK) names into the answer, and only that button's: the
+    /// card-verified grant reads them from the answer, so a later rewrite of the card cannot change what was chosen.
+    #[tokio::test]
+    async fn a_press_keeps_the_settings_its_button_named_in_the_answer() {
+        let rig = Rig {
+            db: Arc::new(Mutex::new(super::super::card_store::memory_db())),
+            now: Arc::new(AtomicI64::new(1000)),
+            zone: None,
+            chats: Arc::new(Mutex::new(ChatsState { available: true, outcomes: VecDeque::new(), calls: Vec::new() })),
+            forwards: Arc::new(Mutex::new(ForwardState::default())),
+        };
+        let insert = |id: &str, payload: Value| {
+            rig.db.lock().unwrap().execute(
+                "INSERT INTO assistant_cards(id, kind, project_key, session_id, title, body, status, payload_json, wake, created_at, updated_at) \
+                 VALUES(?1, 'needs_decision', '/work/ppm', 'mgr-1', 'Zone', '', 'open', ?2, 'none', 100, 100)",
+                rusqlite::params![id, payload.to_string()],
+            ).unwrap();
+        };
+        let london = json!([{"setting":"assistant.timezone","value":"Europe/London","label":"Time zone","shown":"Europe/London"}]);
+        let choices = json!({"options": [
+            {"id":"london","label":"Move to London","description":"Switches now","effects":london,"effectsText":"Changes in Settings: Time zone → Europe/London."},
+            {"id":"keep","label":"Keep Saigon","description":"Nothing changes"}]});
+        let actor = Actor::telegram("5");
+        let a = "00000000-0000-4000-8000-0000000000e1";
+        insert(a, choices.clone());
+        let sent = choose_card_option(a, &json!({"optionId":"london"}), actor.clone(), &rig, &rig, &rig).await.unwrap();
+        assert_eq!(sent.card["answer"]["effects"], london);
+        assert_eq!(sent.card["answer"]["by"], "user");
+
+        let b = "00000000-0000-4000-8000-0000000000e2";
+        insert(b, choices);
+        let kept = choose_card_option(b, &json!({"optionId":"keep"}), actor.clone(), &rig, &rig, &rig).await.unwrap();
+        assert!(kept.card["answer"].get("effects").is_none(), "the other button named no setting: {}", kept.card["answer"]);
+
+        let c = "00000000-0000-4000-8000-0000000000e3";
+        insert(c, json!({"does":"Switches now","effects":london}));
+        let ok = ok_card(c, &json!({}), actor, &rig, &rig, &rig).await.unwrap();
+        assert_eq!(ok.card["answer"]["effects"], london);
     }
 
     /// A button that cannot be undone acts only on the second, confirming press, and a press drawn for an older

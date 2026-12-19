@@ -95,10 +95,27 @@ function report(ctx: PpmToolContext): PpmToolSummary {
     : cardRefList(ctx.args.supersedes)?.length ?? 0;
   // Files the manager attached, from what was asked: the answer does not list them.
   const files = Array.isArray(ctx.args.files) ? ctx.args.files.filter((f) => typeof f === "string").length : 0;
+  const settings = settingsNamed(ctx.args);
   return {
     label: labelFor(ctx, "Report to Assistant", "Reported to Assistant"),
-    detail: joinParts(kindLabel, title && oneLine(title, 80), files > 0 ? plural(files, "file") : undefined, replaced > 0 ? `replaces ${replaced}` : undefined),
+    detail: joinParts(kindLabel, title && oneLine(title, 80), files > 0 ? plural(files, "file") : undefined, replaced > 0 ? `replaces ${replaced}` : undefined,
+      settings > 0 ? `a press changes ${plural(settings, "setting")}` : undefined),
   };
+}
+
+/**
+ * How many PPM Settings the card's buttons (or its OK) say they change (`effects`), counted once per setting: a press on
+ * such a button lets the Assistant make exactly those changes later.
+ */
+function settingsNamed(args: Record<string, unknown>): number {
+  const keys = new Set<string>();
+  const add = (effects: unknown) => {
+    if (!Array.isArray(effects)) return;
+    for (const e of effects) if (isObj(e) && typeof e.setting === "string") keys.add(e.setting);
+  };
+  add(args.effects);
+  if (Array.isArray(args.options)) for (const o of args.options) if (isObj(o)) add(o.effects);
+  return keys.size;
 }
 
 /**

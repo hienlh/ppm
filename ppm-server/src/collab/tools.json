@@ -651,6 +651,21 @@
               "description": {
                 "type": "string",
                 "description": "Older name for `does`; use `does`."
+              },
+              "effects": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "description": "Only on a card where the user picks one choice: the PPM Settings this choice changes, each `{ setting, value }` with a key settings_get lists (\"assistant.timezone\", \"Europe/London\"). PPM checks each one when you file the card (a setting the Assistant may change without a card of its own) and shows the user its own line under the button: \"Changes in Settings: …\". After the user presses it, name the card in `message_assistant`'s `about.card` and the Assistant may make exactly these changes once, within 24 hours, even in a turn PPM started. Nothing else is unlocked. Cards without `effects` unlock nothing.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "setting": { "type": "string" },
+                    "value": {}
+                  },
+                  "required": ["setting", "value"],
+                  "additionalProperties": false
+                }
               }
             },
             "required": [
@@ -667,6 +682,21 @@
         "irreversible": {
           "type": "boolean",
           "description": "needs_decision and urgent with no `options`: true when the OK touches production or cannot be undone. The OK then shows as a warning and acts only on a second press that repeats `does`."
+        },
+        "effects": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "description": "needs_decision and urgent with no `options` and no `draft`: the PPM Settings the user's OK changes, each `{ setting, value }`, as on an option. PPM shows them under the OK and, once the user presses OK, lets the Assistant make exactly these changes once within 24 hours when you name the card in `message_assistant`'s `about.card`.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "setting": { "type": "string" },
+              "value": {}
+            },
+            "required": ["setting", "value"],
+            "additionalProperties": false
+          }
         },
         "multiple": {
           "type": "boolean",
@@ -769,7 +799,7 @@
         "text": { "type": "string", "description": "What you want the Assistant to know or do, at most 4000 characters." },
         "about": {
           "type": "object",
-          "description": "What it is about, when it names something: `card` (a card id), `task` (`ppm/76`), `chat` (a chat of your project).",
+          "description": "What it is about, when it names something: `card` (a card id), `task` (`ppm/76`), `chat` (a chat of your project). A `card` of your project that the user answered by pressing a button carrying `effects` (report_to_assistant) lets the Assistant make exactly those Settings changes, once, within 24 hours of the press; PPM checks the card itself, never your words.",
           "properties": {
             "card": { "type": "string" },
             "task": { "type": "string" },
@@ -896,6 +926,21 @@
               "description": {
                 "type": "string",
                 "description": "Older name for `does`; use `does`."
+              },
+              "effects": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "description": "Only on a card where the user picks one choice: the PPM Settings this choice changes, each `{ setting, value }` with a key settings_get lists (\"assistant.timezone\", \"Europe/London\"). PPM checks each one when you file the card (a setting the Assistant may change without a card of its own) and shows the user its own line under the button: \"Changes in Settings: …\". After the user presses it, name the card in `message_assistant`'s `about.card` and the Assistant may make exactly these changes once, within 24 hours, even in a turn PPM started. Nothing else is unlocked. Cards without `effects` unlock nothing.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "setting": { "type": "string" },
+                    "value": {}
+                  },
+                  "required": ["setting", "value"],
+                  "additionalProperties": false
+                }
               }
             },
             "required": [
@@ -912,6 +957,21 @@
         "irreversible": {
           "type": "boolean",
           "description": "A card with no options: whether its OK cannot be undone."
+        },
+        "effects": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "description": "needs_decision and urgent with no `options` and no `draft`: the PPM Settings the user's OK changes, each `{ setting, value }`, as on an option. PPM shows them under the OK and, once the user presses OK, lets the Assistant make exactly these changes once within 24 hours when you name the card in `message_assistant`'s `about.card`.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "setting": { "type": "string" },
+              "value": {}
+            },
+            "required": ["setting", "value"],
+            "additionalProperties": false
+          }
         },
         "multiple": {
           "type": "boolean",

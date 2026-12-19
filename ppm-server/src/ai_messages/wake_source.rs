@@ -40,6 +40,15 @@ pub(crate) fn news_of(r: &Row) -> Value {
     })
 }
 
+/// The notice with what PPM found on the card it names (`about.card`), so the Assistant's turn says plainly which Settings
+/// changes the user's press on that card allows, or why it allows none. Only a hint: `settings_set` checks the card again.
+pub(crate) fn with_grant(db: &rusqlite::Connection, mut news: Value, now: i64) -> Value {
+    if let Some(cited) = crate::assistant::card_grant::cited(std::slice::from_ref(&news)).into_iter().next() {
+        news["grant"] = crate::assistant::card_grant::preview(db, &cited, now);
+    }
+    news
+}
+
 impl WakeSource for AiMessageSource {
     fn name(&self) -> &'static str {
         SOURCE_NAME
@@ -55,9 +64,17 @@ impl WakeSource for AiMessageSource {
         if self.s.chats.canonical_of(session_id) != self.s.chats.canonical_of(&main) {
             return vec![];
         }
+        let db = self.db();
+        let now = crate::assistant::startup::now_ms();
         self.rows()
             .iter()
-            .map(|r| WakeItem { key: r.id.clone(), at: r.created_at, urgent: r.urgent, cap_exempt: false, watch: None, news: Some(news_of(r)) })
+            .map(|r| {
+                let news = match &db {
+                    Some(db) => with_grant(db, news_of(r), now),
+                    None => news_of(r),
+                };
+                WakeItem { key: r.id.clone(), at: r.created_at, urgent: r.urgent, cap_exempt: false, watch: None, news: Some(news) }
+            })
             .collect()
     }
     fn delivered(&self, _session_id: &str, items: &[WakeItem], _text: &str) {

@@ -403,6 +403,12 @@ fn change_view(row: &Value) -> Value {
 /// one moved while the card waited nothing is written (`stale`). An `Err` is the tool's error answer; changes made
 /// before the failing one stay made and are named.
 pub async fn apply_set(s: &Server, route: &CallRoute, ctx: &ToolContext, plan: &Plan, auto: bool) -> Result<Value, String> {
+    apply_set_as(s, route, ctx, plan, if auto { "full" } else { "card" }, None).await
+}
+
+/// `apply_set`, recorded in the settings history with `approval` (`full`, `card`, or `user_card`: the user's press on a
+/// manager's card allowed it, `card_grant`) and `note` (which card).
+pub async fn apply_set_as(s: &Server, route: &CallRoute, ctx: &ToolContext, plan: &Plan, approval: &'static str, note: Option<String>) -> Result<Value, String> {
     let planned = plan.planned.clone();
     let stale = api::db(s.clone(), move |db| {
         for p in &planned {
@@ -419,7 +425,6 @@ pub async fn apply_set(s: &Server, route: &CallRoute, ctx: &ToolContext, plan: &
     if let Some(note) = stale {
         return Ok(answer("stale", None, vec![], Some(&note)));
     }
-    let approval = if auto { "full" } else { "card" };
     let mut done: Vec<Value> = vec![];
     for p in &plan.planned {
         let key = p.key.clone();
@@ -431,7 +436,7 @@ pub async fn apply_set(s: &Server, route: &CallRoute, ctx: &ToolContext, plan: &
             let applied = if done.is_empty() { String::new() } else { format!(" Already changed: {}.", done.iter().filter_map(|d| d["label"].as_str()).collect::<Vec<_>>().join(", ")) };
             return Err(format!("{label} was not changed: {}.{applied}", result.error_text()));
         }
-        let (key, before, after, ctx) = (p.key.clone(), p.before.clone(), p.after.clone(), ctx.clone());
+        let (key, before, after, ctx, note) = (p.key.clone(), p.before.clone(), p.after.clone(), ctx.clone(), note.clone());
         let events = s.clone();
         let row = api::db(s.clone(), move |db| {
             let Lookup::Setting(entry) = lookup(db, &key) else { return Err(api::bad("The setting is gone")) };
@@ -439,7 +444,7 @@ pub async fn apply_set(s: &Server, route: &CallRoute, ctx: &ToolContext, plan: &
                 db,
                 &NewChange {
                     session_id: ctx.session_id, origin: ctx.origin, approval, kind: "setting", key, label: entry.label.clone(), before_text: Some(format_value(&entry, &before)),
-                    after_text: Some(format_value(&entry, &after)), before, after, note: None, undoes: None,
+                    after_text: Some(format_value(&entry, &after)), before, after, note, undoes: None,
                 },
                 crate::notifications::now_ms(),
             )?;

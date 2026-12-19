@@ -191,13 +191,15 @@ pub fn restore(db: &mut Connection, id: &str, now: i64) -> rusqlite::Result<Move
 /// Adds to the answer of a card still answered (how its words were delivered); false otherwise. Nobody is told: nothing
 /// about whether the card waits changed.
 pub fn amend_answer(db: &Connection, id: &str, patch: &Value, now: i64) -> rusqlite::Result<bool> {
-    let stored: Option<Option<String>> = db.query_row("SELECT answer_json FROM assistant_cards WHERE id=? AND status='answered'", [id], |r| r.get(0)).optional()?;
+    // Read and write in one write transaction: a grant mark (`card_grant::claim`) landing in between is never overwritten
+    // by an older copy of the answer.
+    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let stored: Option<Option<String>> = tx.query_row("SELECT answer_json FROM assistant_cards WHERE id=? AND status='answered'", [id], |r| r.get(0)).optional()?;
     let Some(Some(text)) = stored else { return Ok(false) };
     let Some(mut answer) = serde_json::from_str::<Value>(&text).ok().filter(|a| a["by"].is_string()) else { return Ok(false) };
     if let (Some(into), Some(from)) = (answer.as_object_mut(), patch.as_object()) {
-        into.extend(from.iter().map(|(k, v)| (k.clone(), v.clone())));
+        into.extend(from.iter().filter(|(k, _)| k.as_str() != "grant").map(|(k, v)| (k.clone(), v.clone())));
     }
-    let tx = db.unchecked_transaction()?;
     let changed = tx.execute("UPDATE assistant_cards SET answer_json=?,updated_at=? WHERE id=? AND status='answered'", params![answer.to_string(), now, id])? > 0;
     // Only a successfully forwarded button press ends its follow-up obligations. A failed forward
     // reopens the decision and must retain its requests.

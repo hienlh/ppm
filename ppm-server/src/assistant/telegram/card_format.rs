@@ -415,8 +415,15 @@ fn choice_lines(options: &[Value], hidden: &mut usize, chosen: &[&str]) -> Vec<S
             };
             let label = format!("{mark}<b>{}. {}</b>", i + 1, clean(&one_line(s(o, "label")), hidden));
             let warn = if o["irreversible"] == true { " <i>(cannot be undone: asks again)</i>" } else { "" };
-            let Some(description) = o["description"].as_str().filter(|d| !d.is_empty()) else { return format!("{label}{warn}") };
-            format!("{label}: {}{warn}", clean(&one_line(description), hidden))
+            let line = match o["description"].as_str().filter(|d| !d.is_empty()) {
+                Some(description) => format!("{label}: {}{warn}", clean(&one_line(description), hidden)),
+                None => format!("{label}{warn}"),
+            };
+            // PPM's own line saying which settings this button changes, under the manager's words.
+            match crate::assistant::card_effects::line_of(o) {
+                Some(effects) => format!("{line}\n    <i>{}</i>", clean(&one_line(effects), hidden)),
+                None => line,
+            }
         })
         .collect()
 }
@@ -536,6 +543,9 @@ fn render(view: CardView, detail: Detail, offer_whole: bool, body_cap: Option<us
                 let mark = if ok_irreversible(card) { format!("{IRREVERSIBLE_MARK} ") } else { String::new() };
                 let warn = if ok_irreversible(card) { " <i>(cannot be undone: asks again)</i>" } else { "" };
                 lines.push(format!("{mark}<b>OK:</b> {}{warn}", clean(&does, &mut hidden)));
+                if let Some(effects) = crate::assistant::card_effects::line_of(payload) {
+                    lines.push(format!("    <i>{}</i>", clean(&one_line(effects), &mut hidden)));
+                }
             }
         }
         if full && !options.is_empty() {

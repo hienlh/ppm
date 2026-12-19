@@ -177,6 +177,18 @@ export interface CardOption {
   description?: string;
   /** Pressing it touches production or cannot be undone: it warns and acts only on a second press. */
   irreversible?: boolean;
+  /** The PPM Settings pressing it changes, as PPM checked and stored them when the card was filed. */
+  effects?: CardEffect[];
+  /** PPM's own line about them, shown under the button: "Changes in Settings: …". */
+  effectsText?: string;
+}
+
+/** One setting a choice (or an OK) changes: the key, the value, and the catalog's label and formatting of it. */
+export interface CardEffect {
+  setting: string;
+  value: unknown;
+  label: string;
+  shown: string;
 }
 
 /** What a button's `does` may say: one sentence with the consequence and its time. */
@@ -284,6 +296,9 @@ export interface AssistantCardPayload {
   does?: string;
   /** Decision cards with no choices: the OK cannot be undone, so it asks again before it acts. */
   irreversible?: boolean;
+  /** Decision cards with no choices: the PPM Settings the OK changes, and PPM's line about them. */
+  effects?: CardEffect[];
+  effectsText?: string;
   /**
    * How many times the manager rewrote the card in place (`report_update`); absent = never. A press
    * names the version it was drawn for, and one on an older version is refused.

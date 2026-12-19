@@ -33,9 +33,10 @@ export function CardChoices({ options, pressable, chosenId, disabled, onChoose, 
   const [confirming, setConfirming] = useState<string | null>(null);
   const asking = options.find((o) => o.id === confirming && o.irreversible);
   if (compact) return <div className="space-y-3" data-card-choices="">
-    {options.filter(o => o.description || o.irreversible).map(o => <p key={o.id} className="text-xs text-text-secondary">
+    {options.filter(o => o.description || o.irreversible || o.effectsText).map(o => <p key={o.id} className="text-xs text-text-secondary">
       <span className="font-medium">{escapeHiddenCharacters(o.label)}: </span>{escapeHiddenCharacters(o.description ?? "")}
       {o.irreversible && <span className="text-error-ink"> Cannot be undone: asks again.</span>}
+      {o.effectsText && <span className="block italic text-text-subtle" data-card-choice-effects="">{escapeHiddenCharacters(o.effectsText)}</span>}
     </p>)}
     <div role="group" aria-label="Choices" className="flex flex-wrap gap-2">
       {options.map((o, i) => <button key={o.id} type="button" disabled={!pressable || disabled}
@@ -90,6 +91,9 @@ export function CardChoices({ options, pressable, chosenId, disabled, onChoose, 
                 <span className="block break-words text-sm font-medium leading-snug text-text-primary">{escapeHiddenCharacters(o.label)}</span>
                 {o.description && (
                   <span className="mt-0.5 block break-words text-[13px] leading-relaxed text-text-secondary">{escapeHiddenCharacters(o.description)}</span>
+                )}
+                {o.effectsText && (
+                  <span className="mt-0.5 block break-words text-[12px] italic text-text-subtle" data-card-choice-effects="">{escapeHiddenCharacters(o.effectsText)}</span>
                 )}
                 {o.irreversible && (
                   <span className="mt-0.5 flex items-center gap-1 text-[11.5px] font-medium text-error-ink">
