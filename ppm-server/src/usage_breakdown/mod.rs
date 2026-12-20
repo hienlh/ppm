@@ -74,6 +74,7 @@ fn assemble(rows: &[group::Row], by: By, top: usize, hours: u64, fetched: &cache
     v["scan"] = json!({
         "files_read": scan.files_read, "files_skipped_old": scan.files_skipped_old, "ms": scan.elapsed_ms as u64,
         "cached": fetched.age_s.is_some(), "cache_age_s": fetched.age_s, "stale": fetched.stale,
+        "measured_at": fetched.measured_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
     v
 }

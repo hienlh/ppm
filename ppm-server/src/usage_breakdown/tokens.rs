@@ -56,7 +56,9 @@ pub(crate) struct Price {
 const WRITE_5M: f64 = 1.25;
 const WRITE_1H: f64 = 2.0;
 
-/// The current model of each family, as the claude-api skill lists them.
+/// The current model of each family, as the claude-api skill lists them. The cache-read rate is a different fraction of input on each
+/// row because the skill states a dollar figure per model, not a ratio: Opus 5.5 $0.20 (0.05x), Sonnet 5.5 $0.10 (0.05x) and Fable 5.2
+/// $0.20 (0.025x, "cache reads $0.20/MTok - 0.025x" in `shared/models.md`); Haiku 5.5 states none.
 pub(crate) const PRICES: [Price; 4] = [
     Price { model: "claude-opus-5-5", family: "opus", input: 4.0, output: 20.0, cache_read: 0.20, long_prompt: None, note: "" },
     Price { model: "claude-sonnet-5-5", family: "sonnet", input: 2.0, output: 10.0, cache_read: 0.10, long_prompt: None, note: "" },

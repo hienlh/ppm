@@ -56,6 +56,21 @@ it("reads the same under Codex's name and wrapped arguments, and defaults the gr
   expect(h.summary).toBe("Checked token use by project · top project: ppm, 50.1%");
 });
 
+it("says when a stale answer was measured, in the viewer's own clock, and says nothing for a fresh one", async () => {
+  const at = "2026-12-20T01:07:00Z";
+  const d = new Date(at);
+  const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const stale = JSON.stringify({ groups: [{ label: "ppm", share_pct: 50.1 }], scan: { stale: true, measured_at: at } });
+  let h = await header("mcp__ppm-tabs__usage_breakdown", { group_by: "project" }, { output: stale });
+  expect(h.summary).toBe(`Checked token use by project · top project: ppm, 50.1% · stale, measured at ${hhmm}`);
+  await view!.unmount();
+  h = await header("mcp__ppm-tabs__usage_breakdown", {}, { output: JSON.stringify({ groups: [], scan: { stale: true } }) });
+  expect(h.summary).toBe("Checked token use by project · stale");
+  await view!.unmount();
+  h = await header("mcp__ppm-tabs__usage_breakdown", {}, { output: JSON.stringify({ groups: [], scan: { stale: false, measured_at: at } }) });
+  expect(h.summary).toBe("Checked token use by project");
+});
+
 it("running, failed, stopped and odd answers fall back to a line from the input, never 'undefined'", async () => {
   let h = await header("mcp__ppm-tabs__usage_breakdown", { group_by: "account", hours: 24 });
   expect(h.summary).toBe("Check token use by account · 24 h");

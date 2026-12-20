@@ -75,6 +75,13 @@ fn tokens_line(t: &Value) -> String {
     format!("in {} out {} cache-read {} cache-write {}", short(n("input")), short(n("output")), short(n("cache_read")), short(n("cache_write")))
 }
 
+/// `HH:MM` on this machine's clock for an RFC 3339 time; `earlier` when the answer has none.
+fn local_time(rfc3339: Option<&str>) -> String {
+    rfc3339
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map_or_else(|| "an earlier time".to_owned(), |d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
+}
+
 /// The answer as a table for a person.
 pub(crate) fn render(v: &Value) -> String {
     let by = v["group_by"].as_str().unwrap_or("project");
@@ -85,6 +92,9 @@ pub(crate) fn render(v: &Value) -> String {
         short(v["total"]["tokens"]["all"].as_u64().unwrap_or(0)),
         v["total"]["cost_usd"].as_f64().unwrap_or(0.0),
     );
+    if v["scan"]["stale"] == true {
+        out.push_str(&format!("Stale result, measured at {} (a fresh scan is running).\n\n", local_time(v["scan"]["measured_at"].as_str())));
+    }
     for g in v["groups"].as_array().into_iter().flatten() {
         out.push_str(&format!(
             "{:>5.1}%  {}  (${:.2})\n",
@@ -174,6 +184,20 @@ mod tests {
         assert!(text.contains(" 15.9%  Status summary  ($12.35)") && text.contains("about $3577 at list prices"), "{text}");
         assert!(text.contains("213a63e0 · nxsys · Alden · in 4000 out 1.0M cache-read 976M cache-write 8.7M"), "{text}");
         assert!(text.contains(" 84.1%  (other 3 groups)") && text.contains("list prices"), "{text}");
+    }
+
+    #[test]
+    fn a_stale_result_says_when_it_was_measured_and_a_fresh_one_says_nothing() {
+        let at = "2026-12-20T01:07:00Z";
+        let local = chrono::DateTime::parse_from_rfc3339(at).unwrap().with_timezone(&chrono::Local).format("%H:%M").to_string();
+        let stale = render(&json!({"group_by": "project", "window": {"hours": 1}, "total": {"sessions": 0, "tokens": {"all": 0}}, "groups": [],
+                                   "scan": {"stale": true, "measured_at": at}}));
+        assert!(stale.contains(&format!("Stale result, measured at {local} (a fresh scan is running).")), "{stale}");
+        let fresh = render(&json!({"group_by": "project", "window": {"hours": 1}, "total": {"sessions": 0, "tokens": {"all": 0}}, "groups": [],
+                                   "scan": {"stale": false, "measured_at": at}}));
+        assert!(!fresh.contains("Stale"), "{fresh}");
+        // A stale answer with no usable time still says it is stale.
+        assert!(render(&json!({"scan": {"stale": true}})).contains("measured at an earlier time"));
     }
 
     #[test]

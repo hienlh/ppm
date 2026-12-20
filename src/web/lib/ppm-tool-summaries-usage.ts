@@ -23,12 +23,23 @@ function topGroup(ctx: PpmToolContext, by: string): string | undefined {
   return `top ${by}: ${oneLine(label, 40)}${share === undefined ? "" : `, ${share}%`}`;
 }
 
+const two = (n: number): string => String(n).padStart(2, "0");
+
+/** "stale, measured at 08:07" when the answer came from an older scan while a fresh one ran (`scan.stale`, `scan.measured_at`). */
+function staleNote(ctx: PpmToolContext): string | undefined {
+  const answer = ctx.ok ? jsonAnswer(ctx.text) : null;
+  const scan = isObj(answer?.scan) ? answer.scan : null;
+  if (!scan || scan.stale !== true) return undefined;
+  const at = typeof scan.measured_at === "string" ? new Date(scan.measured_at) : null;
+  return at && !Number.isNaN(at.getTime()) ? `stale, measured at ${two(at.getHours())}:${two(at.getMinutes())}` : "stale";
+}
+
 export function usageToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
   if (ctx.tool !== USAGE_BREAKDOWN_TOOL) return null;
   const by = grouping(ctx.args.group_by);
   const hours = posInt(ctx.args.hours);
   return {
     label: labelFor(ctx, "Check token use", "Checked token use"),
-    detail: joinParts(`by ${by}`, hours === undefined ? undefined : `${hours} h`, topGroup(ctx, by)),
+    detail: joinParts(`by ${by}`, hours === undefined ? undefined : `${hours} h`, topGroup(ctx, by), staleNote(ctx)),
   };
 }
