@@ -52,22 +52,29 @@ The check finds that 0.27, proven by its executable being this `ppm.exe` plus `.
 it, stops it through a handle pinned to it, and starts this version, which takes over and imports as below. The
 restart news then says "Finished the upgrade from PPM 0.27" (`supervisor/stalled_027.rs`).
 
-0.27's own task can be stuck: its `run-ppm.vbs` has no `On Error Resume Next`, so when its start of `ppm.exe` fails
-(right after the swap) wscript waits on an error box nobody sees, and with no time limit that one run makes the task
-skip every later check. This version's first start re-registers the task with a wrapper that skips errors and a
-5-minute limit on a run, and ends a run still stuck under the old definition (only a childless `wscript` on
-`run-ppm.vbs` running over 2 minutes, never one in its own parent chain; `supervisor/stuck_task_run.rs`). If PPM
-still reports 0.27 a few minutes after the upgrade (the task disabled, a stuck task and no server restart), restart
-PPM: sign out of Windows and back in, or reboot; or run `ppm stop` (`ppm stop --kill` if 0.27 keeps restarting), then
-`ppm start`, in a new terminal.
+0.27's own task often cannot help. It runs `wscript run-ppm.vbs`, and VBScript is a Windows feature that new Windows 11
+installs no longer have: there wscript stops on "There is no script engine for file extension .vbs" and waits on that
+box, and with no time limit that one run makes the task skip every later check. (Where VBScript exists, a failed start
+of `ppm.exe` leaves the same box.) This version's first start re-registers the task: it now runs a JScript launcher,
+`wscript //B //Nologo //E:JScript run-ppm.js`, which needs no VBScript and never shows a box, with a 5-minute limit on
+a run. It also ends a run still stuck on the old `run-ppm.vbs` (only a childless `wscript` on that file running over 2
+minutes, never one in its own parent chain; `supervisor/stuck_task_run.rs`). If PPM still reports 0.27 a few minutes
+after the upgrade (the task disabled, a stuck task and no server restart), restart PPM: sign out of Windows and back
+in, or reboot; or run `ppm stop` (`ppm stop --kill` if 0.27 keeps restarting), then `ppm start`, in a new terminal.
+
+**Known 0.27 limit on a new Windows 11.** Without VBScript, 0.27's `\PPM` task never starts PPM, at logon or every 2
+minutes, on any install kind. 0.27 is not patched for it: 0.28's task does not depend on VBScript. On such a machine,
+a 0.27 kept or put back (see "Going back to 0.27") starts only by hand (`ppm start`). To check a machine: if
+`C:\Windows\System32\vbscript.dll` is missing, VBScript is not installed (Settings → System → Optional features →
+VBSCRIPT adds it back).
 
 Either way the first start hands over from 0.27's supervisor (it writes its PID into 0.27's `status.json`), waits for
 it to exit, stops 0.27's edge, share host and tunnels by PID, and only then imports. On Windows that order matters:
 0.27's supervisor and edge keep `ppm.db` open, and Windows will not rename an open file. 0.27's processes are told
 apart from this build's by their executable (`bun`, or a Linux binary marked deleted) or, where the path is the same
 (a binary install on macOS or Windows), by having started before this process in a folder with no database of this
-build yet. A Windows `\PPM` task whose `run-ppm.vbs` still runs 0.27's entry through bun is rewritten to run this
-binary (`supervisor/ts_upgrade.rs`, `take_over_ts_autostart`).
+build yet. A Windows `\PPM` task whose `run-ppm.vbs` still runs 0.27's entry through bun is registered again to run
+this binary through `run-ppm.js` (`supervisor/ts_upgrade.rs`, `take_over_ts_autostart`).
 
 A binary install arrives with only `ppm[.exe]` and `web/`. The server fetches the rest in the background: `app/` and
 `ppm-walk` from this release's platform package, the Claude Agent SDK and its Claude CLI at the versions the SDK host
@@ -215,8 +222,10 @@ Folders that never existed (no vault files, no `-wal`) are skipped by the comman
    ```
 3. Install 0.27 (`bun add -g @hienlh/ppm@0.27.0`, or `npm i -g`) and start it.
 4. Run 0.27's `ppm autostart enable` once. 0.28 rewrote the autostart (systemd/launchd unit, or the Windows `\PPM`
-   task's `run-ppm.vbs`) to run its own binary, at a path the reinstall of 0.27 removes for an npm or bun install:
-   until then nothing starts PPM at logon or every 2 minutes (seen on Windows by ppm/394's e2e, 20/12).
+   task, which now runs `run-ppm.js`) to run its own binary, at a path the reinstall of 0.27 removes for an npm or bun
+   install: until then nothing starts PPM at logon or every 2 minutes (seen on Windows by ppm/394's e2e, 20/12). On a
+   Windows without VBScript, 0.27's task does not work even then (see "Known 0.27 limit on a new Windows 11"): start
+   0.27 by hand, or stay on 0.28.
 
 Things that do not go back:
 - **Claude sign-ins.** A Claude account whose token 0.28 refreshed has a refresh token that Anthropic revoked. 0.27

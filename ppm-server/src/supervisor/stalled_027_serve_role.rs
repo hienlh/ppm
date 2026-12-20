@@ -3,8 +3,9 @@
 //! After its updater put this build in place of `ppm.exe`, 0.27 could not respawn itself (`stalled_027`) and keeps
 //! running from `ppm.exe.old`. Its supervisor restarts its server with `ppm.exe __serve__ …`, which is now this binary:
 //! the server refuses 0.27's unmoved data, and after ten crashes 0.27 pauses. The `\PPM` task that would finish the
-//! upgrade (`__ensure_supervisor__`) may never run: 0.27's `run-ppm.vbs` has no `On Error Resume Next`, so one failed
-//! `Run` leaves wscript on an error box and, under `IgnoreNew` with no time limit, every later check is skipped.
+//! upgrade (`__ensure_supervisor__`) may never run: 0.27's task runs `wscript run-ppm.vbs`, and on a Windows without
+//! VBScript (new Windows 11 installs) wscript stops on an error box before the first line; under `IgnoreNew` with no
+//! time limit, every later check is skipped.
 //!
 //! So the server role hands over itself: when it is proven that its parent is that 0.27 supervisor (the supervisor
 //! `status.json` names, running exactly this binary's path plus `.old`, read from the process itself) and 0.27's data

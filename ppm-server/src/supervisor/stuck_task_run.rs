@@ -1,10 +1,11 @@
 //! Ending a stuck run of the `\PPM` task (ppm/285).
 //!
-//! The task runs `wscript run-ppm.vbs`, which starts the watchdog check without waiting and exits within a second. A
-//! wrapper without `On Error Resume Next` (TS 0.27's) leaves wscript on an error box when that start fails, and with
-//! `IgnoreNew` and no time limit that one run blocks every later check for good. When this build re-registers such a
-//! task (`autostart::stale_windows_task_config`), the new definition limits a run to 5 minutes, but a run already
-//! stuck keeps going under the old one. So the supervisor ends it, by exact PID and only when proven stuck:
+//! TS 0.27's task runs `wscript run-ppm.vbs`, which starts the watchdog check without waiting and exits within a
+//! second. Without VBScript (new Windows 11 installs), or when that start fails, wscript waits on an error box instead,
+//! and with `IgnoreNew` and no time limit that one run blocks every later check for good. When this build re-registers
+//! such a task (`autostart::stale_windows_task_config`), the new definition runs a JScript launcher with errors kept
+//! quiet and limits a run to 5 minutes, but a run already stuck keeps going under the old one. So the supervisor ends
+//! it, by exact PID and only when proven stuck:
 //!
 //! - it is `wscript.exe` running this machine's `run-ppm.vbs` (its command line names that file);
 //! - it has run for over 2 minutes and has no live child (a working run is gone within a second);

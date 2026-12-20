@@ -603,8 +603,12 @@ async function testWindows() {
     args: ["enable", "--port", "8413", "--host", "0.0.0.0", "--share", "--minimal"],
   });
 
+  // Deviation (docs/deviations.md, Windows autostart task): TS's task runs `wscript run-ppm.vbs`; Rust's runs a JScript
+  // launcher, `wscript //B //Nologo //E:JScript run-ppm.js` (VBScript is absent on new Windows 11 installs), and stops
+  // a run after 5 minutes. Everything else in the task matches TS byte for byte.
   const tsVbs = join(tsHome, ".ppm/run-ppm.vbs");
   const rsVbs = join(rsHome, ".ppm/run-ppm.vbs");
+  const rsJs = join(rsHome, ".ppm/run-ppm.js");
   const tsXml = join(tsHome, ".ppm/ppm-task.xml");
   const rsXml = join(rsHome, ".ppm/ppm-task.xml");
   const tsMeta = join(tsHome, ".ppm/autostart.json");
@@ -616,57 +620,48 @@ async function testWindows() {
     `exit=${tsEn.exitCode} stderr=${tsEn.stderr}`,
   );
   assert(
-    rsEn.exitCode === 0 && existsSync(rsVbs) && existsSync(rsXml) && existsSync(rsMeta),
-    "win32 enable: Rust writes run-ppm.vbs + ppm-task.xml + autostart.json",
+    rsEn.exitCode === 0 && existsSync(rsJs) && !existsSync(rsVbs) && existsSync(rsXml) && existsSync(rsMeta),
+    "win32 enable: Rust writes run-ppm.js (no run-ppm.vbs) + ppm-task.xml + autostart.json",
     `exit=${rsEn.exitCode} stderr=${rsEn.stderr}`,
   );
 
-  // VBS wrapper parity
-  if (existsSync(tsVbs) && existsSync(rsVbs)) {
-    const readVbs = (p) => {
+  // The launcher: TS's VBScript and Rust's JScript run the same command, hidden, not waited for.
+  if (existsSync(tsVbs) && existsSync(rsJs)) {
+    const readText = (p) => {
       const raw = readFileSync(p);
       return raw[0] === 0xff && raw[1] === 0xfe ? decodeUtf16LeWithBom(raw).text : raw.toString("utf-8");
     };
-    const tsVbsRaw = readVbs(tsVbs);
-    const rsVbsRaw = readVbs(rsVbs);
-    // Deviation (docs/deviations.md, Windows autostart task): Rust's wrapper starts with `On Error Resume Next` so a
-    // failed Run never leaves wscript on an error box; everything after it matches TS.
-    const rsHasOnError = rsVbsRaw.startsWith("On Error Resume Next\n");
-    const normVbs = (s) =>
-      s
-        .replace(/^On Error Resume Next\n/, "")
-        .replace(
-          /"""\/tools\/bun"" run \/oracle\/src\/index\.ts __ensure_supervisor__"/,
-          '"""<EXE>"" __ensure_supervisor__"',
-        )
-        .replace(/"""\/tools\/ppm-server"" __ensure_supervisor__"/, '"""<EXE>"" __ensure_supervisor__"');
+    const tsVbsRaw = readText(tsVbs);
+    const rsJsDec = decodeUtf16LeWithBom(readFileSync(rsJs));
+    const rsJsRaw = rsJsDec.text;
     assert(
-      normVbs(tsVbsRaw) === normVbs(rsVbsRaw) &&
-        rsHasOnError &&
-        rsVbsRaw.includes('CreateObject("WScript.Shell")') &&
-        rsVbsRaw.includes("__ensure_supervisor__") &&
-        !rsVbsRaw.includes("__supervise__") &&
-        rsVbsRaw.includes(", 0, False"),
-      "win32 VBS wrapper: TS == Rust parity (Rust adds On Error Resume Next)",
-      `\n--- TS ---\n${tsVbsRaw}\n--- RS ---\n${rsVbsRaw}`,
+      tsVbsRaw.includes('objShell.Run """/tools/bun"" run /oracle/src/index.ts __ensure_supervisor__", 0, False') &&
+        rsJsDec.hasBom &&
+        rsJsRaw ===
+          'try {\n  new ActiveXObject("WScript.Shell").Run("\\"/tools/ppm-server\\" __ensure_supervisor__", 0, false);\n} catch (e) {}\n' &&
+        !rsJsRaw.includes("__supervise__"),
+      "win32 launcher: TS VBScript and Rust JScript (UTF-16 BOM) run the watchdog check hidden, not waited for",
+      `\n--- TS ---\n${tsVbsRaw}\n--- RS ---\n${rsJsRaw}`,
     );
   } else {
-    fail("win32 VBS wrapper: TS == Rust parity (Rust adds On Error Resume Next)", "VBS file missing");
+    fail("win32 launcher: TS VBScript and Rust JScript (UTF-16 BOM) run the watchdog check hidden, not waited for", "launcher file missing");
   }
 
-  // Task Scheduler XML: UTF-16LE with BOM 0xFF 0xFE + Priority 5 + PT2M + UserId; run limit TS PT0S, Rust PT5M
+  // Task Scheduler XML: UTF-16LE with BOM 0xFF 0xFE + Priority 5 + PT2M + UserId; the action and run limit differ
   if (existsSync(tsXml) && existsSync(rsXml)) {
     const tsDec = decodeUtf16LeWithBom(readFileSync(tsXml));
     const rsDec = decodeUtf16LeWithBom(readFileSync(rsXml));
     const tsNorm = normalizeText(tsDec.text, tsHome, ".ppm");
     const rsNorm = normalizeText(rsDec.text, rsHome, ".ppm");
-    // Deviation (docs/deviations.md, Windows autostart task): Rust stops a stuck run after 5 minutes, TS never does.
     const rsLimit = "<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>";
+    const tsArgs = '<Arguments>"<DATA_DIR>/run-ppm.vbs"</Arguments>';
+    const rsArgs = '<Arguments>//B //Nologo //E:JScript "<DATA_DIR>/run-ppm.js"</Arguments>';
     assert(
       tsDec.hasBom &&
         rsDec.hasBom &&
         tsNorm.includes("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") &&
-        tsNorm.replace("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", rsLimit) === rsNorm &&
+        tsNorm.includes(tsArgs) &&
+        tsNorm.replace("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", rsLimit).replace(tsArgs, rsArgs) === rsNorm &&
         rsNorm.includes(rsLimit) &&
         rsNorm.startsWith('<?xml version="1.0" encoding="UTF-16"?>') &&
         rsNorm.includes("<Priority>5</Priority>") &&
@@ -675,12 +670,12 @@ async function testWindows() {
         rsNorm.includes("<LogonType>InteractiveToken</LogonType>") &&
         rsNorm.includes("<RunLevel>LeastPrivilege</RunLevel>") &&
         rsNorm.includes("<Command>wscript.exe</Command>") &&
-        rsNorm.includes('<Arguments>"<DATA_DIR>/run-ppm.vbs"</Arguments>'),
-      "win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the run limit",
+        rsNorm.includes(rsArgs),
+      "win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the action and run limit",
       `tsBom=${tsDec.hasBom} rsBom=${rsDec.hasBom}\n--- TS ---\n${tsNorm}\n--- RS ---\n${rsNorm}`,
     );
   } else {
-    fail("win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the run limit", "XML missing");
+    fail("win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the action and run limit", "XML missing");
   }
 
   // schtasks /Create + legacy reg delete sequence + taskVersion (TS 2, Rust 3)
@@ -695,15 +690,23 @@ async function testWindows() {
       rsCalls.includes("schtasks /Create /TN PPM /XML <DATA_DIR>/ppm-task.xml /F") &&
       rsCalls.includes("reg delete HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run /v PPM /f") &&
       tsMetaObj?.taskVersion === 2 &&
-      // Rust's task differs (On Error Resume Next, PT5M), so it is version 3 and an older one is re-registered.
+      // Rust's task differs (JScript launcher, PT5M), so it is version 3 and an older one is re-registered.
       rsMetaObj?.taskVersion === 3,
     "win32 enable commands: TS == Rust parity (taskVersion TS 2, Rust 3)",
     `TS=${JSON.stringify(tsCalls)} RS=${JSON.stringify(rsCalls)} rsMeta=${JSON.stringify(rsMetaObj)}`,
   );
 
   // Status parity: task exists vs missing
+  // The service path names each side's launcher (TS run-ppm.vbs, Rust run-ppm.js); compared without its extension.
   const normWinStatus = (st, home, subdir) =>
-    st ? { ...st, servicePath: st.servicePath ? st.servicePath.replace(`${home}/${subdir}`, "<DATA_DIR>") : null } : null;
+    st
+      ? {
+          ...st,
+          servicePath: st.servicePath
+            ? st.servicePath.replace(`${home}/${subdir}`, "<DATA_DIR>").replace(/run-ppm\.(vbs|js)$/, "run-ppm.<launcher>")
+            : null,
+        }
+      : null;
   const tsSt1 = runTsOp({ targetPlatform: "win32", home: tsHome, envExtra: { ...tsEnv, FAKE_SCHTASKS_EXISTS: "yes" }, op: "status" });
   const rsSt1 = runRsOp({ targetPlatform: "win32", home: rsHome, envExtra: { ...rsEnv, FAKE_SCHTASKS_EXISTS: "yes" }, args: ["status", "--json"] });
   const tsSt2 = runTsOp({ targetPlatform: "win32", home: tsHome, envExtra: { ...tsEnv, FAKE_SCHTASKS_EXISTS: "no" }, op: "status" });
@@ -716,6 +719,7 @@ async function testWindows() {
       deepEq(normWinStatus(tsSt1.json, tsHome, ".ppm"), normWinStatus(rsSt1.json, rsHome, ".ppm")) &&
       deepEq(normWinStatus(tsSt2.json, tsHome, ".ppm"), normWinStatus(rsSt2.json, rsHome, ".ppm")) &&
       rsSt1.json.enabled === true &&
+      rsSt1.json.servicePath?.endsWith("/run-ppm.js") &&
       rsSt1.json.running === false &&
       rsSt1.json.platform === "windows (Task Scheduler)" &&
       rsSt1.json.details === "Registered (will run at next logon)" &&
@@ -761,12 +765,13 @@ async function testWindows() {
       rsDis.exitCode === 0 &&
       !existsSync(tsVbs) &&
       !existsSync(rsVbs) &&
+      !existsSync(rsJs) &&
       !existsSync(tsXml) &&
       !existsSync(rsXml) &&
       !existsSync(tsMeta) &&
       !existsSync(rsMeta) &&
       deepEq(readCalls(tsLog), readCalls(rsLog)),
-    "win32 disable: TS == Rust removes VBS/XML/metadata + matches commands",
+    "win32 disable: TS == Rust removes the launcher (TS VBS, Rust JS)/XML/metadata + matches commands",
     `TS=${JSON.stringify(readCalls(tsLog))} RS=${JSON.stringify(readCalls(rsLog))}`,
   );
 
@@ -796,11 +801,12 @@ async function testWindows() {
       rsFail.stderr.includes("schtasks create failed") &&
       !existsSync(tsVbs) &&
       !existsSync(rsVbs) &&
+      !existsSync(rsJs) &&
       !existsSync(tsXml) &&
       !existsSync(rsXml) &&
       !existsSync(tsMeta) &&
       !existsSync(rsMeta),
-    "win32 enable rollback on schtasks failure: TS == Rust attempts schtasks then removes VBS + XML",
+    "win32 enable rollback on schtasks failure: TS == Rust attempts schtasks then removes the launcher + XML",
     `tsExit=${tsFail.exitCode} rsExit=${rsFail.exitCode} rsCalls=${JSON.stringify(rsFailCalls)} rsErr=${JSON.stringify(rsFail.stderr)}`,
   );
 }
