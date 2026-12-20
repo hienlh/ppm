@@ -40,12 +40,26 @@ Code: `ppm-server/src/import/adopt.rs` (`storage::ts_adopt`). Test against the r
 
 **A Windows binary install.** 0.27 compiled with Bun respawns itself from `process.argv`, whose first word in a
 compiled binary is `"bun"`, not its exe, so its respawn fails ("Self-replace failed … keeping this supervisor") and it
-goes on running from `ppm.exe.old`, the name its updater gave the binary it replaced. Within about 2 minutes the
-`\PPM` task runs this binary's watchdog (`__ensure_supervisor__`), which finds that 0.27, proven by its executable being
-this `ppm.exe` plus `.old` (never by age or folder), logs it, stops it through a handle pinned to it, and starts this
-version, which takes over and imports as below. The restart news then says "Finished the upgrade from PPM 0.27"
-(`supervisor/stalled_027.rs`). If PPM still reports 0.27 a few minutes after the upgrade (the task disabled, the
-machine short of memory, which makes the watchdog wait), restart PPM: sign out of Windows and back in, or reboot.
+goes on running from `ppm.exe.old`, the name its updater gave the binary it replaced. Two paths then reach this
+version, whichever comes first:
+
+- 0.27's supervisor restarts its server as `ppm.exe __serve__ …`, which is now this binary. Seeing that its parent is
+  that 0.27 (the supervisor `status.json` names, running exactly this `ppm.exe` plus `.old`) and that 0.27's data is not
+  moved yet, it starts PPM's watchdog check instead of only refusing (`supervisor/stalled_027_serve_role.rs`).
+- Within about 2 minutes the `\PPM` task runs the same watchdog check (`__ensure_supervisor__`).
+
+The check finds that 0.27, proven by its executable being this `ppm.exe` plus `.old` (never by age or folder), logs
+it, stops it through a handle pinned to it, and starts this version, which takes over and imports as below. The
+restart news then says "Finished the upgrade from PPM 0.27" (`supervisor/stalled_027.rs`).
+
+0.27's own task can be stuck: its `run-ppm.vbs` has no `On Error Resume Next`, so when its start of `ppm.exe` fails
+(right after the swap) wscript waits on an error box nobody sees, and with no time limit that one run makes the task
+skip every later check. This version's first start re-registers the task with a wrapper that skips errors and a
+5-minute limit on a run, and ends a run still stuck under the old definition (only a childless `wscript` on
+`run-ppm.vbs` running over 2 minutes, never one in its own parent chain; `supervisor/stuck_task_run.rs`). If PPM
+still reports 0.27 a few minutes after the upgrade (the task disabled, a stuck task and no server restart), restart
+PPM: sign out of Windows and back in, or reboot; or run `ppm stop` (`ppm stop --kill` if 0.27 keeps restarting), then
+`ppm start`, in a new terminal.
 
 Either way the first start hands over from 0.27's supervisor (it writes its PID into 0.27's `status.json`), waits for
 it to exit, stops 0.27's edge, share host and tunnels by PID, and only then imports. On Windows that order matters:

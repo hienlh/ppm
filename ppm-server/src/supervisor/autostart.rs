@@ -21,7 +21,8 @@ pub const PLIST_LABEL: &str = "com.hienlh.ppm";
 pub const TASK_NAME: &str = "PPM";
 pub const WIN_REG_KEY: &str = "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Bumped whenever the Windows task XML definition changes; older tasks are re-registered on startup.
-pub const WINDOWS_TASK_VERSION: u32 = 2;
+/// 3: `run-ppm.vbs` starts with `On Error Resume Next` and the task stops a run after 5 minutes (TS 0.27 writes 2).
+pub const WINDOWS_TASK_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoStartPlatform {
@@ -458,6 +459,11 @@ WantedBy=default.target\n"
 }
 
 /// Generate Windows hidden VBScript wrapper running the watchdog check (`__ensure_supervisor__`).
+///
+/// `On Error Resume Next` comes first: without it a failed `Run` (the binary missing or mid-swap during an upgrade)
+/// makes wscript show a "Windows Script Host" error box nobody sees and wait on it forever. With the task's
+/// `IgnoreNew` that one stuck run blocks every later 2-minute check, so PPM is never restarted (seen on a TS 0.27
+/// binary install upgrading to this build, whose wrapper has no such line).
 pub fn generate_vbs_wrapper(cmd: &[String]) -> String {
     let exe = cmd.first().map(String::as_str).unwrap_or("");
     let args = if cmd.len() > 1 {
@@ -466,7 +472,7 @@ pub fn generate_vbs_wrapper(cmd: &[String]) -> String {
         String::new()
     };
     format!(
-        "Set objShell = CreateObject(\"WScript.Shell\")\nobjShell.Run \"\"\"{}\"\" {}\", 0, False\n",
+        "On Error Resume Next\nSet objShell = CreateObject(\"WScript.Shell\")\nobjShell.Run \"\"\"{}\"\" {}\", 0, False\n",
         exe.replace('\\', "\\\\"),
         args.replace('"', "\"\""),
     )
@@ -531,7 +537,11 @@ pub fn get_windows_user_id_from(
 }
 
 /// Generate Windows Task Scheduler XML (At-logon scoped to user + PT2M watchdog repetition,
-/// ExecutionTimeLimit=PT0S, Priority=5).
+/// ExecutionTimeLimit=PT5M, Priority=5).
+///
+/// A run only starts wscript, which starts the watchdog without waiting and exits, so a run still going after 5
+/// minutes is stuck (a dialog in wscript): Task Scheduler stops it and the next check runs. TS 0.27 writes PT0S (no
+/// limit), under which one stuck run blocked every later check for good.
 pub fn generate_task_xml(vbs_path: &str, user_id: &str) -> String {
     let user = escape_xml(user_id);
     let vbs = escape_xml(vbs_path);
@@ -579,7 +589,7 @@ pub fn generate_task_xml(vbs_path: &str, user_id: &str) -> String {
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
     <Priority>5</Priority>
   </Settings>
   <Actions Context="Author">
@@ -1724,6 +1734,8 @@ mod tests {
             r"C:\b\ppm.exe".into(),
             "__ensure_supervisor__".into(),
         ]);
+        // A failed Run must never leave wscript waiting on an error box: errors are skipped, first thing.
+        assert!(vbs.starts_with("On Error Resume Next\n"), "{vbs}");
         assert!(vbs.contains(r#"CreateObject("WScript.Shell")"#));
         assert!(vbs.contains(r#"objShell.Run """C:\\b\\ppm.exe"" __ensure_supervisor__", 0, False"#));
         assert!(!vbs.contains("__supervise__"));
@@ -1742,7 +1754,10 @@ mod tests {
         assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
         assert!(xml.contains(r"<UserId>MYPC\alice</UserId>"));
         assert!(xml.contains("<Interval>PT2M</Interval>"));
-        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        // A stuck run is stopped so the next 2-minute check can start (IgnoreNew skips checks while one runs).
+        assert!(xml.contains("<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains("<AllowHardTerminate>true</AllowHardTerminate>"));
         assert!(xml.contains("<Priority>5</Priority>"));
         assert!(xml.contains("<Command>wscript.exe</Command>"));
         assert!(xml.contains(r#"<Arguments>"C:\a&amp;b\run-ppm.vbs"</Arguments>"#));
@@ -1803,6 +1818,21 @@ mod tests {
                 created_at: "2026-12-03T00:00:00.000Z".into(),
                 config: sample_cfg(),
                 task_version: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(stale_windows_task_config(dir.path()), Some(sample_cfg()));
+
+        // A task TS 0.27 registered (version 2: no `On Error Resume Next`, no run time limit) is re-registered.
+        save_metadata(
+            dir.path(),
+            &AutoStartMetadata {
+                enabled: true,
+                platform: AutoStartPlatform::Win32.as_str().into(),
+                service_path: r"C:\u\.ppm\run-ppm.vbs".into(),
+                created_at: "2026-12-03T00:00:00.000Z".into(),
+                config: sample_cfg(),
+                task_version: Some(2),
             },
         )
         .unwrap();

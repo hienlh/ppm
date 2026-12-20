@@ -373,6 +373,13 @@ async fn run() -> storage::Result<()> {
 
     let effective_profile = storage::active_profile_resolved()?;
     let db_file = storage::db_file_name(effective_profile.as_deref())?;
+    // Started as the server of a PPM 0.27 binary install whose upgrade stalled (proven: its parent is 0.27's supervisor
+    // running this binary renamed aside, and 0.27's data is not moved yet): hand over to PPM's watchdog check, which
+    // stops 0.27 and starts this build, before the open below refuses the unmoved data.
+    #[cfg(windows)]
+    if serve_opts.is_some() {
+        supervisor::stalled_027_serve_role::hand_over(&home, &db_file);
+    }
     let token_door = args.get(1).map(String::as_str) == Some("token") && cli::unknown_command::dev_doors_on();
     // A server started by hand must not join a live PPM's database (an inherited PPM_RS_HOME beats a script's PPM_HOME).
     // The `token` dev door only prints the token, and contract suites ask a running scratch server for it.

@@ -623,10 +623,18 @@ async function testWindows() {
 
   // VBS wrapper parity
   if (existsSync(tsVbs) && existsSync(rsVbs)) {
-    const tsVbsRaw = readFileSync(tsVbs, "utf-8");
-    const rsVbsRaw = readFileSync(rsVbs, "utf-8");
+    const readVbs = (p) => {
+      const raw = readFileSync(p);
+      return raw[0] === 0xff && raw[1] === 0xfe ? decodeUtf16LeWithBom(raw).text : raw.toString("utf-8");
+    };
+    const tsVbsRaw = readVbs(tsVbs);
+    const rsVbsRaw = readVbs(rsVbs);
+    // Deviation (docs/deviations.md, Windows autostart task): Rust's wrapper starts with `On Error Resume Next` so a
+    // failed Run never leaves wscript on an error box; everything after it matches TS.
+    const rsHasOnError = rsVbsRaw.startsWith("On Error Resume Next\n");
     const normVbs = (s) =>
       s
+        .replace(/^On Error Resume Next\n/, "")
         .replace(
           /"""\/tools\/bun"" run \/oracle\/src\/index\.ts __ensure_supervisor__"/,
           '"""<EXE>"" __ensure_supervisor__"',
@@ -634,44 +642,48 @@ async function testWindows() {
         .replace(/"""\/tools\/ppm-server"" __ensure_supervisor__"/, '"""<EXE>"" __ensure_supervisor__"');
     assert(
       normVbs(tsVbsRaw) === normVbs(rsVbsRaw) &&
+        rsHasOnError &&
         rsVbsRaw.includes('CreateObject("WScript.Shell")') &&
         rsVbsRaw.includes("__ensure_supervisor__") &&
         !rsVbsRaw.includes("__supervise__") &&
         rsVbsRaw.includes(", 0, False"),
-      "win32 VBS wrapper: TS == Rust parity",
+      "win32 VBS wrapper: TS == Rust parity (Rust adds On Error Resume Next)",
       `\n--- TS ---\n${tsVbsRaw}\n--- RS ---\n${rsVbsRaw}`,
     );
   } else {
-    fail("win32 VBS wrapper: TS == Rust parity", "VBS file missing");
+    fail("win32 VBS wrapper: TS == Rust parity (Rust adds On Error Resume Next)", "VBS file missing");
   }
 
-  // Task Scheduler XML: UTF-16LE with BOM 0xFF 0xFE + Priority 5 + PT2M + PT0S + UserId
+  // Task Scheduler XML: UTF-16LE with BOM 0xFF 0xFE + Priority 5 + PT2M + UserId; run limit TS PT0S, Rust PT5M
   if (existsSync(tsXml) && existsSync(rsXml)) {
     const tsDec = decodeUtf16LeWithBom(readFileSync(tsXml));
     const rsDec = decodeUtf16LeWithBom(readFileSync(rsXml));
     const tsNorm = normalizeText(tsDec.text, tsHome, ".ppm");
     const rsNorm = normalizeText(rsDec.text, rsHome, ".ppm");
+    // Deviation (docs/deviations.md, Windows autostart task): Rust stops a stuck run after 5 minutes, TS never does.
+    const rsLimit = "<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>";
     assert(
       tsDec.hasBom &&
         rsDec.hasBom &&
-        tsNorm === rsNorm &&
+        tsNorm.includes("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") &&
+        tsNorm.replace("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", rsLimit) === rsNorm &&
+        rsNorm.includes(rsLimit) &&
         rsNorm.startsWith('<?xml version="1.0" encoding="UTF-16"?>') &&
         rsNorm.includes("<Priority>5</Priority>") &&
         rsNorm.includes("<Interval>PT2M</Interval>") &&
-        rsNorm.includes("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") &&
         rsNorm.includes("<UserId>MYPC\\alice</UserId>") &&
         rsNorm.includes("<LogonType>InteractiveToken</LogonType>") &&
         rsNorm.includes("<RunLevel>LeastPrivilege</RunLevel>") &&
         rsNorm.includes("<Command>wscript.exe</Command>") &&
         rsNorm.includes('<Arguments>"<DATA_DIR>/run-ppm.vbs"</Arguments>'),
-      "win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity",
+      "win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the run limit",
       `tsBom=${tsDec.hasBom} rsBom=${rsDec.hasBom}\n--- TS ---\n${tsNorm}\n--- RS ---\n${rsNorm}`,
     );
   } else {
-    fail("win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity", "XML missing");
+    fail("win32 Task Scheduler XML (UTF-16LE BOM + Priority 5 + PT2M): TS == Rust byte-for-byte parity but the run limit", "XML missing");
   }
 
-  // schtasks /Create + legacy reg delete sequence + taskVersion=2
+  // schtasks /Create + legacy reg delete sequence + taskVersion (TS 2, Rust 3)
   const normCalls = (calls, home, subdir) =>
     calls.map((c) => c.replaceAll(`${home}/${subdir}`, "<DATA_DIR>"));
   const tsCalls = normCalls(readCalls(tsLog), tsHome, ".ppm");
@@ -683,8 +695,9 @@ async function testWindows() {
       rsCalls.includes("schtasks /Create /TN PPM /XML <DATA_DIR>/ppm-task.xml /F") &&
       rsCalls.includes("reg delete HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run /v PPM /f") &&
       tsMetaObj?.taskVersion === 2 &&
-      rsMetaObj?.taskVersion === 2,
-    "win32 enable commands + taskVersion=2: TS == Rust parity",
+      // Rust's task differs (On Error Resume Next, PT5M), so it is version 3 and an older one is re-registered.
+      rsMetaObj?.taskVersion === 3,
+    "win32 enable commands: TS == Rust parity (taskVersion TS 2, Rust 3)",
     `TS=${JSON.stringify(tsCalls)} RS=${JSON.stringify(rsCalls)} rsMeta=${JSON.stringify(rsMetaObj)}`,
   );
 
@@ -712,7 +725,7 @@ async function testWindows() {
     `st1=(TS:${JSON.stringify(tsSt1.json)},RS:${JSON.stringify(rsSt1.json)}) st2=(TS:${JSON.stringify(tsSt2.json)},RS:${JSON.stringify(rsSt2.json)})`,
   );
 
-  // Stale Windows task version check: taskVersion=2 => null; taskVersion=1 (or missing) => config
+  // Stale Windows task version check: each side's own taskVersion (TS 2, Rust 3) => null; missing => config
   const tsStaleCur = runTsOp({ targetPlatform: "win32", home: tsHome, envExtra: tsEnv, op: "stale" });
   const rsStaleCur = runRsOp({ targetPlatform: "win32", home: rsHome, envExtra: rsEnv, args: ["check-stale", "--json"] });
   if (tsMetaObj) {

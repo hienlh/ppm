@@ -18,6 +18,10 @@ pub mod stopped_page;
 pub mod tunnel;
 pub mod ts_upgrade;
 pub(crate) mod stalled_027;
+pub(crate) mod stalled_027_serve_role;
+// Reads the Windows process table (`win_proc_tree`, built on Windows and for tests only).
+#[cfg(any(windows, test))]
+pub(crate) mod stuck_task_run;
 pub mod watchdog;
 
 use crate::{
@@ -3081,12 +3085,16 @@ pub async fn run_supervisor(
         take_over_ts_autostart(&home, &exe_path, &opts, original_argv.iter().any(|a| a == "--share"));
     }
 
-    // Windows task self-heal: re-register tasks created by an older definition so they carry
-    // the 2-minute watchdog trigger (`__ensure_supervisor__`) and Priority 5.
+    // Windows task self-heal: re-register tasks created by an older definition (TS 0.27's included) so they carry
+    // the 2-minute watchdog trigger (`__ensure_supervisor__`), Priority 5, a wrapper that never stops on an error box
+    // and a 5-minute limit on a stuck run.
     #[cfg(windows)]
     if let Ok(user_home) = autostart::user_home_dir() {
         if !autostart::is_isolated_home(&user_home) {
             if let Some(stale_cfg) = autostart::stale_windows_task_config(&user_home) {
+                // A run stuck under the old definition (no time limit, IgnoreNew) would keep skipping every check;
+                // ended only when proven stuck and outside this supervisor's ancestry (`stuck_task_run`).
+                stuck_task_run::end_stuck_runs(&home, &autostart::get_vbs_path(&user_home));
                 match autostart::enable_autostart(
                     &user_home,
                     &exe_path,
