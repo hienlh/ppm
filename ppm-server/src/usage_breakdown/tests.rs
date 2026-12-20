@@ -1,6 +1,6 @@
 //! Scan, caching and the joined answer, against transcripts written into a temp folder.
 use super::*;
-use std::{fs, io::Write, sync::Arc, time::Duration};
+use std::{fs, io::Write, sync::Arc, time::{Duration, SystemTime}};
 
 /// Forward slashes keep the fixture valid JSON on every platform.
 const ALPHA: &str = "D:/Projects/alpha";
