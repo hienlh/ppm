@@ -9,6 +9,10 @@ use std::collections::HashMap;
 /// Shown for a chat PPM has no managed account recorded for (the machine's own login, or a chat opened by another tool).
 pub(crate) const NO_ACCOUNT: &str = "(not recorded)";
 
+/// The label of a chat in a folder that is no registered project. The user's own view adds the folder's name after it; a caller
+/// that may not see the chat gets exactly this, since a folder name can be a client's name.
+pub(crate) const NO_PROJECT: &str = "(no project)";
+
 #[derive(Default)]
 struct Facts {
     project: Option<String>,
@@ -78,7 +82,7 @@ impl Lookup {
         let hit = self.projects.iter().filter(|(_, p)| c == *p || c.starts_with(&format!("{p}/"))).max_by_key(|(_, p)| p.len());
         match hit {
             Some((name, _)) => name.clone(),
-            None => format!("(no project) {}", c.rsplit('/').next().unwrap_or("")),
+            None => format!("{NO_PROJECT} {}", c.rsplit('/').next().unwrap_or("")),
         }
     }
 }
@@ -97,8 +101,11 @@ pub(crate) fn rows(scan: &Scan, lookup: &Lookup, scrub: &dyn Fn(&str) -> String)
         let project = lookup.project_of(&s.session_id, s.cwd.as_deref());
         let title = facts.and_then(|f| f.title.clone()).or_else(|| s.title.clone()).map(|t| scrub(&t));
         let account = facts.and_then(|f| f.account.clone()).unwrap_or_else(|| NO_ACCOUNT.into());
-        for (model, tokens) in &s.per_model {
-            rows.push(Row { session_id: s.session_id.clone(), project: project.clone(), title: title.clone(), account: account.clone(), model: model.clone(), tokens: *tokens, messages: s.messages, hidden: false });
+        for (model, used) in &s.per_model {
+            rows.push(Row {
+                session_id: s.session_id.clone(), project: project.clone(), title: title.clone(), account: account.clone(), model: model.clone(),
+                tokens: used.tokens, cost: used.cost, messages: s.messages, hidden: false,
+            });
         }
     }
     rows

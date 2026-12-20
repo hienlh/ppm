@@ -79,13 +79,19 @@ fn tokens_line(t: &Value) -> String {
 pub(crate) fn render(v: &Value) -> String {
     let by = v["group_by"].as_str().unwrap_or("project");
     let mut out = format!(
-        "Claude token use, last {} h, by {by} (estimate: weighted cost, {} sessions, {} tokens)\n\n",
+        "Claude token use, last {} h, by {by} (estimate: {} sessions, {} tokens, about ${:.0} at list prices)\n\n",
         v["window"]["hours"].as_u64().unwrap_or(0),
         v["total"]["sessions"].as_u64().unwrap_or(0),
         short(v["total"]["tokens"]["all"].as_u64().unwrap_or(0)),
+        v["total"]["cost_usd"].as_f64().unwrap_or(0.0),
     );
     for g in v["groups"].as_array().into_iter().flatten() {
-        out.push_str(&format!("{:>5.1}%  {}\n", g["share_pct"].as_f64().unwrap_or(0.0), g["label"].as_str().unwrap_or("?")));
+        out.push_str(&format!(
+            "{:>5.1}%  {}  (${:.2})\n",
+            g["share_pct"].as_f64().unwrap_or(0.0),
+            g["label"].as_str().unwrap_or("?"),
+            g["cost_usd"].as_f64().unwrap_or(0.0)
+        ));
         let mut detail = tokens_line(&g["tokens"]);
         if let Some(id) = g["session_id"].as_str() {
             detail = format!("{id} · {} · {} · {detail}", g["project"].as_str().unwrap_or("?"), g["account"].as_str().unwrap_or("?"));
@@ -98,7 +104,7 @@ pub(crate) fn render(v: &Value) -> String {
     if v["groups"].as_array().is_none_or(|g| g.is_empty()) {
         out.push_str("No Claude usage found in the window.\n");
     }
-    out.push_str("\nWeights: Opus 5, Sonnet 1, Haiku 1/3; output 5, cache-read 0.1, cache-write 1.25 (relative to input).\n");
+    out.push_str("\nCost is the tokens at Anthropic's list prices (`ppm usage --json` has the price table); a subscription is not billed per token.\n");
     out
 }
 
@@ -158,16 +164,16 @@ mod tests {
     #[test]
     fn the_table_shows_share_label_tokens_and_for_a_chat_its_id_project_and_account() {
         let v = json!({
-            "group_by": "chat", "window": {"hours": 48}, "total": {"sessions": 2, "tokens": {"all": 8_054_834_938u64}},
-            "groups": [{"share_pct": 15.9, "label": "Status summary", "session_id": "213a63e0", "project": "nxsys", "account": "Alden",
+            "group_by": "chat", "window": {"hours": 48}, "total": {"sessions": 2, "cost_usd": 3577.4, "tokens": {"all": 8_054_834_938u64}},
+            "groups": [{"share_pct": 15.9, "cost_usd": 12.346, "label": "Status summary", "session_id": "213a63e0", "project": "nxsys", "account": "Alden",
                         "tokens": {"input": 4_000, "output": 1_003_000, "cache_read": 976_700_000u64, "cache_write": 8_710_000}}],
             "other": {"groups": 3, "share_pct": 84.1},
         });
         let text = render(&v);
         assert!(text.contains("last 48 h, by chat") && text.contains("8.1B tokens"), "{text}");
-        assert!(text.contains(" 15.9%  Status summary"), "{text}");
+        assert!(text.contains(" 15.9%  Status summary  ($12.35)") && text.contains("about $3577 at list prices"), "{text}");
         assert!(text.contains("213a63e0 · nxsys · Alden · in 4000 out 1.0M cache-read 976M cache-write 8.7M"), "{text}");
-        assert!(text.contains(" 84.1%  (other 3 groups)") && text.contains("Weights:"), "{text}");
+        assert!(text.contains(" 84.1%  (other 3 groups)") && text.contains("list prices"), "{text}");
     }
 
     #[test]

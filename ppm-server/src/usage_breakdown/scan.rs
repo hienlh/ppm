@@ -4,7 +4,7 @@
 //! The files are streamed line by line (a long chat's transcript is over a gigabyte), a file whose mtime is older
 //! than the window is never opened, and only a line that carries a `usage` is parsed. A message appears once per
 //! content block in the transcript, so each message id is counted once, keeping its largest output count.
-use super::tokens::Tokens;
+use super::tokens::{message_cost, Tokens};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -19,6 +19,13 @@ const MAX_SUBDIR_DEPTH: usize = 4;
 /// A line longer than this is a pasted blob; it cannot hold a usage object worth parsing.
 const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
+/// One model's tokens in a session and what they cost at list price, in US dollars (each message priced on its own).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Use {
+    pub tokens: Tokens,
+    pub cost: f64,
+}
+
 /// What one session used inside the window.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SessionUsage {
@@ -29,7 +36,7 @@ pub(crate) struct SessionUsage {
     pub cwd: Option<String>,
     /// The title the transcript itself carries, when PPM has none.
     pub title: Option<String>,
-    pub per_model: HashMap<String, Tokens>,
+    pub per_model: HashMap<String, Use>,
     /// Distinct assistant messages counted.
     pub messages: u64,
 }
@@ -50,11 +57,10 @@ struct Acc {
     messages: HashMap<String, (String, Tokens)>,
 }
 
-/// The first 19 characters of the line's `"timestamp":"` value (`2026-12-18T00:19:03`), which compare as text.
-fn line_time(line: &str) -> Option<&str> {
-    const KEY: &str = "\"timestamp\":\"";
-    let at = line.find(KEY)? + KEY.len();
-    line.get(at..at + 19)
+/// The record's own `timestamp`, cut to `2026-12-18T00:19:03` so it compares as text with the cutoff. It is read from the parsed
+/// record, never searched for in the line: a tool call's input may hold a `timestamp` key of its own.
+fn record_time(o: &Value) -> Option<&str> {
+    o["timestamp"].as_str().and_then(|t| t.get(..19))
 }
 
 fn number(v: &Value) -> u64 {
@@ -86,11 +92,8 @@ fn read_file(path: &Path, cutoff: &str, main_file: bool, acc: &mut Acc) {
         if !line.contains("\"usage\"") || !line.contains("\"type\":\"assistant\"") {
             continue;
         }
-        if line_time(line).is_none_or(|t| t < cutoff) {
-            continue;
-        }
         let Ok(o) = serde_json::from_str::<Value>(line) else { continue };
-        if o["type"] != "assistant" {
+        if o["type"] != "assistant" || record_time(&o).is_none_or(|t| t < cutoff) {
             continue;
         }
         let m = &o["message"];
@@ -105,6 +108,8 @@ fn read_file(path: &Path, cutoff: &str, main_file: bool, acc: &mut Acc) {
             output: number(&u["output_tokens"]),
             cache_read: number(&u["cache_read_input_tokens"]),
             cache_write: number(&u["cache_creation_input_tokens"]),
+            // The part written with the one-hour lifetime; when the split is missing every write counts as five-minute.
+            cache_write_1h: number(&u["cache_creation"]["ephemeral_1h_input_tokens"]),
         };
         if acc.cwd.is_none() {
             acc.cwd = o["cwd"].as_str().filter(|c| !c.is_empty()).map(str::to_owned);
@@ -184,7 +189,10 @@ pub(crate) fn scan(root: &Path, cutoff: &str, cutoff_time: SystemTime) -> Scan {
         }
         let mut s = SessionUsage { session_id, slug, cwd: acc.cwd, title: acc.title, messages: acc.messages.len() as u64, ..Default::default() };
         for (model, t) in acc.messages.into_values() {
-            s.per_model.entry(model).or_default().add(&t);
+            let cost = message_cost(&model, &t);
+            let u = s.per_model.entry(model).or_default();
+            u.tokens.add(&t);
+            u.cost += cost;
         }
         result.sessions.push(s);
     }
