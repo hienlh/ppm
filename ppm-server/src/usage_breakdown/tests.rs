@@ -170,6 +170,7 @@ async fn two_projects(tmp: &Path) -> (Server, PathBuf) {
     db.execute("INSERT INTO projects(name,path,sort_order) VALUES('Beta','D:/Projects/beta',1)", []).unwrap();
     db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('sess-a','Alpha','Alpha payroll chat','now')", []).unwrap();
     db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('sess-b','Beta','Beta client secret chat','now')", []).unwrap();
+    db.execute("INSERT INTO projects(name,path,sort_order) VALUES('__assistant__','D:/assistant-home',2)", []).unwrap();
     db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('assistant-chat','__assistant__','Assistant','now')", []).unwrap();
     drop(db);
     (s, transcripts)
