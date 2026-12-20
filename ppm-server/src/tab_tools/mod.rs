@@ -412,7 +412,9 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
     }
     if tool == "usage_breakdown" {
         // ppm-rs's own: where Claude tokens went, read from the transcripts (`usage_breakdown/`).
-        return Ok(match crate::usage_breakdown::answer(s, &args).await {
+        // A chat sees its own project's chats by name; the PPM Assistant sees every project's.
+        let scope = crate::usage_breakdown::scope_for_session(s, session).await;
+        return Ok(match crate::usage_breakdown::answer(s, &args, &scope).await {
             Ok(answer) => text_result(&answer.to_string(), false),
             Err(error) => text_result(&error, true),
         });

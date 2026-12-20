@@ -83,6 +83,12 @@ impl Lookup {
     }
 }
 
+/// The project a chat belongs to, as PPM records it, for the tab tool's scope. `None` when PPM has no row for the chat.
+pub(crate) fn project_of_chat(db: &Connection, session: &str) -> Option<String> {
+    let id = crate::basic::sessions::row_of_provider_id(db, session).unwrap_or_else(|| session.to_owned());
+    db.query_row("SELECT project FROM chat_sessions WHERE id = ?1", [&id], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten()
+}
+
 /// One row per (session, model), with the project, title and account filled in. `scrub` takes secrets out of a title.
 pub(crate) fn rows(scan: &Scan, lookup: &Lookup, scrub: &dyn Fn(&str) -> String) -> Vec<Row> {
     let mut rows = Vec::new();
@@ -92,7 +98,7 @@ pub(crate) fn rows(scan: &Scan, lookup: &Lookup, scrub: &dyn Fn(&str) -> String)
         let title = facts.and_then(|f| f.title.clone()).or_else(|| s.title.clone()).map(|t| scrub(&t));
         let account = facts.and_then(|f| f.account.clone()).unwrap_or_else(|| NO_ACCOUNT.into());
         for (model, tokens) in &s.per_model {
-            rows.push(Row { session_id: s.session_id.clone(), project: project.clone(), title: title.clone(), account: account.clone(), model: model.clone(), tokens: *tokens, messages: s.messages });
+            rows.push(Row { session_id: s.session_id.clone(), project: project.clone(), title: title.clone(), account: account.clone(), model: model.clone(), tokens: *tokens, messages: s.messages, hidden: false });
         }
     }
     rows

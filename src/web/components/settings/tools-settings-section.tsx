@@ -294,7 +294,7 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
   },
   usage_breakdown: {
     label: "Token use breakdown",
-    note: "An estimate of where Claude tokens went over the last hours, by project, chat, model or account, counted from this machine's Claude transcripts. Lists chats of every project. Reads files only.",
+    note: "An estimate of where Claude tokens went over the last hours, by project, chat, model or account, counted from this machine's Claude transcripts. Names only this project's chats; other projects show as one total line each. Reads files only.",
   },
 };
 
@@ -363,7 +363,7 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
   },
   { title: "Memory", intro: "PPM's memory store, shared by Claude, Codex and Antigravity.", tools: MEMORY_TOOLS },
   { title: "Logs", intro: "PPM's own logs, as the Logs window shows them.", tools: [PPM_LOGS_SEARCH_TOOL] },
-  { title: "Usage", intro: "Where Claude tokens went, counted from this machine's transcripts. It lists chats and projects of every project.", tools: [USAGE_BREAKDOWN_TOOL] },
+  { title: "Usage", intro: "Where Claude tokens went, counted from this machine's transcripts. A chat sees its own project's chats by name and other projects only as totals.", tools: [USAGE_BREAKDOWN_TOOL] },
 ];
 
 export function ToolsSettingsSection() {

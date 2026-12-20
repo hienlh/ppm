@@ -110,19 +110,46 @@ fn assemble(rows: &[group::Row], by: By, top: usize, hours: u64, scan: &scan::Sc
     v
 }
 
-/// The answer for `args` (`hours`, `group_by`, `top`), or the reason it was refused.
-pub(crate) async fn answer(s: &Server, args: &Value) -> Result<Value, String> {
+/// Whose chats the caller may see by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// Every project's chats: the user at a terminal or in the API, and the PPM Assistant.
+    All,
+    /// One project's chats. Another project's chats are counted in one line for that project, with no title or session id.
+    Project(String),
+}
+
+/// What the chat behind a tab-tools token may see: the PPM Assistant sees everything; any other chat sees its own project; a chat
+/// PPM has no project for sees no chat by name at all.
+pub(crate) async fn scope_for_session(s: &Server, session: &str) -> Scope {
+    let id = session.to_owned();
+    let project = api::db(s.clone(), move |db| Ok(facts::project_of_chat(db, &id))).await.ok().flatten();
+    match project {
+        Some(p) if p == crate::assistant::ASSISTANT_PROJECT => Scope::All,
+        Some(p) => Scope::Project(p),
+        None => Scope::Project(String::new()),
+    }
+}
+
+/// The answer for `args` (`hours`, `group_by`, `top`) as `scope` may see it, or the reason it was refused.
+pub(crate) async fn answer(s: &Server, args: &Value, scope: &Scope) -> Result<Value, String> {
     let root = transcripts_root().ok_or("Claude's transcripts folder could not be found on this machine.")?;
-    answer_at(s, &root, args).await
+    answer_at(s, &root, args, scope).await
 }
 
 /// `answer` for the transcripts under `root`.
-async fn answer_at(s: &Server, root: &Path, args: &Value) -> Result<Value, String> {
+async fn answer_at(s: &Server, root: &Path, args: &Value, scope: &Scope) -> Result<Value, String> {
     let (hours, by, top) = parse(args)?;
     let (scan, cached_for) = scanned(root, hours).await;
     let ids: Vec<String> = scan.sessions.iter().map(|x| x.session_id.clone()).collect();
     let lookup = api::db(s.clone(), move |db| Ok(facts::lookup(db, &ids))).await.map_err(|_| "PPM's database could not be read just now.".to_owned())?;
-    let rows = facts::rows(&scan, &lookup, &|t| crate::memory::redact_secrets(&s.vault.scrubber.scrub(t, None)));
+    let mut rows = facts::rows(&scan, &lookup, &|t| crate::memory::redact_secrets(&s.vault.scrubber.scrub(t, None)));
+    if let Scope::Project(mine) = scope {
+        for r in rows.iter_mut().filter(|r| &r.project != mine) {
+            r.hidden = true;
+            r.title = None;
+        }
+    }
     Ok(assemble(&rows, by, top, hours, &scan, cached_for))
 }
 
@@ -135,7 +162,8 @@ async fn read(State(s): State<Server>, Query(q): Query<HashMap<String, String>>)
         }
     };
     let args = json!({"hours": number("hours")?, "top": number("top")?, "group_by": q.get("by").map_or(Value::Null, |b| json!(b))});
-    answer(&s, &args).await.map(Json).map_err(api::bad)
+    // The user's own API and CLI: every project.
+    answer(&s, &args, &Scope::All).await.map(Json).map_err(api::bad)
 }
 
 pub fn routes() -> Router<Server> {

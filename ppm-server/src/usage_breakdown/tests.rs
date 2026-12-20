@@ -115,7 +115,7 @@ async fn the_answer_joins_projects_titles_and_accounts_and_states_that_it_is_an_
         db.execute("INSERT INTO managed_accounts(provider,id,metadata,credentials) VALUES('claude','acc-1','{\"label\":\"Alden (Nxsys)\"}','x')", []).unwrap();
         db.execute("INSERT INTO managed_session_accounts(session,provider,account) VALUES('sess-a','claude','acc-1')", []).unwrap();
     }
-    let by_chat = answer_at(&s, &transcripts, &json!({"group_by": "chat", "hours": 24})).await.unwrap();
+    let by_chat = answer_at(&s, &transcripts, &json!({"group_by": "chat", "hours": 24}), &Scope::All).await.unwrap();
     assert_eq!(by_chat["estimate"], true);
     assert_eq!(by_chat["weights"]["model"]["opus"], 5.0);
     assert_eq!(by_chat["window"]["hours"], 24);
@@ -129,12 +129,12 @@ async fn the_answer_joins_projects_titles_and_accounts_and_states_that_it_is_an_
     assert!(b["label"].as_str().unwrap().starts_with("(untitled)"));
     assert!(b["share_pct"].as_f64().unwrap() > a["share_pct"].as_f64().unwrap(), "sess-b's 100 Opus output tokens outweigh sess-a");
 
-    let by_project = answer_at(&s, &transcripts, &json!({"group_by": "project"})).await.unwrap();
+    let by_project = answer_at(&s, &transcripts, &json!({"group_by": "project"}), &Scope::All).await.unwrap();
     let projects: Vec<&str> = by_project["groups"].as_array().unwrap().iter().map(|g| g["label"].as_str().unwrap()).collect();
     assert!(projects.contains(&"Alpha"));
     assert!(projects.iter().any(|p| p.starts_with("(no project)")), "a chat in a folder that is no project is placed by its folder: {projects:?}");
 
-    let by_account = answer_at(&s, &transcripts, &json!({"group_by": "account"})).await.unwrap();
+    let by_account = answer_at(&s, &transcripts, &json!({"group_by": "account"}), &Scope::All).await.unwrap();
     assert_eq!(by_account["groups"].as_array().unwrap().len(), 2);
     assert!(by_account["total"]["weighted"].as_u64().unwrap() > 0);
     let text = by_account.to_string();
@@ -147,15 +147,80 @@ async fn a_second_call_inside_five_minutes_reuses_the_scan() {
     let s = crate::test_server(tmp.path().join("home"));
     let transcripts = tmp.path().join("cache-projects");
     fixture(&transcripts);
-    let first = answer_at(&s, &transcripts, &json!({"hours": 6})).await.unwrap();
+    let first = answer_at(&s, &transcripts, &json!({"hours": 6}), &Scope::All).await.unwrap();
     assert_eq!(first["scan"]["cached"], false);
     // A new transcript written after the first scan is not seen while the cache holds.
-    write(&transcripts.join("D--Projects-gamma").join("sess-c.jsonl"), &line("c1", &recent(1), "claude-opus-5-5", &usage(0, 1, 0, 0), "D:\\Projects\\gamma"));
-    let second = answer_at(&s, &transcripts, &json!({"hours": 6, "group_by": "model"})).await.unwrap();
+    write(&transcripts.join("D--Projects-gamma").join("sess-c.jsonl"), &line("c1", &recent(1), "claude-opus-5-5", &usage(0, 1, 0, 0), "D:/Projects/gamma"));
+    let second = answer_at(&s, &transcripts, &json!({"hours": 6, "group_by": "model"}), &Scope::All).await.unwrap();
     assert_eq!(second["scan"]["cached"], true);
     assert_eq!(second["total"]["sessions"], first["total"]["sessions"]);
     // Another window length is its own scan, and sees the new file.
-    let other = answer_at(&s, &transcripts, &json!({"hours": 7})).await.unwrap();
+    let other = answer_at(&s, &transcripts, &json!({"hours": 7}), &Scope::All).await.unwrap();
     assert_eq!(other["scan"]["cached"], false);
     assert_eq!(other["total"]["sessions"].as_u64().unwrap(), first["total"]["sessions"].as_u64().unwrap() + 1);
+}
+
+/// Two projects whose chat titles and ids must not cross: "Alpha" (sess-a) and "Beta" (sess-b).
+async fn two_projects(tmp: &Path) -> (Server, PathBuf) {
+    let s = crate::test_server(tmp.join("home"));
+    let transcripts = tmp.join("scope-projects");
+    fixture(&transcripts);
+    let db = s._db_anchor.lock().unwrap();
+    db.execute("INSERT INTO projects(name,path,sort_order) VALUES('Alpha','D:/Projects/alpha',0)", []).unwrap();
+    db.execute("INSERT INTO projects(name,path,sort_order) VALUES('Beta','D:/Projects/beta',1)", []).unwrap();
+    db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('sess-a','Alpha','Alpha payroll chat','now')", []).unwrap();
+    db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('sess-b','Beta','Beta client secret chat','now')", []).unwrap();
+    db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES('assistant-chat','__assistant__','Assistant','now')", []).unwrap();
+    drop(db);
+    (s, transcripts)
+}
+
+#[tokio::test]
+async fn a_chat_sees_its_own_projects_chats_and_other_projects_only_as_one_line_each() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (s, transcripts) = two_projects(tmp.path()).await;
+    let alpha = Scope::Project("Alpha".into());
+    let by_chat = answer_at(&s, &transcripts, &json!({"group_by": "chat"}), &alpha).await.unwrap();
+    let text = by_chat.to_string();
+    assert!(text.contains("Alpha payroll chat") && text.contains("sess-a"), "its own chat is named: {text}");
+    for secret in ["Beta client secret chat", "sess-b"] {
+        assert!(!text.contains(secret), "{secret} leaked to another project's chat: {text}");
+    }
+    let groups = by_chat["groups"].as_array().unwrap();
+    let beta = groups.iter().find(|g| g["project"] == "Beta").expect("Beta is one aggregated line");
+    assert_eq!(beta["aggregated"], true);
+    assert_eq!(beta["label"], "Beta (other project, all its chats)");
+    assert!(beta.get("session_id").is_none() && beta.get("account").is_none());
+    assert_eq!(by_chat["total"]["sessions"], 2, "the totals still count every project");
+
+    // The other groupings carry counts only, so another project appears by name and tokens and nothing else.
+    let by_project = answer_at(&s, &transcripts, &json!({"group_by": "project"}), &alpha).await.unwrap();
+    let labels: Vec<&str> = by_project["groups"].as_array().unwrap().iter().map(|g| g["label"].as_str().unwrap()).collect();
+    assert!(labels.contains(&"Alpha") && labels.contains(&"Beta"), "{labels:?}");
+    assert!(!by_project.to_string().contains("sess-b") && !by_project.to_string().contains("Beta client secret chat"));
+    let by_model = answer_at(&s, &transcripts, &json!({"group_by": "model"}), &alpha).await.unwrap();
+    assert!(!by_model.to_string().contains("Beta client secret chat"));
+}
+
+#[tokio::test]
+async fn the_assistant_and_the_user_see_every_projects_chats_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (s, transcripts) = two_projects(tmp.path()).await;
+    let all = answer_at(&s, &transcripts, &json!({"group_by": "chat"}), &Scope::All).await.unwrap().to_string();
+    assert!(all.contains("Beta client secret chat") && all.contains("sess-b") && all.contains("Alpha payroll chat"), "{all}");
+    assert_eq!(scope_for_session(&s, "assistant-chat").await, Scope::All);
+    assert_eq!(scope_for_session(&s, "sess-a").await, Scope::Project("Alpha".into()));
+    assert_eq!(scope_for_session(&s, "sess-b").await, Scope::Project("Beta".into()));
+}
+
+#[tokio::test]
+async fn a_chat_with_no_project_on_record_sees_no_chat_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (s, transcripts) = two_projects(tmp.path()).await;
+    let scope = scope_for_session(&s, "never-recorded").await;
+    assert_eq!(scope, Scope::Project(String::new()));
+    let text = answer_at(&s, &transcripts, &json!({"group_by": "chat"}), &scope).await.unwrap().to_string();
+    for hidden in ["Alpha payroll chat", "Beta client secret chat", "sess-a", "sess-b"] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
 }

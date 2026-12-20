@@ -14,6 +14,9 @@ pub(crate) struct Row {
     pub tokens: Tokens,
     /// Messages of the whole session (the same on each of its rows).
     pub messages: u64,
+    /// The caller may not see this chat: it belongs to another project. A chat grouping counts it in one line for its project,
+    /// with no title, session id or account; the other groupings only add its token counts.
+    pub hidden: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,6 +67,10 @@ fn share(part: f64, total: f64) -> f64 {
 }
 
 fn key_and_label(r: &Row, by: By) -> (String, String) {
+    if by == By::Chat && r.hidden {
+        // One line per other project; the key carries no session id.
+        return (format!("project:{}", r.project), format!("{} (other project, all its chats)", r.project));
+    }
     match by {
         By::Project => (r.project.clone(), r.project.clone()),
         By::Chat => (r.session_id.clone(), r.title.clone().unwrap_or_else(|| format!("(untitled) {}", r.session_id.chars().take(8).collect::<String>()))),
@@ -102,9 +109,13 @@ pub(crate) fn breakdown(rows: &[Row], by: By, top: usize) -> Value {
         a.sessions.insert(r.session_id.clone());
         *a.models.entry(r.model.clone()).or_default() += w;
         if by == By::Chat {
-            a.detail.insert("session_id".into(), json!(r.session_id));
             a.detail.insert("project".into(), json!(r.project));
-            a.detail.insert("account".into(), json!(r.account));
+            if r.hidden {
+                a.detail.insert("aggregated".into(), json!(true));
+            } else {
+                a.detail.insert("session_id".into(), json!(r.session_id));
+                a.detail.insert("account".into(), json!(r.account));
+            }
         }
         total.add(&r.tokens);
         total_weighted += w;
@@ -133,7 +144,30 @@ mod tests {
     use super::*;
 
     fn row(id: &str, project: &str, model: &str, output: u64, cache_read: u64) -> Row {
-        Row { session_id: id.into(), project: project.into(), title: Some(format!("title {id}")), account: "Main".into(), model: model.into(), tokens: Tokens { input: 0, output, cache_read, cache_write: 0 }, messages: 3 }
+        Row { session_id: id.into(), project: project.into(), title: Some(format!("title {id}")), account: "Main".into(), model: model.into(), tokens: Tokens { input: 0, output, cache_read, cache_write: 0 }, messages: 3, hidden: false }
+    }
+
+    #[test]
+    fn a_hidden_chat_is_one_aggregated_line_for_its_project_with_no_title_id_or_account() {
+        let mut other1 = row("secret-id-1", "other", "claude-opus-5-5", 10, 0);
+        let mut other2 = row("secret-id-2", "other", "claude-opus-5-5", 10, 0);
+        other1.hidden = true;
+        other2.hidden = true;
+        let rows = vec![row("mine", "alpha", "claude-opus-5-5", 1, 0), other1, other2];
+        let v = breakdown(&rows, By::Chat, 10);
+        let text = v.to_string();
+        assert!(!text.contains("secret-id") && !text.contains("title secret"), "{text}");
+        let groups = v["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2, "my chat and one line for the other project");
+        let other = groups.iter().find(|g| g["aggregated"] == true).unwrap();
+        assert_eq!(other["label"], "other (other project, all its chats)");
+        assert_eq!(other["sessions"], 2);
+        assert!(other.get("session_id").is_none() && other.get("account").is_none());
+        let mine = groups.iter().find(|g| g["session_id"] == "mine").unwrap();
+        assert_eq!(mine["label"], "title mine");
+        // By project, the other project is a named line either way, and the total counts everything.
+        assert_eq!(breakdown(&rows, By::Project, 10)["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(v["total"]["sessions"], 3);
     }
 
     #[test]

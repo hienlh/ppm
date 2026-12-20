@@ -47,32 +47,32 @@ async function header(tool: string, input: unknown, result?: { output: string; i
 
 it("reads the grouping, the window and the top group with its share, under Claude's name", async () => {
   const h = await header("mcp__ppm-tabs__usage_breakdown", { group_by: "chat", hours: 48 }, { output: blocks(ANSWER) });
-  expect(h.summary).toBe("Checked token use · by chat · 48 h · top chat: Work status summary from chat and issue…, 15.9%");
+  expect(h.summary).toBe("Checked token use by chat · 48 h · top chat: Work status summary from chat and issue…, 15.9%");
 });
 
 it("reads the same under Codex's name and wrapped arguments, and defaults the grouping to project", async () => {
   const answer = JSON.stringify({ groups: [{ label: "ppm", share_pct: 50.1 }] });
   const h = await header("ppm_tabs:usage_breakdown", { server: "ppm_tabs", tool: "usage_breakdown", arguments: {} }, { output: answer });
-  expect(h.summary).toBe("Checked token use · by project · top project: ppm, 50.1%");
+  expect(h.summary).toBe("Checked token use by project · top project: ppm, 50.1%");
 });
 
 it("running, failed, stopped and odd answers fall back to a line from the input, never 'undefined'", async () => {
   let h = await header("mcp__ppm-tabs__usage_breakdown", { group_by: "account", hours: 24 });
-  expect(h.summary).toBe("Check token use · by account · 24 h");
+  expect(h.summary).toBe("Check token use by account · 24 h");
   await view!.unmount();
   h = await header("mcp__ppm-tabs__usage_breakdown", { group_by: "weekday" }, {
     output: blocks("`group_by` must be one of project, chat, model, account."), isError: true,
   });
-  expect(h.summary).toBe("Check token use · by project");
+  expect(h.summary).toBe("Check token use by project");
   expect(h.text).toContain("must be one of");
   await view!.unmount();
   h = await header("mcp__ppm-tabs__usage_breakdown", {}, undefined, true);
-  expect(h.summary).toBe("Check token use · by project");
+  expect(h.summary).toBe("Check token use by project");
   expect(h.stopped).toBe(true);
   await view!.unmount();
   for (const odd of ["something odd", JSON.stringify({ groups: [] }), JSON.stringify({ groups: [{ share_pct: 3 }] }), JSON.stringify({ groups: [null] })]) {
     h = await header("mcp__ppm-tabs__usage_breakdown", { group_by: "model" }, { output: odd });
-    expect(h.summary).toBe("Checked token use · by model");
+    expect(h.summary).toBe("Checked token use by model");
     expect(h.text).not.toContain("undefined");
     await view!.unmount();
   }

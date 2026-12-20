@@ -1,7 +1,7 @@
 //! `ppm usage [--hours <n>] [--by project|chat|model|account] [--top <n>] [--json]`: where Claude tokens went, from the
 //! running server's `GET /api/usage/breakdown` (the same answer as the `usage_breakdown` tool). The reference has no such
 //! command (`docs/deviations.md`).
-use super::client::{CliClient, CliContext};
+use super::client::{in_ai_chat, CliClient, CliContext};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -106,6 +106,10 @@ pub(crate) async fn cmd_usage(ctx: CliContext, args: &[String]) {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return;
+    }
+    // This answer names every project's chats. An AI chat reads the usage_breakdown tool instead, which names only its own project's.
+    if in_ai_chat() {
+        fail("`ppm usage` lists every project's chats and is for the user at a terminal; an AI chat uses the usage_breakdown tool.");
     }
     let o = parse(args).unwrap_or_else(|e| fail(&e));
     let mut query: Vec<String> = Vec::new();
