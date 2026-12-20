@@ -782,12 +782,11 @@ pub fn run_ensure_supervisor_with(
     let boot_at = machine_uptime_s().map(|up| now - (up * 1000.0) as i64);
     let mut supervisor_alive = supervisor_runs(status.get("supervisorPid"), written);
     // A PPM 0.27 binary install whose upgrade could not hand over keeps running from the binary this one replaced:
-    // stopped here (proven, logged) so this build starts and finishes the upgrade (`stalled_027`). Not while memory is
-    // short: then it would stay down while the start waits; the next run tries again.
+    // stopped here (proven, logged) so this build starts and finishes the upgrade (`stalled_027`). Memory is not a
+    // reason to wait here or below: that 0.27 restarts its server as this binary, which refuses its unmoved data, until it
+    // gives up and pauses, so PPM is down either way (a Windows Sandbox has about 4 GB and always reads as short).
     #[cfg(windows)]
-    let finishing_027 = supervisor_alive
-        && !commit_exhausted(read_system_commit().as_ref())
-        && super::stalled_027::finish(home, &status, status_age_ms);
+    let finishing_027 = supervisor_alive && super::stalled_027::finish(home, &status, status_age_ms);
     #[cfg(not(windows))]
     let finishing_027 = false;
     if finishing_027 {
@@ -813,7 +812,7 @@ pub fn run_ensure_supervisor_with(
         status_age_ms,
         supervisor_alive,
         state,
-        memory_exhausted: commit_exhausted(commit.as_ref()),
+        memory_exhausted: !finishing_027 && commit_exhausted(commit.as_ref()),
     });
     write_watchdog_state(home, &outcome.state);
 

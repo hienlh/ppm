@@ -79,11 +79,22 @@ pub(crate) fn finish(home: &Path, status: &Value, status_age_ms: Option<i64>) ->
     let dir = own_exe.parent().map(Path::to_path_buf);
     let staged = dir.as_deref().is_some_and(|d| d.join(crate::ops::release_upgrade::STAGE_DIR).exists());
     let pending = home.join(crate::ops::pm_upgrade::RECORD).exists();
-    if upgrade_in_flight(state, status_age_ms, staged || pending) {
-        return false;
-    }
     let proven = proven_027(status, &own_exe, &image_of);
     if proven.is_empty() {
+        return false;
+    }
+    if upgrade_in_flight(state, status_age_ms, staged || pending) {
+        super::watchdog::watchdog_log(
+            home,
+            "INFO",
+            &format!(
+                "PPM 0.27's supervisor (PID {}) runs from {}, but an upgrade is in flight (state {:?}, staged {staged}, \
+                 pending {pending}): leaving it for now",
+                proven[0].pid,
+                proven[0].image.display(),
+                state.unwrap_or("none")
+            ),
+        );
         return false;
     }
     let mut stopped_supervisor = false;
