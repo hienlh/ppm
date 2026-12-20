@@ -272,9 +272,9 @@ mod tests {
         let mut db = scratch();
         save(&mut db, &json!({"instructions":"x"})).unwrap();
         assert!(current(&db).unwrap().get("watched_machines").is_none(), "none by default");
-        save(&mut db, &json!({"watched_machines":[" hienlh-mbp ", "HIENLH-MBP", "contabo"]})).unwrap();
+        save(&mut db, &json!({"watched_machines":[" hienlh-mbp ", "HIENLH-MBP", "contabo", "Ñas", "ñAS"]})).unwrap();
         save(&mut db, &json!({"instructions":"y"})).unwrap();
-        assert_eq!(current(&db).unwrap()["watched_machines"], json!(["hienlh-mbp", "contabo"]));
+        assert_eq!(current(&db).unwrap()["watched_machines"], json!(["hienlh-mbp", "contabo", "Ñas"]), "repeats dropped ignoring case, for every letter");
         save(&mut db, &json!({"watched_machines":[]})).unwrap();
         assert!(current(&db).unwrap().get("watched_machines").is_none());
         for bad in [json!("hienlh-mbp"), json!([""]), json!([5]), json!(["x".repeat(65)]), json!((0..9).map(|i| format!("m{i}")).collect::<Vec<_>>())] {

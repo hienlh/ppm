@@ -10,10 +10,11 @@ const gb = (mb: unknown): string | undefined => (typeof mb === "number" && Numbe
 function memoryPart(host: string | undefined, memory: unknown): string | undefined {
   if (!isObj(memory)) return undefined;
   if (str(memory.error)) return joinParts(host, "memory unknown");
-  const free = gb(memory.freeCommitMB) ? `${gb(memory.freeCommitMB)} free commit` : gb(memory.freeRamMB) ? `${gb(memory.freeRamMB)} free RAM` : undefined;
+  const free = gb(memory.freeCommitMB) ? `${gb(memory.freeCommitMB)} ${str(memory.judged) ?? "free commit"}` : gb(memory.freeRamMB) ? `${gb(memory.freeRamMB)} free RAM` : undefined;
   const hint = str(memory.hint) ?? "";
-  const verdict = hint.includes("NOT short") ? "not short" : hint.includes("very low") ? "very low" : hint.includes("low") ? "low" : undefined;
-  const said = [free, verdict].filter(Boolean).join(", ");
+  // The verdict first, so a narrow card that cuts the line still shows it.
+  const verdict = hint.includes("NOT short") ? "not short" : hint.includes("IS short") ? "short" : undefined;
+  const said = [verdict, free].filter(Boolean).join(", ");
   return said ? `${host ? `${host} ` : ""}${said}` : undefined;
 }
 

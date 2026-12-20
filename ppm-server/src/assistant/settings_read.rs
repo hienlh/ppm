@@ -393,7 +393,8 @@ fn read_watched_machines(raw: Option<&Value>, errors: &mut Vec<String>) -> Optio
     for item in items {
         match item.as_str().map(str::trim) {
             Some(s) if !s.is_empty() && len16(s) <= 64 && !s.chars().any(char::is_control) => {
-                if !out.iter().any(|o| o.eq_ignore_ascii_case(s)) {
+                // Case-insensitive for every letter, as the Settings field does (`toLowerCase`).
+                if !out.iter().any(|o| o.to_lowercase() == s.to_lowercase()) {
                     out.push(s.to_owned());
                 }
             }

@@ -143,7 +143,7 @@
   {
     "name": "machines_status",
     "title": "Machine status",
-    "description": "What PPM last read (at most a minute ago) about this machine and the machines the user watches: free commit and RAM with PPM's reading of them against the memory guard's floors (whether the machine is short of memory), each drive's free space (LOW under 5 GB or 5%), each watched machine online or offline and since when, and the chats waiting on their own memory gate. Every part has its measuredAt. The same as the Live state lines of your turn, in full. Asks nothing.",
+    "description": "What PPM last read (at most a minute ago) about this machine and the machines the user watches: free commit and RAM with PPM's reading of them against the memory guard's floors (whether the machine is short of memory), each fixed drive's free space (LOW under 5 GB), each watched machine online or offline and since when, and the chats waiting on their own memory gate. Every part has its measuredAt. The same as the Live state lines of your turn, in full. Asks nothing.",
     "inputSchema": {
       "type": "object",
       "properties": {},

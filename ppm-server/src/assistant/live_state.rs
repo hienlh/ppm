@@ -23,7 +23,6 @@ const OLD_AFTER_MS: i64 = 5 * 60_000;
 /// A machine offline longer than this, then online again, is news (`machine_back_news.rs`).
 pub(crate) const BACK_AFTER_MS: i64 = 10 * 60_000;
 const LOW_DISK_GB: f64 = 5.0;
-const LOW_DISK_PERCENT: f64 = 5.0;
 const MAX_GATES_SHOWN: usize = 3;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -104,9 +103,12 @@ fn floor_text(g: f64) -> String {
 /// heavy jobs are held.
 pub(crate) fn memory_hint(free_gb: f64, warn_gb: f64, block_gb: f64) -> String {
     if block_gb > 0.0 && free_gb < block_gb {
-        format!("under the block floor of {} GB: memory is very low, and heavy jobs are held", floor_text(block_gb))
+        format!("under the block floor of {} GB: the machine IS short of memory, and heavy jobs are held", floor_text(block_gb))
     } else if warn_gb > 0.0 && free_gb < warn_gb {
-        format!("under the warn floor of {} GB: memory is low", floor_text(warn_gb))
+        // The warn band is a fact, not a shortage: this machine usually sits in it, and "memory is low" here is what made
+        // the Assistant tell the user the machine was out of RAM with 12 GB free.
+        let above_block = if block_gb > 0.0 { format!(", above the block floor of {} GB", floor_text(block_gb)) } else { String::new() };
+        format!("below the warn floor of {} GB{above_block}: heavy jobs still run, so the machine is NOT short of memory", floor_text(warn_gb))
     } else if warn_gb <= 0.0 && block_gb <= 0.0 {
         "no memory floor is set, so PPM does not judge it".to_owned()
     } else if warn_gb > 0.0 {
@@ -116,15 +118,18 @@ pub(crate) fn memory_hint(free_gb: f64, warn_gb: f64, block_gb: f64) -> String {
     }
 }
 
-/// "LOW" when a drive has under 5 GB or under 5% free.
-pub(crate) fn disk_low(free_mb: f64, total_mb: Option<f64>) -> bool {
-    free_mb / 1024.0 < LOW_DISK_GB || total_mb.is_some_and(|t| t > 0.0 && free_mb * 100.0 / t < LOW_DISK_PERCENT)
+/// "LOW" when a drive has under 5 GB free. A percentage alone would flag a large drive with 24 GB free on every turn.
+pub(crate) fn disk_low(free_mb: f64) -> bool {
+    free_mb / 1024.0 < LOW_DISK_GB
 }
 
-/// The free figure the hint judges: the guard's own figure; free RAM where the platform has none.
+/// The free figure the hint judges: the guard's own figure. Where the platform has none (macOS), nothing is judged.
 fn judged_free_mb(m: &Memory) -> Option<(f64, &'static str)> {
-    m.free_commit_mb.map(|f| (f, gate_figure_name())).or(m.available_mb.map(|f| (f, "free RAM")))
+    m.free_commit_mb.map(|f| (f, gate_figure_name()))
 }
+
+/// Said instead of a verdict where the memory guard measures nothing (macOS).
+const NOT_JUDGED: &str = "PPM's memory guard does not measure memory on this platform, so it holds no job for memory";
 
 /// The guard's figure (`metrics::read_system_commit`, what the memory guard and the chats' gates compare against their
 /// floors) plus free and total RAM from `system_resources`' memory JSON.
@@ -185,10 +190,9 @@ fn memory_line(s: &Snapshot, r: &Reading<Memory>, gates: &[Gate], now: i64, tz: 
         parts.push(format!("{} GB free RAM of {} GB", gb(a), gb(t)));
     }
     let mut line = format!("- {} memory{}: {}", s.host, measured(r.at, now, tz), if parts.is_empty() { "no figures".to_owned() } else { parts.join(", ") });
-    if let Some((free, _)) = judged_free_mb(m) {
-        line.push_str(&format!("; {}.", memory_hint(free / 1024.0, s.warn_gb, s.block_gb)));
-    } else {
-        line.push('.');
+    match judged_free_mb(m) {
+        Some((free, _)) => line.push_str(&format!("; {}.", memory_hint(free / 1024.0, s.warn_gb, s.block_gb))),
+        None => line.push_str(&format!("; {NOT_JUDGED}.")),
     }
     if !gates.is_empty() {
         let shown: Vec<String> = gates
@@ -219,7 +223,7 @@ fn disks_line(s: &Snapshot, r: &Reading<Vec<Disk>>, now: i64, tz: &TimeZone) -> 
             Some(f) => {
                 let pct = d.total_mb.filter(|t| *t > 0.0).map(|t| format!(" ({:.0}%)", f * 100.0 / t)).unwrap_or_default();
                 let of = d.total_mb.map(|t| format!(" of {} GB", gb(t))).unwrap_or_default();
-                format!("{} {} GB free{of}{pct}{}", d.name, gb(f), if disk_low(f, d.total_mb) { ", LOW" } else { "" })
+                format!("{} {} GB free{of}{pct}{}", d.name, gb(f), if disk_low(f) { ", LOW" } else { "" })
             }
         })
         .collect();
@@ -283,13 +287,15 @@ fn machine_lines(r: &Reading<Vec<Machine>>, now: i64, tz: &TimeZone) -> Vec<Stri
     lines
 }
 
+const LIVE_HEADER: &str = "Live state (read by PPM, not remembered; each line has the time it was read; trust it over anything older in this conversation):";
+
 /// The live-state entry of an Assistant turn, or `None` before the first reading.
 pub(crate) fn render(s: &Snapshot, gates: &[Gate], now: i64, zone: Option<&str>) -> Option<String> {
     if s.memory.is_none() && s.disks.is_none() && s.machines.is_none() {
         return None;
     }
     let (tz, _) = user_zone(zone);
-    let mut lines = vec!["Live state (read by PPM just now, not remembered: trust it over anything older in this conversation):".to_owned()];
+    let mut lines = vec![LIVE_HEADER.to_owned()];
     if let Some(r) = &s.memory {
         lines.push(memory_line(s, r, gates, now, &tz));
     }
@@ -319,7 +325,7 @@ pub(crate) fn status_json(s: &Snapshot, gates: &[Gate], now: i64) -> Value {
                 "freeRamMB": m.available_mb, "totalRamMB": m.total_mb,
                 "warnFloorGB": s.warn_gb, "blockFloorGB": s.block_gb,
                 "judged": judged.map(|(_, what)| what),
-                "hint": judged.map(|(f, _)| memory_hint(f / 1024.0, s.warn_gb, s.block_gb)),
+                "hint": judged.map_or_else(|| NOT_JUDGED.to_owned(), |(f, _)| memory_hint(f / 1024.0, s.warn_gb, s.block_gb)),
             })
         }
     });
@@ -329,7 +335,7 @@ pub(crate) fn status_json(s: &Snapshot, gates: &[Gate], now: i64) -> Value {
             "measuredAt": iso(r.at),
             "drives": list.iter().map(|d| json!({
                 "name": d.name, "freeMB": d.free_mb, "totalMB": d.total_mb,
-                "low": d.free_mb.is_some_and(|f| disk_low(f, d.total_mb)),
+                "low": d.free_mb.is_some_and(disk_low),
             })).collect::<Vec<_>>(),
         }),
     });
@@ -384,7 +390,9 @@ pub(crate) fn track(prev: Option<&Track>, peer: Option<&Peer>, now: i64) -> (Tra
             let off = p.since.map(|s| now - s);
             (Track { online: Some(true), since: Some(now), back_after_ms: off }, off.filter(|ms| *ms > BACK_AFTER_MS))
         }
-        Some((true, _)) => (Track { online: Some(false), since: Some(peer.last_seen_ms.unwrap_or(now).min(now)), back_after_ms: None }, None),
+        // A drop PPM saw happen is timed from PPM's own first offline reading: Tailscale's LastSeen can be stale (this
+        // machine's tailscaled re-syncing after a wake), which would turn a one-minute blip into "back after hours".
+        Some((true, _)) => (Track { online: Some(false), since: Some(now), back_after_ms: None }, None),
     }
 }
 
@@ -464,23 +472,29 @@ type DriveList = Option<(std::time::Instant, Vec<(String, String)>)>;
 static DRIVES: LazyLock<Mutex<DriveList>> = LazyLock::new(Default::default);
 const RELIST_DRIVES_EVERY: Duration = Duration::from_secs(600);
 
-async fn fixed_drive_list() -> Vec<(String, String)> {
+/// The fixed drives, or why they could not be listed. A listing with no fixed drive is a failed one (on Windows a failed
+/// or timed-out drive query gives every drive the kind "unknown"): it is said as unknown and not kept, so the next
+/// refresh tries again.
+async fn fixed_drive_list() -> Result<Vec<(String, String)>, String> {
     if let Some((at, list)) = DRIVES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if at.elapsed() < RELIST_DRIVES_EVERY {
-            return list.clone();
+            return Ok(list.clone());
         }
     }
     let list = fixed_drives(&crate::basic::system_info::host_drives().await);
+    if list.is_empty() {
+        return Err("could not list the drives".to_owned());
+    }
     *DRIVES.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), list.clone()));
-    list
+    Ok(list)
 }
 
-async fn read_disks() -> Vec<Disk> {
-    let reads = fixed_drive_list().await.into_iter().map(|(name, path)| async move {
+async fn read_disks() -> Result<Vec<Disk>, String> {
+    let reads = fixed_drive_list().await?.into_iter().map(|(name, path)| async move {
         let space = super::system_tools::disk_space(path).await;
         Disk { name, free_mb: space.map(|(_, f)| f as f64), total_mb: space.map(|(t, _)| t as f64) }
     });
-    futures_util::future::join_all(reads).await
+    Ok(futures_util::future::join_all(reads).await)
 }
 
 /// Takes one reading of everything and stores it. Machines that came back are handed to `on_back(name, host, offline_ms)`.
@@ -499,7 +513,7 @@ pub(crate) async fn refresh(server: &Server, on_back: &(dyn Fn(&str, Option<&str
             (mem, gate) => Ok(memory_from(gate.as_ref(), mem.ok().and_then(|(v, _)| v).as_ref())),
         },
     };
-    let disks = Reading { at: read_at, value: Ok(disks) };
+    let disks = Reading { at: read_at, value: disks };
     let machines = if watched.is_empty() {
         None
     } else {
@@ -572,16 +586,29 @@ mod tests {
     #[test]
     fn the_memory_number_carries_its_reading_against_the_guard_floors() {
         assert_eq!(memory_hint(10.8, 6.0, 3.0), "the warn floor is 6 GB, so the machine is NOT short of memory");
-        assert_eq!(memory_hint(4.5, 6.0, 3.0), "under the warn floor of 6 GB: memory is low");
-        assert_eq!(memory_hint(2.0, 6.0, 3.0), "under the block floor of 3 GB: memory is very low, and heavy jobs are held");
+        assert_eq!(memory_hint(4.5, 6.0, 3.0), "below the warn floor of 6 GB, above the block floor of 3 GB: heavy jobs still run, so the machine is NOT short of memory");
+        assert_eq!(memory_hint(2.0, 6.0, 3.0), "under the block floor of 3 GB: the machine IS short of memory, and heavy jobs are held");
         assert_eq!(memory_hint(6.0, 6.0, 3.0), "the warn floor is 6 GB, so the machine is NOT short of memory", "at the floor is not under it");
         assert_eq!(memory_hint(1.0, 0.0, 0.0), "no memory floor is set, so PPM does not judge it");
-        assert_eq!(memory_hint(5.0, 5.5, 0.0), "under the warn floor of 5.5 GB: memory is low");
+        assert_eq!(memory_hint(5.0, 5.5, 0.0), "below the warn floor of 5.5 GB: heavy jobs still run, so the machine is NOT short of memory");
         // The block floor first: a warn floor that is off, or set below the block floor, never reads as "NOT short"
         // while heavy jobs are held.
-        assert_eq!(memory_hint(2.0, 0.0, 3.0), "under the block floor of 3 GB: memory is very low, and heavy jobs are held");
-        assert_eq!(memory_hint(2.5, 2.0, 3.0), "under the block floor of 3 GB: memory is very low, and heavy jobs are held");
+        assert_eq!(memory_hint(2.0, 0.0, 3.0), "under the block floor of 3 GB: the machine IS short of memory, and heavy jobs are held");
+        assert_eq!(memory_hint(2.5, 2.0, 3.0), "under the block floor of 3 GB: the machine IS short of memory, and heavy jobs are held");
         assert_eq!(memory_hint(4.0, 0.0, 3.0), "the block floor is 3 GB, so the machine is NOT short of memory");
+    }
+
+    /// HIEN-PC's own floors (warn 15 GB, block 10 GB from a 43.8 GB commit limit) and the figures it usually shows: the
+    /// warn band is not a shortage. The false "máy đang thiếu RAM" was said with about 12 GB free.
+    #[test]
+    fn hien_pcs_usual_figures_are_not_a_shortage() {
+        for free in [13.1, 12.0, 10.0] {
+            let hint = memory_hint(free, 15.0, 10.0);
+            assert_eq!(hint, "below the warn floor of 15 GB, above the block floor of 10 GB: heavy jobs still run, so the machine is NOT short of memory", "{free}");
+            assert!(!hint.contains("IS short") && !hint.contains("memory is low"), "{hint}");
+        }
+        assert_eq!(memory_hint(15.0, 15.0, 10.0), "the warn floor is 15 GB, so the machine is NOT short of memory");
+        assert_eq!(memory_hint(9.0, 15.0, 10.0), "under the block floor of 10 GB: the machine IS short of memory, and heavy jobs are held");
     }
 
     #[test]
@@ -589,7 +616,8 @@ mod tests {
         let gates = vec![Gate { chat: "a ppm chat (c1d2e3f4)".into(), needs_gb: 16.0, since: NOW - 31 * 60_000 }];
         let text = render(&snap(), &gates, NOW, Some("Asia/Saigon")).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "Live state (read by PPM just now, not remembered: trust it over anything older in this conversation):");
+        assert_eq!(lines[0], LIVE_HEADER);
+        assert!(!LIVE_HEADER.contains("just now"), "an old reading is marked on its own line, not denied by the header");
         assert_eq!(
             lines[1],
             format!(
@@ -610,6 +638,11 @@ mod tests {
         let text = render(&s, &[], NOW, Some("UTC")).unwrap();
         assert!(text.contains("- HIEN-PC memory: unknown (could not read: the commit counter could not be read)."), "{text}");
         assert!(text.contains("- HIEN-PC disks at 20:28 (old reading, 12 min ago): C: unreadable."), "{text}");
+        // A failed drive listing is a line that says so, never a missing line Miu would fill from memory.
+        let mut listing_failed = snap();
+        listing_failed.disks = Some(Reading { at: NOW, value: Err("could not list the drives".into()) });
+        let text = render(&listing_failed, &[], NOW, Some("UTC")).unwrap();
+        assert!(text.contains("- HIEN-PC disks: unknown (could not read: could not list the drives)."), "{text}");
         assert!(text.contains("- Watched machines: unknown (could not read Tailscale: tailscale is not installed)."), "{text}");
         assert!(!text.contains("NOT short"), "no reading, no verdict");
     }
@@ -659,10 +692,9 @@ mod tests {
 
     #[test]
     fn low_disk_is_under_5_gb_or_under_5_percent() {
-        assert!(disk_low(4_000.0, Some(1_000_000.0)));
-        assert!(disk_low(40_000.0, Some(1_000_000.0)), "4% of a large drive");
-        assert!(!disk_low(60_000.0, Some(1_000_000.0)));
-        assert!(!disk_low(6_000.0, None));
+        assert!(disk_low(4_000.0));
+        assert!(!disk_low(25_600.0), "25 GB free is not LOW, whatever the drive's size");
+        assert!(!disk_low(6_000.0));
     }
 
     #[test]
@@ -675,7 +707,12 @@ mod tests {
         assert_eq!((m.free_commit_mb, m.commit_limit_mb, m.available_mb, m.total_mb), (Some(11_059.0), Some(65_536.0), Some(9_728.0), Some(32_686.0)));
         let mac = memory_from(None, Some(&json!({"totalMB": 8192.0, "availableMB": 2048.0})));
         assert_eq!(mac.free_commit_mb, None, "no guard figure on this platform");
-        assert_eq!(judged_free_mb(&mac), Some((2048.0, "free RAM")), "then free RAM is judged");
+        assert_eq!(judged_free_mb(&mac), None, "nothing is judged where the guard measures nothing");
+        let mut s = snap();
+        s.memory = Some(Reading { at: NOW, value: Ok(mac) });
+        let text = render(&s, &[], NOW, Some("UTC")).unwrap();
+        assert!(text.contains("2.0 GB free RAM of 8.0 GB; PPM's memory guard does not measure memory on this platform, so it holds no job for memory."), "{text}");
+        assert!(!text.contains("short"), "{text}");
         // The kinds PPM's drive readers give (basic/system_info.rs): only fixed drives are read.
         let d = fixed_drives(&[
             json!({"name": "C:", "path": "C:\\", "kind": "fixed", "label": "OS"}),
@@ -713,6 +750,12 @@ mod tests {
         let (_, n2) = track(Some(&t1), Some(&peer(true, None)), NOW + 5 * 60_000);
         assert_eq!(n2, None, "4 min offline is under the 10 min threshold");
         assert_eq!(track(Some(&t1), None, NOW).0, Track::default(), "a machine Tailscale no longer lists has no state");
+        // A drop PPM saw happen is timed from PPM's own reading, not from a stale LastSeen: a one-minute blip whose
+        // LastSeen says three hours ago is not "back after 3 h".
+        let (t3, _) = track(Some(&t0), Some(&peer(false, Some(NOW - 3 * 3_600_000))), NOW + 60_000);
+        assert_eq!(t3.since, Some(NOW + 60_000));
+        let (_, n4) = track(Some(&t3), Some(&peer(true, None)), NOW + 2 * 60_000);
+        assert_eq!(n4, None, "back after 1 min, not after hours");
     }
 
     #[test]

@@ -891,18 +891,14 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
         }
     }));
     queue.add_source(news_source);
-    // A watched machine back online after being offline (ppm/404 P2): told by the live-state refresher below.
+    // A watched machine back online after being offline (ppm/404 P2): told by the live-state refresher below, and
+    // carried by the next turn PPM opens for other news (it never opens one itself).
     let back_source = super::machine_back_news::source();
     back_source.bind(Some({
-        let (ms, cs, weak) = (s.clone(), s.clone(), queue.downgrade());
+        let (ms, cs) = (s.clone(), s.clone());
         super::machine_back_news::Binding {
             main_session: Arc::new(move || main_session(&ms)),
             canon: Arc::new(move |id| cs.chats.assistant_canonical(id)),
-            on_news: Arc::new(move |id| {
-                if let Some(queue) = weak.upgrade() {
-                    queue.schedule(id);
-                }
-            }),
         }
     }));
     queue.add_source(back_source.clone());

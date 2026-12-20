@@ -1,7 +1,11 @@
 //! "A watched machine is back online" news for the PPM Assistant (ppm/404 P2). The live-state refresher
 //! (`live_state.rs`) notices a machine that was offline for more than ten minutes and is online again, and adds one line
-//! here; the wake queue delivers it to the main Assistant session, never urgent, so quiet hours and the hourly cap hold
-//! it. Without it, an old "the Mac is out of battery" stayed the last word for hours after the Mac was back.
+//! here. Without it, an old "the Mac is out of battery" stayed the last word for hours after the Mac was back.
+//!
+//! The news never opens a turn of its own: a laptop that sleeps comes back several times a day, and each return would
+//! cost a whole Assistant turn to say what the live state already shows ("online, back since 20:40 after 8 h offline").
+//! It rides along with the next turn PPM opens anyway (other news, a digest): `sessions` names no session, `pending`
+//! still hands the line to that turn.
 //!
 //! One line per machine: a newer return replaces a line not told yet. Kept in memory; lines arriving before the
 //! Assistant services bind a main session are dropped, since nobody would hear them.
@@ -16,8 +20,6 @@ pub(crate) struct Binding {
     pub main_session: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     /// The id a session goes by now.
     pub canon: Arc<dyn Fn(&str) -> String + Send + Sync>,
-    /// Called with the main session when news arrives, so the queue looks for it now.
-    pub on_news: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,13 +73,14 @@ impl MachineBackNewsSource {
     }
 
     pub(crate) fn add(&self, m: MachineBack) {
-        let Some((main, binding)) = self.main() else { return };
+        if self.main().is_none() {
+            return;
+        }
         {
             let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
             items.retain(|p| !p.item.name.eq_ignore_ascii_case(&m.name));
             items.push(Pending { item: m, attempts: 0 });
         }
-        (binding.on_news)(&main);
     }
 
     pub(crate) fn size(&self) -> usize {
@@ -93,11 +96,9 @@ impl WakeSource for MachineBackNewsSource {
     fn name(&self) -> &'static str {
         "machine-back"
     }
+    /// No session: this news never opens a turn; it rides along with the next one (see the module comment).
     fn sessions(&self) -> Vec<String> {
-        match self.main() {
-            Some((main, _)) if self.size() > 0 => vec![main],
-            _ => vec![],
-        }
+        Vec::new()
     }
     fn pending(&self, session_id: &str) -> Vec<WakeItem> {
         let Some((main, binding)) = self.main() else { return vec![] };
@@ -152,12 +153,8 @@ mod tests {
         MachineBack { name: name.into(), host: Some("Hieren's MacBook Pro".into()), at, offline_ms }
     }
 
-    fn bound(source: &MachineBackNewsSource, scheduled: Arc<Mutex<Vec<String>>>) {
-        source.bind(Some(Binding {
-            main_session: Arc::new(|| Some("assistant-main-1".into())),
-            canon: Arc::new(|id| id.to_owned()),
-            on_news: Arc::new(move |id| scheduled.lock().unwrap().push(id.to_owned())),
-        }));
+    fn bound(source: &MachineBackNewsSource) {
+        source.bind(Some(Binding { main_session: Arc::new(|| Some("assistant-main-1".into())), canon: Arc::new(|id| id.to_owned()) }));
     }
 
     #[test]
@@ -165,10 +162,9 @@ mod tests {
         let source = MachineBackNewsSource::default();
         source.add(back("hienlh-mbp", AT, 30_300_000));
         assert_eq!(source.size(), 0, "dropped while nobody is bound");
-        let scheduled = Arc::new(Mutex::new(Vec::new()));
-        bound(&source, scheduled.clone());
+        bound(&source);
         source.add(back("hienlh-mbp", AT, 30_300_000));
-        assert_eq!(*scheduled.lock().unwrap(), vec!["assistant-main-1"]);
+        assert!(source.sessions().is_empty(), "it opens no turn of its own");
         assert!(source.pending("someone-else").is_empty());
         let items = source.pending("assistant-main-1");
         assert_eq!(items.len(), 1);
@@ -183,7 +179,7 @@ mod tests {
     #[test]
     fn a_newer_return_of_the_same_machine_replaces_a_line_not_told_yet() {
         let source = MachineBackNewsSource::default();
-        bound(&source, Arc::default());
+        bound(&source);
         source.add(back("hienlh-mbp", AT, 20 * 60_000));
         source.add(back("HIENLH-MBP", AT + 3_600_000, 15 * 60_000));
         let items = source.pending("assistant-main-1");
@@ -194,7 +190,7 @@ mod tests {
     #[test]
     fn gives_up_after_three_failed_turns() {
         let source = MachineBackNewsSource::default();
-        bound(&source, Arc::default());
+        bound(&source);
         source.add(back("hienlh-mbp", AT, 20 * 60_000));
         let items = source.pending("assistant-main-1");
         assert!(source.failed("assistant-main-1", &items, "x"));
