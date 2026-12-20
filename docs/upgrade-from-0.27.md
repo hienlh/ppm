@@ -200,6 +200,9 @@ Folders that never existed (no vault files, no `-wal`) are skipped by the comman
    foreach ($s in '', '-wal', '-shm') { if (Test-Path "ppm.db.bak-v90-20261222$s") { Rename-Item "ppm.db.bak-v90-20261222$s" "ppm.db$s" } }
    ```
 3. Install 0.27 (`bun add -g @hienlh/ppm@0.27.0`, or `npm i -g`) and start it.
+4. Run 0.27's `ppm autostart enable` once. 0.28 rewrote the autostart (systemd/launchd unit, or the Windows `\PPM`
+   task's `run-ppm.vbs`) to run its own binary, at a path the reinstall of 0.27 removes for an npm or bun install:
+   until then nothing starts PPM at logon or every 2 minutes (seen on Windows by ppm/394's e2e, 20/12).
 
 Things that do not go back:
 - **Claude sign-ins.** A Claude account whose token 0.28 refreshed has a refresh token that Anthropic revoked. 0.27
