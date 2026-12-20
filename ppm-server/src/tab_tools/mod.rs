@@ -58,10 +58,10 @@ const TOOLS_TIMEOUT_MS: u64 = 60_000;
 /// `TAB_TOOLS` of the pinned `ppm-tools.ts`, in its order: what a Codex thread is told it may use from this server.
 /// `list_tabs` and `close_tabs` are ppm-rs's own (`tabs.rs`) and come after the pinned build's tab tools.
 /// `ppm_logs_search` is ppm-rs's own here too: the Assistant's read of PPM's logs, offered to every chat (`docs/deviations.md`).
-const TAB_TOOLS: [&str; 20] = [
+const TAB_TOOLS: [&str; 21] = [
     "open_file", "open_preview", "open_url", "open_branch_review", "list_tabs", "close_tabs", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns",
     "read_session_turns", "memory_search", "memory_read", "memory_write", "memory_forget", "journal_append", "journal_read", "journal_write_section",
-    "work_stats", "ppm_logs_search",
+    "work_stats", "ppm_logs_search", "usage_breakdown",
 ];
 pub(crate) const CODEX_TOKEN_ENV: &str = "PPM_TAB_TOOLS_MCP_TOKEN";
 
@@ -410,6 +410,13 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
             Err(error) => text_result(&error, true),
         });
     }
+    if tool == "usage_breakdown" {
+        // ppm-rs's own: where Claude tokens went, read from the transcripts (`usage_breakdown/`).
+        return Ok(match crate::usage_breakdown::answer(s, &args).await {
+            Ok(answer) => text_result(&answer.to_string(), false),
+            Err(error) => text_result(&error, true),
+        });
+    }
     open::call(s, session, tool, &args).await
 }
 
@@ -572,6 +579,32 @@ mod tests {
         assert!(TAB_TOOLS.contains(&"ppm_logs_search"), "a Codex thread is told it may use it");
         assert!(tool_on(&json!({}), "ppm_logs_search"), "on unless the user turns it off");
         assert!(!tool_on(&json!({"ppm_tools": {"ppm_logs_search": false}}), "ppm_logs_search"));
+    }
+
+    #[test]
+    fn every_chat_is_offered_usage_breakdown_read_only_and_on_unless_switched_off() {
+        let defs = definitions();
+        let d = defs.iter().find(|d| d["name"] == "usage_breakdown").expect("ppm-tabs serves usage_breakdown");
+        assert_eq!(d["annotations"]["readOnlyHint"], true);
+        assert_eq!(d["inputSchema"]["properties"]["group_by"]["enum"], json!(["project", "chat", "model", "account"]));
+        assert_eq!(d["inputSchema"]["required"], json!([]));
+        assert!(TAB_TOOLS.contains(&"usage_breakdown"), "a Codex thread is told it may use it");
+        assert!(tool_on(&json!({}), "usage_breakdown"));
+        assert!(!tool_on(&json!({"ppm_tools": {"usage_breakdown": false}}), "usage_breakdown"));
+        assert!(listed_names(&json!({}), &json!({})).iter().any(|n| n == "usage_breakdown"));
+        assert!(!listed_names(&json!({"ppm_tools": {"usage_breakdown": false}}), &json!({})).iter().any(|n| n == "usage_breakdown"));
+    }
+
+    #[tokio::test]
+    async fn usage_breakdown_refuses_a_bad_argument_as_a_tool_error_before_reading_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::test_server(tmp.path());
+        for bad in [json!({"hours": 0}), json!({"hours": 500}), json!({"top": 0}), json!({"group_by": "weekday"})] {
+            let refused = call(&s, "chat-1", &json!({}), "usage_breakdown", &bad).await.unwrap();
+            assert_eq!(refused["isError"], true, "{bad}: {refused}");
+            let text = refused["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("must be"), "{text}");
+        }
     }
 
     #[tokio::test]

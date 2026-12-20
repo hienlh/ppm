@@ -18,6 +18,7 @@ import { SPEC_TOOLS } from "../../../shared/spec-tools";
 import { MEMORY_TOOLS } from "../../../shared/memory-tools";
 import { JOURNAL_TOOLS } from "../../../shared/journal";
 import { PPM_LOGS_SEARCH_TOOL } from "../../../shared/assistant-system-tool-names";
+import { USAGE_BREAKDOWN_TOOL } from "../../../shared/usage-breakdown-tool";
 import type { SessionCollabSettings } from "../../../shared/session-collab-settings";
 import { VAULT_TOOLS } from "../../../shared/vault";
 import { PPM_TASK_TOOLS } from "../../../shared/ppm-task-tools";
@@ -291,6 +292,10 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Search PPM's logs",
     note: "Reads lines from PPM's own logs (ppm.log, the tunnel's and the browsers' console), at most 500. Secrets, home paths, e-mail addresses, project names and full chat ids are taken out first. Changes nothing.",
   },
+  usage_breakdown: {
+    label: "Token use breakdown",
+    note: "An estimate of where Claude tokens went over the last hours, by project, chat, model or account, counted from this machine's Claude transcripts. Lists chats of every project. Reads files only.",
+  },
 };
 
 const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }> = [
@@ -358,6 +363,7 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
   },
   { title: "Memory", intro: "PPM's memory store, shared by Claude, Codex and Antigravity.", tools: MEMORY_TOOLS },
   { title: "Logs", intro: "PPM's own logs, as the Logs window shows them.", tools: [PPM_LOGS_SEARCH_TOOL] },
+  { title: "Usage", intro: "Where Claude tokens went, counted from this machine's transcripts. It lists chats and projects of every project.", tools: [USAGE_BREAKDOWN_TOOL] },
 ];
 
 export function ToolsSettingsSection() {

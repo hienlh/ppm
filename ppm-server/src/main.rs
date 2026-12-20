@@ -68,6 +68,7 @@ mod media_h264;
 mod android;
 mod speech;
 mod suggestions;
+mod usage_breakdown;
 mod remote_desktop;
 mod static_files;
 mod app_files;
@@ -819,6 +820,7 @@ pub(crate) fn build_app(state: Server, instance: String, minimal_mode: bool) -> 
         .merge(chat::change_count::routes())
         .merge(chat::history::routes())
         .merge(chat::usage::routes())
+        .merge(usage_breakdown::routes())
         .merge(chat::effort::routes())
         .merge(files::routes())
         .merge(git::routes())

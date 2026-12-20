@@ -57,6 +57,7 @@
     "memory_write": "The memory guide in the shared context covers it.",
     "memory_forget": "The memory guide in the shared context covers it.",
     "ppm_logs_search": "Diagnostics; its description is enough.",
+    "usage_breakdown": "Rare; its description is enough.",
     "browser_snapshot": "Follows the browser line.",
     "browser_click": "Follows the browser line.",
     "browser_type": "Follows the browser line.",

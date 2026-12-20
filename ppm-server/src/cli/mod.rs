@@ -22,6 +22,7 @@ mod status_runs;
 mod status_state;
 pub(crate) mod slice_d;
 mod strict_args;
+mod usage;
 pub(crate) mod unknown_command;
 
 use crate::{
@@ -67,6 +68,7 @@ pub fn is_cli_subcommand(stripped_argv: &[String]) -> bool {
             | "report"
             | "projects"
             | "logs"
+            | "usage"
             | "backup"
             | "restore"
             | "autostart"
@@ -305,6 +307,14 @@ pub async fn run_parsed(parsed: ProfileArgv) -> storage::Result<()> {
                 Err(e) => fail(&e),
             };
             logs::cmd_logs(ctx, &cmd_args[1..]).await;
+            return Ok(());
+        }
+        "usage" => {
+            let ctx = match CliContext::from_profile(profile, parsed.instance) {
+                Ok(c) => c,
+                Err(e) => fail(&e),
+            };
+            usage::cmd_usage(ctx, &cmd_args[1..]).await;
             return Ok(());
         }
         "backup" => {
