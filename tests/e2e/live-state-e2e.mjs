@@ -135,7 +135,8 @@ try {
   assert.ok(live >= 0 && now > live && !input.slice(live, now).includes("\n\n"), "Live state just before the Now line");
   const block = input.slice(live, now);
   assert.match(block, /memory at \d\d:\d\d: [\d.]+ GB free commit of [\d.]+ GB/, "free commit with its time");
-  assert.match(block, /(the warn floor is [\d.]+ GB, so the machine is NOT short of memory|under the warn floor of [\d.]+ GB: memory is low|under the block floor)/, "the reading against the guard's floors");
+  assert.match(block, /(the warn floor is [\d.]+ GB, so the machine is NOT short of memory|below the warn floor of [\d.]+ GB, above the block floor of [\d.]+ GB: heavy jobs still run, so the machine is NOT short of memory|under the block floor of [\d.]+ GB: the machine IS short of memory)/, "the reading against the guard's floors");
+  assert.ok(!block.includes("memory is low"), "the warn band is never called low");
   assert.match(block, /disks at \d\d:\d\d: .*C: [\d.]+ GB free of [\d.]+ GB/, "the drives");
   assert.match(block, new RegExp(`\\(${watch}\\) at \\d\\d:\\d\\d: (online|OFFLINE)`), "the watched machine found by its MagicDNS name");
   assert.ok(block.includes("- no-such-box-e2e: not found among the Tailscale machines"), "a name Tailscale does not know");
