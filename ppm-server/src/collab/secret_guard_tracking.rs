@@ -34,7 +34,6 @@ pub(crate) fn is_tracking_value(text: &str, start: usize, end: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::collab::secret_guard::find_secrets;
 
     /// Mixed-case run long enough to be taken for a token by shape; built here so no source line is a real value.
