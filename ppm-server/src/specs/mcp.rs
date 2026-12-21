@@ -233,8 +233,11 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                 SessionToolGate::load(db, &proj_lookup, &sess_lookup, &canonical_lookup, antigravity, sessions)
             })
             .await;
-            let Ok(gate) = gate else {
-                return Json(err(id, -32603, "Internal error")).into_response();
+            let gate = match gate {
+                Ok(gate) => gate,
+                Err(failure) => {
+                    return Json(err(id, -32603, &super::mcp_failure::report(method, &failure))).into_response();
+                }
             };
             let (ai, is_manager, task_tools_off) = (&gate.ai, gate.is_manager, &gate.task_tools_off);
             let enabled = |name: &str| gate.enabled(name);
@@ -337,7 +340,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                         Err(Failure(status, reason)) if status.is_client_error() => {
                             text_result(&reason, true)
                         }
-                        Err(_) => return Json(err(id, -32603, "Internal error")).into_response(),
+                        Err(failure) => text_result(&super::mcp_failure::report(tool, &failure), true),
                     }
                 }
             }
@@ -695,5 +698,92 @@ mod antigravity_vault_tests {
         assert!(s.sessions_tokens.1.lock().unwrap().contains(&access.sessions_token));
         drop(access);
         assert!(s.sessions_tokens.1.lock().unwrap().is_empty());
+    }
+}
+
+/// A tool call that fails inside PPM answers with a readable error result and a log line, never a bare "Internal error".
+#[cfg(test)]
+mod failure_text_tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        routing::post,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    const CARD: &str = "12345678-1234-1234-1234-123456789012";
+
+    /// A manager chat `manager` of project `/one` that has a card answered and one reply request on it.
+    fn rig() -> (tempfile::TempDir, Router, rusqlite::Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
+        db.execute("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES('/one','/one','manager','claude','user',1)", []).unwrap();
+        db.execute("INSERT INTO assistant_cards(id,kind,title,body,payload_json,status,project_key,session_id,created_at,updated_at) VALUES(?,'needs_decision','Review','','{}','answered','/one','manager',0,0)", [CARD]).unwrap();
+        crate::assistant::card_reply_requests::create(&db, CARD, "reply", "manager", &json!({}), "Revise", 0).unwrap();
+        s.sessions_tokens.insert_test("tok", "one", "manager");
+        let app = Router::new().route("/api/sessions-mcp", post(sessions)).with_state(s);
+        (dir, app, db)
+    }
+
+    async fn report_reply(app: &Router, card: &str, body: &str) -> Value {
+        let args = json!({"card":card,"reply_id":"reply","body":body,"outcome":"result"});
+        let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"report_reply","arguments":args}});
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/sessions-mcp")
+            .header("authorization", "Bearer tok")
+            .header("content-type", "application/json")
+            .body(Body::from(call.to_string()))
+            .unwrap();
+        let bytes = to_bytes(app.clone().oneshot(req).await.unwrap().into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn text(reply: &Value) -> &str {
+        reply["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("no result text: {reply}"))
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_was_already_answered_is_not_an_error() {
+        let (_dir, app, _db) = rig();
+        let first = report_reply(&app, &CARD[..8], "Done").await;
+        assert_ne!(first["result"]["isError"], true, "{first}");
+        let again = report_reply(&app, &CARD[..8], "Done").await;
+        assert_ne!(again["result"]["isError"], true, "{again}");
+        assert!(text(&again).contains("\"changed\":false"), "{again}");
+    }
+
+    #[tokio::test]
+    async fn a_card_that_was_replaced_says_so() {
+        let (_dir, app, db) = rig();
+        db.execute("DELETE FROM assistant_cards WHERE id=?", [CARD]).unwrap();
+        let reply = report_reply(&app, &CARD[..8], "Done").await;
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(text(&reply), "No unique matching card");
+    }
+
+    #[tokio::test]
+    async fn a_database_failure_names_the_tool_and_a_busy_one_says_to_retry() {
+        let (_dir, app, db) = rig();
+        let fail_with = |message: &str| {
+            db.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS fake_failure;
+                 CREATE TRIGGER fake_failure BEFORE UPDATE ON assistant_card_replies BEGIN SELECT RAISE(ABORT, '{message}'); END;"
+            ))
+            .unwrap();
+        };
+        fail_with("disk I/O error");
+        let broken = report_reply(&app, &CARD[..8], "Done").await;
+        assert!(broken["error"].is_null(), "no bare JSON-RPC error: {broken}");
+        assert_eq!(broken["result"]["isError"], true, "{broken}");
+        assert!(text(&broken).contains("report_reply") && text(&broken).contains("500"), "{broken}");
+
+        fail_with("database is locked");
+        let busy = report_reply(&app, &CARD[..8], "Done").await;
+        assert_eq!(busy["result"]["isError"], true, "{busy}");
+        assert!(text(&busy).contains("busy") && text(&busy).contains("again in a few seconds"), "{busy}");
     }
 }

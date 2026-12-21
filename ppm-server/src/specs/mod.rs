@@ -1,6 +1,7 @@
 pub(crate) mod manager_actions;
 pub(crate) mod manager_hold;
 pub(crate) mod mcp;
+mod mcp_failure;
 pub(crate) mod read;
 mod tasks;
 pub(crate) mod testing;
