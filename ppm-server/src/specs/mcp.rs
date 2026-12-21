@@ -715,7 +715,7 @@ mod failure_text_tests {
     const CARD: &str = "12345678-1234-1234-1234-123456789012";
 
     /// A manager chat `manager` of project `/one` that has a card answered and one reply request on it.
-    fn rig() -> (tempfile::TempDir, Router, rusqlite::Connection) {
+    fn rig() -> (tempfile::TempDir, Router, crate::storage::Db) {
         let dir = tempfile::tempdir().unwrap();
         let s = crate::test_server(dir.path());
         let db = crate::storage::open_known(&s.home, Some(s.db_id)).unwrap();
