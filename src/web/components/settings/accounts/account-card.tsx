@@ -100,6 +100,16 @@ export interface AccountCardProps {
   capState?: CapState | null;
   /** Edit the caps. Only Settings passes it. */
   onEditCaps?: () => void;
+  /** The windows a cap can be set on, when the provider's differ from Claude's (a weekly-only Codex plan has no 5-hour one). */
+  capWindows?: CapWindow[];
+  /** The caps section when it is not one row for the whole account (Antigravity sets caps per model group). */
+  capsRows?: ReactNode;
+  /** A small chip naming where the account's login lives, beside the name ("Google", "~/.gemini"). */
+  typeLabel?: string;
+  /** A line under the name (the account's e-mail, when it differs from the name). */
+  subtitle?: string | null;
+  /** Controls placed beside delete ("Sign in again"). */
+  extraActions?: ReactNode;
 }
 
 /** `usage.source` of a reading taken from a message's rate-limit headers (`claude_usage.rs`). */
@@ -115,9 +125,10 @@ export function AccountCard({
   onSelect, unselectableReason, selecting, planLabel, dailyGuard, onDailyGuardToggle, dailyGuardToggling,
   reauthHint, onReauth, onRefreshUsage, refreshingUsage, resetCredits, resetCreditAction, afterBuckets, layout = "list",
   usageSourceName = "Anthropic", staleUsageHint, bucketRows, usageCaps, capState, onEditCaps,
+  capWindows: capWindowsProp, capsRows, typeLabel, subtitle, extraActions,
 }: AccountCardProps) {
   const { usage } = entry;
-  const hasBuckets = usage.session || usage.weekly || usage.weeklyOpus || usage.weeklySonnet || usage.weeklyScoped?.length;
+  const hasBuckets = bucketRows || usage.session || usage.weekly || usage.weeklyOpus || usage.weeklySonnet || usage.weeklyScoped?.length;
   const status = accountInfo?.status ?? entry.accountStatus;
   const isExpired = !!(
     accountInfo && !accountInfo.hasRefreshToken && accountInfo.expiresAt
@@ -156,7 +167,7 @@ export function AccountCard({
       ? "Sign in again to use this account"
       : unselectableReason ?? null;
   // The windows a cap can be set on: the ones this account reports, Fable when it has a Fable bar or a Fable cap.
-  const capWindows: CapWindow[] = claudeCapWindows(usage, usageCaps);
+  const capWindows: CapWindow[] = capWindowsProp ?? claudeCapWindows(usage, usageCaps);
 
   const layoutClass = layout === "list"
     ? ""
@@ -180,9 +191,10 @@ export function AccountCard({
       data-account-id={entry.accountId}
     >
       <div className="flex items-center gap-2">
-        <span className="text-sm font-medium truncate flex-1 min-w-0">
-          {entry.accountLabel ?? entry.accountId.slice(0, 8)}
-        </span>
+        <div className="flex-1 min-w-0">
+          <div className="text-sm font-medium truncate">{entry.accountLabel ?? entry.accountId.slice(0, 8)}</div>
+          {subtitle && <div className="text-[11px] text-text-subtle truncate">{subtitle}</div>}
+        </div>
         {isActive && (
           <AccountHint className="text-[10px] text-primary shrink-0 font-medium" hint="The next turn will run on this account.">
             Active
@@ -239,6 +251,9 @@ export function AccountCard({
           >
             API key
           </AccountHint>
+        )}
+        {typeLabel && (
+          <span className="text-[10px] uppercase tracking-wide text-text-subtle border border-border rounded px-1 shrink-0">{typeLabel}</span>
         )}
         <CapReachedChip state={capState} />
         {planLabel && (
@@ -306,6 +321,7 @@ export function AccountCard({
               className="cursor-pointer relative before:absolute before:content-[''] before:-inset-y-3 before:-inset-x-0.5"
             />
           )}
+          {extraActions}
           {onDelete && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -360,7 +376,7 @@ export function AccountCard({
       )}
 
       {!hasBuckets && entry.isOAuth && entry.usageError && <p className="text-xs text-text-subtle">Usage unknown - fallback under lowest-usage rotation</p>}
-      <AccountUsageCapsRow caps={usageCaps} state={capState} windows={capWindows} onEdit={onEditCaps} />
+      {capsRows ?? <AccountUsageCapsRow caps={usageCaps} state={capState} windows={capWindows} onEdit={onEditCaps} />}
 
       {dailyGuard && <DailyGuardRow guard={dailyGuard} onToggle={onDailyGuardToggle} toggling={dailyGuardToggling} />}
 

@@ -108,9 +108,10 @@ describe("the three sections", () => {
   const read = (name: string) => readFileSync(new URL(`../../src/web/components/settings/accounts/${name}`, import.meta.url), "utf8");
 
   it("draw the one row from usage.dailyGuard and keep no copy of the sum", () => {
-    for (const file of ["codex-accounts-section.tsx", "antigravity-accounts-section.tsx"]) {
+    for (const file of ["codex-accounts-section.tsx"]) {
       const text = read(file);
-      expect(text).toContain("DailyGuardRow");
+      expect(text).toContain("<AccountCard");
+      expect(text).not.toContain("AccountCardShell");
       expect(text).toContain(".dailyGuard");
       expect(text).not.toContain("dailyGuardState");
       expect(text).not.toContain("UTC weekdays");

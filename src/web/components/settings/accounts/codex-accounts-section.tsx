@@ -13,13 +13,12 @@ import {
   Loader2,
   Plus,
   Settings,
-  Trash2,
   Upload,
 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { AccountCardRow, AccountCardShell, AccountsPaneHeader, AccountsPaneMessage } from "./accounts-pane-header";
+import { AccountCardRow, AccountsPaneHeader, AccountsPaneMessage } from "./accounts-pane-header";
+import { AccountCard } from "./account-card";
+import type { AccountUsageEntry } from "../../../lib/api-settings";
 import { CodexAddAccountDialog } from "./codex-add-account-dialog";
 import { CodexBackupDialog } from "./codex-backup-dialog";
 import { CodexRotationDialog } from "./codex-rotation-dialog";
@@ -27,10 +26,7 @@ import { CodexUsageRows } from "./codex-usage-rows";
 import { CODEX_SIGNED_OUT_HINT, useCodexAccounts, type CodexAccount } from "./use-codex-accounts";
 import { CodexSignInAgainDialog } from "./codex-sign-in-again-dialog";
 import { CodexResetCreditButton } from "./codex-reset-credit-button";
-import { AccountHint } from "./account-hint";
 import { codexPlanLabel } from "../../../../shared/codex-plan-label.ts";
-import { DailyGuardRow } from "./daily-guard-row.tsx";
-import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
 import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
 import { DAILY_WINDOWS, type CapWindow } from "../../../../shared/account-usage-caps";
 
@@ -97,69 +93,36 @@ export function CodexAccountsSection() {
           <AccountCardRow>
             {c.accounts.map((a) => {
               const u = c.usages[a.id] ?? {};
+              const entry: AccountUsageEntry = {
+                accountId: a.id,
+                accountLabel: a.label,
+                accountStatus: a.status ?? "active",
+                isOAuth: a.type !== "apiKey",
+                usage: u as AccountUsageEntry["usage"],
+              };
               return (
-                <AccountCardShell
+                <AccountCard
                   key={a.id}
-                  dense
-                  // Matches the Claude card that also carries a control beside the name.
-                  className={`flex flex-col min-w-0${a.signedOut ? " opacity-60" : ""}`}
-                  data-testid="account-card"
-                  data-account-id={a.id}
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-medium truncate flex-1 min-w-0">{a.label}</span>
-                    {a.signedOut && (
-                      <AccountHint
-                        className="text-[10px] text-error shrink-0 font-medium"
-                        hint={CODEX_SIGNED_OUT_HINT}
-                        onClick={a.type === "chatgpt" ? () => setSignInAgain(a) : undefined}
-                      >
-                        Sign in again
-                      </AccountHint>
-                    )}
-                    <span className="text-[10px] uppercase tracking-wide text-text-subtle border border-border rounded px-1 shrink-0">
-                      {a.type}
-                    </span>
-                    <CapReachedChip state={a.capState} />
-                    {codexPlanLabel(a.planType) && <span className="text-[10px] text-text-subtle shrink-0">{codexPlanLabel(a.planType)}</span>}
-                    {/* Same control the Claude card uses, in the same place, so the two
-                        sub-tabs read as one screen rather than two designs. */}
-                    <Switch
-                      checked={a.status !== "disabled"}
-                      onCheckedChange={() => void c.toggle(a.id, a.status ?? "active")}
-                      disabled={c.toggling.has(a.id)}
-                      aria-label={a.status === "disabled" ? "Enable account" : "Disable account"}
-                      className="cursor-pointer shrink-0"
-                    />
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          onClick={() => void c.remove(a.id)}
-                          aria-label="Remove account"
-                          className="p-2 rounded cursor-pointer text-text-subtle hover:text-error hover:bg-surface-elevated transition-colors shrink-0"
-                        >
-                          <Trash2 className="size-4" />
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent side="top">Remove account</TooltipContent>
-                    </Tooltip>
-                  </div>
-                  <CodexUsageRows usage={u} caps={a.usageCaps} />
-                  <AccountUsageCapsRow
-                    caps={a.usageCaps}
-                    state={a.capState}
-                    windows={codexCapWindows(u)}
-                    onEdit={() => setCapsFor({ account: a, windows: codexCapWindows(u) })}
-                  />
-                  {u.dailyGuard && (
-                    <DailyGuardRow guard={u.dailyGuard} onToggle={() => void c.toggleDailyGuard(a.id, u.dailyGuard!.enabled)} toggling={c.toggling.has(a.id)} />
-                  )}
-                  {/* Last and pushed down, so the sections of cards side by side line up. */}
-                  <div className="mt-auto">
-                    <CodexResetCreditButton account={a} usage={u} onDone={(m) => { c.setMsg(m); void c.load(); }} />
-                  </div>
-                </AccountCardShell>
+                  entry={entry}
+                  isActive={false}
+                  layout="wrap"
+                  usageSourceName="Codex"
+                  planLabel={codexPlanLabel(a.planType)}
+                  onToggle={(id, status) => void c.toggle(id, status)}
+                  toggling={c.toggling.has(a.id)}
+                  onDelete={(id) => void c.remove(id)}
+                  reauthHint={a.signedOut ? CODEX_SIGNED_OUT_HINT : undefined}
+                  onReauth={a.type === "chatgpt" ? () => setSignInAgain(a) : undefined}
+                  bucketRows={<CodexUsageRows usage={u} caps={a.usageCaps} />}
+                  usageCaps={a.usageCaps}
+                  capState={a.capState}
+                  capWindows={codexCapWindows(u)}
+                  onEditCaps={() => setCapsFor({ account: a, windows: codexCapWindows(u) })}
+                  dailyGuard={u.dailyGuard}
+                  onDailyGuardToggle={u.dailyGuard ? () => void c.toggleDailyGuard(a.id, u.dailyGuard!.enabled) : undefined}
+                  dailyGuardToggling={c.toggling.has(a.id)}
+                  resetCreditAction={<CodexResetCreditButton account={a} usage={u} onDone={(m) => { c.setMsg(m); void c.load(); }} />}
+                />
               );
             })}
           </AccountCardRow>
