@@ -22,7 +22,12 @@ const clients = listeners.map(([port, home, file, query]) => {
   return Object.assign(request,{password:token});
 });
 const failures=[];
-async function compare(path,method='GET',body,login=true,normalize=v=>v) {
+// The Claude and Antigravity Daily guard (ppm/232) is ppm-rs only: TS has no usage-cap layer, so its Claude records and usage
+// have no `dailyGuardEnabled` / `dailyGuard`. `docs/deviations.md` records it. Codex carries both on both sides.
+const RS_ONLY_GUARD_KEYS=["dailyGuardEnabled","dailyGuard"];
+const withoutGuard=v=>Array.isArray(v)?v.map(withoutGuard):v&&typeof v==="object"?Object.fromEntries(Object.entries(v).filter(([k])=>!RS_ONLY_GUARD_KEYS.includes(k)).map(([k,x])=>[k,withoutGuard(x)])):v;
+async function compare(path,method='GET',body,login=true,normalize0=v=>v) {
+  const normalize=path.startsWith("/api/accounts")?v=>withoutGuard(normalize0(v)):normalize0;
   const [a,b]=await Promise.all(clients.map(c=>c(path,method,body,login)));
   try {assert.deepEqual(normalize(b),normalize(a)); console.log('PASS',method,path);}
   catch {failures.push(path);console.log('FAIL',method,path,'HTTP',a[0],b[0]);}
@@ -46,7 +51,8 @@ async function lifecycle(call) {
   const names=new Map();
   function normal(value) {
     if(Array.isArray(value)) return value.map(normal);
-    if(value && typeof value==="object") return Object.fromEntries(Object.entries(value).map(([key,v]) => [key,key==="createdAt" && Number.isInteger(v) ? "timestamp" : normal(v)]));
+    // The Claude and Antigravity Daily guard (ppm/232) is ppm-rs only; `docs/deviations.md` records it.
+    if(value && typeof value==="object") return Object.fromEntries(Object.entries(value).filter(([key]) => !["dailyGuardEnabled","dailyGuard"].includes(key)).map(([key,v]) => [key,key==="createdAt" && Number.isInteger(v) ? "timestamp" : normal(v)]));
     return names.get(value) ?? value;
   }
   for(const name of ["alice","bob"]){
