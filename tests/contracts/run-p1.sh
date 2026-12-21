@@ -56,6 +56,10 @@ case "$suite" in
     p8-settings-mcp) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;;
     *) default_ts_ref=b22b8718a85105537545ea20077409a2586a75a9 ;;
 esac
+# p5-accounts and p10-account-switch read ppm/232 (a new Codex account starts with the Daily guard off, the guard's day is the machine's
+# calendar, every plan with a weekly window is paced, and a signed-out login is found before a turn whatever the guard says), which is on
+# ~/Projects/ppm fix/p232-ts-daily-guard (a6dbd9485) and not yet in the pinned TS; b22b8718 and 76b70b9d1 create the account with the guard on.
+case "$suite" in p5-accounts|p10-account-switch) default_ts_ref=a6dbd94859d3cc8850b3b32d4013ba41c92d5077 ;; esac
 # The shell change tracker's suite reads d9655127, the ref G1 (docs/gaps.md) was ported from.
 case "$suite" in basic-provider-shell-capture) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;; esac
 # p8-org reads ppm/8 (option A: the project layer is the manager's own rules, reaching the manager chat alone),
