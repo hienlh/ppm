@@ -452,6 +452,18 @@ pub(crate) async fn codex_reserve_notice(s: Server, session: String) -> Option<S
 /// so a message sent to a chat can be refused before it goes in, instead of being answered "started" and failing
 /// inside the chat.
 pub(crate) async fn codex_cold_refusal(s: &Server, session: &str) -> Result<Option<String>, api::Failure> {
+    // The same work class `session_login_for` reads: what the chat's creator said its work is.
+    let class = {
+        let key = session.to_owned();
+        api::db(s.clone(), move |db| Ok(chat_work_kind::class_of_session(db, &key))).await?
+    };
+    codex_cold_refusal_for(s, session, class).await
+}
+
+/// `codex_cold_refusal` for a chat whose work class is known before it is recorded: `create_session` checks the chat
+/// it is about to make with the kind its caller declared, so ordinary work is held to the reserve and media, scripts
+/// and codex-only work may spend it, exactly as the chat's first turn will be.
+pub(crate) async fn codex_cold_refusal_for(s: &Server, session: &str, class: codex_reserve::WorkClass) -> Result<Option<String>, api::Failure> {
     let rows = api::db(s.clone(), |db| store::all(db, "codex")).await?;
     let usable: Vec<&Value> = rows
         .iter()
@@ -460,11 +472,6 @@ pub(crate) async fn codex_cold_refusal(s: &Server, session: &str) -> Result<Opti
     if usable.is_empty() {
         return Ok(None);
     }
-    // The same work class `session_login_for` reads: what the chat's creator said its work is.
-    let class = {
-        let key = session.to_owned();
-        api::db(s.clone(), move |db| Ok(chat_work_kind::class_of_session(db, &key))).await?
-    };
     let blocked = codex_accounts::guard_blocked(s, &usable, class).await;
     if blocked.len() != usable.len() {
         return Ok(None);

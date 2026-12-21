@@ -1332,6 +1332,13 @@ impl Chats {
             h.notify_approval(card, ticket);
         }
     }
+    /// Whether the chat's app-server is still held (`preview.warm`): its next turn is checked against its own account
+    /// (`codex_turn_guard`) rather than picking one afresh.
+    #[cfg(test)]
+    pub(crate) fn set_warm_for_test(&self, project:&str,id:&str,warm:bool) {
+        let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned().expect("a test handle");
+        handle.preview.lock().unwrap().warm=warm;
+    }
     /// Whether the chat's provider process is still warm (its next turn reuses it and keeps its account; ppm/232).
     pub(crate) fn is_warm(&self, project:&str,id:&str)->bool {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
@@ -1343,8 +1350,18 @@ impl Chats {
         let state=handle.state.lock().unwrap();
         let preview=handle.preview.lock().unwrap();
         let pending=&state["pendingApproval"];
-        json!({"phase":state["phase"],"model":preview.model,"accountStatus":state["accountStatus"],"turnStop":state["turnStop"],"queueCount":state["queue"].as_array().map_or(0,Vec::len),"updatedAt":if state["phase"]=="idle"{preview.ended.clone()}else{Some(jiff::Timestamp::now().to_string())},
-               "lastAssistantText":preview.last,"waitingFor":if pending.is_null(){None}else if pending["tool"]=="AskUserQuestion"{Some("question")}else{Some("approval")}})
+        let mut status=json!({"phase":state["phase"],"model":preview.model,"accountStatus":state["accountStatus"],"turnStop":state["turnStop"],"queueCount":state["queue"].as_array().map_or(0,Vec::len),"updatedAt":if state["phase"]=="idle"{preview.ended.clone()}else{Some(jiff::Timestamp::now().to_string())},
+               "lastAssistantText":preview.last,"waitingFor":if pending.is_null(){None}else if pending["tool"]=="AskUserQuestion"{Some("question")}else{Some("approval")},
+               "receivedAt":preview.received_ms});
+        // ppm/232: the newest turn's stop, once idle and only if it is newer than the message last handed to this chat:
+        // `turnStop` stays set until the next turn starts, so an older one would read as this message's.
+        if state["phase"]=="idle" {
+            let stop=&state["turnStop"];
+            if let (Some(message),Some(at))=(stop["message"].as_str().filter(|m|!m.trim().is_empty()),stop["at"].as_i64()) {
+                if at>preview.received_ms.unwrap_or(0) {status["lastError"]=json!({"message":message,"at":crate::session_trace::iso_ms(at)});}
+            }
+        }
+        status
     }
     /// A Design chat's answer to `client_message_id`, matching TS `designAnswerReply`: returns `None`
     /// unless the last completed (non-cancelled) turn took that message and wrote non-empty text.
@@ -2146,6 +2163,8 @@ struct Preview {
     running_since: Option<i64>,
     /// When the chat last became idle (ms since epoch); cleared when a turn starts.
     quiet_since: Option<i64>,
+    /// When a session tool last handed this chat a message (ms since epoch), set before the actor takes it (ppm/232).
+    received_ms: Option<i64>,
     stream_start: Option<i64>,
     model: Option<String>,
     ended: Option<String>,
@@ -4287,6 +4306,9 @@ pub(crate) async fn send_project_turn_with_mode(
 
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
     let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,OpenPolicy::ExistingProject { allow_design: true }).await?;
+    // ppm/232: when this message reached the chat, written before `submit` returns. The actor takes the message later,
+    // so a status read right after the send must already know a stop older than this is not the message's.
+    handle.preview.lock().unwrap().received_ms=Some(crate::notifications::now_ms());
     s.collab_unread.add(sender,&id,delivery);
     let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"priority":"next","_collabExpectedMode":expected_mode,"_queuedBy":sender})).map_err(|e|api::bad(e.to_string()));
     if result.is_err(){s.collab_unread.taken(delivery)} else {

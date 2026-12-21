@@ -267,6 +267,8 @@ pub(crate) async fn status(
         }else{return Ok(text_result("`session_ids` must list at most 20 session ids.",true))}
         let mut sessions=Vec::new();
         let mut errors=Vec::new();
+        // The trace database, opened once and only when a chat's newest failure is read from it (ppm/232).
+        let mut trace:Option<Option<rusqlite::Connection>>=None;
         for raw in ids{
             if !valid(&raw) {
                 errors.push(format!("{}: `session_id` is not a session id.", raw.chars().take(64).collect::<String>()));
@@ -295,6 +297,22 @@ pub(crate) async fn status(
                     let mut entry=json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":provider,"model":phase["model"],"picks":picks,"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]});
                     // A chat standing on a card: which card, and how many AI messages wait behind it and from whom.
                     if let Some(card)=s.card_withdrawals.behind.status(&s,&[&orig,&id]) {entry["waitingCard"]=card;}
+                    // ppm/232: how the newest turn failed, so a chat whose first turn was refused (a Codex account at its
+                    // guard or cap) is not read as one that is still going to answer. Only the newest turn's: a failure
+                    // older than the message just handed over is not this one's.
+                    if phase["phase"]=="idle" {
+                        let received=phase["receivedAt"].as_i64().unwrap_or(0);
+                        let mut failed=phase["lastError"].clone();
+                        if failed.is_null() {
+                            if trace.is_none() { trace=Some(crate::session_trace::open(&s.home).ok()); }
+                            if let Some(Some(tdb))=trace.as_ref() {
+                                if let Ok(Some(e))=crate::session_trace::last_error_for_traces(tdb,&[orig.as_str(),id.as_str()]) {
+                                    if e.at>received {failed=json!({"message":e.message,"at":crate::session_trace::iso_ms(e.at)});}
+                                }
+                            }
+                        }
+                        if !failed.is_null() {entry["lastError"]=failed;}
+                    }
                     sessions.push(entry);
                     continue
                 }
