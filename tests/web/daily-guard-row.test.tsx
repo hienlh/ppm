@@ -56,8 +56,32 @@ describe("DailyGuardRow", () => {
     const view = await mount(
       <DailyGuardRow guard={guard({ groups: { gemini: { ...guard(), used: 0.4 }, claudeGpt: { ...guard(), used: 0.1 } } })} />,
     );
-    expect(view.container.textContent).toContain("Gemini 40% · Claude and GPT 10%");
+    expect(view.container.textContent).toContain("Gemini: weekday 1/5, 20% daily cap, 40% used");
+    expect(view.container.textContent).toContain("Claude and GPT: weekday 1/5, 20% daily cap, 10% used");
+    expect(view.container.querySelector(".border-error\\/40")).toBeNull();
     await view.unmount();
+  });
+
+  it("goes red and says which group is paused when only the Claude and GPT group is held", async () => {
+    const view = await mount(
+      <DailyGuardRow guard={guard({ groups: { gemini: { ...guard(), used: 0.1 }, claudeGpt: { ...guard(), used: 0.7, cap: 0.6, blocked: true } } })} />,
+    );
+    expect(view.container.textContent).toContain("Claude and GPT: 70% used / 60% daily cap. Paused.");
+    expect(view.container.textContent).toContain("Gemini: weekday 1/5, 20% daily cap, 10% used");
+    expect(view.container.textContent).not.toContain("New turns paused");
+    expect(view.container.querySelector(".border-error\\/40")).not.toBeNull();
+    await view.unmount();
+  });
+
+  it("goes red for a single held group, and not when the guard is off", async () => {
+    const one = await mount(<DailyGuardRow guard={guard({ groups: { claudeGpt: { ...guard(), blocked: true, used: 0.5 } } })} />);
+    expect(one.container.textContent).toContain("Claude and GPT: 50% used / 20% daily cap. Paused.");
+    expect(one.container.querySelector(".border-error\\/40")).not.toBeNull();
+    await one.unmount();
+    const off = await mount(<DailyGuardRow guard={guard({ enabled: false, groups: { claudeGpt: { ...guard(), enabled: false, blocked: true, used: 0.5 } } })} />);
+    expect(off.container.textContent).not.toContain("Paused");
+    expect(off.container.querySelector(".border-error\\/40")).toBeNull();
+    await off.unmount();
   });
 
   it("explains itself the same way for every provider and no longer talks of UTC", () => {
