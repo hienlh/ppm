@@ -361,6 +361,11 @@ async fn call_inner(
             let restart_text = restart_news_text_for(&from.id, &to.project);
             let findings = assistant_guards::secret_findings(message, &restart_text);
             let secret = !findings.is_empty();
+            if secret {
+                // The kinds only (never a value or an excerpt), so a refusal that looks wrong can be traced to its rule.
+                let kinds: Vec<&str> = findings.iter().map(|f| f.kind).collect();
+                log_warn!("collab", "message to {} held by the secret guard ({}): {}", to.id, if unattended { "refused" } else { "needs approval" }, kinds.join(", "));
+            }
             if secret && unattended {
                 return Ok(text_result(&super::secret_guard::refusal(&findings), true));
             }

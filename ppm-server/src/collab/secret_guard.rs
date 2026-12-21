@@ -242,6 +242,10 @@ pub(crate) fn find_secrets(text: &str) -> Vec<SecretFinding> {
         if matches!(before, Some('/' | '.' | '\\')) || matches!(after, Some('/' | '.' | '\\')) {
             continue;
         }
+        // A click-tracking value in a link's query (`fbclid=…`, `utm_*=…`) is long and random but identifies no one.
+        if super::secret_guard_tracking::is_tracking_value(text, m.start(), m.end()) {
+            continue;
+        }
         let v = m.as_str();
         let all_classes = v.chars().any(|c| c.is_ascii_lowercase()) && v.chars().any(|c| c.is_ascii_uppercase()) && v.chars().any(|c| c.is_ascii_digit());
         // From 40 characters a `-` or `_` may sit inside; a shorter run counts only when it is plain letters and
