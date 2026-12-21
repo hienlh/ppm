@@ -395,6 +395,11 @@ pub(crate) async fn call(
         {
             return Ok(("inserted", None));
         }
+        // ppm/232: a Codex chat whose account the daily guard or a usage cap holds back would fail its turn inside the
+        // chat; the sender is told here, before anything goes in (the budget taken for this message goes back below).
+        if let Some(why) = crate::accounts::codex_first_turn_refusal(&s, &to.project, &to.original).await? {
+            return Err(api::bad(format!("Not started: the Codex account refused it. {why} Nothing was sent; send it again once that lifts.")));
+        }
         let wait = if args["wait"] == true {
             Some(
                 s.collab_waits
@@ -751,5 +756,144 @@ mod card_withdrawal_tests {
         let out = send("fourth").await;
         assert_eq!(out["delivered"], "started", "{out}");
         assert!(out.get("waitingBehindCard").is_none(), "{out}");
+    }
+
+    /// A project with a sender chat and a Codex target chat, the target held by a test handle that sits idle.
+    async fn codex_pair(dir: &std::path::Path) -> (crate::Server, &'static str, &'static str, tokio::sync::mpsc::Receiver<Value>, std::sync::Arc<std::sync::Mutex<Value>>) {
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let s = crate::test_server(dir);
+        let (sender, target) = ("aaaaaaaa-0000-4000-8000-000000000021", "bbbbbbbb-0000-4000-8000-000000000022");
+        let path = proj.to_string_lossy().into_owned();
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj',?1,0)", [&path])?;
+            for id in [sender, target] {
+                db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','Chat','2026-12-09T00:00:00Z')", [id])?;
+            }
+            db.execute("INSERT INTO codex_sessions(id) VALUES(?1)", [target])?;
+            for id in [sender, target] {
+                db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?1,'acceptEdits')", [id])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (commands, state) = s.chats.insert_test_handle(&s, "proj", proj, target, "idle");
+        (s, sender, target, commands, state)
+    }
+
+    fn weekly_only(used: f64) -> Value {
+        json!({"sevenDay":used,"weekly":{"utilization":used,"windowHours":168.0,"resetsAt":"2026-12-14T00:00:00Z"}})
+    }
+
+    async fn send_text(s: &crate::Server, sender: &str, target: &str, text: &str) -> Result<Value, crate::api::Failure> {
+        super::call(s.clone(), "proj".into(), sender.into(), json!({"session_id": target, "message": text})).await
+    }
+
+    /// Monday 2026-12-07 10:00Z in a week that resets 2026-12-14: weekday 1 of 5, so the daily guard allows 20%.
+    const MONDAY: i64 = 1_796_637_600_000;
+
+    /// ppm/232: a message to a Codex chat whose account the daily guard holds back is refused before it goes in: nothing
+    /// reaches the chat, the budget taken for it goes back, and the sender is told why instead of "started".
+    #[tokio::test]
+    async fn a_message_to_a_codex_chat_held_by_its_daily_guard_is_refused_before_it_goes_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, sender, target, mut commands, _state) = codex_pair(dir.path()).await;
+        s.account_codex.set_clock(MONDAY);
+        crate::accounts::seed_codex_guarded(&s, "c0", std::path::Path::new("/homes/c0"), true);
+        s.account_codex.set_quota("c0", weekly_only(0.3));
+        // The tool endpoint turns a client error into a tool error (`isError`) with this text.
+        let refused = send_text(&s, sender, target, "review this").await.unwrap_err();
+        assert_eq!(refused.0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(refused.1.starts_with("Not started: the Codex account refused it. Daily guard reached: 30% used; weekday 1/5 allows 20%."), "{}", refused.1);
+        assert!(commands.try_recv().is_err(), "nothing reached the chat");
+        let used: i64 = s._db_anchor.lock().unwrap().query_row("SELECT coalesce(sum(used),0) FROM collab_budget", [], |r| r.get(0)).unwrap();
+        assert_eq!(used, 0, "the budget taken for the refused message went back");
+        // Under its cap the same message goes in.
+        s.account_codex.set_quota("c0", weekly_only(0.1));
+        let out = send_text(&s, sender, target, "review this").await.unwrap();
+        assert_ne!(out["isError"], true, "{out}");
+        assert!(commands.try_recv().is_ok());
+    }
+
+    /// ppm/232: a warm chat keeps its own account (its turn is refused while that account is over its guard even with
+    /// another free); a cold one would move to the free account, so its message goes in.
+    #[tokio::test]
+    async fn a_warm_chat_is_held_to_its_own_account_and_a_cold_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, sender, target, mut commands, _state) = codex_pair(dir.path()).await;
+        s.account_codex.set_clock(MONDAY);
+        crate::accounts::seed_codex_guarded(&s, "c0", std::path::Path::new("/homes/c0"), true);
+        crate::accounts::seed_codex_guarded(&s, "c1", std::path::Path::new("/homes/c1"), false);
+        s.account_codex.set_quota("c0", weekly_only(0.3));
+        s.account_codex.set_quota("c1", weekly_only(0.5));
+        {
+            let db = s._db_anchor.lock().unwrap();
+            crate::accounts::bind(&db, target, "codex", "c0").unwrap();
+        }
+        let cold = send_text(&s, sender, target, "first").await.unwrap();
+        assert_ne!(cold["isError"], true, "a cold chat moves to the free account: {cold}");
+        assert!(commands.try_recv().is_ok());
+        s.chats.set_warm_for_test("proj", target, true);
+        let warm = send_text(&s, sender, target, "second").await.unwrap_err();
+        assert!(warm.1.contains("Daily guard reached"), "{}", warm.1);
+        assert!(commands.try_recv().is_err());
+    }
+
+    /// ppm/232: a stop older than the message just handed over is not that message's failure; a stop after it is.
+    #[tokio::test]
+    async fn last_error_belongs_to_the_newest_turn_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, sender, target, _commands, state) = codex_pair(dir.path()).await;
+        state.lock().unwrap()["turnStop"] = json!({"message": "old failure", "at": 1000});
+        let status = |s: crate::Server| async move {
+            let out = super::super::status(s, "proj".into(), sender.into(), json!({"session_ids": [target]}), false).await.unwrap();
+            serde_json::from_str::<Value>(out["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let before = status(s.clone()).await;
+        assert_eq!(before["sessions"][0]["lastError"]["message"], "old failure", "{before}");
+        // A new message, read at once: the actor has not taken it, and the old stop is not its.
+        let out = send_text(&s, sender, target, "again").await.unwrap();
+        assert_ne!(out["isError"], true, "{out}");
+        let sent: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sent["delivered"], "started", "{sent}");
+        assert!(sent["status"].get("lastError").is_none(), "{sent}");
+        assert!(status(s.clone()).await["sessions"][0].get("lastError").is_none());
+        // A stop after the message is this message's.
+        state.lock().unwrap()["turnStop"] = json!({"message": "refused by the account", "at": crate::notifications::now_ms() + 5});
+        assert_eq!(status(s.clone()).await["sessions"][0]["lastError"]["message"], "refused by the account");
+        // A running turn has no failure to report.
+        state.lock().unwrap()["phase"] = json!("thinking");
+        assert!(status(s.clone()).await["sessions"][0].get("lastError").is_none());
+    }
+
+    /// ppm/232: a chat no turn of this process saw reads its last failure from the trace (the 21/12 case: a message,
+    /// then `run_failed`), and a later message makes it the newest turn's no more.
+    #[tokio::test]
+    async fn a_chat_with_no_live_turn_reports_its_last_failure_from_the_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, sender, target, _commands, _state) = codex_pair(dir.path()).await;
+        let cold = "cccccccc-0000-4000-8000-000000000023";
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','Cold','2026-12-09T00:00:00Z')", [cold])?;
+            db.execute("INSERT INTO codex_sessions(id) VALUES(?1)", [cold])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        {
+            let tdb = crate::session_trace::open(&s.home).unwrap();
+            for (seq, ts, kind, payload) in [(1, 10, "user_message", json!({})), (2, 12, "run_failed", json!({"message": "Daily guard reached"}))] {
+                tdb.execute(
+                    "INSERT INTO session_events (trace_id, seq, turn_id, ts, source, origin, provider_id, ref_id, type, payload_json) VALUES (?1, ?2, NULL, ?3, 'server', 'session', 'codex', NULL, ?4, ?5)",
+                    rusqlite::params![cold, seq, ts, kind, payload.to_string()],
+                )
+                .unwrap();
+            }
+        }
+        let out = super::super::status(s.clone(), "proj".into(), sender.into(), json!({"session_ids": [cold]}), false).await.unwrap();
+        let view: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(view["sessions"][0]["lastError"]["message"], "Daily guard reached", "{view}");
+        let _ = target;
     }
 }

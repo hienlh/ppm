@@ -308,7 +308,24 @@ pub(crate) async fn status(
                             }
                         }
                     }
-                    sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":crate::basic::sessions::recorded_provider(db,&orig)?,"model":if phase["model"].is_null(){crate::chat::session_picks::stored(db,&orig).ok().and_then(|(m,_)|m).map(serde_json::Value::from).unwrap_or(serde_json::Value::Null)}else{phase["model"].clone()},"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]}));
+                    let mut entry=json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":crate::basic::sessions::recorded_provider(db,&orig)?,"model":if phase["model"].is_null(){crate::chat::session_picks::stored(db,&orig).ok().and_then(|(m,_)|m).map(serde_json::Value::from).unwrap_or(serde_json::Value::Null)}else{phase["model"].clone()},"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]});
+                    // ppm/232: how the newest turn failed, so a chat whose first turn was refused (a Codex account at its
+                    // guard or cap) is not read as one that is still going to answer. Only the newest turn's: a failure
+                    // older than the message just handed over is not this one's.
+                    if phase["phase"]=="idle" {
+                        let received=phase["receivedAt"].as_i64().unwrap_or(0);
+                        let mut failed=phase["lastError"].clone();
+                        if failed.is_null() {
+                            if trace.is_none() { trace=Some(crate::session_trace::open(&s.home).ok()); }
+                            if let Some(Some(tdb))=trace.as_ref() {
+                                if let Ok(Some(e))=crate::session_trace::last_error_for_traces(tdb,&[orig.as_str(),id.as_str()]) {
+                                    if e.at>received {failed=json!({"message":e.message,"at":crate::session_trace::iso_ms(e.at)});}
+                                }
+                            }
+                        }
+                        if !failed.is_null() {entry["lastError"]=failed;}
+                    }
+                    sessions.push(entry);
                     continue
                 }
             };

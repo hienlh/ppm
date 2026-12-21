@@ -473,6 +473,14 @@ where
         let slot=Reservation{slots:state.spawn_slots.clone(),project:target_project.clone(),id:reserved,handed_off:false};
         Ok((parent,target_project,provider,perm_mode,mode_source,more_rights,bypass_unallowed,depth,ask,super::collab_setting(&ai,"waitTimeoutMinutes") as u64,design,role,slot))
     }).await?;
+    // ppm/232: a Codex chat whose first turn its account would refuse (daily guard, usage cap) is not made. This is
+    // before the approval card and before any row is written, so the user is not asked to allow work that cannot start
+    // and a retry does not leave an empty chat behind.
+    if provider == "codex" && !task.trim().is_empty() {
+        if let Some(why) = crate::accounts::codex_cold_refusal(&s, &child).await? {
+            return Ok(text_result(&format!("The session was not created: the Codex account refused it. {why} Nothing was created; try again once that lifts."), true));
+        }
+    }
     let inherited = if is_assistant { json!({}) } else { s.chats.collab_status(&project, &parent.original) };
     let model = args["model"].as_str().map(str::trim).or_else(|| {
         if !is_assistant && parent.provider == provider {
@@ -1194,5 +1202,72 @@ mod tests {
         let start_at = lines.iter().rposition(|l| *l == "turn/start").expect("the next turn starts");
         assert!(resume_at < name_at && name_at < start_at, "name goes after thread/resume and before turn/start: {lines:?}");
         let _ = server.chats.cancel_by("demo", &child, "ppm");
+    }
+
+    /// ppm/232: a Codex chat whose first turn its account would refuse is not made at all: no row, no spawn link, no
+    /// budget, nothing delivered — so a retry cannot leave an empty chat behind.
+    #[tokio::test]
+    async fn create_session_for_codex_is_refused_before_anything_is_made_when_the_account_is_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let server = crate::test_server(&home);
+        let caller_id = "33333333-3333-4333-8333-333333333333";
+        {
+            let db = server._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?,0)", [proj.to_str().unwrap()]).unwrap();
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,'demo','Parent','2026-12-01T00:00:00.000Z')", [caller_id]).unwrap();
+            db.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,'acceptEdits')", [caller_id]).unwrap();
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?)", [json!({"session_collab": {"askBeforeCreate": false}}).to_string()]).unwrap();
+        }
+        // Monday 2026-12-07 10:00Z, a week that resets 2026-12-14: 30% used against a 20% cap.
+        server.account_codex.set_clock(1_796_637_600_000);
+        crate::accounts::seed_codex_guarded(&server, "c0", std::path::Path::new("/homes/c0"), true);
+        let weekly = |used: f64| json!({"sevenDay":used,"weekly":{"utilization":used,"windowHours":168.0,"resetsAt":"2026-12-14T00:00:00Z"}});
+        server.account_codex.set_quota("c0", weekly(0.3));
+        let delivered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = delivered.clone();
+        let out = call_with_deliver(
+            server.clone(),
+            "demo".into(),
+            caller_id.into(),
+            json!({"title": "review", "task": "review it", "provider": "codex"}),
+            |p: &str| matches!(p, "claude" | "codex"),
+            move |_, _, _, _, _, _, _, _| {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["isError"], true, "{out}");
+        let text = out["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("The session was not created: the Codex account refused it. Daily guard reached"), "{text}");
+        {
+            let db = server._db_anchor.lock().unwrap();
+            let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+            assert_eq!(count("SELECT count(*) FROM chat_sessions"), 1, "only the parent");
+            assert_eq!(count("SELECT count(*) FROM codex_sessions"), 0);
+            assert_eq!(count("SELECT count(*) FROM chat_spawns"), 0);
+            assert_eq!(count("SELECT count(*) FROM collab_budget"), 0);
+        }
+        assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
+        // A retry under the cap makes exactly one chat.
+        server.account_codex.set_quota("c0", weekly(0.1));
+        let out = call_with_deliver(
+            server.clone(),
+            "demo".into(),
+            caller_id.into(),
+            json!({"title": "review", "task": "review it", "provider": "codex"}),
+            |p: &str| matches!(p, "claude" | "codex"),
+            |_, _, _, _, _, _, _, _| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_ne!(out["isError"], true, "{out}");
+        let db = server._db_anchor.lock().unwrap();
+        assert_eq!(db.query_row::<i64, _, _>("SELECT count(*) FROM codex_sessions", [], |r| r.get(0)).unwrap(), 1);
     }
 }
