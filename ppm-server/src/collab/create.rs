@@ -473,12 +473,12 @@ where
         let slot=Reservation{slots:state.spawn_slots.clone(),project:target_project.clone(),id:reserved,handed_off:false};
         Ok((parent,target_project,provider,perm_mode,mode_source,more_rights,bypass_unallowed,depth,ask,super::collab_setting(&ai,"waitTimeoutMinutes") as u64,design,role,slot))
     }).await?;
-    // ppm/232: a Codex chat whose first turn its account would refuse (daily guard, usage cap) is not made. This is
+    // ppm/232: a chat whose first turn its account would refuse (Daily guard, usage cap) is not made. This is
     // before the approval card and before any row is written, so the user is not asked to allow work that cannot start
     // and a retry does not leave an empty chat behind.
-    if provider == "codex" && !task.trim().is_empty() {
-        if let Some(why) = crate::accounts::codex_cold_refusal(&s, &child).await? {
-            return Ok(text_result(&format!("The session was not created: the Codex account refused it. {why} Nothing was created; try again once that lifts."), true));
+    if !task.trim().is_empty() {
+        if let Some((name, why)) = crate::accounts::cold_refusal_for(&s, &provider, &child).await? {
+            return Ok(text_result(&format!("The session was not created: the {name} account refused it. {why} Nothing was created; try again once that lifts."), true));
         }
     }
     let inherited = if is_assistant { json!({}) } else { s.chats.collab_status(&project, &parent.original) };

@@ -10,12 +10,14 @@ const WORK_DAYS: i64 = 5;
 const MINUTE_MS: i64 = 60_000;
 const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DailyGuardState {
     pub day: i64,
     pub cap: f64,
     pub used: f64,
     pub blocked: bool,
+    /// The weekly window's reset, to the minute.
+    pub resets_at: i64,
 }
 
 /// The calendar date `ms` falls on in the machine's time zone. Production reads the operating system's zone; the
@@ -33,7 +35,13 @@ pub(crate) fn state(bucket: &Value, now_ms: i64, date_of: &dyn Fn(i64) -> NaiveD
         return None;
     }
     let reported = chrono::DateTime::parse_from_rfc3339(bucket["resetsAt"].as_str()?).ok()?.timestamp_millis();
-    let resets_at = (reported + MINUTE_MS / 2).div_euclid(MINUTE_MS) * MINUTE_MS;
+    state_at(bucket["utilization"].as_f64()?, reported, now_ms, date_of)
+}
+
+/// The same from a reading already split into its figures: `used` is 0-1 and `resets_ms` the reported reset time of
+/// the weekly window (Claude's and Antigravity's readings, stored as numbers, come this way).
+pub(crate) fn state_at(used: f64, resets_ms: i64, now_ms: i64, date_of: &dyn Fn(i64) -> NaiveDate) -> Option<DailyGuardState> {
+    let resets_at = (resets_ms + MINUTE_MS / 2).div_euclid(MINUTE_MS) * MINUTE_MS;
     if resets_at <= now_ms {
         return None;
     }
@@ -41,19 +49,53 @@ pub(crate) fn state(bucket: &Value, now_ms: i64, date_of: &dyn Fn(i64) -> NaiveD
     if now_ms < started_at {
         return None;
     }
-    let today = date_of(now_ms);
+    let day = weekdays_through(started_at, date_of(now_ms), date_of);
+    let cap = day as f64 / WORK_DAYS as f64;
+    Some(DailyGuardState { day, cap, used, blocked: used >= cap, resets_at })
+}
+
+/// Mon-Fri dates from the one holding `started_at` up to `today`, at most five.
+fn weekdays_through(started_at: i64, today: NaiveDate, date_of: &dyn Fn(i64) -> NaiveDate) -> i64 {
     let mut date = date_of(started_at);
     let mut day = 0;
     while date <= today {
         if !matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
             day += 1;
         }
-        date = date.succ_opt()?;
+        match date.succ_opt() {
+            Some(next) => date = next,
+            None => break,
+        }
     }
-    let day = day.min(WORK_DAYS);
-    let cap = day as f64 / WORK_DAYS as f64;
-    let used = bucket["utilization"].as_f64()?;
-    Some(DailyGuardState { day, cap, used, blocked: used >= cap })
+    day.min(WORK_DAYS)
+}
+
+/// When a held account may serve again: 00:00 local of the first date whose cap rises above what is used, or the
+/// weekly reset when that comes first (`midnight_of` is the instant a local date begins).
+pub(crate) fn frees_up_ms(state: &DailyGuardState, now_ms: i64, date_of: &dyn Fn(i64) -> NaiveDate, midnight_of: &dyn Fn(NaiveDate) -> i64) -> i64 {
+    let started_at = state.resets_at - WEEK_MS;
+    let mut date = date_of(now_ms);
+    for _ in 0..8 {
+        let Some(next) = date.succ_opt() else { break };
+        date = next;
+        let at = midnight_of(date);
+        if at >= state.resets_at {
+            break;
+        }
+        if weekdays_through(started_at, date, date_of) as f64 / WORK_DAYS as f64 > state.used {
+            return at;
+        }
+    }
+    state.resets_at
+}
+
+/// Whether the guard is on for `record`. A Codex account that never carried the switch is on (the way it has always
+/// been), Claude and Antigravity are off until it is turned on.
+pub(crate) fn enabled(provider: &str, record: &Value) -> bool {
+    match record["dailyGuardEnabled"].as_bool() {
+        Some(on) => on,
+        None => provider == "codex", // provider-lint: allow(the Codex default of an account record that never carried the switch)
+    }
 }
 
 /// `dailyGuardMessage(state)`.
@@ -66,13 +108,15 @@ pub(crate) fn message(state: &DailyGuardState) -> String {
     )
 }
 
-/// The guard's verdict on one account's usage (`quota`'s shape). Pacing is for plans that only expose the weekly
-/// bucket: a Plus account's separate five-hour window is already the short-term control and must not gain this row.
+/// The guard's verdict on one account's usage (`quota`'s shape): any account that reports a weekly window is paced, a
+/// separate five-hour window beside it or not.
 pub(crate) fn verdict(quota: &Value, now_ms: i64, date_of: &dyn Fn(i64) -> NaiveDate) -> Option<DailyGuardState> {
-    if !quota["session"].is_null() {
-        return None;
-    }
     state(&quota["weekly"], now_ms, date_of)
+}
+
+/// The `dailyGuard` object of a usage answer (the same keys for every provider; Android and the web read them).
+pub(crate) fn usage_json(enabled: bool, state: &DailyGuardState) -> Value {
+    serde_json::json!({"enabled":enabled,"day":state.day,"cap":state.cap,"used":state.used,"blocked":state.blocked,"message":message(state)})
 }
 
 /// The log line for a turn the guard refused (ppm/232): which chat and account, never the account's label or e-mail.
@@ -216,14 +260,55 @@ mod tests {
         assert!(state(&Value::Null, now, &utc).is_none());
     }
 
+    /// Anh's choice (ppm/232): every account that reports a weekly window is paced, a five-hour window beside it or not.
     #[test]
-    fn a_plan_with_a_five_hour_window_is_not_paced() {
+    fn a_plan_with_a_five_hour_window_is_paced_too() {
         let utc = zone(0);
         let now = at("2026-12-07T10:00:00Z");
         let weekly_only = json!({"weekly":weekly("2026-12-14T00:00:00Z", 1.0)});
         assert!(verdict(&weekly_only, now, &utc).unwrap().blocked);
         let plus = json!({"session":{"utilization":0.1,"windowHours":5.0},"weekly":weekly("2026-12-14T00:00:00Z", 1.0)});
-        assert!(verdict(&plus, now, &utc).is_none());
+        assert!(verdict(&plus, now, &utc).unwrap().blocked);
+        assert!(verdict(&json!({"session":{"utilization":0.1,"windowHours":5.0}}), now, &utc).is_none(), "no weekly bucket, no guard");
+    }
+
+    /// Claude and Antigravity are off until switched on; a Codex account that never carried the switch stays on.
+    #[test]
+    fn the_switch_defaults_by_provider() {
+        let none = json!({"id":"a"});
+        assert!(enabled("codex", &none));
+        assert!(!enabled("claude", &none));
+        assert!(!enabled("antigravity", &none));
+        assert!(enabled("claude", &json!({"dailyGuardEnabled":true})));
+        assert!(!enabled("codex", &json!({"dailyGuardEnabled":false})));
+    }
+
+    fn midnight_utc(zone_hours: i64) -> impl Fn(NaiveDate) -> i64 {
+        move |d| d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis() - zone_hours * 3_600_000
+    }
+
+    /// The account is free at 00:00 local of the first weekday whose cap is above what is used, not the next midnight.
+    #[test]
+    fn it_frees_up_at_the_first_midnight_whose_cap_is_above_the_use() {
+        let utc = zone(0);
+        // Week from Monday 2026-12-07 00:00Z; Wednesday 40% allowed... Monday 20, Tuesday 40, Wednesday 60.
+        let bucket = weekly("2026-12-14T00:00:00Z", 0.7);
+        let now = at("2026-12-08T10:00:00Z"); // Tuesday: cap 40%, used 70%
+        let st = state(&bucket, now, &utc).unwrap();
+        assert!(st.blocked);
+        // Wednesday 60% and Thursday 80%: used 70% is still blocked on Wednesday, free from Thursday 00:00.
+        assert_eq!(frees_up_ms(&st, now, &utc, &midnight_utc(0)), at("2026-12-10T00:00:00Z"));
+        let near = state(&weekly("2026-12-14T00:00:00Z", 0.5), now, &utc).unwrap();
+        assert_eq!(frees_up_ms(&near, now, &utc, &midnight_utc(0)), at("2026-12-09T00:00:00Z"), "50% is below Wednesday's 60%");
+    }
+
+    /// With no weekday left, the weekly reset is what frees the account.
+    #[test]
+    fn the_weekly_reset_frees_it_when_it_comes_first() {
+        let utc = zone(0);
+        let now = at("2026-12-11T10:00:00Z"); // Friday: 100%
+        let st = state(&weekly("2026-12-14T00:00:00Z", 1.0), now, &utc).unwrap();
+        assert_eq!(frees_up_ms(&st, now, &utc, &midnight_utc(0)), at("2026-12-14T00:00:00Z"));
     }
 
     #[test]
@@ -238,7 +323,7 @@ mod tests {
     /// ppm/232: the line names the chat and the account by their first eight characters and carries no label.
     #[test]
     fn the_refusal_log_line_names_no_label_or_e_mail() {
-        let st = DailyGuardState { day: 0, cap: 0.0, used: 0.08, blocked: true };
+        let st = DailyGuardState { day: 0, cap: 0.0, used: 0.08, blocked: true, resets_at: 0 };
         let line = refusal_log("3b70514b-1cb8-41e8-90d5-922dbfc9f970", "cffcf3bc-6d2c-4077-9f36-554184b4ec01", &st);
         assert_eq!(line, "session=3b70514b refused by daily guard: account=cffcf3bc used=8% cap=0% weekday=0/5");
         assert_eq!(refusal_log("", "cffcf3bc-6d2c", &st), "session=- refused by daily guard: account=cffcf3bc used=8% cap=0% weekday=0/5");

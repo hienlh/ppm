@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, getAuthToken } from "@/lib/api-client";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import type { LimitBucket, ResetCredits } from "../../../../types/chat";
+import type { DailyGuardUsage } from "../../../../shared/daily-guard";
 import type { CodexStrategy } from "./codex-rotation-dialog";
 
 export type Strategy = CodexStrategy;
@@ -31,6 +32,8 @@ export interface Usage {
   sevenDay?: number;
   session?: LimitBucket;
   weekly?: LimitBucket;
+  /** The server's reading of the Daily guard, when the account reports a running weekly window. */
+  dailyGuard?: DailyGuardUsage;
   /** Free rate-limit resets Codex has granted the account. */
   resetCredits?: ResetCredits;
 }

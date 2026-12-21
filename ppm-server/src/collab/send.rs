@@ -395,10 +395,10 @@ pub(crate) async fn call(
         {
             return Ok(("inserted", None));
         }
-        // ppm/232: a Codex chat whose account the daily guard or a usage cap holds back would fail its turn inside the
+        // ppm/232: a chat whose account the Daily guard or a usage cap holds back would fail its turn inside the
         // chat; the sender is told here, before anything goes in (the budget taken for this message goes back below).
-        if let Some(why) = crate::accounts::codex_first_turn_refusal(&s, &to.project, &to.original).await? {
-            return Err(api::bad(format!("Not started: the Codex account refused it. {why} Nothing was sent; send it again once that lifts.")));
+        if let Some((name, why)) = crate::accounts::first_turn_refusal(&s, &to.project, &to.original).await? {
+            return Err(api::bad(format!("Not started: the {name} account refused it. {why} Nothing was sent; send it again once that lifts.")));
         }
         let wait = if args["wait"] == true {
             Some(

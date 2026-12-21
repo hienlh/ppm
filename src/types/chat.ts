@@ -441,6 +441,8 @@ export interface UsageInfo {
   weeklySonnet?: LimitBucket;
   /** Claude's per-model weekly limits ("Fable", …), labelled by model. */
   weeklyScoped?: ScopedLimitBucket[];
+  /** The Daily guard's reading, from the server, when the account reports a running weekly window. */
+  dailyGuard?: import("../shared/daily-guard.ts").DailyGuardUsage;
   /** Codex's free rate-limit resets still available to this account. */
   resetCredits?: ResetCredits;
   /** Claude's free limit resets ("Reset for free" on claude.ai) held by this account. */

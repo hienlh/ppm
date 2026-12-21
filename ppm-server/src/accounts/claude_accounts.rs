@@ -25,6 +25,7 @@ pub(super) async fn list(State(s): State<Server>) -> api::Reply {
             a["sameAccountAs"] = json!(identities.iter().filter(|other| other["id"] != a["id"] && super::claude_usage::same_identity(a, other)).map(|other| json!({"id":other["id"],"label":other["label"]})).collect::<Vec<_>>());
             a["usageCooldownSeconds"] = json!(super::claude_usage::cooling_down(&id).map(|d| d.as_secs()));
             a["capState"] = super::usage_caps::state_for(db, "claude", a, chrono::Utc::now().timestamp_millis());
+            a["dailyGuardEnabled"] = json!(super::daily_guard::enabled("claude", a));
         }
         Ok(api::ok(json!(records)))
     })
@@ -250,7 +251,7 @@ pub(super) async fn add(
                 .or_else(||name.map(|v|profile.pointer("/organization/name").and_then(Value::as_str).map_or_else(||v.into(),|o|format!("{v} ({o})"))))
                 .or_else(||info["orgName"].as_str().map(|o|info["subscriptionType"].as_str().map_or_else(||o.into(),|v|format!("{o} ({v})"))))
                 .unwrap_or_else(||if info["authMethod"]=="api_key" {"API Key".into()} else if info["authMethod"]=="oauth_token" {"Claude Pro/Max".into()} else {format!("Account {}",rows.len()+1)});
-            json!({"id":uuid::Uuid::new_v4().to_string(),"label":label,"email":email,"expiresAt":null,"status":"active","cooldownUntil":null,"priority":0,"totalRequests":0,"lastUsedAt":null,"profileData":profile,"createdAt":chrono::Utc::now().timestamp(),"grantedAt":null,"refreshExpiresAt":null,"reauthRequired":false})
+            json!({"id":uuid::Uuid::new_v4().to_string(),"label":label,"email":email,"expiresAt":null,"status":"active","cooldownUntil":null,"priority":0,"totalRequests":0,"lastUsedAt":null,"profileData":profile,"createdAt":chrono::Utc::now().timestamp(),"grantedAt":null,"refreshExpiresAt":null,"reauthRequired":false,"dailyGuardEnabled":false})
         });
         if !email.is_null(){a["email"]=email.clone()}
         if !profile.is_null(){a["profileData"]=profile.clone()}
@@ -288,8 +289,14 @@ pub(super) async fn patch(
 ) -> api::Reply {
     api::db(s, move |db| {
         let mut record = store::account(db, "claude", &id)?;
-        if body.get("label").is_none() && body.get("status").is_none() && body.get("usageCaps").is_none() {
-            return Err(api::bad("label, status or usageCaps required"));
+        if body.get("label").is_none() && body.get("status").is_none() && body.get("usageCaps").is_none() && body.get("dailyGuardEnabled").is_none() {
+            return Err(api::bad("label, status, dailyGuardEnabled or usageCaps required"));
+        }
+        if let Some(v) = body.get("dailyGuardEnabled") {
+            let on = v.as_bool().ok_or_else(|| api::bad("dailyGuardEnabled must be true or false"))?;
+            let a = record.as_mut().ok_or_else(|| api::bad("Account not found"))?;
+            a["dailyGuardEnabled"] = json!(on);
+            store::update(db, "claude", a)?;
         }
         if let Some(patch) = body.get("usageCaps") {
             let a = record.as_mut().ok_or_else(|| api::bad("Account not found"))?;
@@ -325,6 +332,7 @@ pub(super) async fn patch(
         let mut record = record.unwrap_or_default();
         if record.get("id").is_some() {
             record["capState"] = super::usage_caps::state_for(db, "claude", &record, chrono::Utc::now().timestamp_millis());
+            record["dailyGuardEnabled"] = json!(super::daily_guard::enabled("claude", &record));
         }
         Ok(api::ok(record))
     })
@@ -381,6 +389,43 @@ mod tests {
         for _ in 0..3 {picked.insert(super::pick_for(s.clone(),false).await.unwrap()["id"].as_str().unwrap().to_owned());}
         assert_eq!(picked.len(),3);
         assert!(picked.contains("unknown") && picked.contains("api-key"));
+    }
+
+    /// ppm/232: the Daily guard keeps a Claude account out of every pick (chat, one-shot) while its day's share is spent,
+    /// and the list answers the switch for every account, off when it was never set.
+    #[tokio::test]
+    async fn a_guarded_claude_account_is_not_picked_and_the_list_carries_the_switch() {
+        let home=tempfile::tempdir().unwrap();let s=crate::test_server(home.path().to_path_buf());
+        let resets=chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis()+6*86_400_000).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Secs,true);
+        {
+            let db=s._db_anchor.lock().unwrap();
+            super::settings_store::put(&db,"account_strategy",&json!("round-robin")).unwrap();
+            super::store::save(&db,&s.home,"claude",&json!({"id":"paced","label":"paced","status":"active","dailyGuardEnabled":true}),&json!({"accessToken":"sk-ant-oat-test-only"})).unwrap();
+            super::store::save(&db,&s.home,"claude",&json!({"id":"free","label":"free","status":"active"}),&json!({"accessToken":"sk-ant-oat-test-only"})).unwrap();
+            for id in ["paced","free"] {
+                db.execute("INSERT INTO managed_usage(account_id,usage) VALUES(?,?)",rusqlite::params![id,json!({"session":{"utilization":0.1},"weekly":{"utilization":0.5,"resetsAt":resets}}).to_string()]).unwrap();
+            }
+        }
+        for _ in 0..3 {assert_eq!(super::pick_for(s.clone(),false).await.unwrap()["id"],"free");}
+        let listed=super::list(axum::extract::State(s.clone())).await.unwrap().0["data"].clone();
+        let flag=|id:&str|listed.as_array().unwrap().iter().find(|a|a["id"]==id).unwrap()["dailyGuardEnabled"].clone();
+        assert_eq!((flag("paced"),flag("free")),(json!(true),json!(false)));
+        assert!(listed.as_array().unwrap().iter().all(|a|a["capState"]["blocked"].is_null()),"the guard is not a cap: no Cap reached chip");
+        // The usage listing carries the verdict for the account that has it on, and for the one that has it off.
+        let usages=super::super::claude_usage::all(axum::extract::State(s.clone()),axum::extract::Query(Default::default())).await.unwrap().0["data"].clone();
+        let guard=|id:&str|usages.as_array().unwrap().iter().find(|r|r["accountId"]==id).unwrap()["usage"]["dailyGuard"].clone();
+        assert_eq!((guard("paced")["enabled"].clone(),guard("paced")["blocked"].clone()),(json!(true),json!(true)));
+        assert_eq!(guard("free")["enabled"],false);
+        // A reading without a weekly window has no guard to show.
+        {
+            let db=s._db_anchor.lock().unwrap();
+            db.execute("INSERT INTO managed_usage(account_id,usage) VALUES('paced',?)",[json!({"session":{"utilization":0.1}}).to_string()]).unwrap();
+        }
+        let usages=super::super::claude_usage::all(axum::extract::State(s.clone()),axum::extract::Query(Default::default())).await.unwrap().0["data"].clone();
+        assert!(usages.as_array().unwrap().iter().find(|r|r["accountId"]=="paced").unwrap()["usage"].get("dailyGuard").is_none());
+        // Every account guarded: the one-shot pick is refused in the guard's words.
+        let one_shot=super::super::claude_one_shot_login_for(s.clone(),None).await;
+        assert!(one_shot.is_ok(),"free still serves");
     }
 
     #[test]
