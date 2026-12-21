@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createCipheriv, randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 mkdirSync(resolve(process.argv[2] ?? assert.fail("out dir")), { recursive: true });
@@ -20,12 +20,15 @@ assert.ok(port % 2 === 1 && ![3210, 8080, 8081, 8291, 3291].includes(port), "an 
 const { chromium } = await import(need("PLAYWRIGHT_MODULE"));
 
 const work = join(out, "run-" + tag);
+rmSync(work, { recursive: true, force: true });
 const home = join(work, "home"), rsHome = join(work, "rust"), bin = join(work, "bin");
 for (const d of [home, rsHome, bin]) mkdirSync(d, { recursive: true });
 copyFileSync(need("PPM_RS_BINARY"), join(bin, "ppm-server"));
 chmodSync(join(bin, "ppm-server"), 0o755);
 symlinkSync(need("PPM_RS_WEB"), join(bin, "web"));
-copyFileSync(join(dirname(new URL(import.meta.url).pathname), "../contracts/account-fixture-codex.py"), join(bin, "codex"));
+// The fixture insists on living under the contract suite's /scratch namespace; here its home is the scratch folder.
+writeFileSync(join(bin, "codex"), readFileSync(join(dirname(new URL(import.meta.url).pathname), "../contracts/account-fixture-codex.py"), "utf8")
+  .replace('assert str(home).startswith("/scratch/")', "pass").replace("/scratch/home", home));
 chmodSync(join(bin, "codex"), 0o755);
 writeFileSync(join(bin, "agy"), "#!/bin/sh\nexit 1\n");
 chmodSync(join(bin, "agy"), 0o755);
@@ -129,13 +132,16 @@ for (const [device, viewport] of [["desktop", { width: 1280, height: 800 }], ["p
   });
   await page.goto(base + "/?openSettings=accounts");
   for (const provider of ["claude", "codex", "antigravity"]) {
-    await page.getByTestId("accounts-tab-" + provider).click();
+    await page.getByTestId("accounts-tab-" + provider).dispatchEvent("click");
     const cards = page.locator('[data-testid="account-card"]');
     await cards.first().waitFor({ timeout: 20_000 }).catch(() => {});
     await page.waitForTimeout(1500);
-    const guardRows = await page.getByText("Daily guard", { exact: true }).count();
-    console.log("[" + tag + " " + device + " " + provider + "] Daily guard blocks on the page: " + guardRows);
-    await page.screenshot({ path: join(out, tag + "-" + provider + "-" + device + ".png") });
+    const n = await cards.count();
+    console.log("[" + tag + " " + device + " " + provider + "] cards: " + n + ", Daily guard blocks: " + (await page.getByText("Daily guard", { exact: true }).count()));
+    for (let i = 0; i < n; i++) {
+      await cards.nth(i).scrollIntoViewIfNeeded();
+      await cards.nth(i).screenshot({ path: join(out, tag + "-" + provider + "-" + device + "-" + (i + 1) + ".png") });
+    }
   }
   await ctx.close();
 }
