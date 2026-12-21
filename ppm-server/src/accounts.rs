@@ -395,9 +395,10 @@ pub(crate) async fn codex_login_for_listing(s: &Server) -> Result<CodexListingLo
 /// opted into pacing and is over its cap. The chat does not move to another account, as it would on a connect.
 pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Option<String>, api::Failure> {
     use rusqlite::OptionalExtension;
+    let key = session.clone();
     let account = api::db(s.clone(), move |db| {
         let id: Option<String> = db
-            .query_row("SELECT account FROM managed_session_accounts WHERE provider='codex' AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)", [&session], |r| r.get(0))
+            .query_row("SELECT account FROM managed_session_accounts WHERE provider='codex' AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)", [&key], |r| r.get(0))
             .optional()?;
         match id {
             Some(id) => store::account(db, "codex", &id),
@@ -406,9 +407,49 @@ pub(crate) async fn codex_turn_guard(s: Server, session: String) -> Result<Optio
     })
     .await?;
     Ok(match account {
-        Some(account) => codex_accounts::guard_refusal(&s, &account).await,
+        Some(account) => codex_accounts::guard_refusal(&s, &account, &session).await,
         None => None,
     })
+}
+
+/// What a first turn of a Codex chat that no app-server holds yet would be refused with, were it started now: the
+/// words `session_login_for` refuses with when every usable account is held back by its daily guard or a usage cap.
+/// Read-only (ppm/232): it never moves the round-robin cursor and writes nothing, so a message sent to a chat can be
+/// refused before it goes in, instead of being answered "started" and failing inside the chat.
+pub(crate) async fn codex_cold_refusal(s: &Server, session: &str) -> Result<Option<String>, api::Failure> {
+    let rows = api::db(s.clone(), |db| store::all(db, "codex")).await?;
+    let usable: Vec<&Value> = rows
+        .iter()
+        .filter(|a| a["status"] == "active" && s.account_codex.refusal(a["id"].as_str().unwrap_or("")).is_none())
+        .collect();
+    if usable.is_empty() {
+        return Ok(None);
+    }
+    let blocked = codex_accounts::guard_blocked(s, &usable).await;
+    if blocked.len() != usable.len() {
+        return Ok(None);
+    }
+    codex_accounts::log_blocks(session, &blocked);
+    let capped: Vec<(String, usage_caps::CapBlock)> = blocked.iter().filter_map(|b| b.cap.clone()).collect();
+    if capped.len() == blocked.len() {
+        return Ok(Some(usage_caps::refusal("Codex", &capped, chrono::Utc::now().timestamp_millis()).1));
+    }
+    Ok(Some(blocked.iter().find(|b| b.cap.is_none()).unwrap_or(&blocked[0]).message.clone()))
+}
+
+/// What the next message to the existing chat `session` would be refused with, when the chat runs on Codex (ppm/232):
+/// a chat whose app-server is still warm is held to its own account like every later turn (`codex_turn_guard`, which
+/// does not move it to another account), any other by the cold rule above. `None` for a chat on another provider.
+pub(crate) async fn codex_first_turn_refusal(s: &Server, project: &str, session: &str) -> Result<Option<String>, api::Failure> {
+    let id = session.to_owned();
+    let codex = api::db(s.clone(), move |db| Ok(crate::basic::sessions::recorded_provider(db, &id)? == "codex")).await?;
+    if !codex {
+        return Ok(None);
+    }
+    if s.chats.is_warm(project, session) {
+        return codex_turn_guard(s.clone(), session.to_owned()).await;
+    }
+    codex_cold_refusal(s, session).await
 }
 
 /// Whether a chat's stored binding still names an account a turn may run on: one that exists, is switched on and needs
@@ -494,6 +535,7 @@ pub(crate) async fn session_login_for(
             }
             if bound.is_none() && blocked.len() == usable.len() {
                 // Every account held back by its own usage cap: the chat says so as such, with when each frees up.
+                codex_accounts::log_blocks(&session, &blocked);
                 let capped: Vec<(String, usage_caps::CapBlock)> = blocked.iter().filter_map(|b| b.cap.clone()).collect();
                 if capped.len() == blocked.len() {
                     return Err(usage_caps::refusal("Codex", &capped, chrono::Utc::now().timestamp_millis()));
@@ -764,6 +806,7 @@ pub(crate) async fn codex_one_shot_pick(s: Server, explicit: Option<String>) -> 
             let exclude: Vec<String> = blocked.iter().map(|b| b.id.clone()).collect();
             let picked = codex_accounts::select_one_shot(&s, &exclude).await.map_err(|e| PickRefusal::new("PROVIDER_ERROR", e.1))?;
             picked["id"].as_str().map(str::to_owned).ok_or_else(|| {
+                codex_accounts::log_blocks("", &blocked);
                 let capped: Vec<(String, usage_caps::CapBlock)> = blocked.iter().filter_map(|b| b.cap.clone()).collect();
                 if blocked.is_empty() {
                     PickRefusal::new("NO_ACCOUNT", "No Codex account can take a request right now")
@@ -1028,6 +1071,45 @@ mod one_shot_pick_tests {
         server.account_codex.set_quota("c0", weekly_only(0.3));
         seed_codex_guarded(&server, "c0", std::path::Path::new("/homes/c0"), false);
         assert_eq!(check("s1").await.unwrap(), None);
+    }
+
+    /// ppm/232: the week resets Sunday 07:28:49Z. On the machine's calendar (Vietnam, +7) Monday 10:17 is the first
+    /// weekday and allows a fifth, so a chat with 8% used runs; counted in UTC it was a "Sunday" and was refused.
+    #[tokio::test]
+    async fn a_turn_on_monday_morning_local_time_runs_in_a_week_that_resets_on_sunday_afternoon() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        server.account_codex.set_clock(1_797_823_020_000); // 2026-12-21T03:17:00Z
+        seed_codex_guarded(&server, "c0", std::path::Path::new("/homes/c0"), true);
+        let week = json!({"sevenDay":0.08,"weekly":{"utilization":0.08,"windowHours":168.0,"resetsAt":"2026-12-27T07:28:49Z"}});
+        server.account_codex.set_quota("c0", week);
+        {
+            let db = server._db_anchor.lock().unwrap();
+            bind(&db, "s1", "codex", "c0").unwrap();
+        }
+        server.account_codex.set_zone_hours(7);
+        assert_eq!(codex_turn_guard(server.clone(), "s1".into()).await.unwrap(), None);
+        assert_eq!(session_login(server.clone(), "s1".into(), "codex").await.unwrap(), Some(("c0".into(), "/homes/c0".into())));
+        // The same instant on a UTC calendar is Monday 03:17, which also opens a fifth; Sunday evening local does not.
+        server.account_codex.set_clock(1_797_785_940_000); // 2026-12-20T16:59:00Z, Sunday 23:59 in Vietnam
+        let refused = codex_turn_guard(server.clone(), "s1".into()).await.unwrap().unwrap();
+        assert_eq!(refused, "Daily guard reached: 8% used; weekday 0/5 allows 0%. The cap increases on weekdays only. Turn off Daily guard on this account to continue.");
+    }
+
+    /// ppm/232: the usage answer carries the server's own reading of the guard, for an account on a paced plan only.
+    #[tokio::test]
+    async fn the_usage_answer_carries_the_daily_guard_of_a_paced_plan_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", true, 0.3)]);
+        let plus = json!({"fiveHour":0.0,"sevenDay":0.3,"session":{"utilization":0.0,"windowHours":5.0},"weekly":weekly_only(0.3)["weekly"].clone()});
+        server.account_codex.set_quota("c1", plus);
+        let answer = codex_accounts::usage(axum::extract::State(server.clone())).await.unwrap().0;
+        let data = &answer["data"];
+        assert_eq!(data["c0"]["dailyGuard"]["enabled"], true);
+        assert_eq!(data["c0"]["dailyGuard"]["day"], 1);
+        assert_eq!(data["c0"]["dailyGuard"]["blocked"], true);
+        assert_eq!(data["c0"]["dailyGuard"]["message"], GUARD_MESSAGE);
+        assert!(data["c1"].get("dailyGuard").is_none(), "a plan with a five-hour window is not paced");
     }
 
     /// TS `codexLoginForListing`: the machine's own login only with no account on; an account a new chat could get,
