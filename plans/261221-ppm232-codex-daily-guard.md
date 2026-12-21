@@ -164,3 +164,10 @@ Tên field GIỐNG NHAU ở cả ba provider để Android chỉ cần một th�
 9. **Bản ghi:** `dailyGuardEnabled` luôn có mặt trong `GET /api/accounts` và `GET /api/codex-accounts` (và agy); p5-accounts.mjs:30 so deepEqual TS↔RS → TS thêm cùng khoá cùng đợt; fixture p5 thêm record Claude + agy.
 10. **Thẻ chung** Android đọc cùng bộ khoá usage hiện có (`fiveHour`, `weekly`, `weeklyScoped`, `usageCaps`, capState…) — P2.6 không đổi tên chúng; hàng nào thiếu thì ẩn (cùng quy tắc web).
 Ghi chú: tài liệu hợp đồng này nằm trong plan để chat Android (ppm/234) đọc; test contract/unit phía Rust khẳng định đúng các khoá trên (xem test P2.2 (4)(5)).
+
+## Điều kiện khi code phần 2 (gate APPROVE v2, 21/12 04:25Z)
+1. **Mốc "frees up" của Pacing** = 00:00 local của ngày T2–T6 ĐẦU TIÊN có `cap > used` (không phải ngày kế tiếp bất kỳ), hoặc lúc reset tuần nếu tới trước. Test: used 70% khi hôm nay cap 40% → ngày kế cap 60% vẫn chặn, mốc là ngày cap 80%.
+2. **Không thoát sớm khi không đặt cap:** `usage_caps::block_for` và `agy_block_for` (usage_caps.rs:787-792, `if !caps.any() return None`) hiện bỏ qua tài khoản không có cap; guard bật mà không có cap nào vẫn phải đọc reading và vẫn chặn. Test: guard bật + không cap → chặn.
+3. **Model agy không nhận ra → KHÔNG áp guard** (cùng luật với caps: `agy_group_of_model(model)?` → không chặn); không model thì vẫn là nhóm chính (Gemini) như hiện nay. Một luật cho cả hai. (Sửa P2.2 "nhóm không xác định → nhóm chính".)
+4. **Codex Plus đang có:** khoá `dailyGuardEnabled` của tài khoản Plus có thể đang là true (mặc định cũ) dù công tắc từng bị ẩn; bỏ loại trừ thì chúng bị chia nhịp ngay sau nâng cấp. Ghi rõ trong `docs/deviations.md` và trong nháp thông báo #j97; PM xác nhận trước khi đẩy sang hienlh. (Live: một tài khoản Codex prolite weekly-only → không ảnh hưởng.)
+Gửi SHA + log gate của **đợt A** khi xong.
