@@ -1332,6 +1332,11 @@ impl Chats {
             h.notify_approval(card, ticket);
         }
     }
+    /// Whether the chat's provider process is still warm (its next turn reuses it and keeps its account; ppm/232).
+    pub(crate) fn is_warm(&self, project:&str,id:&str)->bool {
+        let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
+        handle.is_some_and(|h|h.preview.lock().unwrap().warm)
+    }
     pub(crate) fn collab_status(&self, project:&str,id:&str)->Value {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         let Some(handle)=handle else{return json!({"phase":"idle"})};

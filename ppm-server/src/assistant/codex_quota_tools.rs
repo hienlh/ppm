@@ -47,7 +47,8 @@ pub(crate) async fn status(s: &Server) -> Result<String, String> {
                 (None, 0) => Some("no reserve is set for this account"),
                 (None, _) => Some("the last reading has no weekly window that is still running"),
             };
-            let guard = codex_daily_guard::verdict(&quota, now, codex_daily_guard::paces_with_session(&a));
+            // The machine's own calendar, as the picks read it (ppm/232).
+            let guard = codex_daily_guard::verdict(&quota, now, &codex_daily_guard::host_date);
             accounts.push(json!({
                 "account": a["label"],
                 "id": id.chars().take(8).collect::<String>(),
@@ -65,11 +66,9 @@ pub(crate) async fn status(s: &Server) -> Result<String, String> {
                 },
                 "dailyGuard": {
                     "on": a["dailyGuardEnabled"] != false,
-                    "paceWithSession": codex_daily_guard::paces_with_session(&a),
                     "weekday": guard.as_ref().map(|g| g.day),
                     "allowedPercentToday": guard.as_ref().map(|g| percent(g.cap)),
                     "blockedNow": guard.as_ref().map(|g| g.blocked),
-                    "notApplied": codex_daily_guard::inactive_reason(&a, &quota),
                 },
             }));
         }
