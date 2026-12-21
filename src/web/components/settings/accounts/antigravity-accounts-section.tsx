@@ -28,6 +28,7 @@ import { formatLastUpdated } from "./account-usage-format";
 import { currentAntigravityUsage, isAntigravityUsageStale } from "@/lib/antigravity-usage-view";
 import { AntigravityBucketRows } from "./antigravity-bucket-rows";
 import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
+import { DailyGuardRow } from "./daily-guard-row.tsx";
 import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
 import {
   AGY_GROUPS, AGY_GROUP_LABEL, DAILY_WINDOWS,
@@ -281,6 +282,23 @@ export function AntigravityAccountsSection() {
     }
   }, []);
 
+  const toggleDailyGuard = useCallback(async (id: string, enabled: boolean) => {
+    setToggling((prev) => new Set(prev).add(id));
+    setErr(null);
+    try {
+      await api.patch(`/api/antigravity-accounts/${id}`, { dailyGuardEnabled: !enabled });
+      await load();
+    } catch (e) {
+      setErr((e as Error).message || "Could not change Daily guard");
+    } finally {
+      setToggling((prev) => {
+        const copy = new Set(prev);
+        copy.delete(id);
+        return copy;
+      });
+    }
+  }, [load]);
+
   const removeAccount = useCallback(async (id: string) => {
     setErr(null);
     try {
@@ -457,6 +475,13 @@ export function AntigravityAccountsSection() {
                       </div>
                     ))}
                   </div>
+                  {usages[a.id]?.dailyGuard && (
+                    <DailyGuardRow
+                      guard={usages[a.id]!.dailyGuard!}
+                      onToggle={() => void toggleDailyGuard(a.id, usages[a.id]!.dailyGuard!.enabled)}
+                      toggling={toggling.has(a.id)}
+                    />
+                  )}
                   {u.lastFetchedAt && isAntigravityUsageStale(u.lastFetchedAt) && (
                     <p className="text-[10px] text-warning">
                       Last read {formatLastUpdated(Date.parse(u.lastFetchedAt))}. Neither agy nor the Antigravity app has answered since.

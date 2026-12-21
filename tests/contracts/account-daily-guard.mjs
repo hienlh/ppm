@@ -26,19 +26,21 @@ export async function dailyGuard(clients,ports){
     })}finally{ws.close()}
   }
   const enroll=async(c,label)=>(await c("/api/codex-accounts/api-key","POST",{apiKey:"fixture-"+label,label},true))[1].data.id;
+  // A new account starts with the guard off (ppm/232): the one meant to be under its guard turns it on.
+  const enrollGuarded=async(c,label)=>{const id=await enroll(c,label);assert.equal((await c("/api/codex-accounts/"+id,"PATCH",{dailyGuardEnabled:true},true))[0],200);return id;};
   const results=[];
   for(const [i,c] of clients.entries()){
     const [,listed]=await c("/api/codex-accounts","GET",undefined,true);
     for(const a of listed.data.accounts)await c("/api/codex-accounts/"+a.id,"DELETE",undefined,true);
     assert.equal((await c("/api/codex-accounts/strategy","PUT",{strategy:"fill-first"},true))[0],200);
     // fill-first takes the oldest account: without the guard every scenario below would land on "guard".
-    const guard=await enroll(c,"guard");
+    const guard=await enrollGuarded(c,"guard");
     const free=await enroll(c,"free");
     assert.equal((await c("/api/codex-accounts/"+free,"PATCH",{dailyGuardEnabled:false},true))[0],200);
     const seen={};
     seen.fresh=await turn(i,{});
     seen.bound=await turn(i,{accountId:guard});
-    const guard2=await enroll(c,"guard");
+    const guard2=await enrollGuarded(c,"guard");
     assert.equal((await c("/api/codex-accounts/"+free,"PATCH",{status:"disabled"},true))[0],200);
     seen.refused=await turn(i,{});
     for(const id of [guard,free,guard2])await c("/api/codex-accounts/"+id,"DELETE",undefined,true);
@@ -125,13 +127,15 @@ export async function dailyGuardEveryTurn(clients,ports){
  */
 export async function modelListing(clients){
   const enroll=async(c,label)=>(await c("/api/codex-accounts/api-key","POST",{apiKey:"fixture-"+label,label},true))[1].data.id;
+  // A new account starts with the guard off (ppm/232): the one meant to be under its guard turns it on.
+  const enrollGuarded=async(c,label)=>{const id=await enroll(c,label);assert.equal((await c("/api/codex-accounts/"+id,"PATCH",{dailyGuardEnabled:true},true))[0],200);return id;};
   const results=[];
   for(const c of clients){
     const [,listed]=await c("/api/codex-accounts","GET",undefined,true);
     for(const a of listed.data.accounts)await c("/api/codex-accounts/"+a.id,"DELETE",undefined,true);
     assert.equal((await c("/api/codex-accounts/strategy","PUT",{strategy:"fill-first"},true))[0],200);
     // Two accounts half used on a weekly-only plan that started today: both over their guard on any day.
-    const guards=[await enroll(c,"guard"),await enroll(c,"guard")];
+    const guards=[await enrollGuarded(c,"guard"),await enrollGuarded(c,"guard")];
     const list=async()=>{const [status,body]=await c("/api/project/account-test/chat/providers/codex/models","GET",undefined,true);return [status,body.data];};
     const seen={};
     seen.held=await list();

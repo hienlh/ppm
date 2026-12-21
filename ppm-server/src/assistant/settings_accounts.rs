@@ -209,6 +209,16 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
                 .with(move |db| json!(claude_field(db, &r2, "status") != "disabled"), move |_, v| patch(format!("/api/accounts/{w2}"), status_body(v)))
                 .reason(CHARGED),
         );
+        let (r3, w3) = (id.clone(), id.clone());
+        out.push(
+            Base::direct(format!("accounts.claude.{id}.daily_guard"), CATEGORY, format!("Accounts → Claude → {name} → Daily guard"), Spec::Boolean)
+                .with(
+                    move |db| json!(crate::accounts::store::account(db, "claude", &r3).ok().flatten().is_some_and(|a| crate::accounts::daily_guard::enabled("claude", &a))),
+                    move |_, v| patch(format!("/api/accounts/{w3}"), json!({"dailyGuardEnabled": v})),
+                )
+                .when(|_, after| after == &json!(false), "when it switches the guard off")
+                .reason("It lets the account be spent past its daily share"),
+        );
         out.push(cap_entry("claude", &id, &name, "session", "5-hour", format!("/api/accounts/{id}")));
         out.push(cap_entry("claude", &id, &name, "weekly", "Weekly", format!("/api/accounts/{id}")));
         out.push(cap_entry("claude", &id, &name, "dailyWeek", "Weekly per day", format!("/api/accounts/{id}")));
@@ -266,6 +276,16 @@ pub(crate) fn account_rows(db: &Connection) -> Vec<Entry> {
                     move |_, v| patch(format!("/api/antigravity-accounts/{w}"), status_body(v)),
                 )
                 .reason(CHARGED),
+        );
+        let (r4, w4) = (id.clone(), id.clone());
+        out.push(
+            Base::direct(format!("accounts.antigravity.{id}.daily_guard"), CATEGORY, format!("Accounts → Antigravity → {name} → Daily guard"), Spec::Boolean)
+                .with(
+                    move |db| json!(crate::antigravity::get_account(db, &r4).ok().flatten().is_some_and(|a| crate::accounts::daily_guard::enabled("antigravity", &a))),
+                    move |_, v| patch(format!("/api/antigravity-accounts/{w4}"), json!({"dailyGuardEnabled": v})),
+                )
+                .when(|_, after| after == &json!(false), "when it switches the guard off")
+                .reason("It lets the account be spent past its daily share"),
         );
         for group in [crate::accounts::usage_caps::AGY_GEMINI, crate::accounts::usage_caps::AGY_CLAUDE_GPT] {
             for (window, title) in [("session", "5-hour"), ("weekly", "Weekly"), ("dailyWeek", "Weekly per day"), ("daily5h", "5-hour per day")] {
@@ -459,9 +479,15 @@ mod tests {
         for key in ["accounts.claude.c-1.enabled", "accounts.codex.x-1.enabled", "accounts.antigravity.default.enabled", "accounts.codex.strategy", "accounts.antigravity.strategy"] {
             assert_eq!(change_tier(&entry(&db, key), &json!(false), &json!(true)), Tier::Card, "{key}");
         }
-        let guard = entry(&db, "accounts.codex.x-1.daily_guard");
-        assert_eq!(change_tier(&guard, &json!(true), &json!(false)), Tier::Card);
-        assert_eq!(change_tier(&guard, &json!(false), &json!(true)), Tier::Direct);
+        for key in ["accounts.codex.x-1.daily_guard", "accounts.claude.c-1.daily_guard", "accounts.antigravity.g-1.daily_guard"] {
+            let guard = entry(&db, key);
+            assert_eq!(change_tier(&guard, &json!(true), &json!(false)), Tier::Card, "{key}");
+            assert_eq!(change_tier(&guard, &json!(false), &json!(true)), Tier::Direct, "{key}");
+        }
+        // Claude and Antigravity are off until switched on, Codex is on; a stored value wins either way.
+        assert_eq!((entry(&db, "accounts.claude.c-1.daily_guard").read)(&db), json!(false));
+        assert_eq!((entry(&db, "accounts.antigravity.g-1.daily_guard").read)(&db), json!(false));
+        assert_eq!((entry(&db, "accounts.codex.x-1.daily_guard").read)(&db), json!(true));
         assert_eq!(change_tier(&entry(&db, "accounts.claude.c-1.label"), &json!("a"), &json!("b")), Tier::Direct);
         assert!(account_id("8d2f0a3e-0000-4000-8000-000000000001") && account_id("default"));
         assert!(!account_id("../x") && !account_id("") && !account_id("a/b"));

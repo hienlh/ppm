@@ -2,7 +2,7 @@
 //! the chats that declared what their work is this week, and the account's weekly curve. Both read PPM's stored
 //! readings (nothing is fetched, nothing is changed) and ask nothing. The reserve itself is set through the account
 //! settings (`accounts.codex.<id>.reserve_percent`), where lowering it asks with a card.
-use crate::accounts::{codex_daily_guard, codex_reserve, store, usage_caps};
+use crate::accounts::{daily_guard, codex_reserve, store, usage_caps};
 use crate::{api, Server};
 use serde_json::{json, Value};
 
@@ -48,7 +48,7 @@ pub(crate) async fn status(s: &Server) -> Result<String, String> {
                 (None, _) => Some("the last reading has no weekly window that is still running"),
             };
             // The machine's own calendar, as the picks read it (ppm/232).
-            let guard = codex_daily_guard::verdict(&quota, now, &codex_daily_guard::host_date);
+            let guard = daily_guard::verdict(&quota, now, &daily_guard::host_date);
             accounts.push(json!({
                 "account": a["label"],
                 "id": id.chars().take(8).collect::<String>(),
@@ -65,7 +65,7 @@ pub(crate) async fn status(s: &Server) -> Result<String, String> {
                     "ordinaryWorkBlockedNow": state.as_ref().map(|st| st.blocked),
                 },
                 "dailyGuard": {
-                    "on": a["dailyGuardEnabled"] != false,
+                    "on": daily_guard::enabled("codex", &a),
                     "weekday": guard.as_ref().map(|g| g.day),
                     "allowedPercentToday": guard.as_ref().map(|g| percent(g.cap)),
                     "blockedNow": guard.as_ref().map(|g| g.blocked),

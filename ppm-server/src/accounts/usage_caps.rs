@@ -44,6 +44,8 @@ pub(crate) enum Window {
     DailyWeek,
     /// Use of 5-hour windows added up since 00:00 local time, in points of one window (so it may pass 100).
     Daily5h,
+    /// The Daily guard's pacing (a fifth of the week per weekday), when it holds the account back.
+    Pacing,
 }
 
 impl Window {
@@ -54,6 +56,7 @@ impl Window {
             Window::Fable => "fable",
             Window::DailyWeek => "dailyWeek",
             Window::Daily5h => "daily5h",
+            Window::Pacing => "dailyGuard",
         }
     }
     pub(crate) fn label(self) -> &'static str {
@@ -63,6 +66,7 @@ impl Window {
             Window::Fable => "Fable weekly",
             Window::DailyWeek => "daily (share of the week)",
             Window::Daily5h => "daily (5-hour windows)",
+            Window::Pacing => "Daily guard",
         }
     }
 }
@@ -100,6 +104,7 @@ impl Caps {
             Window::Fable => below(self.fable),
             Window::DailyWeek => below(self.daily_week),
             Window::Daily5h => self.daily_5h,
+            Window::Pacing => None,
         }
     }
     /// Any cap set: only then is the account checked at all.
@@ -175,7 +180,7 @@ impl Sample {
             Window::Session => self.session,
             Window::Weekly => self.weekly,
             Window::Fable => self.fable,
-            Window::DailyWeek | Window::Daily5h => None,
+            Window::DailyWeek | Window::Daily5h | Window::Pacing => None,
         }
     }
 }
@@ -221,6 +226,8 @@ pub(crate) struct CapBlock {
     pub resets_ms: Option<i64>,
     /// Only the projection crossed the cap, not the reading itself.
     pub early: bool,
+    /// The Daily guard's verdict when that is what holds the account (`window` is `Pacing`).
+    pub pacing: Option<super::daily_guard::DailyGuardState>,
 }
 
 /// The rate of rise of window `w`, in points per minute, from the oldest reading of the same window within the last
@@ -255,7 +262,7 @@ fn make_block(w: Window, cap: u16, used: f64, r: Option<f64>, age_min: f64, rese
     if !reached && projected < cap_f {
         return None;
     }
-    Some(CapBlock { window: w, cap, used, projected, rate: r, age_min, resets_ms, early: !reached })
+    Some(CapBlock { window: w, cap, used, projected, rate: r, age_min, resets_ms, early: !reached, pacing: None })
 }
 
 fn window_block(w: Window, cap: u16, newest: &Sample, history: &[Sample], now_ms: i64) -> Option<CapBlock> {
@@ -289,20 +296,21 @@ pub(crate) fn day_bounds(now_ms: i64) -> (i64, i64) {
 }
 
 pub(crate) fn day_bounds_in<Tz: chrono::TimeZone>(now_ms: i64, tz: &Tz) -> (i64, i64) {
-    use chrono::TimeZone;
     let day = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_default().with_timezone(tz).date_naive();
-    // A midnight that does not exist (a clock that skips it) is the first moment after the gap.
-    let midnight = |d: chrono::NaiveDate| {
-        let mut t = d.and_hms_opt(0, 0, 0).unwrap_or_default();
-        for _ in 0..180 {
-            if let Some(at) = tz.from_local_datetime(&t).earliest() {
-                return at.timestamp_millis();
-            }
-            t += chrono::Duration::minutes(1);
+    (midnight_in(day, tz), midnight_in(day.succ_opt().unwrap_or(day), tz))
+}
+
+/// The instant local date `d` begins. A midnight that does not exist (a clock that skips it) is the first moment after
+/// the gap.
+pub(crate) fn midnight_in<Tz: chrono::TimeZone>(d: chrono::NaiveDate, tz: &Tz) -> i64 {
+    let mut t = d.and_hms_opt(0, 0, 0).unwrap_or_default();
+    for _ in 0..180 {
+        if let Some(at) = tz.from_local_datetime(&t).earliest() {
+            return at.timestamp_millis();
         }
-        d.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc().timestamp_millis()
-    };
-    (midnight(day), midnight(day.succ_opt().unwrap_or(day)))
+        t += chrono::Duration::minutes(1);
+    }
+    d.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc().timestamp_millis()
 }
 
 fn same_window(a: Option<i64>, b: Option<i64>) -> bool {
@@ -393,6 +401,13 @@ fn back_at(resets_ms: Option<i64>, now_ms: i64) -> Option<String> {
 
 /// One account's line: "Lan: weekly cap 95% (96% used, back Mon 07:00)".
 pub(crate) fn describe(label: &str, b: &CapBlock, now_ms: i64) -> String {
+    if let Some(p) = &b.pacing {
+        let mut text = format!("{label}: {}", super::daily_guard::message(p));
+        if let Some(back) = back_at(b.resets_ms, now_ms) {
+            text.push_str(&format!(" Back {back}."));
+        }
+        return text;
+    }
     let mut parts = vec![format!("{}% used", b.used.round())];
     if b.early {
         match b.rate {
@@ -420,6 +435,9 @@ fn refusal_text(provider: &str, blocked: &[(String, CapBlock)], now_ms: i64, eve
     } else {
         format!("No {provider} account can take this turn: {} {PARTIAL_HEAD}", if blocked.len() == 1 { "one is at its usage cap and" } else { "some are at their usage cap and" })
     };
+    if blocked.iter().all(|(_, b)| b.pacing.is_some()) {
+        return format!("{head}\n{}", lines.join("\n"));
+    }
     format!("{head}\n{}. Raise a cap in Settings → Accounts, or wait.", lines.join("; "))
 }
 const PARTIAL_HEAD: &str = "the others are paused or signed out.";
@@ -603,6 +621,27 @@ fn snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRow> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
 }
 
+/// The 5-hour and weekly buckets of Antigravity's Claude and GPT group in a reading's model-scoped list (the entries
+/// that do not belong to the Gemini group).
+pub(crate) fn claude_gpt_buckets(scoped: &[Value]) -> (Option<Bucket>, Option<Bucket>) {
+    let (mut session, mut weekly) = (None, None);
+    for b in scoped {
+        let label = b["label"].as_str().unwrap_or_default();
+        let named = b["group"].as_str().or_else(|| label.split(" · ").next()).unwrap_or_default();
+        if named.to_ascii_lowercase().contains("gemini") {
+            continue;
+        }
+        let hours = b["windowHours"].as_u64().or_else(|| if label.ends_with("Weekly") { Some(168) } else if label.ends_with("5-Hour") { Some(5) } else { None });
+        let bucket = b["utilization"].as_f64().map(|util| Bucket { util, resets_ms: b["resetsAt"].as_str().and_then(parse_ms) });
+        match hours {
+            Some(5) => session = session.or(bucket),
+            Some(168) => weekly = weekly.or(bucket),
+            _ => {}
+        }
+    }
+    (session, weekly)
+}
+
 /// The reading in one stored row. `group` `None` is the main windows (Claude, Codex, and Antigravity's Gemini group);
 /// `Some("claudeGpt")` is the other Antigravity group, kept in the row's `extra_json.scoped`.
 fn row_sample(row: SnapshotRow, group: Option<&str>) -> Option<Sample> {
@@ -612,21 +651,7 @@ fn row_sample(row: SnapshotRow, group: Option<&str>) -> Option<Sample> {
         Some(_) => {
             let at = parse_ms(&recorded)?;
             let extra = extra.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
-            let (mut session, mut weekly) = (None, None);
-            for b in extra["scoped"].as_array().into_iter().flatten() {
-                let label = b["label"].as_str().unwrap_or_default();
-                let named = b["group"].as_str().or_else(|| label.split(" · ").next()).unwrap_or_default();
-                if named.to_ascii_lowercase().contains("gemini") {
-                    continue;
-                }
-                let hours = b["windowHours"].as_u64().or_else(|| if label.ends_with("Weekly") { Some(168) } else if label.ends_with("5-Hour") { Some(5) } else { None });
-                let bucket = b["utilization"].as_f64().map(|util| Bucket { util, resets_ms: b["resetsAt"].as_str().and_then(parse_ms) });
-                match hours {
-                    Some(5) => session = session.or(bucket),
-                    Some(168) => weekly = weekly.or(bucket),
-                    _ => {}
-                }
-            }
+            let (session, weekly) = claude_gpt_buckets(extra["scoped"].as_array().map_or(&[][..], Vec::as_slice));
             Some(Sample { at_ms: at, session, weekly, fable: None })
         }
     }
@@ -700,16 +725,66 @@ fn day_of(db: &Connection, provider: &str, id: &str, caps: &Caps, now_ms: i64) -
     }
 }
 
-/// What holds `record` back now, from its stored readings. Unset caps cost no read.
+/// The Daily guard's reading of a stored usage answer's weekly window (`{weekly:{utilization,resetsAt}}`), by the
+/// machine's calendar; `None` when the answer has no weekly window or it is not running.
+pub(crate) fn pacing_state_of_usage(usage: &Value, now_ms: i64) -> Option<super::daily_guard::DailyGuardState> {
+    let b = bucket_of(&usage["weekly"])?;
+    super::daily_guard::state_at(b.util, b.resets_ms?, now_ms, &super::daily_guard::host_date)
+}
+
+/// The Daily guard as a block, from the account's newest reading of its weekly window (`provider` Claude and
+/// Antigravity; Codex's own path is `codex_accounts`). The reading is used as it is: no projection, no re-read, and a
+/// reading with no weekly figure or reset time paces nothing. `date_of` and `midnight_of` are the machine's calendar.
+pub(crate) fn pacing_block_in(
+    provider: &str,
+    record: &Value,
+    newest: Option<&Sample>,
+    now_ms: i64,
+    date_of: &dyn Fn(i64) -> chrono::NaiveDate,
+    midnight_of: &dyn Fn(chrono::NaiveDate) -> i64,
+) -> Option<CapBlock> {
+    if !super::daily_guard::enabled(provider, record) {
+        return None;
+    }
+    let newest = newest?;
+    let weekly = newest.weekly?;
+    let st = super::daily_guard::state_at(weekly.util, weekly.resets_ms?, now_ms, date_of).filter(|st| st.blocked)?;
+    let back = super::daily_guard::frees_up_ms(&st, now_ms, date_of, midnight_of);
+    Some(CapBlock {
+        window: Window::Pacing,
+        cap: (st.cap * 100.0).round() as u16,
+        used: st.used * 100.0,
+        projected: st.used * 100.0,
+        rate: None,
+        age_min: ((now_ms - newest.at_ms).max(0)) as f64 / 60_000.0,
+        resets_ms: Some(back),
+        early: false,
+        pacing: Some(st),
+    })
+}
+
+fn pacing_block(provider: &str, record: &Value, newest: Option<&Sample>, now_ms: i64) -> Option<CapBlock> {
+    pacing_block_in(provider, record, newest, now_ms, &super::daily_guard::host_date, &|d| midnight_in(d, &chrono::Local))
+}
+
+/// Of two reasons to hold an account, the one that lasts longer (the account is free once both are), a reading that has
+/// reached its cap named before one that is only projected to.
+fn later_of(a: Option<CapBlock>, b: Option<CapBlock>) -> Option<CapBlock> {
+    [a, b].into_iter().flatten().max_by_key(|b| (!b.early, b.resets_ms.unwrap_or(i64::MAX)))
+}
+
+/// What holds `record` back now, from its stored readings. Unset caps and a switched-off guard cost no read.
 pub(crate) fn block_for(db: &Connection, provider: &str, record: &Value, now_ms: i64, fable_turn: bool) -> Option<CapBlock> {
     let caps = Caps::of(record);
-    if !caps.any() {
+    let paced = provider == "claude" && super::daily_guard::enabled(provider, record); // provider-lint: allow(block_for reads Claude account records; Codex and agy have their own path)
+    if !caps.any() && !paced {
         return None;
     }
     let id = record["id"].as_str().unwrap_or_default();
     let s = samples(db, provider, id);
     let day = day_of(db, provider, id, &caps, now_ms);
-    verdict_day(&caps, s.first(), s.get(1..).unwrap_or(&[]), day.as_ref(), now_ms, fable_turn)
+    let capped = verdict_day(&caps, s.first(), s.get(1..).unwrap_or(&[]), day.as_ref(), now_ms, fable_turn);
+    later_of(capped, if paced { pacing_block(provider, record, s.first(), now_ms) } else { None })
 }
 
 /// `capState` of `record` from its stored readings.
@@ -775,13 +850,15 @@ fn agy_day_of(db: &Connection, id: &str, group: &str, caps: &Caps, now_ms: i64) 
 pub(crate) fn agy_block_for(db: &Connection, record: &Value, model: Option<&str>, now_ms: i64) -> Option<CapBlock> {
     let group = agy_group_of_model(model)?;
     let caps = agy_caps(record, group);
-    if !caps.any() {
+    let paced = super::daily_guard::enabled("antigravity", record);
+    if !caps.any() && !paced {
         return None;
     }
     let id = record["id"].as_str().unwrap_or_default();
     let s = snapshot_samples_of(db, "antigravity", id, Some(group)).unwrap_or_default();
     let day = agy_day_of(db, id, group, &caps, now_ms);
-    verdict_day(&caps, s.first(), s.get(1..).unwrap_or(&[]), day.as_ref(), now_ms, false)
+    let capped = verdict_day(&caps, s.first(), s.get(1..).unwrap_or(&[]), day.as_ref(), now_ms, false);
+    later_of(capped, if paced { pacing_block("antigravity", record, s.first(), now_ms) } else { None })
 }
 
 /// `capState` of an Antigravity account: one state per group that has a cap, each as for a Claude account.
@@ -834,6 +911,28 @@ pub(crate) fn apply_agy_patch(record: &mut Value, patch: &Value) -> Result<(), S
         record["usageCaps"] = json!({ "groups": groups });
     }
     Ok(())
+}
+
+/// An Antigravity usage answer's Daily guard, one reading per model group that has a weekly window: the answer's own
+/// `weekly` is the Gemini group's, the Claude and GPT group's is in `weeklyScoped`. The top level is the first group
+/// present (Gemini's), `groups` has each. `None` when neither has a running weekly window.
+pub(crate) fn agy_pacing_json(record: &Value, usage: &Value, now_ms: i64) -> Option<Value> {
+    let on = super::daily_guard::enabled("antigravity", record);
+    let date_of = &super::daily_guard::host_date;
+    let gemini = pacing_state_of_usage(usage, now_ms);
+    let claude_gpt = claude_gpt_buckets(usage["weeklyScoped"].as_array().map_or(&[][..], Vec::as_slice))
+        .1
+        .and_then(|b| super::daily_guard::state_at(b.util, b.resets_ms?, now_ms, date_of));
+    let mut groups = serde_json::Map::new();
+    if let Some(st) = &gemini {
+        groups.insert(AGY_GEMINI.into(), super::daily_guard::usage_json(on, st));
+    }
+    if let Some(st) = &claude_gpt {
+        groups.insert(AGY_CLAUDE_GPT.into(), super::daily_guard::usage_json(on, st));
+    }
+    let mut out = super::daily_guard::usage_json(on, &gemini.or(claude_gpt)?);
+    out["groups"] = Value::Object(groups);
+    Some(out)
 }
 
 /// The label a refusal names an account by.
@@ -915,6 +1014,12 @@ fn read_from_headers(db: &Connection, id: &str) -> bool {
 /// The Claude accounts that could serve but for their caps, labelled, for a refusal (empty when caps are not why),
 /// and whether they are every account still switched on and signed in.
 pub(crate) fn claude_capped(db: &Connection, now_ms: i64, fable_turn: bool) -> Result<(Vec<(String, CapBlock)>, bool), crate::api::Failure> {
+    let (out, every) = claude_capped_ids(db, now_ms, fable_turn)?;
+    Ok((out.into_iter().map(|(_, label, b)| (label, b)).collect(), every))
+}
+
+/// `claude_capped` with each account's id first (the log names accounts by it, never by label or e-mail).
+pub(crate) fn claude_capped_ids(db: &Connection, now_ms: i64, fable_turn: bool) -> Result<(Vec<(String, String, CapBlock)>, bool), crate::api::Failure> {
     let mut out = Vec::new();
     let mut usable = 0;
     for a in super::store::all(db, "claude")? {
@@ -923,11 +1028,20 @@ pub(crate) fn claude_capped(db: &Connection, now_ms: i64, fable_turn: bool) -> R
         }
         usable += 1;
         if let Some(b) = block_for(db, "claude", &a, now_ms, fable_turn) {
-            out.push((label_of(&a), b));
+            out.push((a["id"].as_str().unwrap_or_default().to_owned(), label_of(&a), b));
         }
     }
     let every = out.len() == usable;
     Ok((out, every))
+}
+
+/// The WARN lines for the accounts the Daily guard held back from `session` (ppm/232): nothing for a cap.
+pub(crate) fn log_pacing_refusals<'a>(session: &str, blocks: impl IntoIterator<Item = (&'a str, &'a CapBlock)>) {
+    for (id, b) in blocks {
+        if let Some(state) = &b.pacing {
+            log_warn!("accounts", "{}", super::daily_guard::refusal_log(session, id, state));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1087,7 +1201,7 @@ mod tests {
 
     #[test]
     fn a_reread_is_wanted_only_for_an_early_block_on_an_old_reading() {
-        let mut b = CapBlock { window: Window::Weekly, cap: 95, used: 91.0, projected: 96.0, rate: Some(0.6), age_min: 4.0, resets_ms: None, early: true };
+        let mut b = CapBlock { window: Window::Weekly, cap: 95, used: 91.0, projected: 96.0, rate: Some(0.6), age_min: 4.0, resets_ms: None, early: true, pacing: None };
         assert!(reread_wanted(&b));
         b.age_min = 0.5;
         assert!(!reread_wanted(&b), "fresh");
@@ -1394,5 +1508,139 @@ mod tests {
         // No caps, no reading: nothing is checked and nothing is held.
         assert!(agy_block_for(&db, &json!({"id":"a1"}), None, now).is_none());
         assert!(agy_block_for(&db, &json!({"id":"zz","usageCaps":{"groups":{"gemini":{"weekly":50}}}}), None, now).is_none());
+    }
+
+    // ---- The Daily guard as a source (ppm/232) --------------------------------------------------------------
+
+    fn iso(t: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(t).unwrap().timestamp_millis()
+    }
+    fn zone(hours: i32) -> (impl Fn(i64) -> chrono::NaiveDate, impl Fn(chrono::NaiveDate) -> i64) {
+        let off = chrono::FixedOffset::east_opt(hours * 3600).unwrap();
+        (move |ms| chrono::DateTime::from_timestamp_millis(ms).unwrap().with_timezone(&off).date_naive(), move |d| midnight_in(d, &off))
+    }
+    fn weekly_sample(at: &str, util: f64, resets: &str) -> Sample {
+        Sample { at_ms: iso(at), session: None, weekly: Some(Bucket { util, resets_ms: Some(iso(resets)) }), fable: None }
+    }
+    fn paced(provider: &str, record: &Value, sample: &Sample, now: &str, hours: i32) -> Option<CapBlock> {
+        let (date_of, midnight_of) = zone(hours);
+        pacing_block_in(provider, record, Some(sample), iso(now), &date_of, &midnight_of)
+    }
+
+    #[test]
+    fn the_guard_is_off_unless_the_account_turned_it_on() {
+        let sample = weekly_sample("2026-12-09T10:00:00Z", 0.7, "2026-12-14T00:00:00Z");
+        for provider in ["claude", "antigravity"] {
+            assert!(paced(provider, &json!({"id":"a"}), &sample, "2026-12-09T10:00:00Z", 0).is_none(), "{provider}: no key means off");
+            assert!(paced(provider, &json!({"id":"a","dailyGuardEnabled":false}), &sample, "2026-12-09T10:00:00Z", 0).is_none());
+            assert!(paced(provider, &json!({"id":"a","dailyGuardEnabled":true}), &sample, "2026-12-09T10:00:00Z", 0).is_some());
+        }
+    }
+
+    /// Wednesday 60% allowed, 70% used: held until Thursday 00:00 local, with the guard's own words.
+    #[test]
+    fn a_paced_account_is_held_until_the_midnight_its_cap_passes_the_use() {
+        let on = json!({"id":"a","label":"Lan","dailyGuardEnabled":true});
+        let sample = weekly_sample("2026-12-09T10:00:00Z", 0.7, "2026-12-14T00:00:00Z");
+        let b = paced("claude", &on, &sample, "2026-12-09T10:05:00Z", 0).unwrap();
+        assert_eq!((b.window, b.cap, b.early), (Window::Pacing, 60, false));
+        assert!((b.used - 70.0).abs() < 1e-9);
+        assert_eq!(b.resets_ms, Some(iso("2026-12-10T00:00:00Z")));
+        let text = describe("Lan", &b, iso("2026-12-09T10:05:00Z"));
+        assert!(text.starts_with("Lan: Daily guard reached: 70% used; weekday 3/5 allows 60%."), "{text}");
+        // The week's last weekday allows everything: nothing is held on Friday, and a spent week is the reset's to lift.
+        assert!(paced("claude", &on, &sample, "2026-12-11T10:00:00Z", 0).is_none());
+    }
+
+    #[test]
+    fn a_reading_without_a_running_weekly_window_paces_nothing() {
+        let on = json!({"id":"a","dailyGuardEnabled":true});
+        let none = Sample { at_ms: iso("2026-12-09T10:00:00Z"), session: Some(Bucket { util: 0.9, resets_ms: None }), weekly: None, fable: None };
+        assert!(paced("claude", &on, &none, "2026-12-09T10:00:00Z", 0).is_none(), "no weekly figure");
+        let no_reset = Sample { weekly: Some(Bucket { util: 0.9, resets_ms: None }), ..none.clone() };
+        assert!(paced("claude", &on, &no_reset, "2026-12-09T10:00:00Z", 0).is_none(), "no reset time");
+        let over = weekly_sample("2026-12-09T10:00:00Z", 0.9, "2026-12-09T11:00:00Z");
+        assert!(paced("claude", &on, &over, "2026-12-09T12:00:00Z", 0).is_none(), "that week has reset");
+    }
+
+    #[test]
+    fn the_guard_and_a_cap_hold_for_the_longer_of_the_two() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE managed_usage(id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, usage TEXT NOT NULL);").unwrap();
+        // A week that runs for 3 more days; 95% used is over any weekday's cap this far in.
+        let now = chrono::Utc::now().timestamp_millis();
+        let resets = chrono::DateTime::from_timestamp_millis(now + 3 * 86_400_000).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let stamp = chrono::DateTime::from_timestamp_millis(now - 60_000).unwrap().format("%Y-%m-%d %H:%M:%S").to_string();
+        let usage = json!({"session":{"utilization":0.1,"resetsAt":null},"weekly":{"utilization":0.95,"resetsAt":resets}}).to_string();
+        db.execute("INSERT INTO managed_usage(account_id, recorded_at, usage) VALUES ('c', ?1, ?2)", rusqlite::params![stamp, usage]).unwrap();
+        let day = super::super::daily_guard::state_at(0.95, iso(&resets), now, &super::super::daily_guard::host_date).unwrap().day;
+        let held = |record: Value, provider: &str| block_for(&db, provider, &record, now, false);
+        // Off: nothing holds it. On: the guard does (unless the week's last weekday allows everything).
+        assert!(held(json!({"id":"c"}), "claude").is_none());
+        let on = held(json!({"id":"c","dailyGuardEnabled":true}), "claude");
+        assert_eq!(on.is_some(), day < 5, "day {day}");
+        // Codex's own path applies its guard; block_for never adds one for it.
+        assert!(held(json!({"id":"c","dailyGuardEnabled":true}), "codex").is_none());
+        // A weekly cap already reached lasts until the week resets, which is later than a midnight.
+        if day < 5 {
+            let both = held(json!({"id":"c","dailyGuardEnabled":true,"usageCaps":{"weekly":90}}), "claude").unwrap();
+            assert_eq!(both.window, Window::Weekly);
+            let only_cap = held(json!({"id":"c","usageCaps":{"weekly":90}}), "claude").unwrap();
+            assert_eq!(only_cap.window, Window::Weekly);
+            // The guard alone, with a cap that is not reached: the guard holds.
+            let guard_only = held(json!({"id":"c","dailyGuardEnabled":true,"usageCaps":{"weekly":99}}), "claude").unwrap();
+            assert_eq!(guard_only.window, Window::Pacing);
+            assert!(guard_only.pacing.is_some() && !guard_only.early);
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_the_guard_alone_does_not_tell_the_user_to_raise_a_cap() {
+        let sample = weekly_sample("2026-12-09T10:00:00Z", 0.7, "2026-12-14T00:00:00Z");
+        let b = paced("claude", &json!({"id":"a","dailyGuardEnabled":true}), &sample, "2026-12-09T10:05:00Z", 0).unwrap();
+        let text = refusal_message("Claude", &[("Lan".into(), b)], iso("2026-12-09T10:05:00Z"));
+        assert!(text.starts_with("Every Claude account is at its usage cap.\nLan: Daily guard reached:"), "{text}");
+        assert!(!text.contains("Raise a cap"), "{text}");
+        assert!(is_refusal(&crate::api::Failure(REFUSAL_STATUS, text)));
+    }
+
+    #[test]
+    fn antigravity_is_paced_per_group_and_a_model_it_does_not_know_is_not() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::antigravity::usage::ensure_snapshots_table(&db).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let resets = chrono::DateTime::from_timestamp_millis(now + 3 * 86_400_000).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let stamp = chrono::DateTime::from_timestamp_millis(now - 60_000).unwrap().format("%Y-%m-%d %H:%M:%S").to_string();
+        let extra = json!({"scoped":[{"label":"Claude and GPT models · Weekly","group":"Claude and GPT models","windowHours":168,"utilization":0.0,"resetsAt":resets}]}).to_string();
+        // Gemini's week is nearly spent, the Claude and GPT group's is untouched.
+        db.execute(
+            "INSERT INTO claude_limit_snapshots(provider,account_id,weekly_util,weekly_resets_at,extra_json,recorded_at) VALUES('antigravity','a1',0.95,?1,?2,?3)",
+            rusqlite::params![resets, extra, stamp],
+        )
+        .unwrap();
+        let day = super::super::daily_guard::state_at(0.95, iso(&resets), now, &super::super::daily_guard::host_date).unwrap().day;
+        let on = json!({"id":"a1","dailyGuardEnabled":true});
+        assert_eq!(agy_block_for(&db, &on, Some("gemini-3-pro"), now).is_some(), day < 5, "Gemini 95% used");
+        assert!(agy_block_for(&db, &on, Some("claude-opus-4-5"), now).is_none(), "its own group is at 0%");
+        assert_eq!(agy_block_for(&db, &on, None, now).is_some(), day < 5, "no model is the Gemini group");
+        assert!(agy_block_for(&db, &on, Some("llama-9"), now).is_none(), "an unknown model names no group");
+        assert!(agy_block_for(&db, &json!({"id":"a1"}), Some("gemini-3-pro"), now).is_none(), "off by default");
+    }
+
+    #[test]
+    fn the_antigravity_usage_answer_carries_each_group_that_has_a_weekly_window() {
+        let now = iso("2026-12-09T10:00:00Z");
+        let usage = json!({
+            "weekly":{"utilization":0.7,"windowHours":168,"resetsAt":"2026-12-14T00:00:00Z"},
+            "weeklyScoped":[{"label":"Claude and GPT models · Weekly","group":"Claude and GPT models","windowHours":168,"utilization":0.1,"resetsAt":"2026-12-14T00:00:00Z"}]
+        });
+        let json = agy_pacing_json(&json!({"id":"a1","dailyGuardEnabled":true}), &usage, now).unwrap();
+        assert_eq!(json["enabled"], true);
+        assert_eq!(json["used"], 0.7);
+        assert_eq!(json["groups"]["claudeGpt"]["used"], 0.1);
+        assert!(json["groups"]["gemini"]["message"].as_str().unwrap().starts_with("Daily guard reached"));
+        assert_eq!(agy_pacing_json(&json!({"id":"a1"}), &usage, now).unwrap()["enabled"], false);
+        // No weekly window anywhere: nothing to show, so nothing is shown.
+        assert!(agy_pacing_json(&json!({"id":"a1"}), &json!({"session":{"utilization":0.2,"resetsAt":"2026-12-09T15:00:00Z"}}), now).is_none());
     }
 }

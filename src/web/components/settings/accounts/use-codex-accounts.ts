@@ -6,14 +6,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, getAuthToken } from "@/lib/api-client";
 import { useSettingsChanged } from "@/hooks/use-settings-changed";
 import type { LimitBucket, ResetCredits } from "../../../../types/chat";
+import type { DailyGuardUsage } from "../../../../shared/daily-guard";
 import type { CodexStrategy } from "./codex-rotation-dialog";
 
 export type Strategy = CodexStrategy;
 export interface CodexAccount {
   creditHold?: CodexCreditHold;
   id: string; label: string; type: string; planType?: string | null; status?: "active" | "disabled"; dailyGuardEnabled?: boolean;
-  /** Pace the week beside a 5-hour window too (the Daily guard otherwise leaves such an account alone). */
-  paceWithSession?: boolean;
   /** The server saw this account's login refused (revoked or expired). Live, not stored. */
   signedOut?: boolean;
   /** The share of each quota window PPM may spend on this account (whole percent; unset = 100). */
@@ -36,6 +35,8 @@ export interface Usage {
   sevenDay?: number;
   session?: LimitBucket;
   weekly?: LimitBucket;
+  /** The server's reading of the Daily guard, when the account reports a running weekly window. */
+  dailyGuard?: DailyGuardUsage;
   /** Free rate-limit resets Codex has granted the account. */
   resetCredits?: ResetCredits;
 }
@@ -224,18 +225,6 @@ export function useCodexAccounts(onDone: () => void) {
       setToggling((prev) => { const n = new Set(prev); n.delete(id); return n; });
     }
   };
-  const togglePaceWithSession = async (id: string, enabled: boolean) => {
-    setToggling((prev) => new Set(prev).add(id));
-    setErr(null);
-    try {
-      await api.patch(`/api/codex-accounts/${id}`, { paceWithSession: !enabled });
-      await load();
-    } catch (e) {
-      setErr((e as Error).message || "Could not change pacing");
-    } finally {
-      setToggling((prev) => { const n = new Set(prev); n.delete(id); return n; });
-    }
-  };
   /** Throws with the server's message, which the caps dialog shows. The reload after it is not the save's
    *  outcome, so a failed reload does not turn a saved change into an error. */
   const saveCaps = async (id: string, caps: UsageCapsPatch) => {
@@ -287,6 +276,6 @@ export function useCodexAccounts(onDone: () => void) {
     load, addApiKey,
     startDevice: (reloginAccountId?: string) => startLogin("device", reloginAccountId),
     startBrowser: (reloginAccountId?: string) => startLogin("browser", reloginAccountId),
-    browser, loginStarting, callbackUrl, setCallbackUrl, submittingCallback, submitCallback, cancelLogin, remove, toggle, toggleDailyGuard, togglePaceWithSession, saveCaps, changeStrategy, doExport, doImport,
+    browser, loginStarting, callbackUrl, setCallbackUrl, submittingCallback, submitCallback, cancelLogin, remove, toggle, toggleDailyGuard, saveCaps, changeStrategy, doExport, doImport,
   };
 }

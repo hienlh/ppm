@@ -1,4 +1,4 @@
-use super::{codex_daily_guard, codex_reserve, store, usage_caps};
+use super::{daily_guard, codex_reserve, store, usage_caps};
 use crate::{api, chat::codex_usage, codex::Client, storage::platform_win, Server};
 use axum::{
     body::Bytes,
@@ -76,7 +76,7 @@ impl StateStore {
             return chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default().with_timezone(&offset).date_naive();
         }
         #[cfg(not(test))]
-        codex_daily_guard::host_date(ms)
+        daily_guard::host_date(ms)
     }
     /// Test seam: the account reports `quota` from now on, and the next read reaches it (memory and the stored
     /// snapshot are passed over once), as if Codex had been asked again.
@@ -173,7 +173,7 @@ pub(crate) async fn rpc(home: &FsPath) -> Result<Client, api::Failure> {
         .map_err(bad)
 }
 fn record(id: &str, home: &FsPath, label: &str, kind: &str, plan: &Value) -> Value {
-    json!({"id":id,"label":label,"type":kind,"home":home,"planType":plan,"status":"active","dailyGuardEnabled":true,"addedAt":chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()})
+    json!({"id":id,"label":label,"type":kind,"home":home,"planType":plan,"status":"active","dailyGuardEnabled":false,"addedAt":chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()})
 }
 pub(super) async fn add_key(
     State(s): State<Server>,
@@ -780,7 +780,7 @@ pub(crate) struct GuardBlock {
     /// The account's reserve is why (ordinary work is kept off the share held for images, video and scripts).
     pub reserve: bool,
     /// The daily guard's reading, when the guard is why.
-    pub guard: Option<codex_daily_guard::DailyGuardState>,
+    pub guard: Option<daily_guard::DailyGuardState>,
 }
 /// TS `dailyGuardBlockedIds`, plus the accounts their own usage caps hold back: in order, the guard named first when
 /// both apply. An account with neither a guard nor a cap is not read.
@@ -798,8 +798,8 @@ pub(crate) async fn guard_blocked(s: &Server, accounts: &[&Value], class: codex_
     for ((a, usage), cap) in watched.iter().zip(usages).zip(caps) {
         let id = a["id"].as_str().unwrap_or_default().to_owned();
         if a["dailyGuardEnabled"] != false {
-            if let Some(state) = codex_daily_guard::verdict(&usage, now, &|ms| s.account_codex.local_date(ms)).filter(|st| st.blocked) {
-                blocked.push(GuardBlock { id, message: codex_daily_guard::message(&state), cap: None, reserve: false, guard: Some(state) });
+            if let Some(state) = daily_guard::verdict(&usage, now, &|ms| s.account_codex.local_date(ms)).filter(|st| st.blocked) {
+                blocked.push(GuardBlock { id, message: daily_guard::message(&state), cap: None, reserve: false, guard: Some(state) });
                 continue;
             }
         }
@@ -898,9 +898,9 @@ pub(crate) async fn guard_refusal(s: &Server, a: &Value, class: codex_reserve::W
     let usage = usage_of(s, a).await;
     let now = s.account_codex.now_ms();
     if a["dailyGuardEnabled"] != false {
-        if let Some(st) = codex_daily_guard::verdict(&usage, now, &|ms| s.account_codex.local_date(ms)).filter(|st| st.blocked) {
-            log_warn!("codex", "{}", codex_daily_guard::refusal_log(session, a["id"].as_str().unwrap_or_default(), &st));
-            return Some(codex_daily_guard::message(&st));
+        if let Some(st) = daily_guard::verdict(&usage, now, &|ms| s.account_codex.local_date(ms)).filter(|st| st.blocked) {
+            log_warn!("codex", "{}", daily_guard::refusal_log(session, a["id"].as_str().unwrap_or_default(), &st));
+            return Some(daily_guard::message(&st));
         }
     }
     if reserve {
@@ -915,7 +915,7 @@ pub(crate) fn log_blocks(session: &str, blocked: &[GuardBlock]) {
     let chat = if session.is_empty() { "-".to_owned() } else { short(session) };
     for b in blocked {
         if let Some(state) = &b.guard {
-            log_warn!("codex", "{}", codex_daily_guard::refusal_log(session, &b.id, state));
+            log_warn!("codex", "{}", daily_guard::refusal_log(session, &b.id, state));
         } else if let Some((_, cap)) = &b.cap {
             log_warn!(
                 "codex",
@@ -941,9 +941,9 @@ pub(super) async fn usage(State(s): State<Server>) -> api::Reply {
     for (a, mut usage) in rows.iter().zip(usages) {
         // ppm/232: the guard's reading is the server's, by the server's calendar; a browser in another zone would
         // otherwise show another day. Only an account whose plan is paced carries it.
-        if let Some(state) = codex_daily_guard::verdict(&usage, now, &|ms| s.account_codex.local_date(ms)) {
+        if let Some(state) = daily_guard::verdict(&usage, now, &|ms| s.account_codex.local_date(ms)) {
             if usage.is_object() {
-                usage["dailyGuard"] = json!({"enabled":a["dailyGuardEnabled"]!=false,"day":state.day,"cap":state.cap,"used":state.used,"blocked":state.blocked,"message":codex_daily_guard::message(&state)});
+                usage["dailyGuard"] = daily_guard::usage_json(daily_guard::enabled("codex", a), &state);
             }
         }
         out[a["id"].as_str().unwrap_or_default()] = usage;

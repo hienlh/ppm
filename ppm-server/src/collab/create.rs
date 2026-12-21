@@ -505,14 +505,14 @@ where
                 .map_err(api::bad)?;
         }
     }
-    // ppm/232: a Codex chat whose first turn its account would refuse (daily guard, usage cap, or for ordinary work the
-    // Codex reserve) is not made. This is before the approval card and before any row is written, so the user is not
-    // asked to allow work that cannot start and a retry does not leave an empty chat behind. The class is the one the
-    // chat will be recorded with: the kind its caller declared.
-    if provider == "codex" && !task.trim().is_empty() {
+    // ppm/232: a chat whose first turn its account would refuse (Daily guard, usage cap, or for ordinary work on Codex
+    // the Codex reserve) is not made. This is before the approval card and before any row is written, so the user is
+    // not asked to allow work that cannot start and a retry does not leave an empty chat behind. The reserve's class is
+    // the one the chat will be recorded with: the kind its caller declared.
+    if !task.trim().is_empty() {
         let class = crate::accounts::chat_work_kind::class_of(&declared_kind, crate::accounts::chat_work_kind::ORIGIN_AI);
-        if let Some(why) = crate::accounts::codex_cold_refusal_for(&s, &child, class).await? {
-            return Ok(text_result(&format!("The session was not created: the Codex account refused it. {why} Nothing was created; try again once that lifts."), true));
+        if let Some((name, why)) = crate::accounts::cold_refusal_for(&s, &provider, &child, class).await? {
+            return Ok(text_result(&format!("The session was not created: the {name} account refused it. {why} Nothing was created; try again once that lifts."), true));
         }
     }
     let inherited = if is_assistant { json!({}) } else { s.chats.collab_status(&project, &parent.original) };

@@ -17,7 +17,7 @@ pub(crate) mod codex_accounts;
 pub(crate) mod codex_usage_cache;
 pub(crate) mod codex_credit_hold;
 pub(crate) mod codex_fallback;
-pub(crate) mod codex_daily_guard;
+pub(crate) mod daily_guard;
 pub(crate) mod codex_reserve;
 pub(crate) mod codex_reserve_route;
 pub(crate) mod chat_work_kind;
@@ -499,6 +499,48 @@ pub(crate) async fn codex_first_turn_refusal(s: &Server, project: &str, session:
     codex_cold_refusal(s, session).await
 }
 
+/// What the first turn of Claude chat `session` would be refused with, were it started now (ppm/232): every Claude
+/// account that could serve is held back by a usage cap or the Daily guard, so the turn would be refused where a chat
+/// picks its account (`session_login_for`). Read-only. `None` when any account can take it.
+pub(crate) async fn claude_cold_refusal(s: &Server, session: &str) -> Result<Option<String>, api::Failure> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let (held, every) = api::db(s.clone(), move |db| usage_caps::claude_capped_ids(db, now, false)).await?;
+    if held.is_empty() || !every {
+        return Ok(None);
+    }
+    usage_caps::log_pacing_refusals(session, held.iter().map(|(id, _, b)| (id.as_str(), b)));
+    let capped: Vec<(String, usage_caps::CapBlock)> = held.into_iter().map(|(_, label, b)| (label, b)).collect();
+    Ok(Some(usage_caps::refusal_of("Claude", &capped, now, true).1))
+}
+
+/// What the next message to the existing chat `session` would be refused with, for a chat on any provider that has
+/// accounts (ppm/232): the provider's name and the reason, `None` when the turn would start. Warm Codex chats are held
+/// to their own account, every other by the cold rule of its provider.
+pub(crate) async fn first_turn_refusal(s: &Server, project: &str, session: &str) -> Result<Option<(&'static str, String)>, api::Failure> {
+    let id = session.to_owned();
+    let provider = api::db(s.clone(), move |db| Ok(crate::basic::sessions::row_provider(db, &id).to_owned())).await?;
+    Ok(match provider.as_str() {
+        "codex" => codex_first_turn_refusal(s, project, session).await?.map(|why| ("Codex", why)),
+        "claude" => claude_cold_refusal(s, session).await?.map(|why| ("Claude", why)),
+        "antigravity" => {
+            let model = s.chats.collab_status(project, session)["model"].as_str().map(str::to_owned);
+            crate::antigravity::cold_refusal(s, session, model.as_deref()).await?.map(|why| ("Antigravity", why))
+        }
+        _ => None,
+    })
+}
+
+/// `first_turn_refusal` for a chat about to be created on `provider`, whose first turn is `child`'s. `class` is the
+/// Codex reserve's view of the work its creator declared (the chat is not recorded yet, so it cannot be read back).
+pub(crate) async fn cold_refusal_for(s: &Server, provider: &str, child: &str, class: codex_reserve::WorkClass) -> Result<Option<(&'static str, String)>, api::Failure> {
+    Ok(match provider {
+        "codex" => codex_cold_refusal_for(s, child, class).await?.map(|why| ("Codex", why)),
+        "claude" => claude_cold_refusal(s, child).await?.map(|why| ("Claude", why)),
+        "antigravity" => crate::antigravity::cold_refusal(s, child, None).await?.map(|why| ("Antigravity", why)),
+        _ => None,
+    })
+}
+
 pub(crate) async fn session_login(
     s: Server,
     session: String,
@@ -638,11 +680,13 @@ pub(crate) async fn session_login_for(
                 None if provider == "claude" => { // provider-lint: allow(accounts are Claude/Codex only, no agy/cursor accounts)
                     // Nothing left to pick: when caps are why, the refusal names them, and nothing goes over them.
                     let now = chrono::Utc::now().timestamp_millis();
-                    let (capped, every) = api::db(s.clone(), move |db| usage_caps::claude_capped(db, now, fable)).await?;
-                    if capped.is_empty() {
+                    let (with_ids, every) = api::db(s.clone(), move |db| usage_caps::claude_capped_ids(db, now, fable)).await?;
+                    if with_ids.is_empty() {
                         let reason = api::db(s.clone(), |db| claude_accounts::unavailable_reason(db)).await?;
                         return Err(api::bad(reason));
                     }
+                    usage_caps::log_pacing_refusals(&session, with_ids.iter().map(|(id, _, b)| (id.as_str(), b)));
+                    let capped: Vec<(String, usage_caps::CapBlock)> = with_ids.into_iter().map(|(_, label, b)| (label, b)).collect();
                     return Err(usage_caps::refusal_of("Claude", &capped, now, every));
                 }
                 None => return Err(api::bad("No account is available.")),
@@ -1099,11 +1143,15 @@ mod one_shot_pick_tests {
         assert_eq!(codex_one_shot_pick(server.clone(), Some("c0".into())).await, home("c1"), "a named account under its guard is not taken");
         assert_eq!(codex_one_shot_pick(server.clone(), Some("c1".into())).await, home("c1"));
 
-        // Under the cap the guard lets it through; Plus-shaped usage (a five-hour window too) is never paced.
+        // Under the cap the guard lets it through. Plus-shaped usage (a five-hour window too) is paced like any other
+        // that reports a weekly window (anh's choice, ppm/232): over the cap it is left out as well.
         server.account_codex.set_quota("c0", weekly_only(0.1));
         assert_eq!(codex_one_shot_pick(server.clone(), None).await, home("c0"));
         let plus = json!({"fiveHour":0.0,"sevenDay":0.3,"session":{"utilization":0.0,"windowHours":5.0},"weekly":weekly_only(0.3)["weekly"].clone()});
         server.account_codex.set_quota("c0", plus);
+        assert_eq!(codex_one_shot_pick(server.clone(), None).await, home("c1"), "Plus over Monday's 20% is held back too");
+        let plus_under = json!({"fiveHour":0.0,"sevenDay":0.1,"session":{"utilization":0.0,"windowHours":5.0},"weekly":weekly_only(0.1)["weekly"].clone()});
+        server.account_codex.set_quota("c0", plus_under);
         assert_eq!(codex_one_shot_pick(server.clone(), None).await, home("c0"));
 
         let dir = tempfile::tempdir().unwrap();
@@ -1190,9 +1238,10 @@ mod one_shot_pick_tests {
         assert_eq!(refused, "Daily guard reached: 8% used; weekday 0/5 allows 0%. The cap increases on weekdays only. Turn off Daily guard on this account to continue.");
     }
 
-    /// ppm/232: the usage answer carries the server's own reading of the guard, for an account on a paced plan only.
+    /// ppm/232: the usage answer carries the server's own reading of the guard, for an account that reports a weekly
+    /// window (a five-hour window beside it makes no difference) and for none that does not.
     #[tokio::test]
-    async fn the_usage_answer_carries_the_daily_guard_of_a_paced_plan_only() {
+    async fn the_usage_answer_carries_the_daily_guard_of_an_account_with_a_weekly_window_only() {
         let dir = tempfile::tempdir().unwrap();
         let server = guard_server(dir.path(), &[("c0", true, 0.3), ("c1", true, 0.3)]);
         let plus = json!({"fiveHour":0.0,"sevenDay":0.3,"session":{"utilization":0.0,"windowHours":5.0},"weekly":weekly_only(0.3)["weekly"].clone()});
@@ -1203,7 +1252,10 @@ mod one_shot_pick_tests {
         assert_eq!(data["c0"]["dailyGuard"]["day"], 1);
         assert_eq!(data["c0"]["dailyGuard"]["blocked"], true);
         assert_eq!(data["c0"]["dailyGuard"]["message"], GUARD_MESSAGE);
-        assert!(data["c1"].get("dailyGuard").is_none(), "a plan with a five-hour window is not paced");
+        assert_eq!(data["c1"]["dailyGuard"]["blocked"], true, "a five-hour window beside the weekly one is paced too");
+        server.account_codex.set_quota("c1", json!({"fiveHour":0.0,"session":{"utilization":0.0,"windowHours":5.0}}));
+        let answer = codex_accounts::usage(axum::extract::State(server.clone())).await.unwrap().0;
+        assert!(answer["data"]["c1"].get("dailyGuard").is_none(), "no weekly window, no guard");
     }
 
     /// TS `codexLoginForListing`: the machine's own login only with no account on; an account a new chat could get,
@@ -1366,6 +1418,47 @@ mod usage_cap_rotation_tests {
         cap(&server, "claude", "a1", json!({"weekly":95}));
         assert_eq!(session_login(server.clone(), "s1".into(), "claude").await.unwrap().unwrap().0, "a2");
         assert_eq!(session_login(server.clone(), "s9".into(), "claude").await.unwrap().unwrap().0, "a2", "a new chat never gets a1");
+    }
+
+    /// The Daily guard on Claude (ppm/232): a reading of 50% in a week one or two weekdays old is over the day's cap in
+    /// any zone. The account is skipped by a new chat and a bound chat moves off it; with no other account the turn is
+    /// refused in the guard's words, and `claude_cold_refusal` says the same before a message goes in.
+    #[tokio::test]
+    async fn the_daily_guard_holds_a_claude_account_and_the_refusal_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        seed_claude_account(&server, "a1", "sk-ant-oat-a1");
+        let resets = chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis() + 6 * 86_400_000).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        usage(&server, "a1", json!({"session":{"utilization":0.1},"weekly":{"utilization":0.5,"resetsAt":resets}}));
+        assert_eq!(session_login(server.clone(), "s1".into(), "claude").await.unwrap().unwrap().0, "a1", "off by default");
+        assert!(claude_cold_refusal(&server, "s1").await.unwrap().is_none());
+        let on = |id: &str, on: bool| {
+            let db = server._db_anchor.lock().unwrap();
+            let mut a = store::account(&db, "claude", id).unwrap().unwrap();
+            a["dailyGuardEnabled"] = json!(on);
+            store::update(&db, "claude", &a).unwrap();
+        };
+        on("a1", true);
+        let refused = session_login(server.clone(), "s2".into(), "claude").await.unwrap_err();
+        assert!(usage_caps::is_refusal(&refused), "{}", refused.1);
+        assert!(refused.1.starts_with("Every Claude account is at its usage cap.\na1: Daily guard reached: 50% used;"), "{}", refused.1);
+        assert!(!refused.1.contains("Raise a cap"), "{}", refused.1);
+        assert_eq!(claude_cold_refusal(&server, "s2").await.unwrap(), Some(refused.1.clone()));
+        let (name, why) = first_turn_refusal_for_new(&server, "claude").await;
+        assert_eq!((name, why.as_str()), ("Claude", refused.1.as_str()));
+        // A second account without the guard takes the new chat and the one bound to a1.
+        seed_claude_account(&server, "a2", "sk-ant-oat-a2");
+        seed_claude_usage(&server, "a2", 0.1, 0.1);
+        bound(&server, "s3", "claude", "a1");
+        assert_eq!(session_login(server.clone(), "s3".into(), "claude").await.unwrap().unwrap().0, "a2");
+        assert!(claude_cold_refusal(&server, "s3").await.unwrap().is_none(), "one account can take it");
+        // Switched off again: a1 serves.
+        on("a1", false);
+        assert_eq!(session_login(server.clone(), "s4".into(), "claude").await.unwrap().unwrap().0, "a1");
+    }
+
+    async fn first_turn_refusal_for_new(server: &Server, provider: &str) -> (&'static str, String) {
+        cold_refusal_for(server, provider, "new-chat").await.unwrap().expect("refused")
     }
 
     /// A chat working for an Overnight night follows the usage caps like any other (anh, 18/12/2026): on an account at

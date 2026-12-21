@@ -99,7 +99,8 @@ pub(crate) const ACCOUNTS_DDL: &str = "CREATE TABLE IF NOT EXISTS antigravity_ac
     home TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
     added_at TEXT NOT NULL DEFAULT (datetime('now')),
-    usage_caps TEXT
+    usage_caps TEXT,
+    daily_guard_enabled INTEGER
 )";
 
 /// Creates the accounts table and, on a database that has it from before schema 12, adds `usage_caps`.
@@ -108,13 +109,17 @@ pub(crate) fn ensure_accounts_table(db: &Connection) -> rusqlite::Result<()> {
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('antigravity_accounts') WHERE name='usage_caps')", [], |r| r.get::<_, bool>(0))? {
         db.execute("ALTER TABLE antigravity_accounts ADD COLUMN usage_caps TEXT", [])?;
     }
+    // ppm/232: the Daily guard switch, NULL until set (off).
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('antigravity_accounts') WHERE name='daily_guard_enabled')", [], |r| r.get::<_, bool>(0))? {
+        db.execute("ALTER TABLE antigravity_accounts ADD COLUMN daily_guard_enabled INTEGER", [])?;
+    }
     Ok(())
 }
 
 pub(crate) fn accounts(db: &Connection) -> Result<Vec<Value>, api::Failure> {
     ensure_accounts_table(db)?;
     let mut stmt = db.prepare(
-        "SELECT id, coalesce(label, email, substr(id,1,8)), email, plan_type, home, status, added_at, usage_caps
+        "SELECT id, coalesce(label, email, substr(id,1,8)), email, plan_type, home, status, added_at, usage_caps, daily_guard_enabled
          FROM antigravity_accounts
          ORDER BY CASE WHEN id='default' THEN 0 ELSE 1 END, added_at ASC",
     )?;
@@ -127,6 +132,7 @@ pub(crate) fn accounts(db: &Connection) -> Result<Vec<Value>, api::Failure> {
             "home": r.get::<_, String>(4)?,
             "status": if r.get::<_, String>(5)? == "disabled" { "disabled" } else { "active" },
             "addedAt": r.get::<_, String>(6)?,
+            "dailyGuardEnabled": r.get::<_, Option<i64>>(8)?.is_some_and(|v| v != 0),
         });
         if let Some(caps) = r.get::<_, Option<String>>(7)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v.is_object()) {
             row["usageCaps"] = caps;
@@ -140,6 +146,12 @@ pub(crate) fn accounts(db: &Connection) -> Result<Vec<Value>, api::Failure> {
 pub(crate) fn save_usage_caps(db: &Connection, id: &str, record: &Value) -> Result<(), api::Failure> {
     let text = record.get("usageCaps").filter(|v| v.is_object()).map(Value::to_string);
     db.execute("UPDATE antigravity_accounts SET usage_caps=?2 WHERE id=?1", rusqlite::params![id, text])?;
+    Ok(())
+}
+
+/// Writes the Daily guard switch of account `id`.
+pub(crate) fn save_daily_guard(db: &Connection, id: &str, on: bool) -> Result<(), api::Failure> {
+    db.execute("UPDATE antigravity_accounts SET daily_guard_enabled=?2 WHERE id=?1", rusqlite::params![id, on])?;
     Ok(())
 }
 
@@ -260,6 +272,10 @@ async fn account_usage_entry(s: &Server, acct: &Value) -> Value {
         .unwrap_or_else(|| acct.clone());
     u["activeAccountId"] = latest["id"].clone();
     u["activeAccountLabel"] = json!(format_label(&latest));
+    // ppm/232: the guard's reading is the server's, by the server's calendar, and only for a weekly window.
+    if let Some(guard) = usage_caps::agy_pacing_json(&latest, &u, chrono::Utc::now().timestamp_millis()) {
+        u["dailyGuard"] = guard;
+    }
     u
 }
 
@@ -389,6 +405,36 @@ async fn cap_split(s: &Server, servable: Vec<Value>, model: Option<&str>) -> Res
     .await
 }
 
+/// What the first turn of an Antigravity chat on `model` would be refused with were it started now (ppm/232): the
+/// refusal `resolve_account_for_session` gives when every account that could serve is held back by a usage cap or the
+/// Daily guard, `None` otherwise. Read-only.
+pub(crate) async fn cold_refusal(s: &Server, session: &str, model: Option<&str>) -> Result<Option<String>, api::Failure> {
+    let home = s.home.clone();
+    let (session, model) = (session.to_owned(), model.map(str::to_owned));
+    api::db(s.clone(), move |db| {
+        let now = chrono::Utc::now().timestamp_millis();
+        let servable: Vec<Value> = accounts(db)?
+            .into_iter()
+            .filter(|r| r["status"] != "disabled" && r["id"].as_str().is_some_and(|id| !is_auth_failed(&home, id)))
+            .collect();
+        let group = usage_caps::agy_group_label(usage_caps::agy_group_of_model(model.as_deref()).unwrap_or(usage_caps::AGY_GEMINI));
+        let mut held = Vec::new();
+        for row in &servable {
+            match usage_caps::agy_block_for(db, row, model.as_deref(), now) {
+                Some(block) => held.push((row["id"].as_str().unwrap_or_default().to_owned(), format!("{} ({group})", usage_caps::label_of(row)), block)),
+                None => return Ok(None),
+            }
+        }
+        if held.is_empty() {
+            return Ok(None);
+        }
+        usage_caps::log_pacing_refusals(&session, held.iter().map(|(id, _, b)| (id.as_str(), b)));
+        let list: Vec<(String, usage_caps::CapBlock)> = held.into_iter().map(|(_, label, b)| (label, b)).collect();
+        Ok(Some(usage_caps::refusal_of("Antigravity", &list, now, true).1))
+    })
+    .await
+}
+
 async fn list(State(s): State<Server>) -> api::Reply {
     sync_default_account(&s).await;
     api::db(s, |db| {
@@ -433,8 +479,12 @@ async fn update(State(s): State<Server>, Path(id): Path<String>, raw: Bytes) -> 
     let status = match body["status"].as_str() {
         Some("active") => Some("active"),
         Some("disabled") => Some("disabled"),
-        None if body.get("usageCaps").is_some() => None,
+        None if body.get("usageCaps").is_some() || body.get("dailyGuardEnabled").is_some() => None,
         _ => return Err(api::bad("status must be active or disabled")),
+    };
+    let guard_patch = match body.get("dailyGuardEnabled") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| api::bad("dailyGuardEnabled must be true or false"))?),
     };
     let caps_patch = body.get("usageCaps").cloned();
     let home = s.home.clone();
@@ -445,6 +495,10 @@ async fn update(State(s): State<Server>, Path(id): Path<String>, raw: Bytes) -> 
         };
         if let Some(patch) = &caps_patch {
             usage_caps::apply_agy_patch(&mut row, patch).map_err(api::bad)?;
+        }
+        if let Some(on) = guard_patch {
+            save_daily_guard(db, &id, on)?;
+            row["dailyGuardEnabled"] = json!(on);
         }
         if let Some(status) = status {
             db.execute("UPDATE antigravity_accounts SET status=? WHERE id=?", rusqlite::params![status, id])?;
@@ -678,8 +732,9 @@ pub(crate) async fn resolve_account_for_session(
         // The account that holds this chat's history: moving to another would start the chat over, so a cap stops it.
         if let Some(block) = acc["id"].as_str().and_then(|id| blocks.get(id)) {
             return Err(format!(
-                "{}\nThis chat's history lives in that account, so PPM will not move it to another one. Raise the cap in Settings → Accounts, or wait.",
-                usage_caps::describe(&named(&acc), block, now)
+                "{}\nThis chat's history lives in that account, so PPM will not move it to another one. {}",
+                usage_caps::describe(&named(&acc), block, now),
+                if block.pacing.is_some() { "Turn the Daily guard off on it, or wait." } else { "Raise the cap in Settings → Accounts, or wait." }
             ));
         }
         return Ok(Some(acc));
@@ -937,5 +992,45 @@ mod usage_cap_tests {
         let failure = pick(State(s.clone())).await.unwrap_err();
         assert!(usage_caps::is_refusal(&failure), "{}", failure.1);
         assert!(failure.1.contains("Lan (Antigravity Desktop) (Gemini models)"), "{}", failure.1);
+    }
+
+    /// ppm/232: an account on the Daily guard is refused for a turn of the group it is over its day in, and only that
+    /// group; the pre-flight (`cold_refusal`) says the same before anything is sent; with the switch off nothing holds.
+    #[tokio::test]
+    async fn the_daily_guard_holds_an_antigravity_account_per_group_and_the_pre_flight_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        account(&s, "a1", "/homes/a1", None, "active");
+        let now = chrono::Utc::now().timestamp_millis();
+        // A week that started a day ago: at most two weekdays have passed, so 50% is over the cap in any zone.
+        let resets = chrono::DateTime::from_timestamp_millis(now + 6 * 86_400_000).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        {
+            let db = s._db_anchor.lock().unwrap();
+            usage::ensure_snapshots_table(&db).unwrap();
+            let extra = json!({"scoped":[{"label":"Claude and GPT models · Weekly","group":"Claude and GPT models","windowHours":168,"utilization":0.0,"resetsAt":resets}]});
+            db.execute(
+                "INSERT INTO claude_limit_snapshots(provider,account_id,five_hour_util,weekly_util,weekly_resets_at,extra_json) VALUES('antigravity','a1',0.1,0.5,?1,?2)",
+                rusqlite::params![resets, extra.to_string()],
+            )
+            .unwrap();
+        }
+        let refused = |model: Option<&'static str>| {
+            let s = s.clone();
+            async move { cold_refusal(&s, "s1", model).await.unwrap() }
+        };
+        assert!(refused(None).await.is_none(), "off by default");
+        let patch = |on: bool| update(State(s.clone()), Path("a1".into()), Bytes::from(json!({"dailyGuardEnabled": on}).to_string()));
+        assert_eq!(patch(true).await.unwrap().0["data"]["dailyGuardEnabled"], true);
+        let why = refused(Some("gemini-3-pro")).await.expect("Gemini is at 50% of a week one or two weekdays old");
+        assert!(why.starts_with("Every Antigravity account is at its usage cap.\na1 (Gemini models): Daily guard reached: 50% used;"), "{why}");
+        assert!(refused(Some("claude-opus-4-5")).await.is_none(), "the other group is untouched");
+        let resolved = resolve_account_for_session(&s, "s1", None, Some("gemini-3-pro")).await.unwrap_err();
+        assert_eq!(resolved, why);
+        assert_eq!(patch(false).await.unwrap().0["data"]["dailyGuardEnabled"], false);
+        assert!(refused(Some("gemini-3-pro")).await.is_none());
+        // The switch is in the account record and the list, for every account.
+        let listed = list(State(s.clone())).await.unwrap().0;
+        assert_eq!(listed["data"]["accounts"][0]["dailyGuardEnabled"], false);
+        assert!(update(State(s.clone()), Path("a1".into()), Bytes::from(json!({"dailyGuardEnabled": "yes"}).to_string())).await.is_err());
     }
 }
