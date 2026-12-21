@@ -87,6 +87,45 @@ fn truncate_login_error(raw: &str) -> String {
     }
 }
 
+/// Relative names of the files agy left under an account's `.gemini` folder (at most 3 levels deep, 40 names).
+/// Only names: a token file's contents must never reach a log or an error message.
+fn home_file_names(home: &std::path::Path) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            if out.len() >= 40 {
+                return;
+            }
+            let path = e.path();
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                if depth < 3 {
+                    walk(root, &path, depth + 1, out);
+                }
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(home, &home.join(".gemini"), 1, &mut out);
+    out
+}
+
+fn no_token_message(names: &[String]) -> String {
+    if names.is_empty() {
+        "Login finished but no OAuth token was saved (agy wrote no files).".into()
+    } else {
+        let shown: Vec<&str> = names.iter().take(8).map(String::as_str).collect();
+        truncate_login_error(&format!(
+            "Login finished but no OAuth token was saved. agy wrote: {}",
+            shown.join(", ")
+        ))
+    }
+}
+
 fn tail_chars(s: &str, max: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     chars[chars.len().saturating_sub(max)..].iter().collect()
@@ -383,6 +422,7 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
         submissions.close();
 
         let is_new = prior.is_none();
+        let mut keep_home = false;
         let mut reply = None;
         let result = if let Ok(Some((code, tx))) = submission {
             reply = Some(tx);
@@ -463,7 +503,16 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
                     }
                 }
                 Ok(Ok(status)) if status.success() => {
-                    error("Login finished but no OAuth token was saved.")
+                    // agy exited cleanly but left none of the token files we know. Keep the folder so the files
+                    // agy did write can be looked at, and name them (names only, never contents).
+                    keep_home = true;
+                    let names = home_file_names(&home);
+                    eprintln!(
+                        "[antigravity] login finished but no OAuth token was found in {}; files written: {}",
+                        home.display(),
+                        if names.is_empty() { "(none)".to_owned() } else { names.join(", ") }
+                    );
+                    error(&no_token_message(&names))
                 }
                 Ok(_) => {
                     let text = String::from_utf8_lossy(&buffer);
@@ -497,7 +546,7 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
         let _ = child.start_kill();
         drop(child);
 
-        if is_new && result["state"] != "done" {
+        if is_new && result["state"] != "done" && !keep_home {
             let _ = std::fs::remove_dir_all(&home);
         }
 

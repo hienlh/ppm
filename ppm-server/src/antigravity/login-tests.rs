@@ -18,6 +18,43 @@ fn oauth_token_gate_accepts_current_and_legacy_files_but_not_directories() {
     }
 }
 
+#[test]
+fn a_login_that_saved_no_token_names_the_files_agy_wrote_and_never_their_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(home_file_names(dir.path()).is_empty());
+    assert!(no_token_message(&[]).contains("agy wrote no files"));
+
+    let cli = dir.path().join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&cli).unwrap();
+    std::fs::write(cli.join("antigravity-oauth-token-unified"), "SECRET-VALUE-123").unwrap();
+    std::fs::write(dir.path().join(".gemini/projects.json"), "{}").unwrap();
+    // Outside `.gemini` is not listed.
+    std::fs::write(dir.path().join("elsewhere.txt"), "x").unwrap();
+
+    let names = home_file_names(dir.path());
+    assert_eq!(
+        names,
+        vec![".gemini/antigravity-cli/antigravity-oauth-token-unified", ".gemini/projects.json"]
+    );
+    let message = no_token_message(&names);
+    assert!(message.contains("antigravity-oauth-token-unified"), "{message}");
+    assert!(!message.contains("SECRET-VALUE-123"));
+    // A name nobody knows yet is not a token, so the gate still says "none".
+    assert!(!has_oauth_token(dir.path()));
+}
+
+#[test]
+fn the_list_of_written_files_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini = dir.path().join(".gemini");
+    std::fs::create_dir_all(&gemini).unwrap();
+    for i in 0..100 {
+        std::fs::write(gemini.join(format!("f{i:03}")), "").unwrap();
+    }
+    assert_eq!(home_file_names(dir.path()).len(), 40);
+    assert!(no_token_message(&home_file_names(dir.path())).len() <= 240);
+}
+
 // The Windows environment contract is also exercised by connection's platform
 // matrix test; this subprocess test runs on Unix build hosts without Google auth.
 #[cfg(unix)]

@@ -213,9 +213,36 @@ pub fn agy_usage_to_quota(raw: &Value) -> Option<Value> {
     Some(json!({ "response": { "groups": mapped } }))
 }
 
+/// Why `agy -p /usage` must not be started for the account whose data lives under `home` (None: the user's own).
+///
+/// Print mode with no stored token does not fail: agy starts its interactive OAuth flow and opens the default
+/// browser on the user's screen, and the usage refresh runs every few minutes, so a signed-out account kept
+/// popping Google's "Choose an account" page. Nothing in agy's print mode switches that off (no flag, and no
+/// environment variable was found that it honours), so the only safe rule is to not start it without a token.
+fn usage_without_token(home: Option<&Path>) -> Option<String> {
+    let owner = match home.filter(|p| !p.as_os_str().is_empty()) {
+        Some(h) => h.to_path_buf(),
+        None => match crate::platform::user_home_dir() {
+            Some(h) => h,
+            None => return Some("cannot locate the user's home folder to look for an Antigravity token".to_owned()),
+        },
+    };
+    token_gate(&owner)
+}
+
+fn token_gate(owner: &Path) -> Option<String> {
+    (!super::connection::has_oauth_token(owner))
+        .then(|| "no OAuth token for this Antigravity account; sign in first".to_owned())
+}
+
 pub async fn fetch_usage_via_agy(home: Option<&Path>, account_home: bool) -> Result<Value, String> {
+    if let Some(why) = usage_without_token(home) {
+        return Err(why);
+    }
     let mut cmd =
         agy_command(home, account_home).ok_or_else(|| "agy is not installed".to_string())?;
+    // Belt and braces, the same as the login flow: if agy ever does reach its sign-in, it must not open a browser.
+    cmd.env("BROWSER", "echo").env("DISPLAY", "");
     cmd.args(["-p", "/usage", "--output-format", "json"])
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
@@ -1092,6 +1119,39 @@ pub(crate) mod test_source {
 mod tests {
     use super::*;
     use std::ops::AsyncFnMut;
+
+    #[test]
+    fn the_token_gate_follows_the_shared_token_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(token_gate(dir.path()).is_some(), "no token file: agy must not be started");
+        // A name nobody knows is not a token.
+        let unknown = dir.path().join(".gemini/antigravity-cli/some-other-file");
+        std::fs::create_dir_all(unknown.parent().unwrap()).unwrap();
+        std::fs::write(&unknown, "x").unwrap();
+        assert!(token_gate(dir.path()).is_some());
+        for relative in [
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/jetski-standalone-oauth-token",
+        ] {
+            let file = dir.path().join(relative);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "synthetic-test-token").unwrap();
+            assert!(token_gate(dir.path()).is_none(), "{relative}");
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_is_not_asked_of_agy_for_an_account_with_no_token() {
+        // Asking would start agy's interactive sign-in and open a browser on the user's screen.
+        // The gate answers before any lookup of the agy program, so this needs no agy at all.
+        let dir = tempfile::tempdir().unwrap();
+        for account_home in [true, false] {
+            let err = fetch_usage_via_agy(Some(dir.path()), account_home).await.unwrap_err();
+            assert!(err.contains("no OAuth token"), "{err}");
+            assert!(!err.contains("not installed"), "the gate comes before the program lookup: {err}");
+        }
+    }
 
     /// `agy -p /usage --output-format json` on 2026-12-08, when the Antigravity app read
     /// Gemini weekly 99% left (refills in 6 days 11 hours), Gemini 5-hour 97% left (40 minutes),
