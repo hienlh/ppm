@@ -79,9 +79,6 @@ async function accounts(c, first) {
     for (const label of ["room", "next"]) {
       const [status, made] = await c(base + "/api-key", "POST", { apiKey: "fixture-" + label, label });
       assert.equal(status, 201);
-      // A new account starts with the Daily guard off (ppm/232). These scenarios were written when it started on, and TS
-      // finds a signed-out login through the guard's usage read, so the guard goes back on to keep what they observe.
-      assert.equal((await c(base + "/" + made.data.id, "PATCH", { dailyGuardEnabled: true }))[0], 200);
       ids.push(made.data.id);
     }
     return ids;
