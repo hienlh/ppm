@@ -6,7 +6,6 @@ import {
   Plus,
   RefreshCw,
   Settings,
-  Trash2,
 } from "@/lib/icons";
 import { api } from "@/lib/api-client";
 import { Button } from "@/components/ui/button";
@@ -20,15 +19,14 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { UsageInfo } from "../../../../types/chat";
-import { formatLastUpdated } from "./account-usage-format";
 import { currentAntigravityUsage, isAntigravityUsageStale } from "@/lib/antigravity-usage-view";
 import { AntigravityBucketRows } from "./antigravity-bucket-rows";
 import { AccountUsageCapsRow, CapReachedChip } from "./account-usage-caps";
-import { DailyGuardRow } from "./daily-guard-row.tsx";
+import { AccountCard } from "./account-card";
+import type { AccountUsageEntry } from "../../../lib/api-settings";
 import { AccountUsageCapsDialog } from "./account-usage-caps-dialog";
 import {
   AGY_GROUPS, AGY_GROUP_LABEL, DAILY_WINDOWS,
@@ -39,7 +37,6 @@ import {
 const AGY_CAP_WINDOWS: CapWindow[] = ["session", "weekly", ...DAILY_WINDOWS];
 import {
   AccountCardRow,
-  AccountCardShell,
   AccountsPaneHeader,
   AccountsPaneMessage,
 } from "./accounts-pane-header";
@@ -394,100 +391,66 @@ export function AntigravityAccountsSection() {
               const u = currentAntigravityUsage(usages[a.id] ?? {});
               const isDefault = a.id === "default";
 
+              const entry: AccountUsageEntry = {
+                accountId: a.id,
+                accountLabel: a.label,
+                accountStatus: a.status,
+                isOAuth: true,
+                usage: u as AccountUsageEntry["usage"],
+              };
+              const guard = usages[a.id]?.dailyGuard;
               return (
-                <AccountCardShell
+                <AccountCard
                   key={a.id}
-                  dense
-                  className="min-w-0"
-                  data-testid="account-card"
-                  data-account-id={a.id}
-                >
-                  <div className="flex items-center gap-2">
-                    <div className="flex-1 min-w-0">
-                      <div className="text-sm font-medium truncate">{a.label}</div>
-                      {a.email && a.email !== a.label && (
-                        <div className="text-[11px] text-text-subtle truncate">{a.email}</div>
-                      )}
-                    </div>
-                    <span className="text-[10px] uppercase tracking-wide text-text-subtle border border-border rounded px-1 shrink-0">
-                      {isDefault ? "~/.gemini" : "Google"}
-                    </span>
-                    {a.planType && (
-                      <span className="text-[10px] font-medium text-primary bg-primary/10 border border-primary/20 rounded px-1.5 py-0.5 shrink-0">
-                        {a.planType}
-                      </span>
-                    )}
-                    <Switch
-                      checked={a.status !== "disabled"}
-                      onCheckedChange={() => void toggleStatus(a.id, a.status)}
-                      disabled={toggling.has(a.id)}
-                      aria-label={a.status === "disabled" ? "Enable account" : "Disable account"}
-                      className="cursor-pointer shrink-0"
-                    />
-                    {!isDefault && (
-                      <>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button
-                              type="button"
-                              onClick={() => openRelogin(a)}
-                              aria-label="Sign in again"
-                              className="p-1.5 rounded cursor-pointer text-text-subtle hover:text-foreground hover:bg-surface-elevated transition-colors shrink-0"
-                            >
-                              <RefreshCw className="size-3.5" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="top">Sign in again</TooltipContent>
-                        </Tooltip>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button
-                              type="button"
-                              onClick={() => void removeAccount(a.id)}
-                              aria-label="Remove account"
-                              className="p-1.5 rounded cursor-pointer text-text-subtle hover:text-error hover:bg-surface-elevated transition-colors shrink-0"
-                            >
-                              <Trash2 className="size-4" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="top">Remove account</TooltipContent>
-                        </Tooltip>
-                      </>
-                    )}
-                  </div>
-
-                  <div className="space-y-2 pt-1">
-                    <AntigravityBucketRows usage={u} showUnread />
-                  </div>
-                  <div className="space-y-2 pt-1" data-testid="agy-usage-caps">
-                    {AGY_GROUPS.map((g) => (
-                      <div key={g} className="space-y-1" data-testid={"agy-caps-" + g}>
-                        <div className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
-                          {AGY_GROUP_LABEL[g]}
-                          <CapReachedChip state={a.capState?.groups?.[g]} />
+                  entry={entry}
+                  isActive={false}
+                  layout="wrap"
+                  usageSourceName="Antigravity"
+                  subtitle={a.email && a.email !== a.label ? a.email : null}
+                  typeLabel={isDefault ? "~/.gemini" : "Google"}
+                  planLabel={a.planType}
+                  onToggle={(id, status) => void toggleStatus(id, status === "disabled" ? "disabled" : "active")}
+                  toggling={toggling.has(a.id)}
+                  onDelete={isDefault ? undefined : (id) => void removeAccount(id)}
+                  extraActions={isDefault ? undefined : (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          onClick={() => openRelogin(a)}
+                          aria-label="Sign in again"
+                          className="p-2 rounded cursor-pointer text-text-subtle hover:text-foreground hover:bg-surface-elevated transition-colors shrink-0"
+                        >
+                          <RefreshCw className="size-4" />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="top">Sign in again</TooltipContent>
+                    </Tooltip>
+                  )}
+                  bucketRows={<AntigravityBucketRows usage={u} showUnread />}
+                  capsRows={(
+                    <div className="space-y-2 pt-1" data-testid="agy-usage-caps">
+                      {AGY_GROUPS.map((g) => (
+                        <div key={g} className="space-y-1" data-testid={"agy-caps-" + g}>
+                          <div className="flex items-center gap-2 text-[11px] font-medium text-text-secondary">
+                            {AGY_GROUP_LABEL[g]}
+                            <CapReachedChip state={a.capState?.groups?.[g]} />
+                          </div>
+                          <AccountUsageCapsRow
+                            caps={a.usageCaps?.groups?.[g]}
+                            state={a.capState?.groups?.[g]}
+                            windows={AGY_CAP_WINDOWS}
+                            onEdit={() => setCapsFor({ account: a, group: g })}
+                          />
                         </div>
-                        <AccountUsageCapsRow
-                          caps={a.usageCaps?.groups?.[g]}
-                          state={a.capState?.groups?.[g]}
-                          windows={AGY_CAP_WINDOWS}
-                          onEdit={() => setCapsFor({ account: a, group: g })}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                  {usages[a.id]?.dailyGuard && (
-                    <DailyGuardRow
-                      guard={usages[a.id]!.dailyGuard!}
-                      onToggle={() => void toggleDailyGuard(a.id, usages[a.id]!.dailyGuard!.enabled)}
-                      toggling={toggling.has(a.id)}
-                    />
+                      ))}
+                    </div>
                   )}
-                  {u.lastFetchedAt && isAntigravityUsageStale(u.lastFetchedAt) && (
-                    <p className="text-[10px] text-warning">
-                      Last read {formatLastUpdated(Date.parse(u.lastFetchedAt))}. Neither agy nor the Antigravity app has answered since.
-                    </p>
-                  )}
-                </AccountCardShell>
+                  dailyGuard={guard}
+                  onDailyGuardToggle={guard ? () => void toggleDailyGuard(a.id, guard.enabled) : undefined}
+                  dailyGuardToggling={toggling.has(a.id)}
+                  staleUsageHint={u.lastFetchedAt && isAntigravityUsageStale(u.lastFetchedAt) ? "Neither agy nor the Antigravity app has answered since." : null}
+                />
               );
             })}
           </AccountCardRow>
