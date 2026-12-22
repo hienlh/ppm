@@ -917,4 +917,47 @@ let mgrSessionIds;
   }
 }
 
+// ===========================================================================
+// 9. Size budget deviation (ppm/253): rule files the reference cuts or drops
+//    reach Codex, and what does not fit is named
+// ===========================================================================
+{
+  const proj = "/scratch/sc-budget-proj";
+  mkdirSync(join(proj, ".agents/rules"), { recursive: true });
+  const sized = (tail, bytes) => "x".repeat(bytes - tail.length) + tail;
+  writeFileSync(join(proj, "CLAUDE.md"), "PROJECT_DOC_START\n" + "p".repeat(5000));
+  writeFileSync(join(proj, ".agents/rules/a.md"), sized("END_OF_A", 5000));
+  writeFileSync(join(proj, ".agents/rules/b.md"), sized("END_OF_B", 7000));
+  writeFileSync(join(proj, ".agents/rules/c.md"), sized("END_OF_C", 9000));
+  writeFileSync(join(proj, ".agents/rules/d.md"), sized("END_OF_D", 8000));
+  for (const s of sides) {
+    assert.equal((await s.api("/api/projects", "POST", { name: "sc-budget", path: proj }))[0], 201);
+  }
+  const created = await both(async (s) => {
+    const [st, body] = await s.api("/api/project/sc-budget/chat/sessions", "POST", {
+      providerId: "codex",
+      title: "Budget Codex",
+    });
+    assert.equal(st, 201, JSON.stringify(body));
+    return body.data.id;
+  });
+  const chats = await both((s) => openChat(s, "sc-budget", created[s.name], "codex"));
+  try {
+    await both((s) => chats[s.name].send("budget-turn-1"));
+    const tsCtx = splitSharedContext(readCaptures(chats.ts.getSessionId())[0].content).sharedContext ?? "";
+    const rsCtx = splitSharedContext(readCaptures(chats.rs.getSessionId())[0].content).sharedContext ?? "";
+    assert.ok(rsCtx.includes("END_OF_A") && rsCtx.includes("END_OF_B"), "Rust carries the rule files whole");
+    assert.ok(rsCtx.includes("PROJECT_DOC_START"), "Rust keeps an excerpt of the project's document");
+    assert.ok(rsCtx.includes("Not included whole; read the file before relying on it:"), "Rust names what is missing");
+    assert.match(rsCtx, /c\.md": first \d+ of 9000 bytes/);
+    assert.match(rsCtx, /d\.md": left out \(8000 bytes\)/);
+    assert.ok(!tsCtx.includes("END_OF_A"), "pinned TS cuts a rule file at 4,000 bytes");
+    assert.ok(!tsCtx.includes("Not included whole"), "pinned TS names nothing");
+    console.log("PASS 9 Size budget: rule files reach Codex whole, the rest is named (deviation vs pinned TS)");
+  } finally {
+    chats.ts.close();
+    chats.rs.close();
+  }
+}
+
 console.log("ALL p8-shared-context checks PASSED");

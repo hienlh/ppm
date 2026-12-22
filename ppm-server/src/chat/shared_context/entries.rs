@@ -448,7 +448,7 @@ fn parse_ui_summary(raw: &Value) -> Option<UiSummary> {
     Some(UiSummary { project, layout, panels, windows })
 }
 
-fn quote_json(s: &str) -> String {
+pub(super) fn quote_json(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
