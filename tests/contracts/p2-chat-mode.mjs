@@ -1,10 +1,10 @@
-// Paired contract suite for P2, chat permission modes (TS 76b70b9d1), against `warm-cli-fixture-claude.py`:
+// Paired contract suite for P2, chat permission modes (TS 246b1d2af), against `warm-cli-fixture-claude.py`:
 //   - a chat with no mode of its own starts in the provider's default with a new install's defaults (Smart), and in its
 //     project's mode for new chats once the project sets one; `/chat/prepare` names that mode beside the providers';
 //   - `POST /chat/sessions/:id/permission-mode` (what `ppm chat mode` calls): a lower applies at once, tells the open tab
-//     and restarts the idle CLI; the same mode changes nothing; a raise waits on a `mode` card in that chat; a raise to
-//     Bypass allowed on a card records the project's approval, so the next one asks nothing; refusals keep TS's status
-//     and words.
+//     and switches the idle CLI, which runs the next turn in it (`set_permission_mode`, ppm/241); the same mode changes
+//     nothing; a raise waits on a `mode` card in that chat; a raise to Bypass allowed on a card records the project's
+//     approval, so the next one asks nothing; refusals keep TS's status and words.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -59,19 +59,8 @@ async function until(label, check, ms = 20000) {
 }
 /** The turns the fake CLI ran for one chat, oldest first: each with its process's pid and the mode it ran in. */
 const turnsOf = (id) => lines("/scratch/warm-capture-" + id + ".jsonl");
-/**
- * An allowed raise restarts the idle CLI ("restart": "now"). The reference reports the chat's mode as the old CLI's until
- * that stream has ended (`isStreamingActive` is cleared in the turn's `finally`, a few ms after the process exits), while
- * the Rust server answers the stored mode at once. A request inside that window sees two different "now"s that neither
- * side gets wrong, so the suite waits the old CLI out, then the reference's loop, before it asks again.
- */
-async function oldCliGone(ids) {
-  for (const s of sides) {
-    const pid = turnsOf(ids[s.name]).at(-1).pid;
-    await until(s.name + " old CLI " + pid + " gone", () => !existsSync("/proc/" + pid), 10000);
-  }
-  await Bun.sleep(250);
-}
+/** The modes the chat's CLI was switched to while it ran, oldest first. */
+const switchesOf = (pid) => lines("/scratch/warm-controls.jsonl").filter((c) => c.pid === pid && c.subtype === "set_permission_mode").map((c) => c.mode);
 
 async function openChat(side, project, sessionId) {
   const ws = new WebSocket(`ws://127.0.0.1:${side.port}/ws/project/${project}/chat/${sessionId}?providerId=claude&token=${encodeURIComponent(side.token)}`);
@@ -175,10 +164,12 @@ await same("an unknown mode", at("modes", a, "/permission-mode"), "POST", { mode
 await same("no body", at("modes", a, "/permission-mode"), "POST", "not json", a);
 await same("a chat of another project", at("other", a, "/permission-mode"), "POST", { mode: "plan" }, a);
 
-// 4. A lower applies at once: stored, told to the open tab, the idle CLI restarted.
+// 4. A lower applies at once: stored, told to the open tab, and taken by the idle CLI, so the next turn cannot run in the
+// wider mode the CLI was started in.
 const pidBefore = { ts: turnsOf(a.ts).at(-1).pid, rs: turnsOf(a.rs).at(-1).pid };
 const lowered = await same("lower Smart -> Plan", at("modes", a, "/permission-mode"), "POST", { mode: "plan", reason: "read only for now" }, a);
-assert.equal(lowered.ts[1].data.changed, true);
+assert.deepEqual([lowered.ts[1].data.changed, lowered.ts[1].data.restart], [true, "none"]);
+assert.deepEqual([switchesOf(pidBefore.rs), switchesOf(pidBefore.ts)], [["plan"], ["plan"]], "the idle CLI was switched before the answer");
 for (const s of sides) {
   // The socket frame may land just after the HTTP answer.
   const told = await until(`${s.name} permission_mode_changed`, () => {
@@ -191,8 +182,8 @@ pass("the open tab is told the new mode");
 modes = await turnMode(chatsA, a, 2);
 assert.deepEqual(modes.rs, modes.ts);
 assert.equal(modes.ts, "plan");
-assert.deepEqual([turnsOf(a.rs).at(-1).pid !== pidBefore.rs, turnsOf(a.ts).at(-1).pid !== pidBefore.ts], [true, true], "a new CLI for the new mode");
-pass("the next message starts a new CLI in the new mode");
+assert.deepEqual([turnsOf(a.rs).at(-1).pid, turnsOf(a.ts).at(-1).pid], [pidBefore.rs, pidBefore.ts], "the switched CLI ran it");
+pass("the next message runs in the new mode, in the same CLI");
 await same("the same mode again", at("modes", a, "/permission-mode"), "POST", { mode: "PLAN " }, a);
 
 // 5. A raise waits on a `mode` card in that chat; allowed, it applies.
@@ -213,7 +204,6 @@ const denied = await raiseWithCard("raise Plan -> Smart, denied", a, chatsA, "ac
 assert.equal(denied.got[0], 403);
 const allowed = await raiseWithCard("raise Plan -> Smart, allowed", a, chatsA, "acceptEdits", "allow_once");
 assert.equal(allowed.got[1].data.allowedBy, "card");
-await oldCliGone(a);
 
 // 6. Bypass: the first raise there asks and records the project's approval; the next asks nothing.
 const bypass = await raiseWithCard("raise Smart -> Bypass, allowed", a, chatsA, "bypassPermissions", "allow_once");
@@ -229,6 +219,14 @@ for (const s of sides) {
   assert.equal(chatsB[s.name].events.filter((e) => e.type === "approval_request").length, 0, `${s.name}: no card for B`);
 }
 pass("no card for a Bypass the project already allowed");
+
+// 7. Out of Bypass: the turn after the lower runs in the lower mode. (Rust may start a new CLI for it.)
+modes = await turnMode(chatsA, a, 3);
+assert.deepEqual([modes.rs, modes.ts], ["bypassPermissions", "bypassPermissions"]);
+await same("lower Bypass -> Plan", at("modes", a, "/permission-mode"), "POST", { mode: "plan" }, a);
+modes = await turnMode(chatsA, a, 4);
+assert.deepEqual([modes.rs, modes.ts], ["plan", "plan"]);
+pass("the turn after Bypass -> Plan runs in Plan");
 
 for (const s of sides) {
   chatsA[s.name].close();
