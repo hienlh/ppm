@@ -103,6 +103,8 @@ fn private_and_outside_paths_still_ask_in_either_spelling() {
         format!(r#"grep -rl x "{p}{sep}..{sep}..{sep}.ppm" --include=*.md"#),
         r#"cat "C:\Windows\win.ini""#.to_owned(),
         r#"ls "\\server\share""#.to_owned(),
+        // Single quotes take the doubled backslash past the lexer, to the path check.
+        r"ls '\\server\share'".to_owned(),
         r#"ls "\\?\C:\Windows""#.to_owned(),
         r#"ls "..\secret""#.to_owned(),
     ] {
@@ -149,6 +151,8 @@ fn an_unquoted_glob_asks_unless_it_is_a_grep_name_filter() {
         format!("grep -r x {p} --*"),
         // After `--` the expanded names are files to read, in a directory nobody vouched for.
         format!("grep -r x {p} -- --include=*.md"),
+        // Here the first name would be the pattern and every other one a file to read.
+        format!("grep -r -- --include=*.md {p}"),
         // Taken as the value of the option before it: if it expands to nothing, that option takes
         // the next word instead.
         format!("grep -e --include=*.md {p}/a.md {p}/b.md"),
@@ -162,7 +166,8 @@ fn an_unquoted_glob_asks_unless_it_is_a_grep_name_filter() {
         format!("grep -r x {p} --include=[ab].md"),
         format!("grep -r x {p} --include=*.{{ts,tsx}}"),
     ] {
-        assert_asks(&bad, &f.ctx);
+        // The reason proves the glob itself was refused, not a path or an option beside it.
+        assert_eq!(classify_bash_command(&bad, &f.ctx), ShellVerdict::ask(UNJUDGED_SYNTAX), "{bad}");
     }
 }
 

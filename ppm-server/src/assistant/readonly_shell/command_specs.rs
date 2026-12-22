@@ -1,5 +1,6 @@
 //! Native command specs for the Assistant's read-only shell classifier.
-//! Exact port of `services/assistant/readonly-shell/readonly-command-specs.ts` (pin `b22b8718`).
+//! Port of `services/assistant/readonly-shell/readonly-command-specs.ts` (pin `b22b8718`), plus
+//! `grep`'s unquoted name filters (see `docs/deviations.md`).
 use super::{
     argv::{flag_values, has_flag, parse_argv, FlagSpec, ParsedArgv, ValueKind},
     git_spec::judge_git_argv_with_policy,
@@ -571,7 +572,8 @@ pub(crate) fn judge_native_argv_with_policy(
 
 /// Whether bash can only turn the unquoted glob `args[index]` of a `grep` into more filters on the
 /// names it searches (`--include=*.md`). Every name the glob matches keeps the literal
-/// `--include=` it starts with, so it stays that option, whatever the working directory holds.
+/// `--include=` it starts with, so it stays that option, whatever the working directory holds
+/// (under `nocaseglob` it may come back in capitals, which `grep` refuses).
 /// That needs `grep` to be reading options at that word: not after `--`, where the names would be
 /// files to read, and not as the value of the option before it, which would take the next word
 /// instead if the glob expanded to nothing.
