@@ -322,3 +322,18 @@ fn a_two_gib_transcript_is_read_from_its_tail_in_bounded_memory() {
     assert_eq!(found.len(), 1);
     assert!(bytes < 32 << 20, "the compaction scan allocated {bytes} bytes");
 }
+
+/// ppm/206, the rows of CLI 2.1.354: an image it removed before it answered is not history, one refused for good is.
+#[test]
+fn the_row_of_an_image_the_cli_removed_is_not_history() {
+    let read = |stop: &str| {
+        let (tmp, mut t) = transcript();
+        t.prompt("look");
+        t.rec("assistant", json!({"apiError": "media_removed", "error": "invalid_request", "isApiErrorMessage": true,
+            "message": {"id": "m0", "model": "<synthetic>", "role": "assistant", "stop_reason": stop, "content": [{"type": "text", "text": "API Error: an image was removed."}]}}));
+        t.reply("m1", json!([{"type": "text", "text": "the answer"}]));
+        let size = t.size();
+        read_session_messages(&File::open(tmp.path()).unwrap(), size, SESSION).unwrap().0.len()
+    };
+    assert_eq!((read("tool_use"), read("stop_sequence")), (2, 3));
+}
