@@ -1230,7 +1230,7 @@ impl ShareHostController {
             if !published {
                 let _ = child.start_kill();
             }
-            // Its own task: this one may be aborted while it waits for the port, and the child must be reaped anyway.
+            // Its own task: this one returns once the port is known, and the child must be reaped whenever it exits.
             let (exit_tx, exited) = oneshot::channel::<String>();
             let workers = self.workers.clone();
             tokio::spawn(async move {
