@@ -42,6 +42,8 @@ export async function retries(clients,ports){
       assert(ts.events.some(e=>e[0]==="account_retry"));
       assert.deepEqual([ts.answer,rs.answer],["same-account-renewed","same-account-renewed"]);
     }
+    // ppm/200: the same after the turn had written text; the resumed CLI is told to carry on, not sent the prompt again.
+    if(scenario==="fixture-401-orphan-mid")assert.deepEqual([ts.answer,rs.answer],["partial carried-on","partial carried-on"]);
     if(scenario.startsWith("fixture-result-")){
       for(const trace of [ts,rs]){
         assert.equal(trace.times.length,1);
@@ -58,6 +60,7 @@ export async function retries(clients,ports){
   }
   await claude("fixture-401");
   await claude("fixture-401-orphan");
+  await claude("fixture-401-orphan-mid");
   await claude("fixture-401-rejected");
   await claude("fixture-reset-time");
   const resets=[];
