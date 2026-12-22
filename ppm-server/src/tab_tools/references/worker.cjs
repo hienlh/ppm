@@ -421,34 +421,103 @@ function useKind(file, position) {
   return 'ref';
 }
 
-/**
- * A function put in an object or an array: its callers then go through a property TypeScript keeps apart from it.
- * `return { close }`, `return { shut: close }`, `export const api = { send }`: `follow` is where that property's name is, when
- * this very object declares it. When a type does (`(): FooApi => …`), `by` is the property there, shared by everyone of that
- * type. An array has no name at all: `as` says where the trail goes cold.
- */
-function handedOn(file, position, checker) {
+/** What a function put in an object or an array becomes: its callers then go through a property TypeScript keeps apart from it. */
+function handedOn(file, position) {
   const node = tokenAt(file, position);
   let up = node.parent;
   if (!up) return undefined;
   if (ts.isShorthandPropertyAssignment(up) || (ts.isPropertyAssignment(up) && up.initializer === node)) {
-    const key = nameText(up.name);
-    if (key === undefined || mocked(up)) return undefined;
-    // `useMemo(() => ({ close }))` takes its type from this object, so the type's property is this one, unless a type is asked
-    // of the call itself (`(): FooApi => useMemo(…)`).
-    for (let at = up.parent; at && !ts.isStatement(at); at = at.parent) {
-      if (at !== up.parent && !ts.isCallExpression(at)) continue;
-      const by = checker.getContextualType(at)?.getProperty(key)?.declarations;
-      if (!by || by.includes(up)) continue;
-      const type = nameText(by[0]?.parent?.name) ?? nameText(by[0]?.parent?.parent?.name);
-      return { by, via: type ? `${type}.${key}` : key, as: type ? `through ${type}.${key}` : `as \`${key}\` of a declared type` };
-    }
-    return { follow: up.name.getStart(file) };
+    return nameText(up.name) === undefined || mocked(up) ? undefined : { prop: up };
   }
   if (!ts.isArrayLiteralExpression(up)) return undefined;
   while (ts.isAsExpression(up.parent) || ts.isParenthesizedExpression(up.parent) || ts.isSatisfiesExpression?.(up.parent)) up = up.parent;
   // `useCallback(…, [close])` lists what it depends on; it hands nothing to a caller.
   return ts.isCallExpression(up.parent) ? undefined : { as: 'in an array' };
+}
+
+/** `FooApi.close` for a type's or a class's member; `close` when what holds it has no name. */
+function memberName(declaration) {
+  const holder = nameText(declaration.parent?.name) ?? nameText(declaration.parent?.parent?.name);
+  const key = nameText(declaration.name);
+  return holder ? `${holder}.${key}` : key;
+}
+
+/** The members at `path` of a type, looked for in every part of a union (`FooApi | null`, what an async function returns). */
+function membersAt(type, path, node, checker) {
+  let types = [type];
+  for (const [i, key] of path.entries()) {
+    const props = types.flatMap((t) => (t ? (t.isUnion() ? t.types : [t]) : [])).flatMap((t) => t.getProperty(key) ?? []);
+    if (i === path.length - 1) return props.flatMap((p) => p.declarations ?? []);
+    types = props.map((p) => checker.getTypeOfSymbolAtLocation(p, node));
+  }
+  return [];
+}
+
+/**
+ * The declared members an object's property is used as. Who calls the `close` of `(): FooApi => ({ close })` calls
+ * `FooApi.close`, which everyone of that type shares. The object is followed to where a type is asked of it: out of the
+ * functions and calls around it (`useMemo(() => { return { close }; })`), through a name it is given in this file, and into
+ * the objects it is put in.
+ */
+function typedAs(prop, checker) {
+  const members = new Set();
+  const work = [{ from: prop.parent, path: [nameText(prop.name)] }];
+  const tried = new Set();
+  const named = (name, path) => {
+    const file = name.getSourceFile();
+    const at = name.getStart(file);
+    for (const found of service.getDocumentHighlights(file.fileName, at, [file.fileName]) ?? []) {
+      for (const h of found.highlightSpans) if (h.textSpan.start !== at) work.push({ from: tokenAt(file, h.textSpan.start), path });
+    }
+  };
+  for (let { from: node, path } of work) {
+    while (node && !tried.has(node)) {
+      tried.add(node);
+      const asked = ts.isFunctionLike(node) ? [] : membersAt(checker.getContextualType(node), path, node, checker).filter((d) => d !== prop && d.name);
+      for (const d of asked) members.add(d);
+      if (asked.length) break;
+      const up = node.parent;
+      if (!up) break;
+      if (ts.isReturnStatement(up)) {
+        do node = node.parent; while (node && !ts.isFunctionLike(node));
+        if (!node || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) continue;
+        if (ts.isFunctionDeclaration(node) && node.name) named(node.name, path);
+        break;
+      }
+      if (ts.isVariableDeclaration(up) && up.initializer === node && ts.isIdentifier(up.name)) {
+        named(up.name, path);
+        break;
+      }
+      if (ts.isObjectLiteralElement(up) && ts.isObjectLiteralExpression(up.parent)) {
+        if (!ts.isSpreadAssignment(up)) path = [nameText(up.name), ...path];
+        node = up.parent;
+      } else if (
+        (ts.isArrowFunction(up) && up.body === node) ||
+        ts.isCallExpression(up) ||
+        (ts.isConditionalExpression(up) && up.condition !== node) ||
+        (ts.isBinaryExpression(up) && [ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.QuestionQuestionToken].includes(up.operatorToken.kind)) ||
+        ts.isParenthesizedExpression(up) || ts.isAsExpression(up) || ts.isSatisfiesExpression?.(up) || ts.isNonNullExpression(up)
+      ) node = up;
+      else break;
+    }
+  }
+  return [...members];
+}
+
+/**
+ * Whose member a use names. `foo.close()` on a `FooApi` calls whatever function was given to `FooApi.close`, so it says
+ * `via` that member unless it is one of `own`. Nothing when the use is not a member of an object.
+ */
+function memberUsed(file, position, own, checker) {
+  const node = tokenAt(file, position);
+  const up = node.parent;
+  let symbol;
+  if (ts.isBindingElement(up) && (up.propertyName ?? up.name) === node && ts.isObjectBindingPattern(up.parent)) symbol = checker.getTypeAtLocation(up.parent).getProperty(node.text);
+  else if ((ts.isPropertyAccessExpression(up) && up.name === node) || (ts.isElementAccessExpression(up) && up.argumentExpression === node)) symbol = checker.getSymbolAtLocation(node);
+  const declarations = symbol?.declarations ?? [];
+  if (declarations.some((d) => own.has(d))) return { via: undefined };
+  const member = declarations.find((d) => ts.isTypeElement(d) || ts.isClassElement(d) || ts.isObjectLiteralElement(d));
+  return member && { via: memberName(member) };
 }
 
 /** Whether a place gives a property its value (`{ close: … }`, `{ close }`, a class's method) rather than reading it. */
@@ -517,56 +586,82 @@ function answer(symbol) {
   };
   const uses = new Map();
   const handed = new Map();
-  const through = new Map(); // `FooApi.close` → where other functions are given under that name
+  const through = new Map(); // `FooApi.close` → where functions are given under that name
   const mine = new Set(); // every place that is one of the functions asked about
   if (found.length <= MAX_DECLARATIONS) {
     const declared = new Set(found.flatMap((d) => [d.at, ...d.also].map((at) => slashed(d.file.fileName) + ':' + at)));
     found.forEach((d, i) => {
-      const starts = [{ fileName: d.file.fileName, at: d.at }];
+      const starts = [];
       const seen = new Set();
-      // `via`: the type's property the search went through; `property`: `at` was found as that property, not as a local name.
-      const add = (fileName, at, via, property) => {
+      const own = new Set([d.at, ...d.also].map((at) => tokenAt(d.file, at).parent)); // the members that are this very function
+      const handedAt = (file, at, as) => handed.set(slashed(file.fileName) + ':' + at, row(file, at, { as, to: i + 1 }));
+      /** The function is a property of an object now: asks for that property, and for the declared members it is used as. */
+      const give = (prop, file, at) => {
+        own.add(prop);
+        const names = [];
+        let outside;
+        for (const member of typedAs(prop, checker)) {
+          const name = memberName(member);
+          const where = member.getSourceFile();
+          const place = slashed(where.fileName) + ':' + member.name.getStart(where);
+          if (!layout.own.has(slashed(where.fileName)) || (through.size >= MAX_THROUGH && !through.has(name))) {
+            outside = name;
+            continue;
+          }
+          names.push(name);
+          if (!through.has(name)) through.set(name, new Set());
+          if (declared.has(place) || seen.has(place)) continue;
+          seen.add(place); // the type's own line is no use
+          starts.push({ fileName: where.fileName, at: member.name.getStart(where), names: [name], via: name });
+        }
+        if (outside) handedAt(file, at, `through ${outside}`);
+        const key = prop.name.getStart(file);
+        // Nothing found past it is said: the object may be passed on where it is not followed.
+        const lost = !names.length && !outside && (() => handedAt(file, at, `as \`${nameText(prop.name)}\` of an object`));
+        if (!outside || declared.has(slashed(file.fileName) + ':' + key)) starts.push({ fileName: file.fileName, at: key, names, outside, lost });
+      };
+      // `from.names`: the members the search went through. `from.via`: the member a use goes through when it does not say so itself.
+      const add = (fileName, at, from) => {
         const name = slashed(fileName);
         const place = name + ':' + at;
         if (seen.has(place) || !layout.own.has(name)) return;
         const file = program.getSourceFile(fileName);
         // Another function given under the same name: a call through the type may reach it instead.
-        if (property && givesValue(file, at)) return void through.get(via).add(place);
+        if ((from.names?.length || from.outside) && !declared.has(place) && givesValue(file, at)) return from.names.forEach((n) => through.get(n).add(place));
         seen.add(place);
-        const on = declared.has(place) ? undefined : handedOn(file, at, checker);
-        if (on?.follow !== undefined) {
-          seen.add(name + ':' + on.follow); // the property's own name is no use of it
-          starts.push({ fileName, at: on.follow, via });
-        } else if (on) {
-          const names = (on.by ?? []).filter((n) => n.name && layout.own.has(slashed(n.getSourceFile().fileName))).map((n) => ({ fileName: n.getSourceFile().fileName, at: n.name.getStart() }));
-          const known = names.some((n) => declared.has(slashed(n.fileName) + ':' + n.at) || starts.some((s) => s.fileName === n.fileName && s.at === n.at));
-          if (!known && (!names.length || through.size >= MAX_THROUGH)) handed.set(place, row(file, at, { as: on.as, to: i + 1 }));
-          else if (!known) {
-            if (!through.has(on.via)) through.set(on.via, new Set());
-            for (const n of names) {
-              seen.add(slashed(n.fileName) + ':' + n.at); // the type's own line is no use
-              starts.push({ ...n, via: on.via, property: true });
-            }
-          }
+        const isDeclared = declared.has(place);
+        const used = isDeclared ? undefined : memberUsed(file, at, own, checker);
+        const via = used ? used.via : from.via;
+        if (via && !through.has(via)) through.set(via, new Set());
+        const on = isDeclared ? undefined : handedOn(file, at);
+        if (on?.as) handedAt(file, at, on.as);
+        else if (on) {
+          seen.add(name + ':' + on.prop.name.getStart(file)); // the property's own name is no use of it
+          give(on.prop, file, at);
         }
         const taken = takenAs(file, at);
         if (taken) {
           const local = taken.name.getStart(file);
           if (!insideFunction(taken)) starts.push({ fileName, at: local, via });
           // A local name is used in this file alone; asking the whole checkout for each of a hook's callers takes minutes.
-          else for (const found of service.getDocumentHighlights(fileName, local, [fileName]) ?? []) for (const h of found.highlightSpans) add(fileName, h.textSpan.start, via);
+          else for (const found of service.getDocumentHighlights(fileName, local, [fileName]) ?? []) for (const h of found.highlightSpans) add(fileName, h.textSpan.start, { via });
         }
-        if (declared.has(place)) return;
+        if (isDeclared) return;
         const kind = useKind(file, at);
         if (kind === 'closing') return;
         const line = file.getLineAndCharacterOfPosition(at).line;
-        const key = `${name}:${line}:${kind}`;
+        const key = `${name}:${line}:${kind}:${via}`;
         const use = uses.get(key);
         if (!use) uses.set(key, { ...row(file, at, { kind, in: kind === 'import' ? undefined : enclosing(tokenAt(file, at)), via }), to: [i + 1] });
         else if (!use.to.includes(i + 1)) use.to.push(i + 1);
       };
+      const node = tokenAt(d.file, d.at).parent;
+      if (ts.isObjectLiteralElement(node) && !mocked(node)) give(node, d.file, d.at);
+      else starts.push({ fileName: d.file.fileName, at: d.at });
       for (const start of starts) {
-        for (const group of service.findReferences(start.fileName, start.at) ?? []) for (const ref of group.references) add(ref.fileName, ref.textSpan.start, start.via, start.property);
+        const before = uses.size;
+        for (const group of service.findReferences(start.fileName, start.at) ?? []) for (const ref of group.references) add(ref.fileName, ref.textSpan.start, start);
+        if (start.lost && uses.size === before) start.lost();
       }
       for (const place of seen) mine.add(place);
     });
