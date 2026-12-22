@@ -7258,6 +7258,9 @@ impl Turn {
         // An API error the CLI closed with a `success` result still ended the turn in error (TS `turnEndedInError`):
         // the result then reads `error_during_execution`. Reset at every result, so a steered turn starts clean.
         let mut turn_ended_in_error=false;
+        // What the CLI said when it took a refused image out of the conversation and went on with the turn
+        // (`retry::image_removed_and_resumed`), until its answer comes. Only a turn that ends with none says it.
+        let mut image_removed=None::<String>;
         // The running turn was opened by the CLI itself (a background task's notification, a Monitor's event), not by a
         // prompt: its result is that turn's end, even an empty one.
         let mut notification_turn=false;
@@ -7514,7 +7517,7 @@ impl Turn {
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.
                     self.held_cards.extend(pending.drain().map(|(id,_)|id));
-                    grace=None;background_request=None;interrupted_for_queue=false;
+                    grace=None;background_request=None;interrupted_for_queue=false;image_removed=None;
                     // The new CLI runs a real turn now (the prompt again, or the nudge to carry on), so an empty
                     // task-notification result it writes first is an orphan's, whatever turn the old CLI was in.
                     notification_turn=false;
@@ -8063,7 +8066,7 @@ impl Turn {
                                 (is_extension_turn, turn_budget) = self.steered_turn_owner(&msg);
                                 turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
                                 self.preview.lock().unwrap().origin = Some(turn_origin);
-                                turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;notification_turn=false;
+                                turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;notification_turn=false;image_removed=None;
                                 if !host_turns{
                                 crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":msg["clientMessageId"]}));
@@ -8751,7 +8754,7 @@ impl Turn {
                             strip_pending=true;retry_at=Some(tokio::time::Instant::now());
                             continue 'frames;
                         }
-                        if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;}
+                        if kind=="assistant" && parent_id.is_none() && f["error"].is_null(){progressed=true;image_removed=None;}
                         if kind=="assistant" && parent_id.is_none(){if let Some(uuid)=f["uuid"].as_str(){last_assistant_uuid=Some(uuid.to_owned());}}
                         if kind=="assistant" && parent_id.is_none(){warm_window.saw(&f);call_facts.saw_call(&f);self.preview.lock().unwrap().context.saw_call(&f);}
                         // An API error the account path above did not take (`billing_error`, `invalid_request`, a
@@ -8760,6 +8763,11 @@ impl Turn {
                         if let Some(code)=f["error"].as_str().filter(|c| kind=="assistant" && parent_id.is_none() && !c.is_empty()){
                             let cwd=if self.cwd.exists(){self.cwd.clone()}else{std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()};
                             let hint=crate::accounts::retry::api_error_hint(code,&f,&cwd,account.is_none() && login.token.is_none());
+                            if crate::accounts::retry::image_removed_and_resumed(&f){
+                                log_info!("chat","session={} the CLI removed an image the API refused and goes on",self.id);
+                                self.emit(super::image_strip::removed_by_cli_event());
+                                image_removed=Some(hint);continue 'frames;
+                            }
                             self.last_error=Some(hint.clone());self.emit(json!({"type":"error","message":hint}));
                             turn_ended_in_error=true;
                             continue 'frames;
@@ -8830,6 +8838,10 @@ impl Turn {
                         // A task that ended during this turn may still get a follow-up of its own: it is kept.
                         if notification_turn {self.preview.lock().unwrap().task_ends.retain(|e|!followup_ids.contains(&e.task_id));}
                         answer_mark=0;
+                        if let Some(hint)=image_removed.take().filter(|_|f["subtype"]=="success" && !turn_ended_in_error){
+                            self.last_error=Some(hint.clone());self.emit(json!({"type":"error","message":hint}));
+                            turn_ended_in_error=true;
+                        }
                         notification_turn=false;
                         grace=None;background_request=None;progressed=false;
                         if let Some((error,stop))=before_own_turn.take() {
@@ -16734,6 +16746,10 @@ mod notify_done_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_own_turn_tests.rs"]
 mod own_turn_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_image_removed_tests.rs"]
+mod image_removed_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_send_now_tests.rs"]

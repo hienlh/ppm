@@ -1008,6 +1008,12 @@ fn listed(e: &Value) -> bool {
     is_turn(e) && !(truthy(e.get("isMeta")) && !shown_origin(e.get("origin").filter(|o| !o.is_null()))) && !truthy(e.get("isSidechain")) && !truthy(e.get("teamName"))
 }
 
+/// The CLI's row for an image the API refused and it took out before going on. The SDK answers it as the assistant's words
+/// ("API Error: ..."), above the real ones; the live chat shows no error for it either (ppm/206).
+fn removed_image(e: &Value) -> bool {
+    e["apiError"] == "media_removed" && e["message"]["stop_reason"] == "tool_use"
+}
+
 /// `OO`, keeping what the reference's `parseSessionMessage` reads.
 fn sdk_shape(e: &Value) -> Value {
     let mut out = Map::new();
@@ -1045,7 +1051,7 @@ fn session_messages(entries: &[Entry], delivered: &HashMap<String, i64>) -> Vec<
             let convert = mid_turn.get(&c).copied().unwrap_or_else(|| reply_after[c] || trailing_ids.contains(uuid(l)));
             as_prompt(l, convert, &mut uuids)
         };
-        if listed(&shaped) {
+        if listed(&shaped) && !removed_image(l) {
             out.push(sdk_shape(&shaped));
         }
     }

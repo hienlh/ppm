@@ -82,6 +82,11 @@ pub(crate) fn status_event(pass: &Pass) -> serde_json::Value {
     json!({"type":"status_update","phase":"retrying","message":pass.label})
 }
 
+/// The same line when the CLI took the image out itself (`retry::image_removed_and_resumed`).
+pub(crate) fn removed_by_cli_event() -> serde_json::Value {
+    json!({"type":"status_update","phase":"retrying","message":"An image could not be processed and was removed. Answering without it..."})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
