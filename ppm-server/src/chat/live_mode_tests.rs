@@ -322,6 +322,37 @@ async fn a_codex_chat_that_just_showed_idle_still_takes_the_mode_for_its_next_tu
     f.idle().await;
 }
 
+/// ppm/190, the same gap in a Claude chat: a mode picked right after the first turn's `idle` was only stored, and the CLI
+/// kept running in the old one. The next message is switched when it takes the CLI, but a turn the CLI opens by itself for
+/// a background task is not, so the pick has to reach the CLI now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claude_chat_that_just_showed_idle_still_switches_its_cli() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture("claude").await;
+    let hold = hold_test_after_idle(&f._tmp.path().join("demo"));
+    f.send("first", "bypassPermissions", "c-1");
+    for _ in 0..600 {
+        if hold.reached.load(SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(hold.reached.load(SeqCst), "the turn never ended: {}", f.chat.state());
+    assert_eq!(f.chat.state()["phase"], "idle", "the gap is after the idle phase");
+    // The actor reads the CLI's answer to the switch, so it is let go while the change waits for it.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        hold.release.store(true, SeqCst);
+    });
+    let applied = f.change_mode("default").await;
+    release.await.unwrap();
+    assert_eq!((applied.restart, took(&applied)), ("none", Some((TakesEffect::NextToolCall, false))));
+    let switched = f.until_lines("controls.jsonl", "the switch", 1, |c| c["subtype"] == "set_permission_mode").await;
+    assert_eq!(switched[0]["mode"], "default");
+    f.parked().await;
+    assert_eq!(f.lines("argv.jsonl").len(), 1, "switched, not started again");
+}
+
 /// Every kind of message that names no mode, in the shape its sender gives it. Another chat's goes through `deliver_collab`.
 const MODE_LESS: [&str; 6] = ["another chat", "a schedule", "PPM itself", "the Assistant", "Telegram", "PPM's continue"];
 
