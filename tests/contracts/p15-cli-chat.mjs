@@ -3,7 +3,7 @@
 // differ (home dirs, db file names, ports, timestamps). Cases run with no server (the reads, the
 // in-process writes and the server-only refusals) and against a live server of each side.
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { dropRustOnlyHelp } from "./rust-only-help.mjs";
 
@@ -118,6 +118,17 @@ async function same(label, args, opts = {}) {
     { ts: { ...r.ts, rawStdout: undefined, ansiStdout: undefined }, rs: { ...r.rs, rawStdout: undefined, ansiStdout: undefined } },
   );
   return r;
+}
+
+/** `same` for a listing, with the Project cell blanked: TS names no project, ppm-rs does (ppm/192). */
+async function sameButProject(label, args) {
+  const r = await both(args);
+  const blank = (out) => out.split("\n").map((l) => (l.startsWith("| ") ? l.split("|").map((c, i) => (i === 4 ? "" : c)).join("|") : l)).join("\n");
+  check(
+    "TS == RS but for Project: " + label,
+    r.ts.exitCode === r.rs.exitCode && blank(r.ts.stdout) === blank(r.rs.stdout) && r.ts.stderr === r.rs.stderr,
+    { ts: r.ts.stdout, rs: r.rs.stdout, tsErr: r.ts.stderr, rsErr: r.rs.stderr },
+  );
 }
 
 /**
@@ -271,10 +282,83 @@ for (const side of SIDES) {
   mkdirSync(rollout.slice(0, rollout.lastIndexOf("/")), { recursive: true });
   writeFileSync(rollout, JSON.stringify({ timestamp: "2026-01-02T00:00:00.000Z", type: "session_meta", payload: { id: uuid(5), cwd: second, originator: "codex" } }) + "\n");
 }
-await same("list with two projects and a Codex rollout", ["chat", "list"]);
-await same("list --project other", ["chat", "list", "-p", "other"]);
-await same("list --project is empty (a listed session has no project)", ["chat", "list", "-p", "app"]);
-await same("list --project with an empty name", ["chat", "list", "-p", ""]);
+// Rust only (ppm/192, docs/deviations.md): the list is the sidebar's, for every registered project. TS asks the
+// providers' own listings, which name no project and show no other provider's chats.
+{
+  const db = new Database(["ppm-rs.db", "ppm.db"].map((f) => `${HOMES.rs}/${f}`).find(existsSync));
+  const other = `${work("rs")}/other`;
+  const chat = (id, project, title, created) => db.run("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,?,?,?)", [id, project, title, created]);
+  mkdirSync("/scratch/fake-bin", { recursive: true });
+  writeFileSync("/scratch/fake-bin/cursor-agent", "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const rows = async (...args) => {
+    const r = await runCli("rs", ["chat", "list", ...args], { cwd: app("rs"), env: { PATH: "/scratch/fake-bin:/tools:/usr/bin" } });
+    check(`RS: chat list ${args.join(" ")} exits 0 with nothing on stderr`, r.exitCode === 0 && r.stderr === "", r);
+    return r.stdout.split("\n").filter((l) => l.startsWith("| ")).slice(1).map((l) => l.split("|").slice(1, -1).map((c) => c.trim()));
+  };
+  const row = (all, title) => all.filter((r) => r[2] === title);
+  const is = (all, title, provider, project) => row(all, title).length === 1 && row(all, title)[0][1] === provider && row(all, title)[0][3] === project;
+
+  chat(uuid(20), "app", "Antigravity chat", "2026-03-01T00:00:00.000Z");
+  db.run("INSERT INTO antigravity_sessions(id,acp_id) VALUES(?,?)", [uuid(20), null]);
+  chat(uuid(21), "other", "Codex chat", "2026-03-02T00:00:00.000Z");
+  db.run("INSERT INTO codex_sessions(id,thread_id) VALUES(?,?)", [uuid(21), uuid(5)]);
+  chat(uuid(22), "app", "Internal chat", "2026-03-03T00:00:00.000Z");
+  db.run("UPDATE chat_sessions SET project=NULL WHERE id=?", [uuid(22)]);
+  db.run("INSERT INTO internal_chats(id,folder) VALUES(?,?)", [uuid(22), "/scratch/work/internal"]);
+  transcript(slug("/scratch/work/internal"), uuid(22), [user("Internal prompt", { sessionId: uuid(22), cwd: "/scratch/work/internal" })], 1_790_000_000);
+  // An edited chat is two transcripts and one row in the sidebar.
+  for (const [n, mtime] of [[23, 1_700_000_500], [24, 1_700_000_600]]) {
+    transcript(slug(app("rs")), uuid(n), [user(`Edited prompt ${n}`, { sessionId: uuid(n), cwd: app("rs") })], mtime);
+  }
+  db.run("INSERT INTO chat_branches(child,parent,root_id,kind) VALUES(?,?,?,'edit')", [uuid(24), uuid(23), uuid(23)]);
+  // One Cursor chat in each project's own folder of Cursor's store.
+  for (const [dir, n, title] of [[app("rs"), 30, "Cursor in app"], [other, 31, "Cursor in other"]]) {
+    const store = `/scratch/home/.cursor/chats/${new Bun.CryptoHasher("md5").update(dir).digest("hex")}/${uuid(n)}`;
+    mkdirSync(store, { recursive: true });
+    const meta = new Database(`${store}/store.db`, { create: true });
+    meta.run("CREATE TABLE meta(key TEXT, value TEXT)");
+    meta.run("INSERT INTO meta VALUES('0',?)", [Buffer.from(JSON.stringify({ name: title, createdAt: 1_700_000_700_000 })).toString("hex")]);
+    meta.close();
+  }
+
+  const all = await rows();
+  check("RS: an Antigravity chat is listed under its project", is(all, "Antigravity chat", "antigravity", "app"), all);
+  check("RS: a Codex chat is one row, listed under its project", is(all, "Codex session", "codex", "other"), all);
+  check("RS: a registered project's transcript carries its name", is(all, "Prompt in the second project", "claude", "other"), all);
+  check("RS: transcripts of folders no project covers keep '-'", is(all, "First fixture prompt", "claude", "-"), all);
+  check("RS: PPM's internal chats are not listed", !all.some((r) => r[2].includes("Internal")), all);
+  check("RS: an edited chat is one row", all.filter((r) => r[2].startsWith("Edited prompt")).length === 1, all);
+  check("RS: each Cursor chat is listed once, under its own project", is(all, "Cursor in app", "cursor", "app") && is(all, "Cursor in other", "cursor", "other"), all);
+  const onlyOther = await rows("-p", "other");
+  check(
+    "RS: --project other lists that project's chats and no other's",
+    onlyOther.length > 0 && onlyOther.every((r) => r[3] === "other") && row(onlyOther, "Codex session").length === 1 && row(onlyOther, "Cursor in app").length === 0,
+    onlyOther,
+  );
+  const onlyApp = await rows("-p", "app");
+  check("RS: --project app lists its chats", onlyApp.every((r) => r[3] === "app") && row(onlyApp, "Antigravity chat").length === 1, onlyApp);
+
+  // The sidebar orders by creation: an old chat used last must survive the 50-row page all the same.
+  chat(uuid(40), "app", "Old but just used", "2020-01-01T00:00:00.000Z");
+  transcript(slug(app("rs")), uuid(40), [user("Old prompt", { sessionId: uuid(40), cwd: app("rs") })], 1_795_000_000);
+  for (let n = 0; n < 55; n++) transcript(slug(app("rs")), uuid(100 + n), [user(`Filler ${n}`, { sessionId: uuid(100 + n), cwd: app("rs") })], 1_780_000_000 + n);
+  const full = await rows("-p", "app");
+  check("RS: 50 rows, the old chat used last among them and first", full.length === 50 && full[0][2] === "Old prompt", full.slice(0, 3));
+
+  // Back to the chats the steps below share with TS.
+  db.run("DELETE FROM chat_sessions WHERE id IN (?,?,?,?)", [uuid(20), uuid(21), uuid(22), uuid(40)]);
+  db.run("DELETE FROM chat_branches");
+  db.run("DELETE FROM antigravity_sessions WHERE id=?", [uuid(20)]);
+  db.run("DELETE FROM codex_sessions WHERE id=?", [uuid(21)]);
+  db.run("DELETE FROM internal_chats WHERE id=?", [uuid(22)]);
+  db.close();
+  for (const n of [22, 23, 24, 40, ...Array.from({ length: 55 }, (_, i) => 100 + i)]) {
+    const dir = n === 22 ? slug("/scratch/work/internal") : slug(app("rs"));
+    unlinkSync(`${CLAUDE}/${dir}/${uuid(n)}.jsonl`);
+  }
+  rmSync("/scratch/home/.cursor/chats", { recursive: true, force: true });
+}
+await sameButProject("list --project with an empty name", ["chat", "list", "-p", ""]);
 
 // =========================================================================
 // 4. create, and the commands on one chat (offline: the routes run in the CLI)
@@ -433,7 +517,7 @@ try {
   await same("cleanup (live)", ["chat", "cleanup", "--older-than", "3650"]);
   // Not paired: a TS scratch server has no "codex" provider and answers Provider "codex" not found; the Rust registry lists it (docs/deviations.md).
   await same("delete (live)", withId("delete"));
-  await same("list (live)", ["chat", "list"]);
+  await sameButProject("list (live)", ["chat", "list"]);
 } finally {
   for (const side of SIDES) servers[side]?.kill();
   await Promise.all(SIDES.map((side) => servers[side]?.exited));
