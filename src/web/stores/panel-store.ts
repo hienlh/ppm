@@ -71,7 +71,8 @@ const SINGLETON_TYPES = new Set<TabType>(["settings", "git-log", "assistant"]);
  * again focuses it in whichever panel or floating window holds it, where other tabs are only
  * matched within their own panel.
  */
-const ONE_PER_WORKSPACE_TYPES = new Set<TabType>(["database", "db-structure", "db-sql"]);
+// A branch review is one too: its id names one tab, which opening it again focuses.
+const ONE_PER_WORKSPACE_TYPES = new Set<TabType>(["database", "db-structure", "db-sql", "branch-review"]);
 
 /** Tab types removed in a prior version — filter them out when loading persisted state */
 const OBSOLETE_TAB_TYPES = new Set(["projects", "git-status", "git-graph", "card-file"]);
