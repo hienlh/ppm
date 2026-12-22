@@ -7,6 +7,7 @@
 // each `tunnel run` notes when another one is still alive as it starts.
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
 
 const PORT = Number(process.env.PPM_RS_PORT || 8413);
@@ -42,18 +43,23 @@ const read = (path) => {
   }
 };
 
-/** [{ pid, argv }] of every process that runs. */
+/** [{ pid, ppid, argv }] of every process that runs. */
 function processes() {
   const out = [];
   for (const name of readdirSync("/proc")) {
     if (!/^\d+$/.test(name)) continue;
     const stat = read(`/proc/${name}/stat`);
-    if (!stat || "ZX".includes(stat.slice(stat.lastIndexOf(")") + 2)[0])) continue;
-    out.push({ pid: Number(name), argv: read(`/proc/${name}/cmdline`).split("\0").slice(0, -1) });
+    const [state, ppid] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (!state || "ZX".includes(state)) continue;
+    out.push({ pid: Number(name), ppid: Number(ppid), argv: read(`/proc/${name}/cmdline`).split("\0").slice(0, -1) });
   }
   return out;
 }
-const connectors = () => processes().filter((p) => p.argv.slice(0, 2).includes(BIN) && p.argv.includes("tunnel"));
+/** The fake is a shell script: a command it forks (`sleep`) carries its argv until it execs, and is no connector. */
+const connectors = () => {
+  const all = processes().filter((p) => p.argv.slice(0, 2).includes(BIN) && p.argv.includes("tunnel"));
+  return all.filter((p) => !all.some((parent) => parent.pid === p.ppid));
+};
 const workers = () => processes().filter((p) => p.argv[1] === "__share_host__");
 const isAlive = (pid) => processes().some((p) => p.pid === pid);
 
@@ -133,7 +139,7 @@ case " $* " in
       p=$(basename "$f")
       case "$(cat "/proc/$p/stat" 2>/dev/null)" in ""|*") Z "*) ;; *) echo "$$ started while $p ran" >> "$H/overlap" ;; esac
     done
-    echo "$*" > "$H/cf/$$"
+    grep service: "$H/cloudflared-share-ingress.yml" > "$H/cf/$$"
     echo '2026-12-03T10:00:01Z INF Registered tunnel connection connIndex=0' >&2 ;;
   *) echo '2026-12-03T10:00:01Z INF |  https://forward-one.trycloudflare.com  |' >&2 ;;
 esac
@@ -168,17 +174,27 @@ const serve = (port = PORT, extra = [], env = { PPM_SHARE_HOST: "1" }) =>
 const healthy = (port = PORT) =>
   waitFor(async () => (await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(1_000) })).ok, 20_000);
 
-/** Waits until reviewers are served by exactly one worker and one connector, other ones than `not`. */
+/** Waits until reviewers are served by exactly one worker and one connector, other ones than `not`. A worker counts once
+ *  it answers on the port the ingress names: its process is seen a moment before (95 ms under load). */
 async function settled(not = {}) {
+  let seen;
   await waitFor(async () => {
     const [c, w, s] = [connectors(), workers(), await status()];
-    return c.length === 1 && w.length === 1 && s.connected && c[0].pid !== not.connector && w[0].pid !== not.worker;
+    if (c.length !== 1 || w.length !== 1 || !s.connected || c[0].pid === not.connector || w[0].pid === not.worker) return false;
+    if (!workerPort() || !ingress().includes(`service: http://127.0.0.1:${workerPort()}\n`)) return false;
+    if (!(await rawStatus(workerPort(), "/s")).status) return false;
+    seen = { connector: c[0].pid, worker: w[0].pid, count: [1, 1] };
+    return true;
   });
+  if (seen) return seen;
   return { connector: connectors()[0]?.pid, worker: workers()[0]?.pid, count: [connectors().length, workers().length] };
 }
 const nothingRuns = () => waitFor(() => connectors().length === 0 && workers().length === 0, 6_000);
 const one = (s) => s.count[0] === 1 && s.count[1] === 1;
 const overlap = () => read(join(HOME, "overlap"));
+const ingress = () => read(join(HOME, "cloudflared-share-ingress.yml"));
+/** The port in the ingress file when this connector started: what it goes on using, whatever the file says later. */
+const connectorPort = (pid) => Number(read(join(HOME, "cf", String(pid))).match(/127\.0\.0\.1:(\d+)/)?.[1] ?? 0);
 const workerPort = () => Number(read(join(HOME, ".share-host-port")));
 const setEnabled = (enabled) => api("POST", "/api/share-host/enabled", { enabled }).catch(() => ({}));
 
@@ -200,7 +216,6 @@ async function main() {
   check("boot: one worker, one connector", one(now), now);
   const argv = connectors()[0]?.argv ?? [];
   check("boot: the connector runs by ingress file, not --url", argv.includes(join(HOME, "cloudflared-share-ingress.yml")) && !argv.includes("--url"), argv);
-  const ingress = () => read(join(HOME, "cloudflared-share-ingress.yml"));
   const onlyReview = () => {
     const y = ingress();
     return (
@@ -270,9 +285,24 @@ async function main() {
   now = await settled({ worker: killedWorker });
   check(
     "worker killed: another one takes over, on the port the connector uses",
-    one(now) && now.worker !== killedWorker && onlyReview() && (await rawStatus(workerPort(), "/s")).status > 0,
-    now,
+    one(now) && now.worker !== killedWorker && onlyReview() && connectorPort(now.connector) === workerPort(),
+    { now, connectorPort: connectorPort(now.connector), workerPort: workerPort() },
   );
+  const old = { ...now, port: workerPort() };
+  if (old.worker) process.kill(old.worker, "SIGKILL");
+  const squatter = createServer((s) => s.destroy());
+  const took = await waitFor(
+    () => new Promise((done) => squatter.once("error", () => done(false)).listen(old.port, "127.0.0.1", () => done(true))),
+    400,
+  );
+  now = await settled(old);
+  check(
+    "worker killed and its port taken: another one on a new port, and a new connector that uses it",
+    took && one(now) && now.worker !== old.worker && now.connector !== old.connector && workerPort() !== old.port &&
+      onlyReview() && connectorPort(now.connector) === workerPort(),
+    { took, old, now, connectorPort: connectorPort(now.connector), workerPort: workerPort() },
+  );
+  squatter.close();
 
   // ── A second server on this folder, with another database ──
   writeSetting("tunnel", PPM_TUNNEL, "ppm.dev.db");
