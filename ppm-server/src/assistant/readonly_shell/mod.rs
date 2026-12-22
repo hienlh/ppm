@@ -5,6 +5,8 @@ pub(crate) mod argv;
 mod bash_classifier_tests;
 pub(crate) mod command_specs;
 pub(crate) mod git_spec;
+#[cfg(test)]
+mod git_spec_tests;
 pub(crate) mod lexer;
 pub(crate) mod powershell;
 pub(crate) mod tool_specs;
