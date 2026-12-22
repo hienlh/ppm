@@ -88,6 +88,9 @@ fn use_line(row: &Value, several: bool) -> String {
         let of: Vec<String> = row["to"].as_array().into_iter().flatten().map(|n| format!("#{n}")).collect();
         let _ = write!(line, " of {}", of.join(","));
     }
+    if let Some(via) = row["via"].as_str() {
+        let _ = write!(line, "  through {via}");
+    }
     if let Some(within) = row["in"].as_str() {
         let _ = write!(line, "  in {within}");
     }
@@ -98,6 +101,15 @@ fn use_line(row: &Value, several: bool) -> String {
 /// What was not searched, said even when nothing was found: silence there would read as "no uses".
 fn gaps(found: &Value) -> String {
     let mut out = String::new();
+    for via in found["through"].as_array().into_iter().flatten() {
+        let name = via["name"].as_str().unwrap_or_default();
+        let _ = write!(out, "Uses marked `through {name}` go through that declared type's property.");
+        out.push_str(&match via["others"].as_u64().unwrap_or(0) {
+            0 => "\n".to_owned(),
+            1 => " 1 other place gives it a function too, so some of them may call that one.\n".to_owned(),
+            n => format!(" {n} other places give it a function too, so some of them may call those.\n"),
+        });
+    }
     let handed = &found["handedOn"];
     if handed["total"].as_u64().unwrap_or(0) > 0 {
         let at: Vec<String> = rows(handed).iter().map(|r| format!("{} ({})", place(r), r["as"].as_str().unwrap_or_default())).collect();

@@ -12,6 +12,7 @@ const MAX_DECLARATIONS = 50;
 const MAX_USES = 200;
 const MAX_TESTS = 100;
 const MAX_CODE = 160;
+const MAX_THROUGH = 10; // types a function is followed through in one answer
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'coverage', 'bower_components']);
 const TS_FILE = /\.[cm]?tsx?$/;
 const JS_FILE = /\.[cm]?jsx?$/;
@@ -423,8 +424,8 @@ function useKind(file, position) {
 /**
  * A function put in an object or an array: its callers then go through a property TypeScript keeps apart from it.
  * `return { close }`, `return { shut: close }`, `export const api = { send }`: `follow` is where that property's name is, when
- * this very object declares it. When a type does (`(): FooApi => …`), the property belongs to everyone of that type, and an
- * array has no name at all: `as` then says where the trail goes cold.
+ * this very object declares it. When a type does (`(): FooApi => …`), `by` is the property there, shared by everyone of that
+ * type. An array has no name at all: `as` says where the trail goes cold.
  */
 function handedOn(file, position, checker) {
   const node = tokenAt(file, position);
@@ -440,7 +441,7 @@ function handedOn(file, position, checker) {
       const by = checker.getContextualType(at)?.getProperty(key)?.declarations;
       if (!by || by.includes(up)) continue;
       const type = nameText(by[0]?.parent?.name) ?? nameText(by[0]?.parent?.parent?.name);
-      return { by, as: type ? `through ${type}.${key}` : `as \`${key}\` of a declared type` };
+      return { by, via: type ? `${type}.${key}` : key, as: type ? `through ${type}.${key}` : `as \`${key}\` of a declared type` };
     }
     return { follow: up.name.getStart(file) };
   }
@@ -448,6 +449,13 @@ function handedOn(file, position, checker) {
   while (ts.isAsExpression(up.parent) || ts.isParenthesizedExpression(up.parent) || ts.isSatisfiesExpression?.(up.parent)) up = up.parent;
   // `useCallback(…, [close])` lists what it depends on; it hands nothing to a caller.
   return ts.isCallExpression(up.parent) ? undefined : { as: 'in an array' };
+}
+
+/** Whether a place gives a property its value (`{ close: … }`, `{ close }`, a class's method) rather than reading it. */
+function givesValue(file, position) {
+  const node = tokenAt(file, position);
+  const up = node.parent;
+  return !!up && up.name === node && (ts.isObjectLiteralElement(up) || ts.isClassElement(up));
 }
 
 /** `const { close } = useFoo()`, `const { close: c } = …`: the name the function goes by from here on, which TypeScript keeps apart too. */
@@ -509,28 +517,44 @@ function answer(symbol) {
   };
   const uses = new Map();
   const handed = new Map();
+  const through = new Map(); // `FooApi.close` → where other functions are given under that name
+  const mine = new Set(); // every place that is one of the functions asked about
   if (found.length <= MAX_DECLARATIONS) {
     const declared = new Set(found.flatMap((d) => [d.at, ...d.also].map((at) => slashed(d.file.fileName) + ':' + at)));
     found.forEach((d, i) => {
       const starts = [{ fileName: d.file.fileName, at: d.at }];
       const seen = new Set();
-      const add = (fileName, at) => {
+      // `via`: the type's property the search went through; `property`: `at` was found as that property, not as a local name.
+      const add = (fileName, at, via, property) => {
         const name = slashed(fileName);
         const place = name + ':' + at;
         if (seen.has(place) || !layout.own.has(name)) return;
-        seen.add(place);
         const file = program.getSourceFile(fileName);
+        // Another function given under the same name: a call through the type may reach it instead.
+        if (property && givesValue(file, at)) return void through.get(via).add(place);
+        seen.add(place);
         const on = declared.has(place) ? undefined : handedOn(file, at, checker);
         if (on?.follow !== undefined) {
           seen.add(name + ':' + on.follow); // the property's own name is no use of it
-          starts.push({ fileName, at: on.follow });
-        } else if (on && !on.by?.some((n) => n.name && declared.has(slashed(n.getSourceFile().fileName) + ':' + n.name.getStart()))) handed.set(place, row(file, at, { as: on.as, to: i + 1 }));
+          starts.push({ fileName, at: on.follow, via });
+        } else if (on) {
+          const names = (on.by ?? []).filter((n) => n.name && layout.own.has(slashed(n.getSourceFile().fileName))).map((n) => ({ fileName: n.getSourceFile().fileName, at: n.name.getStart() }));
+          const known = names.some((n) => declared.has(slashed(n.fileName) + ':' + n.at) || starts.some((s) => s.fileName === n.fileName && s.at === n.at));
+          if (!known && (!names.length || through.size >= MAX_THROUGH)) handed.set(place, row(file, at, { as: on.as, to: i + 1 }));
+          else if (!known) {
+            if (!through.has(on.via)) through.set(on.via, new Set());
+            for (const n of names) {
+              seen.add(slashed(n.fileName) + ':' + n.at); // the type's own line is no use
+              starts.push({ ...n, via: on.via, property: true });
+            }
+          }
+        }
         const taken = takenAs(file, at);
         if (taken) {
           const local = taken.name.getStart(file);
-          if (!insideFunction(taken)) starts.push({ fileName, at: local });
+          if (!insideFunction(taken)) starts.push({ fileName, at: local, via });
           // A local name is used in this file alone; asking the whole checkout for each of a hook's callers takes minutes.
-          else for (const found of service.getDocumentHighlights(fileName, local, [fileName]) ?? []) for (const h of found.highlightSpans) add(fileName, h.textSpan.start);
+          else for (const found of service.getDocumentHighlights(fileName, local, [fileName]) ?? []) for (const h of found.highlightSpans) add(fileName, h.textSpan.start, via);
         }
         if (declared.has(place)) return;
         const kind = useKind(file, at);
@@ -538,12 +562,13 @@ function answer(symbol) {
         const line = file.getLineAndCharacterOfPosition(at).line;
         const key = `${name}:${line}:${kind}`;
         const use = uses.get(key);
-        if (!use) uses.set(key, { ...row(file, at, { kind, in: kind === 'import' ? undefined : enclosing(tokenAt(file, at)) }), to: [i + 1] });
+        if (!use) uses.set(key, { ...row(file, at, { kind, in: kind === 'import' ? undefined : enclosing(tokenAt(file, at)), via }), to: [i + 1] });
         else if (!use.to.includes(i + 1)) use.to.push(i + 1);
       };
       for (const start of starts) {
-        for (const group of service.findReferences(start.fileName, start.at) ?? []) for (const ref of group.references) add(ref.fileName, ref.textSpan.start);
+        for (const group of service.findReferences(start.fileName, start.at) ?? []) for (const ref of group.references) add(ref.fileName, ref.textSpan.start, start.via, start.property);
       }
+      for (const place of seen) mine.add(place);
     });
   } else {
     result.tooMany = true;
@@ -553,6 +578,7 @@ function answer(symbol) {
   const section = (rows, max) => ({ total: rows.length, calls: rows.filter((r) => r.kind === 'call').length, inFiles: new Set(rows.map((r) => r.file)).size, rows: rows.slice(0, max) });
   result.uses = section(all.filter((r) => !TEST_FILE.test(r.file)), MAX_USES);
   result.tests = section(all.filter((r) => TEST_FILE.test(r.file)), MAX_TESTS);
+  result.through = [...through].map(([name, others]) => ({ name, others: [...others].filter((place) => !mine.has(place)).length }));
   // Said in the answer: callers past these places are not listed.
   result.handedOn = { total: handed.size, rows: [...handed.values()].slice(0, 10) };
   result.totalMs = Date.now() - started;
