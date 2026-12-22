@@ -849,6 +849,10 @@ pub(crate) async fn commit_turn(server: &Server, prepared: &PreparedTurn) {
 }
 
 #[cfg(test)]
+#[path = "budget_tests.rs"]
+mod budget_tests;
+
+#[cfg(test)]
 #[path = "delegated_tests.rs"]
 mod delegated_tests;
 
@@ -1020,7 +1024,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::write(proj.join("CLAUDE.md"), "claude project rule").unwrap();
         fs::write(proj.join("AGENTS.md"), "agents project rule").unwrap();
-        fs::write(proj.join(".codex/rules/long.md"), "x".repeat(5_000)).unwrap();
+        fs::write(proj.join(".codex/rules/long.md"), "x".repeat(9_000)).unwrap();
         fs::write(proj.join(".codex/rules/bin.md"), b"abc\0def").unwrap();
 
         let for_claude = provider::build_shared_provider_context(
