@@ -71,6 +71,7 @@ static PPM_READS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "ppm_task_project",
         "session_schedule_list",
         "db_query",
+        "find_references",
     ])
 });
 

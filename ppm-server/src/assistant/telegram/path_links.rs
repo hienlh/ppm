@@ -479,7 +479,7 @@ impl CheckScope {
     }
 }
 
-async fn load_project_roots(s: Server) -> Result<Vec<PathBuf>, String> {
+pub(crate) async fn load_project_roots(s: Server) -> Result<Vec<PathBuf>, String> {
     api::db(s, |db| {
         let mut st = db.prepare("SELECT path FROM projects WHERE name!='__assistant__'")?;
         let rows = st

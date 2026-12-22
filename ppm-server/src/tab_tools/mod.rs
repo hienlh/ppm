@@ -13,6 +13,7 @@ mod next_step;
 mod open;
 mod open_branch_review;
 mod open_url;
+pub(crate) mod references;
 pub(crate) mod session_history;
 pub(crate) mod tabs;
 pub(crate) mod terminal;
@@ -60,10 +61,11 @@ const TOOLS_TIMEOUT_MS: u64 = 60_000;
 /// `list_tabs` and `close_tabs` are ppm-rs's own (`tabs.rs`) and come after the pinned build's tab tools.
 /// `ppm_logs_search` is ppm-rs's own here too: the Assistant's read of PPM's logs, offered to every chat (`docs/deviations.md`).
 /// `next_step` is ppm-rs's own too (ppm/155): the next-step box under the answer.
-const TAB_TOOLS: [&str; 21] = [
+/// `find_references` is ppm-rs's own too (ppm/245): who uses a TypeScript symbol, by the checkout's own TypeScript.
+const TAB_TOOLS: [&str; 22] = [
     "open_file", "open_preview", "open_url", "open_branch_review", "list_tabs", "close_tabs", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns",
     "read_session_turns", "memory_search", "memory_read", "memory_write", "memory_forget", "journal_append", "journal_read", "journal_write_section",
-    "work_stats", "ppm_logs_search", "next_step",
+    "work_stats", "ppm_logs_search", "next_step", "find_references",
 ];
 pub(crate) const CODEX_TOKEN_ENV: &str = "PPM_TAB_TOOLS_MCP_TOKEN";
 
@@ -398,6 +400,9 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
     if next_step::TOOLS.contains(&tool) {
         return Ok(next_step::call(session, &args));
     }
+    if references::TOOLS.contains(&tool) {
+        return references::call(s, ai, &args).await;
+    }
     if tool == "ppm_logs_search" {
         // The Assistant's own tool, with its checks, limits and redaction.
         return Ok(match crate::assistant::system_tools::call(s, session, tool, &args).await {
@@ -547,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_tool_of_an_introduced_feature_is_off_until_the_user_decides() {
-        for tool in ["memory_search", "memory_write", "search_sessions"] {
+        for tool in ["memory_search", "memory_write", "search_sessions", "find_references"] {
             assert!(!tool_on(&json!({}), tool), "{tool}");
             assert!(tool_on(&json!({"ppm_tools": {tool: true}}), tool));
             assert!(!tool_on(&json!({"ppm_tools": {tool: false}}), tool));

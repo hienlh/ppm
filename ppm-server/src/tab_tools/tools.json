@@ -712,5 +712,34 @@
       "readOnlyHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "find_references",
+    "title": "Find references",
+    "description": "Find where a TypeScript or JavaScript function, method, class, type or variable is declared and used, by asking the repository's own TypeScript instead of matching text. Use it rather than rg to answer who calls something, what a rename or a changed signature touches, or whether anything still uses it: it tells apart same-named methods of different classes and follows imports, re-exports and aliases. The answer lists declarations, uses outside tests and uses in test files, each as file:line with the line of code, leaves out dist and node_modules, and says what was not searched. It cannot see a use through a name in a string, a template, SQL or a value typed `any`, so search with rg too before concluding that nothing uses something. The first call in a checkout loads the whole program (several seconds, up to 50 in a large one); later calls take about a second and read changed files again. Works in a registered project's folder, a repository inside it, or one of their git worktrees, with `typescript` installed in node_modules.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string",
+          "maxLength": 4096,
+          "description": "Absolute path of the repository or worktree, or of any folder in it. Results cover the whole checkout."
+        },
+        "symbol": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "`Class.method` (also `Interface.member`, `useHook.returnedFunction`), or a plain name such as a function, class or type. Prefer `Class.method` for a common name."
+        }
+      },
+      "required": [
+        "folder",
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
   }
 ]

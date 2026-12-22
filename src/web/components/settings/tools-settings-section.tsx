@@ -19,6 +19,7 @@ import { MEMORY_TOOLS } from "../../../shared/memory-tools";
 import { JOURNAL_TOOLS } from "../../../shared/journal";
 import { PPM_LOGS_SEARCH_TOOL } from "../../../shared/assistant-system-tool-names";
 import { NEXT_STEP_TOOL } from "../../../shared/next-step";
+import { FIND_REFERENCES_TOOL } from "../../../shared/find-references";
 import type { SessionCollabSettings } from "../../../shared/session-collab-settings";
 import { VAULT_TOOLS } from "../../../shared/vault";
 import { PPM_TASK_TOOLS } from "../../../shared/ppm-task-tools";
@@ -276,6 +277,10 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Next-step box",
     note: "At the end of a turn that leaves you a decision, the AI puts a short question and up to three reply buttons under its answer. A button sends its label as your message; Ctrl/⌘+Enter presses the first while the message box is empty.",
   },
+  find_references: {
+    label: "Find references",
+    note: "Lists where a TypeScript function, method or type is declared and used, with test files apart. Only in your projects' folders and their worktrees. One process per checkout, about 1 to 2 GB of memory, closed after 3 quiet minutes; at most two at once.",
+  },
 };
 
 const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }> = [
@@ -343,6 +348,11 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
   },
   { title: "Memory", intro: "PPM's memory store, shared by Claude, Codex and Antigravity.", tools: MEMORY_TOOLS },
   { title: "Logs", intro: "PPM's own logs, as the Logs window shows them.", tools: [PPM_LOGS_SEARCH_TOOL] },
+  {
+    title: "Code",
+    intro: "Asks the TypeScript in a repository's own node_modules, on the machine PPM runs on, without asking first.",
+    tools: [FIND_REFERENCES_TOOL],
+  },
   { title: "Next step", intro: "Reply buttons under an answer, in PPM and on Telegram. Settings → AI Provider also has the fallback for when the AI does not fill it.", tools: [NEXT_STEP_TOOL] },
 ];
 

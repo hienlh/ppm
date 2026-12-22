@@ -1061,6 +1061,7 @@ async fn shutdown_inner(s: &Server, trigger: Option<&str>) {
         crate::schedules::stop(s),
         super::telegram::bridge::stop(),
         s.memory_host.stop(),
+        s.references.stop(),
     );
     crate::chat_session_processes::stop_command_scopes_sync();
     stop();

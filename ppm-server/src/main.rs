@@ -72,6 +72,7 @@ mod suggestions;
 mod next_step;
 mod remote_desktop;
 mod static_files;
+mod user_scope;
 mod app_files;
 mod supervisor;
 pub(crate) mod memory_guard;
@@ -117,6 +118,7 @@ pub struct Server {
     collab_send_guards:collab::AssistantSendGuards,
     sessions_tokens:specs::mcp::Tokens,
     tab_tokens:tab_tools::Tokens,
+    pub(crate) references:tab_tools::references::Pool,
     assistant_tokens:assistant::mcp::Tokens,
     assistant_provenance:assistant::provenance::TurnProvenance,
     assistant_approvals:assistant::approval_broker::Broker,
@@ -457,6 +459,7 @@ async fn run() -> storage::Result<()> {
         collab_send_guards:Default::default(),
         sessions_tokens:Default::default(),
         tab_tokens:Default::default(),
+        references:tab_tools::references::Pool::for_home(&home),
         assistant_tokens:Default::default(),
         assistant_provenance:Default::default(),
         assistant_approvals:Default::default(),
@@ -547,6 +550,8 @@ async fn run() -> storage::Result<()> {
         tokio::spawn(async move {
             web_browser::cdp::kill_orphan_chrome(&wb_home).await;
         });
+        let refs = root.clone();
+        tokio::spawn(async move { refs.references.sweep().await });
     }
     #[cfg(windows)]
     {
@@ -1263,6 +1268,7 @@ pub(crate) fn open_offline_server(
         collab_send_guards: Default::default(),
         sessions_tokens: Default::default(),
         tab_tokens: Default::default(),
+        references: tab_tools::references::Pool::for_home(&home),
         assistant_tokens: Default::default(),
         assistant_provenance: Default::default(),
         assistant_approvals: Default::default(),
@@ -1388,6 +1394,7 @@ pub(crate) fn test_server(home: impl AsRef<std::path::Path>) -> Server {
         collab_send_guards: Default::default(),
         sessions_tokens: Default::default(),
         tab_tokens: Default::default(),
+        references: tab_tools::references::Pool::for_home(&home),
         assistant_tokens: Default::default(),
         assistant_provenance: Default::default(),
         assistant_approvals: Default::default(),
