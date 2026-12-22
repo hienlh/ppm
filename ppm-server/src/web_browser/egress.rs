@@ -172,6 +172,7 @@ fn is_private_or_lan_ip(ip: IpAddr) -> bool {
 }
 
 /// Whether `ip` is an address of this machine. PPM listens on all of them, not on loopback alone.
+/// The kernel is asked, not an interface list: PPM also answers on interfaces that are not RUNNING.
 fn is_own_ip(ip: IpAddr) -> bool {
     if ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
         return false;
