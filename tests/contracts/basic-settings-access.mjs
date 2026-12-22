@@ -140,8 +140,10 @@ check("a probe's next time follows the backoff (+" + gap(first) + " s)", gap(fir
 for (const id of ["claude", "nope", "antigravity", "agy", "mock", "cursor", "CODEX", "claude%20"]) {
   await compare("probe " + JSON.stringify(id), "/api/settings/ai/providers/" + id + "/probe", "POST");
 }
+// ppm-rs lists the Claude models by family (ppm/242), TS in its table's order: the same rows either way.
+const byModel = (r) => (Array.isArray(r.body?.data) ? { ...r, body: { ...r.body, data: [...r.body.data].sort((x, y) => String(x.value).localeCompare(String(y.value))) } } : r);
 for (const id of ["claude", "codex", "nope", "antigravity", "agy", "mock", "cursor", "Claude", "claude%20"]) {
-  await compare("models " + id, "/api/settings/ai/providers/" + id + "/models", "GET");
+  await compare("models " + id, "/api/settings/ai/providers/" + id + "/models", "GET", undefined, id === "claude" ? { normalize: byModel } : undefined);
   await compare("effort status " + id, "/api/settings/ai/providers/" + id + "/effort-status", "GET");
 }
 await compare("effort for a model", "/api/settings/ai/providers/claude/effort-status?model=claude-opus-4-6", "GET");
