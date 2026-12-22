@@ -597,7 +597,9 @@ async fn the_clis_own_turn_after_a_failed_one_ends_clean(token: &str) {
     }
     settle(1500).await;
     let titles = titles();
-    assert!(titles.iter().any(|t| t.starts_with("Chat completed")) && !titles.iter().any(|t| t.starts_with("Chat stopped")), "{titles:?}");
+    // With `init` alone the task still runs, so the chat is not done and says nothing yet.
+    assert_eq!(titles.iter().any(|t| t.starts_with("Chat completed")), !token.contains("-init@@"), "{titles:?}");
+    assert!(!titles.iter().any(|t| t.starts_with("Chat stopped")), "{titles:?}");
     let state = rig.server.chats.0.lock().unwrap()[&format!("demo/{}", rig.sid)].state.lock().unwrap().clone();
     assert!(state["turnStop"].is_null(), "{state}");
     assert_eq!(stored(), 0);

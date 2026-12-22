@@ -497,9 +497,10 @@ async fn stop_of_the_turn_before_a_queued_one_is_forgotten(provider: &str) {
     next["queued"] = json!(true);
     f.send(next);
     f.until("the failed turn's end", |e| e["type"] == "done").await;
-    f.until("the queued turn's end", |e| e["type"] == "done").await;
+    let done = f.until("the queued turn's end", |e| e["type"] == "done").await;
     f.assert_no_stop_left(&sid).await;
-    let ends = super::own_turn_tests::turn_ends(&mut lifecycle, &sid);
+    // Codex names a turn's end by its thread, not by the chat.
+    let ends = super::own_turn_tests::turn_ends(&mut lifecycle, done["sessionId"].as_str().unwrap());
     assert_eq!(ends.last(), Some(&(crate::assistant::telegram::ports::Outcome::Done, None)), "{ends:?}");
 }
 
