@@ -4,7 +4,9 @@
  * theme is re-applied) instead of showing the change only after a reload.
  *
  * Only the sections listed here are ever announced. UI preferences (`PUT /ui-prefs`, written on
- * every sidebar drag) and provider probes are not settings changes and announce nothing.
+ * every sidebar drag) and provider probes are not settings changes and announce nothing — except
+ * the few a second device or the PPM Assistant must see live (`escapeStopsTurn`), which announce
+ * `ui-prefs`.
  */
 export const SETTINGS_CHANGED_EVENT = "settings:changed";
 
@@ -16,6 +18,8 @@ export const SETTINGS_EVENT_SECTIONS = [
   // Voice messages, the PPM Assistant's own settings and the design chats' instructions: written
   // from their panes, and by the Assistant's settings tools.
   "voice", "assistant", "design",
+  // The interface preferences that are announced when written (see above).
+  "ui-prefs",
 ] as const;
 
 export type SettingsSection = typeof SETTINGS_EVENT_SECTIONS[number];

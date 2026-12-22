@@ -28,6 +28,7 @@ import {
   clampCustomScale, parseViewStyle, type ViewStyle,
 } from "@/components/remote-desktop/remote-desktop-view-style";
 import { initialVoiceEngine } from "@/lib/speech-to-text-mode";
+import { carryLocalEscapeOff } from "../lib/escape-stop-pref";
 
 export type GitStatusViewMode = "flat" | "tree";
 /** Chat History: every chat on its own row, or AI-opened chats folded under their creator. */
@@ -277,6 +278,8 @@ interface SettingsState {
   /** Hide linked sessions from `chatSessionId`'s list, or show them again. */
   setSessionsUnlinked: (chatSessionId: string, linkedIds: readonly string[], unlinked: boolean, at?: (id: string) => number) => void;
   fetchServerInfo: () => Promise<void>;
+  /** Read the server's UI prefs again (the server announced `ui-prefs`: another device or the Assistant changed one). */
+  refreshUiPrefs: () => Promise<void>;
   /** Re-push the in-memory theme selection to the server (see the action for why). */
   syncThemeToServer: () => Promise<void>;
 }
@@ -508,6 +511,7 @@ function applyServerUiPrefs(data: Record<string, unknown>) {
   if (mcpDismissed) patch.mcpSignInDismissed = mcpDismissed;
   if (isUnlinkMap(data.unlinkedSessions)) patch.unlinkedSessions = data.unlinkedSessions;
   if (typeof data.keepScreenAwake === "boolean") patch.keepScreenAwake = data.keepScreenAwake;
+  if (typeof data.escapeStopsTurn === "boolean") patch.escapeStopsTurn = data.escapeStopsTurn;
   const seenBadges = sanitizeSeenFeatureBadges(data.seenFeatureBadges);
   if (seenBadges) patch.seenFeatureBadges = seenBadges;
   const railPlacements = sanitizeRailPlacements(data.railPlacements);
@@ -851,8 +855,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     set({ logsWrap: on });
   },
 
+  // Server-side, like the other synced prefs: one value on every device, and the PPM Assistant can change it.
   setEscapeStopsTurn: (on) => {
-    persistDevicePref({ escapeStopsTurn: on });
+    persistUiPref({ escapeStopsTurn: on });
     set({ escapeStopsTurn: on });
   },
 
@@ -999,10 +1004,25 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       }
       const uiPrefsJson = await uiPrefsRes.json();
       if (uiPrefsJson.ok && uiPrefsJson.data) {
+        // Read before the server's values are applied: applying writes them over this browser's copy.
+        const localEscape = loadPersistedSettings().escapeStopsTurn;
         applyServerUiPrefs(uiPrefsJson.data as Record<string, unknown>);
+        // A machine that had "Escape stops the AI" off keeps it off: the first read with no server value yet
+        // carries that up instead of letting the default (on) win.
+        const carry = carryLocalEscapeOff(localEscape, (uiPrefsJson.data as Record<string, unknown>).escapeStopsTurn);
+        if (carry === false) pushUiPrefsToServer({ escapeStopsTurn: false });
       }
       // Load imported themes (auth-gated; safe to call when authenticated).
       void get().fetchThemes();
+    } catch {}
+  },
+
+  refreshUiPrefs: async () => {
+    try {
+      const token = getAuthToken();
+      const res = await fetch("/api/settings/ui-prefs", token ? { headers: { Authorization: `Bearer ${token}` } } : {});
+      const json = await res.json();
+      if (json.ok && json.data) applyServerUiPrefs(json.data as Record<string, unknown>);
     } catch {}
   },
 

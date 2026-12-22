@@ -1,6 +1,7 @@
 /**
- * How the chat behaves on this device: the switches PPM took from Claude Code's new look.
- * Device-local, like word wrap: a phone has no Escape key worth trusting.
+ * How the chat behaves: the switches PPM took from Claude Code's new look.
+ * "Escape stops the AI" is kept on the server (one value on every device, and the PPM Assistant can change it);
+ * the other two are device-local, like word wrap.
  */
 import { MessageSquare } from "@/lib/icons";
 import { Button } from "@/components/ui/button";

@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 /// The interface preferences a settings write may send, as `(catalog key, category, label, ui-pref key, spec)`.
-pub(crate) const UI_PREF_WRITES: [&str; 7] = ["tabWrap", "wordWrap", "gutterChanges", "editorTabStyle", "explorerSkin", "keepScreenAwake", "designWindows"];
+pub(crate) const UI_PREF_WRITES: [&str; 8] = ["tabWrap", "wordWrap", "gutterChanges", "editorTabStyle", "explorerSkin", "keepScreenAwake", "designWindows", "escapeStopsTurn"];
 
 fn ui_pref(db: &Connection, key: &str) -> Value {
     db.query_row("SELECT value FROM settings WHERE key='ui_prefs'", [], |r| r.get::<_, String>(0))
@@ -46,6 +46,17 @@ pub(super) fn misc_rows(_db: &Connection) -> Vec<Entry> {
     ] {
         out.push(Base::direct(key, category, label, bool_spec()).with(move |db| ui_pref(db, pref), move |_, v| put("/api/settings/ui-prefs", json!({ pref: v }))));
     }
+    // General → Chat → Escape stops the AI. Direct: harmless and switched back with one call. Unset reads as on, the
+    // default of the switch, so the Assistant never sees "never set" for a switch that is on.
+    out.push(
+        Base::direct("general.escape_stops_turn", "general", "General → Chat → Escape stops the AI", Spec::Boolean).with(
+            |db| match ui_pref(db, "escapeStopsTurn") {
+                Value::Null => json!(true),
+                v => v,
+            },
+            |_, v| put("/api/settings/ui-prefs", json!({"escapeStopsTurn": v})),
+        ),
+    );
     out.push(
         Base::direct("appearance.editor_tab_style", "appearance", "Appearance → Tab style", Spec::Enum {
             values: vec!["default".into(), "boxed".into(), "pill".into()],
@@ -164,6 +175,22 @@ mod tests {
         for key in ["memory.embedding.url", "memory.embedding.model"] {
             assert!(matches!(lookup(&db, key), Lookup::Refused(_)), "{key}");
         }
+    }
+
+    #[test]
+    fn escape_stops_the_ai_is_in_the_catalog_as_a_direct_switch_that_reads_on_until_set() {
+        let db = scratch();
+        let row = entry(&db, "general.escape_stops_turn");
+        assert_eq!((row.read)(&db), json!(true), "never set reads as the default, on");
+        assert_eq!((row.write)(&db, &json!(false)).body, json!({"escapeStopsTurn": false}));
+        assert_eq!(change_tier(&row, &json!(true), &json!(false)), Tier::Direct, "no card for a switch this easy to undo");
+        assert_eq!(change_tier(&row, &json!(false), &json!(true)), Tier::Direct);
+        db.execute("UPDATE settings SET value='{\"escapeStopsTurn\":false}' WHERE key='ui_prefs'", []).unwrap();
+        assert_eq!((row.read)(&db), json!(false), "an off switch reads as off");
+        // The route that carries the write accepts exactly this key, and no neighbour.
+        assert!(UI_PREF_WRITES.contains(&"escapeStopsTurn"));
+        assert_eq!(body_refusal("/api/settings/ui-prefs", &json!({"escapeStopsTurn": false})), None);
+        assert!(body_refusal("/api/settings/ui-prefs", &json!({"escapeStopsTurn": false, "recentOpen": {}})).is_some());
     }
 
     #[test]

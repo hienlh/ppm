@@ -305,6 +305,7 @@ fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
         | "remoteDesktopStatsVisible"
         | "remoteDesktopWarningDismissed"
         | "keepScreenAwake"
+        | "escapeStopsTurn"
         | "railClassic"
         | "jiraEnabled" => v.is_boolean(),
         // Where the user moved rail items (`src/web/lib/rail/rail-model.ts`): item id → place.
@@ -410,6 +411,9 @@ pub async fn prefs(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
     };
     let entries: Vec<(String, Value)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let has_feature_pref = map.contains_key("gutterChanges");
+    // Written on every sidebar drag, UI prefs announce nothing, except the ones another device or the PPM Assistant
+    // must see live: the open pages read the prefs again on `settings:changed {section: "ui-prefs"}`.
+    let announces = map.contains_key("escapeStopsTurn");
     let events = s.events.clone();
     db(s, move |c| {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -481,6 +485,9 @@ pub async fn prefs(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
         tx.commit()?;
         if has_feature_pref && crate::bootstrap::choices::settle_decided_in_settings(c)? {
             let _ = events.send(json!({"type":"feature-intros:changed","change":"settings"}).to_string());
+        }
+        if announces {
+            let _ = events.send(json!({"type":"settings:changed","section":"ui-prefs"}).to_string());
         }
         Ok(ok(current))
     })
@@ -841,6 +848,27 @@ mod ui_prefs_tests {
         put(&server, json!({"seenFeatureBadges": ["assistant", "web-browser"]})).await;
         let answer = put(&server, json!({"seenFeatureBadges": ["assistant", "android"]})).await;
         assert_eq!(answer["data"]["seenFeatureBadges"], json!(["assistant", "web-browser", "android"]));
+    }
+
+    /// "Escape stops the AI" is a server pref: stored, read back, validated as a boolean, and announced to the open
+    /// pages (`settings:changed {section: "ui-prefs"}`) — an ordinary pref announces nothing.
+    #[tokio::test]
+    async fn escape_stops_turn_round_trips_and_is_the_pref_that_announces() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = crate::test_server(dir.path());
+        let mut rx = server.events.subscribe();
+        let answer = put(&server, json!({"escapeStopsTurn": false})).await;
+        assert_eq!(answer["data"]["escapeStopsTurn"], json!(false));
+        let Json(stored) = setting(State(server.clone()), Path("ui-prefs".into())).await.expect("GET ui-prefs");
+        assert_eq!(stored["data"]["escapeStopsTurn"], json!(false), "read back from the server");
+        let event: Value = serde_json::from_str(&rx.try_recv().expect("the write is announced")).unwrap();
+        assert_eq!(event, json!({"type": "settings:changed", "section": "ui-prefs"}));
+        // An ordinary pref, a sidebar drag say, announces nothing.
+        put(&server, json!({"sidebarWidth": 300})).await;
+        assert!(rx.try_recv().is_err(), "a sidebar drag must not announce");
+        // And the pref is a boolean.
+        assert_eq!(valid_ui_pref("escapeStopsTurn", &json!(true)), Some(true));
+        assert_eq!(valid_ui_pref("escapeStopsTurn", &json!("off")), Some(false));
     }
 
     #[test]

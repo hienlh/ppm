@@ -28,6 +28,9 @@ export async function refreshAppWideSettings(section: SettingsSection): Promise<
   } else if (section === "ai") {
     // A chat opened next must not start from the AI settings cached before the change.
     clearChatPreparationCache();
+  } else if (section === "ui-prefs") {
+    // "Escape stops the AI" changed on another device or by the PPM Assistant.
+    await useSettingsStore.getState().refreshUiPrefs();
   }
 }
 
