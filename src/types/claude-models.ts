@@ -46,6 +46,10 @@ export const CLAUDE_MODELS: readonly ClaudeModelOption[] = [
   { value: "claude-haiku-4-5", label: "Claude Haiku 4.5", hint: "cheap", supportedEfforts: NO_CLAUDE_EFFORTS },
 ];
 
+/** What an agent-sdk chat runs on when the settings name no model. Must match the literal in ppm-server
+ *  `chat/socket.rs`. A model list's first row is not it: ppm-rs orders the list by family. */
+export const DEFAULT_CLAUDE_MODEL = "claude-opus-5-5";
+
 /** Model IDs accepted by config validation. */
 export const CLAUDE_MODEL_IDS: readonly string[] = CLAUDE_MODELS.map((m) => m.value);
 
