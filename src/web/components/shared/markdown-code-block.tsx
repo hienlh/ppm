@@ -117,7 +117,7 @@ export function MdPre({ children, node, ...rest }: any) {
           )}
         </div>
       )}
-      <CodeBlockRunOutput state={blockRun.state} onStop={blockRun.stop} onClose={blockRun.close} />
+      <CodeBlockRunOutput state={blockRun.state} projectName={projectName} onStop={blockRun.stop} onClose={blockRun.close} />
     </div>
   );
 }

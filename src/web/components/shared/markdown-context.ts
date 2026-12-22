@@ -69,3 +69,6 @@ export const useMdContext = () => useContext(MdContext);
  * Assistant's project name when it is given one.
  */
 export const AssistantContentContext = createContext(false);
+
+/** The tab id of the chat drawing this Markdown; undefined outside a chat. */
+export const ChatTabIdContext = createContext<string | undefined>(undefined);
