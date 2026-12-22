@@ -59,6 +59,7 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
         .unwrap_or("");
     let error = matches!(status, "declined" | "failed")
         || item["exitCode"].as_i64().is_some_and(|c| c != 0);
+    let mut mcp = None;
     let (tool, input, output) = match kind {
         "commandExecution" => {
             let raw = item["command"].as_str().unwrap_or("");
@@ -99,7 +100,7 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
             item["path"].as_str().unwrap_or("").to_owned(),
         ),
         "mcpToolCall" => (
-            "MCP",
+            mcp.insert(mcp_tool_name(item)).as_str(),
             json!({"server":item["server"],"tool":item["tool"],"arguments":item["arguments"]}),
             item["result"].to_string(),
         ),
@@ -120,8 +121,27 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
     Some(result)
 }
 
+/// The name of an MCP call's card, `<server>:<tool>` as TS sends it: the web reads PPM's own tools by it, live and
+/// in a reopened chat.
+pub(crate) fn mcp_tool_name(item: &Value) -> String {
+    format!(
+        "{}:{}",
+        item["server"].as_str().unwrap_or("mcp"),
+        item["tool"].as_str().unwrap_or("tool")
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_mcp_call_is_named_by_server_and_tool() {
+        let item = json!({"type":"mcpToolCall","id":"m","server":"ppm_tabs","tool":"memory_read","arguments":{"id":"m-1"}});
+        let ev = super::item_event("item/started", &item).unwrap();
+        assert_eq!(ev["tool"], "ppm_tabs:memory_read");
+        assert_eq!(ev["input"], json!({"server":"ppm_tabs","tool":"memory_read","arguments":{"id":"m-1"}}));
+        assert_eq!(super::item_event("item/started", &json!({"type":"mcpToolCall","id":"m"})).unwrap()["tool"], "mcp:tool");
+    }
+
     #[test]
     fn a_completed_agent_message_with_questions_is_shown_live_as_an_inline_question() {
         // Codex 0.177.4's `request_user_input_async`: questions named `title`, the message delivered `async`.

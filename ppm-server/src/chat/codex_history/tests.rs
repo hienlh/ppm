@@ -541,3 +541,16 @@ fn an_indexed_search_reads_a_rollout_header_again_only_once_the_file_changed() {
     File::options().write(true).open(&path).unwrap().set_modified(at + std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(find_rollout_indexed(&dir, "t-want", "/w", &index), Some(path));
 }
+
+#[test]
+fn a_reopened_mcp_call_is_the_card_the_live_turn_showed() {
+    let call = json!({"type": "McpToolCall", "id": "m1", "server": "ppm_tabs", "tool": "memory_read", "status": "completed",
+        "arguments": {"id": "m-1", "token": "abcdefghijklmnop"}, "result": {"content": [{"type": "text", "text": "body"}]}});
+    let out = run(&[ev("t1", json!({"type": "user_message", "message": "go"})), item("t2", call)], Mode::default());
+    let events = out[1]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], json!({"type": "tool_use", "tool": "ppm_tabs:memory_read", "toolUseId": "m1",
+        "input": {"server": "ppm_tabs", "tool": "memory_read", "arguments": {"id": "m-1", "token": "***"}}}));
+    assert_eq!(events[1]["output"], r#"{"content":[{"type":"text","text":"body"}]}"#);
+    assert_eq!(events[1]["isError"], false);
+}
