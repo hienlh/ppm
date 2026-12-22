@@ -102,6 +102,9 @@ export function permissionRank(mode: string | null | undefined): number {
 export const isPermissionEscalation = (senderMode: string | null | undefined, targetMode: string | null | undefined): boolean =>
   permissionRank(targetMode) > permissionRank(senderMode);
 
+/** The kinds of work a creator may declare for a new chat. */
+export const SESSION_WORK_KINDS = ["media", "script", "codex-only", "code", "test", "review", "ops"] as const;
+
 /** An AI asks to create a session; shown in the asking session. */
 export interface SessionCollabCreateApproval {
   kind: "create";
@@ -127,6 +130,12 @@ export interface SessionCollabCreateApproval {
   manager?: true;
   /** The new chat is a Design chat for this existing design. */
   design?: { slug: string; title: string };
+  /** What the creator says the work is (one of `SESSION_WORK_KINDS`), when the chat was asked for on Codex. */
+  workKind?: string;
+  /** Why only Codex can do it, in the creator's words. */
+  kindReason?: string;
+  /** Asked for on `from`, but PPM starts it on `to`, and why. */
+  routed?: { from: string; to: string; reason: string };
   /**
    * The new chat gets more rights than the chat asking for it (its project starts chats in a higher
    * mode): the card says so, is answered once, and is never approved by a remembered rule.
@@ -305,7 +314,10 @@ export type SessionCollabAnswer = (typeof SESSION_COLLAB_ANSWERS)[number];
 export const isSessionCollabAnswer = (value: unknown): value is SessionCollabAnswer =>
   (SESSION_COLLAB_ANSWERS as readonly unknown[]).includes(value);
 
-/** Narrows an approval event's input to a session-collaboration one, or null. */
+/**
+ * Narrows an approval event's input to a session-collaboration one, or null. A create on Codex once
+ * carried its kind of work in `kind`; such a card is read as the create it is.
+ */
 export function sessionCollabApprovalInput(tool: string, input: unknown): SessionCollabApprovalInput | null {
   if (tool !== SESSION_COLLAB_APPROVAL || !input || typeof input !== "object") return null;
   const kind = (input as { kind?: unknown }).kind;
@@ -319,6 +331,10 @@ export function sessionCollabApprovalInput(tool: string, input: unknown): Sessio
     const c = input as { design?: unknown; opensAt?: unknown; days?: unknown };
     return typeof c.design === "string" && typeof c.opensAt === "string" && typeof c.days === "number"
       ? input as SessionCollabApprovalInput : null;
+  }
+  if ((SESSION_WORK_KINDS as readonly unknown[]).includes(kind)) {
+    return typeof (input as { title?: unknown }).title === "string"
+      ? { ...input, kind: "create", workKind: kind } as SessionCollabCreateApproval : null;
   }
   return kind === "create" || kind === "pair_limit" || kind === "escalation" || kind === "message" || kind === "browser"
     ? input as SessionCollabApprovalInput : null;

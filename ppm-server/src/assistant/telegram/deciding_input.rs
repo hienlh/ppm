@@ -214,9 +214,27 @@ fn summary_facts(summary: &Value) -> Vec<(String, String)> {
     facts
 }
 
+/// What the creator of a Codex chat said its work is, and whether the Codex week's reserve sends it to Claude instead.
+/// An older card carries the work kind in `kind`.
+fn work_facts(input: &Value) -> Vec<(String, String)> {
+    let mut facts = vec![];
+    let named = input["workKind"].as_str().or_else(|| input["kind"].as_str().filter(|k| *k != "create"));
+    if let Some(kind) = named {
+        let label = crate::accounts::chat_work_kind::label(kind);
+        let value = input["kindReason"].as_str().filter(|r| !r.is_empty()).map_or(label.to_owned(), |r| format!("{label} ({r})"));
+        facts.push(("Kind of work".to_owned(), value));
+    }
+    if input["routed"].is_object() {
+        let (from, to) = (provider_label(&input["routed"]["from"]), provider_label(&input["routed"]["to"]));
+        let reason = input["routed"]["reason"].as_str().unwrap_or("");
+        facts.push(("Provider".to_owned(), format!("Asked for on {from}, starts on {to}. {reason}").trim_end().to_owned()));
+    }
+    facts
+}
+
 /// What a session-tool card says (`collabDecidingParts`): title, facts, body and the body's heading.
 fn collab_parts(input: &Value) -> (String, Vec<(String, String)>, String, Option<&'static str>) {
-    let kind = input["kind"].as_str().unwrap_or("");
+    let kind = crate::collab::approval_card_kind(input["kind"].as_str().unwrap_or(""));
     let p = |a: &Value| -> String { js(a) };
     match kind {
         "schedule" | "org" | "mode" => {
@@ -251,6 +269,7 @@ fn collab_parts(input: &Value) -> (String, Vec<(String, String)>, String, Option
                 fact("Project", &input["projectName"]),
                 vec![("Design".to_owned(), format!("{} (designs/{})", p(&input["design"]["title"]), p(&input["design"]["slug"]))), ("Title".to_owned(), p(&input["title"]))],
                 vec![("Model".to_owned(), input["model"].as_str().map_or("the provider's default".to_owned(), str::to_owned))],
+                work_facts(input),
                 mode_facts(&input["permissionMode"], &input["modeSource"], &input["moreRightsThanCreator"]["creatorMode"]),
             ]
             .concat(),
@@ -266,6 +285,7 @@ fn collab_parts(input: &Value) -> (String, Vec<(String, String)>, String, Option
             [
                 fact("Project", &input["projectName"]),
                 vec![("Title".to_owned(), p(&input["title"])), ("Model".to_owned(), input["model"].as_str().map_or("the provider's default".to_owned(), str::to_owned))],
+                work_facts(input),
                 mode_facts(&input["permissionMode"], &input["modeSource"], &input["moreRightsThanCreator"]["creatorMode"]),
             ]
             .concat(),
@@ -337,7 +357,7 @@ fn collab_input<'a>(tool: &str, input: &'a Value) -> Option<&'a Value> {
     if tool != SESSION_COLLAB_APPROVAL || !input.is_object() {
         return None;
     }
-    match input["kind"].as_str()? {
+    match crate::collab::approval_card_kind(input["kind"].as_str()?) {
         "schedule" | "org" | "mode" => (input["summary"].is_object() && input["summary"]["headline"].is_string()).then_some(input),
         "spec_manager" => input["projectName"].is_string().then_some(input),
         "design_share" => (input["design"].is_string() && input["opensAt"].is_string()).then_some(input),
@@ -484,4 +504,48 @@ fn summary_deciding(summary: &Value) -> Deciding {
     d.complete = review.is_none();
     d.reason = review;
     finish(d, &Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(input: Value) -> Deciding {
+        deciding_input(&json!({"tool": SESSION_COLLAB_APPROVAL, "input": input}))
+    }
+
+    fn fact_of<'a>(d: &'a Deciding, label: &str) -> Option<&'a str> {
+        d.facts.iter().find(|(l, _)| l == label).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn a_codex_create_names_provider_title_model_work_and_task() {
+        let d = read(json!({"kind":"create","title":"Cut the promo","providerId":"codex","model":"gpt-6-astra","task":"Render the video","depth":1,"workKind":"media","kindReason":"needs image generation"}));
+        assert_eq!(d.title, "Open a new Codex session and give it this task");
+        assert_eq!(fact_of(&d, "Title"), Some("Cut the promo"));
+        assert_eq!(fact_of(&d, "Model"), Some("gpt-6-astra"));
+        assert_eq!(fact_of(&d, "Kind of work"), Some("Images, video or audio (needs image generation)"));
+        assert_eq!((d.text.as_str(), d.label.as_deref(), d.complete), ("Render the video", Some("Task"), true));
+    }
+
+    #[test]
+    fn a_create_moved_to_claude_says_where_it_was_asked_for_and_why() {
+        let d = read(json!({"kind":"create","title":"Fix it","providerId":"claude","model":null,"task":"fix","depth":1,"workKind":"code","routed":{"from":"codex","to":"claude","reason":"Codex reserve reached: 75%"}}));
+        assert_eq!(fact_of(&d, "Provider"), Some("Asked for on Codex, starts on Claude. Codex reserve reached: 75%"));
+        assert_eq!(fact_of(&d, "Kind of work"), Some("Code"));
+    }
+
+    #[test]
+    fn an_older_card_with_the_work_kind_in_kind_reads_as_the_same_create() {
+        let old = read(json!({"kind":"code","title":"Fix it","providerId":"codex","model":null,"task":"fix","depth":1}));
+        let new = read(json!({"kind":"create","workKind":"code","title":"Fix it","providerId":"codex","model":null,"task":"fix","depth":1}));
+        assert_eq!(old, new);
+        assert_eq!(old.title, "Open a new Codex session and give it this task");
+    }
+
+    #[test]
+    fn a_plain_claude_create_has_no_work_line() {
+        let d = read(json!({"kind":"create","title":"Fix it","providerId":"claude","model":null,"task":"fix","depth":1}));
+        assert_eq!((fact_of(&d, "Kind of work"), fact_of(&d, "Provider")), (None, None));
+    }
 }

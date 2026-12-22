@@ -1,10 +1,10 @@
 /**
  * The words of a session-collaboration card that depend on what the card carries: each answer's
- * button label and the pair-limit card's count. Kept apart from the card component so they are
+ * button label, the pair-limit card's count and a create card's kind of work. Kept apart from the card component so they are
  * tested without React.
  */
 import type {
-  SessionCollabAnswer, SessionCollabApprovalInput, SessionCollabPairLimitApproval,
+  SessionCollabAnswer, SessionCollabApprovalInput, SessionCollabCreateApproval, SessionCollabPairLimitApproval,
 } from "../../shared/session-collab";
 
 export function answerLabel(input: SessionCollabApprovalInput, answer: SessionCollabAnswer): string {
@@ -22,4 +22,21 @@ export function pairLimitCountText(input: Pick<SessionCollabPairLimitApproval, "
     ? `in the last ${input.windowMinutes} minute${input.windowMinutes === 1 ? "" : "s"}`
     : "since you last wrote in either";
   return `have sent each other ${input.sent} of ${input.limit} automatic messages ${counted}.`;
+}
+
+const WORK_KIND_LABELS: Record<string, string> = {
+  media: "Images, video or audio",
+  script: "Script writing",
+  "codex-only": "Only Codex can do it",
+  code: "Code",
+  test: "Tests",
+  review: "Review",
+  ops: "Operations",
+};
+
+/** What the creator says the work is, with its reason when it gave one; null when the card says nothing. */
+export function workKindText(input: Pick<SessionCollabCreateApproval, "workKind" | "kindReason">): string | null {
+  if (!input.workKind) return null;
+  const label = WORK_KIND_LABELS[input.workKind] ?? input.workKind;
+  return input.kindReason ? `${label} (${input.kindReason})` : label;
 }

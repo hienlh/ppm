@@ -473,7 +473,10 @@ where
         let bypass_unallowed = more_rights.is_some()
             && perm_mode == "bypassPermissions"
             && !pm::project_bypass_allowed(db, &target_project);
-        let ask=is_assistant || (settings["askBeforeCreate"]!=false && !db.query_row("SELECT EXISTS(SELECT 1 FROM collab_create_grants WHERE session=?)",[&parent.original],|r|r.get::<_,bool>(0))?);
+        // The user can let a project's manager chat create chats without asking. That covers its creates only, and
+        // only a chat with no more rights than the manager has: more is the user's to give, on a card.
+        let manager_unasked = caller_is_manager && settings["askBeforeManagerCreate"] == false && more_rights.is_none();
+        let ask=is_assistant || (settings["askBeforeCreate"]!=false && !manager_unasked && !db.query_row("SELECT EXISTS(SELECT 1 FROM collab_create_grants WHERE session=?)",[&parent.original],|r|r.get::<_,bool>(0))?);
         let max=super::collab_setting(&ai,"maxRunningSpawned") as usize;
         let mut q=db.prepare("SELECT child FROM chat_spawns JOIN chat_sessions s ON s.id=child WHERE s.project=?")?;
         let mut slots=state.spawn_slots.0.lock().unwrap();
@@ -523,9 +526,10 @@ where
                 card["permissionMode"] = json!(perm_mode);
             }
         }
-        // The kind is the creator's own word and the chip the user judges it by.
+        // What the creator says the work is, for the user to judge the provider by. Never in `kind`: that names what the
+        // card asks, and every reader, remembered rule and answer keys on it.
         if provider == "codex" || routing.is_some() {
-            card["kind"] = json!(declared_kind);
+            card["workKind"] = json!(declared_kind);
             if let Some(reason) = &kind_reason {
                 card["kindReason"] = json!(reason);
             }
@@ -1400,3 +1404,7 @@ mod tests {
 #[cfg(test)]
 #[path = "create_kind_tests.rs"]
 mod kind_tests;
+
+#[cfg(test)]
+#[path = "create_approval_tests.rs"]
+mod approval_tests;

@@ -571,6 +571,7 @@ pub(crate) fn ensure_codex_config_entry_db(
         },
         "session_collab": {
             "askBeforeCreate": true,
+            "askBeforeManagerCreate": true,
             "maxDepth": 3,
             "maxAutoMessagesPerPair": 20,
             "maxRunningSpawned": 5,

@@ -276,7 +276,7 @@ fn collab_input<'a>(tool: &str, input: &'a Value) -> Option<&'a serde_json::Map<
         return None;
     }
     let map = input.as_object()?;
-    match map.get("kind").and_then(Value::as_str)? {
+    match crate::collab::approval_card_kind(map.get("kind").and_then(Value::as_str)?) {
         "schedule" | "org" => map
             .get("summary")
             .and_then(Value::as_object)
@@ -295,7 +295,7 @@ fn collab_input<'a>(tool: &str, input: &'a Value) -> Option<&'a serde_json::Map<
 /// Port of TS `collabApprovalTitle` (`src/services/notification-format.ts`).
 pub fn collab_approval_title(input: &serde_json::Map<String, Value>) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
-    match s("kind") {
+    match crate::collab::approval_card_kind(s("kind")) {
         "create" if input.get("manager").and_then(Value::as_bool) == Some(true) => {
             let proj = input
                 .get("projectName")
@@ -358,7 +358,7 @@ pub fn describe_approval_input(tool: &str, input: &Value) -> (Option<String>, Op
     }
     if let Some(collab) = collab_input(tool, input) {
         let s = |k: &str| collab.get(k).and_then(Value::as_str).unwrap_or("");
-        let detail = match s("kind") {
+        let detail = match crate::collab::approval_card_kind(s("kind")) {
             "create" => s("task").to_owned(),
             "escalation" | "message" => s("message").to_owned(),
             "schedule" | "org" => "Open the chat in PPM to read it and answer.".to_owned(),
@@ -1171,6 +1171,18 @@ mod tests {
         assert_eq!(payload.title, "AI wants to open a session: Worker");
         assert_eq!(payload.body, "proj — Lead");
         assert_eq!(payload.detail.as_deref(), Some("Run tests"));
+
+        // A create on Codex reads the same, also in the older shape with the work kind in `kind`.
+        for input in [
+            json!({"kind": "create", "workKind": "code", "title": "Worker", "providerId": "codex", "task": "Run tests"}),
+            json!({"kind": "code", "title": "Worker", "providerId": "codex", "task": "Run tests"}),
+        ] {
+            let card = json!({"requestId": "c2", "tool": "ppm:session_collab", "input": input});
+            let (kind, payload) = approval_payload("proj", "s1", "claude", Some("Lead"), &card);
+            assert_eq!(kind, "collab_approval");
+            assert_eq!(payload.title, "AI wants to open a session: Worker");
+            assert_eq!(payload.detail.as_deref(), Some("Run tests"));
+        }
 
         // Provider Bash command uses code style.
         let bash_card = json!({

@@ -86,6 +86,7 @@ The TypeScript catalog has neither; they were added on Rust for the Assistant (p
 | `collab.pair_limit_on` | on/off | `PUT /api/settings/ai` `session_collab.pairLimitOn` | Off always asks; on needs no card in Full mode. |
 | `collab.max_auto_messages_per_pair` | 1..200 | `session_collab.maxAutoMessagesPerPair` | Raising always asks; lowering needs no card in Full mode. |
 | `collab.pair_limit_window_minutes` | 5..1440 | `session_collab.pairLimitWindowMinutes` | Shortening always asks (more messages get through); lengthening needs no card in Full mode. |
+| `collab.ask_before_manager_create` | on/off | `session_collab.askBeforeManagerCreate` | Off always asks; on needs no card in Full mode. Off: a project's manager chat creates chats without asking, unless the new chat would get more rights than the manager. |
 | `collab.projects.<project>.max_auto_messages_per_pair` | 0..200 or `null` | `session_collab.projectPairLimits` | Asks whenever what applies afterwards is looser. |
 | `collab.pairs.<id>\|<id>.max_auto_messages_per_pair` | 0..200 or `null` | `session_collab.pairLimits` | As above, measured against the pair's project. |
 | `approvals.rules.<rule id>` | on while the rule exists | `DELETE /api/approval-rules/:id`, `POST /api/approval-rules/:id/restore` | Removing needs no card in Full mode; putting one back always asks. |

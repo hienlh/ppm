@@ -4,14 +4,14 @@ use super::*;
 
 /// 2026-12-08 10:00Z, in a week that resets 2026-12-14.
 const MID_WEEK: i64 = 1_796_724_000_000;
-const CALLER: &str = "22222222-2222-4222-8222-222222222222";
+pub(super) const CALLER: &str = "22222222-2222-4222-8222-222222222222";
 
 fn weekly(used: f64) -> Value {
     json!({"sevenDay":used,"weekly":{"utilization":used,"windowHours":168.0,"resetsAt":"2026-12-14T00:00:00Z"}})
 }
 
 /// `world_with` and a 30% reserve on `c0`, as the user's own setting gives it.
-fn world(dir: &std::path::Path, parent_provider: &str, used: f64) -> Server {
+pub(super) fn world(dir: &std::path::Path, parent_provider: &str, used: f64) -> Server {
     world_with(dir, parent_provider, used, Some(30))
 }
 
@@ -44,7 +44,7 @@ fn world_with(dir: &std::path::Path, parent_provider: &str, used: f64, reserve: 
     server
 }
 
-async fn create(server: &Server, args: Value) -> Result<Value, Failure> {
+pub(super) async fn create(server: &Server, args: Value) -> Result<Value, Failure> {
     let out = call_with_deliver(
         server.clone(),
         "demo".into(),
