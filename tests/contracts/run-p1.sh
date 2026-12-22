@@ -63,9 +63,10 @@ case "$suite" in p5-accounts|p10-account-switch) default_ts_ref=a6dbd94859d3cc88
 # basic-chat and basic-settings-access compare the Claude model list, which carries Opus 5.6 and Sonnet 5.6 (ppm/235) on
 # ~/Projects/ppm feat/p235-ts-models (2541da621, on top of a6dbd9485) and not yet in the pinned TS.
 case "$suite" in basic-chat|basic-settings-access) default_ts_ref=2541da62147da99006b9beb1762cb288768e1c5e ;; esac
-# p10-settings reads 76b70b9d1 (the case at the top), which has no Opus 5.6 / Sonnet 5.6, and compares /api/settings/ai/providers/claude/models:
+# p10-settings reads 76b70b9d1 (the case at the top) and p7-http b22b8718, neither has Opus 5.6 / Sonnet 5.6, and they compare the Claude model list
+# (/api/settings/ai/providers/claude/models; the extension API's ai.listModels):
 # the same TS change (ppm/235) on top of 76b70b9d1, ~/Projects/ppm feat/p235-ts-models-p10.
-case "$suite" in p10-settings) default_ts_ref=5e20b64f0ff85c0f9f8c51c518dc4f7ec2fdaf6c ;; esac
+case "$suite" in p10-settings|p7-http) default_ts_ref=5e20b64f0ff85c0f9f8c51c518dc4f7ec2fdaf6c ;; esac
 # The shell change tracker's suite reads d9655127, the ref G1 (docs/gaps.md) was ported from.
 case "$suite" in basic-provider-shell-capture) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;; esac
 # p8-org reads ppm/8 (option A: the project layer is the manager's own rules, reaching the manager chat alone),
