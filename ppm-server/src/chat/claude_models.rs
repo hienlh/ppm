@@ -5,8 +5,9 @@
 //!   grows (a model the CLI stops naming stays: Settings still holds it and `PATCH /api/settings/ai` validates against
 //!   this list), up to `MAX_REMEMBERED` entries, the oldest dropped first; `order` is the ids of the CLI's latest answer
 //!   in its own order (aliases resolved), replaced by each answer, so the order follows the CLI and no row ever goes.
-//! * Order of the picker: families in the CLI's order; in each, the CLI's models first, then the rest of the family in
-//!   table order; families the CLI never named, then, in table order. With no `order` it is the table alone.
+//! * Order of the picker: Opus first, always (ppm/242: the CLI's order differs per account), then the other families in
+//!   the CLI's order; in each, the CLI's models first, then the rest of the family in table order; families the CLI never
+//!   named, then, in table order. `order` is stored as the CLI gave it. With no `order` it is the table alone.
 //! * Only models the hard table does not carry are stored in `models`; for the others the hard entry (label, efforts) wins.
 //! * A missing or unreadable file is the hard table alone. Nothing here is awaited while the lock is held.
 use regex::Regex;
@@ -255,7 +256,7 @@ pub(crate) fn remember(home: &Path, init_models: &Value) -> bool {
     })
 }
 
-/// The list the model pickers show: the CLI's order over the table (see the module doc). The table and every
+/// The list the model pickers show: Opus, then the CLI's order over the table (see the module doc). The table and every
 /// remembered model each appear once, whatever the order holds.
 pub(crate) fn list(home: &Path) -> Vec<Value> {
     let Mem { extras, order } = with_state(home, |m| Mem { extras: m.extras.clone(), order: m.order.clone() });
@@ -277,7 +278,7 @@ pub(crate) fn list(home: &Path) -> Vec<Value> {
     if order.is_empty() {
         return base;
     }
-    let mut families: Vec<&str> = Vec::new();
+    let mut families: Vec<&str> = vec!["opus"];
     for id in &order {
         if !families.contains(&family(id)) {
             families.push(family(id));
@@ -404,14 +405,44 @@ mod tests {
     }
 
     #[test]
-    fn the_model_the_cli_calls_its_default_leads_and_the_first_place_of_an_id_wins() {
+    fn opus_leads_the_order_a_subscription_login_gives_and_the_other_families_keep_it() {
+        let h = home();
+        // Live, 22/12/2026: the CLI's answer starts with Sonnet, so Sonnet's family would lead.
+        assert!(remember(h.path(), &json!([
+            {"value": "default", "resolvedModel": "claude-sonnet-5-6"},
+            {"value": "fable", "resolvedModel": "claude-fable-5-2"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-6"},
+            {"value": "haiku", "resolvedModel": "claude-haiku-5-5"},
+        ])));
+        assert_eq!(values(h.path()), [
+            "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+            "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+            "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+            "claude-haiku-5-5", "claude-haiku-4-5",
+        ]);
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(h.path().join(FILE)).unwrap()).unwrap();
+        assert_eq!(stored["order"], json!(["claude-sonnet-5-6", "claude-fable-5-2", "claude-opus-5-6", "claude-haiku-5-5"]), "the file keeps the CLI's order");
+        each_row_once(h.path());
+    }
+
+    #[test]
+    fn with_no_opus_in_the_cli_answer_the_table_opus_rows_still_lead() {
+        let h = home();
+        assert!(remember(h.path(), &json!([{"value": "claude-sonnet-5-6"}, {"value": "claude-haiku-5-5"}])));
+        let all = values(h.path());
+        assert_eq!(all[..7], ["claude-opus-5-5", "claude-opus-5-6", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-5-6"]);
+        each_row_once(h.path());
+    }
+
+    #[test]
+    fn the_model_the_cli_calls_its_default_leads_the_families_after_opus_and_the_first_place_of_an_id_wins() {
         let h = home();
         let mut answer = cli_354();
         answer[0]["resolvedModel"] = json!("claude-sonnet-5-6");
         assert!(remember(h.path(), &answer));
         let all = values(h.path());
-        assert_eq!(all[0], "claude-sonnet-5-6", "the default entry comes first, so its family does");
-        assert_eq!(all[4], "claude-opus-5-6", "opus follows its family's turn");
+        assert_eq!(all[0], "claude-opus-5-6", "opus leads whatever the CLI calls its default");
+        assert_eq!(all[6], "claude-sonnet-5-6", "the default entry comes first, so its family follows opus");
         assert_eq!(all.iter().filter(|v| *v == "claude-sonnet-5-6").count(), 1);
         each_row_once(h.path());
     }
@@ -421,7 +452,7 @@ mod tests {
         let h = home();
         assert!(remember(h.path(), &json!([{"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001"}, {"value": "opus", "resolvedModel": "claude-opus-5-6"}])));
         let all = values(h.path());
-        assert_eq!((all[0].as_str(), all[1].as_str(), all[2].as_str()), ("claude-haiku-4-5", "claude-haiku-5-5", "claude-opus-5-6"), "haiku 4.5 leads its family, then its family-mate; opus next");
+        assert_eq!((all[0].as_str(), all[6].as_str(), all[7].as_str()), ("claude-opus-5-6", "claude-haiku-4-5", "claude-haiku-5-5"), "opus, then haiku 4.5 leads its family and its family-mate follows");
         assert_eq!(all.len(), HARD.len(), "the snapshot is not a new row");
         each_row_once(h.path());
     }
@@ -449,7 +480,7 @@ mod tests {
         let h = home();
         std::fs::write(h.path().join(FILE), r#"{"models":[],"order":["claude-ghost-9","bad id","claude-sonnet-5-6","claude-sonnet-5-6",7,"claude-haiku-4-5"]}"#).unwrap();
         let all = values(h.path());
-        assert_eq!((all[0].as_str(), all[4].as_str()), ("claude-sonnet-5-6", "claude-haiku-4-5"));
+        assert_eq!((all[0].as_str(), all[6].as_str(), all[10].as_str()), ("claude-opus-5-5", "claude-sonnet-5-6", "claude-haiku-4-5"));
         each_row_once(h.path());
     }
 
@@ -495,7 +526,7 @@ mod tests {
         assert!(remember(h.path(), &json!([{"value": "claude-sonnet-5-5-20260101"}])));
         assert_eq!(values(h.path()).len(), HARD.len());
         assert_eq!(with_state(h.path(), |m| m.extras.len()), 0);
-        assert_eq!(values(h.path())[0], "claude-sonnet-5-5");
+        assert_eq!(values(h.path())[6], "claude-sonnet-5-5", "first of its family, after opus");
     }
 
     #[test]
