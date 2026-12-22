@@ -3091,10 +3091,11 @@ pub async fn run_supervisor(
     #[cfg(windows)]
     if let Ok(user_home) = autostart::user_home_dir() {
         if !autostart::is_isolated_home(&user_home) {
+            // A run stuck under an older definition (no time limit, IgnoreNew) would keep skipping every check. Looked
+            // for on every start, not only the one that re-registers the task, at once and then once a minute for 10
+            // minutes; ended only when proven stuck (`stuck_task_run`).
+            stuck_task_run::watch_stuck_runs(home.clone(), autostart::get_vbs_path(&user_home));
             if let Some(stale_cfg) = autostart::stale_windows_task_config(&user_home) {
-                // A run stuck under the old definition (no time limit, IgnoreNew) would keep skipping every check;
-                // ended only when proven stuck and outside this supervisor's ancestry (`stuck_task_run`).
-                stuck_task_run::end_stuck_runs(&home, &autostart::get_vbs_path(&user_home));
                 match autostart::enable_autostart(
                     &user_home,
                     &exe_path,

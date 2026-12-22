@@ -4,23 +4,61 @@
 //! second. Without VBScript (new Windows 11 installs), or when that start fails, wscript waits on an error box instead,
 //! and with `IgnoreNew` and no time limit that one run blocks every later check for good. When this build re-registers
 //! such a task (`autostart::stale_windows_task_config`), the new definition runs a JScript launcher with errors kept
-//! quiet and limits a run to 5 minutes, but a run already stuck keeps going under the old one. So the supervisor ends
-//! it, by exact PID and only when proven stuck:
+//! quiet and limits a run to 5 minutes, but a run already stuck keeps going under the old one (`PT0S`, no limit), and
+//! while it holds the task no check runs at all. So every supervisor start of a non-isolated Windows home looks for it
+//! at once and then once a minute for 10 minutes (`watch_stuck_runs`): a run 0.27's task started seconds before the
+//! hand-over is too young at the first look and old enough at a later one (seen in Windows Sandbox, ppm/394). It ends a
+//! run by exact PID and only when proven stuck:
 //!
 //! - it is `wscript.exe` running this machine's `run-ppm.vbs` (its command line names that file);
-//! - it has run for over 2 minutes and has no live child (a working run is gone within a second);
+//! - it has run for over 2 minutes and has no live child (a working run is gone within a second, even on a slow
+//!   machine);
 //! - it is not this supervisor or any of its ancestors, so a run that (indirectly) started this supervisor is never
 //!   touched;
-//! - this supervisor is in no job, so ending a process cannot reach it through a job's kill-on-close.
+//! - it cannot share a job with this supervisor: this supervisor is in no job, or the run is in none
+//!   (`IsProcessInJob`). Ending a process never closes a job by itself, but a run sharing this supervisor's job is
+//!   left alone all the same.
 //!
-//! Anything not proven is left alone and logged; the 5-minute limit takes care of it from then on. `schtasks /End` is
-//! not used: it ends every instance of the task, whatever started from it.
+//! Anything not proven is left alone and logged. `schtasks /End` is not used: it ends every instance of the task,
+//! whatever started from it.
 use crate::win_proc_tree::reaper::ProcessEntry;
 use std::path::Path;
 
 /// A working run exits within a second; one older than this is stuck.
 #[cfg_attr(not(windows), allow(dead_code))]
 const STUCK_AFTER_100NS: u64 = 2 * 60 * 10_000_000;
+
+/// How often, and how many times, the supervisor looks for a stuck run after it starts (`watch_stuck_runs`): at once,
+/// then once a minute for 10 minutes. Not for good: only a run started under an older task definition can be stuck
+/// for long, and this build's own runs are stopped by the task's 5-minute limit.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WATCH_EVERY_SECS: u64 = 60;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WATCH_LOOKS: u32 = 11;
+
+/// The watcher's loop: `look` at once and after each `wait`, `WATCH_LOOKS` times in all, stopping early when a look
+/// answers false (it must not try again).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn watch_loop(mut look: impl FnMut(u32) -> bool, mut wait: impl FnMut()) -> u32 {
+    let mut looks = 0;
+    for n in 0..WATCH_LOOKS {
+        if n > 0 {
+            wait();
+        }
+        looks += 1;
+        if !look(n) {
+            break;
+        }
+    }
+    looks
+}
+
+/// Whether a stuck run may be ended given what is known of jobs: never when both this supervisor and the run are in a
+/// job (they might share one), nor when either cannot be read.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn may_end_given_jobs(supervisor_in_job: Option<bool>, run_in_job: Option<bool>) -> bool {
+    matches!((supervisor_in_job, run_in_job), (Some(false), _) | (Some(true), Some(false)))
+}
 
 /// PIDs of this process and its ancestors, following each parent only while it was created before its child (a
 /// reused PID ends the chain).
@@ -69,16 +107,44 @@ pub(crate) fn stuck_runs(
         .collect()
 }
 
+#[link(name = "kernel32")]
 #[cfg(windows)]
-fn in_job() -> Option<bool> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn IsProcessInJob(process: *mut std::ffi::c_void, job: *mut std::ffi::c_void, result: *mut i32) -> i32;
-    }
+extern "system" {
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn IsProcessInJob(process: *mut std::ffi::c_void, job: *mut std::ffi::c_void, result: *mut i32) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+    fn GetProcessTimes(
+        process: *mut std::ffi::c_void,
+        creation: *mut u64,
+        exit: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+/// Whether this process runs in a job; `None` when that cannot be read.
+#[cfg(windows)]
+fn self_in_job() -> Option<bool> {
     let mut result = 0i32;
     let ok = unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut result) };
     (ok != 0).then_some(result != 0)
+}
+
+/// Whether `pid` (created at `created_100ns`, checked on the opened handle) runs in a job; `None` when unreadable.
+#[cfg(windows)]
+fn process_in_job(pid: u32, created_100ns: u64) -> Option<bool> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    let same = unsafe { GetProcessTimes(handle, &mut c, &mut e, &mut k, &mut u) } != 0 && c == created_100ns;
+    let mut result = 0i32;
+    let ok = same && unsafe { IsProcessInJob(handle, std::ptr::null_mut(), &mut result) } != 0;
+    unsafe { CloseHandle(handle) };
+    ok.then_some(result != 0)
 }
 
 #[cfg(windows)]
@@ -88,30 +154,49 @@ fn now_filetime() -> u64 {
     (unix.as_nanos() / 100) as u64 + 11_644_473_600 * 10_000_000
 }
 
-/// Ends each proven stuck run of the task whose wrapper is `vbs`, logging what it did and why it left anything alone.
+/// Looks for a stuck run of the task whose wrapper is `vbs` at once and then once a minute for 10 minutes
+/// (`watch_loop`), on a thread of its own, ending each proven one (`end_stuck_runs`).
 #[cfg(windows)]
-pub(crate) fn end_stuck_runs(home: &Path, vbs: &Path) {
+pub(crate) fn watch_stuck_runs(home: std::path::PathBuf, vbs: std::path::PathBuf) {
+    let _ = std::thread::Builder::new().name("stuck-task-run".into()).spawn(move || {
+        let mut told = std::collections::HashSet::new();
+        watch_loop(
+            |_| {
+                end_stuck_runs(&home, &vbs, &mut told);
+                true
+            },
+            || std::thread::sleep(std::time::Duration::from_secs(WATCH_EVERY_SECS)),
+        );
+    });
+}
+
+/// Ends each proven stuck run of the task whose wrapper is `vbs`, logging what it did, and once per run (`told`) why
+/// it left one alone.
+#[cfg(windows)]
+pub(crate) fn end_stuck_runs(home: &Path, vbs: &Path, told: &mut std::collections::HashSet<u32>) {
     use crate::metrics_full::win_collect::read_process_command_line;
     use super::watchdog::watchdog_log;
     let Some(list) = crate::win_proc_tree::reaper::read_windows_process_list() else { return };
     let cmdline_of = |e: &ProcessEntry| read_process_command_line(e.pid, e.create_time_100ns);
     let stuck = stuck_runs(&list, std::process::id(), vbs, now_filetime(), &cmdline_of);
-    if stuck.is_empty() {
-        return;
-    }
-    if in_job() != Some(false) {
-        watchdog_log(
-            home,
-            "WARN",
-            &format!(
-                "the PPM task has a stuck run (wscript PID {}), but this supervisor runs in a job (or that cannot be read): \
-                 leaving it; the task's 5-minute limit ends it",
-                stuck[0].pid
-            ),
-        );
-        return;
-    }
+    let me_in_job = if stuck.is_empty() { None } else { self_in_job() };
     for e in stuck {
+        let run_in_job = process_in_job(e.pid, e.create_time_100ns);
+        if !may_end_given_jobs(me_in_job, run_in_job) {
+            if told.insert(e.pid) {
+                watchdog_log(
+                    home,
+                    "WARN",
+                    &format!(
+                        "the PPM task's run (wscript PID {}) looks stuck, but it and this supervisor may share a job \
+                         (supervisor in a job: {me_in_job:?}, run in a job: {run_in_job:?}): leaving it; it holds the task \
+                         until Windows signs out or restarts",
+                        e.pid
+                    ),
+                );
+            }
+            continue;
+        }
         // Pinned, then its command line read again: the PID cannot be reused while the pin is held.
         let Some(pin) = crate::platform::ProcessId::from_raw(e.pid as i32).and_then(crate::platform::PinnedProcess::open) else {
             continue;
@@ -123,8 +208,8 @@ pub(crate) fn end_stuck_runs(home: &Path, vbs: &Path) {
             home,
             "WARN",
             &format!(
-                "the PPM task's run (wscript PID {}) has been stuck for over 2 minutes with no child (an error box from an \
-                 older run-ppm.vbs): ending it so the next check runs",
+                "the PPM task's run (wscript PID {}) has been stuck for over 2 minutes with no child (an error box from \
+                 an older run-ppm.vbs): ending it so the next check runs",
                 e.pid
             ),
         );
@@ -206,5 +291,56 @@ mod tests {
         // A "child" created before the wscript is a reused PID's leftover, not its child: the wscript counts as childless.
         let list = [p(5488, 900, "wscript", NOW - 7 * MIN), p(5600, 5488, "x", NOW - 9 * MIN), me];
         assert_eq!(stuck_runs(&list, 7000, Path::new(VBS), NOW, &lines(&[(5488, RUN)])).len(), 1);
+    }
+    /// The Sandbox case (ppm/394): 0.27's task started a run 30 s before this supervisor took over. The first look finds
+    /// it too young; a later look of the 10-minute window, once it is over 2 minutes old, ends it.
+    #[test]
+    fn a_run_30_s_old_at_the_start_is_ended_by_a_later_look() {
+        let start = NOW;
+        let list = [p(900, 4, "svchost", start - 600 * MIN), p(5488, 900, "wscript", start - 30 * 10_000_000), p(7000, 1, "ppm", start)];
+        let mut ended_at = None;
+        let looks = watch_loop(
+            |n| {
+                let now = start + u64::from(n) * WATCH_EVERY_SECS * 10_000_000;
+                if ended_at.is_none() && !stuck_runs(&list, 7000, Path::new(VBS), now, &lines(&[(5488, RUN)])).is_empty() {
+                    ended_at = Some(n);
+                }
+                true
+            },
+            || {},
+        );
+        // Looks 0 (30 s old) and 1 (90 s) leave it; look 2 (150 s) ends it.
+        assert_eq!(ended_at, Some(2));
+        assert_eq!(looks, WATCH_LOOKS);
+    }
+
+    /// The looks stop after the window: 11 in all (at once, then once a minute for 10 minutes), with a wait between
+    /// each, and none after a look that says to stop.
+    #[test]
+    fn the_looks_stop_after_the_window() {
+        let (mut seen, mut waits) = (Vec::new(), 0);
+        let looks = watch_loop(|n| { seen.push(n); true }, || waits += 1);
+        assert_eq!(looks, 11);
+        assert_eq!(seen, (0..11).collect::<Vec<_>>());
+        assert_eq!(waits, 10);
+        assert_eq!(WATCH_EVERY_SECS * u64::from(WATCH_LOOKS - 1), 600, "the window is 10 minutes");
+
+        let (mut seen, mut waits) = (0, 0);
+        assert_eq!(watch_loop(|_| { seen += 1; seen < 3 }, || waits += 1), 3);
+        assert_eq!(waits, 2);
+    }
+
+    /// Jobs: a run is ended when this supervisor is in no job, or when the run itself is in none; never when both are
+    /// (they might share one) or when it cannot be read.
+    #[test]
+    fn a_run_that_may_share_this_supervisors_job_is_left_alone() {
+        assert!(may_end_given_jobs(Some(false), Some(true)));
+        assert!(may_end_given_jobs(Some(false), Some(false)));
+        assert!(may_end_given_jobs(Some(false), None));
+        assert!(may_end_given_jobs(Some(true), Some(false)));
+        assert!(!may_end_given_jobs(Some(true), Some(true)));
+        assert!(!may_end_given_jobs(Some(true), None));
+        assert!(!may_end_given_jobs(None, Some(false)));
+        assert!(!may_end_given_jobs(None, None));
     }
 }

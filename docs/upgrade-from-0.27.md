@@ -57,8 +57,9 @@ installs no longer have: there wscript stops on "There is no script engine for f
 box, and with no time limit that one run makes the task skip every later check. (Where VBScript exists, a failed start
 of `ppm.exe` leaves the same box.) This version's first start re-registers the task: it now runs a JScript launcher,
 `wscript //B //Nologo //E:JScript run-ppm.js`, which needs no VBScript and never shows a box, with a 5-minute limit on
-a run. It also ends a run still stuck on the old `run-ppm.vbs` (only a childless `wscript` on that file running over 2
-minutes, never one in its own parent chain; `supervisor/stuck_task_run.rs`). If PPM still reports 0.27 a few minutes
+a run. Every start also looks for a run still stuck on the old `run-ppm.vbs`, at once and then once a minute for 10
+minutes, and ends it (only a childless `wscript` on that file running over 2 minutes, never one in its own parent
+chain or one that may share its job; `supervisor/stuck_task_run.rs`). If PPM still reports 0.27 a few minutes
 after the upgrade (the task disabled, a stuck task and no server restart), restart PPM: sign out of Windows and back
 in, or reboot; or run `ppm stop` (`ppm stop --kill` if 0.27 keeps restarting), then `ppm start`, in a new terminal.
 
