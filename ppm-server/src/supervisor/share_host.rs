@@ -818,7 +818,8 @@ struct ShareHostInner {
     plan: ShareHostPlan,
     worker_pid: Option<u32>,
     worker_port: Option<u16>,
-    worker_started_at_ms: i64,
+    /// When the worker started, or when the first failure beside a worker that had run for long was counted.
+    worker_deaths_from_ms: i64,
     worker_deaths: u32,
     worker_retry_abort: Option<tokio::task::AbortHandle>,
     ppm_routes: Option<PpmConnectorRoutes>,
@@ -832,7 +833,7 @@ impl Default for ShareHostInner {
             plan: ShareHostPlan::Off,
             worker_pid: None,
             worker_port: None,
-            worker_started_at_ms: 0,
+            worker_deaths_from_ms: 0,
             worker_deaths: 0,
             worker_retry_abort: None,
             ppm_routes: None,
@@ -1045,54 +1046,21 @@ impl ShareHostController {
             return;
         };
 
-        match next {
-            ShareHostPlan::Quick => match share_quick_args(sup.home(), port) {
-                Ok(args) => self.run_own_connector(
-                    sup.clone(),
-                    ConnectorPlan {
-                        label: "quick".into(),
-                        args,
-                        url: None,
-                        worker_port: port,
-                        token_sha256: None,
-                    },
-                ),
-                Err(e) => sup.log("ERROR", &format!("[share-host] quick args failed: {e}")),
-            },
-            ShareHostPlan::Named { hostname, token } => {
-                match share_named_args(sup.home(), &token, port) {
-                    Ok(args) => self.run_own_connector(
-                        sup.clone(),
-                        ConnectorPlan {
-                            label: format!("named {hostname}"),
-                            args,
-                            url: Some(format!("https://{hostname}")),
-                            worker_port: port,
-                            token_sha256: token_sha256(&token),
-                        },
-                    ),
-                    Err(e) => sup.log("ERROR", &format!("[share-host] named args failed: {e}")),
-                }
-            }
-            ShareHostPlan::SharedOwn { hostname, token } => {
-                let rule = IngressRule {
-                    hostname: hostname.clone(),
-                    port,
-                };
-                match shared_own_args(sup.home(), &token, &rule) {
-                    Ok(args) => self.run_own_connector(
-                        sup.clone(),
-                        ConnectorPlan {
-                            label: format!("shared {hostname}"),
-                            args,
-                            url: Some(format!("https://{hostname}")),
-                            worker_port: port,
-                            token_sha256: token_sha256(&token),
-                        },
-                    ),
-                    Err(e) => sup.log("ERROR", &format!("[share-host] shared-own args failed: {e}")),
-                }
-            }
+        let named_url = |hostname: &str| Some(format!("https://{hostname}"));
+        let own = match next {
+            ShareHostPlan::Quick => Some(("quick".to_owned(), None, None, share_quick_args(sup.home(), port))),
+            ShareHostPlan::Named { hostname, token } => Some((
+                format!("named {hostname}"),
+                named_url(&hostname),
+                token_sha256(&token),
+                share_named_args(sup.home(), &token, port),
+            )),
+            ShareHostPlan::SharedOwn { hostname, token } => Some((
+                format!("shared {hostname}"),
+                named_url(&hostname),
+                token_sha256(&token),
+                shared_own_args(sup.home(), &token, &IngressRule { hostname, port }),
+            )),
             ShareHostPlan::SharedPpm { .. } => {
                 self.connector.stop();
                 let need_clear = {
@@ -1108,11 +1076,41 @@ impl ShareHostController {
                         ("shareHostWarning", Value::Null),
                     ]);
                 }
+                None
             }
             ShareHostPlan::Off | ShareHostPlan::Unavailable { .. } => unreachable!(),
+        };
+        match own {
+            Some((label, url, token_sha256, Ok(args))) => {
+                self.run_own_connector(sup.clone(), ConnectorPlan { label, args, url, worker_port: port, token_sha256 });
+            }
+            Some((label, url, _, Err(e))) => self.own_connector_not_written(&sup, &label, url, port, &e),
+            None => {}
         }
 
         self.sync_ppm_connector(&sup, ppm_cfg.as_ref(), ppm_link_on, opts);
+    }
+
+    /// The own connector's files could not be written (a full disk): tried again after the backoff. The connector that
+    /// runs meanwhile stays only when nothing but its token is out of date. On another port than the worker's it would
+    /// publish whatever program listens there now, and under another label an address the user has left.
+    fn own_connector_not_written(
+        self: &Arc<Self>,
+        sup: &Arc<dyn ShareHostOwner>,
+        label: &str,
+        url: Option<String>,
+        port: u16,
+        error: &str,
+    ) {
+        if !self.connector.current_plan().is_some_and(|p| p.label == label && p.worker_port == port) {
+            self.connector.stop();
+            sup.publish(&[
+                ("shareHostUrl", json!(url)),
+                ("shareHostTunnelPid", Value::Null),
+                ("shareHostWarning", json!(SHARE_HOST_DOWN_WARNING)),
+            ]);
+        }
+        self.retry_worker_later(sup, &format!("Share host connector ({label}) could not be set up: {error}"));
     }
 
     fn run_own_connector(&self, sup: Arc<dyn ShareHostOwner>, next: ConnectorPlan) {
@@ -1210,7 +1208,7 @@ impl ShareHostController {
                 if g.stopping || sup.is_stopping() {
                     return None;
                 }
-                g.worker_started_at_ms = now_ms();
+                g.worker_deaths_from_ms = now_ms();
             }
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
@@ -1232,7 +1230,7 @@ impl ShareHostController {
             if !published {
                 let _ = child.start_kill();
             }
-            // Its own task: this one may be aborted while it waits for the port, and the child must be reaped anyway.
+            // Its own task: this one returns once the port is known, and the child must be reaped whenever it exits.
             let (exit_tx, exited) = oneshot::channel::<String>();
             let workers = self.workers.clone();
             tokio::spawn(async move {
@@ -1336,7 +1334,10 @@ impl ShareHostController {
             if g.stopping {
                 return;
             }
-            g.worker_deaths = if now_ms() - g.worker_started_at_ms > WORKER_STABLE_MS {
+            g.worker_deaths = if now_ms() - g.worker_deaths_from_ms > WORKER_STABLE_MS {
+                // Failures beside a worker that lives on count from here, or each would be the first one and be tried
+                // again in 500 ms. One that lasts starts over every five minutes, with a few quick tries.
+                g.worker_deaths_from_ms = now_ms();
                 1
             } else {
                 g.worker_deaths.saturating_add(1)
@@ -1352,8 +1353,11 @@ impl ShareHostController {
         let sup_retry = sup.clone();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            this.reconcile(sup_retry, ReconcileOptions { ppm_restarting: false })
-                .await;
+            // Its own task: only the wait may be aborted. A run cut short leaves a worker that nobody watches.
+            tokio::spawn(async move {
+                this.reconcile(sup_retry, ReconcileOptions { ppm_restarting: false })
+                    .await;
+            });
         });
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = g.worker_retry_abort.replace(handle.abort_handle()) {
@@ -1460,12 +1464,14 @@ mod tests {
         stopping: std::sync::atomic::AtomicBool,
         token: Mutex<String>,
         status: Mutex<serde_json::Map<String, Value>>,
+        /// Holds back the news of a dead worker until this many workers were started; 0 again once they were.
+        hold_death_until: std::sync::atomic::AtomicUsize,
     }
 
     #[cfg(unix)]
     impl TestOwner {
         /// A folder whose cloudflared ignores SIGTERM and notes when another one still runs as it starts, and a worker
-        /// that only reports a port.
+        /// that only reports the port in `port`, late when `slow` exists.
         fn new() -> Arc<Self> {
             let home = tempfile::tempdir().unwrap();
             let h = home.path().display();
@@ -1475,14 +1481,21 @@ mod tests {
                     "bin/cloudflared",
                     format!(
                         "trap '' TERM\nif [ -f {h}/last ] && kill -0 $(cat {h}/last) 2>/dev/null; then echo overlap >> {h}/events; fi\n\
-                         echo $$ > {h}/last\necho start >> {h}/events\necho 'INF Registered tunnel connection' >&2\n\
+                         echo $$ > {h}/last\necho start >> {h}/events\necho 'INF Registered tunnel connection https://old-quick.trycloudflare.com' >&2\n\
                          while :; do sleep 0.05; done\n"
                     ),
                 ),
-                ("worker", format!("echo 4001 > {h}/.share-host-port\nexec sleep 60\n")),
+                (
+                    "worker",
+                    format!(
+                        "echo worker >> {h}/events\nif [ -f {h}/slow ]; then sleep 0.4; fi\n\
+                         cat {h}/port > {h}/.share-host-port\nexec sleep 60\n"
+                    ),
+                ),
             ] {
                 crate::test_fake_script::write_fake_script(&home.path().join(file), &format!("#!/bin/sh\n{body}"));
             }
+            fs::write(home.path().join("port"), "4001").unwrap();
             let owner = Self {
                 exe: home.path().join("worker"),
                 home,
@@ -1490,21 +1503,29 @@ mod tests {
                 stopping: Default::default(),
                 token: Mutex::new("one".into()),
                 status: Default::default(),
+                hold_death_until: Default::default(),
             };
             owner.set_enabled(true);
             Arc::new(owner)
         }
 
         fn set_enabled(&self, on: bool) {
+            self.set_share_host(json!({"enabled": on, "mode": "shared", "hostname": "review.example.test"}));
+        }
+
+        fn set_share_host(&self, value: Value) {
             let conn = rusqlite::Connection::open(self.home.path().join("ppm-rs.db")).unwrap();
             conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)", []).unwrap();
-            let value = json!({"enabled": on, "mode": "shared", "hostname": "review.example.test"}).to_string();
-            conn.execute("INSERT OR REPLACE INTO settings VALUES ('share_host', ?1)", [value]).unwrap();
+            conn.execute("INSERT OR REPLACE INTO settings VALUES ('share_host', ?1)", [value.to_string()]).unwrap();
         }
 
         fn events(&self, what: &str) -> usize {
             let all = fs::read_to_string(self.home.path().join("events")).unwrap_or_default();
             all.lines().filter(|l| *l == what).count()
+        }
+
+        fn status(&self, key: &str) -> Value {
+            self.status.lock().unwrap().get(key).cloned().unwrap_or_default()
         }
 
         async fn until(&self, what: &str, ok: impl Fn() -> bool) {
@@ -1537,6 +1558,19 @@ mod tests {
         }
         fn log(&self, _level: &str, _msg: &str) {}
         fn publish(&self, pairs: &[(&str, Value)]) {
+            let hold = self.hold_death_until.load(std::sync::atomic::Ordering::SeqCst);
+            if hold > 0 && pairs == [("shareHostPid", Value::Null)] {
+                // Hands tokio's timers to another thread meanwhile. Gives up after 3 s, so that no run hangs.
+                tokio::task::block_in_place(|| {
+                    for _ in 0..300 {
+                        if self.events("worker") >= hold {
+                            self.hold_death_until.store(0, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+            }
             let mut status = self.status.lock().unwrap();
             for (k, v) in pairs {
                 status.insert((*k).to_owned(), v.clone());
@@ -1601,6 +1635,151 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(150)).await;
             assert!(host.connector.children.list().is_empty() && host.workers.list().is_empty(), "after {delay_ms} ms");
             assert_eq!(owner.events("start"), started, "after {delay_ms} ms");
+        }
+    }
+
+    /// A started host whose connector is ready, and `file` (a connector's config) replaced by a folder, so that writing
+    /// it fails.
+    #[cfg(unix)]
+    async fn started_with_an_unwritable(file: &str, share_host: Value) -> (Arc<TestOwner>, Arc<ShareHostController>, PathBuf) {
+        let owner = TestOwner::new();
+        owner.set_share_host(share_host);
+        let host = Arc::new(ShareHostController::new());
+        host.init_on_startup(owner.clone(), None, ReconcileOptions::default()).await;
+        owner.until("connected", || owner.status("shareHostTunnelPid").is_number()).await;
+        let config = owner.home.path().join(file);
+        let _ = fs::remove_file(&config);
+        fs::create_dir(&config).unwrap();
+        (owner, host, config)
+    }
+
+    #[cfg(unix)]
+    async fn started_with_an_unwritable_ingress() -> (Arc<TestOwner>, Arc<ShareHostController>, PathBuf) {
+        let shared = json!({"enabled": true, "mode": "shared", "hostname": "review.example.test"});
+        started_with_an_unwritable("cloudflared-share-ingress.yml", shared).await
+    }
+
+    #[cfg(unix)]
+    async fn stop(owner: &TestOwner, host: &ShareHostController) {
+        owner.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        host.shutdown_and_wait(owner).await;
+        assert!(host.connector.children.list().is_empty() && host.workers.list().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_on_a_new_port_gets_a_connector_once_its_ingress_can_be_written() {
+        let (owner, host, ingress) = started_with_an_unwritable_ingress().await;
+        fs::write(owner.home.path().join("port"), "4002").unwrap();
+        host.workers.kill();
+        // The old port is free for any other program now: the connector may not go on publishing it.
+        owner.until("told that it is down", || owner.status("shareHostWarning") == SHARE_HOST_DOWN_WARNING).await;
+        assert!(owner.status("shareHostTunnelPid").is_null());
+        assert_eq!((owner.events("worker"), owner.events("start")), (2, 1));
+
+        fs::remove_dir(&ingress).unwrap();
+        owner.until("connected again", || owner.status("shareHostTunnelPid").is_number()).await;
+        assert!(fs::read_to_string(&ingress).unwrap().contains("http://127.0.0.1:4002\n"));
+        assert!(owner.status("shareHostWarning").is_null());
+        assert_eq!((owner.events("worker"), owner.events("start"), owner.events("overlap")), (2, 2, 0));
+        stop(&owner, &host).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connector_on_the_right_port_stays_until_its_new_token_can_be_written() {
+        let (owner, host, ingress) = started_with_an_unwritable_ingress().await;
+        let connector = owner.status("shareHostTunnelPid");
+        *owner.token.lock().unwrap() = "two".into();
+        host.reload(owner.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!((owner.status("shareHostTunnelPid"), owner.status("shareHostWarning")), (connector.clone(), Value::Null));
+
+        fs::remove_dir(&ingress).unwrap();
+        owner.until("restarted for the new token", || owner.events("start") == 2).await;
+        owner.until("connected", || owner.status("shareHostTunnelPid").is_number()).await;
+        assert_ne!(owner.status("shareHostTunnelPid"), connector);
+        assert_eq!(owner.events("worker"), 1);
+        stop(&owner, &host).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_address_just_left_is_taken_down_even_when_the_new_one_cannot_be_written() {
+        let quick = json!({"enabled": true, "mode": "quick"});
+        let (owner, host, config) = started_with_an_unwritable("cloudflared-share.yml", quick).await;
+        assert_eq!(owner.status("shareHostUrl"), "https://old-quick.trycloudflare.com");
+        owner.set_share_host(json!({
+            "enabled": true, "mode": "named", "hostname": "new.example.test", "token": "t",
+            "zoneID": "a".repeat(32), "accountID": "b".repeat(32),
+        }));
+        host.reload(owner.clone());
+        owner.until("told that it is down", || owner.status("shareHostWarning") == SHARE_HOST_DOWN_WARNING).await;
+        assert!(host.connector.current_plan().is_none() && owner.status("shareHostTunnelPid").is_null());
+        assert_eq!(owner.status("shareHostUrl"), "https://new.example.test");
+
+        fs::remove_dir(&config).unwrap();
+        owner.until("connected again", || owner.status("shareHostTunnelPid").is_number()).await;
+        assert_eq!((owner.events("worker"), owner.events("start"), owner.events("overlap")), (1, 2, 0));
+        stop(&owner, &host).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retries_beside_a_long_lived_worker_slow_down() {
+        let owner = TestOwner::new();
+        let host = Arc::new(ShareHostController::new());
+        let sup: Arc<dyn ShareHostOwner> = owner.clone();
+        // `worker_deaths_from_ms` is 0 here: long ago.
+        for deaths in 1..=3 {
+            host.retry_worker_later(&sup, "test");
+            assert_eq!(host.inner.lock().unwrap().worker_deaths, deaths);
+        }
+        stop(&owner, &host).await;
+    }
+
+    /// The worker of a running retry dies unseen when the retry is aborted before it watches that worker. It takes the
+    /// news of the death before it to arrive while that retry already waits for the new worker's port.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_worker_started_by_a_retry_is_watched_although_the_death_before_it_is_handled_late() {
+        let owner = TestOwner::new();
+        let host = Arc::new(ShareHostController::new());
+        host.init_on_startup(owner.clone(), None, ReconcileOptions::default()).await;
+        host.workers.kill();
+        owner.until("seen the first one die", || owner.status("shareHostPid").is_null()).await;
+        // A change of the settings starts the second one before the retry does.
+        host.reload(owner.clone());
+        owner.until("started a second one", || owner.status("shareHostPid").is_number()).await;
+        drop(host.reconcile_lock.lock().await);
+
+        fs::write(owner.home.path().join("slow"), "").unwrap();
+        owner.hold_death_until.store(3, std::sync::atomic::Ordering::SeqCst);
+        host.workers.kill();
+        owner.until("started a third one", || owner.events("worker") == 3).await;
+        // Past the retry that the late news asked for (1 s).
+        tokio::time::sleep(Duration::from_millis(1_600)).await;
+        assert_eq!((owner.events("worker"), owner.hold_death_until.load(std::sync::atomic::Ordering::SeqCst)), (3, 0));
+        host.workers.kill();
+        owner.until("replaced the third one", || owner.events("worker") == 4).await;
+        stop(&owner, &host).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_around_a_retry_leaves_no_child_behind() {
+        for delay_ms in [450, 495, 500, 505, 515, 540, 600] {
+            let owner = TestOwner::new();
+            let host = Arc::new(ShareHostController::new());
+            host.init_on_startup(owner.clone(), None, ReconcileOptions::default()).await;
+            host.workers.kill();
+            owner.until("seen it die", || owner.status("shareHostPid").is_null()).await;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            stop(&owner, &host).await;
+            let started = (owner.events("worker"), owner.events("start"));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(host.connector.children.list().is_empty() && host.workers.list().is_empty(), "after {delay_ms} ms");
+            assert_eq!((owner.events("worker"), owner.events("start")), started, "after {delay_ms} ms");
         }
     }
 
