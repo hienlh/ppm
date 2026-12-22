@@ -1,11 +1,26 @@
 import assert from "node:assert/strict";
 
 /**
+ * The refusal both servers owe the fixture's "guard" account at `now`, to the letter. Its week starts at 00:00 UTC of
+ * the day it is read (`account-fixture-codex.py`) and the guard counts Monday-to-Friday dates by the machine's calendar
+ * (ppm/232), so the day depends on the hour as well: at +07 before 07:00 that start still falls on yesterday's date.
+ * The servers, the fixture and this file run in one sandbox, so in one zone.
+ */
+export function guardRefusal(now=new Date()){
+  const start=new Date(Math.floor(now/864e5)*864e5);
+  let day=0;
+  for(const date=new Date(start.getFullYear(),start.getMonth(),start.getDate());date<=now;date.setDate(date.getDate()+1)){
+    if(date.getDay()!==0&&date.getDay()!==6)day++;
+  }
+  return "Daily guard reached: 50% used; weekday "+day+"/5 allows "+day*20+"%. The cap increases on weekdays only. Turn off Daily guard on this account to continue.";
+}
+
+/**
  * The daily guard (TS `dailyGuardState`) in the chat selector: a new chat skips an account whose weekly-only plan is
  * over its weekday cap, a chat bound to one lets go of it, and with every usable account held back the turn is
  * refused in the guard's words. The fixture's "guard" account is half used on a plan with only a weekly window
- * that started today, so it is over the cap on any day while under the 95% that skips an account without a guard;
- * "free" has the guard switched off.
+ * that started within the last 24 hours: at most two dates count (40%), so it is over the cap on any day while under
+ * the 95% that skips an account without a guard; "free" has the guard switched off.
  */
 export async function dailyGuard(clients,ports){
   const route="/api/project/account-test/chat/sessions";
@@ -28,6 +43,7 @@ export async function dailyGuard(clients,ports){
   const enroll=async(c,label)=>(await c("/api/codex-accounts/api-key","POST",{apiKey:"fixture-"+label,label},true))[1].data.id;
   // A new account starts with the guard off (ppm/232): the one meant to be under its guard turns it on.
   const enrollGuarded=async(c,label)=>{const id=await enroll(c,label);assert.equal((await c("/api/codex-accounts/"+id,"PATCH",{dailyGuardEnabled:true},true))[0],200);return id;};
+  const refusal=guardRefusal();
   const results=[];
   for(const [i,c] of clients.entries()){
     const [,listed]=await c("/api/codex-accounts","GET",undefined,true);
@@ -46,6 +62,8 @@ export async function dailyGuard(clients,ports){
     for(const id of [guard,free,guard2])await c("/api/codex-accounts/"+id,"DELETE",undefined,true);
     results.push(seen);
   }
+  // Midnight passed on the way and the day moved: run it again, on one day.
+  if(guardRefusal()!==refusal)return dailyGuard(clients,ports);
   const [ts,rs]=results;
   console.log("daily guard",JSON.stringify(ts));
   for(const seen of results){
@@ -53,7 +71,7 @@ export async function dailyGuard(clients,ports){
     assert.deepEqual([seen.bound.answer,seen.bound.errors],["free",[]],"a chat bound to it lets go");
     assert.equal(seen.refused.answer,"");
     assert.equal(seen.refused.errors.length,1);
-    assert.match(seen.refused.errors[0],/^Daily guard reached: 50% used; weekday (1\/5 allows 20|0\/5 allows 0)%\. The cap increases on weekdays only\. Turn off Daily guard on this account to continue\.$/);
+    assert.equal(seen.refused.errors[0],refusal);
   }
   assert.deepEqual(rs,ts);
 }
@@ -66,6 +84,7 @@ export async function dailyGuard(clients,ports){
 export async function dailyGuardEveryTurn(clients,ports){
   const route="/api/project/account-test/chat/sessions";
   const enroll=async(c,label)=>(await c("/api/codex-accounts/api-key","POST",{apiKey:"fixture-"+label,label},true))[1].data.id;
+  const refusal=guardRefusal();
   const results=[];
   for(const [i,c] of clients.entries()){
     const [,listed]=await c("/api/codex-accounts","GET",undefined,true);
@@ -106,13 +125,15 @@ export async function dailyGuardEveryTurn(clients,ports){
     for(const id of [guard,free])await c("/api/codex-accounts/"+id,"DELETE",undefined,true);
     results.push(seen);
   }
+  // Midnight passed on the way and the day moved: run it again, on one day.
+  if(guardRefusal()!==refusal)return dailyGuardEveryTurn(clients,ports);
   const [ts,rs]=results;
   console.log("daily guard every turn",JSON.stringify(ts));
   for(const seen of results){
     assert.deepEqual([seen[0].answer,seen[0].errors],["guard",[]],"the first turn runs on the oldest account");
     assert.equal(seen[1].answer,"","the second turn is refused, not moved to another account");
     assert.equal(seen[1].errors.length,1);
-    assert.match(seen[1].errors[0],/^Daily guard reached: 50% used; weekday (1\/5 allows 20|0\/5 allows 0)%\. The cap increases on weekdays only\. Turn off Daily guard on this account to continue\.$/);
+    assert.equal(seen[1].errors[0],refusal);
     assert.equal(seen[1].result,"error_during_execution");
     assert.deepEqual([seen[2].answer,seen[2].errors],["guard",[]],"with the guard off again the chat goes on on its account");
   }
