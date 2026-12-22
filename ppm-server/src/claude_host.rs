@@ -227,11 +227,12 @@ impl HostLink {
     /// and does not wait for its answer. The host SIGTERMs the CLI at [`STOP_SIGTERM_MS`] (the SDK would at 2 s),
     /// the SDK SIGKILLs it at 7 s and the host SIGKILLs the group at [`CANCEL_GRACE_MS`], the same 7 s, not the 20 s
     /// it gives an exited CLI's group.
-    pub(crate) async fn close(mut self) -> io::Result<()> {
-        self.closed = true;
+    pub(crate) fn close(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
         let args = json!({"q": self.q, "groupGraceMs": CANCEL_GRACE_MS, "sigtermAfterMs": STOP_SIGTERM_MS});
         close_in_background(self.host.clone(), self.session.clone(), self.q.clone(), args, false);
-        Ok(())
     }
 
     /// After the input ended: waits for the CLI to exit, as `child.wait()` does, and says how it went.
@@ -1041,11 +1042,11 @@ mod tests {
     async fn a_stop_returns_at_once_and_kills_a_cli_ignoring_sigterm_at_the_sdk_s_seven_seconds() {
         use std::time::{Duration, Instant};
         let fake = FakeCli::start().await;
-        let link = fake.open("77777777-7777-4777-8777-777777777777", false, json!({"FAKE_CLI_IGNORE_TERM": "1"})).await;
+        let mut link = fake.open("77777777-7777-4777-8777-777777777777", false, json!({"FAKE_CLI_IGNORE_TERM": "1"})).await;
         let pid = link.pid().expect("the CLI's pid");
 
         let stopped = Instant::now();
-        link.close().await.unwrap();
+        link.close();
         assert!(stopped.elapsed() < Duration::from_millis(500), "a Stop waits for nothing: {:?}", stopped.elapsed());
         let gone = loop {
             if ppm_sdk_host::proc::start_time(pid).is_none() {
@@ -1071,16 +1072,16 @@ mod tests {
         use std::time::{Duration, Instant};
         let fake = FakeCli::start().await;
         let session = "88888888-8888-4888-8888-888888888888";
-        let link = fake.open(session, false, json!({"FAKE_CLI_TERM_DELAY_MS": "1500"})).await;
+        let mut link = fake.open(session, false, json!({"FAKE_CLI_TERM_DELAY_MS": "1500"})).await;
         let pid = link.pid().expect("the CLI's pid");
-        link.close().await.unwrap();
+        link.close();
         let reopened = Instant::now();
-        let next = fake.open(session, true, json!({})).await;
+        let mut next = fake.open(session, true, json!({})).await;
         let records = fake.records();
         assert!(records.contains(&format!("{{\"exitedOnTerm\":{pid}}}")), "the stopped CLI exited on its own:\n{records}");
         let waited = reopened.elapsed();
         assert!(waited >= Duration::from_millis(1500) && waited < Duration::from_millis(1950), "the open waited for the CLI's own exit on the 100 ms SIGTERM: {waited:?}");
-        next.close().await.unwrap();
+        next.close();
         fake.host.shutdown().await;
     }
 }

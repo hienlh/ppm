@@ -38,6 +38,7 @@ async function turn(c, session, content, provider = "claude", opts = {}) {
       const events = [], toolOutputs = []; let sent = false, steered = false, answer = "", finish = null;
       // A follow-up sent with "Send now" during the turn, as the composer does.
       const steer = () => { if (opts.steer && !steered) { steered = true; ws.send(JSON.stringify({ type: "message", content: opts.steer, queued: true, sendNow: true, clientMessageId: crypto.randomUUID() })); } };
+      const wanted = opts.dones ?? 1;
       const end = () => { clearTimeout(timer); resolve({ events, answer, session, toolOutputs }); };
       const timer = setTimeout(() => reject(Error("Timeout on " + c.port + " " + content + " " + JSON.stringify(events))), 60000);
       ws.onmessage = (e) => {
@@ -63,7 +64,7 @@ async function turn(c, session, content, provider = "claude", opts = {}) {
         if (f.type === "done") events.push([f.type, f.resultSubtype]);
         // Codex may not say idle after done: give stragglers a moment, then stop listening.
         if (f.type === "done" && provider === "codex" && !finish) finish = setTimeout(end, 500);
-        if (f.type === "phase_changed" && f.phase === "idle" && events.some((e) => e[0] === "done") && provider === "claude") end();
+        if (f.type === "phase_changed" && f.phase === "idle" && events.filter((e) => e[0] === "done").length >= wanted && provider === "claude") end();
       };
     });
   } finally { ws.close(); }
@@ -130,12 +131,12 @@ async function stored(c, provider) {
 
 async function scenario(name, first, content, check) {
   const provider = first === "codex" ? "codex" : "claude";
-  const settled = await Promise.allSettled(clients.map(async (c) => {
+  const settled = await Promise.allSettled(clients.map(async (c, i) => {
     const ids = await accounts(c, first);
     const [, made] = await c(route, "POST", { providerId: provider, accountId: ids[0] });
     // A turn before the refused one: the retry's new CLI then resumes a transcript that already holds the prompt.
     const warm = check.warmup ? await turn(c, made.data.id, check.warmup, provider) : null;
-    const rejected = await turn(c, warm?.session ?? made.data.id, content, provider, check);
+    const rejected = await turn(c, warm?.session ?? made.data.id, content, provider, i === 1 && check.rust ? { ...check, ...check.rust } : check);
     const after = await stored(c, provider);
     const next = check.next ? await turn(c, rejected.session, "ordinary next turn", provider) : null;
     // TS names a Codex turn from the `turn/start` reply only when that reply beats the turn's
@@ -146,7 +147,9 @@ async function scenario(name, first, content, check) {
   console.log("switch transcript", name, JSON.stringify(settled.map((r) => r.value ?? String(r.reason))));
   try {
     const runs = settled.map((r) => { if (r.status === "rejected") throw r.reason; return r.value; });
-    assert.deepEqual(runs[1], runs[0], name);
+    // A deviation (docs/deviations.md) has an expectation of its own.
+    if (check.rust) check.rust.check(runs[1]);
+    else assert.deepEqual(runs[1], runs[0], name);
     check(runs[0]);
     console.log("PASS", name);
   } catch (e) {
@@ -223,10 +226,15 @@ await scenario("429 with an approval card open", "alice", "fixture-switch-approv
   assert.equal(t.rejected.answer, "bob");
 }, { next: true, mode: "default" }));
 
-// Refused after a follow-up was steered in: the retry sends the latest message.
+// Refused after a follow-up was steered in: the reference sends only the follow-up again, PPM both (ppm/203).
 await scenario("429 after a steered follow-up", "alice", "fixture-switch-steer", Object.assign((t) => {
   assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["bob"]);
-}, { next: true, steer: "steer-followup" }));
+  assert.equal(t.rejected.answer, "bob-followup");
+}, { next: true, steer: "steer-followup", rust: { dones: 2, check: (t) => {
+  assert.deepEqual(t.rejected.events.map((e) => e[2] ?? e[1] ?? e[0]), ["bob", "text", "success", "text", "success"]);
+  assert.equal(t.rejected.answer, "bobbob-followup");
+  assert.equal(t.next.answer, "bob");
+} } }));
 
 // Text streamed but no assistant message committed: the original prompt goes again, image and all.
 await scenario("429 after streamed text only", "alice", "fixture-switch-delta", Object.assign((t) => {

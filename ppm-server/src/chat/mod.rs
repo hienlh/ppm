@@ -41,6 +41,7 @@ pub(crate) mod session_thinking;
 pub(crate) mod turn_bindings;
 pub(crate) mod prompt_turn_binder;
 pub mod socket;
+mod steered;
 mod queue_merge;
 pub(crate) mod queue_sender;
 pub(crate) mod queued_edit_images;

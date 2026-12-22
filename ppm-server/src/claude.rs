@@ -671,11 +671,29 @@ impl Connection {
         }
     }
 
+    /// Has the CLI go now, while the caller still holds the connection; `cancel` then waits for it.
+    pub(crate) fn stop(&mut self) {
+        match &mut self.proc {
+            Proc::Host(link) => link.close(),
+            #[cfg(windows)]
+            Proc::Cli { tree, .. } => tree.terminate(),
+            #[cfg(not(windows))]
+            Proc::Cli { child } => {
+                if let Some(pid) = child.id().and_then(crate::platform::ProcessId::from_u32) {
+                    let _ = crate::platform::terminate_pid(pid);
+                }
+            }
+        }
+    }
+
     pub async fn cancel(self) -> io::Result<()> {
         match self.proc {
             // `abortQuery`: sends `query.close` and returns without waiting for the CLI to exit; a caller that needs
             // it gone waits with `claude_host::wait_for_close` (the session's next open does).
-            Proc::Host(link) => link.close().await,
+            Proc::Host(mut link) => {
+                link.close();
+                Ok(())
+            }
             #[cfg(windows)]
             Proc::Cli { mut child, mut tree } => {
                 tree.terminate();
