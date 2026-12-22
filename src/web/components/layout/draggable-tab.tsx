@@ -28,7 +28,10 @@ interface DraggableTabProps {
   tab: Tab;
   isActive: boolean;
   icon: React.ElementType;
-  showDropBefore: boolean;
+  /** The side of this tab a dragged tab would land on, when the drop line is here. */
+  dropSide: "before" | "after" | null;
+  /** True while this tab is the one being dragged. */
+  isDragged: boolean;
   /** Notification type if unread (null = no unread). Controls badge color. */
   notificationType?: string | null;
   /** True when unread was set by an explicit "mark as unread" — shows the dot even on the active tab. */
@@ -38,7 +41,6 @@ interface DraggableTabProps {
   onSelect: () => void;
   onClose: () => void;
   onDragStart: (e: React.DragEvent) => void;
-  onDragOver: (e: React.DragEvent) => void;
   onDragEnd: () => void;
   onTouchStart?: (e: React.TouchEvent) => void;
   onTouchMove?: (e: React.TouchEvent) => void;
@@ -61,8 +63,8 @@ interface DraggableTabProps {
 }
 
 export function DraggableTab({
-  tab, isActive, icon: Icon, showDropBefore, notificationType, notificationManual, isStreaming, onSelect, onClose,
-  onDragStart, onDragOver, onDragEnd, onTouchStart, onTouchMove, onTouchEnd, onTouchCancel, tabRef, onRename, onContextAction,
+  tab, isActive, icon: Icon, dropSide, isDragged, notificationType, notificationManual, isStreaming, onSelect, onClose,
+  onDragStart, onDragEnd, onTouchStart, onTouchMove, onTouchEnd, onTouchCancel, tabRef, onRename, onContextAction,
   tagColor, extraMenuContent,
 }: DraggableTabProps) {
   const [editing, setEditing] = useState(false);
@@ -113,7 +115,6 @@ export function DraggableTab({
       onMouseDown={(e) => { if (e.button === 1 && tab.closable && !tab.pinned) e.preventDefault(); }}
       onAuxClick={(e) => { if (e.button === 1 && tab.closable && !tab.pinned) { e.preventDefault(); onClose(); } }}
       onDragStart={onDragStart}
-      onDragOver={onDragOver}
       onDragEnd={onDragEnd}
       onTouchStart={onTouchStart}
       onTouchMove={onTouchMove}
@@ -213,9 +214,13 @@ export function DraggableTab({
   );
 
   return (
-    <div className="relative flex items-center">
-      {showDropBefore && (
-        <div className="absolute left-0 top-1 bottom-1 w-0.5 bg-primary rounded-full z-10" />
+    <div className={cn("relative flex items-center", isDragged && "opacity-40")}>
+      {dropSide && (
+        // Laid over the tab's edge, so the bar never shifts while dragging.
+        <div
+          data-tab-drop-line={dropSide}
+          className={cn("absolute top-0.5 bottom-0.5 w-[3px] bg-primary rounded-full z-20 pointer-events-none", dropSide === "before" ? "left-0" : "right-0")}
+        />
       )}
       {tagColor && (
         // Tag identity marker — VS Code-style vertical bar on left edge (centered, ~60% height, rounded right)

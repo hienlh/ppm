@@ -76,6 +76,19 @@ describe("panel store keeps pins first", () => {
     expect(ids(left())).toEqual(["c", "b", "a"]);
   });
 
+  it("reorderTab's index is the tab's final place, in both directions", () => {
+    usePanelStore.getState().reorderTab("a", "left", 1);
+    expect(ids(left())).toEqual(["b", "a", "c"]);
+    usePanelStore.getState().reorderTab("c", "left", 0);
+    expect(ids(left())).toEqual(["c", "b", "a"]);
+  });
+
+  it("a drag cannot put a pinned tab after an unpinned one", () => {
+    usePanelStore.getState().setTabPinned("c", true);
+    usePanelStore.getState().reorderTab("c", "left", 2);
+    expect(ids(left())).toEqual(["c", "a", "b"]);
+  });
+
   it("a pinned tab moved to another panel joins its pins at the front", () => {
     usePanelStore.getState().setTabPinned("y", true);
     usePanelStore.getState().setTabPinned("c", true);
