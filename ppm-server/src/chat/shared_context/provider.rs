@@ -13,8 +13,15 @@ use std::{
 };
 
 const MAX_FILES: usize = 48;
+/// The most one file is sent: a rules or own-instructions file, then any other.
+const MAX_RULE_FILE_BYTES: usize = 8_000;
 const MAX_FILE_BYTES: usize = 4_000;
-const MAX_CONTEXT_CHARS: isize = 12_000;
+/// What all files together may take, in UTF-16 units (ppm/253: 12 000 dropped ppm's safety rules for Codex).
+const MAX_CONTEXT_CHARS: isize = 24_000;
+/// What the rules leave for the project's own documents, when they have that much to say: one excerpt and its header.
+const PROJECT_FILE_RESERVE_CHARS: isize = 4_300;
+/// The most the list of files that did not fit may take.
+const MAX_MISSING_CHARS: usize = 1_500;
 const CODEX_NATIVE_MAX_MEMORIES: usize = 24;
 const CODEX_NATIVE_MAX_CHARS: isize = 24_000;
 const MAX_SQLITE_DB_BYTES: u64 = 50 * 1024 * 1024;
@@ -1187,17 +1194,144 @@ struct Source {
     rel: PathBuf,
     directory: bool,
     index_only: bool,
+    tier: Tier,
+}
+
+/// Who is served first when not everything fits, in this order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// `rules` folders and the user's own `CLAUDE.md` / `AGENTS.md`.
+    Rules,
+    /// The project's `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`.
+    ProjectFile,
+    /// Memory indexes.
+    Other,
+}
+
+impl Tier {
+    fn file_cap(self) -> usize {
+        match self {
+            Tier::Rules => MAX_RULE_FILE_BYTES,
+            Tier::ProjectFile | Tier::Other => MAX_FILE_BYTES,
+        }
+    }
+}
+
+/// A file the walk read, waiting for its share of the budget. `bytes` holds at most one byte more than its cap.
+struct Candidate {
+    tier: Tier,
+    path: String,
+    bytes: Vec<u8>,
+    size: u64,
+}
+
+impl Candidate {
+    /// The section sent for at most `limit` bytes of this file and whether that is an excerpt; `None` when those
+    /// bytes hold nothing to send.
+    fn section(&self, limit: usize) -> Option<(String, bool)> {
+        let truncated = self.bytes.len() > limit || (self.bytes.len() as u64) < self.size;
+        let decoded = String::from_utf8_lossy(&self.bytes[..limit.min(self.bytes.len())]);
+        let content = js_trim(&decoded);
+        if content.is_empty() || content.contains('\0') {
+            return None;
+        }
+        let excerpt = if truncated {
+            "[Excerpt; read the original file for the remainder.]\n"
+        } else {
+            ""
+        };
+        let section = format!("Source: {}\n{}\n{}", json_string(&self.path), content, excerpt);
+        Some((section, truncated))
+    }
+}
+
+fn json_string(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// Hands out `remaining` tier by tier. Returns the sections in the order the walk found their files, and a line for
+/// every file that is sent in part or not at all.
+fn allot(candidates: &[Candidate], mut remaining: isize) -> (Vec<String>, Vec<String>) {
+    let wanted: usize = candidates
+        .iter()
+        .filter(|c| c.tier == Tier::ProjectFile)
+        .filter_map(|c| c.section(c.tier.file_cap()))
+        .map(|(section, _)| utf16_len(&section))
+        .sum();
+    let reserve = if wanted == 0 {
+        0
+    } else {
+        ((wanted as isize).min(PROJECT_FILE_RESERVE_CHARS) + 256).max(512)
+    };
+    let mut sections: Vec<Option<String>> = vec![None; candidates.len()];
+    let mut missing: Vec<Option<String>> = vec![None; candidates.len()];
+    for tier in [Tier::Rules, Tier::ProjectFile, Tier::Other] {
+        let held = if tier == Tier::Rules { reserve } else { 0 };
+        for (i, c) in candidates.iter().enumerate().filter(|(_, c)| c.tier == tier) {
+            let budget = remaining - held;
+            let left_out = || Some(format!("- {}: left out ({} bytes)", json_string(&c.path), c.size));
+            if budget < 512 {
+                missing[i] = left_out();
+                continue;
+            }
+            let limit = tier.file_cap().min((budget - 256).max(0) as usize);
+            let Some((section, truncated)) = c.section(limit) else { continue };
+            let len = utf16_len(&section) as isize;
+            if len > budget {
+                missing[i] = left_out();
+                continue;
+            }
+            remaining -= len;
+            sections[i] = Some(section);
+            if truncated {
+                missing[i] = Some(format!("- {}: first {limit} of {} bytes", json_string(&c.path), c.size));
+            }
+        }
+    }
+    (sections.into_iter().flatten().collect(), missing.into_iter().flatten().collect())
+}
+
+/// The block that names what was not sent whole, within `MAX_MISSING_CHARS`; `None` when everything was.
+fn missing_block(missing: &[String], not_looked_at: bool) -> Option<String> {
+    if missing.is_empty() && !not_looked_at {
+        return None;
+    }
+    let header = "Not included whole; read the file before relying on it:";
+    let note = "More files were not looked at: the file limit was reached.";
+    let fixed = utf16_len(header) + if not_looked_at { utf16_len(note) + 1 } else { 0 };
+    let size = |lines: &[String]| lines.iter().map(|l| utf16_len(l) + 1).sum::<usize>();
+    let mut kept = missing.len();
+    let more = |kept: usize| format!("… {} more", missing.len() - kept);
+    while kept > 0
+        && fixed + size(&missing[..kept]) + if kept < missing.len() { utf16_len(&more(kept)) + 1 } else { 0 }
+            > MAX_MISSING_CHARS
+    {
+        kept -= 1;
+    }
+    let mut block = vec![header.to_owned()];
+    block.extend_from_slice(&missing[..kept]);
+    if kept < missing.len() {
+        block.push(more(kept));
+    }
+    if not_looked_at {
+        block.push(note.to_owned());
+    }
+    Some(block.join("\n"))
 }
 
 impl Source {
     fn file(root: Arc<confine::ConfinedRoot>, rel: impl Into<PathBuf>) -> Self {
-        Self { root, rel: rel.into(), directory: false, index_only: false }
+        Self { root, rel: rel.into(), directory: false, index_only: false, tier: Tier::Other }
     }
     fn dir(root: Arc<confine::ConfinedRoot>, rel: impl Into<PathBuf>) -> Self {
-        Self { root, rel: rel.into(), directory: true, index_only: false }
+        Self { root, rel: rel.into(), directory: true, index_only: false, tier: Tier::Other }
     }
     fn index_dir(root: Arc<confine::ConfinedRoot>, rel: impl Into<PathBuf>) -> Self {
-        Self { root, rel: rel.into(), directory: true, index_only: true }
+        Self { root, rel: rel.into(), directory: true, index_only: true, tier: Tier::Other }
+    }
+    fn tier(mut self, tier: Tier) -> Self {
+        self.tier = tier;
+        self
     }
 }
 
@@ -1691,17 +1825,17 @@ pub(crate) fn build_shared_provider_context(
             sources.push(Source::index_dir(Arc::clone(root), claude_memory_rel));
         }
         if let Some(ref root) = project_root {
-            sources.push(Source::file(Arc::clone(root), "CLAUDE.md"));
-            sources.push(Source::file(Arc::clone(root), "CLAUDE.local.md"));
+            sources.push(Source::file(Arc::clone(root), "CLAUDE.md").tier(Tier::ProjectFile));
+            sources.push(Source::file(Arc::clone(root), "CLAUDE.local.md").tier(Tier::ProjectFile));
         }
         if let Some(ref root) = claude_root {
-            sources.push(Source::file(Arc::clone(root), "CLAUDE.md"));
-            sources.push(Source::dir(Arc::clone(root), "rules"));
+            sources.push(Source::file(Arc::clone(root), "CLAUDE.md").tier(Tier::Rules));
+            sources.push(Source::dir(Arc::clone(root), "rules").tier(Tier::Rules));
         }
     }
     if !matches!(recipient, Some("codex" | "antigravity")) {
         if let Some(ref root) = project_root {
-            sources.push(Source::file(Arc::clone(root), "AGENTS.md"));
+            sources.push(Source::file(Arc::clone(root), "AGENTS.md").tier(Tier::ProjectFile));
         }
     }
 
@@ -1721,15 +1855,15 @@ pub(crate) fn build_shared_provider_context(
     if recipient != Some("codex") {
         for codex_home in &codex_homes {
             if let Some(root) = confine::ConfinedRoot::open(codex_home) {
-                sources.push(Source::file(root, "AGENTS.md"));
+                sources.push(Source::file(root, "AGENTS.md").tier(Tier::Rules));
             }
         }
     }
     if recipient != Some("antigravity") {
         if let Some(ref root) = project_root {
-            sources.push(Source::file(Arc::clone(root), "GEMINI.md"));
+            sources.push(Source::file(Arc::clone(root), "GEMINI.md").tier(Tier::ProjectFile));
             for dir in ANTIGRAVITY_RULE_DIRS {
-                sources.push(Source::dir(Arc::clone(root), PathBuf::from(dir).join("rules")));
+                sources.push(Source::dir(Arc::clone(root), PathBuf::from(dir).join("rules")).tier(Tier::Rules));
             }
         }
     }
@@ -1738,7 +1872,7 @@ pub(crate) fn build_shared_provider_context(
     if let Some(ref root) = project_root {
         for &id in KNOWN_PROVIDERS {
             if !(recipient == Some(id) && KNOWN_PROVIDERS.contains(&id)) {
-                sources.push(Source::dir(Arc::clone(root), PathBuf::from(format!(".{id}")).join("rules")));
+                sources.push(Source::dir(Arc::clone(root), PathBuf::from(format!(".{id}")).join("rules")).tier(Tier::Rules));
             }
             if !(id == "claude" && recipient == Some("claude")) {
                 sources.push(Source::index_dir(Arc::clone(root), PathBuf::from(format!(".{id}")).join("memory")));
@@ -1747,9 +1881,9 @@ pub(crate) fn build_shared_provider_context(
     }
     if options.include_antigravity_sources && recipient != Some("antigravity") {
         if let Some(ref root) = project_root {
-            sources.push(Source::file(Arc::clone(root), "GEMINI.md"));
+            sources.push(Source::file(Arc::clone(root), "GEMINI.md").tier(Tier::ProjectFile));
             for dir in ANTIGRAVITY_RULE_DIRS {
-                sources.push(Source::dir(Arc::clone(root), PathBuf::from(dir).join("rules")));
+                sources.push(Source::dir(Arc::clone(root), PathBuf::from(dir).join("rules")).tier(Tier::Rules));
             }
         }
         if let Some(root) = confine::ConfinedRoot::open(&home.join(".gemini").join("antigravity").join("knowledge")) {
@@ -1792,12 +1926,13 @@ pub(crate) fn build_shared_provider_context(
 
     struct Collector {
         seen: HashSet<String>,
-        sections: Vec<String>,
+        candidates: Vec<Candidate>,
         available: Vec<String>,
         revision: Sha256,
-        remaining: isize,
         count: usize,
         visited: usize,
+        tier: Tier,
+        not_looked_at: bool,
     }
 
     impl Collector {
@@ -1828,8 +1963,16 @@ pub(crate) fn build_shared_provider_context(
             }
         }
 
+        fn full(&self) -> bool {
+            self.count >= MAX_FILES || self.visited >= 256
+        }
+
         fn collect_file(&mut self, opened: confine::OpenedFile, depth: usize) {
-            if self.count >= MAX_FILES || depth > 3 || self.visited >= 256 {
+            if self.full() {
+                self.not_looked_at = true;
+                return;
+            }
+            if depth > 3 {
                 return;
             }
             self.visited += 1;
@@ -1843,44 +1986,24 @@ pub(crate) fn build_shared_provider_context(
             }
             self.revision.update(file_fingerprint(&path_str, &meta).as_bytes());
             self.count += 1;
-            if self.remaining < 512 {
+            let cap = self.tier.file_cap();
+            let mut bytes = Vec::with_capacity(cap.min(meta.len() as usize));
+            if opened.file.take(cap as u64 + 1).read_to_end(&mut bytes).is_err() {
                 return;
             }
-            let limit = MAX_FILE_BYTES.min((self.remaining - 256).max(0) as usize);
-            let mut buf = Vec::with_capacity(limit.min(meta.len() as usize));
-            if opened.file.take(limit as u64 + 1).read_to_end(&mut buf).is_err() {
-                return;
+            let candidate = Candidate { tier: self.tier, path: path_str, bytes, size: meta.len() };
+            // An empty or binary file is never sent, so it is not "left out" either.
+            if candidate.section(cap).is_some() {
+                self.candidates.push(candidate);
             }
-            let truncated = buf.len() > limit || (buf.len() as u64) < meta.len();
-            if buf.len() > limit {
-                buf.truncate(limit);
-            }
-            let decoded = String::from_utf8_lossy(&buf);
-            let content = js_trim(&decoded);
-            if content.is_empty() || content.contains('\0') {
-                return;
-            }
-            let excerpt = if truncated {
-                "[Excerpt; read the original file for the remainder.]\n"
-            } else {
-                ""
-            };
-            let section = format!(
-                "Source: {}\n{}\n{}",
-                serde_json::to_string(&path_str).unwrap_or_else(|_| "\"\"".into()),
-                content,
-                excerpt
-            );
-            let sec_len = utf16_len(&section) as isize;
-            if sec_len > self.remaining {
-                return;
-            }
-            self.sections.push(section);
-            self.remaining -= sec_len;
         }
 
         fn collect_dir(&mut self, dir: confine::OpenedDir, index_only: bool, depth: usize) {
-            if self.count >= MAX_FILES || depth > 3 || self.visited >= 256 {
+            if self.full() {
+                self.not_looked_at = true;
+                return;
+            }
+            if depth > 3 {
                 return;
             }
             self.visited += 1;
@@ -1905,6 +2028,7 @@ pub(crate) fn build_shared_provider_context(
                 let b_mem = b.name.eq_ignore_ascii_case("memory.md");
                 b_mem.cmp(&a_mem).then_with(|| locale_cmp(&a.name, &b.name))
             });
+            self.not_looked_at |= entries.iter().skip(MAX_FILES).any(|e| e.kind == confine::EntryKind::Dir || is_md_or_mdc(&e.name));
             for entry in entries.into_iter().take(MAX_FILES) {
                 // Do not follow symlinks or reparse points inside walked directories.
                 if entry.kind == confine::EntryKind::Dir {
@@ -1922,9 +2046,15 @@ pub(crate) fn build_shared_provider_context(
         }
 
         fn collect(&mut self, source: Source) {
-            if self.count >= MAX_FILES || self.visited >= 256 {
+            if self.full() {
+                self.not_looked_at |= if source.directory {
+                    source.root.open_source_dir(&source.rel).is_some()
+                } else {
+                    source.root.open_source_file(&source.rel).is_some()
+                };
                 return;
             }
+            self.tier = source.tier;
             if source.directory {
                 let Some(dir) = source.root.open_source_dir(&source.rel) else {
                     self.visited += 1;
@@ -1943,12 +2073,13 @@ pub(crate) fn build_shared_provider_context(
 
     let mut collector = Collector {
         seen,
-        sections,
+        candidates: Vec::new(),
         available,
         revision,
-        remaining,
         count: 0,
         visited: 0,
+        tier: Tier::Other,
+        not_looked_at: false,
     };
     for source in sources {
         if !(options.ppm_memory && source.index_only) {
@@ -1970,7 +2101,11 @@ pub(crate) fn build_shared_provider_context(
         format!("Source revision: {}", &digest[..16]),
         avail_block,
     ];
-    parts.extend(collector.sections);
+    let (file_sections, missing) = allot(&collector.candidates, remaining);
+    parts.extend(missing_block(&missing, collector.not_looked_at));
+    // Native memory records first, as they were gathered, then the files.
+    parts.extend(sections);
+    parts.extend(file_sections);
     parts.join("\n\n")
 }
 
