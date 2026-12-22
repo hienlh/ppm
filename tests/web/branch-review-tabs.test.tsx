@@ -21,9 +21,11 @@ const server = {
   branches: [{ name: "main" }, { name: "feat/x", current: true }] as { name: string; current?: boolean }[],
   /** `old` answers without the field, `refuses` answers false to `uncommitted=1`. */
   mode: "new" as "new" | "old" | "refuses",
+  branchesFail: false,
   files: [{ path: "a.ts", status: "M", additions: 1, deletions: 0, binary: false, blob: "1".repeat(40) }],
   /** While set, `branch-diff` answers wait for it. */
   gate: null as Promise<void> | null,
+  branchGate: null as Promise<void> | null,
 };
 
 installGlobal("fetch", async (input: unknown, init?: { signal?: AbortSignal }) => {
@@ -31,7 +33,11 @@ installGlobal("fetch", async (input: unknown, init?: { signal?: AbortSignal }) =
   server.requests.push(`${url.pathname}${url.search}`);
   let data: unknown = [];
   if (url.pathname.endsWith("/git/repos")) data = { rootIsRepo: server.rootIsRepo, repos: server.repos };
-  else if (url.pathname.endsWith("/git/branches")) data = server.branches.map((b) => ({ remote: false, current: false, ...b }));
+  else if (url.pathname.endsWith("/git/branches")) {
+    await server.branchGate;
+    if (server.branchesFail) return new Response(JSON.stringify({ ok: false, error: "git is busy" }), { status: 500 });
+    data = server.branches.map((b) => ({ remote: false, current: false, ...b }));
+  }
   else if (url.pathname.endsWith("/git/file-full-diff")) await server.gate;
   else if (url.pathname.endsWith("/git/branch-diff")) {
     await server.gate;
@@ -81,7 +87,7 @@ function seed(...metadata: Record<string, unknown>[]): { name: string; ids: stri
     focusedPanelId: "main",
     currentProject: name,
   });
-  Object.assign(server, { requests: [], rootIsRepo: true, mode: "new", gate: null, repos: [{ path: "/w/app", name: "app", relative: "." }], branches: [{ name: "main" }, { name: "feat/x", current: true }] });
+  Object.assign(server, { requests: [], rootIsRepo: true, mode: "new", gate: null, branchGate: null, branchesFail: false, repos: [{ path: "/w/app", name: "app", relative: "." }], branches: [{ name: "main" }, { name: "feat/x", current: true }] });
   return { name, ids: open.map((t) => t.id) };
 }
 
@@ -310,6 +316,74 @@ describe("a working file's content", () => {
     server.gate = null;
     release();
     await settle();
+  });
+});
+
+describe("ticks while the branches cannot be read", () => {
+  it("keeps the tick of a file the committed list does not have", async () => {
+    const { name, ids } = seed({ base: "main", head: "feat/x", reviewId: "a" });
+    const key = state.reviewKey(name, "main", "feat/x");
+    state.saveReviewed(key, { "untracked.ts": "2" });
+    server.branchesFail = true;
+    function Probe() {
+      const metadata = usePanelStore((s) => s.panels.main?.tabs.find((t) => t.id === ids[0])?.metadata);
+      const { base, head, diff, pruneBy } = useBranchComparison(metadata, ids[0]);
+      useReviewedFiles({ projectName: name, base, head, repoRelative: undefined, pruneBy });
+      return <span>{diff ? diff.files.length : "none"}</span>;
+    }
+    const probe = await mount(<Probe />);
+    mounted.push(probe);
+    await settle(50);
+    expect(probe.container.textContent).toBe("1");
+    expect(state.loadReviewed(key)).toEqual({ "untracked.ts": "2" });
+  });
+});
+
+describe("a tab in the dock", () => {
+  function dock() {
+    const made = seed({ base: "main", head: "feat/x", reviewId: "a" });
+    usePanelStore.setState((s) => ({
+      panels: {
+        ...s.panels,
+        main: { ...s.panels.main!, tabs: [], activeTabId: null, tabHistory: [] },
+        [DOCK_PANEL_ID]: { ...s.panels.main!, id: DOCK_PANEL_ID },
+      },
+      dock: { ...s.dock, visible: true },
+    }));
+    return made;
+  }
+
+  it("follows changes while the dock is shown", async () => {
+    const { name, ids } = dock();
+    usePanelStore.setState((s) => ({ panels: { ...s.panels, [DOCK_PANEL_ID]: { ...s.panels[DOCK_PANEL_ID]!, tabs: s.panels[DOCK_PANEL_ID]!.tabs.map((t) => ({ ...t, metadata: { ...t.metadata, uncommitted: true } })) } } }));
+    await open(ids[0]!);
+    expect(tabById(ids[0]!).title).toBe("main ← feat/x");
+    window.dispatchEvent(new CustomEvent("file:changed", { detail: { projectName: name } }));
+    await settle(700);
+    expect(diffRequests()).toHaveLength(2);
+  });
+
+  it("is the tab “Review branch…” goes back to, and shows the dock", async () => {
+    const { name, ids } = dock();
+    usePanelStore.setState((s) => ({ dock: { ...s.dock, visible: false } }));
+    await openBranchReview(name, (suffix) => `/api/project/${name}/git${suffix}`);
+    expect(allTabs()).toHaveLength(1);
+    expect(usePanelStore.getState().panels[DOCK_PANEL_ID]!.activeTabId).toBe(ids[0]!);
+    expect(usePanelStore.getState().dock.visible).toBe(true);
+  });
+});
+
+describe("switching project while the branches are read", () => {
+  it("opens nothing", async () => {
+    const { name } = seed();
+    let release = () => {};
+    server.branchGate = new Promise<void>((r) => { release = r; });
+    const opening = openBranchReview(name, (suffix) => `/api/project/${name}/git${suffix}`);
+    usePanelStore.setState({ currentProject: "elsewhere" });
+    server.branchGate = null;
+    release();
+    await opening;
+    expect(allTabs()).toHaveLength(0);
   });
 });
 

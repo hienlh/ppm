@@ -42,7 +42,7 @@ interface BranchReviewTabProps {
 
 export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
   const {
-    projectName, gitRepo, repo, repoMissing, branches, base, head, headCheckedOut, diff, error, loading,
+    projectName, gitRepo, repo, repoMissing, branches, base, head, diff, pruneBy, error, loading,
     includeUncommitted, offersUncommitted, chooseRepo, setBase, setHead, setIncludeUncommitted, reload,
   } = useBranchComparison(metadata, tabId);
   const isMobile = useIsMobile();
@@ -68,9 +68,7 @@ export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
     base,
     head,
     repoRelative: gitRepo.isNested ? repo?.relative : undefined,
-    // Pruning needs the whole list of a comparison. The checked-out branch has two lists (with untracked files and without),
-    // and pruning by the shorter one would drop the longer one's ticks.
-    pruneBy: diff && !withUncommitted && !headCheckedOut ? diff.files : null,
+    pruneBy,
   });
 
   // Which directories are folded describes one file tree. Carrying it into the

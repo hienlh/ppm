@@ -3,14 +3,14 @@
  */
 import { api } from "@/lib/api-client";
 import { usePanelStore } from "@/stores/panel-store";
-import { isWindowPanelId } from "@/stores/panel-utils";
+import { DOCK_PANEL_ID, isWindowPanelId } from "@/stores/panel-utils";
 import { branchReviewTitle, defaultBase, lacksPair, newReviewId, showsPair } from "./branch-review-tabs";
 import type { GitBranch } from "../../types/git";
 
-/** An open tab that `matches`, among the grid's panels and the floating windows. */
+/** An open tab that `matches`, among the grid's panels, the dock and the floating windows. */
 function findReviewTab(matches: (metadata: Record<string, unknown> | undefined) => boolean) {
   const { panels, grid, isMobile } = usePanelStore.getState();
-  const onScreen = grid.flat();
+  const onScreen = [...grid.flat(), DOCK_PANEL_ID];
   if (!isMobile()) onScreen.push(...Object.keys(panels).filter(isWindowPanelId));
   for (const id of onScreen) {
     const tab = panels[id]?.tabs.find((t) => t.type === "branch-review" && matches(t.metadata));
@@ -49,6 +49,8 @@ export async function openBranchReview(
   } catch {
     // The tab reads the branches itself and says what went wrong.
   }
+  // Switched project meanwhile: the tab would land in the other project's panel, where its bar hides it.
+  if (usePanelStore.getState().currentProject !== projectName) return;
   // With no whole pair (the only branch is the base itself, or HEAD is detached) a second press goes back to the first tab.
   const found = findReviewTab((metadata) =>
     base && head

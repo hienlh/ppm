@@ -127,8 +127,10 @@ pub(super) async fn compare(
     };
     // `uncommitted` is echoed whenever it is sent, so a client can tell this server from one that ignores it.
     let asked = q.get("uncommitted");
-    if asked.is_some_and(|v| v == "1") && mode == "three-dot" && worktree::available(&path, head).await? {
-        return Ok(api::ok(worktree::diff(&path, base, head).await?));
+    if asked.is_some_and(|v| v == "1") && mode == "three-dot" {
+        if let Some(answer) = worktree::compare(&path, base, head).await? {
+            return Ok(api::ok(answer));
+        }
     }
     let mut answer = branch_diff(&path, base, head, mode).await?;
     if asked.is_some() {
