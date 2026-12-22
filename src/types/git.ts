@@ -160,6 +160,11 @@ export interface BranchDiff {
   /** Files omitted from `files` because the list hit its cap; 0 when complete. */
   omitted: number;
   files: BranchDiffFile[];
+  /**
+   * Sent only when the request names `uncommitted`: whether `files` compares the merge base with the working tree. A
+   * server without the field ignored the parameter.
+   */
+  uncommitted?: boolean;
 }
 
 export interface BranchDiffFile {

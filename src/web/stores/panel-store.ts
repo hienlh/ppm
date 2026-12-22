@@ -71,7 +71,8 @@ const SINGLETON_TYPES = new Set<TabType>(["settings", "git-log", "assistant"]);
  * again focuses it in whichever panel or floating window holds it, where other tabs are only
  * matched within their own panel.
  */
-const ONE_PER_WORKSPACE_TYPES = new Set<TabType>(["database", "db-structure", "db-sql"]);
+// A branch review is one too: its id names one tab, which opening it again focuses.
+const ONE_PER_WORKSPACE_TYPES = new Set<TabType>(["database", "db-structure", "db-sql", "branch-review"]);
 
 /** Tab types removed in a prior version — filter them out when loading persisted state */
 const OBSOLETE_TAB_TYPES = new Set(["projects", "git-status", "git-graph", "card-file"]);
@@ -817,7 +818,9 @@ export const usePanelStore = create<PanelStore>()((set, get) => {
       // screen, and neither is a window on a phone, where the window layer does not render.
       if (ONE_PER_WORKSPACE_TYPES.has(tabDef.type)) {
         const windows = mobile ? [] : Object.keys(get().panels).filter(isWindowPanelId);
-        const onScreen = [...get().grid.flat(), ...windows];
+        // A branch review can be dragged into the dock, which is then where it is brought back.
+        const docked = tabDef.type === "branch-review" ? [DOCK_PANEL_ID] : [];
+        const onScreen = [...get().grid.flat(), ...docked, ...windows];
         for (const opid of onScreen) {
           const p = get().panels[opid];
           const existing = p?.tabs.find((t) => t.id === baseId || t.id.startsWith(`${baseId}@`));
@@ -834,6 +837,7 @@ export const usePanelStore = create<PanelStore>()((set, get) => {
             useWindowStore.getState().focus(windowId);
             saveWindowPanels(get().panels);
           }
+          if (p.id === DOCK_PANEL_ID) get().setDockVisible(true);
           persist();
           return existing.id;
         }

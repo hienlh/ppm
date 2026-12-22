@@ -17,9 +17,7 @@
  *   root is a container of checkouts is where those differ, and handing the
  *   viewer the wrong one shows an empty diff for a file that plainly exists.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "@/lib/api-client";
-import { useGitRepo } from "@/hooks/use-git-repo";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { usePanelStore } from "@/stores/panel-store";
 import { DiffViewer } from "@/components/editor/diff-viewer";
@@ -27,30 +25,15 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { GitRepoBar, GitRepoChoice, GitNoRepo } from "@/components/git/git-repo-picker";
-import { FileIcon } from "@/lib/file-icons";
 import { buildTree, compactTree } from "@/lib/git-file-tree";
 import { TreeRow } from "./branch-review-tree-row";
+import { useBranchComparison } from "./use-branch-comparison";
+import { useReviewedFiles } from "./use-reviewed-files";
 import { StartEllipsis } from "@/components/ui/start-ellipsis";
 import { BranchSelect } from "@/components/git/branch-select";
-import {
-  Check, ChevronDown, ChevronRight, FileText, Loader2, RefreshCw, ListChecks, ArrowRight,
-} from "@/lib/icons";
-import {
-  firstReviewable, isReviewed, loadReviewed, nextUnreviewed, pruneReviewed, reviewKey, reviewedCount,
-  saveReviewed, setAllReviewed, toggleReviewed, type ReviewState,
-} from "@/lib/branch-review-state";
-import type { BranchDiff, BranchDiffFile, GitBranch } from "../../../types/git";
-
-/** The base a review defaults to: the branch a feature is normally cut from. */
-function defaultBase(branches: GitBranch[], current: string | undefined): string {
-  const local = branches.filter((b) => !b.remote && b.name !== current);
-  return (
-    local.find((b) => b.name === "main")?.name ??
-    local.find((b) => b.name === "master")?.name ??
-    local[0]?.name ??
-    ""
-  );
-}
+import { FileText, Loader2, RefreshCw, ListChecks, ArrowRight, Plus } from "@/lib/icons";
+import { openNewComparison } from "@/lib/open-branch-review";
+import { firstReviewable, nextUnreviewed, reviewedCount } from "@/lib/branch-review-state";
 
 interface BranchReviewTabProps {
   metadata?: Record<string, unknown>;
@@ -58,158 +41,41 @@ interface BranchReviewTabProps {
 }
 
 export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
-  const projectName = metadata?.projectName as string | undefined;
-  // The repository the AI's `open_branch_review` named, for this tab alone: the device's choice
-  // (Source Control's) is left where the user put it.
-  const pinnedRepo = typeof metadata?.repo === "string" ? metadata.repo : undefined;
-  const gitRepo = useGitRepo(projectName, pinnedRepo);
-  // Picking here is the user's own choice, so it goes where every picker's does, and the tab
-  // stops holding the AI's repository so that it follows that choice.
-  const chooseRepo = useCallback(
-    (path: string) => {
-      if (pinnedRepo && tabId) {
-        const store = usePanelStore.getState();
-        const tab = Object.values(store.panels).flatMap((p) => p.tabs).find((t) => t.id === tabId);
-        if (tab) {
-          const { repo: _pin, ...rest } = tab.metadata ?? {};
-          store.updateTab(tabId, { metadata: rest });
-        }
-      }
-      gitRepo.choose(path);
-    },
-    [pinnedRepo, tabId, gitRepo],
-  );
+  const {
+    projectName, gitRepo, repo, repoMissing, branches, base, head, diff, pruneBy, error, loading,
+    includeUncommitted, offersUncommitted, chooseRepo, setBase, setHead, setIncludeUncommitted, reload,
+  } = useBranchComparison(metadata, tabId);
   const isMobile = useIsMobile();
-
-  const [branches, setBranches] = useState<GitBranch[]>([]);
-  // The AI's `open_branch_review` names the pair in the metadata; a later call on a tab already
-  // open moves `aiOpenAt`, and the pair it names replaces whatever the pickers show.
-  const askedBase = typeof metadata?.base === "string" ? metadata.base : "";
-  const askedHead = typeof metadata?.head === "string" ? metadata.head : "";
-  const aiOpenAt = metadata?.aiOpenAt;
-  const [base, setBase] = useState(askedBase);
-  const [head, setHead] = useState(askedHead);
-  useEffect(() => {
-    if (askedBase) setBase(askedBase);
-    if (askedHead) setHead(askedHead);
-    // Only a new call moves the pickers, never the user's own picks re-rendering the tab.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [aiOpenAt]);
-  const [diff, setDiff] = useState<BranchDiff | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [reviewed, setReviewed] = useState<ReviewState>({});
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [listOpen, setListOpen] = useState(false);
 
-  // Branch list → the two pickers, and the defaults a review opens on.
+  // What the list compares is what the server says it compared, never what the box says.
+  const withUncommitted = diff?.uncommitted === true;
+  const files = useMemo(() => diff?.files ?? [], [diff]);
+  const byPath = useMemo(() => new Map(files.map((f) => [f.path, f])), [files]);
+
+  // The open file stays open across reads, while it is still in the list.
   useEffect(() => {
-    if (!projectName || !gitRepo.repo) return;
-    let cancelled = false;
-    api
-      .get<GitBranch[]>(gitRepo.gitUrl("/branches"))
-      .then((list) => {
-        if (cancelled) return;
-        setBranches(list);
-        const current = list.find((b) => b.current)?.name;
-        setHead((h) => h || current || "");
-        setBase((b) => b || defaultBase(list, current));
-      })
-      .catch((e) => !cancelled && setError(e instanceof Error ? e.message : "Could not list branches"));
-    return () => { cancelled = true; };
-  }, [projectName, gitRepo]);
+    if (!diff) return;
+    setSelectedPath((open) =>
+      open && diff.files.some((f) => f.path === open) ? open : firstReviewable(diff.files)?.path ?? null,
+    );
+  }, [diff]);
 
-  /**
-   * The comparison currently allowed to write. Change a picker twice on a large
-   * repository and two requests are in flight: the slower one answering last
-   * would put the previous pair's file list under the new pair's pickers, and
-   * `stateKey` below is derived from `base`/`head` — so review ticks would be
-   * read and written against a key that does not describe the list on screen.
-   * Its stale `setLoading(false)` also clears the spinner while the real request
-   * is still running.
-   *
-   * A ref rather than a flag in the effect's cleanup, because the Reload button
-   * calls `loadDiff` outside the effect and races exactly the same way.
-   */
-  const diffRequest = useRef<AbortController | null>(null);
-
-  const loadDiff = useCallback(async () => {
-    if (!projectName || !gitRepo.repo || !base || !head) return;
-    diffRequest.current?.abort();
-    const request = new AbortController();
-    diffRequest.current = request;
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams({ base, head });
-      const result = await api.get<BranchDiff>(gitRepo.gitUrl(`/branch-diff?${params}`), {
-        signal: request.signal,
-      });
-      if (request.signal.aborted) return;
-      setDiff(result);
-      setSelectedPath((current) =>
-        current && result.files.some((f) => f.path === current)
-          ? current
-          : firstReviewable(result.files)?.path ?? null,
-      );
-    } catch (e) {
-      if (request.signal.aborted) return;
-      setDiff(null);
-      setError(e instanceof Error ? e.message : "Could not compare these branches");
-    } finally {
-      if (!request.signal.aborted) setLoading(false);
-    }
-  }, [projectName, gitRepo, base, head]);
-
-  useEffect(() => {
-    void loadDiff();
-    return () => diffRequest.current?.abort();
-  }, [loadDiff]);
-
-  // Review progress is keyed by ref names, so it survives new commits; which
-  // files are *still* reviewed is decided per file by the blob id.
-  const stateKey = projectName && base && head ? reviewKey(projectName, base, head) : null;
+  const { reviewed, key: stateKey, toggle, markAll } = useReviewedFiles({
+    projectName,
+    base,
+    head,
+    repoRelative: gitRepo.isNested ? repo?.relative : undefined,
+    pruneBy,
+  });
 
   // Which directories are folded describes one file tree. Carrying it into the
   // next comparison collapses paths that are not the same paths, so a review
   // opens with folders shut for reasons belonging to the review before it.
   useEffect(() => { setCollapsed(new Set()); }, [stateKey]);
-  useEffect(() => {
-    setReviewed(stateKey ? loadReviewed(stateKey) : {});
-  }, [stateKey]);
 
-  /**
-   * The diff for the pair that is selected *now*, or null while one is being fetched.
-   *
-   * `stateKey` changes with the picker; `diff` only changes when a fetch lands. For the turns
-   * in between they describe two different comparisons, and everything downstream would be
-   * reading one pair's file list under the other pair's key — the prune below would keep only
-   * the paths the two happen to share and write that back, silently deleting review progress
-   * that had been recorded against the pair just switched to.
-   */
-  const currentDiff = diff && diff.base === base && diff.head === head ? diff : null;
-
-  // Prune once the file list arrives: paths a rebase removed would otherwise
-  // stay in localStorage forever.
-  useEffect(() => {
-    if (!stateKey || !currentDiff) return;
-    setReviewed((current) => {
-      const pruned = pruneReviewed(current, currentDiff.files);
-      if (Object.keys(pruned).length !== Object.keys(current).length) saveReviewed(stateKey, pruned);
-      return pruned;
-    });
-  }, [stateKey, currentDiff]);
-
-  const commitReviewed = useCallback((next: ReviewState) => {
-    setReviewed(next);
-    if (stateKey) saveReviewed(stateKey, next);
-  }, [stateKey]);
-
-  // The stale list is not rendered either: a tick on it would write the old pair's path and
-  // blob id under the new pair's key, which is the same bug seen from the other end.
-  const files = currentDiff?.files ?? [];
-  const byPath = useMemo(() => new Map(files.map((f) => [f.path, f])), [files]);
   const doneCount = useMemo(() => reviewedCount(reviewed, files), [reviewed, files]);
 
   // `buildTree` speaks the Source Control panel's shape; only path and status
@@ -232,15 +98,24 @@ export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
     }
   }, [reviewed, files, selectedPath]);
 
+  const newComparison = () => {
+    const tab = Object.values(usePanelStore.getState().panels).flatMap((p) => p.tabs).find((t) => t.id === tabId);
+    if (tab) openNewComparison(tab.metadata ?? {}, tab.title);
+  };
+
   if (gitRepo.noRepo) return <GitNoRepo onReload={gitRepo.reload} />;
-  if (gitRepo.needsPick) return <GitRepoChoice repos={gitRepo.repos} onChoose={chooseRepo} />;
+  if (gitRepo.needsPick || repoMissing) return <GitRepoChoice repos={gitRepo.repos} onChoose={chooseRepo} />;
+
+  const emptyText = withUncommitted
+    ? `${head} has no changes since it branched from ${base}, including uncommitted ones.`
+    : `${head || "This branch"} has no changes since it branched from ${base || "the base"}. Uncommitted changes are not part of a branch review.`;
 
   const fileList = (
     <ScrollArea className="h-full">
       <div className="py-1">
         {files.length === 0 && !loading && (
           <div className="px-3 py-6 text-center text-xs text-text-3">
-            {error ? "—" : `${head || "This branch"} has no changes since it branched from ${base || "the base"}. Uncommitted changes are not part of a branch review.`}
+            {error ? "—" : emptyText}
           </div>
         )}
         {tree.map((node) => (
@@ -258,15 +133,15 @@ export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
               return next;
             })}
             onSelect={(path) => { setSelectedPath(path); setListOpen(false); }}
-            onToggleReviewed={(file) => commitReviewed(toggleReviewed(reviewed, file))}
+            onToggleReviewed={toggle}
           />
         ))}
-        {!!currentDiff?.omitted && (
+        {!!diff?.omitted && (
           // Said rather than silently dropped: a list that simply ends looks
           // like a branch with fewer changes than it has, and the count is the
           // only clue that reviewing this one file-by-file is the wrong tool.
           <div className="px-3 py-3 text-center text-xs text-text-3">
-            {currentDiff.omitted.toLocaleString()} more {currentDiff.omitted === 1 ? "file" : "files"} not listed.
+            {diff.omitted.toLocaleString()} more {diff.omitted === 1 ? "file" : "files"} not listed.
           </div>
         )}
       </div>
@@ -275,8 +150,8 @@ export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
 
   return (
     <div className="flex flex-col h-full overflow-hidden bg-bg">
-      {gitRepo.isNested && gitRepo.repo && (
-        <GitRepoBar repo={gitRepo.repo} repos={gitRepo.repos} onChoose={chooseRepo} />
+      {gitRepo.isNested && repo && (
+        <GitRepoBar repo={repo} repos={gitRepo.repos} onChoose={chooseRepo} />
       )}
 
       {/*
@@ -303,6 +178,21 @@ export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
           className="max-w-[38%]"
         />
 
+        {offersUncommitted && (
+          <label className="flex min-h-11 cursor-pointer select-none items-center gap-1.5 text-xs text-text-2 md:min-h-0">
+            <input
+              type="checkbox"
+              className="size-3.5 accent-primary"
+              checked={includeUncommitted}
+              onChange={(e) => setIncludeUncommitted(e.target.checked)}
+            />
+            Include uncommitted changes
+          </label>
+        )}
+        {offersUncommitted && includeUncommitted && diff?.uncommitted === false && (
+          <span className="text-xs text-text-3">Uncommitted changes are not available for this folder.</span>
+        )}
+
         <div className="ml-auto flex items-center gap-2">
           <span className="text-xs text-text-2 tabular-nums" data-testid="branch-review-progress">
             {doneCount}/{files.length} reviewed
@@ -312,11 +202,14 @@ export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
             size="icon-xs"
             title={doneCount === files.length && files.length > 0 ? "Clear all" : "Mark all reviewed"}
             disabled={files.length === 0}
-            onClick={() => commitReviewed(setAllReviewed(reviewed, files, doneCount !== files.length))}
+            onClick={() => markAll(files, doneCount !== files.length)}
           >
             <ListChecks className="size-3.5" />
           </Button>
-          <Button variant="ghost" size="icon-xs" title="Reload" onClick={() => void loadDiff()}>
+          <Button variant="ghost" size="icon-xs" title="New comparison" onClick={newComparison}>
+            <Plus className="size-3.5" />
+          </Button>
+          <Button variant="ghost" size="icon-xs" title="Reload" onClick={reload}>
             <RefreshCw className={loading ? "animate-spin" : ""} />
           </Button>
         </div>
@@ -339,15 +232,16 @@ export function BranchReviewTab({ metadata, tabId }: BranchReviewTabProps) {
               // Remount per file: the viewer keys its fetch off the props it was
               // mounted with, and a shared instance would keep the previous
               // file's contents while the next one loads.
-              key={`${selected.path}:${currentDiff?.mergeBase}:${currentDiff?.headCommit}`}
+              // A working file is read again when its blob moves.
+              key={`${selected.path}:${diff?.mergeBase}:${diff?.headCommit}${withUncommitted ? `:${selected.blob}` : ""}`}
               metadata={{
                 filePath: gitRepo.projectFile(selected.path),
                 projectName,
-                ref1: currentDiff?.mergeBase,
-                // The resolved commit, never `head` itself: a ref name moves,
-                // and a commit landing mid-review would show the new tip beside
-                // a row whose counts and blob id describe the old one.
-                ref2: currentDiff?.headCommit,
+                ref1: diff?.mergeBase,
+                // With uncommitted changes the right side is the file on disk (no `ref2`). Otherwise the resolved commit,
+                // never `head` itself: a ref name moves, and a commit landing mid-review would show the new tip beside a
+                // row whose counts and blob id describe the old one.
+                ...(withUncommitted ? { fresh: true } : { ref2: diff?.headCommit }),
               }}
             />
           ) : (

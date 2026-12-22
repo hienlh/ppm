@@ -42,26 +42,25 @@ export type ReviewState = Record<string, string>;
 /**
  * Keyed by ref *names*, so progress survives new commits on either side —
  * whether a given file is still reviewed is then decided by its blob id.
+ *
+ * `repoRelative` names the repository in a project that holds several: two of
+ * them with the same branch names would otherwise prune each other's ticks.
  */
-export function reviewKey(projectName: string, base: string, head: string): string {
-  return `${PREFIX}:${projectName}:${base}:${head}`;
+export function reviewKey(projectName: string, base: string, head: string, repoRelative?: string): string {
+  return `${PREFIX}:${projectName}${repoRelative ? `@${repoRelative}` : ""}:${base}:${head}`;
 }
 
 export function isReviewed(state: ReviewState, file: BranchDiffFile): boolean {
   return state[file.path] === file.blob;
 }
 
-export function toggleReviewed(state: ReviewState, file: BranchDiffFile): ReviewState {
-  const next = { ...state };
-  if (isReviewed(state, file)) delete next[file.path];
-  else next[file.path] = file.blob;
-  return next;
-}
-
+/** Ticks or clears `files` alone: a list without untracked files must not clear their ticks. */
 export function setAllReviewed(state: ReviewState, files: BranchDiffFile[], reviewed: boolean): ReviewState {
-  if (!reviewed) return {};
   const next = { ...state };
-  for (const file of files) next[file.path] = file.blob;
+  for (const file of files) {
+    if (reviewed) next[file.path] = file.blob;
+    else delete next[file.path];
+  }
   return next;
 }
 
@@ -111,9 +110,10 @@ export function nextUnreviewed(
   return null;
 }
 
-export function loadReviewed(key: string): ReviewState {
+/** `olderKey` is read while `key` has never been written. */
+export function loadReviewed(key: string, olderKey?: string): ReviewState {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = localStorage.getItem(key) ?? (olderKey ? localStorage.getItem(olderKey) : null);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     // Anything could be under this key — it is a device-local string the user
@@ -156,9 +156,18 @@ function readRecent(): string[] {
   }
 }
 
-export function saveReviewed(key: string, state: ReviewState): void {
+/** Told to every tab of this page showing the key, so none shows an older record. */
+export const REVIEWED_EVENT = "ppm:branch-review:saved";
+
+/** `keepEmpty`: an empty record stays, where removing it would bring an older key's ticks back. */
+export function saveReviewed(key: string, state: ReviewState, keepEmpty = false): void {
+  write(key, state, keepEmpty);
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(REVIEWED_EVENT, { detail: key }));
+}
+
+function write(key: string, state: ReviewState, keepEmpty: boolean): void {
   try {
-    if (Object.keys(state).length === 0) {
+    if (Object.keys(state).length === 0 && !keepEmpty) {
       localStorage.removeItem(key);
       const kept = readRecent().filter((k) => k !== key);
       localStorage.setItem(RECENT_KEY, JSON.stringify(kept));

@@ -1,4 +1,5 @@
 use super::*;
+use super::branch_worktree as worktree;
 
 fn required<'a>(body: &'a Value, key: &str) -> Result<&'a str, Failure> {
     body[key]
@@ -124,7 +125,18 @@ pub(super) async fn compare(
     } else {
         "three-dot"
     };
-    Ok(api::ok(branch_diff(&path, base, head, mode).await?))
+    // `uncommitted` is echoed whenever it is sent, so a client can tell this server from one that ignores it.
+    let asked = q.get("uncommitted");
+    if asked.is_some_and(|v| v == "1") && mode == "three-dot" {
+        if let Some(answer) = worktree::compare(&path, base, head).await? {
+            return Ok(api::ok(answer));
+        }
+    }
+    let mut answer = branch_diff(&path, base, head, mode).await?;
+    if asked.is_some() {
+        answer["uncommitted"] = json!(false);
+    }
+    Ok(api::ok(answer))
 }
 
 /// The comparison `GET /git/branch-diff` answers, for a caller that already holds a checked repository (the AI's `open_branch_review`).
@@ -166,6 +178,13 @@ pub(crate) async fn branch_diff(path: &std::path::Path, base: &str, head: &str, 
     )
     .await
     .map_err(|e| bad(e.1))?;
+    let mut rows = rows(&stats, &raw);
+    let omitted = sort_and_cap(&mut rows)?;
+    Ok(json!({"base":base,"head":head,"mode":mode,"mergeBase":merge_base,"headCommit":head_commit,"omitted":omitted,"files":rows}))
+}
+
+/// One row per file, from `git diff --numstat -z` and `git diff --raw -z --no-abbrev` of the same comparison.
+pub(super) fn rows(stats: &str, raw: &str) -> Vec<Value> {
     let mut counts = HashMap::new();
     let mut fields = stats.split_terminator('\0');
     while let Some(record) = fields.next() {
@@ -209,6 +228,11 @@ pub(crate) async fn branch_diff(path: &std::path::Path, base: &str, head: &str, 
         }
         rows.push(row);
     }
+    rows
+}
+
+/// Path order, and the 2000 files the tab lists. Answers how many were left out.
+pub(super) fn sort_and_cap(rows: &mut Vec<Value>) -> Result<usize, Failure> {
     let collator = icu_collator::Collator::try_new(Default::default(), Default::default())
         .map_err(|e| bad(e.to_string()))?;
     rows.sort_by(|a, b| {
@@ -219,5 +243,5 @@ pub(crate) async fn branch_diff(path: &std::path::Path, base: &str, head: &str, 
     });
     let omitted = rows.len().saturating_sub(2000);
     rows.truncate(2000);
-    Ok(json!({"base":base,"head":head,"mode":mode,"mergeBase":merge_base,"headCommit":head_commit,"omitted":omitted,"files":rows}))
+    Ok(omitted)
 }
