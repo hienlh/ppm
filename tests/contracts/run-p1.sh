@@ -268,12 +268,12 @@ if [ "$suite" = p10-jira ]; then
     set -- "$@" --ro-bind "$scratch/jira-bin/cursor-agent" /tools/cursor-agent
     set -- "$@" --ro-bind "$repo/tests/contracts/jira-fixture-hosts" /etc/hosts
 fi
-if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi
-if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
+if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- "$@" --setenv TZ "$PPM_CONTRACT_TZ"; fi
+if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- "$@" --ro-bind "$(command -v node)" /tools/node; fi
 if [ "$suite" = p5-recovery ] || [ "$suite" = p8-spec-mcp ]; then
     tracked="$repo/tests/e2e/fixtures/tracked-claude.sh"
     sdk="$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
-    set -- --ro-bind "$sdk" /tools/real-claude --ro-bind "$tracked" /tools/claude --ro-bind "$tracked" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+    set -- "$@" --ro-bind "$sdk" /tools/real-claude --ro-bind "$tracked" /tools/claude --ro-bind "$tracked" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
 fi
 if [ "$suite" = p8-assistant-task-restart ]; then
     install -m 700 "$repo/tests/contracts/task-restart-fixture-claude.py" "$scratch/task-restart-claude"
