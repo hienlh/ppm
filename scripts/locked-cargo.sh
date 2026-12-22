@@ -34,8 +34,9 @@ systemctl --user is-active --quiet freeze-watch || { echo "freeze-watch is not a
 
 # Cargo hashes a workspace member without its checkout path, so every checkout shares one unit and one fingerprint:
 # whoever built last made the others "fresh", and their copy would be that checkout's binary (observed: h2 copied
-# an h1 build that lacked h2's code). A per-checkout -C metadata gives each checkout units of its own.
-checkout=$(basename "$repo")
+# an h1 build that lacked h2's code). A per-checkout -C metadata gives each checkout units of its own. It is taken
+# from the whole path: many worktrees share a folder name such as "wt".
+checkout=$(basename "$repo")-$(printf %s "$repo" | sha256sum | cut -c1-16)
 scope() {
     systemd-run --user --scope --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -q -- \
         env CARGO_TARGET_DIR="$target" RUSTFLAGS="${RUSTFLAGS:-} -C metadata=$checkout" "$@"
