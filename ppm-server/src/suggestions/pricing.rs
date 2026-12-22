@@ -9,8 +9,8 @@ fn price(model: &str) -> (f64, f64) {
     match model {
         "claude-haiku-5-5" => (0.1, 0.5),
         "claude-haiku-4-5" => (1.0, 5.0),
-        "claude-sonnet-5-5" | "claude-sonnet-5" => (2.0, 10.0),
-        "claude-opus-5-5" => (4.0, 20.0),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5" => (2.0, 10.0),
+        "claude-opus-5-6" | "claude-opus-5-5" => (4.0, 20.0),
         "claude-opus-5" => (5.0, 25.0),
         _ => (2.5, 15.0),
     }
@@ -47,7 +47,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn haiku_5_5_list_price_and_unknown_models_priced_high() {
+    fn opus_and_sonnet_5_6_are_priced_like_5_5_and_haiku_5_5_is_cheapest() {
+        assert!((estimate_usd("claude-opus-5-6", 1_000_000, 1_000_000) - 24.0).abs() < 1e-9);
+        assert!((estimate_usd("claude-sonnet-5-6", 1_000_000, 1_000_000) - 12.0).abs() < 1e-9);
         assert!((estimate_usd("claude-haiku-5-5", 1_000_000, 0) - 0.1).abs() < 1e-9);
         assert!((estimate_usd("claude-haiku-5-5", 0, 1_000_000) - 0.5).abs() < 1e-9);
         assert!(estimate_usd("gpt-something", 1_000_000, 0) > 1.0);

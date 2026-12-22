@@ -57,11 +57,11 @@ const WRITE_5M: f64 = 1.25;
 const WRITE_1H: f64 = 2.0;
 
 /// The current model of each family, as the claude-api skill lists them. The cache-read rate is a different fraction of input on each
-/// row because the skill states a dollar figure per model, not a ratio: Opus 5.5 $0.20 (0.05x), Sonnet 5.5 $0.10 (0.05x) and Fable 5.2
+/// row because the skill states a dollar figure per model, not a ratio: Opus 5.6 $0.20 (0.05x), Sonnet 5.6 $0.10 (0.05x) and Fable 5.2
 /// $0.20 (0.025x, "cache reads $0.20/MTok - 0.025x" in `shared/models.md`); Haiku 5.5 states none.
 pub(crate) const PRICES: [Price; 4] = [
-    Price { model: "claude-opus-5-5", family: "opus", input: 4.0, output: 20.0, cache_read: 0.20, long_prompt: None, note: "" },
-    Price { model: "claude-sonnet-5-5", family: "sonnet", input: 2.0, output: 10.0, cache_read: 0.10, long_prompt: None, note: "" },
+    Price { model: "claude-opus-5-6", family: "opus", input: 4.0, output: 20.0, cache_read: 0.20, long_prompt: None, note: "" },
+    Price { model: "claude-sonnet-5-6", family: "sonnet", input: 2.0, output: 10.0, cache_read: 0.10, long_prompt: None, note: "" },
     Price {
         model: "claude-haiku-5-5",
         family: "haiku",
@@ -129,9 +129,11 @@ mod tests {
         // 1M of each: $4 input + $20 output + $0.20 read + 600k five-minute writes at 1.25x + 400k one-hour writes at 2x.
         let m = t(1_000_000, 1_000_000, 1_000_000, 1_000_000, 400_000);
         let want = 4.0 + 20.0 + 0.20 + 0.6 * 4.0 * 1.25 + 0.4 * 4.0 * 2.0;
+        assert!((message_cost("claude-opus-5-6", &m) - want).abs() < 1e-9);
+        // Opus 5.5 and Sonnet 5.5 cost the same and are priced as their family's current row.
         assert!((message_cost("claude-opus-5-5", &m) - want).abs() < 1e-9);
-        // Sonnet 5.5: $2 / $10, reads $0.10.
-        assert!((message_cost("claude-sonnet-5-5", &t(1_000_000, 1_000_000, 1_000_000, 0, 0)) - (2.0 + 10.0 + 0.10)).abs() < 1e-9);
+        // Sonnet 5.6: $2 / $10, reads $0.10 (Sonnet 5.5 the same).
+        assert!((message_cost("claude-sonnet-5-6", &t(1_000_000, 1_000_000, 1_000_000, 0, 0)) - (2.0 + 10.0 + 0.10)).abs() < 1e-9);
         // Fable 5.2: a one-hour write of 1M is $16, a five-minute one $10.
         assert!((message_cost("claude-fable-5-2", &t(0, 0, 0, 1_000_000, 1_000_000)) - 16.0).abs() < 1e-9);
         assert!((message_cost("claude-fable-5-2", &t(0, 0, 0, 1_000_000, 0)) - 10.0).abs() < 1e-9);
@@ -148,8 +150,9 @@ mod tests {
     #[test]
     fn a_version_the_table_lacks_is_priced_as_its_family_and_an_unknown_model_costs_nothing() {
         let m = t(1_000_000, 0, 0, 0, 0);
-        assert_eq!(message_cost("claude-sonnet-4-6", &m), message_cost("claude-sonnet-5-5", &m));
-        assert_eq!(message_cost("claude-opus-5-5-20261201", &m), message_cost("claude-opus-5-5", &m));
+        assert_eq!(message_cost("claude-sonnet-4-6", &m), message_cost("claude-sonnet-5-6", &m));
+        assert_eq!(message_cost("claude-sonnet-5-5", &m), message_cost("claude-sonnet-5-6", &m));
+        assert_eq!(message_cost("claude-opus-5-6-20261201", &m), message_cost("claude-opus-5-6", &m));
         assert_eq!(message_cost("mystery-model", &m), 0.0);
         // A malformed split cannot make writes negative.
         assert!(message_cost("claude-opus-5-5", &t(0, 0, 0, 10, 99)) >= 0.0);
@@ -159,7 +162,7 @@ mod tests {
     fn the_answer_prints_the_same_table() {
         let d = describe();
         assert_eq!(d["prices"].as_array().unwrap().len(), PRICES.len());
-        assert_eq!(d["prices"][0]["model"], "claude-opus-5-5");
+        assert_eq!(d["prices"][0]["model"], "claude-opus-5-6");
         assert_eq!(d["prices"][0]["cache_write_1h"], 8.0);
         assert!(d["prices"][2]["note"].as_str().unwrap().contains("assumed"));
     }

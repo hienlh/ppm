@@ -6462,7 +6462,7 @@ impl Turn {
             .filter(|s| !s.is_empty())
             .or(assistant_model.as_deref())
             .or(provider["model"].as_str().filter(|s| !s.is_empty()))
-            .unwrap_or("claude-opus-5-5")
+            .unwrap_or("claude-opus-5-6")
             .to_owned();
         let effective_effort = msg["effort"]
             .as_str()

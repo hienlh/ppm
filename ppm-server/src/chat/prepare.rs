@@ -1,4 +1,6 @@
 pub(crate) const CLAUDE_MODELS: &[&str] = &[
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-fable-5-2",
     "claude-fable-5-1",
@@ -141,7 +143,7 @@ fn config_with_availability(
     has_codex: bool,
 ) -> Result<Value, api::Failure> {
     let mut result = json!({"default_provider":"claude","new_chat_provider_mode":"follow-focus","share_provider_context":true,
-        "providers":{"claude":{"type":"agent-sdk","model":"claude-opus-5-5","effort":"high","max_turns":1000,"permission_mode":"acceptEdits","inherit_claude_mcp":true}},
+        "providers":{"claude":{"type":"agent-sdk","model":"claude-opus-5-6","effort":"high","max_turns":1000,"permission_mode":"acceptEdits","inherit_claude_mcp":true}},
         "session_collab":{"askBeforeCreate":true,"maxDepth":3,"maxAutoMessagesPerPair":20,"maxRunningSpawned":5,"waitTimeoutMinutes":10,"pairLimitWindowMinutes":60}});
     if let Some(raw) = db
         .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {

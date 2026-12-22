@@ -150,7 +150,7 @@ async fn the_answer_joins_projects_titles_and_accounts_and_states_that_it_is_an_
     }
     let by_chat = answer_at(&s, &transcripts, &json!({"group_by": "chat", "hours": 24}), &Scope::All).await.unwrap();
     assert_eq!(by_chat["estimate"], true);
-    assert_eq!(by_chat["prices"]["prices"][0]["model"], "claude-opus-5-5");
+    assert_eq!(by_chat["prices"]["prices"][0]["model"], "claude-opus-5-6");
     assert_eq!(by_chat["prices"]["prices"][0]["input"], 4.0);
     assert_eq!(by_chat["window"]["hours"], 24);
     let groups = by_chat["groups"].as_array().unwrap();

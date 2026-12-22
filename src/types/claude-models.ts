@@ -29,7 +29,9 @@ const NO_CLAUDE_EFFORTS: readonly EffortLevel[] = [];
 
 /** Ordered newest/most-capable first; the first entry is not automatically the default. */
 export const CLAUDE_MODELS: readonly ClaudeModelOption[] = [
-  { value: "claude-opus-5-5", label: "Claude Opus 5.5", hint: "balanced, recommended", supportedEfforts: ALL_CLAUDE_EFFORTS },
+  { value: "claude-opus-5-6", label: "Claude Opus 5.6", hint: "balanced, recommended", supportedEfforts: ALL_CLAUDE_EFFORTS },
+  { value: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", hint: "fast", supportedEfforts: ALL_CLAUDE_EFFORTS },
+  { value: "claude-opus-5-5", label: "Claude Opus 5.5", hint: "powerful", supportedEfforts: ALL_CLAUDE_EFFORTS },
   { value: "claude-fable-5-2", label: "Claude Fable 5.2", hint: "flagship", supportedEfforts: ALL_CLAUDE_EFFORTS },
   { value: "claude-fable-5-1", label: "Claude Fable 5.1", hint: "flagship", supportedEfforts: ALL_CLAUDE_EFFORTS },
   { value: "claude-opus-5", label: "Claude Opus 5", hint: "most powerful", supportedEfforts: ALL_CLAUDE_EFFORTS },

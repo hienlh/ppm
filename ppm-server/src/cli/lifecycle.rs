@@ -1383,7 +1383,9 @@ struct InitArgs {
 }
 
 const CLAUDE_INIT_MODELS: &[(&str, &str)] = &[
-    ("claude-opus-5-5", "Claude Opus 5.5 (balanced, recommended)"),
+    ("claude-opus-5-6", "Claude Opus 5.6 (balanced, recommended)"),
+    ("claude-sonnet-5-6", "Claude Sonnet 5.6 (fast)"),
+    ("claude-opus-5-5", "Claude Opus 5.5 (powerful)"),
     ("claude-fable-5-2", "Claude Fable 5.2 (flagship)"),
     ("claude-fable-5-1", "Claude Fable 5.1 (flagship)"),
     ("claude-opus-5", "Claude Opus 5 (most powerful)"),
@@ -2115,7 +2117,7 @@ async fn run_init_with_io<R: BufRead, W: Write>(
     });
 
     // 7. Advanced AI settings
-    let mut ai_model = "claude-opus-5-5".to_owned();
+    let mut ai_model = "claude-opus-5-6".to_owned();
     let mut ai_effort = "high".to_owned();
     let mut ai_max_turns: u32 = 100;
     let mut ai_api_key_env = "ANTHROPIC_API_KEY".to_owned();
@@ -2129,7 +2131,7 @@ async fn run_init_with_io<R: BufRead, W: Write>(
                 writer,
                 "AI model:",
                 CLAUDE_INIT_MODELS,
-                "claude-opus-5-5",
+                "claude-opus-5-6",
             );
             ai_effort = prompt_select(
                 reader,
@@ -2722,7 +2724,7 @@ mod tests {
         assert_eq!(ai["default_provider"], "claude");
         assert_eq!(ai["new_chat_provider_mode"], "follow-focus");
         assert_eq!(ai["providers"]["claude"]["type"], "agent-sdk");
-        assert_eq!(ai["providers"]["claude"]["model"], "claude-opus-5-5");
+        assert_eq!(ai["providers"]["claude"]["model"], "claude-opus-5-6");
         assert_eq!(ai["providers"]["claude"]["effort"], "high");
         assert_eq!(ai["providers"]["claude"]["max_turns"], 100);
         assert_eq!(ai["providers"]["claude"]["api_key_env"], "ANTHROPIC_API_KEY");

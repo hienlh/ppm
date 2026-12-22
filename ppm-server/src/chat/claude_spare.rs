@@ -307,7 +307,7 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         .as_str()
         .filter(|s| !s.is_empty())
         .or(provider["model"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("claude-opus-5-5")
+        .unwrap_or("claude-opus-5-6")
         .to_owned();
     let effort = body["effort"]
         .as_str()

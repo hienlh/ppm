@@ -205,8 +205,8 @@ for (const side of SIDES) {
   const initAiEffort = await configGet(side, "ai.providers.claude.effort");
   const initAiKeyEnv = await configGet(side, "ai.providers.claude.api_key_env");
   check(
-    `${side}: init --yes persists Claude AI config (model=claude-opus-5-5, effort=high, max_turns=100)`,
-    initAiModel === "claude-opus-5-5" &&
+    `${side}: init --yes persists Claude AI config (model=claude-opus-5-6, effort=high, max_turns=100)`,
+    initAiModel === "claude-opus-5-6" &&
       initAiEffort === "high" &&
       initAiTurns === "100" &&
       initAiKeyEnv === "ANTHROPIC_API_KEY",

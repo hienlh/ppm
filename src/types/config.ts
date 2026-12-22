@@ -371,7 +371,7 @@ export const DEFAULT_CONFIG: PpmConfig = {
       claude: {
         type: "agent-sdk",
         api_key_env: "ANTHROPIC_API_KEY",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         effort: "high",
         max_turns: 1000,
         permission_mode: "acceptEdits",

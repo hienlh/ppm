@@ -562,7 +562,7 @@ pub(crate) fn ensure_codex_config_entry_db(
         "providers": {
             "claude": {
                 "type": "agent-sdk",
-                "model": "claude-opus-5-5",
+                "model": "claude-opus-5-6",
                 "effort": "high",
                 "max_turns": 1000,
                 "permission_mode": "acceptEdits",
