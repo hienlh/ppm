@@ -202,8 +202,8 @@ async fn the_process_gets_none_of_the_servers_environment() {
     let b = Bench::new(limits());
     let said = b.ask("a", "env").await.unwrap();
     let known = ["PATH", "HOME", "LANG", "TMPDIR", "XDG_RUNTIME_DIR", "SystemRoot", "TEMP"];
-    // What systemd-run and the platform add themselves; the server's own would be PPM_*, *_TOKEN, NODE_*, NOTIFY_SOCKET.
-    let added = ["PWD", "INVOCATION_ID", "SYSTEMD_EXEC_PID", "__CF_USER_TEXT_ENCODING"];
+    // What systemd-run (a shell script inside a PPM chat, hence PWD and SHLVL) and the platform add themselves; the server's own would be PPM_*, *_TOKEN, NODE_*, NOTIFY_SOCKET.
+    let added = ["PWD", "SHLVL", "_", "INVOCATION_ID", "SYSTEMD_EXEC_PID", "__CF_USER_TEXT_ENCODING"];
     for key in said["env"].as_array().unwrap() {
         let key = key.as_str().unwrap();
         assert!(known.contains(&key) || added.contains(&key), "{key} reached the process");

@@ -103,12 +103,11 @@ fn gaps(found: &Value) -> String {
     let mut out = String::new();
     for via in found["through"].as_array().into_iter().flatten() {
         let name = via["name"].as_str().unwrap_or_default();
-        let _ = write!(out, "Uses marked `through {name}` go through that declared type's property.");
-        out.push_str(&match via["others"].as_u64().unwrap_or(0) {
-            0 => "\n".to_owned(),
-            1 => " 1 other place gives it a function too, so some of them may call that one.\n".to_owned(),
-            n => format!(" {n} other places give it a function too, so some of them may call those.\n"),
-        });
+        let seen = match via["others"].as_u64().unwrap_or(0) {
+            0 => String::new(),
+            n => format!(" (at least {n} seen)"),
+        };
+        let _ = writeln!(out, "Uses marked `through {name}` go through that declared type's property, so some may call another function given under that name{seen}.");
     }
     let handed = &found["handedOn"];
     if handed["total"].as_u64().unwrap_or(0) > 0 {

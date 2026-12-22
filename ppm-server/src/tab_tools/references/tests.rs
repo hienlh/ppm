@@ -119,6 +119,7 @@ async fn a_function_a_hook_hands_on_is_followed_to_its_callers() {
              export const useRenamed = () => { const inner = () => 1; return { outer: inner } };\n\
              export const useTyped = (): FooApi => { const close = () => {}; return { close } };\n\
              export const useBoth = (): FooApi => { const close = () => {}; return useMemo(() => ({ close }), [close]) };\n\
+             export const plain: FooApi = { close() {} };\n\
              export const useTuple = () => { const go = () => {}; return [1, go] as const };\n\
              export const useDeps = () => { const dep = () => {}; return useCallback(() => dep(), [dep]) };\n",
         ),
@@ -149,11 +150,12 @@ async fn a_function_a_hook_hands_on_is_followed_to_its_callers() {
     assert_eq!(f.calls("useMemoed.shut").await, ["src/use.ts:8", "src/use.ts:9"]);
     assert_eq!(f.calls("useRenamed.inner").await, ["src/use.ts:11"]);
     // The type's property is everyone's: its callers are listed, marked, with how many others are given under that name.
-    for symbol in ["useTyped.close", "useBoth.close"] {
+    // `others` is a floor: TypeScript does not tell of the object `useBoth` gives inside a generic call.
+    for (symbol, others) in [("useTyped.close", 1), ("useBoth.close", 2)] {
         assert_eq!(f.calls(symbol).await, ["src/use.ts:13", "src/use.ts:15", "src/use.ts:19"], "{symbol}");
         let found = f.ask(symbol).await;
         assert!(rows(&found["uses"]).iter().filter(|r| r["kind"] == "call").all(|r| r["via"] == "FooApi.close"), "{found}");
-        assert_eq!((&found["through"], &found["handedOn"]["total"]), (&json!([{"name": "FooApi.close", "others": 1}]), &json!(0)), "{symbol}");
+        assert_eq!((&found["through"], &found["handedOn"]["total"]), (&json!([{"name": "FooApi.close", "others": others}]), &json!(0)), "{symbol}");
     }
     let tuple = f.ask("useTuple.go").await;
     assert_eq!((&tuple["uses"]["calls"], &rows(&tuple["handedOn"])[0]["as"]), (&json!(0), &json!("in an array")));
@@ -312,7 +314,7 @@ fn the_text_tells_declared_unused_and_unknown_apart() {
     let text = render("pay in /app", &found);
     assert!(text.starts_with("pay in /app\n2 declarations, 1 use in 1 file (1 call), 0 uses in 0 test files\n\nDeclarations\n#1  src/a.ts:3  method of Invoice, 3 signatures  pay() {}\n#2  "), "{text}");
     assert!(text.contains("\nsrc/a.ts:3  call of #1,#2  through Api.pay  in Desk.run  pay() {}\n"), "{text}");
-    assert!(text.contains("Uses marked `through Api.pay` go through that declared type's property. 2 other places give it a function too, so some of them may call those.\nUses marked `through Own.pay` go through that declared type's property.\n"), "{text}");
+    assert!(text.contains("so some may call another function given under that name (at least 2 seen).\nUses marked `through Own.pay` go through that declared type's property, so some may call another function given under that name.\n"), "{text}");
     assert!(text.contains("Handed on at src/a.ts:3 (in an array) and 11 more: callers past these places are not listed."), "{text}");
 
     let none = render("x", &json!({"declarations": {"total": 0}, "holders": []}));
