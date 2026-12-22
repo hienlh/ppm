@@ -226,6 +226,14 @@ enum Resolved {
 
 /// What to do with a name's addresses (`resolved` is not empty).
 fn judge_resolved(resolved: &[SocketAddr], port: u16, name: &str, opts: &EgressOptions) -> Resolved {
+    // An ad-blocking DNS answers 0.0.0.0 / :: for a name it blocks, which is not rebinding. PPM's own ports keep
+    // their banner: 0.0.0.0 reaches loopback.
+    if !is_local_name(name)
+        && !opts.blocked_local_ports.contains(&port)
+        && resolved.iter().all(|a| a.ip().is_unspecified())
+    {
+        return Resolved::DnsBlocked;
+    }
     for addr in resolved {
         if let Err(reason) = check_ip_policy(addr.ip(), port, Some(name), opts) {
             return Resolved::Refuse(reason);
