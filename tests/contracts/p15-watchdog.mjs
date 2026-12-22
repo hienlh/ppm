@@ -534,7 +534,10 @@ async function testLiveEnsureSupervisor() {
       { HOME: vbsHome, PATH: `${vbsBin}:/tools:/usr/bin`, USERNAME: "alice", USERDOMAIN: "MYPC", PPM_RS_PORT: "0" },
       10_000,
     );
-    const launcherPath = join(vbsHome, ".ppm-rs", "run-ppm.js");
+    // The data folder is `~/.ppm` (this build shares TS's) or `~/.ppm-rs` (a ppm-rs-only home); look in both.
+    const launcherPath =
+      [join(vbsHome, ".ppm", "run-ppm.js"), join(vbsHome, ".ppm-rs", "run-ppm.js")].find((p) => existsSync(p)) ??
+      join(vbsHome, ".ppm", "run-ppm.js");
     const launcherRaw = existsSync(launcherPath) ? readFileSync(launcherPath) : Buffer.alloc(0);
     const vbsContent =
       launcherRaw[0] === 0xff && launcherRaw[1] === 0xfe
