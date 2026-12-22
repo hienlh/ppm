@@ -78,7 +78,7 @@ impl EgressGuard {
                 let b = blocked_c.clone();
                 let rl = rate_limit.clone();
                 tokio::spawn(async move {
-                    let _ = handle_client(stream, o, c, cs, b, rl).await;
+                    let _ = handle_client(stream, o, c, cs, b, rl, lookup).await;
                 });
             }
         });
@@ -216,6 +216,36 @@ pub(crate) fn check_ip_policy(
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum Resolved {
+    Connect(SocketAddr),
+    Refuse(&'static str),
+    /// Refused like the rest, but with no banner.
+    DnsBlocked,
+}
+
+/// What to do with a name's addresses (`resolved` is not empty).
+fn judge_resolved(resolved: &[SocketAddr], port: u16, name: &str, opts: &EgressOptions) -> Resolved {
+    // An ad-blocking DNS answers 0.0.0.0 / :: for a name it blocks, which is not rebinding. PPM's own ports keep
+    // their banner: 0.0.0.0 reaches loopback.
+    if !is_local_name(name)
+        && !opts.blocked_local_ports.contains(&port)
+        && resolved.iter().all(|a| a.ip().is_unspecified())
+    {
+        return Resolved::DnsBlocked;
+    }
+    for addr in resolved {
+        if let Err(reason) = check_ip_policy(addr.ip(), port, Some(name), opts) {
+            return Resolved::Refuse(reason);
+        }
+    }
+    Resolved::Connect(resolved[0])
+}
+
+async fn lookup(name: String, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    tokio::net::lookup_host((name.as_str(), port)).await.map(Iterator::collect)
+}
+
 async fn send_reply(stream: &mut TcpStream, rep: u8) {
     let reply = [0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
     let _ = stream.write_all(&reply).await;
@@ -229,28 +259,36 @@ fn emit_blocked(
     reason: &'static str,
 ) {
     let key = format!("{host}:{port}");
+    if report_due(rl, &key) {
+        let _ = tx.send(BlockedEvent { url: key, reason });
+    }
+}
+
+/// Whether `key` has not been reported for `BLOCK_REPORT_EVERY`; marks it reported.
+fn report_due(rl: &Mutex<HashMap<String, Instant>>, key: &str) -> bool {
     let mut map = rl.lock().unwrap();
     let now = Instant::now();
     if map
-        .get(&key)
+        .get(key)
         .is_some_and(|at| now.saturating_duration_since(*at) < BLOCK_REPORT_EVERY)
     {
-        return;
+        return false;
     }
     if map.len() > 512 {
         map.clear();
     }
-    map.insert(key.clone(), now);
-    let _ = tx.send(BlockedEvent { url: key, reason });
+    map.insert(key.to_string(), now);
+    true
 }
 
-async fn handle_client(
+async fn handle_client<R: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>>(
     mut client: TcpStream,
     opts: Arc<Mutex<EgressOptions>>,
     canary: Arc<Notify>,
     canary_seen: Arc<std::sync::atomic::AtomicBool>,
     blocked_tx: broadcast::Sender<BlockedEvent>,
     rate_limit: Arc<Mutex<HashMap<String, Instant>>>,
+    resolve: impl FnOnce(String, u16) -> R,
 ) -> std::io::Result<()> {
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
@@ -352,8 +390,8 @@ async fn handle_client(
         }
         SocketAddr::new(ip, port)
     } else {
-        let resolved: Vec<SocketAddr> = match tokio::net::lookup_host((normalized, port)).await {
-            Ok(iter) => iter.collect(),
+        let resolved = match resolve(normalized.to_string(), port).await {
+            Ok(addrs) => addrs,
             Err(_) => {
                 emit_blocked(&blocked_tx, &rate_limit, &host_str, port, "dns-failed");
                 send_reply(&mut client, 0x04).await;
@@ -365,14 +403,22 @@ async fn handle_client(
             send_reply(&mut client, 0x04).await;
             return Ok(());
         }
-        for addr in &resolved {
-            if let Err(reason) = check_ip_policy(addr.ip(), port, Some(normalized), &snapshot) {
+        match judge_resolved(&resolved, port, normalized, &snapshot) {
+            Resolved::Connect(addr) => addr,
+            Resolved::Refuse(reason) => {
                 emit_blocked(&blocked_tx, &rate_limit, &host_str, port, reason);
                 send_reply(&mut client, 0x02).await;
                 return Ok(());
             }
+            Resolved::DnsBlocked => {
+                // A key of its own: a later refusal of the same host:port must still reach the banner.
+                if report_due(&rate_limit, &format!("dns-blocked|{host_str}")) {
+                    log_debug!("web-browser", "{host_str} is blocked by DNS (0.0.0.0 / ::)");
+                }
+                send_reply(&mut client, 0x02).await;
+                return Ok(());
+            }
         }
-        resolved[0]
     };
 
     let mut upstream = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target_addr)).await {
@@ -386,3 +432,7 @@ async fn handle_client(
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "egress_tests.rs"]
+mod tests;
