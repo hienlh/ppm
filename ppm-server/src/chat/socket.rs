@@ -10019,7 +10019,7 @@ impl Turn {
             let chosen_perm = msg["permissionMode"]
                 .as_str()
                 .map(str::to_owned)
-                .or_else(|| live.permission_mode.clone())
+                // Never the one `agy` last ran in: a change made since is only stored, for the chat or its project (ppm/190).
                 .or(stored_perm)
                 .or(cfg_perm);
             self.preview.lock().unwrap().live_mode = chosen_perm.as_deref().map(|m| live_mode_of(&self.project, m));
