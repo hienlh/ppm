@@ -101,12 +101,16 @@ async fn a_dns_blocked_name_is_refused_quietly_and_a_later_rebind_still_reports(
 }
 
 /// This machine's own LAN address: what it sends from towards an address elsewhere (no packet is sent).
-fn lan_ip() -> Ipv4Addr {
+/// `None`, said out loud, on a host with no private IPv4 route.
+fn lan_ip() -> Option<Ipv4Addr> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-    socket.connect(("192.0.2.1", 9)).expect("this test needs a network route");
-    match socket.local_addr().unwrap().ip() {
-        IpAddr::V4(ip) if ip.is_private() => ip,
-        ip => panic!("this test needs a private IPv4 address, the route gives {ip}"),
+    let ip = socket.connect(("192.0.2.1", 9)).and_then(|()| socket.local_addr()).map(|from| from.ip());
+    match ip {
+        Ok(IpAddr::V4(ip)) if ip.is_private() => Some(ip),
+        other => {
+            eprintln!("skipped: no private IPv4 route ({other:?})");
+            None
+        }
     }
 }
 
@@ -116,7 +120,7 @@ fn verdict(ip: &str, port: u16, name: Option<&str>, opts: &EgressOptions) -> Res
 
 #[test]
 fn ppms_port_is_refused_on_this_machines_own_address_with_the_lan_allowed() {
-    let own = lan_ip().to_string();
+    let Some(own) = lan_ip().map(|ip| ip.to_string()) else { return };
     assert_eq!(verdict(&own, PPM_PORT, None, &opts()), Err("own-port"));
     assert_eq!(verdict(&format!("::ffff:{own}"), PPM_PORT, None, &opts()), Err("own-port"));
     assert_eq!(verdict(&own, PPM_PORT, Some("box.local"), &opts()), Err("own-port"));
@@ -125,7 +129,7 @@ fn ppms_port_is_refused_on_this_machines_own_address_with_the_lan_allowed() {
 
 #[test]
 fn this_machines_own_address_follows_the_localhost_switch() {
-    let own = lan_ip().to_string();
+    let Some(own) = lan_ip().map(|ip| ip.to_string()) else { return };
     let no_localhost = EgressOptions { allow_localhost: false, ..opts() };
     assert_eq!(verdict(&own, 3000, None, &no_localhost), Err("private-address"));
     let no_lan = EgressOptions { allow_lan: false, ..opts() };
@@ -134,8 +138,13 @@ fn this_machines_own_address_follows_the_localhost_switch() {
 
 #[test]
 fn another_machines_address_on_ppms_port_is_the_lans() {
-    let [a, b, c, d] = lan_ip().octets();
-    let other = Ipv4Addr::new(a, b, c, if d == 253 { 252 } else { 253 }).to_string();
+    let Some([a, b, c, _]) = lan_ip().map(|ip| ip.octets()) else { return };
+    let other = (2..254)
+        .rev()
+        .map(|d| Ipv4Addr::new(a, b, c, d))
+        .find(|ip| std::net::UdpSocket::bind((*ip, 0)).is_err())
+        .expect("an address this machine does not have")
+        .to_string();
     assert_eq!(verdict(&other, PPM_PORT, None, &opts()), Ok(()));
 }
 
