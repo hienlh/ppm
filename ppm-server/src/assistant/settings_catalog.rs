@@ -73,6 +73,8 @@ pub struct Entry {
     pub note: Option<&'static str>,
     /// A value the Assistant may never set, with why: refused by settings_set and by settings_undo alike.
     pub never: Option<fn(&Value) -> Option<&'static str>>,
+    /// How a `never` value is reached when its pane has no control for it: said instead of the link to the field.
+    pub never_way: Option<&'static str>,
 }
 
 /// A setting the Assistant may name but never change (or read, for a secret).
@@ -267,6 +269,13 @@ pub fn offer_user(category: &str, key: &str) -> String {
     )
 }
 
+impl Entry {
+    /// What follows the reason when `never` refuses a value.
+    pub fn after_never(&self) -> String {
+        self.never_way.map(str::to_owned).unwrap_or_else(|| offer_user(self.category, &self.key))
+    }
+}
+
 /// Where in PPM a category's pane opens: the link a refusal and a card point at.
 pub fn settings_link_path(category: &str) -> String {
     format!("/?openSettings={category}")
@@ -286,7 +295,7 @@ mod tests {
     fn entry(spec: Spec) -> Entry {
         Entry {
             key: "k".into(), category: "c", label: "L".into(), tier: Tier::Direct, card_reason: None, card_when: None, card_when_text: None, spec,
-            read: Box::new(|_| Value::Null), write: Box::new(|_, _| WriteCall { method: "PUT", path: String::new(), body: Value::Null }), expand: None, validate: None, warn: None, note: None, never: None,
+            read: Box::new(|_| Value::Null), write: Box::new(|_, _| WriteCall { method: "PUT", path: String::new(), body: Value::Null }), expand: None, validate: None, warn: None, note: None, never: None, never_way: None,
         }
     }
 
