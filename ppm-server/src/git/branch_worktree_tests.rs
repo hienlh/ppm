@@ -386,3 +386,22 @@ async fn a_working_tree_file_is_read_from_disk_also_through_a_linked_project_fol
         assert_eq!((&full["originalSize"], &full["modifiedSize"]), (&original, &modified), "{file}: {full}");
     }
 }
+
+#[tokio::test]
+async fn past_the_deadline_the_message_is_answered_and_the_work_is_dropped() {
+    assert!(DEADLINE < Duration::from_secs(30), "the web client waits 30 s for an answer");
+    let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let held = tries.clone();
+    let failed = within::<()>(Duration::from_millis(20), async move {
+        loop {
+            held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(failed.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(failed.1.contains("longer than 25 seconds"), "{}", failed.1);
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(std::sync::Arc::strong_count(&tries), 1, "the work is dropped");
+}

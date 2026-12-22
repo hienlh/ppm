@@ -14,8 +14,9 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-/// The longest one git call may take. A request that runs past it fails with a message instead of holding the tab.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// One deadline for the whole comparison, its retry included. It is under the 30 s the web client waits for an answer, so the
+/// message below reaches the tab.
+const DEADLINE: Duration = Duration::from_secs(25);
 /// Past this many untracked files the comparison is refused: it would take too long to repeat on every change.
 const MAX_UNTRACKED: usize = 10_000;
 /// `git add` calls one comparison may spend narrowing down a path it cannot add.
@@ -57,9 +58,7 @@ async fn run(repo: &Dir, index: Option<&Dir>, args: &[&str], input: Option<Vec<u
             let _ = stdin.write_all(&input).await;
         }
     };
-    let (_, output) = tokio::time::timeout(TIMEOUT, async { tokio::join!(write, child.wait_with_output()) })
-        .await
-        .map_err(|_| internal("git took longer than 30 seconds to compare the working tree."))?;
+    let (_, output) = tokio::join!(write, child.wait_with_output());
     let output = output.map_err(internal)?;
     Ok(Ran {
         ok: output.status.success(),
@@ -77,9 +76,27 @@ async fn text(repo: &Dir, index: Option<&Dir>, args: &[&str]) -> Result<String, 
     Ok(String::from_utf8_lossy(&ran.stdout).into_owned())
 }
 
+/// Past `deadline` the work is dropped, which kills its git process and removes its scratch folder, and nothing is tried again.
+async fn within<T>(deadline: Duration, work: impl std::future::Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    tokio::time::timeout(deadline, work)
+        .await
+        .unwrap_or_else(|_| Err(internal("git took longer than 25 seconds to compare the working tree.")))
+}
+
+/// The answer of `branch-diff` with `uncommitted=1`, or `None` when `head` is not what the working tree holds.
+pub(super) async fn compare(repo: &Dir, base: &str, head: &str) -> Result<Option<Value>, Failure> {
+    within(DEADLINE, async {
+        if !available(repo, head).await? {
+            return Ok(None);
+        }
+        diff(repo, base, head).await.map(Some)
+    })
+    .await
+}
+
 /// Whether `head` is what the working tree of `repo` holds: the branch checked out there, in a folder that is the top of that work
 /// tree. A project folder inside a repository answers no, because git names files from the top and the viewer from the folder.
-pub(super) async fn available(repo: &Dir, head: &str) -> Result<bool, Failure> {
+async fn available(repo: &Dir, head: &str) -> Result<bool, Failure> {
     let current = run(repo, None, &["symbolic-ref", "-q", "HEAD"], None).await?;
     let current = String::from_utf8_lossy(&current.stdout);
     if current.trim().strip_prefix("refs/heads/") != Some(head) {
@@ -264,8 +281,8 @@ async fn attempt(repo: &Dir, merge_base: &str) -> Result<(Vec<Value>, usize), Fa
     Ok((rows, omitted))
 }
 
-/// The answer of `branch-diff` with `uncommitted=1`; only for a `head` [`available`] accepted.
-pub(super) async fn diff(repo: &Dir, base: &str, head: &str) -> Result<Value, Failure> {
+/// The comparison itself, for a `head` [`available`] accepted.
+async fn diff(repo: &Dir, base: &str, head: &str) -> Result<Value, Failure> {
     let merge_base = run(repo, None, &["merge-base", base, "HEAD"], None).await?;
     if !merge_base.ok {
         return Err(bad(format!("\"{base}\" and \"{head}\" have no common ancestor.")));

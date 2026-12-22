@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api-client";
 import { useGitRepo } from "@/hooks/use-git-repo";
 import { usePanelStore } from "@/stores/panel-store";
-import { isWindowPanelId } from "@/stores/panel-utils";
+import { DOCK_PANEL_ID, isWindowPanelId } from "@/stores/panel-utils";
 import { branchReviewTitle, createReloader, defaultBase, type Reloader } from "@/lib/branch-review-tabs";
 import type { BranchDiff, GitBranch } from "../../../types/git";
 
@@ -29,7 +29,7 @@ function writeTab(tabId: string | undefined, patch: Record<string, unknown>, tit
 function useTabVisible(tabId: string | undefined): boolean {
   const shown = usePanelStore((s) => {
     if (!tabId) return true;
-    const ids = [...s.grid.flat(), ...Object.keys(s.panels).filter(isWindowPanelId)];
+    const ids = [...s.grid.flat(), ...Object.keys(s.panels).filter(isWindowPanelId), ...(s.dock.visible ? [DOCK_PANEL_ID] : [])];
     return ids.some((id) => s.panels[id]?.activeTabId === tabId);
   });
   const [pageVisible, setPageVisible] = useState(() => document.visibilityState !== "hidden");
@@ -64,7 +64,8 @@ export function useBranchComparison(metadata: Record<string, unknown> | undefine
     return undefined;
   });
 
-  const [branches, setBranches] = useState<{ repo: string; list: GitBranch[] } | null>(null);
+  // `read` is false for a list kept, or left empty, because the latest read of it failed.
+  const [branches, setBranches] = useState<{ repo: string; list: GitBranch[]; read: boolean } | null>(null);
   const [branchesError, setBranchesError] = useState<string | null>(null);
   const branchesRequest = useRef<AbortController | null>(null);
 
@@ -77,13 +78,13 @@ export function useBranchComparison(metadata: Record<string, unknown> | undefine
     try {
       const list = await api.get<GitBranch[]>(gitRepo.gitUrl("/branches"), { signal: request.signal });
       if (request.signal.aborted) return;
-      setBranches({ repo: repoPath, list });
+      setBranches({ repo: repoPath, list, read: true });
       setBranchesError(null);
     } catch (e) {
       if (request.signal.aborted) return;
       setBranchesError(e instanceof Error ? e.message : "Could not list branches");
       // A pair the tab already names can still be compared.
-      setBranches((held) => (held?.repo === repoPath ? held : { repo: repoPath, list: [] }));
+      setBranches((held) => ({ repo: repoPath, list: held?.repo === repoPath ? held.list : [], read: false }));
     }
   }, [repoPath, gitRepo]);
 
@@ -227,8 +228,13 @@ export function useBranchComparison(metadata: Record<string, unknown> | undefine
     branches: list ?? [],
     base: shownBase,
     head: shownHead,
-    headCheckedOut,
     diff,
+    /**
+     * The files whose ticks may be kept while the others are forgotten, or null. That takes the whole list of the comparison: the
+     * checked-out branch has two lists (with untracked files and without), so it needs the branches to have been read, to know
+     * the head is another one.
+     */
+    pruneBy: diff && diff.uncommitted !== true && branches?.repo === repoPath && branches?.read && !headCheckedOut ? diff.files : null,
     error,
     loading,
     includeUncommitted,

@@ -54,13 +54,6 @@ export function isReviewed(state: ReviewState, file: BranchDiffFile): boolean {
   return state[file.path] === file.blob;
 }
 
-export function toggleReviewed(state: ReviewState, file: BranchDiffFile): ReviewState {
-  const next = { ...state };
-  if (isReviewed(state, file)) delete next[file.path];
-  else next[file.path] = file.blob;
-  return next;
-}
-
 /** Ticks or clears `files` alone: a list without untracked files must not clear their ticks. */
 export function setAllReviewed(state: ReviewState, files: BranchDiffFile[], reviewed: boolean): ReviewState {
   const next = { ...state };
