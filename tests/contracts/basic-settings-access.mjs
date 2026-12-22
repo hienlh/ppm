@@ -1,6 +1,6 @@
 // Paired fixture: the API proxy, the access password, Settings → Design and the AI provider read and probe routes.
 import { mkdirSync, writeFileSync } from "node:fs";
-import { compare, call, check, finish, globalEvents, tokens } from "/contracts/basic-lib.mjs";
+import { compare, call, check, finish, globalEvents, tokens, byModel } from "/contracts/basic-lib.mjs";
 
 const raw = (text) => ({ raw: text, type: "application/json" });
 const events = await globalEvents();
@@ -140,8 +140,6 @@ check("a probe's next time follows the backoff (+" + gap(first) + " s)", gap(fir
 for (const id of ["claude", "nope", "antigravity", "agy", "mock", "cursor", "CODEX", "claude%20"]) {
   await compare("probe " + JSON.stringify(id), "/api/settings/ai/providers/" + id + "/probe", "POST");
 }
-// ppm-rs lists the Claude models by family (ppm/242), TS in its table's order: the same rows either way.
-const byModel = (r) => (Array.isArray(r.body?.data) ? { ...r, body: { ...r.body, data: [...r.body.data].sort((x, y) => String(x.value).localeCompare(String(y.value))) } } : r);
 for (const id of ["claude", "codex", "nope", "antigravity", "agy", "mock", "cursor", "Claude", "claude%20"]) {
   await compare("models " + id, "/api/settings/ai/providers/" + id + "/models", "GET", undefined, id === "claude" ? { normalize: byModel } : undefined);
   await compare("effort status " + id, "/api/settings/ai/providers/" + id + "/effort-status", "GET");

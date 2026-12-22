@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { call, check, compare, finish, HOMES, maskPaths, PORTS, tokens } from "./basic-lib.mjs";
+import { call, check, compare, finish, HOMES, maskPaths, PORTS, tokens, byModel } from "./basic-lib.mjs";
 
 // Ensure isolated scratch homes
 assert(HOMES.ts?.startsWith("/scratch/") && HOMES.rs?.startsWith("/scratch/"), "must run inside bwrap /scratch");
@@ -282,8 +282,6 @@ const normProbe = (r) => {
 await compare("GET /api/settings/ai/providers/status", "/api/settings/ai/providers/status", "GET", undefined, { expectStatus: 200, normalize: normProbe });
 await compare("POST /api/settings/ai/providers/codex/probe", "/api/settings/ai/providers/codex/probe", "POST", {}, { expectStatus: 200, normalize: normProbe });
 await compare("POST /api/settings/ai/providers/unknown/probe -> 400", "/api/settings/ai/providers/unknown/probe", "POST", {}, { expectStatus: 400 });
-// ppm-rs lists the Claude models by family (ppm/242), TS in its table's order: the same rows either way.
-const byModel = (r) => (Array.isArray(r.body?.data) ? { ...r, body: { ...r.body, data: [...r.body.data].sort((a, b) => String(a.value).localeCompare(String(b.value))) } } : r);
 await compare("GET /api/settings/ai/providers/claude/models", "/api/settings/ai/providers/claude/models", "GET", undefined, { expectStatus: 200, normalize: byModel });
 await compare("GET /api/settings/ai/providers/unknown/models -> 404", "/api/settings/ai/providers/unknown/models", "GET", undefined, { expectStatus: 404 });
 await compare("GET /api/settings/ai/providers/claude/effort-status", "/api/settings/ai/providers/claude/effort-status", "GET", undefined, { expectStatus: 200 });

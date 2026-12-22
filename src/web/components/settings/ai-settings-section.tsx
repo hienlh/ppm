@@ -22,6 +22,7 @@ import { antigravityEffortOptions, antigravityModelSupportsXhigh, effortNotice, 
 import { autoModelLabel, modelDisplayName } from "@/lib/model-display-name";
 import type { EffortStatus } from "../../../shared/effort-status";
 import type { ModelOption } from "../../../types/chat";
+import { DEFAULT_CLAUDE_MODEL } from "../../../types/claude-models";
 import { LOG_ONLY_IDLE_MINUTES, leftoverIdleMinutes, MAX_LEFTOVER_IDLE_MINUTES } from "../../../shared/leftover-processes";
 import { MemoryGuardSettingsFields } from "./memory-guard-settings";
 import { ChatWakeSettingsFields } from "./chat-wake-settings";
@@ -43,10 +44,6 @@ const PROVIDER_NAMES: Record<string, string> = {
   gemini: "Gemini",
   antigravity: "Antigravity",
 };
-
-/** What an agent-sdk chat runs on when the settings name no model (ppm-server `chat/socket.rs`). The list's first
- *  row is not it: the list is ordered by family. */
-const DEFAULT_CLAUDE_MODEL = "claude-opus-5-6";
 
 export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
   const [settings, setSettings] = useState<AISettings | null>(null);

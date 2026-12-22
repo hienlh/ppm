@@ -46,6 +46,11 @@ export const CLAUDE_MODELS: readonly ClaudeModelOption[] = [
   { value: "claude-haiku-4-5", label: "Claude Haiku 4.5", hint: "cheap", supportedEfforts: NO_CLAUDE_EFFORTS },
 ];
 
+/** What an agent-sdk chat runs on when the settings name no model: Opus 5.6 (with 1M context on). Must match the
+ *  default AI config in ppm-server `basic/settings_ai.rs`. A model list's first row is not it: ppm-rs orders the list
+ *  by family, Fable first. */
+export const DEFAULT_CLAUDE_MODEL = "claude-opus-5-6";
+
 /** Model IDs accepted by config validation. */
 export const CLAUDE_MODEL_IDS: readonly string[] = CLAUDE_MODELS.map((m) => m.value);
 
