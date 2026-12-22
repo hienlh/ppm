@@ -427,7 +427,8 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
             }
         };
         let guard = server.spawn_tracker.track(conn.pid(), "claude", Some(session));
-        conn.initialize_with(hooks_init).await?;
+        let init = conn.initialize_with(hooks_init).await?;
+        super::claude_models::remember(&server.home, &init["models"]);
         let spawn::Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, .. } = plan;
         let mut keep = super::claude_warm::Keep::new();
         keep.hold(extension_access);
