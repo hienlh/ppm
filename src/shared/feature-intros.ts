@@ -30,6 +30,7 @@ import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
 import { MEMORY_TOOLS } from "./memory-tools.ts";
 import { OPEN_FOR_USER_TOOLS } from "./open-for-user.ts";
 import { NEXT_STEP_TOOL } from "./next-step.ts";
+import { FIND_REFERENCES_TOOL } from "./find-references.ts";
 
 export interface FeatureIntro {
   /** Stable for the life of the install: the answer is stored under it. */
@@ -361,6 +362,18 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     setting: "learn_archive_offers",
     since: "2026-12",
     recommended: "on", // no tokens, archiving waits for a press
+  },
+  {
+    // ppm-rs only (ppm/245).
+    id: "find-references-2026-12",
+    title: "The AI can ask who uses a function",
+    body: "With find_references a chat asks TypeScript itself where a function is declared and called, instead"
+      + " of matching text, so same-named functions are not mixed up. Runs the TypeScript found in the"
+      + " repository's own node_modules, without asking first. One process per checkout, about 1 to 2 GB of"
+      + " memory while in use; it closes after 3 quiet minutes.",
+    tools: [FIND_REFERENCES_TOOL],
+    since: "2026-12",
+    recommended: "off", // runs the repository's own TypeScript with no card
   },
 ];
 

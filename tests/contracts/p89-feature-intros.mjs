@@ -19,11 +19,12 @@ const TS_PORT = Number(process.env.PPM_TS_PORT || 8531);
 const RS_PORT = Number(process.env.PPM_RS_PORT || 8533);
 const TS_HOME = process.env.PPM_HOME || "/scratch/reference";
 const RS_HOME = process.env.PPM_RS_HOME || "/scratch/rust";
-// Ids one side has and the other does not: voice replies are not ported; the next-step box and Learning (ppm/154,
-// phases B and D) are ppm-rs only.
+// Ids one side has and the other does not: voice replies are not ported; the next-step box, Learning (ppm/154,
+// phases B and D) and find_references (ppm/245) are ppm-rs only.
 const NOT_PORTED = new Set(["voice-replies-2026-12", "next-step-box-2026-12", "next-step-fallback-2026-12", "learning-2026-12",
-  "learning-daily-card-2026-12", "learning-auto-save-2026-12", "learning-unused-archive-2026-12"]);
-const RUST_ONLY_TOOLS = ["next_step"];
+  "learning-daily-card-2026-12", "learning-auto-save-2026-12", "learning-unused-archive-2026-12",
+  "find-references-2026-12"]);
+const RUST_ONLY_TOOLS = ["next_step", "find_references"];
 
 let passed = 0;
 let failed = 0;

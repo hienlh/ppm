@@ -848,6 +848,11 @@ pub(crate) fn total_memory_kb() -> Option<u64> {
     memory_snapshot().ok().map(|(total, _, _)| total).filter(|kb| *kb > 0)
 }
 
+/// Physical memory the host can still hand out, in KiB, swap left out; None where the platform does not say.
+pub(crate) fn available_memory_kb() -> Option<u64> {
+    memory_snapshot().ok().map(|(_, available, _)| available).filter(|kb| *kb > 0)
+}
+
 fn memory_snapshot() -> io::Result<(u64, u64, MemoryExtras)> {
     #[cfg(target_os = "linux")]
     {

@@ -12,10 +12,12 @@ const servers=[
   ["ts",Number(process.env.PPM_RS_PORT)+2,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
 ];
 // The next-step box's two questions (ppm/155), the suggestions under a chat and "open for you" (ppm/152) and the learning
-// ones (ppm/154: the run reviewer, the daily card, auto-save, archiving unused lessons) only ppm-rs asks: left out of the
+// ones (ppm/154: the run reviewer, the daily card, auto-save, archiving unused lessons) and find_references (ppm/245) only
+// ppm-rs asks: left out of the
 // feature-intros answers.
 const RUST_ONLY_INTROS=["next-step-box-2026-12","next-step-fallback-2026-12","next-message-suggestions-2026-12","open-for-user-2026-12",
-  "learning-2026-12","learning-daily-card-2026-12","learning-auto-save-2026-12","learning-unused-archive-2026-12"];
+  "learning-2026-12","learning-daily-card-2026-12","learning-auto-save-2026-12","learning-unused-archive-2026-12",
+  "find-references-2026-12"];
 // Voice replies' intro text is ppm-rs's own (ppm/156: the browser voice reads with nothing to install, which the TS
 // text, "Once the voice engine is installed…", no longer says). Each side's body is still compared, against the text that
 // side is meant to serve: the body is replaced by one placeholder only when it is exactly that text, so any other wording

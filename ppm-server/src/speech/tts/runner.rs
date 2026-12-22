@@ -10,6 +10,7 @@
 //! [`SYNTH_TIMEOUT`], after which it is SIGKILLed by its own handle (a process stuck in the native library may ignore
 //! SIGTERM).
 use super::synth::{ChunkLine, Request, Response, SENTINEL};
+use crate::user_scope;
 use base64::Engine as _;
 use std::ffi::OsString;
 use std::path::Path;
@@ -108,49 +109,14 @@ pub(crate) async fn run(req: &Request, opts: RunOptions) -> Response {
     run_once(req, opts).await
 }
 
-/// Whether the speech process runs in a systemd user scope of its own: Linux with a user manager that answers. An OOM
-/// kill of a process in `ppm-rs.service`'s own cgroup makes systemd stop the whole service (`OOMPolicy=stop`, the
-/// default), every chat with it; in a scope of its own only the scope goes, and the reading fails as any killed one does.
-/// Asked once per server; without one the process is spawned as before (TS always does that).
-static SCOPE: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
-
-async fn scope_available() -> bool {
-    if !cfg!(target_os = "linux") || std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) {
-        return false;
-    }
-    *SCOPE
-        .get_or_init(|| async {
-            let probe = tokio::process::Command::new("systemd-run")
-                .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
-                .env_remove("NOTIFY_SOCKET")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .status();
-            let ok = matches!(tokio::time::timeout(Duration::from_secs(5), probe).await, Ok(Ok(st)) if st.success());
-            if !ok {
-                plog!(Info, "tts", "", "speech processes run in the server's own cgroup: systemd-run --user --scope is not available");
-            }
-            ok
-        })
-        .await
-}
-
-/// `<exe> __tts_synth__`, inside a transient user scope under `app.slice` when `scoped` (`systemd-run --scope` execs
-/// the command in its own process, so the pid, pipes, environment and cwd are the speech process's).
+/// `<exe> __tts_synth__`, in a scope of its own when `scoped` ([`user_scope`]).
 pub(crate) fn synth_command(exe: OsString, scoped: bool, memory_max_mb: Option<i64>) -> Vec<OsString> {
-    let mut cmd: Vec<OsString> = Vec::new();
-    if scoped {
-        cmd.extend(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=app.slice"].map(OsString::from));
-        if let Some(mb) = memory_max_mb {
-            cmd.extend(["-p".into(), format!("MemoryMax={mb}M").into(), "-p".into(), "CPUWeight=50".into()]);
-        }
-        cmd.push("--".into());
+    let command = vec![exe, SENTINEL.into()];
+    if !scoped {
+        return command;
     }
-    cmd.push(exe);
-    cmd.push(SENTINEL.into());
-    cmd
+    let limits: Vec<String> = memory_max_mb.map(|mb| vec![format!("MemoryMax={mb}M"), "CPUWeight=50".into()]).unwrap_or_default();
+    user_scope::wrap(command, None, &limits)
 }
 
 /// The child's environment variable holding the platform's library search path, and its value with `lib_dir` first.
@@ -188,7 +154,7 @@ async fn run_once(req: &Request, mut opts: RunOptions) -> Response {
     let command = match opts.command.take() {
         Some(c) => c,
         None => match std::env::current_exe() {
-            Ok(exe) => synth_command(exe.into_os_string(), scope_available().await, opts.memory_max_mb),
+            Ok(exe) => synth_command(exe.into_os_string(), user_scope::available().await, opts.memory_max_mb),
             Err(e) => return Response::failed(format!("the speech process could not start: {e}")),
         },
     };

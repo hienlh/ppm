@@ -66,6 +66,9 @@ impl MemoryGuard {
 
         let free_mb = sample.commit.as_ref().map(|c| c.free_mb);
         let pressure = pressure_of(free_mb, &settings);
+        if pressure != idle_release::MemoryPressure::None {
+            server.references.close_idle();
+        }
         let now_ms = jiff::Timestamp::now().as_millisecond();
 
         // Wake waiting chats before releasing idle subprocesses so a freshly woken chat is spared.
