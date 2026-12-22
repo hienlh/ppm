@@ -475,8 +475,11 @@ mod tests {
     #[test]
     fn a_dated_snapshot_of_a_table_model_is_not_a_new_model() {
         let h = home();
-        assert!(!remember(h.path(), &json!([{"value": "claude-sonnet-5-5-20260101"}])));
+        // Its order is news (sonnet 5.5 leads its family), so it is written; the models stored are still none.
+        assert!(remember(h.path(), &json!([{"value": "claude-sonnet-5-5-20260101"}])));
         assert_eq!(values(h.path()).len(), HARD.len());
+        assert_eq!(with_state(h.path(), |m| m.extras.len()), 0);
+        assert_eq!(values(h.path())[0], "claude-sonnet-5-5");
     }
 
     #[test]
@@ -493,10 +496,11 @@ mod tests {
     #[test]
     fn a_table_model_keeps_its_own_label_and_efforts_whatever_the_cli_says() {
         let h = home();
-        assert!(!remember(h.path(), &json!([{"value": "claude-haiku-4-5", "displayName": "Other", "supportedEffortLevels": ["low", "max"]}])));
+        // Only the order is news: haiku 4.5 now leads its family; no model is stored.
+        assert!(remember(h.path(), &json!([{"value": "claude-haiku-4-5", "displayName": "Other", "supportedEffortLevels": ["low", "max"]}])));
+        assert_eq!(with_state(h.path(), |m| m.extras.len()), 0);
         let row = list(h.path()).into_iter().find(|m| m["value"] == "claude-haiku-4-5").unwrap();
         assert_eq!((row["label"].as_str(), row["supportedEfforts"].clone()), (Some("Claude Haiku 4.5"), json!([])));
-        assert!(!h.path().join(FILE).exists(), "nothing new, nothing written");
     }
 
     #[test]
@@ -523,7 +527,7 @@ mod tests {
     fn what_was_remembered_survives_a_later_answer_without_it_and_a_restart() {
         let h = home();
         remember(h.path(), &json!([{"value": "claude-opus-5-7"}]));
-        assert!(!remember(h.path(), &json!([{"value": "claude-opus-5-6"}])), "a list that lacks it removes nothing");
+        remember(h.path(), &json!([{"value": "claude-opus-5-6"}])); // reorders; a list that lacks it removes nothing
         assert!(values(h.path()).contains(&"claude-opus-5-7".to_owned()));
         // A restart: nothing in memory, the file is read.
         STATE.lock().unwrap().remove(h.path());
