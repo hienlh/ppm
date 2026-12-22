@@ -9,6 +9,7 @@ pub(crate) mod git_spec;
 mod git_spec_tests;
 pub(crate) mod lexer;
 pub(crate) mod powershell;
+mod smart_git_spec;
 pub(crate) mod tool_specs;
 
 use super::{

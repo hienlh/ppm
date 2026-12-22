@@ -283,8 +283,29 @@ fn both_checks_ask_before_a_log_writes_a_file() {
             "git show --format '--output=made%x' HEAD",
             "git log --pretty '--output=made%x' HEAD",
             "git shortlog --format '--output=made%x' HEAD",
+            "git log --format --stat HEAD",
         ]);
     }
+}
+
+/// Git does not know these joined options, goes on to the next word and writes the file.
+#[test]
+fn both_checks_ask_when_an_option_stands_as_another_options_value() {
+    for classify in [ASSISTANT, SMART] {
+        assert_asks(classify, &[
+            "git log -iS --output=made HEAD",
+            "git log -EG --output=made HEAD",
+            "git log -pL --output=made HEAD",
+            "git show -wL --output=made HEAD",
+            "git show -FS --output=made HEAD",
+            "git blame -ML --output=made a.txt",
+            "git blame -CL --output=made -- a.txt",
+            "git log --grep --output=made HEAD",
+            "git log -iS --show-signature HEAD",
+            "git shortlog --since -- --output=made HEAD",
+        ]);
+    }
+    assert_asks(SMART, &["git rev-list -in --output=made HEAD", "git rev-list --grep --output=made HEAD"]);
 }
 
 #[test]
@@ -319,6 +340,8 @@ fn both_checks_still_run_everyday_logs_and_listings() {
             "git log '--format=%h %an %s' -n 3",
             "git log --pretty=format:%H --since yesterday -- src",
             "git log --format=fuller --grep fix",
+            "git log --grep=-x -S-y -n -1 --since -1.week",
+            "git log -iS foo -- src",
             "git show --format=%b HEAD",
             "git diff main HEAD -- src",
             "git shortlog -sn HEAD",

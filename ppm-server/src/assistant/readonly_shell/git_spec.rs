@@ -1,8 +1,9 @@
 //! Read-only `git` subcommand and repository-boundary judgement for the PPM Assistant.
-//! Exact port of `services/assistant/readonly-shell/readonly-git-spec.ts` (pin `b22b8718`).
+//! Port of `services/assistant/readonly-shell/readonly-git-spec.ts` (pin `b22b8718`), stricter about
+//! the options git can write a file or run a program with (see `docs/deviations.md`).
 use super::{
-    argv::{flag_values, has_flag, parse_argv, FlagSpec, ValueKind},
-    judge_read_path, ShellVerdict,
+    argv::{flag_values, has_flag, parse_argv, FlagSpec, ParsedArgv, ValueKind},
+    judge_read_path, smart_git_spec, ShellVerdict,
 };
 use crate::assistant::{
     private_paths::{canonical_path, entry_exists, is_inside},
@@ -40,8 +41,11 @@ const LOG_FLAGS: &[&str] = &[
     "--invert-grep", "-E", "-F", "--full-history", "--no-renames", "--no-ext-diff", "--no-textconv",
     "-w",
 ];
+/// `--format` belongs here and not among the options that take the next word: git reads that word as
+/// an option of its own (`--format --output=file` writes the file).
 const LOG_ATTACHED: &[&str] = &[
-    "--decorate", "--color", "--abbrev", "--pretty", "--stat", "--branches", "--tags", "--remotes",
+    "--decorate", "--color", "--abbrev", "--pretty", "--format", "--stat", "--branches", "--tags",
+    "--remotes",
 ];
 const LOG_VALUES: &[(&str, ValueKind)] = &[
     ("-n", ValueKind::Number),
@@ -54,7 +58,6 @@ const LOG_VALUES: &[(&str, ValueKind)] = &[
     ("--author", ValueKind::Text),
     ("--committer", ValueKind::Text),
     ("--grep", ValueKind::Text),
-    ("--format", ValueKind::Text),
     ("--date", ValueKind::Text),
     ("-S", ValueKind::Text),
     ("-G", ValueKind::Text),
@@ -91,8 +94,8 @@ const SHOW_FLAGS: &[&str] = &[
     "--exit-code", "--quiet", "-M", "--full-index",
 ];
 const SHOW_ATTACHED: &[&str] = &[
-    "--decorate", "--color", "--abbrev", "--pretty", "--stat", "--branches", "--tags", "--remotes",
-    "--word-diff", "--dirstat", "--find-renames", "--relative",
+    "--decorate", "--color", "--abbrev", "--pretty", "--format", "--stat", "--branches", "--tags",
+    "--remotes", "--word-diff", "--dirstat", "--find-renames", "--relative",
 ];
 const SHOW_VALUES: &[(&str, ValueKind)] = &[
     ("-n", ValueKind::Number),
@@ -105,7 +108,6 @@ const SHOW_VALUES: &[(&str, ValueKind)] = &[
     ("--author", ValueKind::Text),
     ("--committer", ValueKind::Text),
     ("--grep", ValueKind::Text),
-    ("--format", ValueKind::Text),
     ("--date", ValueKind::Text),
     ("-S", ValueKind::Text),
     ("-G", ValueKind::Text),
@@ -116,9 +118,9 @@ const SHOW_VALUES: &[(&str, ValueKind)] = &[
     ("--inter-hunk-context", ValueKind::Number),
 ];
 
-struct GitSubSpec {
-    spec: FlagSpec<'static>,
-    positionals_need: &'static [&'static str],
+pub(super) struct GitSubSpec {
+    pub spec: FlagSpec<'static>,
+    pub positionals_need: &'static [&'static str],
 }
 
 fn subcommand_spec(sub: &str) -> Option<GitSubSpec> {
@@ -230,11 +232,11 @@ fn subcommand_spec(sub: &str) -> Option<GitSubSpec> {
                     "-s", "-n", "-e", "-c", "--summary", "--numbered", "--email", "--committer",
                     "--all", "--no-merges",
                 ],
+                attached: &["--format"],
                 values: &[
                     ("--since", ValueKind::Text),
                     ("--until", ValueKind::Text),
                     ("--group", ValueKind::Text),
-                    ("--format", ValueKind::Text),
                 ],
                 ..FlagSpec::default()
             },
@@ -292,12 +294,24 @@ const BUILTIN_PRETTY: &[&str] = &[
     "oneline", "short", "medium", "full", "fuller", "reference", "email", "mboxrd", "raw",
 ];
 
-fn judge_formats(values: &[&str]) -> Option<String> {
-    static SIG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)%\(\s*signature").unwrap());
-    for &value in values {
-        if value.contains("%G") || SIG_RE.is_match(value) {
-            return Some("a signature placeholder makes git run gpg to verify commits".into());
-        }
+/// Whether a format or sort key makes git run gpg: `%G?` and its siblings in a commit format (also
+/// with git's `-`, `+` or space after the `%`), `%(signature)` or `%(*signature)` in a ref format.
+fn runs_gpg(format: &str) -> bool {
+    static SIGNATURE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"%[-+ ]*(?:G|\(\s*\*?\s*(?i:signature))").unwrap());
+    SIGNATURE.is_match(format)
+}
+
+fn judge_formats(parsed: &ParsedArgv) -> Option<String> {
+    let runs_it = flag_values(parsed, &["--pretty", "--format", "--group"]).into_iter().any(runs_gpg)
+        || flag_values(parsed, &["--sort"]).iter().any(|key| key.to_ascii_lowercase().contains("signature"));
+    if runs_it {
+        return Some("a signature placeholder makes git run gpg to verify commits".into());
+    }
+    if parsed.flags.iter().any(|flag| flag.name == "--format" && flag.value.is_none()) {
+        return Some("--format takes its value only after \"=\"".into());
+    }
+    for value in flag_values(parsed, &["--pretty", "--format"]) {
         if !value.contains('%')
             && !value.starts_with("format:")
             && !value.starts_with("tformat:")
@@ -309,6 +323,24 @@ fn judge_formats(values: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+/// The subcommands that read their options one word at a time and take `--output=<file>`.
+const REVISION_READERS: &[&str] = &["log", "show", "diff", "blame", "shortlog", "rev-list"];
+
+/// An option of a revision reader that stands where an option takes its value. Git does not always
+/// agree that it is one: in `git log -iS --output=file` it does not know the joined `-iS`, goes on
+/// to the next word and writes the file.
+fn option_read_as_value<'a>(sub: &str, args: &[String], parsed: &'a ParsedArgv) -> Option<&'a str> {
+    if !REVISION_READERS.contains(&sub) {
+        return None;
+    }
+    parsed.flags.iter().filter_map(|flag| flag.value.as_deref()).find(|value| {
+        // `-1` is a count (or a date such as `-1.week`) wherever it stands.
+        value.starts_with('-')
+            && !value.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+            && args.iter().any(|arg| arg == value)
+    })
 }
 
 pub(crate) fn judge_git_argv_with_policy(
@@ -343,22 +375,26 @@ pub(crate) fn judge_git_argv_with_policy(
     if smart_policy && sub == "fetch" {
         return judge_smart_fetch(&args[i + 1..], dir, ctx);
     }
-    if smart_policy {
-        if let Some(refusal) = judge_smart_read(sub, &args[i + 1..]) {
-            return match refusal {
-                Some(reason) => ShellVerdict::ask(format!("git {sub}: {reason}")),
-                None => judge_repository(dir, ctx),
-            };
+    let sub_args = &args[i + 1..];
+    let smart_spec = if smart_policy {
+        if let Some(refusal) = smart_git_spec::refusal(sub, sub_args) {
+            return ShellVerdict::ask(format!("git {sub}: {refusal}"));
         }
-    }
-    let Some(sub_spec) = subcommand_spec(sub) else {
+        smart_git_spec::subcommand_spec(sub)
+    } else {
+        None
+    };
+    let Some(sub_spec) = smart_spec.or_else(|| subcommand_spec(sub)) else {
         return ShellVerdict::ask(format!("git {sub} is not a subcommand PPM knows to only read"));
     };
-    let parsed = match parse_argv(&args[i + 1..], &sub_spec.spec, true) {
+    let parsed = match parse_argv(sub_args, &sub_spec.spec, true) {
         Ok(p) => p,
         Err(reason) => return ShellVerdict::ask(format!("git {sub}: {reason}")),
     };
-    if let Some(refusal) = judge_formats(&flag_values(&parsed, &["--pretty", "--format"])) {
+    if let Some(option) = option_read_as_value(sub, sub_args, &parsed) {
+        return ShellVerdict::ask(format!("git {sub}: git may read {option} as an option of its own"));
+    }
+    if let Some(refusal) = judge_formats(&parsed) {
         return ShellVerdict::ask(format!("git {sub}: {refusal}"));
     }
     if !parsed.positionals.is_empty()
@@ -367,12 +403,16 @@ pub(crate) fn judge_git_argv_with_policy(
     {
         return ShellVerdict::ask(format!("git {sub} with an argument changes the repository"));
     }
-    if let Some(leaving) = parsed.positionals.iter().find(|p| !stays_in_repository(p)) {
-        return ShellVerdict::ask(format!(
-            "git {sub} was given {leaving}, which may point outside the repository"
-        ));
+    // The first word of a `git grep` without `-e` is its pattern, not a path.
+    let patterns = usize::from(sub == "grep" && !has_flag(&parsed, &["-e"]));
+    if let Some(leaving) = parsed.positionals.iter().skip(patterns).find(|p| !stays_in_repository(p)) {
+        return leaves_repository(sub, leaving);
     }
     judge_repository(dir, ctx)
+}
+
+fn leaves_repository(sub: &str, arg: &str) -> ShellVerdict {
+    ShellVerdict::ask(format!("git {sub} was given {arg}, which may point outside the repository"))
 }
 
 const FETCH_FLAGS: &[&str] = &[
@@ -404,40 +444,12 @@ fn judge_smart_fetch(args: &[String], dir: Option<&str>, ctx: &PolicyContext) ->
                 "git fetch {arg} may write a local ref or use a transport that runs a program"
             ));
         }
+        // A folder is a repository too: its commits would be copied into this one.
+        if !stays_in_repository(arg) {
+            return leaves_repository("fetch", arg);
+        }
     }
     judge_repository(dir, ctx)
-}
-
-/// Returns `Some(None)` if `sub` is a smart read-only subcommand with acceptable args,
-/// `Some(Some(reason))` if `sub` is handled by `SMART_READS` but refused, or `None` if not in `SMART_READS`.
-fn judge_smart_read(sub: &str, args: &[String]) -> Option<Option<&'static str>> {
-    match sub {
-        "grep" => {
-            if args
-                .iter()
-                .any(|x| x.starts_with("-O") || x.starts_with("--open-files-in-pager"))
-            {
-                Some(Some("-O opens the matches in a program"))
-            } else {
-                Some(None)
-            }
-        }
-        "merge-base" | "rev-list" | "ls-tree" | "describe" | "show-ref" | "for-each-ref"
-        | "cat-file" | "name-rev" => Some(None),
-        "tag" => {
-            static TAG_MUTATION: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"^(-d|--delete|-a|--annotate|-s|--sign|-f|--force|-m|--message|-F|--file|-u)").unwrap()
-            });
-            let is_list = args.iter().any(|x| x == "-l" || x == "--list");
-            let mutates = args.iter().any(|x| TAG_MUTATION.is_match(x));
-            if is_list && !mutates {
-                Some(None)
-            } else {
-                Some(Some("a tag that is not a listing creates or deletes one"))
-            }
-        }
-        _ => None,
-    }
 }
 
 fn judge_repository(dir: Option<&str>, ctx: &PolicyContext) -> ShellVerdict {
