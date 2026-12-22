@@ -5668,12 +5668,30 @@ impl Turn {
     }
     /// The Claude CLI opened a turn by itself after the last one ended; returns the new turn's id. The chat runs again from
     /// here, before anything is written, so a "Chat completed" still waiting out its delay is void.
-    fn open_cli_turn(&self) -> String {
+    /// The failure of the turn before comes back beside the id, set aside until this one shows it was a turn: a delivery
+    /// that runs none leaves that failure the chat's last.
+    fn open_cli_turn(&mut self) -> (String, Option<(Option<String>, Value)>) {
         self.note_turn_without_message();
+        let stop = self.state.lock().unwrap()["turnStop"].clone();
+        let before = (self.last_error.take(), stop);
         let mut p = self.preview.lock().unwrap();
         p.background_followup_active = true;
         p.done_gate.ran();
-        uuid::Uuid::new_v4().to_string()
+        (uuid::Uuid::new_v4().to_string(), Some(before))
+    }
+    /// Drops `stop` from the chat and the store, and only it: one recorded since stays.
+    fn forget_stop(&self, stop: Value) {
+        if stop.is_null() {
+            return;
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            if s["turnStop"] != stop {
+                return;
+            }
+            s["turnStop"] = Value::Null;
+        }
+        self.forget_turn_stop(stop);
     }
     /// The approval request as the reference's provider yields it, into the trace before PPM decides it.
     fn trace_approval_request(&self, event: &Value) {
@@ -6432,6 +6450,8 @@ impl Turn {
         // The running turn was opened by the CLI itself (a background task's notification, a Monitor's event), not by a
         // prompt: its result is that turn's end, even an empty one.
         let mut notification_turn=false;
+        // The failure before a turn the CLI opened by itself (`open_cli_turn`), until that turn's `result`.
+        let mut before_own_turn=None::<(Option<String>,Value)>;
         let mut auto_approved_readonly=std::collections::HashSet::<String>::new();
         struct PendingClaudeApproval {
             hook: bool,
@@ -7154,6 +7174,7 @@ impl Turn {
                             if !interrupted_for_queue || ended {
                                 let (id,msg)=steered.pop_front().unwrap();
                                 self.take_queued_id(&id);
+                                if ended {self.last_error=None;}
                                 self.queued_turn_started();
                                 self.store_mode(&msg).await?;
                                 (is_extension_turn, turn_budget) = self.steered_turn_owner(&msg);
@@ -7244,7 +7265,7 @@ impl Turn {
                                     self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
                                     return Ok(());
                                 }
-                                turn=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;
+                                (turn,before_own_turn)=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;
                             }
                         }
                     }
@@ -7265,7 +7286,7 @@ impl Turn {
                         // An `init` with no turn running and nothing of PPM's on its way in is a turn the CLI opens by
                         // itself. A Monitor's event opens one with no `task_notification` before it: taken for no turn at
                         // all, a 401 in it restarted the CLI with nothing to go on with, and the chat stood still (ppm/200).
-                        if ended && steered.is_empty() {turn=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;}
+                        if ended && steered.is_empty() {(turn,before_own_turn)=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;}
                         let needs_auth:Vec<_>=f["mcp_servers"].as_array().into_iter().flatten()
                             .filter(|entry|entry["status"]=="needs-auth")
                             .filter_map(|entry|entry["name"].as_str()).collect();
@@ -7892,6 +7913,10 @@ impl Turn {
                         owed_until=None;held_done=None;
                         notification_turn=false;
                         grace=None;background_request=None;progressed=false;
+                        if let Some((error,stop))=before_own_turn.take() {
+                            if empty_delivery {self.last_error=self.last_error.take().or(error);}
+                            else {self.forget_stop(stop);}
+                        }
                         let ended_in_error=std::mem::take(&mut turn_ended_in_error);
                         let queue_interrupt=std::mem::take(&mut interrupted_for_queue) && f["subtype"]=="error_during_execution";
                         // A turn the account served resets its refusal count, as the reference's onSuccess does.
@@ -7954,6 +7979,7 @@ impl Turn {
                         drop(first_slot.take());
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued_id(&next_id);
+                            self.last_error=None;
                             self.queued_turn_started();
                             self.store_mode(&next).await?;
                             (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
