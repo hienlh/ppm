@@ -135,17 +135,29 @@ async fn a_function_a_hook_hands_on_is_followed_to_its_callers() {
              h.useMemoed().shut();\n\
              const { outer } = h.useRenamed();\n\
              outer();\n\
-             h.useTyped().close();\n\
-             }\n",
+             const typed = h.useTyped();\n\
+             typed.close();\n\
+             const { close: shutTyped } = h.useTyped();\n\
+             shutTyped();\n\
+             const [, go] = h.useTuple();\n\
+             go();\n\
+             }\n\
+             export const child = (api: h.FooApi) => api.close();\n",
         ),
     ]);
     assert_eq!(f.calls("useBar.hide").await, ["src/use.ts:4", "src/use.ts:6"]);
     assert_eq!(f.calls("useMemoed.shut").await, ["src/use.ts:8", "src/use.ts:9"]);
     assert_eq!(f.calls("useRenamed.inner").await, ["src/use.ts:11"]);
-    for (symbol, says) in [("useTyped.close", "through FooApi.close"), ("useBoth.close", "through FooApi.close"), ("useTuple.go", "in an array")] {
+    // The type's property is everyone's: its callers are listed, marked, with how many others are given under that name.
+    for symbol in ["useTyped.close", "useBoth.close"] {
+        assert_eq!(f.calls(symbol).await, ["src/use.ts:13", "src/use.ts:15", "src/use.ts:19"], "{symbol}");
         let found = f.ask(symbol).await;
-        assert_eq!((&found["uses"]["calls"], &rows(&found["handedOn"])[0]["as"]), (&json!(0), &json!(says)), "{symbol}");
+        assert!(rows(&found["uses"]).iter().filter(|r| r["kind"] == "call").all(|r| r["via"] == "FooApi.close"), "{found}");
+        assert_eq!((&found["through"], &found["handedOn"]["total"]), (&json!([{"name": "FooApi.close", "others": 1}]), &json!(0)), "{symbol}");
     }
+    let tuple = f.ask("useTuple.go").await;
+    assert_eq!((&tuple["uses"]["calls"], &rows(&tuple["handedOn"])[0]["as"]), (&json!(0), &json!("in an array")));
+    assert_eq!(f.ask("useBar.hide").await["through"], json!([]));
     assert_eq!(f.ask("useBar.hide").await["handedOn"]["total"], 0);
     assert_eq!(f.ask("useDeps.dep").await["handedOn"]["total"], 0, "a hook's dependency list hands nothing on");
     f.pool.stop().await;
@@ -292,13 +304,15 @@ fn the_text_tells_declared_unused_and_unknown_apart() {
     };
     let found = json!({
         "declarations": {"total": 2, "rows": [row(json!({"kind": "method", "of": "Invoice", "signatures": 3})), row(json!({"kind": "method", "of": "Bill"}))]},
-        "uses": {"total": 1, "calls": 1, "inFiles": 1, "rows": [row(json!({"kind": "call", "in": "Desk.run", "to": [1, 2]}))]},
+        "uses": {"total": 1, "calls": 1, "inFiles": 1, "rows": [row(json!({"kind": "call", "in": "Desk.run", "to": [1, 2], "via": "Api.pay"}))]},
         "tests": {"total": 0, "inFiles": 0, "rows": []},
+        "through": [{"name": "Api.pay", "others": 2}, {"name": "Own.pay", "others": 0}],
         "handedOn": {"total": 12, "rows": [row(json!({"as": "in an array"}))]},
     });
     let text = render("pay in /app", &found);
     assert!(text.starts_with("pay in /app\n2 declarations, 1 use in 1 file (1 call), 0 uses in 0 test files\n\nDeclarations\n#1  src/a.ts:3  method of Invoice, 3 signatures  pay() {}\n#2  "), "{text}");
-    assert!(text.contains("\nsrc/a.ts:3  call of #1,#2  in Desk.run  pay() {}\n"), "{text}");
+    assert!(text.contains("\nsrc/a.ts:3  call of #1,#2  through Api.pay  in Desk.run  pay() {}\n"), "{text}");
+    assert!(text.contains("Uses marked `through Api.pay` go through that declared type's property. 2 other places give it a function too, so some of them may call those.\nUses marked `through Own.pay` go through that declared type's property.\n"), "{text}");
     assert!(text.contains("Handed on at src/a.ts:3 (in an array) and 11 more: callers past these places are not listed."), "{text}");
 
     let none = render("x", &json!({"declarations": {"total": 0}, "holders": []}));
