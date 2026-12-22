@@ -488,6 +488,9 @@ async fn stop_of_the_turn_before_a_queued_one_is_forgotten(provider: &str) {
         sid = id.to_owned();
     })
     .await;
+    let _ports = crate::assistant::telegram::inbound::tests::PORTS_LOCK.lock().await;
+    crate::assistant::chat_control::install(f.server.clone());
+    let mut lifecycle = crate::assistant::telegram::ports::get().unwrap().lifecycle.subscribe();
     f.send(hello("c-first", "WAIT FAIL first"));
     f.until_inputs(1).await;
     let mut next = hello("c-next", "queued next");
@@ -496,6 +499,8 @@ async fn stop_of_the_turn_before_a_queued_one_is_forgotten(provider: &str) {
     f.until("the failed turn's end", |e| e["type"] == "done").await;
     f.until("the queued turn's end", |e| e["type"] == "done").await;
     f.assert_no_stop_left(&sid).await;
+    let ends = super::own_turn_tests::turn_ends(&mut lifecycle, &sid);
+    assert_eq!(ends.last(), Some(&(crate::assistant::telegram::ports::Outcome::Done, None)), "{ends:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

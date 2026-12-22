@@ -27,8 +27,9 @@ def parts(content):
 def finish(sid, failed=False):
     with lock:
         if failed:
-            send({"type": "result", "subtype": "error_during_execution", "session_id": sid, "is_error": True, "num_turns": 1,
-                  "errors": ["Your workspace is out of credits."]})
+            send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "refused", "error": "billing_error",
+                  "message": {"role": "assistant", "content": [{"type": "text", "text": "Your workspace is out of credits."}]}})
+            send({"type": "result", "subtype": "success", "session_id": sid, "is_error": True, "num_turns": 1})
             state["running"] = False
             drain(sid)
             return
