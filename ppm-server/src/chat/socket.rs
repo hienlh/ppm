@@ -7058,6 +7058,7 @@ impl Turn {
                             let mut p=self.preview.lock().unwrap();
                             p.warm=false;
                             p.teardown_reason=Some(if conn.ended_on_purpose(){"host_ended"}else{"stream_ended"}.into());
+                            p.trace_run_ended=true;
                             p.running_tasks.clear();
                             p.background_followup_active=false;
                         }
@@ -7991,7 +7992,7 @@ impl Turn {
                             (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
                             turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
                             self.preview.lock().unwrap().origin = Some(turn_origin);
-                            turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
+                            turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
                             if !host_turns{
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
