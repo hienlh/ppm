@@ -375,10 +375,12 @@ async fn run() -> storage::Result<()> {
     let db_file = storage::db_file_name(effective_profile.as_deref())?;
     // Started as the server of a PPM 0.27 binary install whose upgrade stalled (proven: its parent is 0.27's supervisor
     // running this binary renamed aside, and 0.27's data is not moved yet): hand over to PPM's watchdog check, which
-    // stops 0.27 and starts this build, before the open below refuses the unmoved data.
+    // stops 0.27 and starts this build, before the open below refuses the unmoved data. After a hand-over this server
+    // exits: the build it started runs its own server, and one carrying on here (once the data is moved) would run
+    // beside it with no supervisor above it.
     #[cfg(windows)]
-    if serve_opts.is_some() {
-        supervisor::stalled_027_serve_role::hand_over(&home, &db_file);
+    if serve_opts.is_some() && supervisor::stalled_027_serve_role::hand_over(&home, &db_file) {
+        return Ok(());
     }
     let token_door = args.get(1).map(String::as_str) == Some("token") && cli::unknown_command::dev_doors_on();
     // A server started by hand must not join a live PPM's database (an inherited PPM_RS_HOME beats a script's PPM_HOME).

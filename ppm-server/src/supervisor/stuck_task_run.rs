@@ -16,11 +16,10 @@
 //! - it is not this supervisor or any of its ancestors, so a run that (indirectly) started this supervisor is never
 //!   touched;
 //! - it cannot share a job with this supervisor: this supervisor is in no job, or the run is in none
-//!   (`IsProcessInJob`). Ending a process never closes a job by itself, but a run sharing this supervisor's job is
-//!   left alone all the same.
+//!   (`IsProcessInJob`); a run that might share it is left alone, and that is logged once.
 //!
-//! Anything not proven is left alone and logged. `schtasks /End` is not used: it ends every instance of the task,
-//! whatever started from it.
+//! Anything not proven is left alone. `schtasks /End` is not used: it ends every instance of the task, whatever
+//! started from it.
 use crate::win_proc_tree::reaper::ProcessEntry;
 use std::path::Path;
 
@@ -77,12 +76,37 @@ pub(crate) fn ancestry(list: &[ProcessEntry], me: u32) -> Vec<u32> {
     out
 }
 
-/// True when `cmdline` runs `vbs` (compared without case and with either slash).
+/// True when the script `cmdline` runs is exactly `vbs` (compared without case and with either slash): the first
+/// argument after the program that is not a host option (`//B`), quoted or not. Another script that merely mentions the
+/// path, or a sibling file (`run-ppm.vbs.bak`), does not count.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn names_vbs(cmdline: &str, vbs: &Path) -> bool {
     let norm = |s: &str| s.replace('/', "\\").to_lowercase();
     let vbs = norm(&vbs.to_string_lossy());
-    !vbs.is_empty() && norm(cmdline).contains(&vbs)
+    let (mut args, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+    for c in cmdline.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    args.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        args.push(cur);
+    }
+    let script = args.iter().skip(1).find(|a| !a.starts_with("//"));
+    !vbs.is_empty() && script.is_some_and(|s| norm(s) == vbs)
 }
 
 /// The stuck runs of the task in `list` (see the module comment). `cmdline_of` reads a process's command line, checked
@@ -250,6 +274,21 @@ mod tests {
         // Either slash and any case in the command line.
         let found = stuck_runs(&list, 7000, Path::new(VBS), NOW, &lines(&[(5488, r"wscript c:/users/U/.PPM/run-ppm.vbs")]));
         assert_eq!(found.len(), 1);
+    }
+
+    /// The script wscript runs must be exactly the task's run-ppm.vbs: host options before it are fine; another
+    /// script that mentions the path, or a sibling file, is not it.
+    #[test]
+    fn only_the_exact_script_argument_counts() {
+        let vbs = Path::new(VBS);
+        assert!(names_vbs(RUN, vbs));
+        assert!(names_vbs(r#"wscript.exe //B //Nologo "C:\Users\u\.ppm\run-ppm.vbs""#, vbs));
+        assert!(names_vbs(r"wscript C:\Users\u\.ppm\run-ppm.vbs", vbs));
+        assert!(!names_vbs(r#"wscript other.vbs "C:\Users\u\.ppm\run-ppm.vbs""#, vbs));
+        assert!(!names_vbs(r#"wscript "C:\Users\u\.ppm\run-ppm.vbs.bak""#, vbs));
+        assert!(!names_vbs(r#"wscript "C:\Users\u\.ppm\old\run-ppm.vbs""#, vbs));
+        assert!(!names_vbs("wscript", vbs));
+        assert!(!names_vbs("", vbs));
     }
 
     /// A run in this supervisor's ancestry is never ended, even when it looks stuck (no other child, old, on the vbs).

@@ -768,11 +768,49 @@ pub fn run_ensure_supervisor(home: &Path) -> storage::Result<EnsureAction> {
     run_ensure_supervisor_with(home, &mut notify_gave_up_best_effort)
 }
 
+/// One watchdog check at a time per data folder: the `\PPM` task's check and the one a stalled 0.27's server starts
+/// (`stalled_027_serve_role`) could otherwise both prove the same 0.27, both stop it and both start a supervisor. The
+/// file holds the checking process's PID; a file left by a dead process is taken over. Removed on drop when still ours.
+pub(crate) struct CheckLock {
+    path: std::path::PathBuf,
+}
+
+impl CheckLock {
+    pub(crate) fn take(home: &Path) -> Option<Self> {
+        use crate::network::supervisor_state::{parse_positive_pid, pid_alive};
+        let path = home.join(".watchdog-check-lock");
+        let me = std::process::id().to_string();
+        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&path) {
+            return f.write_all(me.as_bytes()).is_ok().then_some(Self { path });
+        }
+        let holder = fs::read_to_string(&path).ok()?;
+        if let Ok(raw) = holder.trim().parse::<i64>() {
+            if parse_positive_pid(&json!(raw)).is_some_and(pid_alive) {
+                return None;
+            }
+        }
+        // Left by a process that is gone (or unreadable as a PID): take it over.
+        fs::write(&path, me.as_bytes()).ok()?;
+        Some(Self { path })
+    }
+}
+
+impl Drop for CheckLock {
+    fn drop(&mut self) {
+        if fs::read_to_string(&self.path).is_ok_and(|s| s.trim() == std::process::id().to_string()) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Testable entry point accepting a custom `notify_gave_up` sink (matching TS `EnsureRunOptions`).
 pub fn run_ensure_supervisor_with(
     home: &Path,
     notify_gave_up: &mut dyn FnMut(&Path, usize),
 ) -> storage::Result<EnsureAction> {
+    let Some(_check_lock) = CheckLock::take(home) else {
+        return Ok(EnsureAction::None { reason: "another watchdog check is running".into() });
+    };
     let status = read_status(home);
     let has_status = status.is_object() && !status.as_object().is_none_or(|m| m.is_empty());
     let written = status_written_at(home);
@@ -1004,6 +1042,27 @@ pub fn run_ensure_supervisor_cli(args: &[String]) -> storage::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One watchdog check at a time: a second check while one holds the lock does nothing; the lock goes with its
+    /// holder, and one left by a dead process is taken over.
+    #[test]
+    fn only_one_watchdog_check_runs_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = CheckLock::take(dir.path()).expect("first check takes the lock");
+        assert!(CheckLock::take(dir.path()).is_none(), "a second check while the first runs");
+        let mut notified = 0;
+        let r = run_ensure_supervisor_with(dir.path(), &mut |_, _| notified += 1).unwrap();
+        assert_eq!(r, EnsureAction::None { reason: "another watchdog check is running".into() });
+        drop(first);
+        assert!(!dir.path().join(".watchdog-check-lock").exists(), "released on drop");
+
+        // Left by a process that no longer exists: taken over, then released.
+        fs::write(dir.path().join(".watchdog-check-lock"), "4194300").unwrap();
+        let taken = CheckLock::take(dir.path()).expect("a dead holder's lock is taken over");
+        drop(taken);
+        assert!(!dir.path().join(".watchdog-check-lock").exists());
+        assert_eq!(notified, 0);
+    }
 
     const NOW: i64 = 10_000_000_000;
     const BOOT: i64 = NOW - 5 * 60 * 60_000;
