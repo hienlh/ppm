@@ -44,6 +44,10 @@ const PROVIDER_NAMES: Record<string, string> = {
   antigravity: "Antigravity",
 };
 
+/** What an agent-sdk chat runs on when the settings name no model (ppm-server `chat/socket.rs`). The list's first
+ *  row is not it: the list is ordered by family. */
+const DEFAULT_CLAUDE_MODEL = "claude-opus-5-6";
+
 export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
   const [settings, setSettings] = useState<AISettings | null>(null);
   const [activeTab, setActiveTab] = useState<string>("");
@@ -189,7 +193,7 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
     : (config?.effort ?? "high");
 
   const sdkModel = isSdkProvider
-    ? models.find((m) => m.value === (config?.model ?? models[0]?.value))
+    ? models.find((m) => m.value === (config?.model ?? DEFAULT_CLAUDE_MODEL))
     : undefined;
   const sdkEfforts = effortOptionsForModel(activeTab, sdkModel);
   const sdkEffortValue = activeTab === "codex"
@@ -433,7 +437,7 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
           <div className={fieldGap}>
             <Label htmlFor="ai-model" className={compact ? labelSize : undefined}>Model</Label>
             <Select
-              value={isSdkProvider ? (config?.model ?? models[0]?.value) : (config?.model || "__default__")}
+              value={isSdkProvider ? (config?.model ?? DEFAULT_CLAUDE_MODEL) : (config?.model || "__default__")}
               onValueChange={(v) => {
                 const nextModel = v === "__default__" ? undefined : v;
                 if (activeTab === "antigravity" && (config?.effort === "xhigh" || config?.effort === "max")) {
