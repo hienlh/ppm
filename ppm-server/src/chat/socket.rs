@@ -3379,8 +3379,8 @@ pub(crate) fn set_test_idless_turn_after_done(folder: &std::path::Path, start: &
     TEST_IDLESS_TURN_AFTER_DONE.lock().unwrap().push((folder.to_path_buf(), start));
 }
 
-/// Holds a Codex turn's end right after its `done` and `idle` went out, so a test can act in the gap between a chat showing
-/// idle and the actor finishing the turn's bookkeeping (`warm`). `reached` says the actor stands there; `release` lets it go.
+/// Holds a Claude or Codex turn's end right after its `done` and `idle` went out, so a test can act in the gap between a
+/// chat showing idle and the actor finishing the turn's bookkeeping (`warm`). `reached` says the actor stands there; `release` lets it go.
 /// It waits on the runtime's timer, never a blocked thread: a blocked worker may be the one driving the timers.
 #[cfg(test)]
 #[derive(Default)]
@@ -7985,7 +7985,13 @@ impl Turn {
                         if let Some(pct)=context_pct{done["contextWindowPct"]=json!(pct);}
                         // The last top-level assistant message of the turn, as the reference's done names it.
                         if let Some(uuid)=last_assistant_uuid.take(){done["lastMessageUuid"]=json!(uuid);}
-                        if hold_done {held_done=Some(done);owed=true;} else {self.claude_done(done);}
+                        if hold_done {held_done=Some(done);owed=true;} else {
+                            // Before the chat shows idle: a mode picked right then goes to the CLI that is kept (ppm/190).
+                            self.preview.lock().unwrap().warm=true;
+                            self.claude_done(done);
+                            #[cfg(test)]
+                            self.test_hold_after_idle().await;
+                        }
                         cli_turn_done=true;
                         turn_budget=None;
                         drop(first_slot.take());
@@ -8007,7 +8013,8 @@ impl Turn {
                         ended=true;
                         {
                             let mut p = self.preview.lock().unwrap();
-                            p.warm = true;
+                            // One shown idle above keeps what was decided since: a restart may have marked it cold.
+                            if held_done.is_some() {p.warm = true;}
                             p.background_followup_active = false;
                         }
                         if !live_tasks.is_empty() && held_done.is_none() {send_queued=self.queue_ready();continue;}
@@ -10031,7 +10038,7 @@ impl Turn {
             let chosen_perm = msg["permissionMode"]
                 .as_str()
                 .map(str::to_owned)
-                .or_else(|| live.permission_mode.clone())
+                // Never the one `agy` last ran in: a change made since is only stored, for the chat or its project (ppm/190).
                 .or(stored_perm)
                 .or(cfg_perm);
             self.preview.lock().unwrap().live_mode = chosen_perm.as_deref().map(|m| live_mode_of(&self.project, m));

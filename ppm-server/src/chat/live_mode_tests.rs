@@ -9,9 +9,10 @@ const FAKE_CLAUDE: &str = include_str!("../../../tests/e2e/fixtures/send-now-fak
 const FAKE_CODEX: &str = include_str!("../../../tests/e2e/fixtures/mode-switch-fake-codex.py");
 
 /// Antigravity (ACP): a prompt holding `ASK` asks `session/request_permission` for `make build` and ends its turn once
-/// answered (or on `session/cancel`); every message PPM sends is written to `requests.jsonl`.
+/// answered (or on `session/cancel`), one holding `HOLD` too first waits for the file `go`; every message PPM sends is
+/// written to `requests.jsonl`.
 const FAKE_AGY_PERMISSION: &str = r#"#!/usr/bin/python3
-import json, os, sys, uuid
+import json, os, sys, time, uuid
 here = os.path.dirname(os.path.abspath(__file__))
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -38,6 +39,8 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "models": {"currentModelId": "fake", "availableModels": [{"modelId": "fake", "name": "Fake"}]}, "modes": {"currentModeId": "default"}}})
     elif method == "session/prompt":
         text = "\n".join(b.get("text", "") for b in (p.get("prompt") or []) if b.get("type") == "text")
+        while "HOLD" in text and not os.path.exists(os.path.join(here, "go")):
+            time.sleep(0.02)
         if "ASK" in text:
             held = rid
             send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {"sessionId": p.get("sessionId"),
@@ -317,6 +320,180 @@ async fn a_codex_chat_that_just_showed_idle_still_takes_the_mode_for_its_next_tu
     hold.release.store(true, SeqCst);
     assert_eq!((applied.restart, took(&applied)), ("none", Some((TakesEffect::NextTurn, false))));
     f.idle().await;
+}
+
+/// ppm/190, the same gap in a Claude chat: a mode picked right after the first turn's `idle` was only stored, and the CLI
+/// kept running in the old one. The next message is switched when it takes the CLI, but a turn the CLI opens by itself for
+/// a background task is not, so the pick has to reach the CLI now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claude_chat_that_just_showed_idle_still_switches_its_cli() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture("claude").await;
+    let hold = hold_test_after_idle(&f._tmp.path().join("demo"));
+    f.send("first", "bypassPermissions", "c-1");
+    for _ in 0..600 {
+        if hold.reached.load(SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(hold.reached.load(SeqCst), "the turn never ended: {}", f.chat.state());
+    assert_eq!(f.chat.state()["phase"], "idle", "the gap is after the idle phase");
+    // The actor reads the CLI's answer to the switch, so it is let go while the change waits for it.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        hold.release.store(true, SeqCst);
+    });
+    let applied = f.change_mode("default").await;
+    release.await.unwrap();
+    assert_eq!((applied.restart, took(&applied)), ("none", Some((TakesEffect::NextToolCall, false))));
+    let switched = f.until_lines("controls.jsonl", "the switch", 1, |c| c["subtype"] == "set_permission_mode").await;
+    assert_eq!(switched[0]["mode"], "default");
+    f.parked().await;
+    assert_eq!(f.lines("argv.jsonl").len(), 1, "switched, not started again");
+}
+
+/// Every kind of message that names no mode, in the shape its sender gives it. Another chat's goes through `deliver_collab`.
+const MODE_LESS: [&str; 6] = ["another chat", "a schedule", "PPM itself", "the Assistant", "Telegram", "PPM's continue"];
+
+impl Fixture {
+    async fn send_mode_less(&self, who: &str, content: &str, mode_now: &str) {
+        let mut msg = json!({"type":"message","content":content,"clientMessageId":uuid::Uuid::new_v4().to_string()});
+        let extra = match who {
+            "another chat" => {
+                let (server, id, delivery) = (self.server.clone(), self.sid.clone(), uuid::Uuid::new_v4().to_string());
+                crate::chat::socket::deliver_collab(server, "demo".into(), id, &delivery, "sender", content.into(), mode_now, None).await.unwrap();
+                return;
+            }
+            "a schedule" => json!({"origin":"schedule"}),
+            "PPM itself" => json!({"priority":"later","_systemTurn":true}),
+            "the Assistant" => json!({"priority":"next","_origin":"session"}),
+            "Telegram" => json!({"priority":"next","_origin":"telegram","_fromTelegram":true}),
+            "PPM's continue" => json!({"_providerContinue":true}),
+            _ => unreachable!("{who}"),
+        };
+        msg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        self.chat.submit(msg).unwrap();
+    }
+    /// How the turn that asks for `make build` went: its card, allowed here so the same `agy` goes on, or no card at all.
+    async fn agy_asked(&mut self, who: &str) -> bool {
+        let next = self.until(who, |e| e["type"] == "approval_request" || e["type"] == "done").await;
+        let asked = next["type"] == "approval_request";
+        if asked {
+            let handle = self.server.chats.handle(&format!("demo/{}", self.sid)).expect("live chat");
+            let request = next["requestId"].as_str().unwrap();
+            assert_eq!(self.server.chats.answer_provider_card(&handle, request, &json!({"approved":true}), "ws").await, "answered");
+            self.until(who, |e| e["type"] == "done").await;
+        }
+        self.idle().await;
+        asked
+    }
+}
+
+/// ppm/190: a mode changed from outside the chat's tabs is only stored for an idle Antigravity chat, whose `agy` stays up
+/// between turns. A message that names no mode then ran in the mode that `agy` last ran in, so a chat lowered from Bypass
+/// to Ask still ran its next command without a card, and one raised to Bypass still asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_antigravity_turn_nobody_named_a_mode_for_runs_in_the_chats_own() {
+    let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+    f.send("hello", "bypassPermissions", "c-1");
+    f.until("done", |e| e["type"] == "done").await;
+    f.idle().await;
+    let mut went = Vec::new();
+    for who in MODE_LESS {
+        f.change_mode("default").await;
+        f.send_mode_less(who, "ASK may I", "default").await;
+        let lowered = f.agy_asked(who).await;
+        f.change_mode("bypassPermissions").await;
+        f.send_mode_less(who, "ASK may I", "bypassPermissions").await;
+        went.push((who, lowered, f.agy_asked(who).await));
+    }
+    assert_eq!(went, MODE_LESS.map(|who| (who, true, false)), "(from, asked once lowered, asked once raised)");
+    assert_eq!(f.requests("session/prompt").len(), 1 + 2 * MODE_LESS.len());
+    assert_eq!(f.requests("initialize").len(), 1, "the same agy ran every turn");
+}
+
+/// The same for a chat with no mode of its own: it follows its project's mode for new chats, as the chat shows it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_antigravity_chat_with_no_mode_of_its_own_follows_its_projects() {
+    let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+    let server = f.server.clone();
+    let project_mode = |mode: &str| {
+        let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+        let extra = json!({"defaultPermissionMode":mode}).to_string();
+        db.execute("INSERT INTO project_settings(name,extra) VALUES('demo',?1) ON CONFLICT(name) DO UPDATE SET extra=excluded.extra", [extra]).unwrap();
+    };
+    let mut asked = Vec::new();
+    for mode in ["bypassPermissions", "default", "bypassPermissions"] {
+        project_mode(mode);
+        f.send_mode_less("a schedule", "ASK may I", mode).await;
+        asked.push(f.agy_asked(mode).await);
+    }
+    assert!(f.chat.state()["permissionMode"].is_null(), "nothing is stored for the chat: {}", f.chat.state());
+    assert_eq!(asked, [false, true, false]);
+    assert_eq!(f.requests("initialize").len(), 1, "the same agy ran every turn");
+}
+
+/// A raise still waits for its card: until the user allows it, a turn that names no mode asks as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_antigravity_chat_is_not_raised_before_its_card_is_allowed() {
+    use crate::chat::mode_change::{change, AskedBy, Change, Target};
+    let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+    let manager = {
+        let db = crate::storage::open_known(&f.server.home, Some(f.server.db_id)).unwrap();
+        crate::chat::sessions::insert_session(&db, "demo", "manager", false).unwrap().0
+    };
+    let _manager = open_for_delivery_provider(f.server.clone(), "demo".into(), manager.clone(), "claude").await.unwrap();
+    f.send("hello", "default", "c-1");
+    f.until("done", |e| e["type"] == "done").await;
+    f.idle().await;
+    let raise = tokio::spawn({
+        let (server, manager) = (f.server.clone(), manager.clone());
+        let target = Target {
+            session_id: f.sid.clone(),
+            provider_id: "antigravity".into(),
+            title: "t".into(),
+            project_name: "demo".into(),
+            assistant: false,
+            bound_by_extension: false,
+        };
+        async move { change(&server, &target, "bypassPermissions", AskedBy::Manager, ("demo", &manager), None).await }
+    });
+    let mut card = None;
+    for _ in 0..400 {
+        card = f.server.collab_approvals.pending_id_for(&manager);
+        if card.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let card = card.expect("the raise shows a card");
+    f.send_mode_less("a schedule", "ASK may I", "default").await;
+    assert!(f.agy_asked("a turn while the card waits").await, "raised before the user allowed it");
+    assert!(f.server.collab_approvals.settle_test(&card, "allow_once"));
+    let changed = raise.await.unwrap().unwrap_or_else(|e| panic!("{}", e.1));
+    assert!(matches!(changed, Change::Changed { raised: true, allowed_by: "card", .. }), "{changed:?}");
+    f.send_mode_less("a schedule", "ASK may I", "bypassPermissions").await;
+    assert!(!f.agy_asked("a turn once it was allowed").await, "the allowed raise did not apply");
+    assert_eq!(f.requests("initialize").len(), 1, "the same agy ran every turn");
+}
+
+/// Lowered while a turn runs: that turn ends in the mode it began in, as in the reference, and the very next one, already
+/// waiting behind it, asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_antigravity_chat_lowered_mid_turn_asks_in_the_turn_after() {
+    let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+    f.send("HOLD then ASK", "bypassPermissions", "c-1");
+    f.until_lines("requests.jsonl", "the held prompt", 1, |r| r["method"] == "session/prompt").await;
+    let applied = f.change_mode("default").await;
+    assert_eq!((applied.restart, took(&applied)), ("none", None));
+    f.send_mode_less("a schedule", "ASK may I", "default").await;
+    std::fs::write(f.cli_dir.join("go"), "").unwrap();
+    let first = f.until("the held turn's end", |e| e["type"] == "approval_request" || e["type"] == "done").await;
+    assert_eq!(first["type"], "done", "the running turn keeps its mode");
+    assert_eq!(agy_answer(&f), Some(json!({"outcome":{"outcome":"selected","optionId":"yes"}})));
+    assert!(f.agy_asked("the turn behind it").await, "the next command ran without asking");
+    assert_eq!(f.requests("initialize").len(), 1, "the same agy ran both turns");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
