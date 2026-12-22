@@ -233,7 +233,7 @@ mod tests {
         let (is_error, out) = ask(&server, MANAGER, json!({"session_id": WORKER, "model": "claude-sonnet-5-5", "effort": "medium", "reason": "Quiet work"})).await;
         assert!(!is_error, "{out}");
         assert_eq!(out["changed"], true);
-        assert_eq!(out["from"]["model"], "claude-opus-5-5", "what the chat ran on: its provider's setting");
+        assert_eq!(out["from"]["model"], "claude-opus-5-6", "what the chat ran on: its provider's setting");
         assert_eq!(out["to"], json!({"model": "claude-sonnet-5-5", "effort": "medium"}));
         assert_eq!(out["takes_effect"], "now", "an idle chat");
         assert_eq!(out["undo"], json!({"model": "default", "effort": "default"}), "the chat had no pick of its own: undo clears them");
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(title, "QL Demo changed the model of \"Worker\"", "the card names the caller chat");
         let payload: Value = serde_json::from_str(&payload).unwrap();
         let facts = payload["teamChange"]["facts"].as_array().unwrap();
-        assert_eq!((facts[0]["label"].as_str(), facts[0]["from"].as_str(), facts[0]["to"].as_str()), (Some("Model"), Some("claude-opus-5-5"), Some("claude-sonnet-5-5")));
+        assert_eq!((facts[0]["label"].as_str(), facts[0]["from"].as_str(), facts[0]["to"].as_str()), (Some("Model"), Some("claude-opus-5-6"), Some("claude-sonnet-5-5")));
         assert_eq!(facts[1]["label"], "Effort");
         assert_eq!(payload["teamChange"]["agentSessionId"], WORKER, "the card opens the chat");
     }
@@ -261,7 +261,7 @@ mod tests {
         let (is_error, back) = ask(&server, MANAGER, json!({"session_id": WORKER, "model": undo["model"], "effort": undo["effort"], "reason": "Undo"})).await;
         assert!(!is_error && back["changed"] == true, "{back}");
         assert_eq!(picks_of(&server, WORKER), (None, None), "the overrides are gone, not turned into permanent ones");
-        assert_eq!(back["to"], json!({"model": "claude-opus-5-5", "effort": "high"}), "it runs on its provider's setting again");
+        assert_eq!(back["to"], json!({"model": "claude-opus-5-6", "effort": "high"}), "it runs on its provider's setting again");
         // `default` on a chat with no pick of its own changes nothing, and a chat's own pick is kept when only the other is cleared.
         let (_, again) = ask(&server, MANAGER, json!({"session_id": WORKER, "model": "default"})).await;
         assert_eq!(again["changed"], false, "{again}");
@@ -283,7 +283,7 @@ mod tests {
             }
         };
         let before = status(&server).await;
-        assert_eq!((before["model"].as_str(), before["effort"].as_str()), (Some("claude-opus-5-5"), Some("high")), "a closed chat shows what its next turn runs on");
+        assert_eq!((before["model"].as_str(), before["effort"].as_str()), (Some("claude-opus-5-6"), Some("high")), "a closed chat shows what its next turn runs on");
         assert_eq!((before["modelIsChatsOwn"].clone(), before["appliesFrom"].as_str()), (json!(false), Some("now")));
         ask(&server, MANAGER, json!({"session_id": WORKER, "model": "claude-sonnet-5-5"})).await;
         let after = status(&server).await;
@@ -321,7 +321,7 @@ mod tests {
         let (is_error, out) = ask(&server, MANAGER, json!({"session_id": WORKER, "effort": "low"})).await;
         assert!(!is_error, "{out}");
         assert_eq!((out["from"]["effort"].as_str(), out["to"]["effort"].as_str()), (Some("high"), Some("low")));
-        assert_eq!(out["to"]["model"], "claude-opus-5-5", "the model stays");
+        assert_eq!(out["to"]["model"], "claude-opus-5-6", "the model stays");
         assert_eq!(picks_of(&server, WORKER), (None, Some("low".into())));
         let (is_error, out) = ask(&server, MANAGER, json!({"session_id": WORKER, "effort": "low"})).await;
         assert!(!is_error && out["changed"] == false, "{out}");
