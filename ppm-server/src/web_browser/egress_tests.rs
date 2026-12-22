@@ -99,3 +99,62 @@ async fn a_dns_blocked_name_is_refused_quietly_and_a_later_rebind_still_reports(
     assert_eq!(events.try_recv().unwrap().reason, "public-name-inward");
     assert!(target.accept().is_err(), "no connection");
 }
+
+/// This machine's own LAN address: what it sends from towards an address elsewhere (no packet is sent).
+fn lan_ip() -> Ipv4Addr {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    socket.connect(("192.0.2.1", 9)).expect("this test needs a network route");
+    match socket.local_addr().unwrap().ip() {
+        IpAddr::V4(ip) if ip.is_private() => ip,
+        ip => panic!("this test needs a private IPv4 address, the route gives {ip}"),
+    }
+}
+
+fn verdict(ip: &str, port: u16, name: Option<&str>, opts: &EgressOptions) -> Result<(), &'static str> {
+    check_ip_policy(ip.parse().unwrap(), port, name, opts)
+}
+
+#[test]
+fn ppms_port_is_refused_on_this_machines_own_address_with_the_lan_allowed() {
+    let own = lan_ip().to_string();
+    assert_eq!(verdict(&own, PPM_PORT, None, &opts()), Err("own-port"));
+    assert_eq!(verdict(&format!("::ffff:{own}"), PPM_PORT, None, &opts()), Err("own-port"));
+    assert_eq!(verdict(&own, PPM_PORT, Some("box.local"), &opts()), Err("own-port"));
+    assert_eq!(verdict(&own, 3000, Some("evil.example"), &opts()), Err("public-name-inward"));
+}
+
+#[test]
+fn this_machines_own_address_follows_the_localhost_switch() {
+    let own = lan_ip().to_string();
+    let no_localhost = EgressOptions { allow_localhost: false, ..opts() };
+    assert_eq!(verdict(&own, 3000, None, &no_localhost), Err("private-address"));
+    let no_lan = EgressOptions { allow_lan: false, ..opts() };
+    assert_eq!(verdict(&own, 3000, None, &no_lan), Ok(()));
+}
+
+#[test]
+fn another_machines_address_on_ppms_port_is_the_lans() {
+    let [a, b, c, d] = lan_ip().octets();
+    let other = Ipv4Addr::new(a, b, c, if d == 253 { 252 } else { 253 }).to_string();
+    assert_eq!(verdict(&other, PPM_PORT, None, &opts()), Ok(()));
+}
+
+#[test]
+fn an_ipv4_address_carried_in_ipv6_is_judged_as_that_address() {
+    for ip in [
+        "::127.0.0.1",                 // compatible
+        "64:ff9b::7f00:1",             // NAT64
+        "64:ff9b:1::7f00:1",           // local-use NAT64
+        "2002:7f00:1::",               // 6to4
+        "2001:0:808:808::80ff:fffe",   // Teredo, client 127.0.0.1
+        "2001:0:7f00:1::f7f7:f7f7",    // Teredo, server 127.0.0.1
+    ] {
+        assert_eq!(verdict(ip, PPM_PORT, None, &opts()), Err("own-port"), "{ip}");
+    }
+    assert_eq!(verdict("64:ff9b::a9fe:a9fe", 80, None, &opts()), Err("metadata"));
+    assert_eq!(verdict("2002:c0a8:0101::", 80, Some("evil.example"), &opts()), Err("public-name-inward"));
+    assert_eq!(verdict("64:ff9b::808:808", PPM_PORT, Some("dns.example"), &opts()), Ok(()));
+    // The unspecified and loopback addresses themselves are not "compatible" IPv4.
+    assert_eq!(verdict("::1", 3000, None, &opts()), Ok(()));
+    assert_eq!(verdict("::", PPM_PORT, None, &opts()), Err("own-port"));
+}
