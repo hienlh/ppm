@@ -361,9 +361,10 @@ fn command_events(item: &Value) -> Vec<Value> {
 fn mcp_events(item: &Value) -> Vec<Value> {
     let id = item_id(item);
     let input = super::codex_redact::redact_fields(&json!({"server": item["server"], "tool": item["tool"], "arguments": item["arguments"]}));
+    let (answer, failed) = super::codex_events::mcp_outcome(item);
     vec![
         with_tool_use_id(obj(vec![("type", json!("tool_use")), ("tool", json!(super::codex_events::mcp_tool_name(item))), ("input", input)]), id),
-        with_tool_use_id(obj(vec![("type", json!("tool_result")), ("output", json!(redact(&item["result"]))), ("isError", json!(status_is_error(&item["status"])))]), id),
+        with_tool_use_id(obj(vec![("type", json!("tool_result")), ("output", json!(redact(&answer))), ("isError", json!(failed || status_is_error(&item["status"])))]), id),
     ]
 }
 
