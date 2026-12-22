@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
-import { setDragging, clearDragging, type DragPayload } from "./use-tab-drag";
+import { setDragging, setDragged, setDropLine, clearDragging, dragOverTabBar, dropOnTabBar, type DragPayload } from "./use-tab-drag";
 import { usePanelStore } from "@/stores/panel-store";
 import { findPanelPosition, maxColumns, MAX_ROWS } from "@/stores/panel-utils";
 
@@ -54,6 +54,21 @@ function moveGhostTo(x: number, y: number) {
 
 function removeGhost() { _ghost?.remove(); _ghost = null; }
 
+/** The tab bar under the finger, if any. */
+function barAt(x: number, y: number): HTMLElement | null {
+  return document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-tab-bar]") ?? null;
+}
+
+// A still finger sends no touchmove, so a strip held at its edge is scrolled on a timer.
+let _point: { x: number; y: number } | null = null;
+let _tick: ReturnType<typeof setInterval> | null = null;
+
+function overBar(x: number, y: number) {
+  const bar = barAt(x, y);
+  if (bar) dragOverTabBar(bar, x, y);
+  else setDropLine(null);
+}
+
 // ---------------------------------------------------------------------------
 // Zone detection — find which panel & zone the finger is over
 // ---------------------------------------------------------------------------
@@ -96,6 +111,8 @@ function onTouchMove(e: TouchEvent) {
   const t = e.touches[0];
   if (!t) return;
   moveGhostTo(t.clientX, t.clientY);
+  _point = { x: t.clientX, y: t.clientY };
+  overBar(t.clientX, t.clientY);
 
   const newZone = detectZone(t.clientX, t.clientY);
   if (newZone?.panelId !== _zone?.panelId || newZone?.zone !== _zone?.zone) {
@@ -107,6 +124,8 @@ function onTouchMove(e: TouchEvent) {
 function cleanup() {
   _payload = null;
   _zone = null;
+  _point = null;
+  if (_tick) { clearInterval(_tick); _tick = null; }
   notifyZone();
   removeGhost();
   clearDragging();
@@ -115,11 +134,17 @@ function cleanup() {
   document.removeEventListener("touchcancel", onTouchCancel);
 }
 
-function onTouchEnd() {
+function onTouchEnd(e: TouchEvent) {
   const payload = _payload;
   const zone = _zone;
+  const point = e.changedTouches?.[0];
+  const bar = payload && point ? barAt(point.clientX, point.clientY) : null;
   cleanup();
   _recentEnd = Date.now();
+  if (payload && point && bar) {
+    dropOnTabBar(bar, point.clientX, point.clientY, payload);
+    return;
+  }
   if (!payload || !zone) return;
 
   const store = usePanelStore.getState();
@@ -139,7 +164,9 @@ function onTouchCancel() { cleanup(); _recentEnd = Date.now(); }
 
 function beginDrag(payload: DragPayload, label: string, x: number, y: number) {
   _payload = payload;
+  setDragged(payload);
   setDragging(true);
+  _tick = setInterval(() => { if (_point) overBar(_point.x, _point.y); }, 50);
   showGhost(label, x, y);
   document.addEventListener("touchmove", onTouchMove, { passive: false });
   document.addEventListener("touchend", onTouchEnd);
