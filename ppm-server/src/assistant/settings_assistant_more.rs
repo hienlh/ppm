@@ -74,7 +74,8 @@ pub(super) fn assistant_more_rows(db: &Connection) -> Vec<Entry> {
         out.push(
             Base::direct(format!("managers.{project}.spec_approvals"), CATEGORY, label("Approves specs for you"), Spec::Boolean)
                 .with(move |db| manager_field(db, &n3).map(|m| m.2).unwrap_or(json!(approves)), move |_, v| patch(&p3, json!({"approves": v})))
-                .never(|v| (v == &json!(true)).then_some("Only the user lets a manager chat approve specs: the manager asks on a card.")),
+                .never(|v| (v == &json!(true)).then_some("Only the user lets a manager chat approve specs: the manager asks on a card."))
+                .reached_by("Settings has no switch that grants it, so send the user no link. Write to that project's manager chat with send_to_session and ask for the spec work: its first manager_spec_review, manager_spec_task, manager_spec_run or manager_spec_setup call shows the user a card there to allow it."),
         );
     }
     out
@@ -148,6 +149,12 @@ mod tests {
         assert_eq!((approves.read)(&db), json!(true));
         assert!(approves.never.unwrap()(&json!(true)).is_some(), "granting is never the Assistant's");
         assert!(approves.never.unwrap()(&json!(false)).is_none(), "revoking is allowed");
+        db.execute("UPDATE manager_chats SET approves = 0", []).unwrap();
+        let refused = crate::assistant::settings_tools::plan_set(&db, &json!({"changes":[{"key":"managers.web.spec_approvals","value":true}]})).err().unwrap();
+        assert!(refused.contains("manager chat with send_to_session") && refused.ends_with("Nothing was changed."), "{refused}");
+        assert!(!refused.contains("openSettings") && !refused.contains("ui_open_tab"), "no link to a switch that is not there: {refused}");
+        let undo = crate::assistant::settings_apply::undo_block_for(&db, &json!({"key":"managers.web.spec_approvals","before":true,"after":false})).unwrap().to_string();
+        assert!(undo.contains("send_to_session") && !undo.contains("openSettings"), "{undo}");
         assert!(matches!(lookup(&db, "managers.api.digest"), Lookup::Unknown));
     }
 

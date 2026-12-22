@@ -348,7 +348,7 @@ pub fn plan_set(db: &Connection, args: &Value) -> Result<SetPlan, String> {
                 continue;
             }
             if let Some(why) = target.never.and_then(|never| never(&part_val)) {
-                return Err(format!("{}: {why} {} Nothing was changed.", target.label, offer_user(target.category, &target.key)));
+                return Err(format!("{}: {why} {} Nothing was changed.", target.label, target.after_never()));
             }
             if let Some(ref validate) = target.validate {
                 if let Some(refused) = validate(db, &part_val, &before) {
