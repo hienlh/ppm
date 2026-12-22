@@ -1459,6 +1459,7 @@ struct InitArgs {
 
 const CLAUDE_INIT_MODELS: &[(&str, &str)] = &[
     ("claude-opus-5-5", "Claude Opus 5.5 (balanced, recommended)"),
+    ("claude-opus-5-6", "Claude Opus 5.6 (balanced)"),
     ("claude-fable-5-2", "Claude Fable 5.2 (flagship)"),
     ("claude-fable-5-1", "Claude Fable 5.1 (flagship)"),
     ("claude-opus-5", "Claude Opus 5 (most powerful)"),
@@ -1466,6 +1467,7 @@ const CLAUDE_INIT_MODELS: &[(&str, &str)] = &[
     ("claude-opus-4-8", "Claude Opus 4.8 (powerful)"),
     ("claude-opus-4-7", "Claude Opus 4.7 (powerful)"),
     ("claude-opus-4-6", "Claude Opus 4.6 (powerful)"),
+    ("claude-sonnet-5-6", "Claude Sonnet 5.6 (fast)"),
     ("claude-sonnet-5-5", "Claude Sonnet 5.5 (fast)"),
     ("claude-sonnet-5", "Claude Sonnet 5 (fast)"),
     ("claude-sonnet-4-6", "Claude Sonnet 4.6 (fast)"),

@@ -10,8 +10,8 @@ fn price(model: &str) -> (f64, f64) {
     match model {
         "claude-haiku-5-5" => (0.1, 0.5),
         "claude-haiku-4-5" => (1.0, 5.0),
-        "claude-sonnet-5-5" | "claude-sonnet-5" => (2.0, 10.0),
-        "claude-opus-5-5" => (4.0, 20.0),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5" => (2.0, 10.0),
+        "claude-opus-5-6" | "claude-opus-5-5" => (4.0, 20.0),
         "claude-opus-5" => (5.0, 25.0),
         _ => (2.5, 15.0),
     }
