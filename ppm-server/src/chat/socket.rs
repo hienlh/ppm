@@ -7066,6 +7066,7 @@ impl Turn {
         if !reused {
         let init = conn.initialize_with(hooks_init.clone()).await?;
         self.preview.lock().unwrap().cli_models = init["models"].clone();
+        super::claude_models::remember(&self.server.home, &init["models"]);
         }
         // The CLI is in this turn's mode from here until `set_permission_mode` moves it: its hooks and approval answers read
         // that per call, and so does the shell capture (through the flag).
@@ -7370,6 +7371,7 @@ impl Turn {
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     let init = conn.initialize_with(hooks_init.clone()).await?;
                     self.preview.lock().unwrap().cli_models = init["models"].clone();
+                    super::claude_models::remember(&self.server.home, &init["models"]);
                     conn.track_shell(crate::basic::file_changes::shell::ShellCapture::new(self.server.clone(), self.id.clone(), live_bypass.clone()));
                     self.preview.lock().unwrap().claude_control = Some(conn.controller());
                     // Whatever the old CLI was waiting on or about to do went with it.

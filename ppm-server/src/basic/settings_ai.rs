@@ -678,7 +678,7 @@ async fn models(State(s): State<Server>, Path(id): Path<String>) -> Reply {
         return Err(unknown(&id));
     }
     if id == "claude" {
-        return Ok(ok(serde_json::from_str(include_str!("claude-models.json")).unwrap_or(Value::Null)));
+        return Ok(ok(json!(crate::chat::claude_models::list(&s.home))));
     }
     if id == "cursor" {
         return Ok(ok(json!(crate::cursor::list_models().await)));
@@ -719,6 +719,22 @@ async fn antigravity() -> Reply {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// ppm/235: the Claude model picker lists the 5.6 models from the table and, after a CLI has started, what it reported.
+    #[tokio::test]
+    async fn settings_lists_claude_5_6_and_the_models_the_cli_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let s = crate::test_server(home.path());
+        let list = |s: &Server| models(State(s.clone()), Path("claude".to_owned()));
+        let ids = |data: &Value| -> Vec<String> { data.as_array().unwrap().iter().map(|m| m["value"].as_str().unwrap().to_owned()).collect() };
+        let before = ids(&list(&s).await.unwrap().0["data"]);
+        assert!(before.contains(&"claude-opus-5-6".to_owned()) && before.contains(&"claude-sonnet-5-6".to_owned()));
+        assert!(!before.contains(&"claude-opus-5-7".to_owned()));
+        crate::chat::claude_models::remember(&s.home, &json!([{"value": "claude-opus-5-7", "displayName": "Opus 5.7", "supportedEffortLevels": ["low", "high"]}]));
+        let after = list(&s).await.unwrap().0["data"].clone();
+        let row = after.as_array().unwrap().iter().find(|m| m["value"] == "claude-opus-5-7").unwrap();
+        assert_eq!(*row, json!({"value": "claude-opus-5-7", "label": "Opus 5.7", "supportedEfforts": ["low", "high"]}));
+    }
 
     #[test]
     fn stderr_reason_picks_error_line_or_last_and_redacts_secrets() {

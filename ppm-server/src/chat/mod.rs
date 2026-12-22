@@ -22,6 +22,7 @@ pub(crate) mod rollout;
 pub(crate) mod codex_history;
 pub mod codex_catalog;
 pub(crate) mod media;
+pub(crate) mod claude_models;
 mod recovery;
 pub(crate) mod definitions;
 pub mod slash;
