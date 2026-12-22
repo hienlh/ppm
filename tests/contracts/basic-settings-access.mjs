@@ -1,6 +1,6 @@
 // Paired fixture: the API proxy, the access password, Settings → Design and the AI provider read and probe routes.
 import { mkdirSync, writeFileSync } from "node:fs";
-import { compare, call, check, finish, globalEvents, tokens } from "/contracts/basic-lib.mjs";
+import { compare, call, check, finish, globalEvents, tokens, byModel } from "/contracts/basic-lib.mjs";
 
 const raw = (text) => ({ raw: text, type: "application/json" });
 const events = await globalEvents();
@@ -141,7 +141,7 @@ for (const id of ["claude", "nope", "antigravity", "agy", "mock", "cursor", "COD
   await compare("probe " + JSON.stringify(id), "/api/settings/ai/providers/" + id + "/probe", "POST");
 }
 for (const id of ["claude", "codex", "nope", "antigravity", "agy", "mock", "cursor", "Claude", "claude%20"]) {
-  await compare("models " + id, "/api/settings/ai/providers/" + id + "/models", "GET");
+  await compare("models " + id, "/api/settings/ai/providers/" + id + "/models", "GET", undefined, id === "claude" ? { normalize: byModel } : undefined);
   await compare("effort status " + id, "/api/settings/ai/providers/" + id + "/effort-status", "GET");
 }
 await compare("effort for a model", "/api/settings/ai/providers/claude/effort-status?model=claude-opus-4-6", "GET");

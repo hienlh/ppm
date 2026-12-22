@@ -105,7 +105,12 @@ export function NextMessageSuggestionsSettings({ providers, compact, labelSize, 
       const keepCurrent = nextModels.some((m) => m.value === data.settings.model);
       const pickedModel = keepCurrent
         ? undefined
-        : (nextModels.find((m) => m.isDefault)?.value ?? nextModels[0]?.value);
+        : (
+          nextModels.find((m) => m.isDefault)
+          // Claude's list marks no default and starts with Fable, the dearest: take its first Opus.
+          ?? (nextProvider === "claude" ? nextModels.find((m) => m.value.startsWith("claude-opus")) : undefined)
+          ?? nextModels[0]
+        )?.value;
       const patch: Partial<NextMessageSuggestionSettings> = pickedModel
         ? { provider: nextProvider, model: pickedModel }
         : { provider: nextProvider };

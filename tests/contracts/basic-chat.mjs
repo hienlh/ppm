@@ -2,7 +2,7 @@
 // models, prewarm, slash cache, debug, account, cancel, side question, the transcript's images and uploads.
 import { mkdirSync, existsSync, appendFileSync, readFileSync, writeFileSync, statSync, utimesSync } from "node:fs";
 import { basename } from "node:path";
-import { compare, compareIds, compareSides, call, check, finish, turn, maskPaths, HOMES } from "/contracts/basic-lib.mjs";
+import { compare, compareIds, compareSides, call, check, finish, turn, maskPaths, HOMES, byModel } from "/contracts/basic-lib.mjs";
 
 const roots = { ts: "/scratch/basic-chat/ts/proj", rs: "/scratch/basic-chat/rs/proj" };
 const others = { ts: "/scratch/basic-chat/ts/other", rs: "/scratch/basic-chat/rs/other" };
@@ -11,8 +11,6 @@ maskPaths("/scratch/basic-chat/ts/", "/scratch/basic-chat/rs/");
 maskPaths("-scratch-basic-chat-ts-", "-scratch-basic-chat-rs-");
 maskPaths(HOMES.ts + "/", HOMES.rs + "/");
 const statusOnly = ({ status, type }) => ({ status, type });
-// ppm-rs lists the Claude models in the order its CLI reported them (ppm/237), TS in its table's: the same rows either way.
-const byModel = (r) => (Array.isArray(r.body?.data) ? { ...r, body: { ...r.body, data: [...r.body.data].sort((a, b) => String(a.value).localeCompare(String(b.value))) } } : r);
 const raw = (text) => ({ raw: text, type: "application/json" });
 const c = "/api/project/proj/chat";
 const slugOf = (side) => roots[side].replace(/[^a-zA-Z0-9]/g, "-");

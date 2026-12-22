@@ -3,14 +3,13 @@ import { Play, Loader2, FlaskConical } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { CLAUDE_MODELS } from "../../../types/claude-models";
+import { CLAUDE_MODELS, DEFAULT_CLAUDE_MODEL } from "../../../types/claude-models";
 import { proxyEndpoints } from "@/lib/proxy-endpoints";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogTrigger,
 } from "@/components/ui/dialog";
 
 const DEFAULT_MESSAGE = "Hello! Reply briefly.";
-const DEFAULT_MODEL = "claude-opus-5-5";
 
 type EndpointFormat = "anthropic" | "openai";
 
@@ -50,7 +49,7 @@ function ProxyTestForm({ authKey, baseUrl, provider }: ProxyTestDialogProps) {
   const [message, setMessage] = useState(DEFAULT_MESSAGE);
   // Only the unscoped path is Claude's. Another provider rejects a Claude model
   // name outright, so the test starts with none and lets that provider choose.
-  const [model, setModel] = useState(provider ? "" : DEFAULT_MODEL);
+  const [model, setModel] = useState(provider ? "" : DEFAULT_CLAUDE_MODEL);
   const [streaming, setStreaming] = useState(true);
   const [testing, setTesting] = useState(false);
   const [output, setOutput] = useState<string | null>(null);
