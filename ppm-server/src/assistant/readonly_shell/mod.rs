@@ -13,10 +13,11 @@ use super::{
     private_paths::{canonical_path, is_inside, is_private_path, private_root_within},
     tool_policy::{assistant_read_roots, PolicyContext},
 };
-use lexer::{lex_bash, BashOp, BashToken};
+use lexer::{lex_bash, BashOp, BashToken, BashWord};
 use std::path::PathBuf;
 
 const MAX_COMMAND_LENGTH: usize = 4096;
+const UNJUDGED_SYNTAX: &str = "the command uses shell syntax PPM does not judge (expansion, substitution, globbing, redirection or escapes)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ShellVerdict {
@@ -148,7 +149,8 @@ pub(crate) fn judge_working_directory(ctx: &PolicyContext, recursive: bool) -> S
 }
 
 /// Whether a bash command only reads what the Assistant may read unasked.
-/// Exact port of `bash-readonly-classifier.ts:classifyBashCommand`.
+/// Port of `bash-readonly-classifier.ts:classifyBashCommand`, which also asks about a double-quoted
+/// backslash and `grep`'s unquoted `--include=*.md` (see `docs/deviations.md`).
 pub(crate) fn classify_bash_command(command: &str, ctx: &PolicyContext) -> ShellVerdict {
     classify_bash_command_with_policy(command, ctx, false)
 }
@@ -171,13 +173,13 @@ fn classify_bash_command_with_policy(
         return ShellVerdict::ask("the command is longer than PPM judges");
     }
     let Some(tokens) = lex_bash(command) else {
-        return ShellVerdict::ask("the command uses shell syntax PPM does not judge (expansion, substitution, globbing, redirection or escapes)");
+        return ShellVerdict::ask(UNJUDGED_SYNTAX);
     };
-    let mut segments: Vec<(Vec<(String, bool)>, bool)> = vec![(Vec::new(), false)];
+    let mut segments: Vec<(Vec<BashWord>, bool)> = vec![(Vec::new(), false)];
     for tok in tokens {
         match tok {
             BashToken::Op(op) => segments.push((Vec::new(), op == BashOp::Pipe)),
-            BashToken::Word { value, quoted } => segments.last_mut().unwrap().0.push((value, quoted)),
+            BashToken::Word(word) => segments.last_mut().unwrap().0.push(word),
             BashToken::Redirect(_) => {}
         }
     }
@@ -191,12 +193,12 @@ fn classify_bash_command_with_policy(
 }
 
 fn judge_segment(
-    words: &[(String, bool)],
+    words: &[BashWord],
     piped: bool,
     ctx: &PolicyContext,
     smart_policy: bool,
 ) -> ShellVerdict {
-    let Some((name, quoted)) = words.first() else {
+    let Some(BashWord { value: name, quoted, .. }) = words.first() else {
         return ShellVerdict::ask("a part of the command is empty");
     };
     if *quoted {
@@ -214,6 +216,12 @@ fn judge_segment(
     if piped && !command_specs::is_pipe_filter(name) {
         return ShellVerdict::ask(format!("{name} after | is not a filter that only reads its input"));
     }
-    let argv: Vec<String> = words.iter().map(|(v, _)| v.clone()).collect();
+    let argv: Vec<String> = words.iter().map(|w| w.value.clone()).collect();
+    let globs_only_filter = words[1..].iter().enumerate().all(|(i, word)| {
+        !word.globbed || (name == "grep" && command_specs::is_grep_name_filter(&argv[1..], i, ctx))
+    });
+    if !globs_only_filter {
+        return ShellVerdict::ask(UNJUDGED_SYNTAX);
+    }
     command_specs::judge_native_argv_with_policy(&argv, ctx, smart_policy)
 }

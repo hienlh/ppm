@@ -1,6 +1,6 @@
 //! Bash spellings a Windows chat writes every day (a double-quoted path with backslashes, `grep`'s
 //! unquoted `--include=*.md`), and the look-alikes that must keep asking.
-use super::{classify_bash_command, ShellVerdict};
+use super::{classify_bash_command, ShellVerdict, UNJUDGED_SYNTAX};
 use crate::assistant::{
     private_paths::Places,
     tool_policy::{InstallRoot, PolicyContext},
@@ -9,8 +9,6 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
-
-const UNJUDGED_SYNTAX: &str = "the command uses shell syntax PPM does not judge (expansion, substitution, globbing, redirection or escapes)";
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -143,7 +141,7 @@ fn an_unquoted_glob_asks_unless_it_is_a_grep_name_filter() {
         format!("ls {p}/*"),
         format!("cat {p}/*.md"),
         format!("cat {p}/.*"),
-        format!("ls ~/*"),
+        "ls ~/*".to_owned(),
         format!("grep x {p}/*.md"),
         format!("grep * {p}/a.md"),
         // The name before `=` is part of the glob, so it may expand into another option.
