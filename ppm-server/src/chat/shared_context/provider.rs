@@ -1240,13 +1240,9 @@ impl Candidate {
         } else {
             ""
         };
-        let section = format!("Source: {}\n{}\n{}", json_string(&self.path), content, excerpt);
+        let section = format!("Source: {}\n{}\n{}", super::entries::quote_json(&self.path), content, excerpt);
         Some((section, truncated))
     }
-}
-
-fn json_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
 /// Hands out `remaining` tier by tier. Returns the sections in the order the walk found their files, and a line for
@@ -1269,7 +1265,7 @@ fn allot(candidates: &[Candidate], mut remaining: isize) -> (Vec<String>, Vec<St
         let held = if tier == Tier::Rules { reserve } else { 0 };
         for (i, c) in candidates.iter().enumerate().filter(|(_, c)| c.tier == tier) {
             let budget = remaining - held;
-            let left_out = || Some(format!("- {}: left out ({} bytes)", json_string(&c.path), c.size));
+            let left_out = || Some(format!("- {}: left out ({} bytes)", super::entries::quote_json(&c.path), c.size));
             if budget < 512 {
                 missing[i] = left_out();
                 continue;
@@ -1284,7 +1280,7 @@ fn allot(candidates: &[Candidate], mut remaining: isize) -> (Vec<String>, Vec<St
             remaining -= len;
             sections[i] = Some(section);
             if truncated {
-                missing[i] = Some(format!("- {}: first {limit} of {} bytes", json_string(&c.path), c.size));
+                missing[i] = Some(format!("- {}: first {limit} of {} bytes", super::entries::quote_json(&c.path), c.size));
             }
         }
     }
