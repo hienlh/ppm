@@ -155,7 +155,7 @@ fn smart_asks_before_git_reads_outside_the_repository() {
         // Fetching a local folder copies another repository's commits into this one.
         "git fetch ../other",
         "git fetch /srv/other main",
-        "git fetch '~/other'",
+        "git fetch ~/other",
         "git fetch --multiple origin ../other",
     ]);
 }
@@ -308,6 +308,36 @@ fn both_checks_ask_when_an_option_stands_as_another_options_value() {
     assert_asks(SMART, &["git rev-list -in --output=made HEAD", "git rev-list --grep --output=made HEAD"]);
 }
 
+/// `git blame -- <file> <revision>` is an old form that still works: git moves the word after the file
+/// to the front and reads it as an option.
+#[test]
+fn both_checks_ask_about_an_option_after_the_double_dash() {
+    for classify in [ASSISTANT, SMART] {
+        assert_asks(classify, &[
+            "git blame -- a.txt --output=made",
+            "git blame -s -- a.txt --output=C:/made",
+            "git --no-pager blame -L1,1 -- a.txt --output=made",
+            "git log -- a.txt --output=made",
+            "git diff -- a.txt --output=made",
+        ]);
+    }
+    assert_asks(SMART, &["git grep foo -- --output=made", "git rev-list HEAD -- --output=made"]);
+    // The pattern of a `git grep` may start with a dash.
+    assert_readonly(SMART, &["git grep -n -- --output src"]);
+}
+
+/// `tag <name>` means `refs/tags/<name>:refs/tags/<name>`: with `--prune` (or `fetch.prune`) it deletes
+/// the local tags the remote does not have.
+#[test]
+fn smart_asks_before_a_fetch_that_writes_local_tags() {
+    assert_asks(SMART, &[
+        "git fetch --prune origin tag '*'",
+        "git fetch -p origin tag 'keep*'",
+        "git fetch origin tag v1",
+    ]);
+    assert_readonly(SMART, &["git fetch --prune --tags origin", "git fetch origin main"]);
+}
+
 #[test]
 fn both_checks_ask_before_git_runs_gpg() {
     for classify in [ASSISTANT, SMART] {
@@ -341,7 +371,9 @@ fn both_checks_still_run_everyday_logs_and_listings() {
             "git log --pretty=format:%H --since yesterday -- src",
             "git log --format=fuller --grep fix",
             "git log --grep=-x -S-y -n -1 --since -1.week",
-            "git log -iS foo -- src",
+            "git log -i -S foo -- src",
+            "git blame -L 1,5 HEAD -- a.txt",
+            "git blame -- a.txt",
             "git show --format=%b HEAD",
             "git diff main HEAD -- src",
             "git shortlog -sn HEAD",
