@@ -163,6 +163,7 @@ function onTouchEnd(e: TouchEvent) {
 function onTouchCancel() { cleanup(); _recentEnd = Date.now(); }
 
 function beginDrag(payload: DragPayload, label: string, x: number, y: number) {
+  if (_payload) cleanup(); // a second finger held on a tab replaces the drag, it does not stack one
   _payload = payload;
   setDragged(payload);
   setDragging(true);

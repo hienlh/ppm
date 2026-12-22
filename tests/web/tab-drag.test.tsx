@@ -288,4 +288,27 @@ describe("touch", () => {
       document.elementFromPoint = elementFromPoint;
     }
   });
+
+  it("leaves no timer or ghost behind when a second finger starts another drag", async () => {
+    setPanels([tab("a"), tab("b")]);
+    const { el } = await bar();
+    const { setInterval: realSet, clearInterval: realClear } = globalThis;
+    const running = new Set<unknown>();
+    globalThis.setInterval = ((fn: () => void, ms?: number) => { const id = realSet(fn, ms); running.add(id); return id; }) as typeof setInterval;
+    globalThis.clearInterval = ((id: Parameters<typeof clearInterval>[0]) => { running.delete(id); realClear(id); }) as typeof clearInterval;
+    try {
+      for (const id of ["a", "b"]) {
+        await fire(el(id), "touchstart", transfer(), 0, 0, { touches: [{ clientX: 50, clientY: 20 }] });
+        await act(async () => { await new Promise((r) => setTimeout(r, 260)); });
+      }
+      expect(document.querySelectorAll("#touch-drag-ghost").length).toBe(1);
+      await fire(el("a"), "touchcancel", transfer(), 0, 0, { touches: [] });
+      expect(running.size).toBe(0);
+      expect(document.querySelectorAll("#touch-drag-ghost").length).toBe(0);
+    } finally {
+      for (const id of running) realClear(id as Parameters<typeof clearInterval>[0]);
+      globalThis.setInterval = realSet;
+      globalThis.clearInterval = realClear;
+    }
+  });
 });
