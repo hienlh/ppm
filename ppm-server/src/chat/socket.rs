@@ -6453,6 +6453,9 @@ impl Turn {
             Some("status_update") => s["accountStatus"] = if event["phase"] == "ready" { Value::Null } else { event.clone() },
             Some("turn_started") => {
                 plog!(Info, "chat", &self.id, "session={} turn started turn={} delivery={}", self.id, event["turnId"].as_str().unwrap_or("?"), event["clientMessageId"].as_str().unwrap_or("-"));
+                // A message that waited behind a failed turn starts inside the same provider run, past the clearing each
+                // run does at its start: the earlier turn's stop must not read as this one's.
+                if !s["turnStop"].is_null() {self.forget_turn_stop(s["turnStop"].take());}
                 let mut p=self.preview.lock().unwrap();
                 p.turn_id=event["turnId"].as_str().map(str::to_owned);
                 // TS `rememberTurnBinding`: a turn a chat's own consumer sees (never an internal one, which TS runs outside
@@ -6730,6 +6733,15 @@ impl Turn {
         self.state.lock().unwrap()["turnStop"] = Value::Null;
         self.emit(json!({"type":"turn_stop","stop":null}));
         Ok(())
+    }
+    /// Removes the stored copy of `stop`, and only that one: a newer turn's, written meanwhile, stays.
+    fn forget_turn_stop(&self,stop:Value) {
+        let (server,id,at)=(self.server.clone(),self.id.clone(),stop["at"].as_i64());
+        tokio::spawn(async move {
+            let row=id.clone();
+            let gone=api::db(server,move|db|{db.execute("DELETE FROM chat_turn_stops WHERE id=? AND json_extract(stop,'$.at') IS ?",rusqlite::params![row,at])?;Ok(())}).await;
+            if let Err(e)=gone {log_warn!("chat","session={id} could not forget the earlier turn's stop: {}",e.1);}
+        });
     }
     /// `queued`: taken in while a turn runs, so it waits in the queue; otherwise it opens the turn now. Said on
     /// `message_accepted` for an internal message only (TS runs those outside the socket), for its reader.
@@ -9535,6 +9547,7 @@ impl Turn {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
         let (mode,codex_model,codex_effort,thread,design,extension,sessions_on,tabs_on,assistant_cfg,codex_summary)=api::db(self.server.clone(),move|db|{
+            db.execute("DELETE FROM chat_turn_stops WHERE id=?",[&id])?;
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let mut ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
             // The chat's own thinking pick wins over the provider's budget (TS `opts?.thinkingBudget ?? configuredThinking`).
@@ -9608,6 +9621,7 @@ impl Turn {
         let mut mode_state=super::live_mode::CodexModeState::new(turn_policy.clone());
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg, false).await? {return Ok(());}
+        self.state.lock().unwrap()["turnStop"]=Value::Null;
         self.trace_message(&msg);
         let initial_ctx = self.prepare_shared_context(&msg, design, extension, None).await;
         let mut initial_input = codex_turn_input(&msg, initial_ctx.as_deref());
