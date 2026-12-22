@@ -5417,8 +5417,8 @@ impl Turn {
         self.queue.iter().filter(|(_, e)| e["paused"] != true).nth(n)
     }
     /// The first entry no Stop paused that is not in the Claude CLI already (`steered`).
-    fn unsteered(&self, steered: &std::collections::VecDeque<(String, Value)>) -> Option<usize> {
-        self.queue.iter().position(|(_, e)| e["paused"] != true && !steered.iter().any(|(id, _)| e["id"] == id.as_str()))
+    fn unsteered(&self, steered: &std::collections::VecDeque<super::steered::Steered>) -> Option<usize> {
+        self.queue.iter().position(|(_, e)| e["paused"] != true && !steered.iter().any(|s| e["id"] == s.id.as_str()))
     }
     /// Whether anything is queued that a turn's end may send by itself.
     fn queue_ready(&self) -> bool {
@@ -6408,7 +6408,7 @@ impl Turn {
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
-        let mut steered=std::collections::VecDeque::<(String,Value)>::new();
+        let mut steered=std::collections::VecDeque::<super::steered::Steered>::new();
         user_content=claude_user_content(user_content,&msg["images"]);
         let initial_frame=json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}});
         // With the SDK host the CLI names its turns (`UserPromptSubmit`): every push is remembered for the hook.
@@ -6419,8 +6419,9 @@ impl Turn {
         if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&initial_frame),Some(client));}
         let mut last_client=client.to_owned();
         conn.send(&initial_frame).await?;
-        // What a retry before any committed output sends again: the latest message pushed into the
-        // CLI, its images included, as the reference re-sends its last user content.
+        // What a retry before any committed output sends again: the message whose turn runs, its images included. One
+        // still waiting in the CLI (`steered`) takes its place when its own turn begins, not when it is pushed: until then
+        // it can be taken back.
         let mut last_frame=initial_frame.clone();
         // A top-level assistant message has reached the transcript: a retry then asks the CLI to
         // carry on instead. Streamed text alone never commits anything.
@@ -6665,8 +6666,30 @@ impl Turn {
                             }
                             self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":"error_during_execution"}));return Ok(())
                         }
-                    } else {
+                    } else if steered.is_empty() {
                         drop(conn);
+                    } else {
+                        // Gone before the transcript is read for what it did with the messages that waited in it.
+                        let _ = conn.cancel().await;
+                        if host_options.is_some(){crate::claude_host::wait_for_close(&self.id).await;}
+                    }
+                    // Asked of the old CLI, which will never answer: PPM still holds what it had not begun.
+                    for (id,cmd) in std::mem::take(&mut take_backs).into_values(){
+                        steered.retain(|s|s.id!=id);
+                        self.take_back_held(&cmd);
+                    }
+                    // PPM reads nothing from a refused CLI, which may have gone on to the messages behind the refused turn.
+                    // One it answered is not sent twice, nor one it took and left unanswered: that one stands in the chat.
+                    let (mut went_on,mut taken)=(false,Vec::new());
+                    if !steered.is_empty(){
+                        let (cwd,id,sent)=(self.cwd.to_string_lossy().into_owned(),self.id.clone(),steered.iter().map(|s|s.sent_as.clone()).collect::<Vec<_>>());
+                        let gone=tokio::task::spawn_blocking(move||super::steered::gone(&cwd,&id,&sent)).await.map_err(io::Error::other)?;
+                        went_on=gone.taken>0;
+                        taken=steered.drain(..gone.taken).collect();
+                        for next in taken.drain(..gone.answered){
+                            log_warn!("chat","session={} the refused CLI had already answered a queued message: not sent again",self.id);
+                            self.take_queued_id(&next.id);
+                        }
                     }
                     // A CLI restarted for a retry starts in the mode the running one was switched to.
                     super::live_mode::set_mode_arg(&mut retry_args,&live.cli());
@@ -6703,7 +6726,36 @@ impl Turn {
                     // by itself for a task notification (no message of PPM's waits for that one: sending PPM's last again
                     // would answer it a second time, hours late, and leave the notification unanswered), or none at all
                     // (a background agent's request refused after the turn had ended), when nothing is pushed.
-                    let resend=rebuild_push(progressed,ended,notification_turn||self.preview.lock().unwrap().background_followup_active);
+                    let mut resend=rebuild_push(progressed,ended,notification_turn||self.preview.lock().unwrap().background_followup_active);
+                    if !taken.is_empty()||(went_on&&resend==RebuildPush::Prompt){
+                        // The old CLI got past the refused turn: its message stands in the chat with the ones taken.
+                        resend=RebuildPush::Nudge;
+                    }else if resend==RebuildPush::Nothing{
+                        // No turn ran, so the first message waiting is the one to run. Left to open its turn when the new CLI
+                        // begins it, that CLI's report of an orphaned task, which comes first, was taken for a turn of its own.
+                        if let Some(next)=steered.pop_front(){resend=RebuildPush::Prompt;taken.push(next);}
+                    }
+                    for next in taken{
+                        last_client=next.client();
+                        let super::steered::Steered{id:next_id,msg:next,frame,..}=next;
+                        last_frame=frame;
+                        self.take_queued_id(&next_id);
+                        self.last_error=None;
+                        self.queued_turn_started();
+                        self.store_mode(&next).await?;
+                        (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
+                        turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
+                        self.preview.lock().unwrap().origin = Some(turn_origin);
+                        turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
+                        owed_until=None;held_done=None;
+                        // Through the host the CLI announces what it is sent, which a nudge does not name.
+                        if !host_turns||resend==RebuildPush::Nudge{
+                        self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
+                        trace_turn_started=Some(json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
+                        }
+                    }
+                    // A nudged turn is carried on again, never answered with the message before it, if it is refused too.
+                    if resend==RebuildPush::Nudge{progressed=true;}
                     // The new CLI runs a real turn now (the prompt again, or the nudge to carry on), so an empty
                     // task-notification result it writes first is an orphan's, whatever turn the old CLI was in.
                     notification_turn=false;
@@ -6716,23 +6768,15 @@ impl Turn {
                         RebuildPush::Prompt=>conn.send(&retry_frame(&last_frame)).await?,
                         RebuildPush::Nothing=>{}
                     }
-                    // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
-                    // again above (or, after output, nothing was), and its turn is the one now running.
-                    if let Some((next_id,next))=steered.pop_back(){
-                        owed_until=None;held_done=None;
-                        for (id,_) in steered.drain(..){self.take_queued_id(&id);}
-                        self.take_queued_id(&next_id);
-                        if !progressed{
-                            self.store_mode(&next).await?;
-                            (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
-                            turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
-                            self.preview.lock().unwrap().origin = Some(turn_origin);
-                            turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
-                            if !host_turns{
-                            self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
-                            trace_turn_started=Some(json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
-                            }
-                        }
+                    // The messages still waiting in the old CLI died with it: a resumed CLI does not read its queue back. They
+                    // wait in the new one, in order, and open their turns when it begins them. Under an id of their own: a
+                    // CLI skips a message whose id its transcript already holds, and the old one may have begun it (ppm/56).
+                    if !steered.is_empty(){owed_until=None;held_done=None;}
+                    for next in &mut steered{
+                        next.sent_as=uuid::Uuid::new_v4().to_string();
+                        next.frame["uuid"]=json!(next.sent_as);
+                        if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&next.frame),Some(&next.client()));}
+                        conn.send(&next.frame).await?;
                     }
                 }
                 _=async {match owed_until {Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await}},if ended && steered.is_empty() && retry_at.is_none()=>{
@@ -7008,7 +7052,6 @@ impl Turn {
                             let own_picks = candidate["_picksDiffer"] == true;
                             if requested!=chat_mode_now || capped_cli || (!ended && owners_differ) || (ended && own_picks) {break;}
                             let next=candidate.clone();
-                            steered.push_back((steer_id.clone(),next.clone()));
                             self.trace_message(&next);
                             let steer_ctx = self.prepare_shared_context(&next, design, ext_bound).await;
                             let mut content = json!(super::shared_context::with_shared_context(
@@ -7016,12 +7059,16 @@ impl Turn {
                                 steer_ctx.as_deref(),
                             ));
                             content = claude_user_content(content, &next["images"]);
-                            last_frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}});
-                            let mut frame=last_frame.clone();frame["priority"]=json!("next");
-                            last_client=next["clientMessageId"].as_str().unwrap_or("").to_owned();
-                            if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&frame),Some(&last_client));}
-                            conn.send(&frame).await?;
+                            let frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content},"priority":"next"});
+                            let pushed=super::steered::Steered{sent_as:steer_id.clone(),id:steer_id,msg:next,frame};
+                            // A refused CLI takes nothing more; the one that replaces it is sent this with the rest.
+                            if retry_at.is_none(){
+                                if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&pushed.frame),Some(&pushed.client()));}
+                                conn.send(&pushed.frame).await?;
+                            }
+                            steered.push_back(pushed);
                         }
+                        if retry_at.is_some(){continue;}
                         if expedite && steered.is_empty() {
                             // Switching grants needs a new process. Interrupt before opening it
                             // so the old CLI cannot execute the follow-up under its grant.
@@ -7040,11 +7087,14 @@ impl Turn {
                         // TS `takeBackQueued`: an entry pushed into the CLI comes back only if the CLI cancels it
                         // (`cancelAsyncMessage`), i.e. it has not started reading it; one PPM holds comes back at once.
                         let id=v["id"].as_str().unwrap_or("").to_owned();
-                        if steered.iter().any(|(s,_)|*s==id) {
+                        // Nor is a refused CLI asked: the message will not be in the one that replaces it.
+                        let sent_as=steered.iter().find(|s|s.id==id).map(|s|s.sent_as.clone());
+                        if let Some(sent_as)=sent_as.filter(|_|retry_at.is_none()) {
                             let request_id=uuid::Uuid::new_v4().to_string();
-                            conn.send(&json!({"type":"control_request","request_id":request_id,"request":{"subtype":"cancel_async_message","message_uuid":id}})).await?;
+                            conn.send(&json!({"type":"control_request","request_id":request_id,"request":{"subtype":"cancel_async_message","message_uuid":sent_as}})).await?;
                             take_backs.insert(request_id,(id,v));
                         } else {
+                            steered.retain(|s|s.id!=id);
                             self.take_back_held(&v);
                         }
                     },_=>{}
@@ -7061,6 +7111,7 @@ impl Turn {
                             let mut p=self.preview.lock().unwrap();
                             p.warm=false;
                             p.teardown_reason=Some(if conn.ended_on_purpose(){"host_ended"}else{"stream_ended"}.into());
+                            p.trace_run_ended=true;
                             p.running_tasks.clear();
                             p.background_followup_active=false;
                         }
@@ -7130,7 +7181,10 @@ impl Turn {
                                         if matches!(failure,Failure::Overloaded) || rate_limited.len()<=1 {
                                             if let Some(delay)=[15,30,60].get(retries){
                                                 retries+=1;self.emit(json!({"type":"status_update","phase":"retrying","message":format!("Đang thử lại ({retries}/3)...")}));
-                                                retry_at=Some(tokio::time::Instant::now()+std::time::Duration::from_secs(*delay));continue 'frames;
+                                                retry_at=Some(tokio::time::Instant::now()+std::time::Duration::from_secs(*delay));
+                                                // Left running, it would go on to the messages behind this turn unread.
+                                                if !steered.is_empty(){conn.stop();grace=None;}
+                                                continue 'frames;
                                             }
                                         }
                                         if matches!(failure,Failure::Overloaded){"Anthropic API server error. Retried 3 times without success."}
@@ -7161,7 +7215,7 @@ impl Turn {
                     Some("control_response") if f["response"]["request_id"].as_str().is_some_and(|r|take_backs.contains_key(r))=>{
                         let (id,cmd)=take_backs.remove(f["response"]["request_id"].as_str().unwrap()).unwrap();
                         let cancelled=f["response"]["subtype"]=="success" && f["response"]["response"]["cancelled"]==true;
-                        let at=steered.iter().position(|(s,_)|*s==id);
+                        let at=steered.iter().position(|s|s.id==id);
                         match (cancelled,at,self.queue.iter().position(|(_,e)|e["id"]==id.as_str())) {
                             (true,Some(at),Some(queued))=>{
                                 steered.remove(at);
@@ -7172,10 +7226,13 @@ impl Turn {
                         }
                     }
                     Some("command_lifecycle") if f["state"]=="started"=>{
-                        if steered.front().is_some_and(|(id,_)|f["command_uuid"]==*id){
+                        if steered.front().is_some_and(|s|f["command_uuid"]==s.sent_as){
                             grace=None;background_request=None;
                             if !interrupted_for_queue || ended {
-                                let (id,msg)=steered.pop_front().unwrap();
+                                let begun=steered.pop_front().unwrap();
+                                last_client=begun.client();
+                                let super::steered::Steered{id,msg,frame,..}=begun;
+                                last_frame=frame;
                                 self.take_queued_id(&id);
                                 if ended {self.last_error=None;}
                                 self.queued_turn_started();
@@ -7995,15 +8052,23 @@ impl Turn {
                         cli_turn_done=true;
                         turn_budget=None;
                         drop(first_slot.take());
-                        if let Some((next_id,next))=steered.pop_front(){
+                        if let Some(begun)=steered.pop_front(){
+                            last_client=begun.client();
+                            let super::steered::Steered{id:next_id,msg:next,frame,..}=begun;
+                            last_frame=frame;
                             self.take_queued_id(&next_id);
                             self.last_error=None;
                             self.queued_turn_started();
                             self.store_mode(&next).await?;
                             (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
                             turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
-                            self.preview.lock().unwrap().origin = Some(turn_origin);
-                            turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
+                            {
+                                let mut p = self.preview.lock().unwrap();
+                                p.origin = Some(turn_origin);
+                                // If the turn that ended was one the CLI had opened, this one is not.
+                                p.background_followup_active = false;
+                            }
+                            turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
                             if !host_turns{
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             self.trace.lock().unwrap().observe(&json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":next["clientMessageId"]}));
@@ -8059,7 +8124,7 @@ fn released_mid_turn_message(reason:&str)->String{
     format!("PPM stopped this chat's Claude process ({reason}) while a turn was still running, so that turn did not finish.\nSend a message to continue.")
 }
 
-/// What a CLI rebuilt mid-session (a refused token, a switched account) is sent.
+/// What a CLI rebuilt mid-session (a refused token, a switched account) is sent for the turn it was running.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum RebuildPush{
     /// PPM's message again: its turn had written nothing yet.

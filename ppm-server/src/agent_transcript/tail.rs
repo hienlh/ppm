@@ -84,7 +84,7 @@ pub(super) fn size_of(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.len())
 }
 
-pub(super) fn read_range(path: &Path, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_range(path: &Path, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
     if len == 0 {
         return Ok(Vec::new());
     }
