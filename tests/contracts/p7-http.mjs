@@ -106,6 +106,7 @@ for (const [port, home, file, query] of [
   assert(Number.isInteger(completion.inputTokens) && Number.isInteger(completion.outputTokens));
   const models=await inspect("models");
   assert(models.claude.includes("claude-opus-5-5") && Array.isArray(models.codex));
+  models.claude.sort(); // ppm-rs lists them by family (ppm/242), TS in its table's order
   if(referenceModels)assert.deepEqual(models,referenceModels);else referenceModels=models;
   const usage=await inspect("usage");
   assert.deepEqual(usage.accounts,[]);

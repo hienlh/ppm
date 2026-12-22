@@ -260,6 +260,28 @@ describe("NextMessageSuggestionsSettings model select", () => {
     }
   });
 
+  it("saves Opus, not the list's first row, when switching to Claude, whose list starts with Fable", async () => {
+    const srv = mockServer({
+      initial: { provider: "codex", model: "gpt-6.2-sol" },
+      modelsByProvider: {
+        claude: [
+          { value: "claude-fable-5-2", label: "Claude Fable 5.2" },
+          { value: "claude-opus-5-6", label: "Claude Opus 5.6" },
+          { value: "claude-opus-5-5", label: "Claude Opus 5.5" },
+        ],
+      },
+    });
+
+    const view = await renderSettings();
+    try {
+      await settle();
+      await chooseOption(view.container.querySelector("#ai-suggestions-provider") as HTMLButtonElement, "Claude");
+      expect(srv.puts).toEqual([{ provider: "claude", model: "claude-opus-5-6" }]);
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it("keeps the saved model when switching to a provider that already offers it, or when its list fails/is empty", async () => {
     const srv = mockServer({
       initial: { provider: "claude", model: "shared-fast-model" },
