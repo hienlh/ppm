@@ -367,6 +367,22 @@ mod tests {
     }
 
     #[test]
+    fn with_nothing_usable_from_the_cli_the_list_is_the_hard_table_in_its_own_order() {
+        let table: Vec<String> = HARD.iter().map(|m| m["value"].as_str().unwrap().to_owned()).collect();
+        let h = home();
+        assert_eq!(values(h.path()), table, "nothing remembered yet");
+        for bad in [Value::Null, json!([]), json!([{"value": "default"}, {"value": "opus"}]), json!([{"value": "claude-Bad Id!"}])] {
+            assert!(!remember(h.path(), &bad), "{bad}");
+        }
+        assert_eq!(values(h.path()), table, "an answer with no usable id leaves the table order");
+        assert!(!h.path().join(FILE).exists(), "and writes nothing");
+        // An old file (models only, no order) is the table plus its extras in the old placement.
+        let h = home();
+        std::fs::write(h.path().join(FILE), r#"{"models":[]}"#).unwrap();
+        assert_eq!(values(h.path()), table);
+    }
+
+    #[test]
     fn the_real_cli_answer_orders_the_picker_by_family_with_the_cli_model_first_and_stores_only_the_order() {
         let h = home();
         assert!(remember(h.path(), &cli_354()), "every id is in the table, yet the order is news");
