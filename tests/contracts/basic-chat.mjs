@@ -11,6 +11,8 @@ maskPaths("/scratch/basic-chat/ts/", "/scratch/basic-chat/rs/");
 maskPaths("-scratch-basic-chat-ts-", "-scratch-basic-chat-rs-");
 maskPaths(HOMES.ts + "/", HOMES.rs + "/");
 const statusOnly = ({ status, type }) => ({ status, type });
+// ppm-rs lists the Claude models in the order its CLI reported them (ppm/237), TS in its table's: the same rows either way.
+const byModel = (r) => (Array.isArray(r.body?.data) ? { ...r, body: { ...r.body, data: [...r.body.data].sort((a, b) => String(a.value).localeCompare(String(b.value))) } } : r);
 const raw = (text) => ({ raw: text, type: "application/json" });
 const c = "/api/project/proj/chat";
 const slugOf = (side) => roots[side].replace(/[^a-zA-Z0-9]/g, "-");
@@ -40,7 +42,7 @@ await compare("prewarm with a provider that does not exist", c + "/prewarm", "PO
 await compare("prewarm with invalid json", c + "/prewarm", "POST", raw("{"));
 await compare("prewarm with no body", c + "/prewarm", "POST");
 await compare("prewarm in an unknown project", "/api/project/nope/chat/prewarm", "POST", {}, { normalize: statusOnly });
-await compare("claude models", c + "/providers/claude/models");
+await compare("claude models", c + "/providers/claude/models", "GET", undefined, { normalize: byModel });
 await compare("an unknown provider's models", c + "/providers/nope/models");
 await compare("codex models", c + "/providers/codex/models", "GET", undefined, { normalize: statusOnly });
 await compare("models in an unknown project", "/api/project/nope/chat/providers/claude/models");

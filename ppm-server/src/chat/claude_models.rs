@@ -1,11 +1,13 @@
-//! The Claude model list: the hard-coded table (`basic/claude-models.json`: labels, efforts, what the prices and the
-//! init prompt know) merged with the models the CLI itself reported at `initialize` (ppm/235), so a model Anthropic
-//! ships before PPM does is offered as soon as one chat has started.
+//! The Claude model list: what the CLI itself reports at `initialize` leads, the hard-coded table
+//! (`basic/claude-models.json`: labels, efforts, what the prices and the init prompt know) is the fallback (ppm/235, 237).
 //!
-//! * The CLI's list is **remembered** in `<home>/cli-models.json` and only ever grows (a model the CLI stops naming
-//!   stays: Settings still holds it and `PATCH /api/settings/ai` validates against this list), up to `MAX_REMEMBERED`
-//!   entries, the oldest dropped first.
-//! * Only models the hard table does not carry are stored; for the others the hard entry (label, efforts) wins.
+//! * The CLI's list is **remembered** in `<home>/cli-models.json`: `models` holds the ones the table lacks and only ever
+//!   grows (a model the CLI stops naming stays: Settings still holds it and `PATCH /api/settings/ai` validates against
+//!   this list), up to `MAX_REMEMBERED` entries, the oldest dropped first; `order` is the ids of the CLI's latest answer
+//!   in its own order (aliases resolved), replaced by each answer, so the order follows the CLI and no row ever goes.
+//! * Order of the picker: families in the CLI's order; in each, the CLI's models first, then the rest of the family in
+//!   table order; families the CLI never named, then, in table order. With no `order` it is the table alone.
+//! * Only models the hard table does not carry are stored in `models`; for the others the hard entry (label, efforts) wins.
 //! * A missing or unreadable file is the hard table alone. Nothing here is awaited while the lock is held.
 use regex::Regex;
 use serde_json::{json, Value};
@@ -17,6 +19,8 @@ use std::{
 
 const FILE: &str = "cli-models.json";
 const MAX_REMEMBERED: usize = 50;
+/// The most ids of the CLI's order that are kept; the CLI names a handful.
+const MAX_ORDER: usize = 100;
 const MAX_LABEL_CHARS: usize = 80;
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -41,8 +45,15 @@ impl Extra {
 }
 
 static HARD: LazyLock<Vec<Value>> = LazyLock::new(|| serde_json::from_str(include_str!("../basic/claude-models.json")).expect("claude-models.json parses"));
+/// What a data folder remembers: the models the table lacks, and the CLI's latest order.
+#[derive(Default)]
+struct Mem {
+    extras: Vec<Extra>,
+    order: Vec<String>,
+}
+
 /// One entry per data folder, so two servers in one process (the tests) never share what they remember.
-static STATE: LazyLock<Mutex<HashMap<PathBuf, Vec<Extra>>>> = LazyLock::new(Default::default);
+static STATE: LazyLock<Mutex<HashMap<PathBuf, Mem>>> = LazyLock::new(Default::default);
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn hard_has(id: &str) -> bool {
@@ -65,6 +76,20 @@ fn clean_id(raw: &str) -> Option<String> {
         return None;
     }
     Some(id.to_owned())
+}
+
+/// The id a CLI entry takes in the picker's order: like [`clean_id`], except that a dated snapshot of a table model is
+/// that model (it leads its family), where `clean_id` refuses it as a new one.
+fn order_id(raw: &str) -> Option<String> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^claude-[a-z0-9.-]{1,64}$").unwrap());
+    static DATED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d{8}$").unwrap());
+    let lower = raw.trim().to_ascii_lowercase();
+    let id = lower.strip_suffix("[1m]").unwrap_or(&lower);
+    if !RE.is_match(id) {
+        return None;
+    }
+    let undated = DATED.replace(id, "");
+    Some(if undated != id && hard_has(&undated) { undated.into_owned() } else { id.to_owned() })
 }
 
 /// `Claude Opus 5.6` for `claude-opus-5-6`: the fallback label, shaped as `src/web/lib/model-display-name.ts` does.
@@ -124,28 +149,54 @@ fn extras_of(init_models: &Value) -> Vec<Extra> {
     out
 }
 
+/// The ids of the CLI's answer in its own order, an alias by what it resolves to, once each (the first place wins).
+/// `default` is an entry like any other: the model the CLI calls its default leads.
+fn order_of(init_models: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in init_models.as_array().into_iter().flatten() {
+        let raw = m["resolvedModel"].as_str().filter(|s| !s.is_empty()).or(m["value"].as_str());
+        if let Some(id) = raw.and_then(order_id) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out.truncate(MAX_ORDER);
+    out
+}
+
 fn family(id: &str) -> &str {
     id.trim_start_matches("claude-").split('-').next().unwrap_or("")
 }
 
-fn read_file(home: &Path) -> Vec<Extra> {
-    let Ok(text) = std::fs::read_to_string(home.join(FILE)) else { return Vec::new() };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
-    let mut out: Vec<Extra> = Vec::new();
+fn read_file(home: &Path) -> Mem {
+    let Ok(text) = std::fs::read_to_string(home.join(FILE)) else { return Mem::default() };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return Mem::default() };
+    let mut extras: Vec<Extra> = Vec::new();
     for m in v["models"].as_array().into_iter().flatten() {
         if let Some(e) = Extra::from_stored(m) {
-            if !hard_has(&e.value) && !out.iter().any(|o| o.value == e.value) {
-                out.push(e);
+            if !hard_has(&e.value) && !extras.iter().any(|o| o.value == e.value) {
+                extras.push(e);
             }
         }
     }
-    out.truncate(MAX_REMEMBERED);
-    out
+    extras.truncate(MAX_REMEMBERED);
+    // The order is checked as an answer is: each id cleaned, once, and only models this list holds.
+    let mut order: Vec<String> = Vec::new();
+    for raw in v["order"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if let Some(id) = order_id(raw) {
+            if (hard_has(&id) || extras.iter().any(|e| e.value == id)) && !order.contains(&id) {
+                order.push(id);
+            }
+        }
+    }
+    order.truncate(MAX_ORDER);
+    Mem { extras, order }
 }
 
 /// A temp file of its own name (pid and a counter), then a rename, so a reader never sees half a file.
-fn write_file(home: &Path, extras: &[Extra]) -> std::io::Result<()> {
-    let body = json!({"models": extras.iter().map(Extra::json).collect::<Vec<_>>()}).to_string();
+fn write_file(home: &Path, mem: &Mem) -> std::io::Result<()> {
+    let body = json!({"models": mem.extras.iter().map(Extra::json).collect::<Vec<_>>(), "order": mem.order}).to_string();
     let tmp = home.join(format!("{FILE}.{}.{}.tmp", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, home.join(FILE)).inspect_err(|_| {
@@ -153,26 +204,28 @@ fn write_file(home: &Path, extras: &[Extra]) -> std::io::Result<()> {
     })
 }
 
-fn with_state<R>(home: &Path, f: impl FnOnce(&mut Vec<Extra>) -> R) -> R {
+fn with_state<R>(home: &Path, f: impl FnOnce(&mut Mem) -> R) -> R {
     let mut all = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let extras = all.entry(home.to_path_buf()).or_insert_with(|| read_file(home));
-    f(extras)
+    let mem = all.entry(home.to_path_buf()).or_insert_with(|| read_file(home));
+    f(mem)
 }
 
-/// Remembers what the CLI's `initialize` answer lists. Returns whether anything was added. An answer that is not a
-/// non-empty array, or names nothing new, changes nothing and writes nothing. Called from the chat on every CLI start.
+/// Remembers what the CLI's `initialize` answer lists: the models the table lacks, and the order it gave. Returns
+/// whether anything changed. An answer that is not a non-empty array, or names no usable id, changes nothing and writes
+/// nothing; so does one that repeats what is remembered. Called from the chat on every CLI start, warm spares included.
 pub(crate) fn remember(home: &Path, init_models: &Value) -> bool {
     if !init_models.as_array().is_some_and(|a| !a.is_empty()) {
         return false;
     }
     let found = extras_of(init_models);
-    if found.is_empty() {
+    let order = order_of(init_models);
+    if found.is_empty() && order.is_empty() {
         return false;
     }
-    with_state(home, |known| {
+    with_state(home, |mem| {
         let mut changed = false;
         for e in found {
-            match known.iter_mut().find(|k| k.value == e.value) {
+            match mem.extras.iter_mut().find(|k| k.value == e.value) {
                 Some(k) if *k == e => {}
                 Some(k) => {
                     *k = e;
@@ -180,17 +233,21 @@ pub(crate) fn remember(home: &Path, init_models: &Value) -> bool {
                 }
                 None => {
                     plog!(Warn, "sdk", "[WARN] ", "the Claude CLI offers {}, which PPM has no price for: it is charged at the default rate", e.value);
-                    known.push(e);
+                    mem.extras.push(e);
                     changed = true;
                 }
             }
         }
-        if known.len() > MAX_REMEMBERED {
-            let drop = known.len() - MAX_REMEMBERED;
-            known.drain(..drop);
+        if mem.extras.len() > MAX_REMEMBERED {
+            let drop = mem.extras.len() - MAX_REMEMBERED;
+            mem.extras.drain(..drop);
+        }
+        if !order.is_empty() && mem.order != order {
+            mem.order = order;
+            changed = true;
         }
         if changed {
-            if let Err(e) = write_file(home, known) {
+            if let Err(e) = write_file(home, mem) {
                 plog!(Warn, "sdk", "[WARN] ", "could not save the Claude CLI's model list: {e}");
             }
         }
@@ -198,21 +255,52 @@ pub(crate) fn remember(home: &Path, init_models: &Value) -> bool {
     })
 }
 
-/// The list the model pickers show: the hard table, each remembered model after the first table entry of its family
-/// (or at the end for a family the table lacks).
+/// The list the model pickers show: the CLI's order over the table (see the module doc). The table and every
+/// remembered model each appear once, whatever the order holds.
 pub(crate) fn list(home: &Path) -> Vec<Value> {
-    let extras = with_state(home, |k| k.clone());
-    let mut out: Vec<Value> = HARD.clone();
+    let Mem { extras, order } = with_state(home, |m| Mem { extras: m.extras.clone(), order: m.order.clone() });
+    // The table, each remembered model after the first table entry of its family (or at the end for a family the table lacks).
+    let mut base: Vec<Value> = HARD.clone();
     let mut placed: HashMap<String, usize> = HashMap::new();
     for e in extras {
         let fam = family(&e.value).to_owned();
-        let at = match out.iter().position(|m| m["value"].as_str().is_some_and(|v| family(v) == fam)) {
+        let at = match base.iter().position(|m| m["value"].as_str().is_some_and(|v| family(v) == fam)) {
             Some(first) => first + 1 + placed.get(&fam).copied().unwrap_or(0),
-            None => out.len(),
+            None => base.len(),
         };
         *placed.entry(fam).or_default() += 1;
-        out.insert(at.min(out.len()), e.json());
+        base.insert(at.min(base.len()), e.json());
     }
+    let id_of = |m: &Value| m["value"].as_str().unwrap_or("").to_owned();
+    let known: Vec<String> = base.iter().map(id_of).collect();
+    let order: Vec<&String> = order.iter().filter(|id| known.contains(id)).collect();
+    if order.is_empty() {
+        return base;
+    }
+    let mut families: Vec<&str> = Vec::new();
+    for id in &order {
+        if !families.contains(&family(id)) {
+            families.push(family(id));
+        }
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(base.len());
+    let mut taken = vec![false; base.len()];
+    for fam in families {
+        // The CLI's models of the family, in its order, then what the table holds of it.
+        for id in order.iter().filter(|id| family(id) == fam) {
+            if let Some(i) = known.iter().position(|k| k == *id) {
+                taken[i] = true;
+                out.push(base[i].clone());
+            }
+        }
+        for (i, m) in base.iter().enumerate() {
+            if !taken[i] && family(&known[i]) == fam {
+                taken[i] = true;
+                out.push(m.clone());
+            }
+        }
+    }
+    out.extend(base.iter().enumerate().filter(|(i, _)| !taken[*i]).map(|(_, m)| m.clone()));
     out
 }
 
@@ -256,16 +344,133 @@ mod tests {
         assert!(values(h.path()).contains(&"claude-opus-5-7".to_owned()), "validation takes it too");
     }
 
+    /// The `models` of a real CLI 2.1.354 `initialize` answer (API-key login, scratch HOME): one model per family.
+    fn cli_354() -> Value {
+        let efforts = json!(["low", "medium", "high", "xhigh", "max"]);
+        json!([
+            {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "supportedEffortLevels": efforts},
+            {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "supportedEffortLevels": efforts},
+            {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "supportedEffortLevels": efforts},
+            {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "supportedEffortLevels": efforts},
+            {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "supportedEffortLevels": efforts},
+        ])
+    }
+
+    fn each_row_once(h: &Path) {
+        let all = values(h);
+        let mut want: Vec<String> = HARD.iter().map(|m| m["value"].as_str().unwrap().to_owned()).collect();
+        want.extend(with_state(h, |m| m.extras.iter().map(|e| e.value.clone()).collect::<Vec<_>>()));
+        let (mut a, mut b) = (all.clone(), want);
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "every table row and every remembered model, once each");
+    }
+
     #[test]
-    fn an_extra_sits_after_the_first_table_row_of_its_family_and_a_new_family_goes_last() {
+    fn with_nothing_usable_from_the_cli_the_list_is_the_hard_table_in_its_own_order() {
+        let table: Vec<String> = HARD.iter().map(|m| m["value"].as_str().unwrap().to_owned()).collect();
         let h = home();
-        remember(h.path(), &json!([
-            {"value": "claude-opus-5-7"}, {"value": "claude-opus-5-8"}, {"value": "claude-mystery-1"},
-        ]));
+        assert_eq!(values(h.path()), table, "nothing remembered yet");
+        for bad in [Value::Null, json!([]), json!([{"value": "default"}, {"value": "opus"}]), json!([{"value": "claude-Bad Id!"}])] {
+            assert!(!remember(h.path(), &bad), "{bad}");
+        }
+        assert_eq!(values(h.path()), table, "an answer with no usable id leaves the table order");
+        assert!(!h.path().join(FILE).exists(), "and writes nothing");
+        // An old file (models only, no order) is the table plus its extras in the old placement.
+        let h = home();
+        std::fs::write(h.path().join(FILE), r#"{"models":[]}"#).unwrap();
+        assert_eq!(values(h.path()), table);
+    }
+
+    #[test]
+    fn the_real_cli_answer_orders_the_picker_by_family_with_the_cli_model_first_and_stores_only_the_order() {
+        let h = home();
+        assert!(remember(h.path(), &cli_354()), "every id is in the table, yet the order is news");
+        assert_eq!(values(h.path()), [
+            "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+            "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+            "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+            "claude-haiku-5-5", "claude-haiku-4-5",
+        ]);
+        each_row_once(h.path());
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(h.path().join(FILE)).unwrap()).unwrap();
+        assert_eq!(stored["models"], json!([]));
+        assert_eq!(stored["order"], json!(["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5"]));
+        // A restart: the order is read back from the file.
+        STATE.lock().unwrap().remove(h.path());
+        assert_eq!(values(h.path())[0], "claude-opus-5-6");
+        assert_eq!(values(h.path())[6], "claude-fable-5-2");
+        assert!(!remember(h.path(), &cli_354()), "the same answer again writes nothing");
+    }
+
+    #[test]
+    fn the_model_the_cli_calls_its_default_leads_and_the_first_place_of_an_id_wins() {
+        let h = home();
+        let mut answer = cli_354();
+        answer[0]["resolvedModel"] = json!("claude-sonnet-5-6");
+        assert!(remember(h.path(), &answer));
+        let all = values(h.path());
+        assert_eq!(all[0], "claude-sonnet-5-6", "the default entry comes first, so its family does");
+        assert_eq!(all[4], "claude-opus-5-6", "opus follows its family's turn");
+        assert_eq!(all.iter().filter(|v| *v == "claude-sonnet-5-6").count(), 1);
+        each_row_once(h.path());
+    }
+
+    #[test]
+    fn a_dated_snapshot_of_a_table_model_leads_its_family_instead_of_vanishing() {
+        let h = home();
+        assert!(remember(h.path(), &json!([{"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001"}, {"value": "opus", "resolvedModel": "claude-opus-5-6"}])));
+        let all = values(h.path());
+        assert_eq!((all[0].as_str(), all[1].as_str(), all[2].as_str()), ("claude-haiku-4-5", "claude-haiku-5-5", "claude-opus-5-6"), "haiku 4.5 leads its family, then its family-mate; opus next");
+        assert_eq!(all.len(), HARD.len(), "the snapshot is not a new row");
+        each_row_once(h.path());
+    }
+
+    #[test]
+    fn a_new_family_and_a_new_model_lead_in_the_cli_order_and_the_table_fills_in() {
+        let h = home();
+        remember(h.path(), &json!([{"value": "claude-opus-5-7"}, {"value": "claude-opus-5-8"}, {"value": "claude-mystery-1"}]));
         let all = values(h.path());
         let at = |id: &str| all.iter().position(|v| v == id).unwrap();
-        assert_eq!((at("claude-opus-5-5"), at("claude-opus-5-7"), at("claude-opus-5-8")), (0, 1, 2), "CLI order kept");
-        assert_eq!(at("claude-mystery-1"), all.len() - 1);
+        assert_eq!((at("claude-opus-5-7"), at("claude-opus-5-8"), at("claude-opus-5-5")), (0, 1, 2), "CLI order first, then the table's opus rows");
+        assert!(at("claude-mystery-1") < at("claude-fable-5-2"), "a family the CLI names comes before ones it does not");
+        each_row_once(h.path());
+    }
+
+    #[test]
+    fn a_new_answer_reorders_and_removes_nothing_and_ids_the_list_lacks_are_ignored() {
+        let h = home();
+        remember(h.path(), &json!([{"value": "claude-opus-5-7"}, {"value": "claude-haiku-5-5"}]));
+        remember(h.path(), &cli_354());
+        let all = values(h.path());
+        assert_eq!(all[0], "claude-opus-5-6");
+        assert!(all.contains(&"claude-opus-5-7".to_owned()), "remembered models stay");
+        // A hand-edited file: junk, repeats and an id nothing holds change nothing but the order that counts.
+        let h = home();
+        std::fs::write(h.path().join(FILE), r#"{"models":[],"order":["claude-ghost-9","bad id","claude-sonnet-5-6","claude-sonnet-5-6",7,"claude-haiku-4-5"]}"#).unwrap();
+        let all = values(h.path());
+        assert_eq!((all[0].as_str(), all[4].as_str()), ("claude-sonnet-5-6", "claude-haiku-4-5"));
+        each_row_once(h.path());
+    }
+
+    #[test]
+    fn a_file_from_before_the_order_is_the_table_until_the_next_answer() {
+        let h = home();
+        std::fs::write(h.path().join(FILE), r#"{"models":[{"value":"claude-opus-5-7","label":"Opus 5.7","supportedEfforts":["low"]}]}"#).unwrap();
+        let all = values(h.path());
+        assert_eq!((all[0].as_str(), all[1].as_str()), ("claude-opus-5-5", "claude-opus-5-7"), "the old placement");
+        assert!(remember(h.path(), &cli_354()));
+        assert_eq!(values(h.path())[0], "claude-opus-5-6");
+        each_row_once(h.path());
+    }
+
+    #[test]
+    fn the_order_is_capped() {
+        let h = home();
+        let many: Vec<Value> = (0..MAX_ORDER + 20).map(|i| json!({"value": format!("claude-n-{i}")})).collect();
+        remember(h.path(), &json!(many));
+        assert_eq!(with_state(h.path(), |m| m.order.len()), MAX_ORDER);
+        each_row_once(h.path());
     }
 
     #[test]
@@ -286,8 +491,11 @@ mod tests {
     #[test]
     fn a_dated_snapshot_of_a_table_model_is_not_a_new_model() {
         let h = home();
-        assert!(!remember(h.path(), &json!([{"value": "claude-sonnet-5-5-20260101"}])));
+        // Its order is news (sonnet 5.5 leads its family), so it is written; the models stored are still none.
+        assert!(remember(h.path(), &json!([{"value": "claude-sonnet-5-5-20260101"}])));
         assert_eq!(values(h.path()).len(), HARD.len());
+        assert_eq!(with_state(h.path(), |m| m.extras.len()), 0);
+        assert_eq!(values(h.path())[0], "claude-sonnet-5-5");
     }
 
     #[test]
@@ -304,10 +512,11 @@ mod tests {
     #[test]
     fn a_table_model_keeps_its_own_label_and_efforts_whatever_the_cli_says() {
         let h = home();
-        assert!(!remember(h.path(), &json!([{"value": "claude-haiku-4-5", "displayName": "Other", "supportedEffortLevels": ["low", "max"]}])));
+        // Only the order is news: haiku 4.5 now leads its family; no model is stored.
+        assert!(remember(h.path(), &json!([{"value": "claude-haiku-4-5", "displayName": "Other", "supportedEffortLevels": ["low", "max"]}])));
+        assert_eq!(with_state(h.path(), |m| m.extras.len()), 0);
         let row = list(h.path()).into_iter().find(|m| m["value"] == "claude-haiku-4-5").unwrap();
         assert_eq!((row["label"].as_str(), row["supportedEfforts"].clone()), (Some("Claude Haiku 4.5"), json!([])));
-        assert!(!h.path().join(FILE).exists(), "nothing new, nothing written");
     }
 
     #[test]
@@ -334,7 +543,7 @@ mod tests {
     fn what_was_remembered_survives_a_later_answer_without_it_and_a_restart() {
         let h = home();
         remember(h.path(), &json!([{"value": "claude-opus-5-7"}]));
-        assert!(!remember(h.path(), &json!([{"value": "claude-opus-5-6"}])), "a list that lacks it removes nothing");
+        remember(h.path(), &json!([{"value": "claude-opus-5-6"}])); // reorders; a list that lacks it removes nothing
         assert!(values(h.path()).contains(&"claude-opus-5-7".to_owned()));
         // A restart: nothing in memory, the file is read.
         STATE.lock().unwrap().remove(h.path());
