@@ -1,6 +1,6 @@
 #!/bin/sh
 # Paired supervisor / autostart / watchdog / tunnels / share-host / cloud-ws / recycle contract runner inside a private bwrap namespace.
-#   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8413] [PPM_TS_PORT=8415] tests/contracts/run-p15-supervisor.sh [p15-supervisor-core|p15-supervisor-tunnels|p15-supervisor-share-host|p15-supervisor-cloud-ws|p15-supervisor-recycle|p15-autostart|p15-watchdog]
+#   PPM_RS_BINARY=<binary> [PPM_RS_PORT=8413] [PPM_TS_PORT=8415] tests/contracts/run-p15-supervisor.sh [p15-supervisor-core|p15-supervisor-tunnels|p15-supervisor-share-host|p15-serve-share-host|p15-supervisor-cloud-ws|p15-supervisor-recycle|p15-autostart|p15-watchdog]
 set -eu
 if [ "${1:-}" != --inside-scope ]; then
     exec systemd-run --user --scope --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -q -- "$0" --inside-scope "$@"

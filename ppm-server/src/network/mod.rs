@@ -6,6 +6,7 @@ pub mod named_tunnel;
 pub mod named_tunnel_core;
 pub mod preview;
 pub mod share_host;
+pub mod share_host_serve;
 pub mod supervisor_state;
 pub mod tailscale;
 pub mod tailscale_cli;
@@ -64,6 +65,7 @@ impl NetworkState {
             self.tunnel_service.shutdown(home),
             self.active_tunnels.stop_all_and_wait(),
             self.tailscale_forwards.stop_all_and_wait(),
+            self.share_host.shutdown(),
         );
         self.cloud.stop_heartbeat();
     }

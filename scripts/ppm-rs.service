@@ -15,8 +15,9 @@
 # Runtime mode: plain systemd (`__serve__ 3210 0.0.0.0`, `Type=simple`,
 # `Restart=on-failure`) rather than Rust `__supervise__`. See docs/cutover.md
 # for why plain systemd is used for cutover (supervisor `self_replace` exits 0
-# expecting `Restart=always`, and supervisor memory/recycle/tunnel hooks are
-# still no-ops on this release).
+# expecting `Restart=always`, and a supervisor may rewrite ppm.service).
+# The server keeps the review address's worker and cloudflared itself, in this
+# unit's cgroup, and stops them within TimeoutStopSec.
 
 [Unit]
 Description=PPM (Rust) - Personal Project Manager

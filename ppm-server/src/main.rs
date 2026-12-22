@@ -685,6 +685,9 @@ async fn run() -> storage::Result<()> {
     } else {
         None
     };
+    if let Some(so) = &serve_opts {
+        root.network.share_host.start_here(&root.home, so, port).await;
+    }
     let bind_host = serve_opts
         .as_ref()
         .map(|so| so.host.as_str())

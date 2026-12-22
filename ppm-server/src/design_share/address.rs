@@ -1,14 +1,22 @@
-use crate::{api, bootstrap::choices, Server};
+use crate::{
+    api,
+    bootstrap::choices,
+    network::{
+        share_host::{not_applied_reason, share_host_runner, ShareHostRunner},
+        supervisor_state::read_status,
+    },
+    Server,
+};
 use axum::extract::State;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::Read,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
+/// A review address that just came up may take this long to count as one of this machine's hosts.
 const ADDRESS_CACHE_TTL: Duration = Duration::from_secs(5);
 
 fn alive(value: &Value) -> bool {
@@ -69,7 +77,7 @@ fn ppm_tunnel_address(status: &Value, live_quick: Option<(&str, Option<u32>)>) -
 }
 
 fn share_host_address(status: &Value, share: &Value) -> (Value, Option<String>) {
-    let supervised = alive(&status["supervisorPid"]);
+    let supervised = share_host_runner(status) != ShareHostRunner::None;
     let named = nonempty(&share["hostname"]).is_some()
         && (share["mode"] == "shared"
             || (share["mode"] == "named"
@@ -85,16 +93,8 @@ fn share_host_address(status: &Value, share: &Value) -> (Value, Option<String>) 
             .flatten();
     let mut warning = nonempty(&status["shareHostWarning"]);
     if live.is_none() {
-        if !supervised {
-            warning =
-                Some("Review addresses run under `ppm start`; this PPM was started without it.");
-        } else if !status["capabilities"]
-            .as_array()
-            .is_some_and(|caps| caps.iter().any(|v| v == "reshare"))
-        {
-            warning = Some(
-                "This PPM was started before review addresses existed. Run `ppm restart` to apply.",
-            );
+        if let Some(why) = not_applied_reason(status) {
+            warning = Some(why);
         } else if named && warning.is_none() {
             warning = Some("The review address is not connected right now. Links work again once it reconnects.");
         }
@@ -139,13 +139,6 @@ fn resolve_addresses(
     }
 }
 
-fn read_status_json(home: &Path) -> Value {
-    std::fs::File::open(home.join("status.json"))
-        .ok()
-        .and_then(|file| serde_json::from_reader(file.take(1024 * 1024)).ok())
-        .unwrap_or(Value::Null)
-}
-
 fn hosts_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Vec<String>)>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Vec<String>)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -168,7 +161,7 @@ pub(crate) fn cached_forwarded_hosts(s: &Server) -> Vec<String> {
             }
         }
     }
-    let status = read_status_json(&home);
+    let status = read_status(&home);
     let share = crate::storage::open_known(&s.home, Some(s.db_id))
         .ok()
         .and_then(|db| choices::read(&db, "share_host").ok())
@@ -189,7 +182,7 @@ pub(crate) async fn get(State(s): State<Server>) -> api::Reply {
     let live_url = s.network.tunnel_service.get_tunnel_url(&s.home);
     let live_pid = s.network.tunnel_service.get_tunnel_pid();
     api::db(s, move |db| {
-        let status = read_status_json(&home);
+        let status = read_status(&home);
         let share = choices::read(db, "share_host")?;
         let (mut result, hosts) = resolve_addresses(
             &status,
@@ -248,5 +241,27 @@ mod tests {
         assert_eq!(addr["via"], "share-host");
         assert_eq!(addr["url"], "https://review.example.com");
         assert_eq!(hosts, vec!["ppm.example.com", "review.example.com"]);
+    }
+
+    #[test]
+    fn a_share_host_this_server_runs_itself_is_the_review_address() {
+        let pid = std::process::id();
+        let share = json!({"enabled": true, "mode": "shared", "hostname": "review.example.com"});
+        let up = json!({
+            "shareHostOwnerPid": pid,
+            "shareHostPid": pid,
+            "shareHostTunnelPid": pid,
+            "shareHostUrl": "https://review.example.com"
+        });
+        let (addr, hosts) = resolve_addresses(&up, &share, None);
+        assert_eq!(addr, json!({"kind": "named", "url": "https://review.example.com", "warning": null, "via": "share-host"}));
+        assert_eq!(hosts, vec!["review.example.com"]);
+
+        let reconnecting = json!({"shareHostOwnerPid": pid, "shareHostPid": pid});
+        let (addr, _) = resolve_addresses(&reconnecting, &share, None);
+        assert_eq!(addr["warning"], "The review address is not connected right now. Links work again once it reconnects.");
+
+        let (addr, _) = resolve_addresses(&json!({"shareHostBlocked": "another server runs it"}), &share, None);
+        assert_eq!(addr["warning"], "another server runs it");
     }
 }

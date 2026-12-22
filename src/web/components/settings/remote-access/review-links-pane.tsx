@@ -118,7 +118,7 @@ export function ReviewLinksPane() {
             <p>
               {status.supervised
                 ? "This PPM was started before review addresses existed. Run `ppm restart` to apply these settings."
-                : "Review addresses run under `ppm start`. This PPM was started without it, so nothing serves the address."}
+                : status.blocked ?? "Review addresses run under `ppm start`. This PPM was started without it, so nothing serves the address."}
             </p>
           </Notice>
         )}

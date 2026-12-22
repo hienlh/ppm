@@ -1,10 +1,11 @@
 use serde_json::{json, Map, Value};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        LazyLock, Mutex,
     },
 };
 
@@ -19,7 +20,39 @@ pub fn cmd_file(home: &Path) -> PathBuf {
     home.join(".supervisor-cmd")
 }
 
+/// The pid of the server that runs the share host itself (`share_host_serve`).
+pub const SHARE_HOST_OWNER: &str = "shareHostOwnerPid";
+/// Why this server does not run the share host although it would be its job.
+pub const SHARE_HOST_BLOCKED: &str = "shareHostBlocked";
+const SHARE_HOST_PREFIX: &str = "shareHost";
+
+/// The `shareHost*` fields of a server that runs without a supervisor, by data folder. They stay in memory: a
+/// `status.json` means "a supervisor runs here" to `ppm status`, the watchdog, an upgrade and the backup.
+static SERVER_SHARE_HOST: LazyLock<Mutex<HashMap<PathBuf, Map<String, Value>>>> = LazyLock::new(Mutex::default);
+
+/// Publishes this server's own share host fields, seen by `read_status` in this process only. Any other field is
+/// dropped: `supervisorPid` or `capabilities` here would announce a supervisor that does not exist.
+pub fn publish_server_share_host(home: &Path, pairs: &[(&str, Value)]) {
+    let mut all = SERVER_SHARE_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = all.entry(home.to_path_buf()).or_default();
+    for (key, value) in pairs.iter().filter(|(k, _)| k.starts_with(SHARE_HOST_PREFIX)) {
+        mine.insert((*key).to_owned(), value.clone());
+    }
+}
+
+/// What the supervisor wrote, with this server's own share host fields in place of the file's.
 pub fn read_status(home: &Path) -> Value {
+    let mut status = read_status_file(home);
+    let all = SERVER_SHARE_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    if let (Some(mine), Some(obj)) = (all.get(home), status.as_object_mut()) {
+        obj.retain(|k, _| !k.starts_with(SHARE_HOST_PREFIX));
+        obj.extend(mine.clone());
+    }
+    status
+}
+
+/// `status.json` as it is on disk: what anything that writes it back, or signals the supervisor, must read.
+fn read_status_file(home: &Path) -> Value {
     let path = status_file(home);
     fs::read_to_string(path)
         .ok()
@@ -58,7 +91,7 @@ pub fn update_status_if_exists(
     if !path.exists() {
         return Ok(());
     }
-    let mut data = read_status(home);
+    let mut data = read_status_file(home);
     if let Some(obj) = data.as_object_mut() {
         mutate(obj);
         atomic_write_json(&path, &data)?;
@@ -115,7 +148,7 @@ fn send_sigusr2(pid: crate::platform::ProcessId) {
 }
 
 pub fn request_tunnel_reload(home: &Path) -> &'static str {
-    let status = read_status(home);
+    let status = read_status_file(home);
     let Some(pid) = status.get("supervisorPid").and_then(parse_positive_pid) else {
         return "no-supervisor";
     };
@@ -147,7 +180,7 @@ pub fn request_server_restart(home: &Path) -> &'static str {
 }
 
 pub fn request_share_host_reload(home: &Path) -> &'static str {
-    let status = read_status(home);
+    let status = read_status_file(home);
     let Some(pid) = status.get("supervisorPid").and_then(parse_positive_pid) else {
         return "no-supervisor";
     };
@@ -191,6 +224,37 @@ mod tests {
             parse_positive_pid(&json!(i32::MAX)).map(|p| p.as_raw_nonzero().get()),
             Some(i32::MAX)
         );
+    }
+
+    #[test]
+    fn a_servers_own_share_host_fields_stay_in_memory_and_in_their_folder() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // What a supervisor that no longer runs left on disk.
+        fs::write(status_file(a.path()), r#"{"state":"stopped","shareHostPid":77,"shareHostUrl":"https://old.test"}"#).unwrap();
+        publish_server_share_host(
+            a.path(),
+            &[
+                (SHARE_HOST_OWNER, json!(1234)),
+                ("shareHostPid", json!(88)),
+                ("supervisorPid", json!(1234)),
+                ("capabilities", json!(["reshare"])),
+            ],
+        );
+        assert_eq!(read_status(a.path()), json!({"state": "stopped", "shareHostOwnerPid": 1234, "shareHostPid": 88}));
+        assert_eq!(read_status(b.path()), json!({}));
+        assert!(!status_file(b.path()).exists());
+
+        update_status_if_exists(a.path(), |o| {
+            o.insert("serverVersion".into(), json!("9"));
+        })
+        .unwrap();
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(status_file(a.path())).unwrap()).unwrap();
+        assert_eq!(on_disk["shareHostPid"], 77);
+        assert!(on_disk.get(SHARE_HOST_OWNER).is_none());
+        assert_eq!(request_share_host_reload(a.path()), "no-supervisor");
+
+        publish_server_share_host(b.path(), &[("shareHostPid", json!(5))]);
+        assert!(!status_file(b.path()).exists());
     }
 
     #[test]

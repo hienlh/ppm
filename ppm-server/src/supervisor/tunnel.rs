@@ -857,6 +857,91 @@ fn reap_orphaned_quick_tunnels_windows(home: &Path, keep_pid: Option<u32>) -> us
     killed
 }
 
+/// Whether `argv` is a cloudflared of this folder that can take a review address's requests: any `tunnel run`, or the
+/// quick tunnel onto the old share host worker's port. `bin` must be a word of its own (the first, or the second behind
+/// an interpreter), so a shell whose command line only mentions the path never matches, and Port Forwarding's quick
+/// tunnels (`--url` onto other ports) do not either.
+fn is_share_tunnel(argv: &[String], bin: &str, old_worker_port: Option<u16>) -> bool {
+    let Some(at) = argv.iter().take(2).position(|a| a == bin) else {
+        return false;
+    };
+    let args = &argv[at + 1..];
+    let Some(tunnel) = args.iter().position(|a| a == "tunnel") else {
+        return false;
+    };
+    if args.get(tunnel + 1).is_some_and(|a| a == "run") {
+        return true;
+    }
+    old_worker_port.is_some_and(|p| {
+        let url = format!("http://127.0.0.1:{p}");
+        args.windows(2).any(|w| w[0] == "--url" && w[1] == url)
+    })
+}
+
+/// Stops the share host tunnels a server that crashed left in this folder, and returns once they are gone. The caller
+/// holds the folder's `share-host.lock`, so none of them belongs to a running server.
+pub async fn stop_leftover_share_tunnels(home: &Path, old_worker_port: Option<u16>) -> usize {
+    #[cfg(windows)]
+    {
+        let _ = (home, old_worker_port);
+        0
+    }
+    #[cfg(not(windows))]
+    {
+        let bin = cloudflared_path(home).to_string_lossy().into_owned();
+        let left: Vec<platform::PinnedProcess> = pids_that_may_run(&bin)
+            .await
+            .into_iter()
+            .filter(|&pid| pid != std::process::id())
+            .filter_map(|pid| parse_positive_pid(&json!(pid)).and_then(platform::PinnedProcess::open))
+            .filter(|p| p.cmdline_args().is_some_and(|a| is_share_tunnel(&a, &bin, old_worker_port)))
+            .collect();
+        for p in &left {
+            let _ = p.terminate();
+        }
+        if !gone_within(&left, Duration::from_secs(2)).await {
+            for p in &left {
+                let _ = p.kill();
+            }
+            gone_within(&left, Duration::from_secs(2)).await;
+        }
+        left.len()
+    }
+}
+
+#[cfg(not(windows))]
+async fn gone_within(processes: &[platform::PinnedProcess], wait: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + wait;
+    while processes.iter().any(platform::PinnedProcess::is_alive) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// Every pid on Linux; elsewhere those `pgrep` finds. The caller judges each one's argv.
+#[cfg(target_os = "linux")]
+async fn pids_that_may_run(_bin: &str) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn pids_that_may_run(bin: &str) -> Vec<u32> {
+    let out = crate::hidden_spawn::tokio_command("pgrep")
+        .args(["-f", &regex::escape(bin)])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await;
+    out.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
 /// Fetch loopback `/api/health` JSON body (`data.instanceId`).
 async fn fetch_local_health_json(port: u16, timeout: Duration) -> Option<Value> {
     let fut = async move {
@@ -2417,6 +2502,54 @@ mod tests {
         }
         // In PPM 0.27's folder a profile never reads 0.27's own `ppm.<profile>.db`.
         assert_eq!(supervisor_db_path_in(HomeKind::TsHome, home, Some("dev")).unwrap(), home.join("ppm-rs.dev.db"));
+    }
+
+    #[test]
+    fn only_connectors_that_can_take_review_requests_count_as_leftovers() {
+        const BIN: &str = "/h/.ppm-rs/bin/cloudflared";
+        let is = |argv: &[&str]| is_share_tunnel(&argv.iter().map(|a| a.to_string()).collect::<Vec<_>>(), BIN, Some(4001));
+        assert!(is(&[BIN, "--config", "c.yml", "tunnel", "run", "--token-file", "t"]));
+        assert!(is(&["/bin/sh", BIN, "--config", "c.yml", "tunnel", "run"]));
+        assert!(is(&[BIN, "--config", "c.yml", "tunnel", "--url", "http://127.0.0.1:4001"]));
+        // Port Forwarding of any server of this folder.
+        assert!(!is(&[BIN, "--config", "c.yml", "tunnel", "--url", "http://127.0.0.1:5173"]));
+        assert!(!is(&[BIN, "tunnel", "route", "dns", "x", "y"]));
+        // A shell or an editor whose command line only mentions it, and another folder's cloudflared.
+        assert!(!is(&["zsh", "-c", "/h/.ppm-rs/bin/cloudflared tunnel run"]));
+        assert!(!is(&["rg", "-n", BIN, "tunnel", "run"]));
+        assert!(!is(&["/h/.ppm/bin/cloudflared", "tunnel", "run"]));
+        assert!(!is_share_tunnel(&[BIN, "tunnel", "--url", "http://127.0.0.1:4001"].map(String::from), BIN, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leftovers_are_gone_when_it_returns_even_ones_that_ignore_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = cloudflared_path(dir.path());
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        crate::test_fake_script::write_fake_script(&bin, "#!/bin/sh\ntrap '' TERM\necho up > \"$0.$$\"\nwhile :; do sleep 0.05; done\n");
+        let start = |args: &[&str]| std::process::Command::new(&bin).args(args).spawn().unwrap();
+        let mut named = start(&["tunnel", "run", "--token-file", "t"]);
+        let mut quick = start(&["tunnel", "--url", "http://127.0.0.1:4001"]);
+        let mut forward = start(&["tunnel", "--url", "http://127.0.0.1:5173"]);
+        for pid in [named.id(), quick.id(), forward.id()] {
+            let up = PathBuf::from(format!("{}.{pid}", bin.display()));
+            for _ in 0..200 {
+                if up.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(up.exists());
+        }
+
+        assert_eq!(stop_leftover_share_tunnels(dir.path(), Some(4001)).await, 2);
+        assert!(!is_pid_running(named.id()) && !is_pid_running(quick.id()));
+        assert!(is_pid_running(forward.id()));
+        let _ = forward.kill();
+        for child in [&mut named, &mut quick, &mut forward] {
+            let _ = child.wait();
+        }
     }
 
     #[test]

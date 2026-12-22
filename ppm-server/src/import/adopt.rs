@@ -345,7 +345,7 @@ fn account_homes_from(system: Option<PathBuf>, env_homes: Vec<PathBuf>) -> Vec<P
 }
 
 #[cfg(unix)]
-fn system_home() -> Option<PathBuf> {
+pub(crate) fn system_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut buf = vec![0u8; 4096];
     loop {
@@ -367,7 +367,7 @@ fn system_home() -> Option<PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn system_home() -> Option<PathBuf> {
+pub(crate) fn system_home() -> Option<PathBuf> {
     None
 }
 
