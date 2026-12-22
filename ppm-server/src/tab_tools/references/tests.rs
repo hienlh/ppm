@@ -165,6 +165,96 @@ async fn a_function_a_hook_hands_on_is_followed_to_its_callers() {
     f.pool.stop().await;
 }
 
+/// Every shape in which a function reaches a declared type. TypeScript joins some of them by itself and says nothing of it, and
+/// misses the others, so a use that names the type's member has to be there, and to be marked as possibly another function's.
+#[tokio::test]
+async fn a_function_given_to_a_declared_type_is_followed_and_every_use_through_it_is_marked() {
+    let f = Fixture::new(&[
+        (
+            "src/h.tsx",
+            r#"
+declare namespace JSX { interface Element {} interface ElementChildrenAttribute { children: {} } }
+declare function useMemo<T>(f: () => T, deps: unknown[]): T;
+declare function createContext<T>(d: T): { Provider(p: { value: T; children?: unknown }): JSX.Element; now: T };
+export interface FooApi { close(): void }
+export interface BarApi { shut(): void }
+export interface Outer { api: FooApi }
+export const useBlock = (): FooApi => { const inBlock = () => {}; return useMemo(() => { return { close: inBlock }; }, []); };
+export const useShort = (): FooApi => { const close = () => {}; return useMemo(() => { return { close }; }, [close]); };
+export function useArrow(): FooApi { return useMemo(() => { const n = 1; return { close: () => { n; } }; }, []); }
+export const useNull = (x: boolean): FooApi | null => { const inNull = () => {}; return x ? { close: inNull } : null; };
+export const useAsync = async (): Promise<FooApi> => { const inAsync = () => {}; return { close: inAsync }; };
+export const useDirect = (): FooApi => ({ close: () => {} });
+export const useVar = (): FooApi => { const inVar = () => {}; const api = { close: inVar }; return api; };
+export const useSpread = (): FooApi => { const inSpread = () => {}; const api = { close: inSpread }; return { ...api }; };
+export const useDeep = (): Outer => { const inDeep = () => {}; return useMemo(() => ({ api: { close: inDeep } }), []); };
+function build() { const inBuild = () => {}; return { close: inBuild }; }
+export const useBuild = (): FooApi => build();
+export const checked = { close: () => {} } satisfies FooApi;
+const Ctx = createContext<BarApi | null>(null);
+export function Prov() { const shut = () => {}; return <Ctx.Provider value={{ shut }}>{1}</Ctx.Provider>; }
+export function ProvVar() { const shut2 = () => {}; const value = useMemo(() => ({ shut: shut2 }), []); return <Ctx.Provider value={value}>{1}</Ctx.Provider>; }
+export const useShut = () => { const c = Ctx.now; if (!c) throw 1; return c; };
+export class Impl implements FooApi { close() {} }
+export class Sub extends Impl { close() {} }
+export const base = () => ({ fire: () => 1 });
+export const lost = { nobody: () => 1 };
+"#,
+        ),
+        (
+            "src/use.ts",
+            r#"
+import * as h from './h';
+export async function all() {
+  h.useBlock().close();
+  const { close } = h.useArrow();
+  close();
+  h.useNull(true)?.close();
+  (await h.useAsync()).close();
+  h.checked.close();
+  h.useShut().shut();
+  h.useDeep().api.close();
+  new h.Impl().close();
+  new h.Sub().close();
+  h.useBlock()['close']();
+}
+export const typed = (): { fire(): number } => h.base();
+typed().fire();
+"#,
+        ),
+    ]);
+    // Line of `use.ts` and the member it names.
+    let foo = ["4 FooApi.close", "6 FooApi.close", "7 FooApi.close", "8 FooApi.close", "11 FooApi.close", "12 Impl.close", "13 Sub.close"];
+    let ways = [
+        "useBlock.inBlock", "useShort.close", "useArrow.close", "useNull.inNull", "useAsync.inAsync", "useDirect.close", "useVar.inVar", "useSpread.inSpread", "useDeep.inDeep",
+        "build.inBuild",
+    ];
+    let calls = |found: &Value| -> Vec<String> {
+        let said = |r: &Value| format!("{} {}", r["line"], r["via"].as_str().unwrap_or("itself"));
+        rows(&found["uses"]).iter().filter(|r| r["kind"] == "call").map(said).collect()
+    };
+    for symbol in ways {
+        let found = f.ask(symbol).await;
+        assert_eq!(calls(&found), foo, "{symbol}");
+        let others = found["through"].as_array().unwrap().iter().find(|t| t["name"] == "FooApi.close").unwrap()["others"].as_u64().unwrap();
+        assert!(others >= 5, "{symbol}: {others}");
+    }
+    for symbol in ["Prov.shut", "ProvVar.shut2"] {
+        assert_eq!(calls(&f.ask(symbol).await), ["10 BarApi.shut"], "{symbol}");
+    }
+    // `satisfies` keeps the object's own type: its own call is this function's for certain.
+    assert!(calls(&f.ask("checked.close").await).contains(&"9 itself".to_owned()));
+    // A class's own method, beside those of the interface it implements and the class that overrides it.
+    let class = calls(&f.ask("Impl.close").await);
+    assert!(class.contains(&"12 itself".to_owned()) && class.contains(&"13 Sub.close".to_owned()) && class.contains(&"4 FooApi.close".to_owned()), "{class:?}");
+    // Where the trail is lost, the answer says so instead of a bare "0 uses".
+    for (symbol, says) in [("base.fire", "as `fire` of an object"), ("lost.nobody", "as `nobody` of an object")] {
+        let found = f.ask(symbol).await;
+        assert_eq!((&found["uses"]["total"], &rows(&found["handedOn"])[0]["as"]), (&json!(0), &json!(says)), "{symbol}");
+    }
+    f.pool.stop().await;
+}
+
 #[tokio::test]
 async fn overloads_are_one_declaration_and_a_shorthand_is_a_reference() {
     let f = Fixture::new(&[
@@ -314,7 +404,7 @@ fn the_text_tells_declared_unused_and_unknown_apart() {
     let text = render("pay in /app", &found);
     assert!(text.starts_with("pay in /app\n2 declarations, 1 use in 1 file (1 call), 0 uses in 0 test files\n\nDeclarations\n#1  src/a.ts:3  method of Invoice, 3 signatures  pay() {}\n#2  "), "{text}");
     assert!(text.contains("\nsrc/a.ts:3  call of #1,#2  through Api.pay  in Desk.run  pay() {}\n"), "{text}");
-    assert!(text.contains("so some may call another function given under that name (at least 2 seen).\nUses marked `through Own.pay` go through that declared type's property, so some may call another function given under that name.\n"), "{text}");
+    assert!(text.contains("so some may call another function given under that name (at least 2 seen).\nUses marked `through Own.pay` go through that declared member, so some may call another function given under that name.\n"), "{text}");
     assert!(text.contains("Handed on at src/a.ts:3 (in an array) and 11 more: callers past these places are not listed."), "{text}");
 
     let none = render("x", &json!({"declarations": {"total": 0}, "holders": []}));

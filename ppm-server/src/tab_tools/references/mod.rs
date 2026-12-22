@@ -107,7 +107,7 @@ fn gaps(found: &Value) -> String {
             0 => String::new(),
             n => format!(" (at least {n} seen)"),
         };
-        let _ = writeln!(out, "Uses marked `through {name}` go through that declared type's property, so some may call another function given under that name{seen}.");
+        let _ = writeln!(out, "Uses marked `through {name}` go through that declared member, so some may call another function given under that name{seen}.");
     }
     let handed = &found["handedOn"];
     if handed["total"].as_u64().unwrap_or(0) > 0 {
