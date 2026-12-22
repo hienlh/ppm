@@ -58,12 +58,11 @@ fn unquoted(s: &str) -> &str {
     s.trim().trim_matches('"')
 }
 
-/// The tool a `tool_use` event calls. Two providers wrap MCP calls in a generic tool: Codex reports every one as
-/// `tool: "MCP"` with the name in `input.tool` (`chat/codex_events.rs`), Antigravity may report `call_mcp_tool` with the
-/// name in `input.ToolName` (`antigravity/history.rs`). A wrapper with no name is no known tool.
+/// The tool a `tool_use` event calls. Antigravity may wrap an MCP call in a generic `call_mcp_tool` with the name in
+/// `input.ToolName` (`antigravity/history.rs`); a wrapper with no name is no known tool. Codex names the call itself,
+/// `<server>:<tool>` (`chat/codex_events.rs`).
 fn called_tool(event: &Value) -> Option<&str> {
     match event["tool"].as_str()? {
-        "MCP" => event["input"]["tool"].as_str(),
         "call_mcp_tool" => event["input"]["ToolName"].as_str().map(unquoted),
         tool => Some(tool),
     }

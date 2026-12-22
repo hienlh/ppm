@@ -541,3 +541,32 @@ fn an_indexed_search_reads_a_rollout_header_again_only_once_the_file_changed() {
     File::options().write(true).open(&path).unwrap().set_modified(at + std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(find_rollout_indexed(&dir, "t-want", "/w", &index), Some(path));
 }
+
+#[test]
+fn a_reopened_mcp_call_is_the_card_the_live_turn_showed() {
+    let call = json!({"type": "McpToolCall", "id": "m1", "server": "ppm_tabs", "tool": "memory_read", "status": "completed",
+        "arguments": {"id": "m-1", "token": "abcdefghijklmnop"}, "result": {"content": [{"type": "text", "text": "body"}]}});
+    let out = run(&[ev("t1", json!({"type": "user_message", "message": "go"})), item("t2", call)], Mode::default());
+    let events = out[1]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], json!({"type": "tool_use", "tool": "ppm_tabs:memory_read", "toolUseId": "m1",
+        "input": {"server": "ppm_tabs", "tool": "memory_read", "arguments": {"id": "m-1", "token": "***"}}}));
+    assert_eq!(events[1]["output"], "body");
+    assert_eq!(events[1]["isError"], false);
+}
+
+#[test]
+fn a_reopened_mcp_result_is_its_text_with_no_picture_data_and_a_failure_keeps_its_reason() {
+    let call = |id: &str, extra: Value| {
+        let mut call = json!({"type": "McpToolCall", "id": id, "server": "ppm_tabs", "tool": "open_preview", "status": "completed", "arguments": {}});
+        call.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        item("t2", call)
+    };
+    let picture = json!({"result": {"content": [{"type": "text", "text": "2 problems"}, {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo"}]}});
+    let failed = json!({"status": "failed", "error": {"message": "No memory m-9"}});
+    let out = run(&[ev("t1", json!({"type": "user_message", "message": "go"})), call("m1", picture), call("m2", failed)], Mode::default());
+    let events = out[1]["events"].as_array().unwrap();
+    assert_eq!(events[1]["output"], "2 problems\n[image image/png]");
+    assert_eq!(events[3]["output"], r#"{"message":"No memory m-9"}"#);
+    assert_eq!(events[3]["isError"], true);
+}

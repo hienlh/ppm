@@ -546,11 +546,11 @@ async fn a_rename_keeps_the_turns_state() {
 
 // ---- the tool names each provider really emits (ppm/191, the gate's review)
 
-/// What a Codex `item/started` of an MCP call emits: `tool: "MCP"`, the real name in `input.tool`.
+/// What a Codex `item/started` of an MCP call emits: `tool: "<server>:<tool>"`.
 fn codex_mcp(server: &str, tool: &str) -> Lifecycle {
     let item = json!({"id": format!("i-{tool}"), "type": "mcpToolCall", "server": server, "tool": tool, "arguments": {}});
     let event = crate::chat::codex_events::item_event("item/started", &item).expect("a tool_use event");
-    assert_eq!(event["tool"], "MCP");
+    assert_eq!(event["tool"], format!("{server}:{tool}"));
     Lifecycle::Stream { session_id: SID.into(), event }
 }
 
@@ -592,10 +592,9 @@ async fn codex_keeps_the_answer_over_journal_append_and_the_boxs_own_call_and_a_
 #[tokio::test]
 async fn a_codex_mcp_call_with_no_name_is_a_real_tool() {
     let h = harness(fallback_on(), None);
-    let mut nameless = codex_mcp("ppm_tabs", "journal_append");
-    if let Lifecycle::Stream { event, .. } = &mut nameless {
-        event["input"] = json!({"server": "ppm_tabs"});
-    }
+    let item = json!({"id": "i-nameless", "type": "mcpToolCall", "server": "ppm_tabs", "arguments": {}});
+    let event = crate::chat::codex_events::item_event("item/started", &item).expect("a tool_use event");
+    let nameless = Lifecycle::Stream { session_id: SID.into(), event };
     run(&h, &[started(), text("Done."), nameless]).await;
     assert!(h.svc.accept(SID, boxed()).is_err());
 }

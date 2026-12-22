@@ -358,6 +358,17 @@ fn command_events(item: &Value) -> Vec<Value> {
     ]
 }
 
+/// The card a live turn showed for an MCP call (`codex_events::item_event`): the same name, input and output.
+fn mcp_events(item: &Value) -> Vec<Value> {
+    let id = item_id(item);
+    let input = super::codex_redact::redact_fields(&json!({"server": item["server"], "tool": item["tool"], "arguments": item["arguments"]}));
+    let (answer, failed) = super::codex_events::mcp_outcome(item);
+    vec![
+        with_tool_use_id(obj(vec![("type", json!("tool_use")), ("tool", json!(super::codex_events::mcp_tool_name(item))), ("input", input)]), id),
+        with_tool_use_id(obj(vec![("type", json!("tool_result")), ("output", json!(redact(&answer))), ("isError", json!(failed || status_is_error(&item["status"])))]), id),
+    ]
+}
+
 fn image_generation_events(item: &Value) -> Vec<Value> {
     let id = item_id(item);
     let or_null = |v: &Value| if v.is_null() { Value::Null } else { v.clone() };
@@ -500,6 +511,7 @@ fn map_item(item: &Value) -> Mapped {
             if text.is_empty() { Mapped::Ignore } else { Mapped::Assistant(text) }
         }
         "CommandExecution" => Mapped::Events(command_events(item)),
+        "McpToolCall" => Mapped::Events(mcp_events(item)),
         "ImageView" => {
             let path = plain_codex_path(field(item, "path").unwrap_or(&Value::Null));
             let id = item_id(item);
