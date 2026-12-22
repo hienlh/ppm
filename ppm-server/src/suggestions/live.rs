@@ -255,9 +255,8 @@ impl Provider for ClaudeOneShot {
         })
     }
     fn list_models(&self) -> BoxFut<Result<Vec<ModelOption>, String>> {
-        Box::pin(async {
-            Ok(crate::chat::prepare::CLAUDE_MODELS.iter().map(|m| ModelOption { value: (*m).to_owned(), is_default: false }).collect())
-        })
+        let home = self.0.home.clone();
+        Box::pin(async move { Ok(crate::chat::claude_models::ids(&home).into_iter().map(|value| ModelOption { value, is_default: false }).collect()) })
     }
 }
 
@@ -301,3 +300,21 @@ impl Provider for CodexOneShot {
     }
 }
 
+
+#[cfg(test)]
+mod claude_models_tests {
+    use super::*;
+
+    /// The fallback's model list is the merged one: the table with 5.6 and a model the CLI reported.
+    #[tokio::test]
+    async fn the_suggestions_claude_fallback_lists_5_6_and_what_the_cli_reported() {
+        let home = tempfile::tempdir().unwrap();
+        crate::chat::claude_models::remember(home.path(), &json!([{"value": "claude-opus-5-7"}]));
+        let models = ClaudeOneShot(crate::test_server(home.path())).list_models().await.unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.value.as_str()).collect();
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-7"] {
+            assert!(ids.contains(&id), "{id}");
+        }
+        assert!(models.iter().all(|m| !m.is_default));
+    }
+}

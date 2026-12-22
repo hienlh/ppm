@@ -155,14 +155,13 @@ impl Host {
                                     continue;
                                 }
                                 if frame["method"]=="ai:listModels" && jobs.len()<16 {
-                                    let cwd=server.home.clone();let runtime=server.server.upgrade();
+                                    let cwd=server.home.clone();let claude=crate::chat::claude_models::ids(&cwd);let runtime=server.server.upgrade();
                                     jobs.spawn(async move{
                                         let rows=match runtime{
                                             Some(s)=>tokio::time::timeout(Duration::from_secs(20),crate::chat::codex_catalog::model_rows(&s,&cwd)).await.unwrap_or_default(),
                                             None=>Vec::new(),
                                         };
-                                        let codex:Vec<_>=rows.iter().filter_map(|row|row["value"].as_str()).collect();
-                                        json!({"type":"response","id":frame["id"],"result":{"claude":crate::chat::prepare::CLAUDE_MODELS,"codex":codex}})
+                                        list_models_reply(&frame["id"],claude,&rows)
                                     });
                                     continue;
                                 }
@@ -271,6 +270,12 @@ async fn read_frames(mut output: ChildStdout, frames: mpsc::Sender<Value>) -> io
             return Ok(());
         }
     }
+}
+
+/// The answer to `ai:listModels`: Claude's ids as the pickers offer them (table plus what the CLI reported) and Codex's.
+fn list_models_reply(id: &Value, claude: Vec<String>, codex_rows: &[Value]) -> Value {
+    let codex: Vec<&str> = codex_rows.iter().filter_map(|row| row["value"].as_str()).collect();
+    json!({"type":"response","id":id,"result":{"claude":claude,"codex":codex}})
 }
 
 fn failure(code: &str, message: &str) -> Value {
@@ -419,5 +424,22 @@ mod completion_tests {
         let refused = run_completion_with_clis(&server, Path::new("/nonexistent-claude"), Some(fake.as_os_str()), &codex(json!({"accountId":"nope"}))).await;
         assert_eq!(refused["error"]["code"], "BAD_REQUEST", "{refused}");
         assert_eq!(refused["error"]["message"], "accountId does not name an active Codex account");
+    }
+}
+
+#[cfg(test)]
+mod list_models_tests {
+    use super::*;
+
+    #[test]
+    fn the_claude_ids_of_ai_list_models_carry_5_6_and_what_the_cli_reported() {
+        let home = tempfile::tempdir().unwrap();
+        crate::chat::claude_models::remember(home.path(), &json!([{"value": "claude-opus-5-7"}]));
+        let reply = list_models_reply(&json!(7), crate::chat::claude_models::ids(home.path()), &[json!({"value": "gpt-x"}), json!({"nope": 1})]);
+        let claude: Vec<&str> = reply["result"]["claude"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-7"] {
+            assert!(claude.contains(&id), "{id}");
+        }
+        assert_eq!((reply["id"].clone(), reply["result"]["codex"].clone()), (json!(7), json!(["gpt-x"])));
     }
 }

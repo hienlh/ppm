@@ -6367,6 +6367,7 @@ impl Turn {
         if !reused {
         let init = conn.initialize_with(hooks_init.clone()).await?;
         self.preview.lock().unwrap().cli_models = init["models"].clone();
+        super::claude_models::remember(&self.server.home, &init["models"]);
         }
         conn.track_shell(crate::basic::file_changes::shell::ShellCapture::following(self.server.clone(), self.id.clone(), live.clone()));
         {
@@ -6653,6 +6654,7 @@ impl Turn {
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     let init = conn.initialize_with(hooks_init.clone()).await?;
                     self.preview.lock().unwrap().cli_models = init["models"].clone();
+                    super::claude_models::remember(&self.server.home, &init["models"]);
                     conn.track_shell(crate::basic::file_changes::shell::ShellCapture::following(self.server.clone(), self.id.clone(), live.clone()));
                     {
                         let mut p = self.preview.lock().unwrap();

@@ -62,6 +62,9 @@ case "$suite" in p8-telegram-path-links) default_ts_ref=7b6a998155a3209f06d26b92
 # calendar, every plan with a weekly window is paced, and a signed-out login is found before a turn whatever the guard says), which is on
 # ~/Projects/ppm fix/p232-ts-daily-guard (a6dbd9485) and not yet in the pinned TS; b22b8718 and 76b70b9d1 create the account with the guard on.
 case "$suite" in p5-accounts|p10-account-switch) default_ts_ref=a6dbd94859d3cc8850b3b32d4013ba41c92d5077 ;; esac
+# basic-chat and basic-settings-access compare the Claude model list, which carries Opus 5.6 and Sonnet 5.6 (ppm/235) on
+# ~/Projects/ppm feat/p235-ts-models (2541da621, on top of a6dbd9485) and not yet in the pinned TS.
+case "$suite" in basic-chat|basic-settings-access) default_ts_ref=2541da62147da99006b9beb1762cb288768e1c5e ;; esac
 # The shell change tracker's suite reads d9655127, the ref G1 (docs/gaps.md) was ported from.
 case "$suite" in basic-provider-shell-capture) default_ts_ref=d9655127f128a08c3bab5897becd02581b66dbf4 ;; esac
 # p8-org reads ppm/8 (option A: the project layer is the manager's own rules, reaching the manager chat alone),

@@ -58,7 +58,7 @@ async fn models(State(s): State<Server>, Path((name, provider)): Path<(String, S
         return Err(not_found(format!("Provider \"{provider}\" not found")));
     }
     if provider == "claude" {
-        return Ok(ok(serde_json::from_str(include_str!("claude-models.json")).unwrap_or(Value::Null)));
+        return Ok(ok(json!(crate::chat::claude_models::list(&s.home))));
     }
     if provider == "cursor" {
         return Ok(ok(json!(crate::cursor::list_models().await)));

@@ -1,20 +1,3 @@
-pub(crate) const CLAUDE_MODELS: &[&str] = &[
-    "claude-opus-5-5",
-    "claude-opus-5-6",
-    "claude-fable-5-2",
-    "claude-fable-5-1",
-    "claude-opus-5",
-    "claude-fable-5",
-    "claude-opus-4-8",
-    "claude-opus-4-7",
-    "claude-opus-4-6",
-    "claude-sonnet-5-6",
-    "claude-sonnet-5-5",
-    "claude-sonnet-5",
-    "claude-sonnet-4-6",
-    "claude-haiku-5-5",
-    "claude-haiku-4-5",
-];
 use crate::{api, Server};
 use axum::{
     body::Bytes,
@@ -207,7 +190,7 @@ fn public(mut value: Value) -> Value {
 async fn settings(State(s): State<Server>) -> api::Reply {
     api::db(s, |db| Ok(api::ok(public(config(db)?)))).await
 }
-fn validate_provider(id: &str, patch: &Value, current: &Value) -> Result<(), api::Failure> {
+fn validate_provider(home: &std::path::Path, id: &str, patch: &Value, current: &Value) -> Result<(), api::Failure> {
     let mut errors = Vec::new();
     let kind = patch
         .get("type")
@@ -230,8 +213,9 @@ fn validate_provider(id: &str, patch: &Value, current: &Value) -> Result<(), api
         }
     } else if !patch["model"].is_null() {
 
-        if !CLAUDE_MODELS.contains(&patch["model"].as_str().unwrap_or("")) {
-            errors.push(format!("model must be one of: {}", CLAUDE_MODELS.join(", ")));
+        let ids = super::claude_models::ids(home);
+        if !ids.iter().any(|m| Some(m.as_str()) == patch["model"].as_str()) {
+            errors.push(format!("model must be one of: {}", ids.join(", ")));
         }
     }
     if !patch["effort"].is_null()
@@ -321,6 +305,7 @@ fn validate_provider(id: &str, patch: &Value, current: &Value) -> Result<(), api
 }
 
 fn apply_changes(
+    home: &std::path::Path,
     value: &mut Value,
     changes: serde_json::Map<String, Value>,
 ) -> Result<(), api::Failure> {
@@ -342,7 +327,7 @@ fn apply_changes(
                     {
                         patch.remove("api_key");
                     }
-                    validate_provider(id, provider, &value["providers"][id])?;
+                    validate_provider(home, id, provider, &value["providers"][id])?;
                     let existing = &mut value["providers"][id];
                     merge(existing, provider);
                     for limit in ["model_context_window", "model_auto_compact_token_limit"] {
@@ -496,7 +481,7 @@ async fn update(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> api
     let reply = api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut value=config(&tx)?;
-        apply_changes(&mut value,changes)?;
+        apply_changes(&s.home,&mut value,changes)?;
         tx.execute("INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[value.to_string()])?;
         tx.commit()?;
         if had_ppm_tools && crate::bootstrap::choices::settle_decided_in_settings(db)? {
@@ -621,17 +606,38 @@ mod tests {
     fn session_collab_pair_limits_are_checked_and_stored_whole() {
         let mut value = json!({"session_collab":{"maxAutoMessagesPerPair":20,"projectPairLimits":{"web":5,"api":7}}});
         let patch = |v: Value| v.as_object().unwrap().clone();
-        super::apply_changes(&mut value, patch(json!({"session_collab":{"pairLimitOn":false,"projectPairLimits":{"web":null,"new":3},"pairLimits":{"b|a":0}}}))).unwrap();
+        super::apply_changes(std::path::Path::new("/nonexistent-ppm"), &mut value, patch(json!({"session_collab":{"pairLimitOn":false,"projectPairLimits":{"web":null,"new":3},"pairLimits":{"b|a":0}}}))).unwrap();
         assert_eq!(value["session_collab"]["pairLimitOn"], json!(false));
         assert_eq!(value["session_collab"]["projectPairLimits"], json!({"api":7,"new":3}));
         assert_eq!(value["session_collab"]["pairLimits"], json!({"a|b":0}));
         assert_eq!(value["session_collab"]["maxAutoMessagesPerPair"], json!(20));
         for bad in [json!({"pairLimitOn":"no"}), json!({"pairLimits":{"solo":1}}), json!({"projectPairLimits":{"web":"9"}})] {
-            assert!(super::apply_changes(&mut value.clone(), patch(json!({"session_collab": bad.clone()}))).is_err(), "{bad}");
+            assert!(super::apply_changes(std::path::Path::new("/nonexistent-ppm"), &mut value.clone(), patch(json!({"session_collab": bad.clone()}))).is_err(), "{bad}");
         }
     }
 
     use super::*;
+
+    fn model_patch(home: &std::path::Path, model: &str) -> Result<(), api::Failure> {
+        validate_provider(home, "claude", &json!({"model": model}), &json!({}))
+    }
+
+    /// Settings accepts the 5.6 models, a model the CLI reported (once a chat has started), and keeps accepting it after
+    /// a later answer that lacks it; anything else is still refused, with the list in the message.
+    #[test]
+    fn a_saved_claude_model_is_checked_against_the_table_and_what_the_cli_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let p = home.path();
+        for ok in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"] {
+            assert!(model_patch(p, ok).is_ok(), "{ok}");
+        }
+        assert!(model_patch(p, "claude-opus-5-7").is_err(), "unknown until the CLI names it");
+        super::super::claude_models::remember(p, &json!([{"value": "claude-opus-5-7"}]));
+        assert!(model_patch(p, "claude-opus-5-7").is_ok());
+        super::super::claude_models::remember(p, &json!([{"value": "claude-sonnet-5-7"}]));
+        assert!(model_patch(p, "claude-opus-5-7").is_ok(), "a later list without it does not take it back");
+        assert!(model_patch(p, "claude-nope").is_err() && model_patch(p, "").is_err());
+    }
 
     #[test]
     fn a_default_provider_with_no_entry_gets_one_in_smart_and_bootstrap_entries_stay_bypass() {

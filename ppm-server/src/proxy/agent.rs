@@ -112,7 +112,7 @@ pub async fn list_provider_models(s: &Server, provider_id: &str) -> Response {
 async fn provider_models_response(s: &Server, provider_id: &str, cwd: &Path) -> Response {
     // TS `provider.listModels()`; a model is `{ value, label }` for every provider.
     let raw: Vec<Value> = match provider_id {
-        "claude" => serde_json::from_str(include_str!("../basic/claude-models.json")).unwrap_or_default(),
+        "claude" => crate::chat::claude_models::list(&s.home),
         "cursor" => crate::cursor::list_models().await,
         "antigravity" => crate::antigravity::models::fetch_models_live(s, None).await,
         "codex" => crate::chat::codex_catalog::model_rows(s, cwd).await,
