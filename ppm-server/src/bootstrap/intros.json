@@ -182,5 +182,15 @@
     "setting": "next_message_suggestions",
     "since": "2026-12",
     "recommended": "off"
+  },
+  {
+    "id": "find-references-2026-12",
+    "title": "The AI can ask who uses a function",
+    "body": "With find_references a chat asks TypeScript itself where a function is declared and called, instead of matching text, so same-named functions are not mixed up. Runs the TypeScript found in the repository's own node_modules, without asking first. One process per checkout, about 1 to 2 GB of memory while in use; it closes after 3 quiet minutes.",
+    "tools": [
+      "find_references"
+    ],
+    "since": "2026-12",
+    "recommended": "off"
   }
 ]

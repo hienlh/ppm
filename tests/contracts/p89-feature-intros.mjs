@@ -18,7 +18,11 @@ const TS_PORT = Number(process.env.PPM_TS_PORT || 8531);
 const RS_PORT = Number(process.env.PPM_RS_PORT || 8533);
 const TS_HOME = process.env.PPM_HOME || "/scratch/reference";
 const RS_HOME = process.env.PPM_RS_HOME || "/scratch/rust";
-const NOT_PORTED = new Set(["voice-replies-2026-12"]);
+// Ids one side has and the other does not: voice replies are not ported; the next-step box, Learning (ppm/154,
+// phases B and D) and find_references (ppm/245) are ppm-rs only. An id this build does not have yet filters nothing.
+const NOT_PORTED = new Set(["voice-replies-2026-12", "next-step-box-2026-12", "next-step-fallback-2026-12", "learning-2026-12",
+  "learning-daily-card-2026-12", "learning-auto-save-2026-12", "learning-unused-archive-2026-12",
+  "find-references-2026-12"]);
 
 let passed = 0;
 let failed = 0;

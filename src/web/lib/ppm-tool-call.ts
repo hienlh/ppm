@@ -22,6 +22,7 @@ import { logsToolSummary } from "./ppm-tool-summaries-logs";
 import { usageToolSummary } from "./ppm-tool-summaries-usage";
 import { remoteDesktopToolSummary } from "./ppm-tool-summaries-remote-desktop";
 import { aiMessageToolSummary } from "./ppm-tool-summaries-ai-messages";
+import { referencesToolSummary } from "./ppm-tool-summaries-references";
 import { tabToolResultText } from "./tab-tool-call";
 import { isObj, jsonAnswer, oneLine, str, type Args, type PpmToolContext, type PpmToolSummary } from "./ppm-tool-summary-types";
 
@@ -94,7 +95,7 @@ export const PPM_TOOLS_NAMED_ONLY: Readonly<Record<string, string>> = {
 /** Whether a PPM tool has a line of its own read from its input and output. */
 export function ppmToolHasOwnLine(tool: string): boolean {
   const ctx: PpmToolContext = { tool, args: {}, text: "", isError: false, ok: false };
-  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx)) !== null;
+  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? referencesToolSummary(ctx)) !== null;
 }
 
 /** Where the call stands. */
@@ -117,7 +118,7 @@ export function ppmToolSummary(toolName: string, input: unknown, state: PpmToolS
     const ctx: PpmToolContext = {
       tool: name.tool, args: ppmToolArgs(input), text, isError: state.isError, ok: state.output !== undefined && !state.isError,
     };
-    return taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? genericSummary(ctx);
+    return taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? assistantCardToolSummary(ctx) ?? journalToolSummary(ctx) ?? managerSpecToolSummary(ctx) ?? tabsToolSummary(ctx) ?? logsToolSummary(ctx) ?? usageToolSummary(ctx) ?? remoteDesktopToolSummary(ctx) ?? aiMessageToolSummary(ctx) ?? referencesToolSummary(ctx) ?? genericSummary(ctx);
   } catch {
     return { label: humanizeToolName(name.tool) };
   }
@@ -131,7 +132,7 @@ export function ppmToolIcon(toolName: string): PpmToolIcon | null {
   if (!name || name.server === "db") return null;
   const t = name.tool;
   if (t.startsWith("ppm_task_")) return "task";
-  if (t === "search_sessions" || t === "ppm_logs_search") return "search";
+  if (t === "search_sessions" || t === "ppm_logs_search" || t === "find_references") return "search";
   if (t === "list_session_turns" || t === "read_session_turns") return "turns";
   if (t.startsWith("session_schedule_")) return "schedule";
   if (t === "message_assistant" || t === "message_manager" || t === "report_to_assistant" || t === "report_withdraw" || t === "report_update" || t === "report_reply") return "report";

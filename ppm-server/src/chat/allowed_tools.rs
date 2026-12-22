@@ -44,10 +44,11 @@ const TEAM_TOOLS: [&str; 7] = [
 
 const MCP_TOOLS: [&str; 1] = ["mcp__*"];
 
-/// Exact 17 `TAB_TOOLS` on `ppm-tabs` (pin `b22b8718`), plus ppm-rs's own `list_tabs`, `close_tabs`, `ppm_logs_search` and `usage_breakdown`.
+/// Exact 17 `TAB_TOOLS` on `ppm-tabs` (pin `b22b8718`), plus ppm-rs's own `list_tabs`, `close_tabs`, `ppm_logs_search`, `usage_breakdown`
+/// and `find_references`.
 /// `browser_*` tools also live on `ppm-tabs` and are deliberately excluded here so they stay
 /// gated by `PreToolUse` / approval cards in non-bypass modes.
-pub(crate) const CLAUDE_TAB_TOOLS: [&str; 21] = [
+pub(crate) const CLAUDE_TAB_TOOLS: [&str; 22] = [
     "mcp__ppm-tabs__open_file",
     "mcp__ppm-tabs__open_preview",
     "mcp__ppm-tabs__open_url",
@@ -69,6 +70,7 @@ pub(crate) const CLAUDE_TAB_TOOLS: [&str; 21] = [
     "mcp__ppm-tabs__work_stats",
     "mcp__ppm-tabs__ppm_logs_search",
     "mcp__ppm-tabs__usage_breakdown",
+    "mcp__ppm-tabs__find_references",
 ];
 
 /// Exact 3 `DB_TOOLS` on `ppm-db` (pin `b22b8718`).

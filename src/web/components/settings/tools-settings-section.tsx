@@ -19,6 +19,7 @@ import { MEMORY_TOOLS } from "../../../shared/memory-tools";
 import { JOURNAL_TOOLS } from "../../../shared/journal";
 import { PPM_LOGS_SEARCH_TOOL } from "../../../shared/assistant-system-tool-names";
 import { USAGE_BREAKDOWN_TOOL } from "../../../shared/usage-breakdown-tool";
+import { FIND_REFERENCES_TOOL } from "../../../shared/find-references";
 import type { SessionCollabSettings } from "../../../shared/session-collab-settings";
 import { VAULT_TOOLS } from "../../../shared/vault";
 import { PPM_TASK_TOOLS } from "../../../shared/ppm-task-tools";
@@ -296,6 +297,10 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Token use breakdown",
     note: "An estimate of where Claude tokens went over the last hours, by project, chat, model or account, counted from this machine's Claude transcripts. Names only this project's chats; other projects show as one total line each. Reads files only.",
   },
+  find_references: {
+    label: "Find references",
+    note: "Lists where a TypeScript function, method or type is declared and used, with test files apart. Only in your projects' folders and their worktrees. One process per checkout, about 1 to 2 GB of memory, closed after 3 quiet minutes; at most two at once.",
+  },
 };
 
 const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }> = [
@@ -364,6 +369,11 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
   { title: "Memory", intro: "PPM's memory store, shared by Claude, Codex and Antigravity.", tools: MEMORY_TOOLS },
   { title: "Logs", intro: "PPM's own logs, as the Logs window shows them.", tools: [PPM_LOGS_SEARCH_TOOL] },
   { title: "Usage", intro: "Where Claude tokens went, counted from this machine's transcripts. A chat sees its own project's chats by name and other projects only as totals.", tools: [USAGE_BREAKDOWN_TOOL] },
+  {
+    title: "Code",
+    intro: "Asks the TypeScript in a repository's own node_modules, on the machine PPM runs on, without asking first.",
+    tools: [FIND_REFERENCES_TOOL],
+  },
 ];
 
 export function ToolsSettingsSection() {

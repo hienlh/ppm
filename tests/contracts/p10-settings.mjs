@@ -519,9 +519,9 @@ async function compareMcp(label, line, onCard = () => true, adjust = (r) => r) {
 
 // settings_get on entire "voice" and "tools" areas matches TS==Rust byte-for-byte
 await compareMcp("MCP settings_get area=voice TS==Rust", `get ${JSON.stringify({ area: "voice" })}`);
-// Tools only ppm-rs has (docs/deviations.md: list_tabs and close_tabs, ppm/64; ppm_logs_search, ppm/85) are left out of the
+// Tools only ppm-rs has (docs/deviations.md: list_tabs and close_tabs, ppm/64; ppm_logs_search, ppm/85; usage_breakdown; find_references, ppm/245) are left out of the
 // area the two sides compare; Rust is checked to list every one of them.
-const RUST_ONLY_TOOL_KEYS = ["list_tabs", "close_tabs", "ppm_logs_search", "usage_breakdown"].map((t) => "ai.ppm_tools." + t);
+const RUST_ONLY_TOOL_KEYS = ["list_tabs", "close_tabs", "ppm_logs_search", "usage_breakdown", "find_references"].map((t) => "ai.ppm_tools." + t);
 await compareMcp("MCP settings_get area=tools TS==Rust", `get ${JSON.stringify({ area: "tools" })}`, undefined, (r, side) => {
   const results = r.results.map((text) => {
     let answer;
