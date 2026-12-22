@@ -943,7 +943,7 @@ pub async fn run_share_host_worker(
                     write_log_line(
                         &watch_home,
                         "INFO",
-                        "[share-host] Supervisor is gone — exiting",
+                        "[share-host] The PPM that started this is gone — exiting",
                     );
                     std::process::exit(0);
                 }
@@ -951,7 +951,12 @@ pub async fn run_share_host_worker(
         });
     }
 
-    let app = build_gateway_router(GatewayConfig::for_home(home));
+    let mut config = GatewayConfig::for_home(home);
+    // A server that runs the share host itself listens on a fixed port and writes no `.server-port`.
+    if let Some(port) = crate::network::share_host_serve::target_port_from_env() {
+        config.target_port_override = Some(Arc::new(move || Some(port)));
+    }
+    let app = build_gateway_router(config);
     axum::serve(listener, app).await?;
     Ok(())
 }

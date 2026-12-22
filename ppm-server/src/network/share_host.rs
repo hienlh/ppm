@@ -9,9 +9,13 @@ use crate::{
             token_shape_valid, tunnel_name_for_host, tunnel_token_args, validate_hostname,
             OriginCertState, SetupError,
         },
-        supervisor_state::{read_status, request_share_host_reload, value_pid_alive},
+        share_host_serve::{self, ServerShareHost},
+        supervisor_state::{
+            read_status, request_share_host_reload, value_pid_alive, SHARE_HOST_BLOCKED, SHARE_HOST_OWNER,
+        },
         tunnel_service::resolve_tunnel_config,
     },
+    supervisor::ServeOpts,
     Server,
 };
 use axum::{
@@ -27,7 +31,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -35,9 +39,9 @@ use url::Url;
 
 const GUARD_LABEL: &str = "a public review address";
 const RELOAD_RETRY_DELAY_MS: u64 = 2_000;
-const NOT_SUPERVISED_MESSAGE: &str =
+pub const NOT_SUPERVISED_MESSAGE: &str =
     "Review addresses run under `ppm start`; this PPM was started without it.";
-const OUTDATED_SUPERVISOR_MESSAGE: &str =
+pub const OUTDATED_SUPERVISOR_MESSAGE: &str =
     "This PPM was started before review addresses existed. Run `ppm restart` to apply.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +142,40 @@ pub fn origin_of(val: Option<&Value>) -> Option<String> {
     }
 }
 
+/// Who keeps the share host running for this PPM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareHostRunner {
+    /// This server itself (`share_host_serve`).
+    Server,
+    Supervisor {
+        /// It takes a changed setting without a restart.
+        can_reload: bool,
+    },
+    None,
+}
+
+pub fn share_host_runner(status: &Value) -> ShareHostRunner {
+    if status[SHARE_HOST_OWNER].as_u64() == Some(u64::from(std::process::id())) {
+        return ShareHostRunner::Server;
+    }
+    if !value_pid_alive(status.get("supervisorPid")) {
+        return ShareHostRunner::None;
+    }
+    let can_reload = status["capabilities"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("reshare")));
+    ShareHostRunner::Supervisor { can_reload }
+}
+
+/// Why a change to the review address is not applied, or `None` when it is.
+pub fn not_applied_reason(status: &Value) -> Option<&str> {
+    match share_host_runner(status) {
+        ShareHostRunner::Server | ShareHostRunner::Supervisor { can_reload: true } => None,
+        ShareHostRunner::Supervisor { can_reload: false } => Some(OUTDATED_SUPERVISOR_MESSAGE),
+        ShareHostRunner::None => Some(status[SHARE_HOST_BLOCKED].as_str().unwrap_or(NOT_SUPERVISED_MESSAGE)),
+    }
+}
+
 pub struct ShareHostLive {
     pub supervised: bool,
     pub running: bool,
@@ -147,7 +185,7 @@ pub struct ShareHostLive {
 }
 
 pub fn read_share_host_live(config: &ResolvedShareHostConfig, status: &Value) -> ShareHostLive {
-    let supervised = value_pid_alive(status.get("supervisorPid"));
+    let supervised = share_host_runner(status) != ShareHostRunner::None;
     let running = config.enabled && supervised && value_pid_alive(status.get("shareHostPid"));
     let live_url = if running && value_pid_alive(status.get("shareHostTunnelPid")) {
         origin_of(status.get("shareHostUrl"))
@@ -180,6 +218,29 @@ pub fn read_share_host_live(config: &ResolvedShareHostConfig, status: &Value) ->
 #[derive(Clone, Default)]
 pub struct ShareHostState {
     setup_in_flight: Arc<AtomicBool>,
+    /// Set when this server runs the share host itself.
+    here: Arc<OnceLock<Arc<ServerShareHost>>>,
+}
+
+impl ShareHostState {
+    pub async fn start_here(&self, home: &Path, opts: &ServeOpts, port: u16) {
+        if let Some(owner) = share_host_serve::start(home, opts, port).await {
+            let _ = self.here.set(owner);
+        }
+    }
+
+    /// Applies the stored `share_host` and `tunnel` settings now; false when this server does not run the share host.
+    pub fn reload_here(&self) -> bool {
+        let Some(owner) = self.here.get() else { return false };
+        owner.reload();
+        true
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(owner) = self.here.get() {
+            owner.shutdown().await;
+        }
+    }
 }
 
 struct SetupGuard(Arc<AtomicBool>);
@@ -201,7 +262,11 @@ fn read_raw_share_host(db: &rusqlite::Connection) -> Map<String, Value> {
     base
 }
 
-async fn apply_to_supervisor(home: &Path) -> Value {
+async fn apply_settings(s: &Server) -> Value {
+    if s.network.share_host.reload_here() {
+        return json!({ "applied": true });
+    }
+    let home: &Path = &s.home;
     let mut reload = request_share_host_reload(home);
     if reload == "busy" {
         tokio::time::sleep(Duration::from_millis(RELOAD_RETRY_DELAY_MS)).await;
@@ -219,7 +284,7 @@ async fn apply_to_supervisor(home: &Path) -> Value {
         }),
         _ => json!({
             "applied": false,
-            "message": NOT_SUPERVISED_MESSAGE
+            "message": not_applied_reason(&read_status(home)).unwrap_or(NOT_SUPERVISED_MESSAGE)
         }),
     }
 }
@@ -238,10 +303,6 @@ async fn status(State(s): State<Server>) -> api::Reply {
     let status = read_status(&s.home);
     let live = read_share_host_live(&config, &status);
     let ppm = resolve_tunnel_config(raw_tunnel.as_ref());
-    let has_reshare = status
-        .get("capabilities")
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("reshare")));
 
     let tunnel_name = if config.mode == "shared" {
         ppm.tunnel_name
@@ -249,12 +310,12 @@ async fn status(State(s): State<Server>) -> api::Reply {
         config.tunnel_name
     };
 
-    Ok(api::ok(json!({
+    let mut out = json!({
         "enabled": config.enabled,
         "mode": config.mode,
         "hostname": config.hostname,
         "tunnelName": tunnel_name,
-        "canApply": live.supervised && has_reshare,
+        "canApply": not_applied_reason(&status).is_none(),
         "supervised": live.supervised,
         "running": live.running,
         "connected": live.connected,
@@ -267,7 +328,11 @@ async fn status(State(s): State<Server>) -> api::Reply {
         },
         "certState": current_cert_state(raw_tunnel.as_ref()),
         "authEnabled": auth_on,
-    })))
+    });
+    if let Some(why) = status[SHARE_HOST_BLOCKED].as_str() {
+        out["blocked"] = json!(why);
+    }
+    Ok(api::ok(out))
 }
 
 async fn zone(State(s): State<Server>) -> api::Reply {
@@ -323,7 +388,7 @@ async fn set_enabled(
         Ok(())
     })
     .await?;
-    Ok(api::ok(apply_to_supervisor(&s.home).await))
+    Ok(api::ok(apply_settings(&s).await))
 }
 
 async fn quick(State(s): State<Server>, headers: HeaderMap) -> api::Reply {
@@ -335,7 +400,7 @@ async fn quick(State(s): State<Server>, headers: HeaderMap) -> api::Reply {
         Ok(())
     })
     .await?;
-    Ok(api::ok(apply_to_supervisor(&s.home).await))
+    Ok(api::ok(apply_settings(&s).await))
 }
 
 async fn setup(
@@ -570,7 +635,7 @@ async fn run_setup_inner(s: &Server, mode: &str, hostname: &str) -> Result<Value
     .await
     .map_err(|e| SetupError::new(e.0, e.1))?;
 
-    let applied = apply_to_supervisor(&s.home).await;
+    let applied = apply_settings(s).await;
     Ok(json!({
         "hostname": hostname,
         "tunnelName": tunnel_name,
@@ -635,6 +700,25 @@ mod tests {
         assert_eq!(shared.mode, "shared");
         assert!(shared.tunnel_name.is_none());
         assert!(shared.token.is_none());
+    }
+
+    #[test]
+    fn a_server_that_runs_it_applies_changes_like_a_supervisor_that_can_reload() {
+        let me = std::process::id();
+        let config = resolve_share_host_config(Some(&json!({"enabled": true, "mode": "shared", "hostname": "r.example.test"})));
+        let up = json!({"shareHostOwnerPid": me, "shareHostPid": me, "shareHostTunnelPid": me, "shareHostUrl": "https://r.example.test"});
+        assert_eq!(share_host_runner(&up), ShareHostRunner::Server);
+        assert_eq!(not_applied_reason(&up), None);
+        let live = read_share_host_live(&config, &up);
+        assert!(live.supervised && live.running && live.connected);
+
+        let reload = json!({"supervisorPid": me, "capabilities": ["retunnel", "reshare"]});
+        assert_eq!(not_applied_reason(&reload), None);
+        assert_eq!(not_applied_reason(&json!({"supervisorPid": me})), Some(OUTDATED_SUPERVISOR_MESSAGE));
+        assert_eq!(not_applied_reason(&json!({})), Some(NOT_SUPERVISED_MESSAGE));
+        assert_eq!(not_applied_reason(&json!({"shareHostBlocked": "why"})), Some("why"));
+        // Another process's claim is not this server's.
+        assert_eq!(share_host_runner(&json!({"shareHostOwnerPid": 1})), ShareHostRunner::None);
     }
 
     #[test]
