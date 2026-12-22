@@ -270,12 +270,12 @@ if [ "$suite" = p10-jira ]; then
     set -- "$@" --ro-bind "$scratch/jira-bin/cursor-agent" /tools/cursor-agent
     set -- "$@" --ro-bind "$repo/tests/contracts/jira-fixture-hosts" /etc/hosts
 fi
-if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi
-if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
+if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- "$@" --setenv TZ "$PPM_CONTRACT_TZ"; fi
+if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- "$@" --ro-bind "$(command -v node)" /tools/node; fi
 if [ "$suite" = p5-recovery ] || [ "$suite" = p8-spec-mcp ]; then
     tracked="$repo/tests/e2e/fixtures/tracked-claude.sh"
     sdk="$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
-    set -- --ro-bind "$sdk" /tools/real-claude --ro-bind "$tracked" /tools/claude --ro-bind "$tracked" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+    set -- "$@" --ro-bind "$sdk" /tools/real-claude --ro-bind "$tracked" /tools/claude --ro-bind "$tracked" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
 fi
 if [ "$suite" = p8-assistant-task-restart ]; then
     install -m 700 "$repo/tests/contracts/task-restart-fixture-claude.py" "$scratch/task-restart-claude"
@@ -326,7 +326,7 @@ if [ "$suite" = p7-http ] || [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] 
     ln -s /tools/codex "$scratch/bin/codex"
     codex_binary=$(readlink -f "$(command -v codex)")
     if [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ] || [ "$suite" = p8-tab-tools ] || [ "$suite" = p8-valid-requests ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
-    set -- --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
+    set -- "$@" --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
 fi
 if [ "$suite" = p8-tab-browser ] || [ "$suite" = basic-sessions-parity ] || [ "$suite" = basic-big-transcripts ] || [ "$suite" = basic-codex-history ] || [ "$suite" = basic-codex-turns ]; then
     mkdir -p "$scratch/bin" "$scratch/codex" "$scratch/project"
