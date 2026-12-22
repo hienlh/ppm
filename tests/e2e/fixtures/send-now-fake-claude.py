@@ -25,8 +25,15 @@ def parts(content):
     text = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
     return text, sum(1 for b in content if b.get("type") == "image")
 
-def finish(sid):
+def finish(sid, failed=False):
     with lock:
+        if failed:
+            send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "refused", "error": "billing_error",
+                  "message": {"role": "assistant", "content": [{"type": "text", "text": "Your workspace is out of credits."}]}})
+            send({"type": "result", "subtype": "success", "session_id": sid, "is_error": True, "num_turns": 1})
+            state["running"] = False
+            drain(sid)
+            return
         n = state["n"]
         send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-%d" % n,
               "message": {"id": "m-%d" % n, "role": "assistant", "content": [{"type": "text", "text": "answer %d" % n}]}})
@@ -51,7 +58,7 @@ def speak(sid, text):
         if "HOLD" in text:
             state["holding"] = sid
         elif "WAIT" in text:
-            threading.Timer(1.5, finish, (sid,)).start()
+            threading.Timer(1.5, finish, (sid, "FAIL" in text)).start()
         else:
             finish(sid)
 
