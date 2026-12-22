@@ -2777,7 +2777,7 @@ impl Supervisor {
         if !self.is_hard_shutdown() && self.opts.share {
             self.share_host
                 .init_on_startup(
-                    &self,
+                    self.clone(),
                     prev_share_host_pid,
                     ReconcileOptions {
                         ppm_restarting: true,

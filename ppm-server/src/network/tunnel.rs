@@ -65,6 +65,7 @@ async fn set_enabled(State(s): State<Server>, raw: Bytes) -> api::Reply {
     })
     .await?;
     let reload = request_tunnel_reload(&s.home);
+    s.network.share_host.reload_here();
     Ok(api::ok(json!({ "enabled": enabled, "reload": reload })))
 }
 
