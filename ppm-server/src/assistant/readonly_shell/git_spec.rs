@@ -405,6 +405,11 @@ pub(crate) fn judge_git_argv_with_policy(
     }
     // The first word of a `git grep` without `-e` is its pattern, not a path.
     let patterns = usize::from(sub == "grep" && !has_flag(&parsed, &["-e"]));
+    // Only a word after `--` gets here with a dash, and there git may still read it as an option:
+    // `git blame -- file --output=other` writes the other file.
+    if let Some(option) = parsed.positionals.iter().skip(patterns).find(|p| p.starts_with('-')) {
+        return ShellVerdict::ask(format!("git {sub}: git may read {option} as an option of its own"));
+    }
     if let Some(leaving) = parsed.positionals.iter().skip(patterns).find(|p| !stays_in_repository(p)) {
         return leaves_repository(sub, leaving);
     }
@@ -439,7 +444,8 @@ fn judge_smart_fetch(args: &[String], dir: Option<&str>, ctx: &PolicyContext) ->
             }
             continue;
         }
-        if arg.contains(':') {
+        // `tag <name>` is short for a refspec with a `:`; with `--prune` it deletes local tags.
+        if arg.contains(':') || arg == "tag" {
             return ShellVerdict::ask(format!(
                 "git fetch {arg} may write a local ref or use a transport that runs a program"
             ));
