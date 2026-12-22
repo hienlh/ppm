@@ -29,6 +29,8 @@ export function DiffViewer({ metadata }: DiffViewerProps) {
   const projectName = metadata?.projectName as string | undefined;
   const ref1 = metadata?.ref1 as string | undefined;
   const ref2 = metadata?.ref2 as string | undefined;
+  /** The file may have changed since an identical request started: do not share that one's answer. */
+  const fresh = metadata?.fresh === true;
   const file1 = metadata?.file1 as string | undefined;
   const file2 = metadata?.file2 as string | undefined;
   const inlineOriginal = metadata?.original as string | undefined;
@@ -140,6 +142,8 @@ export function DiffViewer({ metadata }: DiffViewerProps) {
       api
         .get<FileFullDiff>(
           gitRepo.fileGitUrl(`/file-full-diff?${params}`, scope.repo),
+          // A request with its own signal is never shared.
+          fresh ? { signal: new AbortController().signal } : undefined,
         )
         .then((data) => { setFullFileDiff(data); setLoading(false); })
         .catch((err) => { setError(err instanceof Error ? err.message : "Failed to load diff"); setLoading(false); });
@@ -160,7 +164,7 @@ export function DiffViewer({ metadata }: DiffViewerProps) {
       .get<{ diff: string }>(url)
       .then((data) => { setDiffText(data.diff); setLoading(false); })
       .catch((err) => { setError(err instanceof Error ? err.message : "Failed to load diff"); setLoading(false); });
-  }, [filePath, projectName, ref1, ref2, file1, file2, isInline, gitRepo, openAsText]);
+  }, [filePath, projectName, ref1, ref2, fresh, file1, file2, isInline, gitRepo, openAsText]);
 
   // A different file starts as a preview again, whatever the last one chose.
   useEffect(() => { setOpenAsText(false); setBinaryMode("preview"); }, [filePath, ref1, ref2]);

@@ -10,6 +10,7 @@ import { chooseAiTabPlacement, isTabForFile, type AiTabPlacement, type Placement
 import { latestPreviewLoad, previewKey, waitForPreviewLoad } from "./html-preview-loads";
 import { isAssistantProject } from "../../shared/assistant-project";
 import { nextQueryNumber, queryTabMetadata, targetFields } from "./db-tabs";
+import { branchReviewTitle, newReviewId, showsPair } from "./branch-review-tabs";
 import {
   OPEN_BRANCH_REVIEW_TOOL, OPEN_FILE_TOOL, OPEN_URL_TOOL, RUN_IN_TERMINAL_TOOL, type TabOpenBranchReviewRequest, type TabOpenRequest, type TabOpenResult, type TabOpenTerminalRequest, type TabOpenUrlRequest,
   type TabTool,
@@ -213,22 +214,26 @@ export function openAiTerminal(
 const isAssistantTerminal = (req: TabOpenRequest): boolean => req.tool === RUN_IN_TERMINAL_TOOL && req.dock === "current";
 
 /**
- * Opens Branch Review beside the chat on the refs `open_branch_review` checked, or points the one
- * already open there: a project has one Branch Review tab, and the tab takes `base`/`head` from its
- * metadata whenever `aiOpenAt` moves. In a project folder holding several repositories the server
- * named one; it goes in the tab's metadata as `repo`, which scopes that tab alone and leaves the
- * repository the user has chosen for Source Control as it was.
+ * Opens Branch Review beside the chat on the refs `open_branch_review` checked: the tab already
+ * showing that comparison, read again (`aiOpenAt` moves), else a new one. Another comparison's tab
+ * is never repointed. In a project folder that is not itself a repository the server named one; it
+ * goes in the tab's metadata as `repo`, which scopes that tab alone and leaves the repository the
+ * user has chosen for Source Control as it was.
  */
 export function openAiBranchReviewTab(
   req: Pick<TabOpenBranchReviewRequest, "projectName" | "repo" | "base" | "head">,
   chat: AiTabChat,
 ): string {
-  const placement = placeBesideChat(chat, (tab) => tab.type === "branch-review" && tab.metadata?.projectName === req.projectName);
+  const placement = placeBesideChat(chat, (tab) => tab.type === "branch-review" && showsPair(tab.metadata, req));
   const store = usePanelStore.getState();
-  const view = { base: req.base, head: req.head, repo: req.repo ?? undefined, aiOpenAt: Date.now() };
+  const view = { base: req.base, head: req.head, ...(req.repo ? { repo: req.repo } : {}), aiOpenAt: Date.now() };
   if (placement.kind === "open") {
+    // The tab adds the repository's folder to the title once it knows it.
     const tabId = store.openTab(
-      { type: "branch-review", title: "Branch Review", projectId: req.projectName, closable: true, metadata: { projectName: req.projectName, ...view } },
+      {
+        type: "branch-review", title: branchReviewTitle(req.base, req.head), projectId: req.projectName, closable: true,
+        metadata: { projectName: req.projectName, reviewId: newReviewId(), ...view },
+      },
       placement.panelId,
     );
     if (!tabId) throw new Error("PPM could not open the tab");

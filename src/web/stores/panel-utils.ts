@@ -248,11 +248,10 @@ export function deriveTabId(type: TabType, metadata?: Record<string, unknown>): 
     }
     case "git-diff":
       return `git-diff:${metadata?.filePath ?? "unknown"}`;
-    // One review per project: the tab carries its own base/head pickers, so
-    // keying by the ref pair would leave a second tab unreachable the moment
-    // someone changed them.
+    // Each tab is a comparison of its own, named by `reviewId` rather than by the ref pair,
+    // which its pickers change. A tab saved before there were several has none and keeps its id.
     case "branch-review":
-      return `branch-review:${metadata?.projectName ?? "unknown"}`;
+      return `branch-review:${metadata?.projectName ?? "unknown"}${metadata?.reviewId ? `:${metadata.reviewId}` : ""}`;
     // One review per chat session: reopening it from the changes bar focuses it.
     case "session-review":
       return `session-review:${metadata?.projectName ?? "unknown"}:${metadata?.sessionId ?? "unknown"}`;

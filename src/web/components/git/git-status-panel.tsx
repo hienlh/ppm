@@ -15,6 +15,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { openBranchReview } from "@/lib/open-branch-review";
 import { emitOnboardingEvidence } from "@/lib/onboarding/onboarding-types";
 import {
   AlertCircle,
@@ -453,17 +454,13 @@ export function GitStatusPanel({ metadata, tabId, onNavigate }: GitStatusPanelPr
   /*
    * Review the whole branch at once, rather than one commit at a time. Core
    * rather than the Git Graph extension's compare panel: a review is the one
-   * git surface that wants Monaco, and a webview cannot have it. The tab picks
-   * its own defaults — main/master against the current branch.
+   * git surface that wants Monaco, and a webview cannot have it. It opens on
+   * main/master against the current branch of the repository this panel shows.
    */
-  const openBranchReview = () => {
-    openTab({
-      type: "branch-review",
-      title: "Branch Review",
-      projectId: projectName ?? null,
-      closable: true,
-      metadata: { projectName },
-    });
+  const reviewBranch = () => {
+    if (projectName) {
+      void openBranchReview(projectName, gitRepo.gitUrl, gitRepo.isNested ? gitRepo.repo ?? undefined : undefined);
+    }
     onNavigate?.();
   };
 
@@ -626,7 +623,7 @@ export function GitStatusPanel({ metadata, tabId, onNavigate }: GitStatusPanelPr
               <Archive />
               Stash all changes
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={openBranchReview}>
+            <DropdownMenuItem onClick={reviewBranch}>
               <FileDiff />
               Review branch…
             </DropdownMenuItem>
