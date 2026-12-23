@@ -121,8 +121,10 @@ try {
   ok("1. the database card holds W's call");
 
   // 2. Another chat's message: queued behind the card, the sender told why; the card stays.
-  await sayS(CALL("ppm-sessions", "send_to_session", { session_id: w, message: "Status of the payroll fix?" }) + "
-" + CALL("ppm-sessions", "session_status", { session_ids: [w] }));
+  await sayS([
+    CALL("ppm-sessions", "send_to_session", { session_id: w, message: "Status of the payroll fix?" }),
+    CALL("ppm-sessions", "session_status", { session_ids: [w] }),
+  ].join(String.fromCharCode(10)));
   const sent = resultJson(lastCall("send_to_session"));
   assert.equal(sent.delivered, "queued", JSON.stringify(sent));
   assert.ok(String(sent.waitingBehindCard ?? "").includes("ppm:db_execute"), "the sender hears which card: " + JSON.stringify(sent));
