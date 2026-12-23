@@ -24,6 +24,11 @@ pub(crate) fn sessions_root() -> Option<PathBuf> {
 pub(crate) fn find(id: &str) -> Option<PathBuf> {
     locate(&sessions_root()?, id)
 }
+/// Every rollout of a Codex thread on this machine: one in each account's home the chat has run on (`localize`).
+pub(crate) fn copies(ppm_home: &Path, id: &str) -> Vec<PathBuf> {
+    let own = |path: &PathBuf| read_rollout_meta(path).is_some_and(|(thread, ..)| thread == id);
+    codex_session_roots(ppm_home).iter().filter_map(|root| locate(root, id)).filter(own).collect()
+}
 fn locate(root: &Path, id: &str) -> Option<PathBuf> {
     uuid::Uuid::parse_str(id).ok()?;
     let suffix = format!("-{id}.jsonl");

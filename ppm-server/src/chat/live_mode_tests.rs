@@ -52,20 +52,20 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
 "#;
 
-struct Fixture {
+pub(super) struct Fixture {
     _tmp: tempfile::TempDir,
-    server: Server,
-    sid: String,
+    pub(super) server: Server,
+    pub(super) sid: String,
     chat: DeliveryChat,
     events: broadcast::Receiver<Value>,
-    cli_dir: PathBuf,
+    pub(super) cli_dir: PathBuf,
 }
 
 async fn fixture(provider: &str) -> Fixture {
     fixture_with(provider, if provider == "codex" { FAKE_CODEX } else { FAKE_CLAUDE }).await
 }
 
-async fn fixture_with(provider: &str, script: &str) -> Fixture {
+pub(super) async fn fixture_with(provider: &str, script: &str) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("demo");
     std::fs::create_dir_all(&proj).unwrap();
@@ -107,7 +107,7 @@ impl Fixture {
         }
         panic!("waited for {what} in {name}: {:?}; chat {}", self.lines(name), self.chat.state());
     }
-    async fn until(&mut self, what: &str, mut done: impl FnMut(&Value) -> bool) -> Value {
+    pub(super) async fn until(&mut self, what: &str, mut done: impl FnMut(&Value) -> bool) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut seen = Vec::new();
         loop {
@@ -121,7 +121,7 @@ impl Fixture {
             }
         }
     }
-    fn send(&self, content: &str, mode: &str, client: &str) {
+    pub(super) fn send(&self, content: &str, mode: &str, client: &str) {
         self.chat
             .submit(json!({"type":"message","content":content,"permissionMode":mode,"clientMessageId":client,"_fromUserSocket":true}))
             .unwrap();
