@@ -428,6 +428,11 @@ impl CdpConnection {
     }
 }
 
+/// Whether a command's error says it ran out of time (`send_timeout`), rather than that Chrome refused it.
+pub(crate) fn timed_out(error: &str) -> bool {
+    error.contains(": timed out after ") || error.ends_with("the call's time was up")
+}
+
 fn dispatch_raw(raw: &str, pending: &PendingMap, events: &broadcast::Sender<CdpEvent>) {
     let Ok(msg) = serde_json::from_str::<Value>(raw) else {
         return;
