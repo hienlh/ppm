@@ -129,7 +129,7 @@ import { SettingsToolCard } from "./settings-tool-card";
 import { settingsToolCall } from "@/lib/settings-tool-call";
 import { DeviceToolDetails, DeviceToolSummary } from "./device-tool-card";
 import { deviceToolCall, deviceToolOf, tabToolCall } from "@/lib/tab-tool-call";
-import { DbToolSummary, DbToolDetails } from "./db-tool-card";
+import { DbToolSummary, DbToolDetails, firstLine } from "./db-tool-card";
 import { dbToolCall, dbToolOf } from "@/lib/db-tool-call";
 import { dbRowsBadge, ppmToolErrorLine, ppmToolIcon, ppmToolSummary } from "@/lib/ppm-tool-call";
 import { PpmToolLinks, PpmToolSummaryText, ppmToolChip } from "./ppm-tool-header";
@@ -552,8 +552,6 @@ export function ToolCard({
     </ToolLine>
   );
 }
-
-const firstLine = (text: string) => text.split("\n").find((l) => l.trim())?.trim() ?? "";
 
 /** Render one-line summary per tool type */
 function ToolSummary({ name, input }: { name: string; input: Record<string, unknown> }) {
