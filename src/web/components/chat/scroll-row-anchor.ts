@@ -47,7 +47,7 @@ export function rowContentTop(row: Element): number {
 }
 
 /** Index of the first row whose bottom is below `top`: rows are in document order, so a binary search. */
-function firstBelow(rows: ArrayLike<HTMLElement>, top: number): number {
+export function firstBelow(rows: ArrayLike<Pick<Element, "getBoundingClientRect">>, top: number): number {
   let lo = 0;
   let hi = rows.length;
   while (lo < hi) {

@@ -21,6 +21,7 @@ import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, use
 import type { ReplyReference } from "../../../shared/chat-reply";
 import type { WindowView } from "@/lib/history-window-model";
 import type { HistoryWindowControls } from "@/hooks/use-history-window";
+import { READER_HELD_EVENT } from "@/components/shared/code-block-keep-line";
 import { useScrollAnchorPin } from "@/hooks/use-scroll-anchor-pin";
 import { useEdgeSentinels } from "@/hooks/use-edge-sentinels";
 import { useHistoryWindowFocus } from "@/hooks/use-history-window-focus";
@@ -78,6 +79,12 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
   // unpinned: an image in an older page decoding after the page landed must not push it down.
   const pin = useScrollAnchorPin(scrollEl, () => setUnpins((n) => n + 1), undefined, READING_ANCHOR);
   useHistoryWindowFocus(scrollEl);
+  useEffect(() => {
+    if (!scrollEl) return;
+    const onHeld = () => pin.keepHere();
+    scrollEl.addEventListener(READER_HELD_EVENT, onHeld);
+    return () => scrollEl.removeEventListener(READER_HELD_EVENT, onHeld);
+  }, [scrollEl, pin]);
   const rows = useMemo(() => view.messages.filter(rendered), [view.messages]);
   // The page is read once, so a turn it read as running ends without it being told.
   const endedTurns = useRef(new Set<string>());
