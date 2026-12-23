@@ -1359,10 +1359,12 @@ impl Chats {
             }
         }
     }
-    /// `applyChatPermissionMode`: stores a chat's new mode under every id it has had, tells the open chat (its tabs adopt it,
-    /// `permission_mode_changed`), and restarts a live subprocess still in another mode at its first idle moment, so a turn
-    /// already running finishes in the mode it started in. Answers the chat's id and whether the subprocess restarted now,
-    /// will after its turn, or needs nothing.
+    /// `applyChatPermissionMode`: puts a chat's new mode in force and stores it under every id it has had, tells the open chat
+    /// (its tabs adopt it, `permission_mode_changed`), and hands it to a live subprocess, its running turn included, where its
+    /// provider can take it (`follow_mode_live`); one that cannot restarts at its first idle moment. The open chat has the
+    /// mode before its row is written, or a turn starting between the two would write its own mode over the pick (ppm/297).
+    /// A mode that could not be stored is an error; a lowering holds all the same for as long as the chat stays open.
+    /// Answers the chat's id and whether the subprocess restarted now, will after its turn, or needs nothing.
     pub(crate) async fn apply_permission_mode(
         &self,
         server: &Server,
@@ -1371,45 +1373,62 @@ impl Chats {
         announce: ModeAnnounce,
     ) -> Result<(String, ModeInForce), api::Failure> {
         let id = self.canonical_of(session);
-        let (store_id, chosen) = (id.clone(), mode.to_owned());
-        let aliases = api::db(server.clone(), move |db| {
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let aliases = super::permission_mode::mode_ids(&tx, &store_id)?;
-            for alias in &aliases {
-                tx.execute(
-                    "INSERT INTO chat_permission_modes(id,mode) SELECT id,?2 FROM chat_sessions WHERE id=?1
-                     ON CONFLICT(id) DO UPDATE SET mode=excluded.mode",
-                    rusqlite::params![alias, chosen],
-                )?;
-            }
-            tx.commit()?;
-            Ok(aliases)
-        })
-        .await?;
+        let known = id.clone();
+        let aliases = api::db(server.clone(), move |db| Ok(super::permission_mode::mode_ids(db, &known)?)).await.unwrap_or_else(|_| vec![id.clone()]);
         // An open chat is kept under its stored id, which an Antigravity or Cursor chat's listed id is not.
-        let open: Vec<String> =
-            self.entries().into_iter().filter_map(|(key, _)| key.rsplit_once('/').map(|(_, raw)| raw.to_owned())).collect();
-        let live = aliases.iter().find(|a| open.contains(a)).map_or(session, String::as_str);
-        let applied = self.put_mode_in_force(server, live, &id, mode, announce).await;
-        Ok((id, applied))
-    }
-    /// The live half of `applyChatPermissionMode`, for a mode already stored: the open chat adopts it and tells its tabs,
-    /// and a live subprocess takes it where its provider can (`follow_mode_live`), its running turn included; one that
-    /// cannot restarts at its first idle moment.
-    pub(crate) async fn put_mode_in_force(&self, server: &Server, session: &str, id: &str, mode: &str, announce: ModeAnnounce) -> ModeInForce {
-        let found = self.entries().into_iter().find(|(key, handle)| {
-            let Some((_, raw)) = key.rsplit_once('/') else { return false };
-            raw == session || raw == id || handle.preview.lock().unwrap().canonical.as_deref() == Some(id)
-        });
-        let Some((key, handle)) = found else { return ModeInForce::none() };
-        {
-            let mut state = handle.state.lock().unwrap();
-            state["permissionMode"] = json!(mode);
-            // Picked from this moment: a call the running CLI asks about before it answers is already judged by it.
-            if let Some(live) = &handle.preview.lock().unwrap().claude_live {
-                live.want(mode);
+        let find = || {
+            self.entries().into_iter().find(|(key, handle)| {
+                let raw = key.rsplit_once('/').map_or("", |(_, raw)| raw);
+                raw == session || aliases.iter().any(|a| a == raw) || handle.preview.lock().unwrap().canonical.as_deref() == Some(&*id)
+            })
+        };
+        let set = |(key, handle): (String, Handle)| {
+            let change = handle.set_mode(mode, announce)?;
+            Some((key, handle, change))
+        };
+        let open = match find() {
+            // A mode picked since the message came in stays.
+            Some(found) => match set(found) {
+                Some(open) => Some(open),
+                None => return Ok((id.clone(), ModeInForce::none())),
+            },
+            None => None,
+        };
+        #[cfg(test)]
+        if let Some((_, handle, _)) = &open {
+            test_hold(&handle.project_path, "pick before its row").await;
+        }
+        let written = {
+            let (aliases, mode) = (aliases.clone(), mode.to_owned());
+            let newest = open.as_ref().map(|(_, handle, change)| (handle.preview.clone(), change.rev));
+            api::db(server.clone(), move |db| {
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                // Whatever changed the chat's mode since writes the row itself.
+                if newest.is_some_and(|(preview, rev)| preview.lock().unwrap().mode_rev != rev) {
+                    return Ok(());
+                }
+                for alias in &aliases {
+                    tx.execute(
+                        "INSERT INTO chat_permission_modes(id,mode) SELECT id,?2 FROM chat_sessions WHERE id=?1
+                         ON CONFLICT(id) DO UPDATE SET mode=excluded.mode",
+                        rusqlite::params![alias, mode],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+        };
+        if let (Err(e), Some((_, handle, change))) = (&written, &open) {
+            if super::permission_mode::is_mode_raise(change.before.as_deref(), mode) {
+                handle.undo_mode(change);
+                return Err(api::Failure(e.0, e.1.clone()));
             }
         }
+        // A chat opened while the row was written may have read the old one.
+        let Some((key, handle, _)) = open.or_else(|| written.is_ok().then(|| find().and_then(set)).flatten()) else {
+            return written.map(|_| (id.clone(), ModeInForce::none()));
+        };
         match announce {
             ModeAnnounce::All => {
                 let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode}));
@@ -1418,9 +1437,10 @@ impl Chats {
             ModeAnnounce::Except(socket) => {
                 let _ = handle.events.send(json!({"type": "permission_mode_changed", "sessionId": id, "mode": mode, EXCEPT_SOCKET: socket}));
             }
-            ModeAnnounce::Silent => {}
+            ModeAnnounce::Message(_) => {}
         }
-        self.follow_mode_or_restart(server, &key, &handle, mode).await
+        let applied = self.follow_mode_or_restart(server, &key, &handle, mode).await;
+        written.map(|_| (id, applied))
     }
     /// `followModeOrRestart`: hands a mode already stored to the chat's live subprocess, or restarts it at its first idle
     /// moment when it cannot take it live.
@@ -1882,13 +1902,24 @@ pub(crate) struct CardPlace {
 /// runs, it already runs in the mode, or it took the mode live), else `now` or `after-turn`; `live` is what the running
 /// Who hears of a chat's new mode (`permission_mode_changed`). TS broadcasts it only for a change made outside the chat's
 /// tabs (`applyChatPermissionMode`); the picker tells every tab but its own, and a message that carries a mode tells none
-/// (the tab that sent it chose it, and the other tabs pick it up with the next greeting).
+/// (the tab that sent it chose it, and the other tabs pick it up with the next greeting). A message's mode is no pick: it holds
+/// for its own turn, and only while no mode was picked since the message came in (`Handle::last_pick` then).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModeAnnounce {
     All,
     Except(u64),
-    Silent,
+    Message(u64),
 }
+
+/// One change of a chat's mode, as `Handle::set_mode` made it.
+struct ModeChange {
+    rev: u64,
+    before: Option<String>,
+    before_pick: Option<(u64, String)>,
+}
+
+/// The newest mode pick a message comes after (`Handle::last_pick`).
+pub(super) const MODE_PICK: &str = "_modePick";
 
 /// A frame on a chat's events that every socket but the one named gets; the field never leaves the server.
 const EXCEPT_SOCKET: &str = "_exceptSocket";
@@ -1959,8 +1990,11 @@ async fn follow_mode_live(key: &str, handle: &Handle, mode: &str) -> Option<supe
             Some(switched)
         }
         // The chat's actor holds the running turn's app-server: it stops the turn at a safe point, or says the next turn
-        // starts in the mode when none runs.
-        Provider::Codex => {
+        // starts in the mode when none runs. `agy` asks PPM before each step, so only a mode of its own it must leave stops it.
+        Provider::Codex | Provider::Antigravity => {
+            if handle.provider == Provider::Antigravity && handle.state.lock().unwrap()["phase"].as_str().is_none_or(|p| p == "idle") {
+                return None;
+            }
             let (tx, reply_rx) = tokio::sync::oneshot::channel();
             let reply_id = {
                 let mut p = handle.preview.lock().unwrap();
@@ -1985,6 +2019,10 @@ async fn follow_mode_live(key: &str, handle: &Handle, mode: &str) -> Option<supe
             };
             if let Some(why) = reply["refused"].as_str() {
                 return Some(LiveSwitch::Refused(why.to_owned()));
+            }
+            // A raise inside `agy`'s turn waits for the next one.
+            if reply["took"] == "after_turn" {
+                return None;
             }
             let takes_effect = match reply["took"].as_str() {
                 Some("next_tool_call") => TakesEffect::NextToolCall,
@@ -2064,6 +2102,11 @@ struct Preview {
     /// Extension and REST messages waiting for the actor's verdict as they leave the channel (`CommandInbox::admit`).
     admissions: HashMap<u64, tokio::sync::oneshot::Sender<Result<(), String>>>,
     next_admission: u64,
+    /// Counts the changes of the chat's mode, a message's own included. What a change writes to the chat's row it writes only
+    /// while its count is still the last, so the row ends as the open chat does.
+    mode_rev: u64,
+    /// The newest mode picked for the chat (the picker, `session_set_mode`, …; never the one a message brings) and its count.
+    mode_pick: Option<(u64, String)>,
     /// The mode the provider's running turn started in (`entry.liveMode`); read only while the chat is not idle.
     live_mode: Option<String>,
     /// A mode the live subprocess took for a safe point and has not put in force yet (`entry.pendingLiveMode`): the turn
@@ -3134,10 +3177,53 @@ impl Handle {
         self.deleted.store(true, std::sync::atomic::Ordering::Release);
         self.deleted_signal.send_replace(true);
     }
-    pub(super) fn submit(&self,msg:Value)->crate::storage::Result<bool>{
+    /// The chat's mode from now on; one picked for the chat also holds for the messages that wait already. `None`: a mode was
+    /// picked after the message this one comes with.
+    fn set_mode(&self, mode: &str, from: ModeAnnounce) -> Option<ModeChange> {
+        let mut state = self.state.lock().unwrap();
+        let mut p = self.preview.lock().unwrap();
+        let picked = match from {
+            ModeAnnounce::Message(seen) if p.mode_pick.as_ref().is_some_and(|(rev, _)| *rev > seen) => return None,
+            ModeAnnounce::Message(_) => false,
+            _ => true,
+        };
+        let before = state["permissionMode"].as_str().map(str::to_owned);
+        state["permissionMode"] = json!(mode);
+        p.mode_rev += 1;
+        let (rev, before_pick) = (p.mode_rev, p.mode_pick.clone());
+        if picked {
+            p.mode_pick = Some((rev, mode.to_owned()));
+        }
+        // Picked from this moment: a call the running CLI asks about before it answers is already judged by it.
+        if let Some(live) = &p.claude_live {
+            live.want(mode);
+        }
+        Some(ModeChange { rev, before, before_pick })
+    }
+    /// Takes a change back that could not be stored, unless another came after it.
+    fn undo_mode(&self, change: &ModeChange) {
+        let mut state = self.state.lock().unwrap();
+        let mut p = self.preview.lock().unwrap();
+        if p.mode_rev != change.rev {
+            return;
+        }
+        state["permissionMode"] = json!(change.before);
+        p.mode_pick = change.before_pick.clone();
+        if let (Some(live), Some(before)) = (&p.claude_live, &change.before) {
+            live.want(before);
+        }
+    }
+    /// The newest pick a message comes after, which it carries as [`MODE_PICK`]: a later one wins over the message's own mode.
+    fn last_pick(&self) -> u64 {
+        self.preview.lock().unwrap().mode_pick.as_ref().map_or(0, |(rev, _)| *rev)
+    }
+    /// A message from a person's tab was stamped as it came in; any other (another chat's, a schedule's, an extension's, a
+    /// turn of PPM's own) is here.
+    pub(super) fn submit(&self,mut msg:Value)->crate::storage::Result<bool>{
         if self.is_deleted() {
             return Err("Session was deleted".into());
         }
+        if msg["type"]=="message" && msg[MODE_PICK].is_null() {msg[MODE_PICK]=json!(self.last_pick());}
         let queued=self.state.lock().unwrap()["phase"]!="idle" || self.commands.capacity()<self.commands.max_capacity();
         self.commands.try_send(msg)?;
         Ok(queued)
@@ -3280,7 +3366,7 @@ fn a_reply_reaches_the_lifecycle_text_once() {
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
-    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.remove("_modeChange");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.remove("_modeChange");obj.remove(MODE_PICK);obj.insert("_fromUserSocket".into(),Value::Bool(true));}
 }
 
 /// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
@@ -3402,12 +3488,34 @@ pub(crate) struct TestHoldAfterIdle {
     pub(crate) release: std::sync::atomic::AtomicBool,
 }
 #[cfg(test)]
-static TEST_HOLD_AFTER_IDLE: Mutex<Vec<(PathBuf, Arc<TestHoldAfterIdle>)>> = Mutex::new(Vec::new());
+static TEST_HOLDS: Mutex<Vec<(PathBuf, &'static str, Arc<TestHoldAfterIdle>)>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) fn hold_test_after_idle(folder: &std::path::Path) -> Arc<TestHoldAfterIdle> {
+    hold_test_at(folder, "after idle")
+}
+/// The same hold at another place (`test_hold`).
+#[cfg(test)]
+pub(crate) fn hold_test_at(folder: &std::path::Path, place: &'static str) -> Arc<TestHoldAfterIdle> {
     let hold = Arc::new(TestHoldAfterIdle::default());
-    TEST_HOLD_AFTER_IDLE.lock().unwrap().push((folder.to_path_buf(), hold.clone()));
+    TEST_HOLDS.lock().unwrap().push((folder.to_path_buf(), place, hold.clone()));
     hold
+}
+/// Stands still where `hold_test_at` asked, up to 10 s.
+#[cfg(test)]
+async fn test_hold(folder: &std::path::Path, place: &'static str) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let hold = {
+        let mut held = TEST_HOLDS.lock().unwrap();
+        held.iter().position(|(f, p, _)| f == folder && *p == place).map(|i| held.remove(i).2)
+    };
+    let Some(hold) = hold else { return };
+    hold.reached.store(true, SeqCst);
+    for _ in 0..5000 {
+        if hold.release.load(SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
 }
 
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
@@ -4552,6 +4660,8 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                 let _ = ws.send(Message::Text(json!({"type":"error","message":"Session was deleted"}).to_string().into())).await;
                                 return;
                             }
+                            // Before anything is waited for: a mode picked from here on is newer than the message's own.
+                            if let Some(obj)=v.as_object_mut(){obj.insert(MODE_PICK.into(),json!(h.last_pick()));}
                             // The reply, turn and task references the person attached and the images: checked, the references written into the message,
                             // the turn references granted to this chat's AI (browser frames only).
                             if let crate::tab_tools::Admitted::Reject(frame)=crate::tab_tools::admit_turn_refs(&server,&h.project,&h.project_path.to_string_lossy(),&session,h.provider.as_str(),&mut v,&grant_scope,has_query_origin).await{
@@ -4596,8 +4706,11 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                         let p=h.preview.lock().unwrap();
                                         state_mode.as_deref()!=Some(mode.as_str()) || (p.warm && p.target_mode()!=Some(mode.as_str()))
                                     };
+                                    #[cfg(test)]
+                                    test_hold(&h.project_path,"message before its mode").await;
                                     if differs {
-                                        match server.chats.apply_permission_mode(&server,&session,&mode,ModeAnnounce::Silent).await {
+                                        let seen=v[MODE_PICK].as_u64().unwrap_or(0);
+                                        match server.chats.apply_permission_mode(&server,&session,&mode,ModeAnnounce::Message(seen)).await {
                                             Ok((_,applied))=>log_info!("chat", "session={session} a message carried mode {mode}: restart={} live={:?}",applied.restart,applied.live),
                                             Err(e)=>log_warn!("chat", "session={session} could not save permission mode: {}",e.1),
                                         }
@@ -5987,22 +6100,10 @@ impl Turn {
         }
         self.claude_done(done);
     }
-    /// Test only: stands still where `hold_test_after_idle` asked, up to 10 s.
+    /// Test only: stands still where `hold_test_after_idle` asked.
     #[cfg(test)]
     async fn test_hold_after_idle(&self) {
-        use std::sync::atomic::Ordering::SeqCst;
-        let hold = {
-            let mut held = TEST_HOLD_AFTER_IDLE.lock().unwrap();
-            held.iter().position(|(f, _)| *f == self.cwd).map(|i| held.remove(i).1)
-        };
-        let Some(hold) = hold else { return };
-        hold.reached.store(true, SeqCst);
-        for _ in 0..5000 {
-            if hold.release.load(SeqCst) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        test_hold(&self.cwd, "after idle").await;
     }
     /// A turn's `done`, then `phase_changed` idle for the tabs already open (TS sets the phase idle after every
     /// provider's `done`). Every provider ends its turns here, not only Claude.
@@ -6155,22 +6256,65 @@ impl Turn {
         if fresh{self.publish_user_message(msg);}
         Ok(fresh)
     }
-    async fn store_mode(&self,msg:&Value)->io::Result<()> {
-        let Some(mode)=msg["permissionMode"].as_str() else{return Ok(())};
-        let id=self.id.clone();let selected=mode.to_owned();
-        // Before the database: a mode picked while that runs must not be written over afterwards.
-        self.state.lock().unwrap()["permissionMode"]=json!(mode);
+    /// The mode `msg` runs in: its own, or the one picked for the chat after it came in. `None`: it names none.
+    fn mode_of(p:&Preview,msg:&Value)->Option<String> {
+        let own=msg["permissionMode"].as_str().filter(|m|!m.is_empty())?;
+        let newer=p.mode_pick.as_ref().filter(|(rev,_)|msg[MODE_PICK].as_u64().is_some_and(|seen|seen<*rev));
+        Some(newer.map_or(own,|(_,mode)|mode).to_owned())
+    }
+    /// The mode this turn runs in, taken once, before its subprocess is opened, and stored: the message's ([`Self::mode_of`]),
+    /// else the chat's own, else `fallback`. From here on a pick is a change to this turn, and it finds the turn's mode as the
+    /// live one. A message for a chat in another mode than it was sent for is refused, and changes nothing.
+    async fn take_mode(&self,msg:&Value,fallback:Option<&str>)->io::Result<String> {
+        #[cfg(test)]
+        test_hold(&self.cwd,"turn before its mode").await;
+        let (mode,named)={
+            let mut state=self.state.lock().unwrap();
+            let mut p=self.preview.lock().unwrap();
+            let named=Self::mode_of(&p,msg);
+            let mode=named.as_deref().or(state["permissionMode"].as_str()).or(fallback).unwrap_or("bypassPermissions").to_owned();
+            if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=mode) {
+                return Err(io::Error::other("The target permission mode changed before delivery"));
+            }
+            p.live_mode=Some(live_mode_of(&self.project,&mode));
+            p.pending_live_mode=None;
+            if named.is_some() {
+                state["permissionMode"]=json!(mode);
+                p.mode_rev+=1;
+            }
+            (mode,named.is_some().then_some(p.mode_rev))
+        };
+        if let Some(rev)=named {
+            #[cfg(test)]
+            test_hold(&self.cwd,"turn before its row").await;
+            self.write_mode(&mode,rev).await?;
+        }
+        Ok(mode)
+    }
+    /// The chat's row, unless its mode changed since `rev`: that change writes it.
+    async fn write_mode(&self,mode:&str,rev:u64)->io::Result<()> {
+        let (id,mode,preview)=(self.id.clone(),mode.to_owned(),self.preview.clone());
         api::db(self.server.clone(),move|db|{
-            db.execute("INSERT OR REPLACE INTO chat_permission_modes VALUES(?,?)",[id,selected])?;
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if preview.lock().unwrap().mode_rev!=rev {return Ok(());}
+            tx.execute("INSERT OR REPLACE INTO chat_permission_modes VALUES(?,?)",[id,mode])?;
+            tx.commit()?;
             Ok(())
-        }).await.map_err(|e|io::Error::other(e.1))?;
-        Ok(())
+        }).await.map_err(|e|io::Error::other(e.1))
     }
     /// A message pushed into a running CLI went in because its mode was the one in force then. A switchable chat's mode
     /// is what was picked since, so the message's must not be written over it.
     async fn store_steered_mode(&self,msg:&Value,live:&super::live_mode::LiveMode)->io::Result<()> {
         if live.switchable {return Ok(())}
-        self.store_mode(msg).await
+        let (mode,rev)={
+            let mut state=self.state.lock().unwrap();
+            let mut p=self.preview.lock().unwrap();
+            let Some(mode)=Self::mode_of(&p,msg) else {return Ok(())};
+            state["permissionMode"]=json!(mode);
+            p.mode_rev+=1;
+            (mode,p.mode_rev)
+        };
+        self.write_mode(&mode,rev).await
     }
     /// A mode picked while this turn's CLI was starting reached no CLI. Called once it can be switched: the pick holds
     /// for its calls at once, and the CLI is asked without holding the loop that reads the answer.
@@ -6186,6 +6330,13 @@ impl Turn {
         let Some((key,handle))=self.server.chats.entries().into_iter().find(|(_,handle)|Arc::ptr_eq(&handle.preview,&self.preview)) else {return};
         let server=self.server.clone();
         tokio::spawn(async move {server.chats.follow_mode_or_restart(&server,&key,&handle,&mode).await;});
+    }
+    /// The turn was stopped for `mode`: the chat goes on in it. The continue names no mode, so one picked before it runs holds.
+    fn continue_in_mode(&mut self,mode:&str) {
+        self.mode_continue=Some(json!({
+            "type":"message","content":super::live_mode::continue_message(mode),
+            "priority":"next","_providerContinue":true,"_modeChange":true,
+        }));
     }
     async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
         #[allow(unused_mut)]
@@ -6280,18 +6431,19 @@ impl Turn {
         }).await.map_err(|e|io::Error::other(e.1))?;
         let provider = &ai["providers"]["claude"];
         let own_live=own.as_ref().and_then(|p|p.live.clone());
-        let stored=own_live.as_ref().map(|l|l.cli()).or_else(||self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned));
-        let mode = match msg.get("permissionMode") {
-            None => stored.as_deref().or(provider["permission_mode"].as_str()).unwrap_or("bypassPermissions"),
-            Some(value) => value.as_str().unwrap_or(""),
+        let known=|mode:&str|matches!(mode, "default" | "acceptEdits" | "plan" | "bypassPermissions");
+        let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"Invalid permission mode");
+        if msg.get("permissionMode").is_some_and(|v|!v.as_str().is_some_and(known)) {return Err(invalid());}
+        let mode=if own_turn {
+            // The CLI's own turn goes on in the mode that CLI is in.
+            let now=own_live.as_ref().map(|l|l.cli()).or_else(||self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned));
+            now.unwrap_or_else(||provider["permission_mode"].as_str().unwrap_or("bypassPermissions").to_owned())
+        } else {
+            self.take_mode(&msg,provider["permission_mode"].as_str()).await?
         };
-        if !matches!(mode, "default" | "acceptEdits" | "plan" | "bypassPermissions") {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid permission mode"));
-        }
-        if !own_turn {self.store_mode(&msg).await?;}
-        if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
+        let mode=mode.as_str();
+        if !known(mode) {return Err(invalid());}
         let selected_mode=mode;
-        if !own_turn {let mut p=self.preview.lock().unwrap();p.live_mode=Some(live_mode_of(&self.project,mode));p.pending_live_mode=None;}
         let restricted = self.project == "__assistant__";
         let (assistant_model, assistant_effort) = if restricted {
             crate::assistant::persona::provider_defaults(&assistant_cfg, "claude")
@@ -8932,13 +9084,12 @@ impl Turn {
             .or(assistant_effort.as_deref())
             .or(codex_effort.as_deref())
             .map(str::to_owned);
-        let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
-        let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
-        if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
-        {let mut p=self.preview.lock().unwrap();p.live_mode=Some(live_mode_of(&self.project,active_mode));p.pending_live_mode=None;}
+        if let Err(e)=crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),is_assistant,false) {self.emit(json!({"type":"error","message":e.1}));return Ok(());}
+        let mode=self.take_mode(&msg,mode.as_deref()).await?;
+        let active_mode=mode.as_str();
         // Bypass brings its commands to PPM for the hard limits only while the switch is on when the thread starts.
         let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server, design);
-        let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass){
+        let mut params=match crate::codex::permission(None,Some(active_mode),is_assistant,codex_limits_in_bypass){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
         // Codex offers its blocking `request_user_input` only in Plan mode unless the thread turns this on; PPM never
@@ -9050,7 +9201,6 @@ impl Turn {
             }).await.map_err(|e|io::Error::other(e.1))?;
             self.emit(json!({"type":"session_migrated","oldSessionId":self.id,"newSessionId":canonical}));
         }
-        self.store_mode(&msg).await?;
         // A refusal to act on before reading on: an `error` notification's params, or turn/start's own
         // error (then `true`), which the reference treats the same way.
         let codex_turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
@@ -9256,7 +9406,7 @@ impl Turn {
                         let explicit_now = cmd["type"] == "message" && cmd["priority"] == "now";
                         let prio = if cmd["type"] == "message" { MessagePriority::of_message(&cmd) } else { Some(MessagePriority::Now) };
                         if cmd["type"]=="message" {
-                            if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), self.project=="__assistant__", false) {
+                            if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), Some(active_mode), is_assistant, false) {
                                 self.emit(json!({"type":"error","message":error.1}));
                                 continue;
                             }
@@ -9712,10 +9862,7 @@ impl Turn {
                                     if p.pending_live_mode.as_deref()==Some(stop_mode.as_str()) {p.pending_live_mode=None;}
                                 }
                                 if sent && !stopped && self.queue.is_empty() {
-                                    self.mode_continue=Some(json!({
-                                        "type":"message","content":super::live_mode::continue_message(&stop_mode),
-                                        "permissionMode":stop_mode,"priority":"next","_providerContinue":true,"_modeChange":true,
-                                    }));
+                                    self.continue_in_mode(&stop_mode);
                                 } else if sent {
                                     log_info!("chat", "session={} mode {stop_mode}: a message already continues the chat, no continue sent",self.id);
                                 }
@@ -9851,7 +9998,8 @@ impl Turn {
         let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
 
         self.state.lock().unwrap()["turnStop"] = Value::Null;
-        self.store_mode(&msg).await?;
+        // Never the one `agy` last ran in: a change made since is only stored, for the chat or its project (ppm/190).
+        let turn_mode = self.take_mode(&msg, cfg["permission_mode"].as_str()).await?;
 
         // Drop a warm ACP client if it died while idle between turns.
         if let Some(ref mut live) = self.acp {
@@ -10278,26 +10426,12 @@ impl Turn {
         }
 
         // Apply permission mode & model/mode settings before sending the prompt.
-        let stored_perm = self.state.lock().unwrap()["permissionMode"]
-            .as_str()
-            .map(str::to_owned);
-        let cfg_perm = cfg["permission_mode"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| Some("bypassPermissions".into()));
         let cfg_model = cfg["model"].as_str().map(str::to_owned);
         let cfg_effort = cfg["effort"].as_str().map(str::to_owned);
 
         let (acp_session_id, active_model, rpc) = {
             let live = self.acp.as_mut().unwrap();
-            let chosen_perm = msg["permissionMode"]
-                .as_str()
-                .map(str::to_owned)
-                // Never the one `agy` last ran in: a change made since is only stored, for the chat or its project (ppm/190).
-                .or(stored_perm)
-                .or(cfg_perm);
-            self.preview.lock().unwrap().live_mode = chosen_perm.as_deref().map(|m| live_mode_of(&self.project, m));
-            live.permission_mode = chosen_perm;
+            live.permission_mode = Some(turn_mode.clone());
 
             let agy_ref = live.agy_models.as_ref().or(stored_models.as_ref());
             let wanted_model = resolve_model_id(
@@ -10405,6 +10539,39 @@ impl Turn {
         let mut tools = std::mem::take(&mut live.out_of_turn_tools);
         let mut turn_usage: Option<Value> = None;
         let mut pending_perms: HashMap<String, PendingAgyApproval> = HashMap::new();
+        // The tool call each card is about: it has not started (`live_mode::at_safe_point`).
+        let mut perm_calls: HashMap<String, String> = HashMap::new();
+        // A new mode `agy` itself has to run in, waiting for a safe point, and whether the turn was cancelled for it; how long
+        // `agy` has to end the turn then; and whether it did, so the chat goes on in the new mode.
+        let mut mode_stop = None::<(String, bool)>;
+        let mut stop_deadline = None::<tokio::time::Instant>;
+        let mut goes_on = false;
+        // As a Codex turn is stopped (`stop_at_safe_point` there): a call still waiting for its card is refused with the turn.
+        macro_rules! stop_at_safe_point {() => {
+            if let Some((stop_mode, false)) = mode_stop.clone() {
+                let waiting: std::collections::HashSet<String> = pending_perms.keys().filter_map(|k| perm_calls.get(k).cloned()).collect();
+                if super::live_mode::at_safe_point(tools.started.difference(&tools.finished), &waiting) {
+                    log_info!("chat", "session={} safe point reached: stopping the turn for mode {stop_mode}", self.id);
+                    mode_stop = Some((stop_mode, true));
+                    stop_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(CANCEL_GRACE_MS));
+                    let declines = pending_perms.drain().map(|(id, entry)| (id, entry.rpc_id)).collect::<Vec<_>>();
+                    let rpc = live.client.rpc.clone();
+                    let _ = decline_owned(
+                        declines,
+                        |rpc_id| {
+                            let answered = rpc.respond_owned(rpc_id, json!({"outcome": {"outcome": "cancelled"}}));
+                            async move { answered.await.map_err(io::Error::other) }
+                        },
+                        None,
+                        &self.live_card(),
+                        "mode_changed",
+                        OnFailure::Continue,
+                    )
+                    .await;
+                    live.client.rpc.notify("session/cancel", json!({"sessionId": acp_session_id})).await;
+                }
+            }
+        }}
         let cwd_str = self.cwd.to_string_lossy().into_owned();
         let is_extension_turn = msg["_extension"].is_string();
         let unattended_turn = crate::assistant::full_mode::TurnOrigin::of_message(&msg).is_unattended();
@@ -10468,6 +10635,7 @@ impl Turn {
                                             self.emit(ev);
                                         }
                                     }
+                                    stop_at_safe_point!();
                                 }
                             }
                         }
@@ -10484,7 +10652,16 @@ impl Turn {
                                 .and_then(Value::as_array)
                                 .cloned()
                                 .unwrap_or_default();
-                            if live.permission_mode.as_deref() == Some("bypassPermissions") {
+                            if mode_stop.as_ref().is_some_and(|(_, sent)| *sent) {
+                                if live.client.rpc.respond(req_id, json!({"outcome": {"outcome": "cancelled"}})).await.is_err() {
+                                    keep_alive = false;
+                                }
+                                continue;
+                            }
+                            // The turn's mode or the chat's, whichever is stricter: a lowering holds from the moment it is picked.
+                            let chat_mode = self.state.lock().unwrap()["permissionMode"].as_str().filter(|_| !is_assistant).map(str::to_owned);
+                            let judged = super::permission_mode::stricter(live.permission_mode.as_deref(), chat_mode.as_deref());
+                            if judged == Some("bypassPermissions") {
                                 if live.client.rpc.respond(req_id, permission_outcome(&options, true)).await.is_err() {
                                     keep_alive = false;
                                 }
@@ -10499,6 +10676,9 @@ impl Turn {
                                 continue;
                             }
                             let key = uuid::Uuid::new_v4().to_string();
+                            if let Some(call) = params["toolCall"]["toolCallId"].as_str() {
+                                perm_calls.insert(key.clone(), call.to_owned());
+                            }
                             if !is_assistant && tool != "AskUserQuestion" {
                                 if let Some(matched) = super::remembered_approvals::rule_for(
                                     &self.server,
@@ -10561,6 +10741,7 @@ impl Turn {
                                 ev["remember"] = rem;
                             }
                             self.approval(ev, is_extension_turn);
+                            stop_at_safe_point!();
                         }
                         Some(AcpIncoming::Closed { code, last_stderr }) => {
                             keep_alive = false;
@@ -10645,8 +10826,11 @@ impl Turn {
                                 turn_usage = Some(u);
                             }
                             if in_flight == 0 {
+                                goes_on = true;
+                                let cut = mode_stop.as_ref().is_some_and(|(_, sent)| *sent);
                                 for ev in stop_reason_events(
-                                    val["stopReason"].as_str(),
+                                    // A turn PPM stopped for a new mode ended as it should (as a Codex one's does).
+                                    val["stopReason"].as_str().filter(|why| !cut || *why != "cancelled"),
                                     &acp_session_id,
                                     turn_usage.as_ref(),
                                 ) {
@@ -10679,6 +10863,14 @@ impl Turn {
                             }
                         }
                     }
+                }
+                // `agy` did not end the cancelled turn: a new one takes the chat on, as after a Stop.
+                () = async { tokio::time::sleep_until(stop_deadline.unwrap()).await }, if stop_deadline.is_some() => {
+                    log_warn!("chat", "session={} Antigravity did not end its turn for the new mode; starting it again", self.id);
+                    keep_alive = false;
+                    goes_on = true;
+                    self.claude_done(json!({"type": "done", "sessionId": acp_session_id, "resultSubtype": "success"}));
+                    break 'turn;
                 }
                 cmd = rx.recv(false) => {
                     let Some(v) = cmd else {
@@ -10794,6 +10986,35 @@ impl Turn {
                             self.stopped_idle();
                             break 'turn;
                         }
+                        // A lowering is judged by PPM from the pick on (`stricter` above). The turn stops only where `agy` would not
+                        // ask at all: it has to be told to plan, or to leave Accept edits, and takes that between turns.
+                        Some("live_mode") => {
+                            let new_mode = v["mode"].as_str().unwrap_or("").to_owned();
+                            let sent = mode_stop.as_ref().is_some_and(|(_, sent)| *sent);
+                            let held = live.mode_id.as_deref().is_some_and(|now| {
+                                let wanted = acp_mode_for(Some(&new_mode));
+                                now != wanted && (wanted == "plan" || now == "accept-edits")
+                            });
+                            let reply = if is_assistant {
+                                json!({"refused": "a PPM Assistant chat runs under its own policy"})
+                            } else if sent {
+                                mode_stop = Some((new_mode, true));
+                                json!({"took": "safe_point"})
+                            } else if super::permission_mode::is_mode_raise(live.permission_mode.as_deref(), &new_mode) {
+                                mode_stop = None;
+                                self.preview.lock().unwrap().pending_live_mode = None;
+                                json!({"took": "after_turn"})
+                            } else if held {
+                                self.preview.lock().unwrap().pending_live_mode = Some(new_mode.clone());
+                                mode_stop = Some((new_mode, false));
+                                stop_at_safe_point!();
+                                json!({"took": "safe_point"})
+                            } else {
+                                mode_stop = None;
+                                json!({"took": "next_tool_call"})
+                            };
+                            self.reply_take_back(&v, reply);
+                        }
                         // Like Codex, an agy entry stays PPM's until it is sent (TS: not native).
                         Some("queue_take_back") => self.take_back_held(&v),
                         Some("message" | "queue_send_now") => {
@@ -10845,6 +11066,11 @@ impl Turn {
             }
         }
 
+        if let Some((stop_mode, true)) = mode_stop {
+            if goes_on && self.queue.is_empty() {
+                self.continue_in_mode(&stop_mode);
+            }
+        }
         // A vault value handed to this chat is taken out of agy's own store (transcripts, both databases and the
         // summaries files) once the turn has settled, as Claude's and Codex's transcripts are (ppm/92).
         store_scrub.fire();
@@ -10959,22 +11185,13 @@ impl Turn {
         .map_err(|e| io::Error::other(e.1))?;
 
         self.state.lock().unwrap()["turnStop"] = Value::Null;
-        self.store_mode(&msg).await?;
+        let perm = self.take_mode(&msg, cfg["permission_mode"].as_str()).await?;
+        let perm = Some(perm.as_str());
 
         let cwd_str = self.cwd.to_string_lossy().into_owned();
         let is_resume = known_cli_id.is_some() || find_store_db(&self.id, Some(&cwd_str)).is_some();
         let target_id = known_cli_id.unwrap_or_else(|| self.id.clone());
 
-        let stored_perm = self.state.lock().unwrap()["permissionMode"]
-            .as_str()
-            .map(str::to_owned);
-        let perm = msg["permissionMode"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or(stored_perm.as_deref())
-            .or(cfg["permission_mode"].as_str())
-            .or(Some("bypassPermissions"));
-        self.preview.lock().unwrap().live_mode = perm.map(|m| live_mode_of(&self.project, m));
         let model = cfg["model"].as_str().filter(|s| !s.is_empty());
         let initial_ctx = self.prepare_shared_context(&msg, design, extension).await;
         let content = msg["content"].as_str().unwrap_or("");

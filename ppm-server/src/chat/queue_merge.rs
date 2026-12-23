@@ -33,9 +33,9 @@ fn parts(msg: &Value) -> Parts {
 }
 
 /// The settings a turn runs with: messages that differ in any of them never share a turn (a native push would run under
-/// the other's grant, as the steering loops already refuse).
-fn turn_picks(msg: &Value) -> [&Value; 4] {
-    [&msg["permissionMode"], &msg["model"], &msg["effort"], &msg["thinking"]]
+/// the other's grant, as the steering loops already refuse). A mode picked between two messages holds for the first only.
+fn turn_picks(msg: &Value) -> [&Value; 5] {
+    [&msg["permissionMode"], &msg[super::socket::MODE_PICK], &msg["model"], &msg["effort"], &msg["thinking"]]
 }
 
 /// A message that can go out inside another: one the person typed in a PPM tab, that is not a slash command, which

@@ -15,7 +15,7 @@
 //!   its MCP setup made for it: there is nothing to respawn.
 //! - A PPM Assistant chat and a chat an extension bound with a tool policy are never switched: their policy decides.
 
-use super::permission_mode::rank;
+use super::permission_mode::stricter;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -46,7 +46,7 @@ struct Modes {
 
 impl Modes {
     fn judged(&self) -> &str {
-        if rank(Some(&self.wanted)) < rank(Some(&self.cli)) { &self.wanted } else { &self.cli }
+        stricter(Some(&self.cli), Some(&self.wanted)).unwrap_or(&self.cli)
     }
 }
 

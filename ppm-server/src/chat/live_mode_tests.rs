@@ -10,24 +10,34 @@ const FAKE_CODEX: &str = include_str!("../../../tests/e2e/fixtures/mode-switch-f
 
 /// Antigravity (ACP): a prompt holding `ASK` asks `session/request_permission` for `make build` and ends its turn once
 /// answered (or on `session/cancel`), one holding `HOLD` too first waits for the file `go`; every message PPM sends is
-/// written to `requests.jsonl`.
+/// written to `requests.jsonl`. `STAND-BY` stays open until it is cancelled; `TOOL-9` runs a tool call until the file `go` is
+/// there (and leaves the file `cut` when it was cancelled meanwhile), then stands by; `DEAF-9` never ends its turn.
 const FAKE_AGY_PERMISSION: &str = r#"#!/usr/bin/python3
-import json, os, sys, time, uuid
+import json, os, queue, sys, threading, time, uuid
 here = os.path.dirname(os.path.abspath(__file__))
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 held = None
-for line in sys.stdin:
-    m = json.loads(line)
-    with open(os.path.join(here, "requests.jsonl"), "a") as f:
-        f.write(json.dumps(m) + "\n")
+deaf = False
+inbox = queue.Queue()
+def reader():
+    for line in sys.stdin:
+        with open(os.path.join(here, "requests.jsonl"), "a") as f:
+            f.write(json.dumps(json.loads(line)) + "\n")
+        inbox.put(json.loads(line))
+    inbox.put(None)
+threading.Thread(target=reader, daemon=True).start()
+while True:
+    m = inbox.get()
+    if m is None:
+        break
     rid, method, p = m.get("id"), m.get("method"), m.get("params") or {}
     if method is None and rid == "perm-1":
         if held is not None:
             send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "end_turn"}}); held = None
         continue
     if method == "session/cancel":
-        if held is not None:
+        if held is not None and not deaf:
             send({"jsonrpc": "2.0", "id": held, "result": {"stopReason": "cancelled"}}); held = None
         continue
     if rid is None or method is None:
@@ -41,7 +51,17 @@ for line in sys.stdin:
         text = "\n".join(b.get("text", "") for b in (p.get("prompt") or []) if b.get("type") == "text")
         while "HOLD" in text and not os.path.exists(os.path.join(here, "go")):
             time.sleep(0.02)
-        if "ASK" in text:
+        if "TOOL-9" in text:
+            call = {"toolCallId": "t-9", "title": "make test", "kind": "execute", "rawInput": {"command": "make test"}}
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p.get("sessionId"), "update": dict(call, sessionUpdate="tool_call", status="in_progress")}})
+            while not os.path.exists(os.path.join(here, "go")):
+                time.sleep(0.02)
+            if any(x and x.get("method") == "session/cancel" for x in list(inbox.queue)):
+                open(os.path.join(here, "cut"), "w").close()
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p.get("sessionId"), "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t-9", "status": "completed"}}})
+        if "TOOL-9" in text or "STAND-BY" in text or "DEAF-9" in text:
+            held, deaf = rid, "DEAF-9" in text
+        elif "ASK" in text:
             held = rid
             send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {"sessionId": p.get("sessionId"),
                 "toolCall": {"toolCallId": "t-1", "title": "make build", "kind": "execute", "rawInput": {"command": "make build"}},
@@ -482,17 +502,15 @@ async fn an_antigravity_chat_is_not_raised_before_its_card_is_allowed() {
 /// Lowered while a turn runs: that turn ends in the mode it began in, as in the reference, and the very next one, already
 /// waiting behind it, asks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_antigravity_chat_lowered_mid_turn_asks_in_the_turn_after() {
+async fn an_antigravity_chat_lowered_mid_turn_asks_from_its_next_command_on() {
     let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
     f.send("HOLD then ASK", "bypassPermissions", "c-1");
     f.until_lines("requests.jsonl", "the held prompt", 1, |r| r["method"] == "session/prompt").await;
     let applied = f.change_mode("default").await;
-    assert_eq!((applied.restart, took(&applied)), ("none", None));
+    assert_eq!((applied.restart, took(&applied)), ("none", Some((TakesEffect::NextToolCall, false))));
     f.send_mode_less("a schedule", "ASK may I", "default").await;
     std::fs::write(f.cli_dir.join("go"), "").unwrap();
-    let first = f.until("the held turn's end", |e| e["type"] == "approval_request" || e["type"] == "done").await;
-    assert_eq!(first["type"], "done", "the running turn keeps its mode");
-    assert_eq!(agy_answer(&f), Some(json!({"outcome":{"outcome":"selected","optionId":"yes"}})));
+    assert!(f.agy_asked("the running turn").await, "the running turn kept its mode");
     assert!(f.agy_asked("the turn behind it").await, "the next command ran without asking");
     assert_eq!(f.requests("initialize").len(), 1, "the same agy ran both turns");
 }
@@ -556,13 +574,13 @@ async fn only_a_change_from_outside_the_chat_s_tabs_is_announced_to_all_of_them(
         }
         found
     };
-    for (mode, announce) in [("plan", ModeAnnounce::Silent), ("acceptEdits", ModeAnnounce::Except(7)), ("default", ModeAnnounce::All)] {
+    for (mode, announce) in [("plan", ModeAnnounce::Message(0)), ("acceptEdits", ModeAnnounce::Except(7)), ("default", ModeAnnounce::All)] {
         f.server.chats.apply_permission_mode(&f.server, &f.sid, mode, announce).await.unwrap();
         // The mode is the chat's either way.
         assert_eq!(f.chat.state()["permissionMode"], mode);
         let frames = announced(&mut f);
         match announce {
-            ModeAnnounce::Silent => assert!(frames.is_empty(), "{frames:?}"),
+            ModeAnnounce::Message(_) => assert!(frames.is_empty(), "{frames:?}"),
             ModeAnnounce::Except(socket) => {
                 assert_eq!(frames.len(), 1);
                 let frame = frames[0].clone();
@@ -1180,4 +1198,332 @@ async fn a_bypass_message_sent_while_the_raise_is_unanswered_does_not_join_the_s
     f.until_lines("users.jsonl", "the message", 2, |_| true).await;
     f.idle().await;
     assert_eq!(f.stored_mode(), "bypassPermissions");
+}
+
+/// ppm/297: the newest of a message's mode and the modes picked for the chat holds, whenever the turn starts.
+mod mode_picks {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    const BYPASS: &str = "bypassPermissions";
+
+    impl Fixture {
+        fn send_later(&self, content: &str, mode: &str, client: &str) {
+            self.chat
+                .submit(json!({"type":"message","content":content,"permissionMode":mode,"clientMessageId":client,"_fromUserSocket":true,"priority":"later"}))
+                .unwrap();
+        }
+        /// A message as a person's tab brings it: its mode is the chat's as it comes in.
+        async fn come_in(&self, content: &str, mode: &str, client: &str) {
+            let seen = self.handle().last_pick();
+            self.server.chats.apply_permission_mode(&self.server, &self.sid, mode, ModeAnnounce::Message(seen)).await.unwrap();
+            self.send_later(content, mode, client);
+        }
+        fn handle(&self) -> Handle {
+            self.server.chats.handle(&format!("demo/{}", self.sid)).expect("live chat")
+        }
+        /// The open chat's mode and the stored one.
+        fn modes(&self) -> (String, String) {
+            (self.chat.state()["permissionMode"].as_str().unwrap_or("").to_owned(), self.stored_mode())
+        }
+        fn policies(&self) -> Vec<Value> {
+            self.requests("thread/start").iter().chain(self.requests("thread/resume").iter()).map(|r| policy(r).0).collect()
+        }
+        fn hold(&self, place: &'static str) -> std::sync::Arc<TestHoldAfterIdle> {
+            hold_test_at(&self.handle().project_path, place)
+        }
+        async fn prompts(&self, n: usize) -> Vec<Value> {
+            self.until_lines("requests.jsonl", "the prompts", n, |r| r["method"] == "session/prompt").await
+        }
+        fn row(&self) -> crate::storage::Db {
+            crate::storage::open_known(&self.server.home, Some(self.server.db_id)).unwrap()
+        }
+    }
+
+    async fn reached(hold: &TestHoldAfterIdle) {
+        for _ in 0..2000 {
+            if hold.reached.load(SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("nobody came to the hold");
+    }
+
+    fn both(mode: &str) -> (String, String) {
+        (mode.to_owned(), mode.to_owned())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_antigravity_message_runs_in_the_mode_picked_since() {
+        for (from, to) in [(BYPASS, "default"), ("default", BYPASS)] {
+            let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+            f.send("HOLD", from, "c-1");
+            f.prompts(1).await;
+            f.send_later("ASK may I", from, "c-2");
+            f.change_mode(to).await;
+            f.file("go");
+            f.until("the first turn's end", |e| e["type"] == "done").await;
+            assert_eq!((f.agy_asked("the queued turn").await, f.modes()), (to == "default", both(to)), "{from} to {to}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_claude_message_runs_in_the_mode_picked_since() {
+        let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+        f.send("LOWER", BYPASS, "c-1");
+        f.until_lines("answers.jsonl", "the Bypass call", 1, |_| true).await;
+        f.send_later("again", BYPASS, "c-2");
+        f.change_mode("default").await;
+        f.file("go");
+        f.r2_waits_on_a_card().await;
+        let next = f.until("the queued turn", |e| e["type"] == "approval_request" || e["type"] == "done").await;
+        assert_eq!((next["type"].as_str(), f.modes()), (Some("approval_request"), both("default")), "answers {:?}", f.lines("answers.jsonl"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_codex_message_runs_in_the_mode_picked_since() {
+        let mut f = fixture("codex").await;
+        f.send("TOOL", BYPASS, "c-1");
+        f.until_lines("inputs.jsonl", "the turn", 1, |_| true).await;
+        f.send_later("the queued one", BYPASS, "c-2");
+        f.change_mode("default").await;
+        f.until_lines("inputs.jsonl", "the queued turn", 1, |l| l["text"].as_str().is_some_and(|t| t.contains("the queued one"))).await;
+        f.idle().await;
+        assert_eq!((f.policies().last(), f.modes()), (Some(&json!("untrusted")), both("default")), "{:?}", f.policies());
+        // A message sent after the pick is newer than it.
+        f.send("the last one", BYPASS, "c-3");
+        f.until_lines("inputs.jsonl", "the last turn", 1, |l| l["text"].as_str().is_some_and(|t| t.contains("the last one"))).await;
+        f.idle().await;
+        assert_eq!((f.policies().last(), f.modes()), (Some(&json!("never")), both(BYPASS)));
+    }
+
+    /// A message's own mode is its turn's alone: the one that came in behind it does not move it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_waiting_messages_each_run_in_their_own_mode() {
+        let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+        f.send("HOLD", "default", "c-1");
+        f.prompts(1).await;
+        f.come_in("ASK the first", "default", "c-2").await;
+        f.come_in("ASK the second", BYPASS, "c-3").await;
+        f.file("go");
+        f.until("the first turn's end", |e| e["type"] == "done").await;
+        assert!(f.agy_asked("the message sent in Ask").await);
+        assert!(!f.agy_asked("the message sent in Bypass").await);
+        assert_eq!(f.modes(), both(BYPASS));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mode_picked_while_codex_starts_holds() {
+        let slow = FAKE_CODEX.replacen("    if method == \"initialize\":\n", "    if method == \"initialize\":\n        import time\n        while not os.path.exists(os.path.join(here, \"go\")):\n            time.sleep(0.02)\n", 1);
+        assert_ne!(slow, FAKE_CODEX);
+        let mut f = fixture_with("codex", &slow).await;
+        f.send("TOOL", BYPASS, "c-1");
+        f.until_lines("requests.jsonl", "the start", 1, |r| r["method"] == "initialize").await;
+        let pick = f.pick("default");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.file("go");
+        pick.await.unwrap();
+        f.until_lines("inputs.jsonl", "the turn in the new mode", 2, |_| true).await;
+        f.idle().await;
+        assert_eq!((f.policies().last(), f.modes()), (Some(&json!("untrusted")), both("default")), "{:?}", f.policies());
+    }
+
+    /// The turn before ran in Ask, so Ask looked like the mode already in force.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pick_of_the_last_turns_mode_holds_for_the_codex_turn_about_to_start() {
+        let mut f = fixture("codex").await;
+        f.send("one", "default", "c-1");
+        f.until_lines("inputs.jsonl", "the first turn", 1, |_| true).await;
+        f.idle().await;
+        let hold = f.hold("turn before its mode");
+        f.send("two", BYPASS, "c-2");
+        reached(&hold).await;
+        f.change_mode("default").await;
+        hold.release.store(true, SeqCst);
+        f.until_lines("inputs.jsonl", "the second turn", 2, |_| true).await;
+        f.idle().await;
+        assert_eq!((f.policies().last(), f.modes()), (Some(&json!("untrusted")), both("default")), "{:?}", f.policies());
+    }
+
+    /// The row a turn writes at its start must not land on a mode picked meanwhile, nor a pick's row on nothing newer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_row_ends_as_the_open_chat_whichever_is_written_last() {
+        for provider in ["codex", "antigravity"] {
+            let mut f = if provider == "codex" { fixture(provider).await } else { fixture_with(provider, FAKE_AGY_PERMISSION).await };
+            f.change_mode(BYPASS).await;
+            let hold = f.hold("turn before its row");
+            f.send("one", BYPASS, "c-1");
+            reached(&hold).await;
+            let pick = f.pick("default");
+            for _ in 0..400 {
+                if f.modes() == both("default") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            hold.release.store(true, SeqCst);
+            pick.await.unwrap();
+            f.idle().await;
+            assert_eq!(f.modes(), both("default"), "{provider}: a turn's row after the pick's");
+        }
+        // The pick holds the chat before its row is there: a message that waits already takes it, and nothing undoes it.
+        let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+        f.send("HOLD", BYPASS, "c-1");
+        f.prompts(1).await;
+        f.send_later("ASK may I", BYPASS, "c-2");
+        let hold = f.hold("pick before its row");
+        let pick = f.pick("default");
+        reached(&hold).await;
+        f.file("go");
+        f.until("the first turn's end", |e| e["type"] == "done").await;
+        let asked = f.agy_asked("the queued turn").await;
+        hold.release.store(true, SeqCst);
+        pick.await.unwrap();
+        assert_eq!((asked, f.modes()), (true, both("default")));
+    }
+
+    /// A mode that cannot be stored is an error. A lowering holds for the open chat all the same, a raise does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mode_that_cannot_be_stored_is_an_error_and_only_a_lowering_holds() {
+        let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+        f.send("HOLD then ASK", BYPASS, "c-1");
+        f.prompts(1).await;
+        f.row().execute("ALTER TABLE chat_permission_modes RENAME TO kept", []).unwrap();
+        for (mode, stays) in [("default", "default"), (BYPASS, "default")] {
+            let refused = f.server.chats.apply_permission_mode(&f.server, &f.sid, mode, ModeAnnounce::All).await;
+            assert!(refused.is_err(), "{mode}");
+            assert_eq!(f.chat.state()["permissionMode"], stays, "after {mode}");
+        }
+        f.row().execute("ALTER TABLE kept RENAME TO chat_permission_modes", []).unwrap();
+        f.file("go");
+        assert!(f.agy_asked("the running turn").await);
+    }
+
+    /// The mode is newer than the message although the message is not in the chat's queue yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mode_picked_while_a_tabs_message_comes_in_wins_over_the_messages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut f = fixture("codex").await;
+        let app = axum::Router::new().route("/ws/project/{project}/chat/{id}", axum::routing::get(crate::chat::socket::upgrade)).with_state(f.server.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut tab = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let path = format!("/ws/project/demo/chat/{}?providerId=codex&token=test-token", f.sid);
+        tab.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes()).await.unwrap();
+        let mut answer = [0u8; 12];
+        tab.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 101");
+        let hold = f.hold("message before its mode");
+        let text = json!({"type":"message","content":"from the tab","permissionMode":BYPASS,"clientMessageId":"c-1"}).to_string();
+        // One masked text frame, its mask all zeros.
+        let mut frame = vec![0x81, 0x80 | 126];
+        frame.extend((text.len() as u16).to_be_bytes());
+        frame.extend([0; 4]);
+        frame.extend(text.as_bytes());
+        tab.write_all(&frame).await.unwrap();
+        reached(&hold).await;
+        f.change_mode("default").await;
+        hold.release.store(true, SeqCst);
+        f.until_lines("inputs.jsonl", "the turn", 1, |_| true).await;
+        f.idle().await;
+        assert_eq!((f.policies().last(), f.modes()), (Some(&json!("untrusted")), both("default")), "{:?}", f.policies());
+    }
+
+    /// Another chat's delivery is refused when the chat left the mode it was sent for, before anything of it is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delivery_for_another_mode_changes_nothing() {
+        let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+        f.change_mode("default").await;
+        f.chat
+            .submit(json!({"type":"message","content":"ASK may I","permissionMode":BYPASS,"clientMessageId":"c-1","_collabExpectedMode":"default"}))
+            .unwrap();
+        f.until("the refusal", |e| e["type"] == "error").await;
+        f.idle().await;
+        assert_eq!((f.modes(), f.requests("session/prompt").len()), (both("default"), 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_antigravity_turn_back_in_its_own_mode_asks_nothing() {
+        let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+        f.send("HOLD then ASK", BYPASS, "c-1");
+        f.prompts(1).await;
+        for mode in ["default", BYPASS] {
+            f.change_mode(mode).await;
+        }
+        f.file("go");
+        assert!(!f.agy_asked("the running turn").await);
+        assert_eq!((f.modes(), f.requests("session/cancel").len()), (both(BYPASS), 0));
+    }
+
+    /// Lowered in a turn nobody watches: refused, as any other call of such a turn, not left on a card.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_antigravity_turn_with_nobody_in_it_is_refused_once_lowered() {
+        let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+        f.chat
+            .submit(json!({"type":"message","content":"HOLD then ASK","permissionMode":BYPASS,"clientMessageId":"c-1","_systemTurn":true,"_unattendedTurn":true}))
+            .unwrap();
+        f.prompts(1).await;
+        f.change_mode("default").await;
+        f.file("go");
+        f.until_lines("requests.jsonl", "the answer", 1, |r| r["id"] == "perm-1" && r.get("method").is_none()).await;
+        f.idle().await;
+        assert_eq!(agy_answer(&f), Some(json!({"outcome":{"outcome":"selected","optionId":"no"}})));
+    }
+
+    /// `agy` runs edits unasked in Accept edits and has to be told to plan: the turn stops for it and goes on in the new mode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_antigravity_turn_stops_where_agy_itself_must_change_its_mode() {
+        for (from, to, told) in [(BYPASS, "plan", "plan"), ("acceptEdits", "default", "default")] {
+            let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+            f.send("STAND-BY", from, "c-1");
+            f.prompts(1).await;
+            let applied = f.change_mode(to).await;
+            assert_eq!((applied.restart, took(&applied)), ("none", Some((TakesEffect::SafePoint, false))), "{to}");
+            let second = f.prompts(2).await.pop().unwrap();
+            assert!(second["params"]["prompt"].to_string().contains("Continue where you left off"), "{second}");
+            f.idle().await;
+            let set = f.requests("session/set_mode").pop().unwrap();
+            assert_eq!((set["params"]["modeId"].as_str(), f.modes()), (Some(told), both(to)));
+            assert_eq!((f.requests("session/cancel").len(), f.requests("initialize").len(), f.requests("session/prompt").len()), (1, 1, 2));
+            assert_eq!(f.errors(), Vec::<Value>::new());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_antigravity_tool_call_ends_before_the_turn_stops_for_a_mode() {
+        let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+        f.send("TOOL-9", BYPASS, "c-1");
+        f.until("the call", |e| e["type"] == "tool_use").await;
+        // A message that waits goes on with the chat, so PPM sends no continue of its own.
+        f.send_later("the queued one", "plan", "c-2");
+        f.change_mode("plan").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.file("go");
+        let second = f.prompts(2).await.pop().unwrap();
+        assert!(second["params"]["prompt"].to_string().contains("the queued one"), "{second}");
+        f.idle().await;
+        assert!(!f.cli_dir.join("cut").exists(), "the turn was stopped with its call running");
+        assert_eq!((f.requests("session/cancel").len(), f.requests("session/prompt").len()), (1, 2));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_after_the_mode_stop_leaves_no_continue_and_a_deaf_agy_is_started_again() {
+        for stop in [true, false] {
+            let mut f = fixture_with("antigravity", FAKE_AGY_PERMISSION).await;
+            f.send("DEAF-9", BYPASS, "c-1");
+            f.prompts(1).await;
+            f.change_mode("plan").await;
+            if stop {
+                f.chat.submit(json!({"type":"cancel","_fromUserSocket":true})).unwrap();
+                f.idle().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            } else {
+                f.prompts(2).await;
+                f.idle().await;
+            }
+            assert_eq!((f.requests("session/prompt").len(), f.requests("initialize").len(), f.modes()), if stop { (1, 1, both("plan")) } else { (2, 2, both("plan")) }, "stop {stop}");
+        }
+    }
 }
