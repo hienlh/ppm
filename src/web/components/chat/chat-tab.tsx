@@ -56,6 +56,9 @@ import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";
 import { QueuedMessagesStack } from "./queued-messages-stack";
+import { QueuedEditBanner } from "./queued-edit-banner";
+import { useQueuedEdit } from "@/hooks/use-queued-edit";
+import type { QueuedEditLink } from "@/lib/queued-edit-draft";
 import { SlashCommandPicker, type SlashItem } from "./slash-command-picker";
 import { FilePicker } from "./file-picker";
 import { ChatFooterTools } from "./chat-footer-tools";
@@ -440,7 +443,9 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   const loadedDraftRef = useRef(draft);
   loadedDraftRef.current = draft;
   /** Everything the draft keeps besides the text, as it stands now. */
-  const draftBlocks = useCallback(() => ({ replyTo: replyToRef.current, turnRefs: turnRefsRef.current, voice: voiceDraftRef.current }), [turnRefsRef]);
+  // The queued message the composer's text edits, kept with the draft (set from `useQueuedEdit` below).
+  const queuedEditLinkRef = useRef<QueuedEditLink | null>(null);
+  const draftBlocks = useCallback(() => ({ replyTo: replyToRef.current, turnRefs: turnRefsRef.current, voice: voiceDraftRef.current, queuedEdit: queuedEditLinkRef.current }), [turnRefsRef]);
   const composerDraftRef = useRef<{ owner: string; text: string; observed?: boolean; attachments?: DraftAttachment[] }>({ owner: replyOwner, text: "" });
   const rejectedSendRef = useRef<(event: { content: string; replyTo?: ReplyReference | null; turnRefs?: TurnReference[] | null; message: string }) => void>(() => {});
   const replyTransportOptions = useMemo(() => ({
@@ -652,12 +657,31 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     setWorktreeWanted,
     queuedMessages,
     takeBackQueued,
+    startQueuedEdit,
+    cancelQueuedEdit,
+    queuedEditRefused,
     sendQueuedNow,
     takenBack,
     clearTakenBack,
     suggestion,
     sendSuggestionFeedback,
   } = useChat(sessionId, providerId, projectName, handleSessionMigrated, observeAttempt, replyTransportOptions);
+  const queuedEdit = useQueuedEdit({
+    queue: queuedMessages, isConnected, draftReady: !draftLoading, draftLink: draft?.queuedEdit,
+    refused: queuedEditRefused, start: startQueuedEdit, stop: cancelQueuedEdit,
+  });
+  queuedEditLinkRef.current = queuedEdit.link;
+  // The draft keeps the link as it changes (an edit begun, given up, taken back), not only on the next keystroke.
+  const savedEditLinkRef = useRef<string | null>(null);
+  useEffect(() => {
+    const key = queuedEdit.link ? `${queuedEdit.link.id}@${queuedEdit.link.since}` : null;
+    if (key === savedEditLinkRef.current) return;
+    const first = savedEditLinkRef.current === null && key !== null && draft?.queuedEdit?.id === queuedEdit.link?.id;
+    savedEditLinkRef.current = key;
+    const current = composerDraftRef.current;
+    if (first || (!key && !current.text)) return;
+    saveDraft(current.observed ? current.text : draft?.content ?? current.text, current.attachments ?? draft?.attachments, draftBlocks());
+  }, [queuedEdit.link, draft, saveDraft, draftBlocks]);
   sendPermissionModeRef.current = sendPermissionMode;
   // Servers a call of this chat was refused for: its sign-in bar names them even when hidden there.
   const mcpSignInNotices = useMcpSignInNoticesFor(assistant ? null : sessionId);
@@ -849,7 +873,11 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
    * rather than the bare string: the text is often identical to the draft the
    * composer was prefilled with, and a value that does not change applies nothing.
    */
-  const [restore, setRestore] = useState<{ text: string; nonce: number; replace?: boolean } | null>(null);
+  const [restore, setRestore] = useState<{ text: string; nonce: number; replace?: boolean; clear?: boolean } | null>(null);
+  // Cancel edit: the queued message stays as it was, so its edited text leaves the composer (sending it would add both).
+  const cancelQueuedEditAndClear = useCallback(() => {
+    if (queuedEdit.cancel()) setRestore({ text: "", nonce: Date.now(), replace: true, clear: true });
+  }, [queuedEdit.cancel]);
 
   // The next-message suggestion: ghost text in the desktop box, a chip in the context row on a
   // phone. Shown while the chat is idle and the box is empty, and never again once this tab used
@@ -1342,11 +1370,13 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
           return;
         }
       }
-      sendMessage(fullContent, { permissionMode, ...(sendNow && { sendNow }), replyTo: selectedReply ?? undefined, ...(turnRefs && { turnRefs }), ...(taskRefs && { taskRefs }), ...(images.length > 0 && { images }), ...(imagePaths.length > 0 && { imagePaths }), ...(mediaPaths.length > 0 && { mediaPaths }) });
+      // An edit of a queued message that still holds it replaces it; otherwise the text is a new message.
+      const replacesQueued = queuedEdit.consumeForSend();
+      sendMessage(fullContent, { permissionMode, ...(sendNow && { sendNow }), ...(replacesQueued && { replacesQueued }), replyTo: selectedReply ?? undefined, ...(turnRefs && { turnRefs }), ...(taskRefs && { taskRefs }), ...(images.length > 0 && { images }), ...(imagePaths.length > 0 && { imagePaths }), ...(mediaPaths.length > 0 && { mediaPaths }) });
       // Only now: the message is on (or queued for) a live session's socket.
       clearDraft();
     },
-    [sessionId, providerId, projectName, sendMessage, permissionMode, metadata, queuePendingSend, restoreUnsentMessage, clearDraft, forgetLoadedDraft, designSlug, assistant, moveDraft, preparation, ensureAccountClaim, tabId, permissionReplaceable, specStart],
+    [sessionId, providerId, projectName, sendMessage, permissionMode, metadata, queuePendingSend, restoreUnsentMessage, clearDraft, forgetLoadedDraft, designSlug, assistant, moveDraft, preparation, ensureAccountClaim, tabId, permissionReplaceable, specStart, queuedEdit.consumeForSend],
   );
 
   // Read through a ref so handleInputSend keeps a stable identity — it is passed to
@@ -1852,8 +1882,14 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
           messages={queuedMessages}
           projectName={projectName}
           onSendNow={sendQueuedNow}
-          onEdit={takeBackQueued}
+          onEdit={queuedEdit.begin}
           onRemove={removeQueued}
+        />
+        <QueuedEditBanner
+          status={queuedEdit.status}
+          onCancel={cancelQueuedEditAndClear}
+          onDismiss={queuedEdit.dismiss}
+          onEditAgain={queuedEdit.editAgain}
         />
 
         {composerOverride}

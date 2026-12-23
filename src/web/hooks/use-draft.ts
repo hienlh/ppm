@@ -7,6 +7,7 @@ import { getPrepare } from "@/lib/new-chat-prepare-client";
 import { chatDraftStorageKey } from "@/lib/new-chat-draft-discard";
 import { parseStoredVoiceDraft, type StoredVoiceDraft } from "../../shared/voice-draft";
 import { isNewChatDraftId, newChatDraftId } from "../../shared/new-chat-draft";
+import { splitQueuedEditLink, withQueuedEditLink, type QueuedEditLink } from "@/lib/queued-edit-draft";
 
 export interface DraftAttachment {
   name: string;
@@ -21,6 +22,8 @@ interface DraftState {
   turnRefs: TurnReference[] | null;
   /** The composer's voice message: its uploaded recording and, once it was there, its transcript. */
   voice: StoredVoiceDraft | null;
+  /** The queued message this text is an edit of (`queued-edit-draft.ts`). */
+  queuedEdit?: QueuedEditLink | null;
 }
 
 /** What a draft keeps besides its text: the same blocks the message will carry. */
@@ -28,6 +31,7 @@ export interface DraftBlocks {
   replyTo?: ReplyReference | null;
   turnRefs?: readonly TurnReference[] | null;
   voice?: StoredVoiceDraft | null;
+  queuedEdit?: QueuedEditLink | null;
 }
 
 /**
@@ -55,7 +59,8 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
     try {
       const value = JSON.parse(sessionStorage.getItem(key) ?? "null");
       if (typeof value?.content !== "string" || !Array.isArray(value.attachments)) return null;
-      return { ...decodeMessageBlocks(value.content), attachments: value.attachments.filter(
+      const { content, link } = splitQueuedEditLink(value.content);
+      return { ...decodeMessageBlocks(content), queuedEdit: link, attachments: value.attachments.filter(
         (a: DraftAttachment) => typeof a?.name === "string" && typeof a?.path === "string",
       ), voice: parseStoredVoiceDraft(value.voice) };
     } catch { return null; }
@@ -115,7 +120,8 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
         if (data) {
           let attachments: DraftAttachment[] = [];
           try { attachments = JSON.parse(data.attachments); } catch { /* ignore */ }
-          setDraft({ ...decodeMessageBlocks(data.content), attachments, voice: parseStoredVoiceDraft(data.voice) });
+          const { content, link } = splitQueuedEditLink(data.content);
+          setDraft({ ...decodeMessageBlocks(content), queuedEdit: link, attachments, voice: parseStoredVoiceDraft(data.voice) });
         } else {
           setDraft(null);
         }
@@ -131,7 +137,10 @@ export function useDraft(projectName: string, sessionId: string | null, tabId?: 
   // Debounced save (1s)
   const save = useCallback(
     (content: string, attachments?: DraftAttachment[], blocks?: DraftBlocks) => {
-      const storedContent = encodeMessageBlocks(content, { replyTo: blocks?.replyTo, turnRefs: blocks?.turnRefs?.length ? blocks.turnRefs : null });
+      const storedContent = withQueuedEditLink(
+        encodeMessageBlocks(content, { replyTo: blocks?.replyTo, turnRefs: blocks?.turnRefs?.length ? blocks.turnRefs : null }),
+        blocks?.queuedEdit,
+      );
       // Always sent, null included: a PUT with no voice key keeps the stored one (older bundles).
       const voice = blocks?.voice ?? null;
       ++editRevision.current;

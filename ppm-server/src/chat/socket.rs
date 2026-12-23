@@ -2408,12 +2408,35 @@ mod retry_prompt_tests {
     }
 }
 
+/// Not delivered for now: a Stop paused it, or the person is editing it.
+fn held_back(entry: &Value) -> bool {
+    entry["paused"] == true || entry["editing"] == true
+}
+
+/// How long an edit of a queued message may stay open without Send before the message goes back to waiting by itself.
+const QUEUED_EDIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// A queued message the AI has started reading can no longer be taken back or edited.
+const ALREADY_READING: &str = "The AI has already started reading it";
+
 /// Why Edit does not take back a queued message the person did not write.
 const QUEUED_EDIT_REFUSED: &str = "A message PPM, another chat or the PPM Assistant sent cannot be edited: if it were not sent again, no one would know. Remove it with X if the AI should not read it.";
 
+/// Gives up a socket's open edits of queued messages when the socket goes, so a closed or reloaded tab never holds a
+/// message back (its composer's draft still has the edited text and says so).
+struct EditsOfSocket {
+    commands: mpsc::Sender<Value>,
+    editor: String,
+}
+impl Drop for EditsOfSocket {
+    fn drop(&mut self) {
+        let _ = self.commands.try_send(json!({"type":"queue_edit_release","editor":self.editor}));
+    }
+}
+
 /// TS's answer to a `queue_take_back` it cannot honour: no such entry, or the AI started reading it.
 fn take_back_refused(id: &str) -> Value {
-    json!({"type":"queue_taken_back","id":id,"error":"The AI has already started reading it"})
+    json!({"type":"queue_taken_back","id":id,"error":ALREADY_READING})
 }
 
 fn take_ack_from(acks: &AckMap, cmd: &Value) -> Option<tokio::sync::oneshot::Sender<ApprovalAck>> {
@@ -3548,7 +3571,7 @@ async fn a_non_person_socket_gives_a_mode_only_to_a_chat_it_opens() {
 /// What a browser socket's frame may not carry: every field only the server sets (`_internalOrigin` and the per-message options
 /// of PPM's own turns among them), and the mark that it came from a person's socket.
 pub(super) fn strip_server_fields(v: &mut Value) {
-    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_telegramRecent");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.remove("_modeContinue");obj.remove("_queuedBy");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_notifyOnDone");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_unattendedTurn");obj.remove("_noEcho");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_telegramRecent");obj.remove("_cancelBy");obj.remove("_answerBy");obj.remove("_origin");obj.remove("_traceOrigin");obj.remove("_internalOrigin");obj.remove("_maxTurns");obj.remove("_oneMContext");obj.remove("_noPpmTools");obj.remove("_allowRemember");obj.remove("_rememberRecorded");obj.remove("_recordRemember");obj.remove("_ackId");obj.remove("_claimToken");obj.remove("_supersedeApproval");obj.remove("_blocksEncoded");obj.remove("_mergedClientIds");obj.remove("_admitId");obj.remove("_picksDiffer");obj.remove("_modeContinue");obj.remove("_queuedBy");obj.remove("_editor");obj.remove("_editToken");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
 }
 
 /// A fake Claude CLI for the chats of one folder, so a test drives the real actor without touching the process environment.
@@ -4631,6 +4654,9 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
         DeviceRegistration(server.clone(),session.clone(),socket_id)
     };
     let mut offered=std::collections::HashSet::<String>::new();
+    // This socket's edits of queued messages: given up when it closes, however it closes.
+    let editor=uuid::Uuid::new_v4().to_string();
+    let _edits=EditsOfSocket{commands:h.commands.clone(),editor:editor.clone()};
     // A browser tab showing the chat: only its picks move a running turn's permission mode (`byPersonOnSocket`).
     let by_person=super::live_mode::by_person(non_viewer,has_query_origin);
     let mut rx = h.events.subscribe();
@@ -4896,6 +4922,20 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                                     Err(e)=>log_error!("chat", "session={session2} follow-up failed (kill_background_shell shellId={shell_id}): {e}"),
                                 }
                             });
+                            continue;
+                        }
+                        // Only PPM gives an edit up for a tab (its socket closing, the time limit).
+                        Some("queue_edit_release")=>continue,
+                        Some("queue_edit_start")=>{
+                            let id=v["id"].as_str().unwrap_or("").to_owned();
+                            let (tx,reply_rx)=tokio::sync::oneshot::channel();
+                            let reply_id={let mut p=h.preview.lock().unwrap();p.next_take_back+=1;let n=p.next_take_back;p.take_back_replies.insert(n,tx);n};
+                            if h.is_deleted() || h.commands.send(json!({"type":"queue_edit_start","id":id,"_editor":editor,"_replyId":reply_id})).await.is_err(){return}
+                            let reply=match tokio::time::timeout(std::time::Duration::from_secs(10),reply_rx).await{
+                                Ok(Ok(reply))=>reply,
+                                _=>{h.preview.lock().unwrap().take_back_replies.remove(&reply_id);json!({"type":"queue_edit_started","id":id,"error":ALREADY_READING})}
+                            };
+                            if ws.send(Message::Text(reply.to_string().into())).await.is_err(){return}
                             continue;
                         }
                         Some("queue_take_back")=>{
@@ -5712,11 +5752,11 @@ impl Turn {
     /// The `n`th entry nothing has paused: a Stop pauses what was queued then, and a message queued during a later turn
     /// is not held back by it (TS marks `paused` on each entry, `pauseQueue`).
     fn unpaused_at(&self, n: usize) -> Option<&(Value, Value)> {
-        self.queue.iter().filter(|(_, e)| e["paused"] != true).nth(n)
+        self.queue.iter().filter(|(_, e)| !held_back(e)).nth(n)
     }
     /// The first entry no Stop paused that is not in the Claude CLI already (`steered`).
     fn unsteered(&self, steered: &std::collections::VecDeque<(String, Value)>) -> Option<usize> {
-        self.queue.iter().position(|(_, e)| e["paused"] != true && !steered.iter().any(|(id, _)| e["id"] == id.as_str()))
+        self.queue.iter().position(|(_, e)| !held_back(e) && !steered.iter().any(|(id, _)| e["id"] == id.as_str()))
     }
     /// Whether anything is queued that a turn's end may send by itself.
     fn queue_ready(&self) -> bool {
@@ -5731,7 +5771,7 @@ impl Turn {
         p.next_origin = compute_next_origin(&self.queue);
         p.queued_extension = self.queue.iter().find_map(|(m, _)| m["_extension"].as_str().map(str::to_owned));
     }
-    fn enqueue(&mut self, msg: Value) {
+    fn enqueue(&mut self, mut msg: Value) {
         use crate::assistant::full_mode::MessagePriority;
         let prio = MessagePriority::of_message(&msg);
         if msg["_fromUserSocket"] == true {
@@ -5743,12 +5783,104 @@ impl Turn {
         } else if msg["_systemTurn"] == true {
             self.server.collab_waits.incoming(&self.id, json!({"kind":"ppm","queued":true}));
         }
+        if self.replace_edited(&mut msg) {
+            return;
+        }
         let entry=json!({"id":uuid::Uuid::new_v4().to_string(),"queuedAt":jiff::Timestamp::now().to_string(),
             "imageCount":msg["images"].as_array().map_or(0,Vec::len),"content":msg["content"],"clientMessageId":msg["clientMessageId"],
             "from":super::queue_sender::queued_from(&msg)});
         enqueue_prioritized(&mut self.queue, msg, entry);
         self.sync_next_origin();
         self.announce_queue();
+    }
+    /// The person's edit of their own queued message (`replacesQueued`): while that message is being edited, the new text
+    /// takes its place, id and position in one step, so the chat never reads both. Its message gone or no longer being
+    /// edited (the composer said so), the new text is queued as a new message. Only a person's frame replaces.
+    fn replace_edited(&mut self, msg: &mut Value) -> bool {
+        let Some(target) = msg.as_object_mut().and_then(|o| o.remove("replacesQueued")) else { return false };
+        if super::queue_sender::queued_from(msg) != super::queue_sender::USER {
+            return false;
+        }
+        let Some(at) = self.queue.iter().position(|(_, e)| e["id"] == target && e["editing"] == true) else { return false };
+        let old = &self.queue[at].1;
+        let entry = json!({"id":old["id"],"queuedAt":old["queuedAt"],"imageCount":msg["images"].as_array().map_or(0,Vec::len),
+            "content":msg["content"],"clientMessageId":msg["clientMessageId"],"from":super::queue_sender::USER});
+        self.queue[at] = (msg.take(), entry);
+        self.sync_next_origin();
+        self.announce_queue();
+        true
+    }
+    /// The person's edit of their own queued message on what PPM holds: `queue_edit_start` marks it `editing` and gives
+    /// its text to the asking tab, `queue_edit_cancel` and `queue_edit_release` (the editing tab's socket closed, or the
+    /// time limit) put it back to waiting. False for any other command.
+    fn queue_edit(&mut self, cmd: &Value) -> bool {
+        match cmd["type"].as_str() {
+            Some("queue_edit_start") => {
+                let id = cmd["id"].as_str().unwrap_or("");
+                let reply = match self.queue.iter().position(|(_, e)| e["id"] == id) {
+                    Some(at) if self.queue[at].1["from"] != super::queue_sender::USER => {
+                        json!({"type":"queue_edit_started","id":id,"error":QUEUED_EDIT_REFUSED})
+                    }
+                    Some(at) => self.mark_editing(at, cmd),
+                    None => json!({"type":"queue_edit_started","id":id,"error":ALREADY_READING}),
+                };
+                self.reply_take_back(cmd, reply);
+            }
+            Some("queue_edit_cancel") => {
+                let id = cmd["id"].clone();
+                self.end_edits(|_, e| e["id"] == id);
+            }
+            Some("queue_edit_release") => match cmd["editor"].as_str() {
+                Some(editor) => self.end_edits(|m, _| m["_editor"] == editor),
+                None => {
+                    let (id, token) = (cmd["id"].clone(), cmd["token"].clone());
+                    self.end_edits(|m, e| e["id"] == id && m["_editToken"] == token);
+                }
+            },
+            _ => return false,
+        }
+        true
+    }
+    /// Marks the entry at `at` as being edited by the asking tab, and sets the time limit after which it goes back to
+    /// waiting by itself (an open tab could otherwise hold it for good). Answers the asking tab with its text.
+    fn mark_editing(&mut self, at: usize, cmd: &Value) -> Value {
+        let token = uuid::Uuid::new_v4().to_string();
+        let (msg, entry) = &mut self.queue[at];
+        msg["_editor"] = cmd["_editor"].clone();
+        msg["_editToken"] = json!(token);
+        entry["editing"] = json!(true);
+        let id = entry["id"].as_str().unwrap_or("").to_owned();
+        let reply = json!({"type":"queue_edit_started","id":id,"content":entry["content"],"imageCount":entry["imageCount"]});
+        self.sync_next_origin();
+        self.announce_queue();
+        let (server, key) = (self.server.clone(), format!("{}/{}", self.project, self.id));
+        tokio::spawn(async move {
+            tokio::time::sleep(QUEUED_EDIT_LIMIT).await;
+            if let Some((_, h)) = server.chats.entries().into_iter().find(|(k, _)| *k == key) {
+                let _ = h.commands.try_send(json!({"type":"queue_edit_release","id":id,"token":token}));
+            }
+        });
+        reply
+    }
+    /// Puts the edits `which` picks back to waiting.
+    fn end_edits(&mut self, which: impl Fn(&Value, &Value) -> bool) {
+        let mut changed = false;
+        for (msg, entry) in self.queue.iter_mut() {
+            if entry["editing"] == true && which(msg, entry) {
+                if let Some(o) = entry.as_object_mut() {
+                    o.remove("editing");
+                }
+                if let Some(o) = msg.as_object_mut() {
+                    o.remove("_editor");
+                    o.remove("_editToken");
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_next_origin();
+            self.announce_queue();
+        }
     }
     /// Drops withdrawn messages from the queue; true when `msg` is one of them.
     fn drop_withdrawn(&mut self, msg: Option<&Value>) -> bool {
@@ -5824,7 +5956,7 @@ impl Turn {
         }
     }
     fn take_queued(&mut self) -> Option<Value> {
-        let at = self.queue.iter().position(|(_, e)| e["paused"] != true)?;
+        let at = self.queue.iter().position(|(_, e)| !held_back(e))?;
         self.take_queued_at(at)
     }
     /// The message pushed into the CLI under `id`, once the CLI starts reading it. Steering goes by id: an entry a Stop
@@ -5879,8 +6011,8 @@ impl Turn {
         }))
     }
     fn take_queued_batch(&mut self) -> Option<Value> {
-        // Only what no Stop paused: those wait for Send now, which has unpaused them.
-        let ready: Vec<usize> = (0..self.queue.len()).filter(|&i| self.queue[i].1["paused"] != true).collect();
+        // Only what no Stop paused (those wait for Send now, which has unpaused them) and nobody is editing.
+        let ready: Vec<usize> = (0..self.queue.len()).filter(|&i| !held_back(&self.queue[i].1)).collect();
         let n = super::queue_merge::mergeable_prefix(&ready.iter().map(|&i| &self.queue[i].0).collect::<Vec<_>>());
         if n <= 1 {
             return self.take_queued();
@@ -7356,7 +7488,21 @@ impl Turn {
                         } else {
                             self.take_back_held(&v);
                         }
-                    },_=>{}
+                    },
+                    // Editing a message the CLI holds asks for it back first, as Edit's take-back does; one PPM holds is
+                    // marked at once.
+                    Some("queue_edit_start")=>{
+                        let id=v["id"].as_str().unwrap_or("").to_owned();
+                        let mine=self.queue.iter().any(|(_,e)|e["id"]==id.as_str() && e["from"]==super::queue_sender::USER);
+                        if mine && steered.iter().any(|(s,_)|*s==id) {
+                            let request_id=uuid::Uuid::new_v4().to_string();
+                            conn.send(&json!({"type":"control_request","request_id":request_id,"request":{"subtype":"cancel_async_message","message_uuid":id}})).await?;
+                            take_backs.insert(request_id,(id,v));
+                        } else {
+                            self.queue_edit(&v);
+                        }
+                    },
+                    Some("queue_edit_cancel"|"queue_edit_release")=>{self.queue_edit(&v);},_=>{}
                 }},
                 frame=conn.receive(),if retry_at.is_none()=>{let f=match frame{
                     Ok(f)=>f,
@@ -7466,9 +7612,10 @@ impl Turn {
                         match (cancelled,at,self.queue.iter().position(|(_,e)|e["id"]==id.as_str())) {
                             (true,Some(at),Some(queued))=>{
                                 steered.remove(at);
-                                let reply=self.remove_queued(queued,&cmd);
+                                let reply=if cmd["type"]=="queue_edit_start" {self.mark_editing(queued,&cmd)} else {self.remove_queued(queued,&cmd)};
                                 self.reply_take_back(&cmd,reply);
                             }
+                            _ if cmd["type"]=="queue_edit_start"=>self.reply_take_back(&cmd,json!({"type":"queue_edit_started","id":id,"error":ALREADY_READING})),
                             _=>self.reply_take_back(&cmd,take_back_refused(&id)),
                         }
                     }
@@ -8428,6 +8575,17 @@ async fn run(
         if msg["type"]=="queue_send_now" {turn.resume_queue();continue;}
         // Between turns every entry is PPM's: a Stop paused them, and the CLI's own queue went with it (TS `pauseQueue`).
         if msg["type"]=="queue_take_back" {turn.take_back_held(&msg);continue;}
+        // An edit given up or timed out puts its message back: the loop's next round sends it.
+        if turn.queue_edit(&msg) {continue;}
+        // The person's edit of a message still queued between turns takes that message's place and goes out from the queue.
+        if msg["type"]=="message" && !accepted && msg["replacesQueued"].is_string() {
+            match turn.accept(&msg,true).await {
+                Ok(true)=>turn.enqueue(msg),
+                Ok(false)=>{}
+                Err(e)=>log_warn!("chat","session={} could not take an edited queued message: {e}",turn.id),
+            }
+            continue;
+        }
         if msg["type"]=="approval_response" {
             let ack = turn.take_ack(&msg);
             if rx.is_deleted() {
@@ -9380,6 +9538,7 @@ impl Turn {
                         }}
                     // Codex is never given a queued entry before it is steered or the turn ends (TS: not native).
                     Some("queue_take_back")=>self.take_back_held(&cmd),
+                    Some("queue_edit_start"|"queue_edit_cancel"|"queue_edit_release")=>{self.queue_edit(&cmd);}
                     Some("approval_response")=>{
                         let ack = self.take_ack(&cmd);
                         if rx.is_deleted(){
@@ -10883,6 +11042,9 @@ impl Turn {
                         }
                         // Like Codex, an agy entry stays PPM's until it is sent (TS: not native).
                         Some("queue_take_back") => self.take_back_held(&v),
+                        Some("queue_edit_start" | "queue_edit_cancel" | "queue_edit_release") => {
+                            self.queue_edit(&v);
+                        }
                         Some("message" | "queue_send_now") => {
                             use crate::assistant::full_mode::MessagePriority;
                             if v["type"] == "queue_send_now" {
@@ -11309,6 +11471,9 @@ impl Turn {
                             }
                         }
                         Some("queue_take_back") => self.take_back_held(&v),
+                        Some("queue_edit_start" | "queue_edit_cancel" | "queue_edit_release") => {
+                            self.queue_edit(&v);
+                        }
                         _ => {}
                     }
                 }
@@ -16013,6 +16178,10 @@ mod send_now_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_queue_sender_tests.rs"]
 mod queue_sender_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_queue_edit_tests.rs"]
+mod queue_edit_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_database_busy_tests.rs"]

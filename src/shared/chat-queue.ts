@@ -26,6 +26,11 @@ export interface QueuedMessage {
   /** Kept through a Stop: it goes out only when the person sends it (Send now) or edits it. */
   paused?: true;
   from?: QueuedMessageSender;
+  /**
+   * The person is editing it in a composer: it stays here, in its place, and is not sent until the edit is sent (which
+   * replaces it), cancelled, its tab goes, or 15 minutes pass.
+   */
+  editing?: true;
 }
 
 /**
@@ -59,4 +64,38 @@ export interface QueueStateEvent {
 /** Queued messages held by PPM go out as one message, the way Claude coalesces what it had queued. */
 export function joinQueuedContent(contents: readonly string[]): string {
   return contents.map((c) => c.trim()).filter(Boolean).join("\n\n");
+}
+
+/** Edit: the message stays queued, marked `editing`; the server answers this tab alone with `queue_edit_started`. */
+export function queueEditStartFrame(id: string): string {
+  return JSON.stringify({ type: "queue_edit_start", id });
+}
+
+/** Cancel the edit: the message goes back to waiting as it was. */
+export function queueEditCancelFrame(id: string): string {
+  return JSON.stringify({ type: "queue_edit_cancel", id });
+}
+
+/** The server's answer to `queue_edit_start`: the message's text, or why it cannot be edited. */
+export interface QueueEditStartedEvent {
+  type: "queue_edit_started";
+  id: string;
+  content?: string;
+  imageCount?: number;
+  error?: string;
+}
+
+/**
+ * Where a composer's edit of a queued message stands, from the server's queue:
+ * - `editing`: still queued and held for the edit; Send replaces it.
+ * - `sent`: no longer queued (the AI read it, or it was removed); Send adds a new message.
+ * - `returned`: queued again as it was (the edit was given up: time limit, its tab went); Send adds a new message.
+ */
+export type QueuedEditStatus = "editing" | "sent" | "returned";
+
+export function queuedEditStatus(id: string | null, queue: readonly Pick<QueuedMessage, "id" | "editing">[]): QueuedEditStatus | null {
+  if (!id) return null;
+  const entry = queue.find((m) => m.id === id);
+  if (!entry) return "sent";
+  return entry.editing ? "editing" : "returned";
 }

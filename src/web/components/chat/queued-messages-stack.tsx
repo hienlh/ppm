@@ -3,7 +3,8 @@
  * (Claude Code's queue). The list is the server's (`queue_state`), so every device shows the same
  * stack. Send now has the AI read the queue at once; Edit puts a message back into the composer;
  * Remove drops it. Only the person's own message has Edit: one PPM, another chat or the PPM Assistant sent, taken
- * out and never sent again, would be lost with no one knowing. A message the AI has already started on cannot be taken back, and the server
+ * out and never sent again, would be lost with no one knowing. A message being edited stays in its place, marked, on
+ * every device, until the edit is sent (it then reads the new text), cancelled or given up. A message the AI has already started on cannot be taken back, and the server
  * says so. After a Stop the messages stay, held: they go only on Send now or through Edit. Attached images show as the same thumbnails the sent bubble draws, from the paths in
  * the message's attachment markers, never as the markers' text.
  */
@@ -88,13 +89,18 @@ export const QueuedMessagesStack = memo(function QueuedMessagesStack({ messages,
                   <span className="text-text-3">(no text)</span>
                 ) : null}
               </div>
+              {message.editing && (
+                <span className="shrink-0 rounded-full bg-surface-hover px-1.5 py-px text-[11px] text-text-3" data-testid="queued-being-edited">
+                  Being edited
+                </span>
+              )}
               {unshown > 0 && (
                 <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-text-3" title={imagesLabel(unshown)}>
                   <Image className="size-3.5" />
                   {unshown}
                 </span>
               )}
-              {canEditQueued(message) && (
+              {canEditQueued(message) && !message.editing && (
                 <button type="button" onClick={() => onEdit(message.id)} className={ROW_BUTTON} title="Edit — move back to the input" aria-label="Edit queued message">
                   <Pencil />
                 </button>

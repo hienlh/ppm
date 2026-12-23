@@ -1,0 +1,147 @@
+//! Editing the person's own queued message in place. The message stays in the queue, marked `editing`, while it is
+//! edited: nothing delivers it, and messages behind it go on. Sending the edit replaces it in one step, so the chat
+//! never reads both the old and the new text. Cancel, the editing tab going away, or 15 minutes with the edit open put
+//! it back to normal waiting.
+
+use super::stop_queue_tests::{drain, turn_of};
+use super::*;
+
+fn last_queue(rx: &mut broadcast::Receiver<Value>) -> Value {
+    drain(rx).into_iter().filter(|e| e["type"] == "queue_state").last().expect("a queue_state")["queue"].clone()
+}
+
+/// A command as the socket hands it to the chat's actor, and the answer the asking socket gets (if it waits for one).
+fn command(turn: &mut Turn, mut cmd: Value) -> Option<Value> {
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let reply_id = {
+        let mut p = turn.preview.lock().unwrap();
+        p.next_take_back += 1;
+        let n = p.next_take_back;
+        p.take_back_replies.insert(n, tx);
+        n
+    };
+    cmd["_replyId"] = json!(reply_id);
+    assert!(turn.queue_edit(&cmd), "the actor handles {cmd}");
+    rx.try_recv().ok()
+}
+
+fn mine(content: &str, client: &str) -> Value {
+    json!({"type": "message", "content": content, "clientMessageId": client, "_fromUserSocket": true})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_keeps_the_message_in_place_and_holds_only_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-hold");
+    turn.enqueue(mine("first draft", "u-1"));
+    turn.enqueue(mine("second", "u-2"));
+    let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
+
+    let reply = command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"})).expect("an answer");
+    assert_eq!((reply["type"].as_str(), reply["content"].as_str()), (Some("queue_edit_started"), Some("first draft")), "{reply}");
+    let queue = last_queue(&mut rx);
+    assert_eq!(queue.as_array().unwrap().len(), 2, "it stays in the queue: {queue}");
+    assert_eq!((queue[0]["id"].as_str(), queue[0]["editing"].as_bool()), (Some(id.as_str()), Some(true)), "{queue}");
+
+    // A turn's end sends what is not being edited, and holds the one that is.
+    let out = turn.take_queued_batch().expect("the message behind it goes on");
+    assert_eq!(out["content"], "second");
+    assert!(turn.take_queued_batch().is_none(), "the one being edited is held");
+    assert!(!turn.queue_ready());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sending_the_edit_replaces_the_message_in_one_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-replace");
+    turn.enqueue(mine("first draft", "u-1"));
+    let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
+    command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
+
+    let mut edited = mine("the edited text", "u-1b");
+    edited["replacesQueued"] = json!(id);
+    turn.enqueue(edited);
+    let queue = last_queue(&mut rx);
+    assert_eq!(queue.as_array().unwrap().len(), 1, "replaced, not added: {queue}");
+    assert_eq!((queue[0]["id"].as_str(), queue[0]["content"].as_str()), (Some(id.as_str()), Some("the edited text")), "{queue}");
+    assert!(queue[0].get("editing").is_none(), "{queue}");
+    let out = turn.take_queued_batch().expect("the edited message goes out");
+    assert_eq!(out["content"], "the edited text");
+    assert!(out.get("replacesQueued").is_none(), "the provider never sees the edit mark: {out}");
+    assert!(turn.take_queued_batch().is_none(), "and only it: the old text is gone");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_whose_message_is_gone_or_no_longer_edited_is_sent_as_a_new_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-gone");
+    turn.enqueue(mine("waiting", "u-1"));
+    let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
+    // Not being edited (the edit was given up, and the composer told the person so): the new text is a new message.
+    let mut late = mine("late edit", "u-2");
+    late["replacesQueued"] = json!(id);
+    turn.enqueue(late);
+    let mut gone = mine("for a message already read", "u-3");
+    gone["replacesQueued"] = json!("no-such-entry");
+    turn.enqueue(gone);
+    let contents: Vec<_> = last_queue(&mut rx).as_array().unwrap().iter().map(|e| e["content"].clone()).collect();
+    assert_eq!(contents, vec![json!("waiting"), json!("late edit"), json!("for a message already read")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_the_tab_leaving_or_the_time_limit_put_it_back_to_waiting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-release");
+    turn.enqueue(mine("a", "u-1"));
+    let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
+    let editing = |turn: &Turn| turn.queue[0].1["editing"] == true;
+
+    // Cancel.
+    command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
+    command(&mut turn, json!({"type": "queue_edit_cancel", "id": id}));
+    assert!(!editing(&turn) && turn.queue_ready());
+
+    // The editing tab's socket closes; another tab's closing changes nothing.
+    command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
+    command(&mut turn, json!({"type": "queue_edit_release", "editor": "tab-2"}));
+    assert!(editing(&turn));
+    command(&mut turn, json!({"type": "queue_edit_release", "editor": "tab-1"}));
+    assert!(!editing(&turn) && turn.queue_ready());
+
+    // The time limit releases only the edit it was set for, not a newer one.
+    command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
+    let first = turn.queue[0].0["_editToken"].clone();
+    command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
+    command(&mut turn, json!({"type": "queue_edit_release", "id": id, "token": first}));
+    assert!(editing(&turn), "a newer edit is not released by the older one's timer");
+    let newer = turn.queue[0].0["_editToken"].clone();
+    command(&mut turn, json!({"type": "queue_edit_release", "id": id, "token": newer}));
+    assert!(!editing(&turn) && turn.queue_ready());
+    assert!(last_queue(&mut rx)[0].get("editing").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_persons_own_message_can_be_edited_and_a_read_one_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-refused");
+    turn.enqueue(json!({"type": "message", "content": "report", "clientMessageId": "d-1", "priority": "next"}));
+    let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
+    let reply = command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"})).unwrap();
+    assert!(reply.get("content").is_none() && reply["error"].as_str().is_some_and(|e| e.contains("cannot be edited")), "{reply}");
+    assert!(turn.queue[0].1.get("editing").is_none());
+    let reply = command(&mut turn, json!({"type": "queue_edit_start", "id": "gone", "_editor": "tab-1"})).unwrap();
+    assert_eq!(reply["error"], "The AI has already started reading it");
+}
+
+/// The marks of an edit are the server's: a browser frame cannot claim to be another tab's edit or a timer's release.
+#[test]
+fn a_browser_frame_cannot_carry_an_edit_s_server_marks() {
+    let mut frame = json!({"type": "queue_edit_start", "id": "q", "_editor": "someone-else", "_editToken": 3});
+    strip_server_fields(&mut frame);
+    assert!(frame.get("_editor").is_none() && frame.get("_editToken").is_none(), "{frame}");
+}
