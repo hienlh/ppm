@@ -1,6 +1,7 @@
-//! Who sent a queued message, and what that allows. A message another chat or the PPM Assistant sent is not taken back
-//! into the composer to edit: if the person then never sends it, neither chat knows it is gone. Removing it with X still
-//! works. The sender is read from the flags the server put on the message, never from its words.
+//! Who sent a queued message, and what that allows. Only the person's own message is taken back into the composer to
+//! edit: one PPM, another chat or the PPM Assistant sent, taken out and never sent again, would be gone with no one
+//! knowing. Removing it with X still works. The sender is read from the flags the server put on the message, never from
+//! its words.
 
 use super::stop_queue_tests::{drain, turn_of};
 use super::*;
@@ -86,18 +87,26 @@ async fn an_ais_queued_message_is_not_taken_back_to_edit_but_x_still_removes_it(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_persons_queued_message_and_ppms_own_still_come_back_to_edit() {
+async fn only_the_persons_own_queued_message_comes_back_to_edit() {
     let tmp = tempfile::tempdir().unwrap();
     let server = crate::test_server(tmp.path().join("home"));
     let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-user-edit");
     turn.enqueue(json!({"type": "message", "content": "my follow-up", "clientMessageId": "u-1", "_fromUserSocket": true}));
     turn.enqueue(json!({"type": "message", "content": "every morning", "clientMessageId": "s-1", "origin": "schedule"}));
+    turn.enqueue(json!({"type": "message", "content": "memory is free", "clientMessageId": "n-1", "priority": "later", "_systemTurn": true}));
     let queue = last_queue(&mut rx);
-    let (mine, schedule) = (queue[0]["id"].as_str().unwrap().to_owned(), queue[1]["id"].as_str().unwrap().to_owned());
+    let id = |client: &str| queue.as_array().unwrap().iter().find(|e| e["clientMessageId"] == client).unwrap()["id"].as_str().unwrap().to_owned();
 
-    let reply = take_back(&mut turn, &mine, false);
+    // PPM's own messages (a schedule, a note): refused, and they stay.
+    for client in ["s-1", "n-1"] {
+        let reply = take_back(&mut turn, &id(client), false);
+        assert!(reply.get("content").is_none() && reply["error"].as_str().is_some_and(|e| e.contains("cannot be edited")), "{client}: {reply}");
+    }
+    assert_eq!(turn.queue.len(), 3);
+    // The person's own comes back to the composer.
+    let reply = take_back(&mut turn, &id("u-1"), false);
     assert_eq!(reply["content"], "my follow-up", "{reply}");
-    let reply = take_back(&mut turn, &schedule, false);
-    assert_eq!(reply["content"], "every morning", "{reply}");
-    assert!(turn.queue.is_empty());
+    // X still removes PPM's own.
+    assert!(take_back(&mut turn, &id("s-1"), true).get("error").is_none());
+    assert_eq!(turn.queue.len(), 1);
 }

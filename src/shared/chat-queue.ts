@@ -29,11 +29,12 @@ export interface QueuedMessage {
 }
 
 /**
- * Whether Edit may take this message back into the composer. Not one another chat or the PPM Assistant sent: if the
- * person never sent it again, neither chat would know it was gone. The server refuses that edit too.
+ * Whether Edit may take this message back into the composer: only the person's own. One PPM, another chat or the PPM
+ * Assistant sent, taken out and never sent again, would be gone with no one knowing. The server refuses that edit
+ * too. An entry from an older server, which names no sender, stays editable as it always was.
  */
 export function canEditQueued(message: Pick<QueuedMessage, "from">): boolean {
-  return message.from !== "ai";
+  return message.from === undefined || message.from === "user";
 }
 
 /**

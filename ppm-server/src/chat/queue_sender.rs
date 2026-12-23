@@ -8,8 +8,8 @@
 //! - `ai`: another chat or the PPM Assistant sent it (send_to_session, the Assistant's deliveries). This is also what a
 //!   message with none of the marks above is, as `TurnOrigin::of_message` reads it.
 //!
-//! An `ai` message is never taken back into the composer to edit: if the person then never sends it, neither chat knows
-//! it is gone.
+//! Only a `user` message is taken back into the composer to edit. One PPM or another chat sent, taken out and never sent
+//! again, would be gone with neither its sender nor the chat knowing.
 
 use serde_json::Value;
 

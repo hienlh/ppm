@@ -2,8 +2,8 @@
  * Messages sent while the AI was working, shown above the composer until the AI reads them
  * (Claude Code's queue). The list is the server's (`queue_state`), so every device shows the same
  * stack. Send now has the AI read the queue at once; Edit puts a message back into the composer;
- * Remove drops it. A message another chat or the PPM Assistant sent has no Edit: taken out and never sent again, it
- * would be lost with neither chat knowing. A message the AI has already started on cannot be taken back, and the server
+ * Remove drops it. Only the person's own message has Edit: one PPM, another chat or the PPM Assistant sent, taken
+ * out and never sent again, would be lost with no one knowing. A message the AI has already started on cannot be taken back, and the server
  * says so. After a Stop the messages stay, held: they go only on Send now or through Edit. Attached images show as the same thumbnails the sent bubble draws, from the paths in
  * the message's attachment markers, never as the markers' text.
  */

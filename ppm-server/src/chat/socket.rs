@@ -2408,8 +2408,8 @@ mod retry_prompt_tests {
     }
 }
 
-/// Why Edit does not take back a queued message another chat or the PPM Assistant sent.
-const AI_MESSAGE_EDIT_REFUSED: &str = "A message another chat or the PPM Assistant sent cannot be edited: if it were not sent again, neither chat would know. Remove it with X if the AI should not read it.";
+/// Why Edit does not take back a queued message the person did not write.
+const QUEUED_EDIT_REFUSED: &str = "A message PPM, another chat or the PPM Assistant sent cannot be edited: if it were not sent again, no one would know. Remove it with X if the AI should not read it.";
 
 /// TS's answer to a `queue_take_back` it cannot honour: no such entry, or the AI started reading it.
 fn take_back_refused(id: &str) -> Value {
@@ -5780,15 +5780,16 @@ impl Turn {
         self.announce_queue();
         json!({"type":"queue_taken_back","id":entry["id"],"content":entry["content"],"imageCount":entry["imageCount"]})
     }
-    /// A `queue_take_back` to edit a message another chat or the PPM Assistant sent: refused, whoever holds it (PPM or
-    /// the Claude CLI), so a tab with older web code cannot lose it either. X sends `discard` and removes it as before.
+    /// A `queue_take_back` to edit a message the person did not write (PPM, another chat or the PPM Assistant sent it):
+    /// refused, whoever holds it (PPM or the Claude CLI), so a tab with older web code cannot lose it either. X sends
+    /// `discard` and removes it as before.
     fn edit_refused(&self, cmd: &Value) -> Option<Value> {
         if cmd["discard"] == true {
             return None;
         }
         let id = cmd["id"].as_str()?;
-        self.queue.iter().find(|(_, e)| e["id"] == id && e["from"] == super::queue_sender::AI)?;
-        Some(json!({"type":"queue_taken_back","id":id,"error":AI_MESSAGE_EDIT_REFUSED}))
+        self.queue.iter().find(|(_, e)| e["id"] == id && e["from"] != super::queue_sender::USER)?;
+        Some(json!({"type":"queue_taken_back","id":id,"error":QUEUED_EDIT_REFUSED}))
     }
     /// `queue_take_back` for an entry PPM holds (TS `native: false`), which comes back at once. An id the queue does not
     /// hold is already being read.
