@@ -1,6 +1,8 @@
 //! Direct HTTP forwarding to Anthropic upstream (streaming-safe via `curl --no-buffer`)
 //! and Claude account selection + feedback callbacks (`onSuccess`, `onRateLimit`, `onAuthError`).
+use super::agent::TurnSlot;
 use super::format::anthropic_error;
+use super::oauth_passthrough::{api_base, error_body_with_note, is_returned_header, upstream_headers, MAX_ERROR_BODY_BYTES};
 use super::{insert_proxy_request, CallerMeta};
 use crate::{api, basic::settings_store, Server};
 use axum::{
@@ -16,7 +18,6 @@ use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
 const BACKOFF_BASE_SECS: i64 = 60;
 const AUTH_BACKOFF_BASE_SECS: i64 = 300;
 const BACKOFF_MAX_SECS: i64 = 3600;
@@ -165,10 +166,20 @@ pub fn parse_model(body: &str) -> Option<String> {
         .and_then(|v| v.get("model")?.as_str().map(str::to_string))
 }
 
+/// How one direct forward differs from a plain one.
+#[derive(Default)]
+pub(super) struct DirectOpts {
+    /// Added to the message of an upstream JSON error, so the caller learns how PPM routed the request.
+    pub(super) error_note: Option<&'static str>,
+    /// A concurrency place held until the response stream ends.
+    pub(super) slot: Option<TurnSlot>,
+}
+
 /// Forward directly to `https://api.anthropic.com{path}` (respects `HTTPS_PROXY` and
-/// `CURL_CA_BUNDLE`, passes headers & body via stdin/temp file so the API key never appears in
-/// argv, and streams the upstream response body without buffering to EOF).
-pub async fn forward_direct(
+/// `CURL_CA_BUNDLE`, passes headers & body via stdin/temp file so the credential never appears in
+/// argv, and streams the upstream response body without buffering to EOF). The body goes as sent, byte for byte.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn forward_direct(
     s: &Server,
     path: &str,
     method: &str,
@@ -176,20 +187,13 @@ pub async fn forward_direct(
     body: &str,
     account: &ProxyAccount,
     caller: &CallerMeta,
+    opts: DirectOpts,
 ) -> Response {
     let start = Instant::now();
-    let url = format!("{ANTHROPIC_API_BASE}{path}");
+    let url = format!("{}{path}", api_base());
+    let DirectOpts { error_note, slot } = opts;
 
-    let mut upstream_headers: Vec<(&str, &str)> = vec![
-        ("Content-Type", "application/json"),
-        ("User-Agent", "ppm-proxy/1.0"),
-        ("x-api-key", &account.access_token),
-    ];
-    for (k, v) in req_headers {
-        if matches!(k.as_str(), "anthropic-version" | "anthropic-beta") {
-            upstream_headers.push((k.as_str(), v.as_str()));
-        }
-    }
+    let upstream_headers = upstream_headers(req_headers, &account.access_token);
 
     let mut cfg = match (curl_quote(method), curl_quote(&url)) {
         (Ok(m), Ok(u)) => format!("request = {m}\nurl = {u}\n"),
@@ -321,18 +325,77 @@ pub async fn forward_direct(
     )
     .await;
 
-    // Stream remaining bytes directly from curl stdout without buffering to EOF.
-    // On EOF, check curl's exit status so mid-stream upstream resets propagate as a stream error
-    // instead of terminating the HTTP response cleanly.
-    let body_stream = stream::unfold(
-        Some((reader, child, body_file)),
+    // An upstream error on a routed request: read it whole (it is small), add the note to its message, keep its
+    // status, type and request id. Anything that is not Anthropic's JSON error shape goes back as it came.
+    if let (Some(note), false) = (error_note, (200..300).contains(&status_code)) {
+        let mut raw = Vec::new();
+        let _ = (&mut reader)
+            .take(MAX_ERROR_BODY_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .await;
+        if raw.len() <= MAX_ERROR_BODY_BYTES {
+            let _ = child.wait().await;
+            drop(body_file);
+            drop(slot);
+            let out = error_body_with_note(&raw, note).unwrap_or(raw);
+            let mut resp = Response::new(Body::from(out));
+            *resp.status_mut() = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+            copy_returned_headers(&mut resp, resp_headers);
+            return resp;
+        }
+        // Too large to be an error JSON: send what was read, then the rest as a stream.
+        let head = stream::once(async move { Ok::<Bytes, std::io::Error>(Bytes::from(raw)) });
+        let rest = upstream_stream(reader, child, body_file, slot);
+        let mut resp = Response::new(Body::from_stream(futures_util::StreamExt::chain(head, rest)));
+        *resp.status_mut() = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+        copy_returned_headers(&mut resp, resp_headers);
+        return resp;
+    }
+
+    let body_stream = upstream_stream(reader, child, body_file, slot);
+    let mut resp = Response::new(Body::from_stream(body_stream));
+    *resp.status_mut() = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+    copy_returned_headers(&mut resp, resp_headers);
+    resp
+}
+
+/// The upstream headers a caller gets back, and CORS.
+fn copy_returned_headers(resp: &mut Response, resp_headers: Vec<(String, String)>) {
+    let h = resp.headers_mut();
+    for (k, v) in resp_headers {
+        if is_returned_header(&k) {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) {
+                h.insert(hn, hv);
+            }
+        }
+    }
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+}
+
+/// Streams the rest of curl's stdout without buffering to EOF. On EOF, curl's exit status is checked so a
+/// mid-stream upstream reset reaches the caller as a stream error instead of a clean end. `slot` is held until then.
+fn upstream_stream(
+    reader: BufReader<tokio::process::ChildStdout>,
+    child: tokio::process::Child,
+    body_file: Option<tempfile::NamedTempFile>,
+    slot: Option<TurnSlot>,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    stream::unfold(
+        Some((reader, child, body_file, slot)),
         |state| async move {
-            let (mut reader, mut child, body_file) = state?;
+            let (mut reader, mut child, body_file, slot) = state?;
             let mut buf = vec![0u8; 8192];
             match reader.read(&mut buf).await {
                 Ok(0) => {
                     let status = child.wait().await;
                     drop(body_file);
+                    drop(slot);
                     match status {
                         Ok(s) if s.success() => None,
                         Ok(s) => Some((
@@ -349,36 +412,18 @@ pub async fn forward_direct(
                     buf.truncate(n);
                     Some((
                         Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                        Some((reader, child, body_file)),
+                        Some((reader, child, body_file, slot)),
                     ))
                 }
                 Err(e) => {
                     let _ = child.kill().await;
                     drop(body_file);
+                    drop(slot);
                     Some((Err(e), None))
                 }
             }
         },
-    );
-
-    let mut resp = Response::new(Body::from_stream(body_stream));
-    *resp.status_mut() = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
-    let h = resp.headers_mut();
-    for (k, v) in resp_headers {
-        if matches!(k.as_str(), "content-type" | "x-request-id" | "request-id") {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(&v),
-            ) {
-                h.insert(hn, hv);
-            }
-        }
-    }
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    resp
+    )
 }
 
 async fn read_http_head(
