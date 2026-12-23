@@ -307,8 +307,13 @@ async function testLinux() {
   if (existsSync(tsUnitPath) && existsSync(rsUnitPath)) {
     const tsNorm = normalizeText(readFileSync(tsUnitPath, "utf-8"), tsHome, ".ppm");
     const rsNorm = normalizeText(readFileSync(rsUnitPath, "utf-8"), rsHome, ".ppm");
+    // Documented deviation (ppm/274): Rust's PATH also has `~/.local/bin` (where Claude Code installs itself), then,
+    // after the system folders, the rest of the caller's PATH (here the fake OS tools' folder).
+    const tsPathLine = 'Environment="PATH=/tools:/usr/local/bin:/usr/bin:/bin"';
+    const rsPathLine = `Environment="PATH=/tools:<HOME>/.local/bin:/usr/local/bin:/usr/bin:/bin:${rsBin}"`;
+    const rsForParity = rsNorm.replace(rsPathLine, tsPathLine);
     assert(
-      tsNorm === rsNorm &&
+      tsNorm === rsForParity &&
         rsNorm.includes("Type=notify") &&
         rsNorm.includes("NotifyAccess=all") &&
         rsNorm.includes("Restart=always") &&
@@ -316,7 +321,7 @@ async function testLinux() {
         rsNorm.includes("TimeoutStartSec=60") &&
         rsNorm.includes("TimeoutStopSec=10") &&
         rsNorm.includes("KillMode=mixed") &&
-        rsNorm.includes('Environment="PATH=/tools:/usr/local/bin:/usr/bin:/bin"') &&
+        rsNorm.includes(`${rsPathLine}\n`) &&
         rsNorm.includes("ExecStart=<EXE> __supervise__ 8413 127.0.0.1 dev --share --minimal"),
       "linux unit: TS == Rust normalized byte-for-byte parity",
       `\n--- TS ---\n${tsNorm}\n--- RS ---\n${rsNorm}`,
