@@ -165,6 +165,7 @@ impl Fixture {
 }
 
 use super::super::live_mode::{LiveSwitch, TakesEffect};
+use super::smart_tests::make_design;
 
 fn took(applied: &ModeInForce) -> Option<(TakesEffect, bool)> {
     match &applied.live {
@@ -685,4 +686,136 @@ async fn an_antigravity_turn_the_user_opened_still_shows_its_permission_card() {
     assert_eq!(agy_answer(&f), None, "answered before the user");
     f.chat.submit(json!({"type":"cancel"})).unwrap();
     f.idle().await;
+}
+
+// ppm/288: a Design chat's Bypass is real Bypass, and a change of mode reaches its CLI.
+
+/// Asks PreToolUse about each call and logs the answers. A message holding SWITCH waits for `set_permission_mode` after
+/// its first call and again after its third; `inputs.jsonl` keeps the mode the CLI was in when each message came.
+const FAKE_DESIGN_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+mode = sys.argv[sys.argv.index("--permission-mode") + 1]
+
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+
+def log(name, o):
+    with open(os.path.join(here, name), "a") as f:
+        f.write(json.dumps(o) + "\n")
+
+def read(until):
+    global mode
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            sys.exit(0)
+        m = json.loads(line)
+        if m.get("type") == "control_request":
+            req = m["request"]
+            if req.get("subtype") == "set_permission_mode":
+                mode = req["mode"]
+            send({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+        if until(m):
+            return m
+
+def ask(rid, tool, value):
+    send({"type": "control_request", "request_id": rid, "request": {"subtype": "hook_callback", "callback_id": "approve-write",
+          "input": {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": value}}})
+    answer = read(lambda m: m.get("type") == "control_response" and m["response"].get("request_id") == rid)
+    log("answers.jsonl", {"id": rid, "answer": answer["response"].get("response", {})})
+
+def switched():
+    read(lambda m: m.get("type") == "control_request" and m["request"].get("subtype") == "set_permission_mode")
+
+n = 0
+while True:
+    m = read(lambda m: m.get("type") == "user")
+    n += 1
+    content = m["message"]["content"]
+    text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content if b.get("type") == "text")
+    log("inputs.jsonl", {"mode": mode, "pid": os.getpid()})
+    touch = {"command": "touch note.txt"}
+    if "SWITCH" in text:
+        ask("r1", "Bash", touch)
+        switched()
+        ask("r2", "Bash", touch)
+        ask("r3", "Read", {"file_path": "/etc/hostname"})
+        switched()
+        ask("r4", "Bash", touch)
+    else:
+        ask("t%d" % n, "Bash", touch)
+    send({"type": "result", "subtype": "success", "session_id": m["session_id"], "is_error": False, "result": "ok"})
+"#;
+
+async fn approve(f: &Fixture, card: &Value) {
+    let request = card["requestId"].as_str().unwrap().to_owned();
+    let handle = f.server.chats.handle(&format!("demo/{}", f.sid)).expect("live chat");
+    let token = match handle.cards.lock().unwrap().claim(&handle.state.lock().unwrap(), &request) {
+        ClaimOutcome::Claimed { token, .. } => token,
+        _ => panic!("the chat's own socket can claim {request}"),
+    };
+    handle
+        .commands
+        .send(json!({"type":"approval_response","requestId":request,"_claimToken":token,"approved":true,"_fromUserSocket":true,"_answerBy":"ws"}))
+        .await
+        .unwrap();
+}
+
+fn decision(answers: &[Value], id: &str) -> Value {
+    let found = answers.iter().find(|a| a["id"] == id).unwrap_or_else(|| panic!("no answer to {id}: {answers:?}"));
+    found["answer"]["hookSpecificOutput"]["permissionDecision"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_design_chats_running_cli_follows_bypass_to_smart_and_back() {
+    let mut f = fixture_with("claude", FAKE_DESIGN_CLAUDE).await;
+    make_design(&f.server, &f._tmp.path().join("demo"), &f.sid);
+    f.send("SWITCH", "bypassPermissions", "c-1");
+    let inputs = f.until_lines("inputs.jsonl", "the turn", 1, |_| true).await;
+    assert_eq!(inputs[0]["mode"], "bypassPermissions", "the CLI of a Design chat in Bypass runs in Bypass");
+    f.until_lines("answers.jsonl", "the Bypass call", 1, |_| true).await;
+    f.change_mode("acceptEdits").await;
+    for id in ["r2", "r3"] {
+        // Both are on the Bypass CLI's `--allowedTools`; Smart's hook still cards them.
+        let card = f.until("a Smart card", |e| e["type"] == "approval_request").await;
+        assert_eq!(card["requestId"], id);
+        approve(&f, &card).await;
+    }
+    f.until_lines("answers.jsonl", "the Smart calls", 3, |_| true).await;
+    f.change_mode("bypassPermissions").await;
+    let answers = f.until_lines("answers.jsonl", "the call back in Bypass", 4, |_| true).await;
+    assert_eq!(decision(&answers, "r1"), Value::Null);
+    assert_eq!(decision(&answers, "r2"), "allow");
+    assert_eq!(decision(&answers, "r4"), Value::Null, "no card back in Bypass");
+    f.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_design_chats_next_turn_runs_in_the_mode_picked_for_it() {
+    let mut f = fixture_with("claude", FAKE_DESIGN_CLAUDE).await;
+    make_design(&f.server, &f._tmp.path().join("demo"), &f.sid);
+    f.send("one", "bypassPermissions", "c-1");
+    f.until("done", |e| e["type"] == "done").await;
+    f.idle().await;
+    f.send("two", "acceptEdits", "c-2");
+    let card = f.until("the Smart card", |e| e["type"] == "approval_request").await;
+    approve(&f, &card).await;
+    let inputs = f.until_lines("inputs.jsonl", "both turns", 2, |_| true).await;
+    assert_eq!((&inputs[0]["mode"], &inputs[1]["mode"]), (&json!("bypassPermissions"), &json!("acceptEdits")));
+    f.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_design_codex_chat_in_bypass_brings_its_commands_to_ppm_for_the_hard_limits() {
+    for (design, expected) in [(true, "untrusted"), (false, "never")] {
+        let mut f = fixture("codex").await;
+        if design {
+            make_design(&f.server, &f._tmp.path().join("demo"), &f.sid);
+        }
+        f.send("hello", "bypassPermissions", "c-1");
+        f.until("done", |e| e["type"] == "done").await;
+        let threads: Vec<Value> = f.lines("requests.jsonl").into_iter().filter(|r| r["method"] == "thread/start" || r["method"] == "thread/resume").collect();
+        assert_eq!(policy(&threads[0]), (json!(expected), json!("danger-full-access")), "design {design}");
+    }
 }
