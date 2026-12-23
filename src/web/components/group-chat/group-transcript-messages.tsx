@@ -52,7 +52,7 @@ function MessageBody({ message, projectName }: { message: ChatMessage; projectNa
           return <ThinkingBlock key={i} content={item.content} />;
         }
         if (item.kind === "tool" && item.tool.type === "tool_use") {
-          return <ToolCard key={i} tool={item.tool} result={item.result} completed={!!item.result || item.impliedDone} projectName={projectName} />;
+          return <ToolCard key={i} tool={item.tool} result={item.result} completed impliedDone={item.impliedDone} projectName={projectName} />;
         }
         return null;
       })}

@@ -4,8 +4,10 @@
  * came or why none did, a hand-off nobody waits on as "sent · awaiting reply", and an Open button
  * that takes the user to that session. `session_status` lists each session it asked about.
  */
-import { useState } from "react";
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Loader2, MessageSquare, Search, UserPlus, XCircle } from "@/lib/icons";
+import { useState, type ReactNode } from "react";
+import { MessageSquare, Search, UserPlus } from "@/lib/icons";
+import type { ToolStatus } from "@/lib/tool-status";
+import { ToolLine } from "./tool-line";
 import { cn } from "@/lib/utils";
 import { useSessionListStore } from "@/stores/session-list-store";
 import { openLinkedSession, providerLabel, stopWaiting } from "@/lib/session-collab-client";
@@ -34,12 +36,14 @@ export function useKnownSession(sessionId: string | undefined): { title?: string
 }
 const EMPTY: { title?: string; providerId?: string } = {};
 
-export function SessionCollabToolCard({ call, toolUseId, output, isError, done, projectName }: {
+export function SessionCollabToolCard({ call, toolUseId, output, isError, done, status, below, projectName }: {
   call: SessionCollabToolCall;
   toolUseId?: string;
   output?: string;
   isError: boolean;
   done: boolean;
+  status: ToolStatus;
+  below?: ReactNode;
   projectName?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -56,6 +60,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   const pick = call.tool === "create_session"
     ? [result?.model ?? call.model, result?.effort ?? call.effort].filter((v): v is string => !!v).join(" · ")
     : "";
+  const kind = call.tool === "create_session" && (providerId === "codex" || result?.routed) ? result?.kind ?? call.kind : undefined;
   const state = sessionCollabCardState(call, { done, isError, hasOutput: output !== undefined });
   const waiting = state === "waiting";
   const stopped = state === "stopped";
@@ -74,71 +79,61 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
     if (targetProject) void openLinkedSession({ projectName: targetProject, providerId: provider ?? "", sessionId, title: name, turnId });
   };
 
+  const lineMeta = [
+    sent ? <span key="sent" className="max-md:hidden" data-collab-sent="">sent · awaiting reply</span> : null,
+    reply?.replied ? <span key="replied" className="text-success max-md:hidden">replied</span> : null,
+    interrupted ? <span key="waiting" className="max-md:hidden">stopped waiting</span> : null,
+    reply && !reply.replied && !interrupted ? <span key="none" className="text-warning-ink max-md:hidden">no reply</span> : null,
+    stopped ? <span key="stopped" className="max-md:hidden">{stoppedWait ? "wait cancelled" : "Stopped"}</span> : null,
+  ].filter(Boolean);
+  const hasUnder = waiting || sent || !!result?.routed || (isError && !!rawText) || (!!reply && !reply.replied) || stopped || !!reply?.replied;
+
   return (
-    <div data-tool-ref={toolUseId} data-session-collab-card={call.tool} className="rounded-[11px] border border-info/30 overflow-hidden text-xs bg-panel">
-      <div className="flex items-center min-w-0">
-        <button
-          type="button"
-          onClick={() => setExpanded(!expanded)}
-          aria-expanded={expanded}
-          className="flex items-center gap-2.5 px-2.5 py-2 flex-1 min-w-0 text-left can-hover:hover:bg-panel-2/40 transition-colors max-md:min-h-11"
-        >
-          <span className="inline-flex items-center justify-center size-6 rounded-[7px] shrink-0 bg-info/15 text-info">
-            <Icon className="size-3.5" />
-          </span>
-          <span className="flex min-w-0 items-center gap-1.5 text-text font-medium">
-            <span className="shrink-0">{verb}</span>
-            {call.tool !== "session_status" && title && <span className="min-w-0 truncate text-text-subtle">{title}</span>}
-            {call.tool !== "session_status" && providerId && <ProviderBadge providerId={providerId} />}
-            {pick && <span data-collab-pick="" className="shrink-0 truncate text-[10px] text-text-subtle">{pick}</span>}
-            {call.tool === "create_session" && (result?.kind ?? call.kind) && (providerId === "codex" || result?.routed) && (
-              <span data-collab-kind={result?.kind ?? call.kind} className="shrink-0 rounded-full border border-border px-1.5 text-[10px] leading-4 text-text-subtle">{result?.kind ?? call.kind}</span>
-            )}
-            {call.tool === "session_status" && result?.sessions && (
-              <span className="text-text-subtle">· {result.sessions.length} {result.sessions.length === 1 ? "session" : "sessions"}</span>
-            )}
-          </span>
-          <span className="ml-auto flex items-center gap-2 shrink-0">
-            {/* Below md the header has no room for a label beside the title and badge (it ran over
-                the badge): each state says itself in the line under the header there instead. */}
-            {sent && <span className="text-[10px] text-text-subtle max-md:hidden" data-collab-sent="">sent · awaiting reply</span>}
-            {reply?.replied && <span className="text-[10px] text-success max-md:hidden">replied</span>}
-            {interrupted && <span className="text-[10px] text-text-subtle max-md:hidden">stopped waiting</span>}
-            {reply && !reply.replied && !interrupted && <span className="text-[10px] text-warning max-md:hidden">no reply</span>}
-            {stopped && <span className="text-[10px] text-warning max-md:hidden">{stoppedWait ? "wait cancelled" : "stopped"}</span>}
-            {state === "error"
-              ? <XCircle className="size-3.5 text-error" />
-              : stopped ? <AlertCircle className="size-3.5 text-warning" />
-              : sent || interrupted ? <CheckCircle2 className="size-3.5 text-text-3" />
-              : state === "answered" ? <CheckCircle2 className="size-3.5 text-success" /> : <Loader2 className="size-3.5 text-primary animate-spin" />}
-            {expanded ? <ChevronDown className="size-3 text-text-3" /> : <ChevronRight className="size-3 text-text-3" />}
-          </span>
+    <ToolLine
+      icon={Icon}
+      name={
+        <>
+          {verb}{" "}
+          {call.tool !== "session_status" && title && <span>{title} </span>}
+          {call.tool !== "session_status" && providerId && <ProviderBadge providerId={providerId} />}
+          {pick && <span data-collab-pick="" className="text-[10px] text-text-subtle"> {pick}</span>}
+          {kind && (
+            <span data-collab-kind={kind} className="ml-1 rounded-full border border-border px-1.5 text-[10px] leading-4 text-text-subtle">{kind}</span>
+          )}
+          {call.tool === "session_status" && result?.sessions && (
+            <>· {result.sessions.length} {result.sessions.length === 1 ? "session" : "sessions"}</>
+          )}
+        </>
+      }
+      meta={lineMeta.length > 0 ? lineMeta : undefined}
+      status={status}
+      open={expanded}
+      onToggle={() => setExpanded(!expanded)}
+      toolUseId={toolUseId}
+      attrs={{ "data-session-collab-card": call.tool }}
+      actions={targetId ? (
+        <button type="button" onClick={() => open(targetId, providerId, title)} title={`Open ${title ?? "the session"}`} className="tl-act">
+          Open session
         </button>
-        {targetId && (
-          <button
-            type="button"
-            onClick={() => open(targetId, providerId, title)}
-            title={`Open ${title ?? "the session"}`}
-            className="shrink-0 mr-1 px-2.5 h-7 rounded-md text-primary font-medium can-hover:hover:bg-accent-wash transition-colors max-md:h-11 max-md:min-w-11"
-          >
-            Open session
-          </button>
-        )}
-      </div>
+      ) : undefined}
+      below={hasUnder || below ? (
+        <>
+          {hasUnder && (
+            <div className="tl-below">
       {waiting && (
         <WaitingLine
           // A create's new session is not known until it answers: Stop waiting then ends every wait of this chat.
           onStop={chat?.sessionId && project ? () => stopWaiting(project, chat.sessionId, call.tool === "send_to_session" ? call.sessionId : undefined) : undefined}
         />
       )}
-      {sent && <p className="md:hidden px-2.5 pb-2 text-text-subtle">Sent · awaiting reply. Its answer comes in as a message.</p>}
+      {sent && <p className="md:hidden text-text-subtle">Sent · awaiting reply. Its answer comes in as a message.</p>}
       {result?.routed && (
-        <p className="px-2.5 pb-2 text-warning break-words select-text" data-collab-routed="">Asked for on Codex, started on Claude: the Codex week is down to its reserve for images, video and scripts. {result.routed.reason}</p>
+        <p className="text-warning break-words select-text" data-collab-routed="">Asked for on Codex, started on Claude: the Codex week is down to its reserve for images, video and scripts. {result.routed.reason}</p>
       )}
-      {isError && rawText && <p className="px-2.5 pb-2 text-error whitespace-pre-wrap break-words select-text">{rawText}</p>}
-      {reply && !reply.replied && <p className="px-2.5 pb-2 text-text-subtle" data-collab-no-reply={reply.reason}>{waitEndedText(reply)}</p>}
+      {isError && rawText && <p className="text-error whitespace-pre-wrap break-words select-text">{rawText}</p>}
+      {reply && !reply.replied && <p className="text-text-subtle" data-collab-no-reply={reply.reason}>{waitEndedText(reply)}</p>}
       {stopped && (
-        <p className="px-2.5 pb-2 text-text-subtle" {...(stoppedWait ? { "data-collab-no-reply": "cancelled" } : { "data-collab-no-result": "" })}>
+        <p className="text-text-subtle" {...(stoppedWait ? { "data-collab-no-reply": "cancelled" } : { "data-collab-no-result": "" })}>
           {stoppedCallText(call)}
         </p>
       )}
@@ -146,8 +141,13 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
         <ReplyBlock text={reply.text} projectName={project}
           onOpen={targetId ? () => open(targetId, providerId, title, reply.turnId) : undefined} />
       )}
-      {expanded && (
-        <div className="px-2.5 pb-2 space-y-1.5 select-text">
+            </div>
+          )}
+          {below && <div className="tl-mark">{below}</div>}
+        </>
+      ) : undefined}
+    >
+        <div className="tl-section space-y-1.5">
           {role && (
             <p className="text-text-subtle" data-collab-role="">
               Agent role: <span className="text-text">{role.title}</span>{role.department ? ` · ${role.department}` : ""}
@@ -164,8 +164,7 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
           ))}
           {!result && !isError && rawText && <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-text-subtle">{rawText}</pre>}
         </div>
-      )}
-    </div>
+    </ToolLine>
   );
 }
 
@@ -191,7 +190,7 @@ function WaitingLine({ onStop }: { onStop?: () => Promise<number> }) {
     }
   };
   return (
-    <div className="flex items-center gap-2 px-2.5 pb-2">
+    <div className="flex items-center gap-2">
       <p className="flex-1 min-w-0 text-text-subtle" data-collab-waiting="">
         {notice ?? "Waiting for its reply. A message to this chat also ends the wait."}
       </p>
@@ -213,7 +212,7 @@ function WaitingLine({ onStop }: { onStop?: () => Promise<number> }) {
 function ReplyBlock({ text, projectName, onOpen }: { text: string; projectName: string; onOpen?: () => void }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="mx-2.5 mb-2 rounded-md border border-border bg-background/60 px-2 py-1.5" data-collab-reply="">
+    <div className="rounded-md border border-border bg-background/60 px-2 py-1.5" data-collab-reply="">
       <div className={cn("text-text-secondary break-words select-text", !open && "line-clamp-2")}>
         <MarkdownContent content={text} projectName={projectName} rawHtml={false} />
       </div>
