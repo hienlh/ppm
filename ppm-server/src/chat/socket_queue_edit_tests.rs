@@ -65,7 +65,9 @@ async fn sending_the_edit_replaces_the_message_in_one_step() {
     turn.enqueue(edited);
     let queue = last_queue(&mut rx);
     assert_eq!(queue.as_array().unwrap().len(), 1, "replaced, not added: {queue}");
-    assert_eq!((queue[0]["id"].as_str(), queue[0]["content"].as_str()), (Some(id.as_str()), Some("the edited text")), "{queue}");
+    assert_eq!(queue[0]["content"], "the edited text", "in its place: {queue}");
+    // A new id: a Claude CLI was told to cancel the old one, so the edit goes back in under a name it has not seen.
+    assert_ne!(queue[0]["id"].as_str(), Some(id.as_str()), "{queue}");
     assert!(queue[0].get("editing").is_none(), "{queue}");
     let out = turn.take_queued_batch().expect("the edited message goes out");
     assert_eq!(out["content"], "the edited text");
@@ -73,22 +75,30 @@ async fn sending_the_edit_replaces_the_message_in_one_step() {
     assert!(turn.take_queued_batch().is_none(), "and only it: the old text is gone");
 }
 
+/// An edit whose message is no longer held for it (sent, removed, or given up while this tab was offline) is refused,
+/// not added: the tab gets its text back and says so, and only a Send the banner already announced as a new message
+/// adds one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_edit_whose_message_is_gone_or_no_longer_edited_is_sent_as_a_new_message() {
+async fn an_edit_whose_message_is_no_longer_held_is_refused_with_its_text_back() {
     let tmp = tempfile::tempdir().unwrap();
     let server = crate::test_server(tmp.path().join("home"));
     let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-gone");
     turn.enqueue(mine("waiting", "u-1"));
     let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
-    // Not being edited (the edit was given up, and the composer told the person so): the new text is a new message.
     let mut late = mine("late edit", "u-2");
     late["replacesQueued"] = json!(id);
     turn.enqueue(late);
     let mut gone = mine("for a message already read", "u-3");
     gone["replacesQueued"] = json!("no-such-entry");
     turn.enqueue(gone);
-    let contents: Vec<_> = last_queue(&mut rx).as_array().unwrap().iter().map(|e| e["content"].clone()).collect();
-    assert_eq!(contents, vec![json!("waiting"), json!("late edit"), json!("for a message already read")]);
+    let events = drain(&mut rx);
+    let rejected: Vec<_> = events.iter().filter(|e| e["type"] == "message_rejected").collect();
+    assert_eq!(rejected.len(), 2, "{events:?}");
+    assert_eq!((rejected[0]["clientMessageId"].as_str(), rejected[0]["content"].as_str()), (Some("u-2"), Some("late edit")));
+    assert_eq!(rejected[1]["clientMessageId"], "u-3");
+    assert!(rejected[0]["message"].as_str().is_some_and(|m| m.contains("not sent")), "{}", rejected[0]);
+    assert_eq!(turn.queue.len(), 1, "nothing added");
+    assert_eq!(turn.queue[0].1["content"], "waiting");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -105,23 +115,62 @@ async fn cancel_the_tab_leaving_or_the_time_limit_put_it_back_to_waiting() {
     command(&mut turn, json!({"type": "queue_edit_cancel", "id": id}));
     assert!(!editing(&turn) && turn.queue_ready());
 
-    // The editing tab's socket closes; another tab's closing changes nothing.
+    // The editing tab's socket closing (a reload, a phone dropping it) gives nothing up: the message stays held, between
+    // turns too, until Send, a Cancel from any of the person's tabs, or the time limit.
     command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
-    command(&mut turn, json!({"type": "queue_edit_release", "editor": "tab-2"}));
-    assert!(editing(&turn));
     command(&mut turn, json!({"type": "queue_edit_release", "editor": "tab-1"}));
+    assert!(editing(&turn) && !turn.queue_ready(), "still held for the edit");
+    assert!(turn.take_queued_batch().is_none(), "a turn's end does not send it");
+
+    // The tab comes back (a new socket) and takes the edit up again: the same edit, with its first deadline.
+    let token = turn.queue[0].0["_editToken"].clone();
+    command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1-again"}));
+    assert_eq!(turn.queue[0].0["_editToken"], token, "the time limit still counts from the first Edit");
+
+    // Another device's Cancel ends it.
+    command(&mut turn, json!({"type": "queue_edit_cancel", "id": id}));
     assert!(!editing(&turn) && turn.queue_ready());
 
-    // The time limit releases only the edit it was set for, not a newer one.
+    // The time limit releases only the edit it was set for.
     command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
-    let first = turn.queue[0].0["_editToken"].clone();
-    command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
-    command(&mut turn, json!({"type": "queue_edit_release", "id": id, "token": first}));
-    assert!(editing(&turn), "a newer edit is not released by the older one's timer");
-    let newer = turn.queue[0].0["_editToken"].clone();
-    command(&mut turn, json!({"type": "queue_edit_release", "id": id, "token": newer}));
-    assert!(!editing(&turn) && turn.queue_ready());
+    command(&mut turn, json!({"type": "queue_edit_release", "id": id, "token": "an-older-edit"}));
+    assert!(editing(&turn), "an older edit's timer does not end this one");
+    let token = turn.queue[0].0["_editToken"].clone();
+    command(&mut turn, json!({"type": "queue_edit_release", "id": id, "token": token}));
+    assert!(!editing(&turn) && turn.queue_ready(), "past the limit the original goes out as it was");
     assert!(last_queue(&mut rx)[0].get("editing").is_none());
+}
+
+/// A start the asking tab stopped waiting for (its 10 s ran out) never marks the message: no tab would hold that edit,
+/// and the message would wait unseen for the time limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_start_no_tab_waits_for_any_more_holds_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-gave-up");
+    turn.enqueue(mine("a", "u-1"));
+    let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
+    assert!(turn.queue_edit(&json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1", "_replyId": 999_999})));
+    assert!(turn.queue[0].1.get("editing").is_none(), "{}", turn.queue[0].1);
+    assert!(turn.queue_ready());
+}
+
+/// Images that have no marker line (a photo sent from Telegram) cannot be deleted from the composer, so they always
+/// stay with the edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_keeps_images_that_have_no_marker_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-photo");
+    turn.enqueue(json!({"type": "message", "content": "what is this?", "clientMessageId": "t-1", "_fromTelegram": true,
+        "images": [{"data": "PHOTO", "mediaType": "image/jpeg"}]}));
+    let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
+    command(&mut turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
+    let mut edited = mine("what is this plant?", "t-1b");
+    edited["replacesQueued"] = json!(id);
+    turn.enqueue(edited);
+    let out = turn.take_queued_batch().expect("the edited message goes out");
+    assert_eq!(out["images"], json!([{"data": "PHOTO", "mediaType": "image/jpeg"}]), "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
