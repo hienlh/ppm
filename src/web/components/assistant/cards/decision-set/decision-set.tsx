@@ -116,6 +116,8 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
 
   // A card with no manager chat has no answer box either: nothing to move over, Dismiss is what is left.
   const noManager = !!card && !cardHasManager(card);
+  // With no card that can take an answer, nothing can be chosen or sent (ppm/213).
+  const sendable = tabs.some(cardHasManager);
   // An Overnight card takes no words, so it has no reply row.
   const rows = card && !noManager ? decisionTiles(card).length + (card.sessionId ? 1 : 0) : 0;
   const pickRow = useCallback((row: number) => {
@@ -231,7 +233,7 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
       <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-text-primary">
         <span className={cn("flex shrink-0 items-center gap-1.5 [&_svg]:size-3.5", iconInk)}><BellRing />{heading}</span>
         <span className="min-w-0 flex-1 truncate text-right text-[10px] font-normal text-text-secondary @max-[34rem]/set:hidden">
-          ←→ cards · 1–9 choose · O other · Ctrl+Enter send all
+          ←→ cards{sendable && " · 1–9 choose · O other · Ctrl+Enter send all"}
         </span>
         <span className="flex-1 @[34rem]/set:hidden" />
         <span className="shrink-0 text-[11px] font-normal tabular-nums text-text-secondary @[26rem]/set:hidden">{index + 1}/{tabs.length}</span>
@@ -304,16 +306,18 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
               <Send />{busy ? "Sending…" : <><span className="@max-[26rem]/set:hidden">Send this one</span><span className="@[26rem]/set:hidden">Send this</span></>}
             </button>
             )}
-            <button
-              type="button"
-              className={cn(buttons.primary, "@max-[26rem]/set:flex-1")}
-              onClick={() => setReviewing(true)}
-              disabled={plan.length === 0 || anySending}
-              data-decision-send-all=""
-            >
-              <span className="@max-[26rem]/set:hidden">Send all answered ({plan.length}/{count})</span>
-              <span className="@[26rem]/set:hidden">Send all · {plan.length}</span>
-            </button>
+            {sendable && (
+              <button
+                type="button"
+                className={cn(buttons.primary, "@max-[26rem]/set:flex-1")}
+                onClick={() => setReviewing(true)}
+                disabled={plan.length === 0 || anySending}
+                data-decision-send-all=""
+              >
+                <span className="@max-[26rem]/set:hidden">Send all answered ({plan.length}/{count})</span>
+                <span className="@[26rem]/set:hidden">Send all · {plan.length}</span>
+              </button>
+            )}
           </div>
         </>
       )}
