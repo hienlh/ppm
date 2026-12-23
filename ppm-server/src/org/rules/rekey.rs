@@ -103,8 +103,9 @@ pub(crate) async fn write_joined_rules(s: &Server, project_key: String) {
     let key = project_key.clone();
     let file = match managed_file::read_rules_file(std::path::Path::new(&project_key)) {
         Ok(managed_file::FileRead::File(text) | managed_file::FileRead::TooLarge { text: Some(text) }) => Some(text),
-        // Too large to keep: left for the manager's next turn, which replaces it with a card that says so.
-        Ok(managed_file::FileRead::TooLarge { text: None }) => return,
+        // Too large to keep, or not readable right now (an editor may hold it on Windows): never written over here. The
+        // manager's next turn reads it again.
+        Ok(managed_file::FileRead::TooLarge { text: None }) | Err(_) => return,
         _ => None,
     };
     let found = api::db(s.clone(), move |db| {
@@ -114,7 +115,7 @@ pub(crate) async fn write_joined_rules(s: &Server, project_key: String) {
             let known = tx.prepare("SELECT 1 FROM org_rules_history WHERE scope_kind='project' AND scope_id=? AND text=?")?.exists([&key, &text])?;
             if !known && in_force(&rules) != Some(text.as_str()) && rules.proposed.as_deref() != Some(text.as_str()) {
                 guard::write_project_rules_tx(&tx, &key, &rules, "imported", "ppm", &text, jiff::Timestamp::now().as_millisecond())?;
-                log_warn!("projects", "{key}: .ppm/manager.md had been edited; that text is in the rules history, and the file has the project's rules again");
+                log_warn!("projects", "{key}: .ppm/manager.md had been edited; that text is in the rules history");
             }
             tx.commit()?;
         }
