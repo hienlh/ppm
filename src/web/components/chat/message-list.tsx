@@ -289,7 +289,9 @@ export function MessageList({
   // compaction summary (the segments before one load separately).
   const fromStart = !hasOlderHistory && !messages[0]?.compaction;
   const turns = useMemo(() => sessionTurns(messages, { fromStart }), [messages, fromStart]);
-  useEffect(() => {
+  // Before paint: a prompt's Rewind button is drawn from these, and on a phone it takes a second
+  // line of actions. Published after paint, an older page's rows grew under the reader a frame late.
+  useLayoutEffect(() => {
     if (sessionId) useSessionTurnsStore.getState().publish(sessionId, turns, true);
   }, [sessionId, turns]);
   // The turn each change pill closes, for its "Revert turn". The same object while the turn
@@ -310,7 +312,9 @@ export function MessageList({
     }
     return out;
   }, [turns, turnChanges, filtered]);
-  useEffect(() => {
+  // In the same phase as the publish above, so a list mounted again for the same session releases
+  // before it publishes, not after.
+  useLayoutEffect(() => {
     if (!sessionId) return;
     return () => useSessionTurnsStore.getState().release(sessionId);
   }, [sessionId]);
