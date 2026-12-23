@@ -79,6 +79,11 @@ async fn rig(first: Value) -> Rig {
 
 /// [`rig`] with a CLI script of the caller's (at `cli/fake-claude.py` in the rig's folder) and a server `seed`ed first.
 pub(super) async fn rig_with(script: &str, first: Value, seed: impl FnOnce(&Server)) -> Rig {
+    rig_in("demo", script, first, seed).await
+}
+
+/// [`rig_with`] for a chat of `project` (`__assistant__`: a PPM Assistant chat, working in the demo project's folder).
+pub(super) async fn rig_in(project: &str, script: &str, first: Value, seed: impl FnOnce(&Server)) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("demo");
     std::fs::create_dir_all(&proj).unwrap();
@@ -113,7 +118,7 @@ pub(super) async fn rig_with(script: &str, first: Value, seed: impl FnOnce(&Serv
         cards: cards.clone(),
         acks: Default::default(),
         preview: preview.clone(),
-        project: "demo".into(),
+        project: project.into(),
         server: server.clone(),
         id: sid.clone(),
         cwd: proj.clone(),
@@ -135,11 +140,11 @@ pub(super) async fn rig_with(script: &str, first: Value, seed: impl FnOnce(&Serv
         mode_continue: None,
     };
     server.chats.0.lock().unwrap().insert(
-        format!("demo/{sid}"),
+        format!("{project}/{sid}"),
         Handle {
             server: server.weak.clone(),
             project_path: proj.clone(),
-            project: "demo".into(),
+            project: project.into(),
             provider: Provider::Claude,
             wakes: wakes_tx,
             deleted_signal: deleted_tx,
@@ -158,9 +163,15 @@ pub(super) async fn rig_with(script: &str, first: Value, seed: impl FnOnce(&Serv
     let mut inbox = CommandInbox::new(cmd_rx, wakes_rx, deleted_rx, turn.acks.clone());
     let cli = cli_path.as_os_str().to_os_string();
     let task = tokio::spawn(async move {
+        let begins = |turn: &mut Turn, msg: &Value| {
+            let own = turn.claude_warm.as_ref().filter(|p| p.own_turn).map(own_turn_origin);
+            turn.turn_begins(msg, msg["clientMessageId"].as_str().unwrap_or(""), own);
+        };
+        begins(&mut turn, &first);
         turn.execute_with_cli(first, false, &mut inbox, cli.clone()).await.expect("the turn runs");
         while let Some(cmd) = turn.next_idle_command(&mut inbox).await {
             if cmd["type"] == "message" {
+                begins(&mut turn, &cmd);
                 turn.execute_with_cli(cmd, false, &mut inbox, cli.clone()).await.expect("the turn runs");
             } else if cmd["type"] == "release_idle" {
                 turn.drop_warm_claude("release_idle");

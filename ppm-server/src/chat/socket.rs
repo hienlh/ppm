@@ -5692,6 +5692,43 @@ impl Turn {
         p.done_gate.ran();
         (uuid::Uuid::new_v4().to_string(), Some(before))
     }
+    /// The running turn, or the one about to open, is no longer (only) the user's. Both who decides the CLI's own calls and
+    /// what PPM's tools read when they ask are told.
+    fn turn_without_user(&self, origin: &mut crate::assistant::full_mode::TurnOrigin) {
+        if origin.is_user() {
+            *origin = origin.without_user();
+            self.preview.lock().unwrap().origin = Some(*origin);
+        }
+    }
+    /// A turn the CLI opened by itself is stopped before it spends: the account that CLI is signed in to is at its usage
+    /// cap, and the turn cannot move to another.
+    async fn stop_capped_own_turn(&mut self, conn: Connection, label: &str, block: &crate::accounts::usage_caps::CapBlock, nested_spy: Option<&mut crate::basic::subagent_merge::NestedSubagentSpy>) -> io::Result<()> {
+        let message = crate::accounts::usage_caps::followup_stopped_message(label, block, chrono::Utc::now().timestamp_millis());
+        let subtype = crate::accounts::usage_caps::STOP_SUBTYPE;
+        log_warn!("chat", "session={} stopped the CLI's follow-up turn: account at its usage cap", self.id);
+        if conn.through_host() {
+            super::prompt_turn_binder::forget(&self.id);
+        }
+        self.last_error = Some(message.clone());
+        self.emit(json!({"type":"error","message":message}));
+        self.record_provider_stop(&message, Some(subtype)).await?;
+        conn.cancel().await?;
+        {
+            let mut p = self.preview.lock().unwrap();
+            p.running_tasks.clear();
+            p.background_followup_active = false;
+            p.warm = false;
+            p.teardown_reason = Some("account_capped".into());
+        }
+        if let Some(spy) = nested_spy {
+            for child in spy.stop_all() {
+                self.emit(child);
+            }
+        }
+        let session = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
+        self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
+        Ok(())
+    }
     /// Drops `stop` from the chat and the store, and only it: one recorded since stays.
     fn forget_stop(&self, stop: Value) {
         if stop.is_null() {
@@ -6161,6 +6198,13 @@ impl Turn {
         rx: &mut CommandInbox,
         cli: std::ffi::OsString,
     ) -> io::Result<()> {
+        // A turn the parked CLI opened by itself (`Idle::OwnTurn`): no message goes in, so nothing of one is recorded and
+        // no login, mode or settings are picked. It is heard out on that CLI as it is, from the state a turn's end leaves:
+        // the loop below reads the `init` and opens the turn (`open_cli_turn`).
+        let mut own=self.claude_warm.take_if(|p|p.own_turn);
+        if let Some(parked)=own.as_mut(){parked.own_turn=false;}
+        let own_turn=own.is_some();
+        let own_origin=own.as_ref().map(own_turn_origin);
         // An extension's place for this message is held while its turn runs and given back when that turn ends (or
         // this returns), not when the CLI does: a CLI kept up for a background task would hold it for hours (TS counts
         // an extension's turn while it runs).
@@ -6169,12 +6213,14 @@ impl Turn {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
         }
         let client = msg["clientMessageId"].as_str().unwrap_or("");
-        if !accepted && !self.accept(&msg, false).await? {return Ok(());}
-        self.emit(json!({"type":"phase_changed","phase":"initializing"}));
+        if !accepted && !own_turn && !self.accept(&msg, false).await? {return Ok(());}
         // TS: `initializing`, then `connecting` as the consumer starts — through the CLI's start and until its first system
         // frame, with a beat every 5 s carrying the elapsed seconds (`connect_heartbeat.rs`).
-        self.emit(json!({"type":"phase_changed","phase":"connecting"}));
-        let mut connecting=Some(super::connect_heartbeat::Heartbeat::start(self.events.clone(),self.state.clone()));
+        let mut connecting=(!own_turn).then(||{
+            self.emit(json!({"type":"phase_changed","phase":"initializing"}));
+            self.emit(json!({"type":"phase_changed","phase":"connecting"}));
+            super::connect_heartbeat::Heartbeat::start(self.events.clone(),self.state.clone())
+        });
         let id=self.id.clone();
         if self.project==super::internal::PROJECT {
             // Registration may have moved this internal chat into a project since its last turn (`Chats::rehome`).
@@ -6190,7 +6236,8 @@ impl Turn {
             if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()))}
             let blocked=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=? AND closed)",[&id],|r|r.get::<_,bool>(0))?;
             if blocked{return Err(api::bad("Extension binding is unavailable for this turn"));}
-            db.execute("DELETE FROM chat_turn_stops WHERE id=?",[&id])?;
+            // The CLI's own turn sets an earlier stop aside itself, once it has shown it is a turn.
+            if !own_turn{db.execute("DELETE FROM chat_turn_stops WHERE id=?",[&id])?;}
             let raw:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let mut ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
             // A chat with no mode of its own runs in its project's mode for new chats, else the provider's configured
@@ -6217,7 +6264,8 @@ impl Turn {
             Ok((ai, recovery_on, design, binding, ext_bound, sessions_on, tabs_on, assistant_cfg))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let provider = &ai["providers"]["claude"];
-        let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
+        let own_live=own.as_ref().and_then(|p|p.live.clone());
+        let stored=own_live.as_ref().map(|l|l.cli()).or_else(||self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned));
         let mode = match msg.get("permissionMode") {
             None => stored.as_deref().or(provider["permission_mode"].as_str()).unwrap_or("bypassPermissions"),
             Some(value) => value.as_str().unwrap_or(""),
@@ -6225,18 +6273,17 @@ impl Turn {
         if !matches!(mode, "default" | "acceptEdits" | "plan" | "bypassPermissions") {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid permission mode"));
         }
-        self.store_mode(&msg).await?;
+        if !own_turn {self.store_mode(&msg).await?;}
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         let selected_mode=mode;
-        {let mut p=self.preview.lock().unwrap();p.live_mode=Some(live_mode_of(&self.project,mode));p.pending_live_mode=None;}
+        if !own_turn {let mut p=self.preview.lock().unwrap();p.live_mode=Some(live_mode_of(&self.project,mode));p.pending_live_mode=None;}
         let restricted = self.project == "__assistant__";
         let (assistant_model, assistant_effort) = if restricted {
             crate::assistant::persona::provider_defaults(&assistant_cfg, "claude")
         } else {
             (None, None)
         };
-        let effective_model = msg["model"]
-            .as_str()
+        let effective_model = own.as_ref().and_then(|p| super::claude_warm::model_arg(&p.args)).or(msg["model"].as_str())
             .filter(|s| !s.is_empty())
             .or(assistant_model.as_deref())
             .or(provider["model"].as_str().filter(|s| !s.is_empty()))
@@ -6256,12 +6303,14 @@ impl Turn {
         // The mode the CLI's hooks read on every call: it can change while the CLI runs (`live_mode.rs`). A PPM Assistant
         // chat's and an extension-bound chat's mode is their policy's, never switched.
         let switchable = !restricted && policy.is_none();
-        let live = super::live_mode::LiveMode::new(selected_mode, mode, switchable);
+        let live = own_live.unwrap_or_else(|| super::live_mode::LiveMode::new(selected_mode, mode, switchable));
         // The design policy as of each call: it follows the mode.
         let design_capable = switchable && design;
-        self.state.lock().unwrap()["turnStop"]=Value::Null;
-        let opened_run=self.trace_message(&msg);
-        self.preview.lock().unwrap().model=Some(effective_model.clone());
+        let opened_run=if own_turn {false} else {
+            self.state.lock().unwrap()["turnStop"]=Value::Null;
+            self.preview.lock().unwrap().model=Some(effective_model.clone());
+            self.trace_message(&msg)
+        };
         // TS `sendMessage`'s `maxTurns`, `oneMContext` and a send without `prepareSend` (no PPM tools): only the internal
         // callers set them, and like TS's options they shape a CLI this message opens, never one it is pushed into. A kept
         // CLI is matched without them (`fingerprint_args`).
@@ -6269,13 +6318,13 @@ impl Turn {
         let limit=msg["_maxTurns"].as_u64().map(|n|n.to_string()).unwrap_or_else(||provider_limit.clone());
         let ppm_tools=msg["_noPpmTools"]!=true;
         let one_m=msg["_oneMContext"].as_bool();
-        let transcript_missing = self.started
+        let transcript_missing = self.started && !own_turn
             && super::history::transcript_path(&self.cwd.to_string_lossy(), &self.id)
                 .is_ok_and(|p| p.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
         if transcript_missing {
             self.server.shared_context.invalidate("claude", &self.id);
         }
-        let shared_ctx = if ppm_tools { self.prepare_shared_context(&msg, design, ext_bound).await } else { None };
+        let shared_ctx = if ppm_tools && !own_turn { self.prepare_shared_context(&msg, design, ext_bound).await } else { None };
         let mut user_content = json!(super::shared_context::with_shared_context(
             msg["content"].as_str().unwrap_or(""),
             shared_ctx.as_deref(),
@@ -6312,7 +6361,10 @@ impl Turn {
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
             restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools,worktree:worktree_request.as_deref()}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
-        let mut account=match crate::accounts::session_login_for(self.server.clone(),self.id.clone(),"claude",Some(effective_model.as_str())).await{
+        // The CLI's own turn runs on the account that CLI is signed in to; it cannot move to another.
+        let picked=if let Some(parked)=own.as_ref(){Ok(parked.account.clone())}
+            else{crate::accounts::session_login_for(self.server.clone(),self.id.clone(),"claude",Some(effective_model.as_str())).await};
+        let mut account=match picked{
             Ok(account)=>account,
             Err(e) if crate::accounts::usage_caps::is_refusal(&e)=>{let session=self.id.clone();return self.refuse_capped(e.1,session).await;}
             Err(e)=>return Err(io::Error::other(e.1)),
@@ -6364,7 +6416,12 @@ impl Turn {
         let kept_picks=self.claude_warm.as_ref().filter(|p|p.fingerprint!=warm_digest)
             .and_then(|p|super::claude_warm::with_kept_picks(&retry_args,&p.args))
             .map(|kept|{let print=print_of(&kept);let digest=print.digest(login.token.as_deref());(kept,print,digest)});
-        let kept=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.events,&self.id,&warm_digest,kept_picks.as_ref().map(|(_,_,d)|d.as_str()),&retry_args);
+        // What the CLI of its own turn was started with, which a change of settings since does not alter: it is put back as
+        // that, and the next message finds it out of date.
+        let mut own_print=own.as_ref().map(|p|(p.fingerprint.clone(),p.args.clone()));
+        let kept=if own_turn {own.take()} else {
+            Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.events,&self.id,&warm_digest,kept_picks.as_ref().map(|(_,_,d)|d.as_str()),&retry_args)
+        };
         // Whether this CLI has finished a turn (TS `yieldedDone`, per query): a kept CLI has, a new or prewarmed one not yet.
         let mut cli_turn_done=kept.is_some();
         let adopted=match kept {
@@ -6375,7 +6432,7 @@ impl Turn {
         // A switchable CLI's mode is not part of what it had to match: one in another mode is switched before the turn goes
         // in, and one that will not switch is given up for a CLI of the turn's own.
         let adopted=match adopted {
-            Some(mut parked) if switchable => {
+            Some(mut parked) if switchable && !own_turn => {
                 let now=parked.live.as_ref().map(|l|l.cli()).or_else(||super::live_mode::mode_arg(&parked.args).map(str::to_owned));
                 if now.as_deref()==Some(mode) {Some(parked)}
                 else {match super::live_mode::switch_idle_cli(&mut parked.conn,mode).await {
@@ -6396,7 +6453,7 @@ impl Turn {
             warm_print=print;
         }
         // A kept CLI calls the extension's tools with the token it was started with: that token must name this turn's origin.
-        if reused && extension_access.is_some() {
+        if reused && !own_turn && extension_access.is_some() {
             self.server.ext_tokens.set_turn_origin(&self.id,if msg["_extension"].is_string(){"extension"}else{"ws"});
         }
         // When the chat was compacted, while that still invalidates its cache: set at the boundary, cleared by the next
@@ -6443,7 +6500,7 @@ impl Turn {
         }
         self.catch_up_mode(&live);
         let mut turn = uuid::Uuid::new_v4().to_string();
-        let mut turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
+        let mut turn_origin = own_origin.unwrap_or_else(||crate::assistant::full_mode::TurnOrigin::of_message(&msg));
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
         let mut steered=std::collections::VecDeque::<super::steered::Steered>::new();
         user_content=claude_user_content(user_content,&msg["images"]);
@@ -6453,9 +6510,11 @@ impl Turn {
         // A new CLI starts with nothing queued: the old one's unsubmitted pushes will never open a turn (TS forgets them
         // when that subprocess ends).
         if host_turns && !reused {super::prompt_turn_binder::forget(&self.id);}
-        if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&initial_frame),Some(client));}
         let mut last_client=client.to_owned();
-        conn.send(&initial_frame).await?;
+        if !own_turn {
+            if host_turns{super::prompt_turn_binder::register(&self.id,&super::prompt_turn_binder::frame_text(&initial_frame),Some(client));}
+            conn.send(&initial_frame).await?;
+        }
         // What a retry before any committed output sends again: the message whose turn runs, its images included. One
         // still waiting in the CLI (`steered`) takes its place when its own turn begins, not when it is pushed: until then
         // it can be taken back.
@@ -6474,10 +6533,10 @@ impl Turn {
         let mut usage_limited=Vec::<String>::new();
         let mut rate_limited=Vec::<String>::new();
         let mut retry_at=None::<tokio::time::Instant>;
-        if !host_turns{self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));}
+        if !host_turns && !own_turn{self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));}
         // The reference learns a turn's id from the CLI's prompt hook, which runs once the CLI has started the turn
         // (when its `init` arrives); the trace writes it there. Through the host, the hook itself does.
-        let mut trace_turn_started=(!host_turns).then(||json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":client}));
+        let mut trace_turn_started=(!host_turns && !own_turn).then(||json!({"type":"turn_started","turnId":uuid::Uuid::new_v4().to_string(),"clientMessageId":client}));
         let mut last_assistant_uuid=None::<String>;
         let mut answer=String::new();let mut tools=Vec::new();
         // How much of `answer` a CLI that was since replaced wrote: what the running one adds is past it.
@@ -6508,7 +6567,7 @@ impl Turn {
         let cwd_str = self.cwd.to_string_lossy().into_owned();
         // Who owns the running turn. A message the CLI starts as a turn of its own takes over (TS takes a pushed
         // message's origin when the provider starts it), so an extension's approvals still deny themselves.
-        let mut is_extension_turn = msg["_extension"].is_string();
+        let mut is_extension_turn = turn_origin == crate::assistant::full_mode::TurnOrigin::Extension;
         // An extension turn's wall-clock budget (TS `armBudget`): it runs with the turn and ends with it.
         let mut turn_budget = Self::extension_budget(&msg);
         let smart_project = self.project.clone();
@@ -6527,7 +6586,11 @@ impl Turn {
         let mut grace = None::<tokio::time::Instant>;
         let mut interrupted_for_queue = false;
         let mut live_tasks = std::collections::HashSet::<String>::new();
-        let mut ended = false;
+        // The background tasks by whose turn started them. Only the user's own are answered with the user's word; one PPM
+        // did not see start (a resumed CLI's orphan) is nobody's.
+        let mut users_tasks = std::collections::HashSet::<String>::new();
+        let mut others_tasks = std::collections::HashSet::<String>::new();
+        let mut ended = own_turn;
         // The turn is over but the CLI stays up for its background tasks: what waits in the queue goes to it now, as
         // TS's `later` push does (the CLI runs it once its turn ends, whatever runs in the background).
         let mut send_queued = false;
@@ -6535,8 +6598,11 @@ impl Turn {
         // it, which it does within 0.1 s of the turn before. Until then it is not put away (ppm/200: the parked CLI was
         // closed as `idle_output` and the answer lost). No turn settles it: the CLI may owe one for each task.
         let mut owed = false;
-        // When that silence is over: counted from the turn's end, whatever frames come meanwhile.
-        let mut owed_until = None::<tokio::time::Instant>;
+        // One of the tasks behind `owed` was not the user's, or PPM did not see it start.
+        let mut owed_to_others = false;
+        // When that silence is over: counted from the turn's end, whatever frames come meanwhile. The CLI's own turn that
+        // woke the chat is waited for the same way.
+        let mut owed_until = own_turn.then(||tokio::time::Instant::now()+OWED_TURN_WAIT);
         // The `done` of a delivery that ran no turn, held back for as long: the CLI closes the first of two tasks that end
         // together this way and then opens a turn for the second.
         let mut held_done = None::<Value>;
@@ -6577,6 +6643,11 @@ impl Turn {
             .map(|p| crate::basic::subagent_merge::NestedSubagentSpy::new(p.with_extension("")));
         let mut nested_tick = tokio::time::interval(std::time::Duration::from_secs(1));
         nested_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        if own_turn {
+            if let Some((label,block))=self.account_capped(account.as_ref().map(|(id,_)|id.as_str()),fable_turn).await {
+                return self.stop_capped_own_turn(conn,&label,&block,nested_spy.as_mut()).await;
+            }
+        }
 
         'frames: loop {
             tokio::select! {
@@ -6752,6 +6823,7 @@ impl Turn {
                         None=>Connection::spawn_with_env(cli.as_ref(),&self.cwd,&login,&args,restricted,&claude_env)?,
                     };
                     warm_keep=None;
+                    own_print=None;
                     warm_window.respawned();
                     _spawn_guard = Some(self.server.spawn_tracker.track(conn.pid(), "claude", Some(self.id.clone())));
                     let init = conn.initialize_with(hooks_init.clone()).await?;
@@ -6835,7 +6907,7 @@ impl Turn {
                 }
                 _=async {match owed_until {Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await}},if ended && steered.is_empty() && retry_at.is_none()=>{
                     // Nothing more came. A task still running keeps the CLI up, as at any turn's end.
-                    owed=false;owed_until=None;
+                    owed=false;owed_to_others=false;owed_until=None;
                     if let Some(done)=held_done.take(){self.claude_done(done);}
                     if live_tasks.is_empty(){break 'frames;}
                 }
@@ -7280,6 +7352,10 @@ impl Turn {
                         }
                     }
                     Some("command_lifecycle") if f["state"]=="started"=>{
+                        // Another session's message: read into the running turn, or about to open one. Whatever the turn was,
+                        // it is not only the user's from here on. The CLI's word is all there is to go by: one that does not
+                        // announce a message it reads mid-turn cannot be told from one that read none.
+                        if f["command_uuid"].as_str().is_some_and(|id|!conn.wrote(id)) {self.turn_without_user(&mut turn_origin);}
                         if steered.front().is_some_and(|s|f["command_uuid"]==s.sent_as){
                             grace=None;background_request=None;
                             if !interrupted_for_queue || ended {
@@ -7309,7 +7385,17 @@ impl Turn {
                         let status = task_status(&f);
                         let terminal = is_terminal_task_status(status);
                         note_task_event(&mut live_tasks, subtype, task_id, status);
-                        if terminal {owed=true;}
+                        if let Some(id)=task_id.filter(|_|subtype=="task_started") {
+                            let (theirs,not_theirs)=if turn_origin.is_user() {(&mut users_tasks,&mut others_tasks)} else {(&mut others_tasks,&mut users_tasks)};
+                            theirs.insert(id.to_owned());
+                            not_theirs.remove(id);
+                        }
+                        if terminal {
+                            owed=true;
+                            owed_to_others|=!task_id.is_some_and(|id|users_tasks.contains(id));
+                            // Its result is read into the turn that runs, as a message is.
+                            if !ended && task_id.is_some_and(|id|others_tasks.contains(id)) {self.turn_without_user(&mut turn_origin);}
+                        }
                         let task_ended = {
                             let mut p = self.preview.lock().unwrap();
                             let changed = note_task_event(&mut p.running_tasks, subtype, task_id, status);
@@ -7357,28 +7443,10 @@ impl Turn {
                                 // started with. That turn cannot move to another account, so on an account now at its
                                 // usage cap it is stopped before it spends, as the chat's release does (`release_idle`).
                                 if let Some((label,block))=self.account_capped(account.as_ref().map(|(id,_)|id.as_str()),fable_turn).await {
-                                    let message=crate::accounts::usage_caps::followup_stopped_message(&label,&block,chrono::Utc::now().timestamp_millis());
-                                    let subtype=crate::accounts::usage_caps::STOP_SUBTYPE;
-                                    log_warn!("chat","session={} stopped the CLI's follow-up turn: account at its usage cap",self.id);
-                                    if conn.through_host(){super::prompt_turn_binder::forget(&self.id);}
-                                    self.last_error=Some(message.clone());
-                                    self.emit(json!({"type":"error","message":message}));
-                                    self.record_provider_stop(&message,Some(subtype)).await?;
-                                    conn.cancel().await?;
-                                    {
-                                        let mut p=self.preview.lock().unwrap();
-                                        p.running_tasks.clear();
-                                        p.background_followup_active=false;
-                                        p.warm=false;
-                                        p.teardown_reason=Some("account_capped".into());
-                                    }
-                                    if let Some(spy)=nested_spy.as_mut(){
-                                        for child in spy.stop_all(){self.emit(child);}
-                                    }
-                                    let session=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
-                                    self.claude_done(json!({"type":"done","sessionId":session,"resultSubtype":subtype}));
+                                    self.stop_capped_own_turn(conn,&label,&block,nested_spy.as_mut()).await?;
                                     return Ok(());
                                 }
+                                if owed_to_others {self.turn_without_user(&mut turn_origin);}
                                 (turn,before_own_turn)=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;
                             }
                         }
@@ -7400,7 +7468,12 @@ impl Turn {
                         // An `init` with no turn running and nothing of PPM's on its way in is a turn the CLI opens by
                         // itself. A Monitor's event opens one with no `task_notification` before it: taken for no turn at
                         // all, a 401 in it restarted the CLI with nothing to go on with, and the chat stood still (ppm/200).
-                        if ended && steered.is_empty() {(turn,before_own_turn)=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;}
+                        if ended && steered.is_empty() {
+                            // Behind a task of the user's own it goes on with the user's work; with nothing to explain it, or
+                            // somebody else's task, it does not.
+                            if !owed || owed_to_others {self.turn_without_user(&mut turn_origin);}
+                            (turn,before_own_turn)=self.open_cli_turn(); ended=false; notification_turn=true; owed_until=None; held_done=None;
+                        }
                         let needs_auth:Vec<_>=f["mcp_servers"].as_array().into_iter().flatten()
                             .filter(|entry|entry["status"]=="needs-auth")
                             .filter_map(|entry|entry["name"].as_str()).collect();
@@ -8166,8 +8239,11 @@ impl Turn {
             // Kept in the mode it is in now, which a live change may have moved.
             let mut retry_args=retry_args;
             super::live_mode::set_mode_arg(&mut retry_args,&live.cli());
-            let mut parked=super::claude_warm::Parked::new(conn,keep,warm_print.digest(login.token.as_deref()),retry_args,warm_window.started,ttl);
+            let (print,args)=own_print.unwrap_or_else(||(warm_print.digest(login.token.as_deref()),retry_args));
+            let mut parked=super::claude_warm::Parked::new(conn,keep,print,args,warm_window.started,ttl);
             parked.live=Some(live.clone());
+            parked.account=account;
+            parked.origin=Some(turn_origin);
             self.park_warm_claude(parked);
             return Ok(());
         }
@@ -8384,33 +8460,9 @@ async fn run(
                 let mut state = turn.state.lock().unwrap();
                 turn.cards.lock().unwrap().clear_all(&mut state, &turn.events, "superseded_by_message", true);
             }
-            turn.cancel_origin=None;
-            turn.last_error=None;
             let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
-            {
-                let mut preview=turn.preview.lock().unwrap();
-                preview.origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
-                preview.is_extension=msg["_extension"].is_string();
-                preview.extension_owner=msg["_extension"].as_str().map(str::to_owned);
-                preview.notify_on_done=msg["_notifyOnDone"]==true;
-                preview.next_origin=None;
-                preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.clone()] };
-                // A Send now that carried several queued messages: each is part of this turn.
-                for id in msg["_mergedClientIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    if !preview.turn_client_ids.iter().any(|c| c == id) { preview.turn_client_ids.push(id.to_owned()); }
-                }
-                preview.reset_answer();
-            }
-            {
-                let mut cards=turn.cards.lock().unwrap();
-                cards.replay.clear();
-                cards.replay.user_message = Some(msg["content"].clone());
-                cards.replay.client_message_id = (!delivery.is_empty()).then(|| delivery.clone());
-            }
-            turn.server.collab_unread.taken(&delivery);
-            for id in msg["_mergedClientIds"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|id| *id != delivery) {
-                turn.server.collab_unread.taken(id);
-            }
+            let own_turn=turn.claude_warm.as_ref().filter(|p|p.own_turn).map(own_turn_origin);
+            turn.turn_begins(&msg,&delivery,own_turn);
             // Every turn runs on the chat's picks (TS `entry.model`, `getSessionEffort`), whoever sent the message.
             let mut msg=msg;
             {
@@ -8446,7 +8498,7 @@ async fn run(
             // The turn is over however it ended (TS empties `turnEvents` when its consumer ends too).
             turn.cards.lock().unwrap().replay.clear();
             turn.server.spawn_slots.finish(&turn.project,&turn.id);
-            turn.server.collab_waits.turn_ended(&turn.id,&delivery);
+            if own_turn.is_none() {turn.server.collab_waits.turn_ended(&turn.id,&delivery);}
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
             turn.server.full_mode.turn_ended(&turn.id);
             if let Some(canonical) = turn.preview.lock().unwrap().canonical.clone() {
@@ -8507,7 +8559,59 @@ async fn run(
     }
 }
 
+/// Who a turn a parked CLI opened by itself belongs to. Its background work had ended before it was put away, so another
+/// session's message opened it: never the user, whatever that CLI ran last, nor the extension, whose owner and budget
+/// ended with its own turn.
+fn own_turn_origin(parked: &super::claude_warm::Parked) -> crate::assistant::full_mode::TurnOrigin {
+    use crate::assistant::full_mode::TurnOrigin;
+    match parked.origin {
+        None | Some(TurnOrigin::Extension) => TurnOrigin::Session,
+        Some(origin) => origin.without_user(),
+    }
+}
+
 impl Turn {
+    /// The chat's state as `msg`'s turn starts. `own` is whose turn it is when no message opens it but the parked CLI did
+    /// (`Idle::OwnTurn`): the failure before it stays the chat's last until it shows it is a turn, and there is no
+    /// message for a tab that reconnects to draw.
+    fn turn_begins(&mut self, msg: &Value, delivery: &str, own: Option<crate::assistant::full_mode::TurnOrigin>) {
+        use crate::assistant::full_mode::TurnOrigin;
+        self.cancel_origin=None;
+        if own.is_none() {self.last_error=None;}
+        {
+            let mut preview=self.preview.lock().unwrap();
+            let origin=own.unwrap_or_else(||TurnOrigin::of_message(msg));
+            preview.origin=Some(origin);
+            preview.is_extension=origin==TurnOrigin::Extension;
+            preview.extension_owner=msg["_extension"].as_str().map(str::to_owned);
+            preview.notify_on_done=msg["_notifyOnDone"]==true;
+            preview.next_origin=None;
+            preview.turn_client_ids = if delivery.is_empty() { Vec::new() } else { vec![delivery.to_owned()] };
+            // A Send now that carried several queued messages: each is part of this turn.
+            for id in msg["_mergedClientIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if !preview.turn_client_ids.iter().any(|c| c == id) { preview.turn_client_ids.push(id.to_owned()); }
+            }
+            preview.reset_answer();
+        }
+        {
+            let mut cards=self.cards.lock().unwrap();
+            cards.replay.clear();
+            cards.replay.user_message = own.is_none().then(|| msg["content"].clone());
+            cards.replay.client_message_id = (!delivery.is_empty()).then(|| delivery.to_owned());
+        }
+        if own.is_some() {return;}
+        self.server.collab_unread.taken(delivery);
+        for id in msg["_mergedClientIds"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|id| *id != delivery) {
+            self.server.collab_unread.taken(id);
+        }
+    }
+    /// Whether the account a parked CLI is signed in to is gone from PPM, signed out or switched off. A CLI with no PPM
+    /// account runs on the machine's own sign-in, which PPM does not manage.
+    async fn parked_account_gone(&self) -> bool {
+        let Some(id)=self.claude_warm.as_ref().and_then(|p|p.account.as_ref()).map(|(id,_)|id.clone()) else {return false};
+        api::db(self.server.clone(),move|db|crate::accounts::store::account(db,"claude",&id)).await
+            .is_ok_and(|a|a.is_none_or(|a|a["status"]=="disabled" || a["reauthRequired"]==true))
+    }
     /// The parked CLI, when this turn would spawn exactly that process; otherwise it goes and the turn's cold start
     /// says why (a restart or a release that marked the session cold keeps the reason it gave).
     /// Takes the fields it needs rather than `self`: the turn's arguments still borrow the chat's id.
@@ -8604,6 +8708,19 @@ impl Turn {
                     Idle::Command(cmd) => return cmd,
                     Idle::Gone(why) => self.release_warm_claude(why, false),
                     Idle::Tick => self.check_warm_claude(),
+                    Idle::OwnTurn => {
+                        // A restart decided while the chat sat idle (new permissions, another extension binding) comes before
+                        // a turn under what the CLI was started with.
+                        self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
+                        if !self.preview.lock().unwrap().warm {
+                            self.drop_warm_claude("released");
+                        } else if self.parked_account_gone().await {
+                            self.release_warm_claude("account_gone", false);
+                        } else if let Some(parked) = self.claude_warm.as_mut() {
+                            parked.own_turn = true;
+                            return Some(json!({"type":"message","content":""}));
+                        }
+                    }
                     Idle::Frame(frame) => {
                         let sid = self.preview.lock().unwrap().canonical.clone().unwrap_or_else(|| self.id.clone());
                         hand_prompt_suggestion(&sid, &frame);
@@ -15855,6 +15972,10 @@ mod notify_done_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_own_turn_tests.rs"]
 mod own_turn_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_peer_turn_tests.rs"]
+mod peer_turn_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_image_removed_tests.rs"]

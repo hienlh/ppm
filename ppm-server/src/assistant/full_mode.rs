@@ -112,6 +112,16 @@ impl TurnOrigin {
     pub(crate) fn is_user(self) -> bool {
         matches!(self, Self::Ws | Self::Telegram)
     }
+    /// The same turn once something the user did not write has a part in it (another Claude Code session's message, which
+    /// reaches the CLI past PPM): what the user's own turns may do unasked, it asks for. Only a new message of the user's
+    /// makes it the user's again.
+    pub(crate) fn without_user(self) -> Self {
+        if self.is_user() {
+            Self::Session
+        } else {
+            self
+        }
+    }
     pub(crate) fn channel(self) -> &'static str {
         match self {
             Self::Ws => "ws",
