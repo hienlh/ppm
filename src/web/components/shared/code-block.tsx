@@ -11,6 +11,7 @@ import { copyToClipboard } from "@/lib/clipboard";
 import { runInTerminal } from "@/lib/run-in-terminal";
 import { diffRows, isDiffLang, fenceInfo, languageLabel, type DiffRow } from "@/lib/code-block-info";
 import { moreLinesLabel } from "@/lib/tool-row";
+import { watchSize } from "@/lib/watch-size";
 import { readableColor } from "@/theme/adapters/shiki-adapter";
 import { CodeBlockRunOutput, useCodeBlockRun } from "./code-block-run-output";
 import { ChatTabIdContext, useMdContext } from "./markdown-context";
@@ -38,20 +39,6 @@ function useChoice(key: string, streaming: boolean) {
     if (choices.size > MAX_CHOICES) choices.delete(choices.keys().next().value!);
   }, [key, choice, streaming]);
   return [choice, setChoice] as const;
-}
-
-/** One observer for every block: it reports after layout, so reading a width in it forces none. */
-let observer: ResizeObserver | null = null;
-const watched = new WeakMap<Element, () => void>();
-function watchSize(el: Element, onSize: () => void): () => void {
-  if (typeof ResizeObserver === "undefined") return () => {};
-  observer ??= new ResizeObserver((entries) => entries.forEach((e) => watched.get(e.target)?.()));
-  watched.set(el, onSize);
-  observer.observe(el);
-  return () => {
-    observer?.unobserve(el);
-    watched.delete(el);
-  };
 }
 
 export function CodeBlock({ code, info, streaming, canRun, canSend }: {

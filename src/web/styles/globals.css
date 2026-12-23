@@ -887,3 +887,219 @@ button.code-block-file:hover { text-decoration: underline; text-underline-offset
   background-color: var(--warning);
   color: #1a1a1a;
 }
+
+/* ── A chat answer's own blocks (ppm/289) ─────────────────────────────────────
+   Only under `.md-chat`: the Journal, file previews and cards keep the styles above. */
+.markdown-content.md-chat {
+  --md-link: color-mix(in srgb, var(--accent) 75%, var(--text));
+  --md-ok: color-mix(in srgb, var(--success) 60%, var(--text));
+  --md-bar: color-mix(in srgb, var(--text) 5%, var(--panel-2));
+}
+.markdown-content.md-chat p { margin: 8px 0; }
+.markdown-content.md-chat p:first-child { margin-top: 0; }
+.markdown-content.md-chat p:last-child { margin-bottom: 0; }
+.markdown-content.md-chat :is(h1, h2, h3, h4) { text-wrap: balance; }
+.markdown-content.md-chat h1 { margin: 22px 0 6px; font-size: 18px; line-height: 26px; font-weight: 650; letter-spacing: -0.01em; }
+.markdown-content.md-chat h2 { margin: 20px 0 6px; font-size: 16px; line-height: 24px; font-weight: 650; }
+.markdown-content.md-chat h3 { margin: 16px 0 4px; font-size: 14px; line-height: 20px; font-weight: 650; }
+.markdown-content.md-chat h4 { margin: 14px 0 4px; font-size: 13px; line-height: 20px; font-weight: 600; color: var(--text-2); }
+.markdown-content.md-chat :is(h1, h2, h3) + :is(h2, h3, h4) { margin-top: 8px; }
+.markdown-content.md-chat a {
+  color: var(--md-link);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--md-link) 45%, transparent);
+  overflow-wrap: anywhere;
+}
+.markdown-content.md-chat a:hover { text-decoration-color: currentColor; }
+.markdown-content.md-chat :is(ul, ol) { margin: 8px 0; padding-left: 22px; }
+.markdown-content.md-chat li { margin: 4px 0; padding-left: 2px; }
+.markdown-content.md-chat li :is(ul, ol) { margin: 4px 0; }
+.markdown-content.md-chat ul ul { list-style-type: circle; }
+.markdown-content.md-chat li::marker { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.markdown-content.md-chat ul.contains-task-list { list-style: none; padding-left: 0; }
+.markdown-content.md-chat .task-list-item { position: relative; padding-left: 24px; }
+.markdown-content.md-chat .task-list-item input[type="checkbox"] {
+  appearance: none;
+  position: absolute;
+  left: 0;
+  top: 2px;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1.5px solid var(--text-2);
+  border-radius: 4px;
+}
+.markdown-content.md-chat .task-list-item input[type="checkbox"]:checked { border: 0; background: var(--md-ok); }
+.markdown-content.md-chat .task-list-item input[type="checkbox"]:checked::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 3px;
+  width: 4px;
+  height: 8px;
+  border: solid var(--panel-2);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.markdown-content.md-chat blockquote {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text);
+  font-style: normal;
+}
+.markdown-content.md-chat blockquote p { margin: 4px 0; }
+.markdown-content.md-chat blockquote > :first-child { margin-top: 0; }
+.markdown-content.md-chat blockquote > :last-child { margin-bottom: 0; }
+.markdown-content.md-chat hr { height: 1px; margin: 20px 0; border: 0; background: var(--border); }
+
+/* The frame shared by tables and diagrams, the same family as a code block. */
+.markdown-content.md-chat :is(.md-table, .md-frame) {
+  margin: 10px 0 16px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  box-shadow: 0 0 0 1px var(--border);
+  overflow: clip;
+}
+.markdown-content.md-chat > :is(.md-table, .md-frame):first-child { margin-top: 1px; }
+.markdown-content.md-chat > :is(.md-table, .md-frame):last-child { margin-bottom: 1px; }
+.markdown-content.md-chat .md-frame-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 29px;
+  padding: 0 4px 0 12px;
+  background: var(--md-bar);
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+}
+.markdown-content.md-chat .md-frame-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 6px;
+}
+.markdown-content.md-chat .md-frame-act:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+.markdown-content.md-chat .md-frame-act:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+.markdown-content.md-chat .md-frame-body { padding: 14px 12px; overflow-x: auto; cursor: pointer; }
+.markdown-content.md-chat .md-frame-body > svg { display: block; margin: 0 auto; }
+
+.markdown-content.md-chat .md-table-in { position: relative; }
+.markdown-content.md-chat .md-table-scroll { overflow-x: auto; scrollbar-width: thin; }
+.markdown-content.md-chat .md-table-scroll:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+.markdown-content.md-chat .md-table table {
+  width: 100%;
+  min-width: calc(var(--cols) * 112px);
+  margin: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+  line-height: 20px;
+}
+.markdown-content.md-chat .md-table :is(th, td) {
+  padding: 6px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border-soft);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+  font-variant-numeric: tabular-nums;
+}
+.markdown-content.md-chat .md-table tbody tr:last-child td { border-bottom: 0; }
+.markdown-content.md-chat .md-table th {
+  padding-block: 5px;
+  background: var(--md-bar);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+}
+.markdown-content.md-chat .md-table td:first-child { font-weight: 500; }
+.markdown-content.md-chat .md-table td code { font-size: 12px; }
+/* Too wide: the first column stays (unless it would cover the rest), the right edge fades, and a
+   strip counts what is still hidden. A shadow, not a border: pinning must not change any width. */
+.markdown-content.md-chat .md-table[data-pin] :is(th, td):first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  box-shadow: inset -1px 0 0 var(--border);
+}
+.markdown-content.md-chat .md-table[data-pin] td:first-child { background: var(--panel-2); }
+.markdown-content.md-chat .md-table[data-more] .md-table-in::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 2;
+  width: 36px;
+  pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--panel-2));
+}
+.markdown-content.md-chat .md-table-note {
+  display: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  height: 26px;
+  padding: 0 12px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--md-bar);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+.markdown-content.md-chat .md-table[data-over] .md-table-note { display: flex; }
+.markdown-content.md-chat .md-table:not([data-more]) .md-table-note { visibility: hidden; }
+
+@media (max-width: 767px) {
+  .markdown-content.md-chat .md-frame-bar { height: 45px; padding-right: 0; }
+  .markdown-content.md-chat .md-frame-act { min-width: 44px; height: 44px; padding: 0 10px; font-size: 13px; }
+
+  /* Four columns or more become one block per row. Two or three stay a table. */
+  .markdown-content.md-chat .md-table[data-stack] table { display: block; min-width: 0; }
+  .markdown-content.md-chat .md-table[data-stack] thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .markdown-content.md-chat .md-table[data-stack] tbody { display: block; }
+  .markdown-content.md-chat .md-table[data-stack] tbody tr { display: block; padding-bottom: 6px; }
+  .markdown-content.md-chat .md-table[data-stack] tbody tr + tr { border-top: 1px solid var(--border); }
+  .markdown-content.md-chat .md-table[data-stack] td {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    gap: 12px;
+    padding: 2px 12px;
+    border: 0;
+    /* GFM writes a column's alignment on the cell itself. */
+    text-align: left !important;
+    font-weight: 400;
+  }
+  .markdown-content.md-chat .md-table[data-stack] td::before {
+    content: attr(data-label);
+    /* The name is already the column header a screen reader announces. */
+    content: attr(data-label) / "";
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .markdown-content.md-chat .md-table[data-stack] td > .cell { display: block; min-width: 0; overflow-wrap: anywhere; }
+  .markdown-content.md-chat .md-table[data-stack] td[data-label=""] { display: block; }
+  .markdown-content.md-chat .md-table[data-stack] td[data-label=""]::before { content: none; }
+  .markdown-content.md-chat .md-table[data-stack] td:first-child {
+    display: block;
+    margin-bottom: 4px;
+    padding: 5px 12px;
+    background: var(--md-bar);
+    font-weight: 500;
+  }
+  .markdown-content.md-chat .md-table[data-stack] td:first-child::before { content: none; }
+  /* While the answer streams, an empty cell is one still being written. */
+  .markdown-content.md-chat:not(.is-streaming) .md-table[data-stack] td > .cell:empty::after { content: "—"; color: var(--text-2); }
+  .markdown-content.md-chat:not(.is-streaming) .md-table[data-stack] td:first-child > .cell:empty::after { content: "Row " attr(data-row); }
+}

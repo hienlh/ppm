@@ -8,6 +8,9 @@ import { sendToTerminalShown } from "@/lib/code-block-send-to-terminal";
 import { fenceClosed } from "@/lib/code-block-info";
 import { CodeBlock } from "./code-block";
 import { useShikiHtml } from "./use-shiki-html";
+import { themedSource } from "@/lib/mermaid-chat-theme";
+import { THEME_CHANGE_EVENT } from "@/theme/apply-theme";
+import { GitBranch, Maximize2 } from "@/lib/icons";
 
 const MERMAID_KEYWORDS = /^(sequenceDiagram|flowchart|graph\s|classDiagram|stateDiagram|erDiagram|journey|gantt|pie|quadrantChart|requirementDiagram|gitGraph|mindmap|timeline|sankey|xychart|block-beta|packet-beta|architecture-beta|kanban)\b/;
 
@@ -142,8 +145,16 @@ export function MdCode({ className, children, node, ...rest }: any) {
 
 /** Mermaid diagram renderer with click-to-expand */
 function MermaidDiagram({ source }: { source: string }) {
-  const { openDiagramOverlay } = useMdContext();
-  const [svg, setSvg] = useState<string | null>(null);
+  const { openDiagramOverlay, chat } = useMdContext();
+  const [drawn, setDrawn] = useState<{ svg: string; themed: boolean } | null>(null);
+  const svg = drawn?.svg;
+  const [themeRound, setThemeRound] = useState(0);
+  useEffect(() => {
+    if (!chat) return;
+    const redraw = () => setThemeRound((n) => n + 1);
+    window.addEventListener(THEME_CHANGE_EVENT, redraw);
+    return () => window.removeEventListener(THEME_CHANGE_EVENT, redraw);
+  }, [chat]);
   // Same identity rule as the Shiki block: a fresh `{ __html }` per render re-parses the SVG.
   const svgProp = useMemo(() => (svg ? { __html: svg } : null), [svg]);
 
@@ -154,10 +165,11 @@ function MermaidDiagram({ source }: { source: string }) {
       .then(async (m) => {
         // Validate before rendering: render() injects an error "bomb" SVG into the
         // DOM on syntax errors, which leaks orphaned nodes. parse() never touches the DOM.
-        const ok = await m.parse(source, { suppressErrors: true });
+        const drawing = chat ? themedSource(source) : { source, themed: false };
+        const ok = await m.parse(drawing.source, { suppressErrors: true });
         if (!ok) throw new Error("invalid mermaid syntax");
-        const { svg } = await m.render(id, source);
-        if (!cancelled) setSvg(svg);
+        const { svg } = await m.render(id, drawing.source);
+        if (!cancelled) setDrawn({ svg, themed: drawing.themed });
       })
       .catch(() => {
         // Defensively remove any orphaned mermaid render/error node left in the DOM
@@ -167,14 +179,31 @@ function MermaidDiagram({ source }: { source: string }) {
     return () => {
       cancelled = true;
     };
-  }, [source]);
+  }, [source, chat, themeRound]);
 
   if (!svg || !svgProp) return <pre><code>{source}</code></pre>;
+  const expand = () => openDiagramOverlay(svg, drawn.themed);
+
+  if (chat) {
+    return (
+      <div className="md-frame mermaid-diagram">
+        <div className="md-frame-bar">
+          <GitBranch className="size-[15px]" />
+          <span>Diagram</span>
+          <button type="button" className="md-frame-act" onClick={expand}>
+            <Maximize2 className="size-[15px]" />
+            Expand
+          </button>
+        </div>
+        <div className={`md-frame-body ${drawn.themed ? "" : "bg-white"}`} onClick={expand} dangerouslySetInnerHTML={svgProp} />
+      </div>
+    );
+  }
 
   return (
     <div
       className="mermaid-diagram group relative cursor-pointer rounded-lg border border-border bg-white dark:bg-panel-2 p-3 overflow-x-auto my-2"
-      onClick={() => openDiagramOverlay(svg)}
+      onClick={expand}
     >
       <div dangerouslySetInnerHTML={svgProp} />
       <div className="absolute top-2 right-2 flex items-center gap-1 px-2 py-1 rounded bg-black/60 text-white text-xs can-hover:opacity-0 can-hover:group-hover:opacity-100 transition-opacity pointer-events-none">
