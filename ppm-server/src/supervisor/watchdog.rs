@@ -40,6 +40,8 @@ pub const EXHAUSTED_SHARE: f64 = 0.05;
 pub const EXHAUSTED_MB: i64 = 2048;
 
 const STATE_FILE: &str = "watchdog-state.json";
+/// The start reason of a run that finishes a 0.27 upgrade 0.27 could not hand over (`stalled_027`).
+const FINISH_027_UPGRADE: &str = "finish-027-upgrade";
 const SUPERVISOR_IMAGES: &[&str] = &["bun", "ppm", "ppm-server"];
 
 // ─── Ensure-supervisor decision (pure) ───────────────────────────────────────
@@ -550,7 +552,7 @@ fn write_watchdog_state(home: &Path, state: &WatchdogState) {
     }
 }
 
-fn watchdog_log(home: &Path, level: &str, msg: &str) {
+pub(crate) fn watchdog_log(home: &Path, level: &str, msg: &str) {
     let _ = fs::create_dir_all(home);
     let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let line = format!("[{ts}] [{level}] [watchdog] {msg}\n");
@@ -566,7 +568,17 @@ fn spawn_detached_supervisor(
     boot_at: Option<i64>,
     status_written: Option<i64>,
 ) -> storage::Result<()> {
-    let reason = if why == "boot" {
+    let reason = if why == FINISH_027_UPGRADE {
+        StartReason {
+            kind: "upgrade".into(),
+            detail: Some(
+                "Finished the upgrade from PPM 0.27: the old version could not restart itself, so PPM's watchdog \
+                 stopped it and started this one"
+                    .into(),
+            ),
+            requested_by: Some("PPM's watchdog task (Task Scheduler)".into()),
+        }
+    } else if why == "boot" {
         StartReason {
             kind: "boot".into(),
             detail: None,
@@ -756,11 +768,77 @@ pub fn run_ensure_supervisor(home: &Path) -> storage::Result<EnsureAction> {
     run_ensure_supervisor_with(home, &mut notify_gave_up_best_effort)
 }
 
+/// One watchdog check at a time per data folder: the `\PPM` task's check and the one a stalled 0.27's server starts
+/// (`stalled_027_serve_role`) could otherwise both prove the same 0.27, both stop it and both start a supervisor. The
+/// file holds the checking process's PID. Removed on drop when still ours.
+///
+/// A check can be cut off (power cut, sign-out, the task's 5-minute limit) and leave the file behind, and its PID can
+/// later belong to any other live process. So the file counts only while its holder is alive AND it is younger than
+/// `CHECK_LOCK_MAX_AGE` (longer than any check, and than the task's 5-minute limit) AND its time is not in the future;
+/// anything else is taken over. Otherwise one stale file would silence every later check and PPM would never come
+/// back after a crash.
+pub(crate) struct CheckLock {
+    path: std::path::PathBuf,
+}
+
+pub(crate) const CHECK_LOCK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Whether a lock file holding `holder` (its text), last written at `modified`, still counts at `now`.
+pub(crate) fn check_lock_held(
+    holder: &str,
+    modified: std::time::SystemTime,
+    now: std::time::SystemTime,
+    alive: impl Fn(crate::platform::ProcessId) -> bool,
+) -> bool {
+    use crate::network::supervisor_state::parse_positive_pid;
+    let fresh = now.duration_since(modified).is_ok_and(|age| age < CHECK_LOCK_MAX_AGE);
+    let live = holder.trim().parse::<i64>().ok().and_then(|raw| parse_positive_pid(&json!(raw))).is_some_and(alive);
+    fresh && live
+}
+
+impl CheckLock {
+    pub(crate) fn take(home: &Path) -> Option<Self> {
+        let path = home.join(".watchdog-check-lock");
+        let me = std::process::id().to_string();
+        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&path) {
+            return f.write_all(me.as_bytes()).is_ok().then_some(Self { path });
+        }
+        let holder = fs::read_to_string(&path).ok()?;
+        let modified = fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+        if check_lock_held(&holder, modified, std::time::SystemTime::now(), crate::network::supervisor_state::pid_alive) {
+            return None;
+        }
+        // Left by a process that is gone, too old, dated in the future, or not a PID: take it over.
+        fs::write(&path, me.as_bytes()).ok()?;
+        Some(Self { path })
+    }
+}
+
+impl Drop for CheckLock {
+    fn drop(&mut self) {
+        if fs::read_to_string(&self.path).is_ok_and(|s| s.trim() == std::process::id().to_string()) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Testable entry point accepting a custom `notify_gave_up` sink (matching TS `EnsureRunOptions`).
 pub fn run_ensure_supervisor_with(
     home: &Path,
     notify_gave_up: &mut dyn FnMut(&Path, usize),
 ) -> storage::Result<EnsureAction> {
+    let Some(_check_lock) = CheckLock::take(home) else {
+        let holder = fs::read_to_string(home.join(".watchdog-check-lock")).unwrap_or_default();
+        watchdog_log(
+            home,
+            "INFO",
+            &format!(
+                "another watchdog check (PID {}) holds .watchdog-check-lock: skipping this one",
+                holder.trim()
+            ),
+        );
+        return Ok(EnsureAction::None { reason: "another watchdog check is running".into() });
+    };
     let status = read_status(home);
     let has_status = status.is_object() && !status.as_object().is_none_or(|m| m.is_empty());
     let written = status_written_at(home);
@@ -768,7 +846,18 @@ pub fn run_ensure_supervisor_with(
     let status_age_ms = written.map(|w| now - w);
     let state = read_watchdog_state(home);
     let boot_at = machine_uptime_s().map(|up| now - (up * 1000.0) as i64);
-    let supervisor_alive = supervisor_runs(status.get("supervisorPid"), written);
+    let mut supervisor_alive = supervisor_runs(status.get("supervisorPid"), written);
+    // A PPM 0.27 binary install whose upgrade could not hand over keeps running from the binary this one replaced:
+    // stopped here (proven, logged) so this build starts and finishes the upgrade (`stalled_027`). Memory is not a
+    // reason to wait here or below: that 0.27 restarts its server as this binary, which refuses its unmoved data, until it
+    // gives up and pauses, so PPM is down either way (a Windows Sandbox has about 4 GB and always reads as short).
+    #[cfg(windows)]
+    let finishing_027 = supervisor_alive && super::stalled_027::finish(home, &status, status_age_ms);
+    #[cfg(not(windows))]
+    let finishing_027 = false;
+    if finishing_027 {
+        supervisor_alive = false;
+    }
 
     // Fast path when PPM is up: no memory read, no config, no DB.
     let commit = if !supervisor_alive && has_status {
@@ -780,14 +869,16 @@ pub fn run_ensure_supervisor_with(
     let outcome = decide_ensure(&EnsureFacts {
         now,
         boot_at,
-        status_state: status
-            .get("state")
-            .and_then(Value::as_str)
-            .map(String::from),
+        // A 0.27 just stopped to finish its upgrade counts as a run that did not stop, whatever its status says.
+        status_state: if finishing_027 {
+            Some("running".into())
+        } else {
+            status.get("state").and_then(Value::as_str).map(String::from)
+        },
         status_age_ms,
         supervisor_alive,
         state,
-        memory_exhausted: commit_exhausted(commit.as_ref()),
+        memory_exhausted: !finishing_027 && commit_exhausted(commit.as_ref()),
     });
     write_watchdog_state(home, &outcome.state);
 
@@ -825,6 +916,11 @@ pub fn run_ensure_supervisor_with(
                 "first run since the machine started"
             } else {
                 "its last run did not stop"
+            };
+            let (why, reason_text) = if finishing_027 {
+                (FINISH_027_UPGRADE, "PPM 0.27 could not restart itself after its upgrade")
+            } else {
+                (why.as_str(), reason_text)
             };
             watchdog_log(
                 home,
@@ -974,6 +1070,59 @@ pub fn run_ensure_supervisor_cli(args: &[String]) -> storage::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One watchdog check at a time: a second check while one holds the lock does nothing; the lock goes with its
+    /// holder, and one left by a dead process is taken over.
+    #[test]
+    fn only_one_watchdog_check_runs_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = CheckLock::take(dir.path()).expect("first check takes the lock");
+        assert!(CheckLock::take(dir.path()).is_none(), "a second check while the first runs");
+        let mut notified = 0;
+        let r = run_ensure_supervisor_with(dir.path(), &mut |_, _| notified += 1).unwrap();
+        assert_eq!(r, EnsureAction::None { reason: "another watchdog check is running".into() });
+        drop(first);
+        assert!(!dir.path().join(".watchdog-check-lock").exists(), "released on drop");
+
+        // Left by a process that no longer exists: taken over, then released.
+        fs::write(dir.path().join(".watchdog-check-lock"), "4194300").unwrap();
+        let taken = CheckLock::take(dir.path()).expect("a dead holder's lock is taken over");
+        drop(taken);
+        assert!(!dir.path().join(".watchdog-check-lock").exists());
+        assert_eq!(notified, 0);
+        // A skipped check leaves one line in the watchdog log.
+        let log = fs::read_to_string(log_file(dir.path())).unwrap_or_default();
+        assert!(log.contains("holds .watchdog-check-lock: skipping this one"), "{log}");
+    }
+
+    /// A lock left by a check that was cut off, whose PID now belongs to another live process, must not silence every
+    /// later check: an old file is taken over even with a live holder, and so is one dated in the future. A fresh file
+    /// with a live holder still blocks.
+    #[test]
+    fn a_stale_watchdog_lock_with_a_live_pid_is_taken_over() {
+        let me = std::process::id().to_string(); // a live PID that is not a check
+        let now = std::time::SystemTime::now();
+        let alive = crate::network::supervisor_state::pid_alive;
+        assert!(check_lock_held(&me, now - std::time::Duration::from_secs(60), now, alive), "fresh + live blocks");
+        assert!(!check_lock_held(&me, now - CHECK_LOCK_MAX_AGE - std::time::Duration::from_secs(1), now, alive), "old");
+        assert!(!check_lock_held(&me, now + std::time::Duration::from_secs(120), now, alive), "dated in the future");
+        assert!(!check_lock_held("4194300", now, now, |_| false), "dead holder");
+        assert!(!check_lock_held("not a pid", now, now, alive), "not a PID");
+
+        // On disk: a file 11 minutes old naming a live PID is taken over.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".watchdog-check-lock");
+        fs::write(&path, &me).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(11 * 60))
+            .unwrap();
+        let taken = CheckLock::take(dir.path()).expect("an old lock is taken over though its PID is alive");
+        drop(taken);
+        assert!(!path.exists());
+    }
 
     const NOW: i64 = 10_000_000_000;
     const BOOT: i64 = NOW - 5 * 60 * 60_000;

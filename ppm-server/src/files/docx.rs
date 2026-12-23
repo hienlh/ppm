@@ -63,7 +63,7 @@ async fn convert(file: File) -> Reply {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(oversized());
     }
-    let mut child = tokio::process::Command::new("bun")
+    let mut child = tokio::process::Command::new(crate::install_parts::bun_program())
         .arg("--no-install")
         .arg(crate::app_files::script("scripts/converters/docx.mjs"))
         .stdin(Stdio::piped())

@@ -139,14 +139,75 @@ fn user_home() -> Result<PathBuf> {
     #[cfg(unix)]
     let home_env = env::var_os("HOME").ok_or("HOME is required")?;
     #[cfg(windows)]
-    let home_env = env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .ok_or("HOME or USERPROFILE is required")?;
+    let home_env = windows_user_home().ok_or("HOME or USERPROFILE is required")?;
     let real = PathBuf::from(home_env).canonicalize()?;
     #[cfg(windows)]
     let real = without_verbatim_prefix(real);
     Ok(real)
+}
+
+/// True when `dir` holds a database of this build (`ppm-rs.db`, `ppm-rs.<profile>.db`).
+pub(crate) fn has_rs_database(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("ppm-rs") && name.ends_with(".db")
+        })
+    })
+}
+
+/// The folder the data folder hangs from on Windows (`<it>\.ppm`), and a line to log when the choice is worth saying.
+///
+/// PPM 0.27 used Node's `os.homedir()`, which on Windows is `USERPROFILE` whatever `HOME` says, and Git Bash and many
+/// developer setups set `HOME` to another folder. A 0.27 user like that who upgrades must find their data where 0.27 kept
+/// it, so `USERPROFILE` wins. The one exception keeps a Rust install that already lives under `HOME`: when only
+/// `HOME\.ppm` holds a database of this build, it stays there (ppm/285). `PPM_HOME`/`PPM_RS_HOME` are decided before
+/// this and always win.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn pick_windows_home(
+    home: Option<PathBuf>,
+    profile: Option<PathBuf>,
+    has_rs_db: &dyn Fn(&Path) -> bool,
+) -> Option<(PathBuf, Option<String>)> {
+    let (home, profile) = match (home, profile) {
+        (Some(h), Some(p)) => (h, p),
+        (h, p) => return p.or(h).map(|base| (base, None)),
+    };
+    let comparable = |p: &Path| p.canonicalize().map(without_verbatim_prefix).unwrap_or_else(|_| p.to_path_buf());
+    if same_path(&comparable(&home), &comparable(&profile)) {
+        return Some((profile, None));
+    }
+    let (in_home, in_profile) = (home.join(".ppm"), profile.join(".ppm"));
+    if has_rs_db(&in_home) && !has_rs_db(&in_profile) {
+        let note = format!(
+            "HOME ({}) differs from USERPROFILE ({}); keeping the data in {}, which already holds this build's database",
+            home.display(),
+            profile.display(),
+            in_home.display()
+        );
+        return Some((home, Some(note)));
+    }
+    let note = format!(
+        "HOME ({}) differs from USERPROFILE ({}); the data folder is {}, where PPM 0.27 kept it",
+        home.display(),
+        profile.display(),
+        in_profile.display()
+    );
+    Some((profile, Some(note)))
+}
+
+/// `pick_windows_home` on this process's environment, its line logged once per process.
+#[cfg(windows)]
+pub(crate) fn windows_user_home() -> Option<PathBuf> {
+    let var = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let (base, note) = pick_windows_home(var("HOME"), var("USERPROFILE"), &has_rs_database)?;
+    // Said only when HOME is kept (an existing Rust install there): following USERPROFILE is the ordinary case.
+    if let Some(note) = note.filter(|n| n.contains("keeping the data")) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| log_info!("storage", "{note}"));
+    }
+    Some(base)
 }
 
 /// `C:\Users\PC` for the `\\?\C:\Users\PC` that `canonicalize` answers on Windows (and `\\server\share` for
@@ -707,6 +768,42 @@ fn merge_task_project_rows(db: &Connection) -> rusqlite::Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// Windows: the data folder hangs from USERPROFILE as 0.27's did, unless only HOME\.ppm already holds this build's
+    /// database (an existing Rust install there); with one of the two unset, the other; with both the same, no note.
+    #[test]
+    fn the_windows_data_folder_follows_0_27_unless_a_rust_install_lives_under_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, profile) = (tmp.path().join("home"), tmp.path().join("profile"));
+        std::fs::create_dir_all(home.join(".ppm")).unwrap();
+        std::fs::create_dir_all(profile.join(".ppm")).unwrap();
+        let pick = |h: Option<&Path>, p: Option<&Path>| {
+            pick_windows_home(h.map(Path::to_path_buf), p.map(Path::to_path_buf), &has_rs_database)
+        };
+
+        // Different folders, no Rust database anywhere (a 0.27 user upgrading): USERPROFILE, said once.
+        std::fs::write(home.join(".ppm/ppm.db"), "").unwrap();
+        let (base, note) = pick(Some(&home), Some(&profile)).unwrap();
+        assert_eq!(base, profile);
+        assert!(note.unwrap().contains("where PPM 0.27 kept it"));
+
+        // Only HOME\.ppm holds a Rust database: that install stays where it is.
+        std::fs::write(home.join(".ppm/ppm-rs.db"), "").unwrap();
+        let (base, note) = pick(Some(&home), Some(&profile)).unwrap();
+        assert_eq!(base, home);
+        assert!(note.unwrap().contains("already holds this build's database"));
+
+        // Both hold one: USERPROFILE, as 0.27.
+        std::fs::write(profile.join(".ppm/ppm-rs.dev.db"), "").unwrap();
+        assert_eq!(pick(Some(&home), Some(&profile)).unwrap().0, profile);
+
+        // The same folder (HOME set to USERPROFILE, as HIEN-PC has it): no note.
+        assert_eq!(pick(Some(&profile), Some(&profile)), Some((profile.clone(), None)));
+        // One of them unset: the other; neither: none.
+        assert_eq!(pick(Some(&home), None), Some((home.clone(), None)));
+        assert_eq!(pick(None, Some(&profile)), Some((profile.clone(), None)));
+        assert_eq!(pick(None, None), None::<(PathBuf, Option<String>)>);
+    }
+
     /// A manager chat, a task and a Tasks switch imported from TS on Windows keyed `c:\users\pc\ppm` now carry the
     /// project's path; a remembered approval keeps TS's spelling, and a key naming no project is left alone.
     #[test]

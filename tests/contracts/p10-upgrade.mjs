@@ -146,18 +146,26 @@ const origWeb = readFileSync(stageWeb, "utf8");
 const hasLeftovers = () =>
   readdirSync(stageDir).some((n) => n.endsWith(".old") || n.startsWith(".ppm-upgrade-stage-"));
 
-// 1. The platform package has no such version yet (npm metadata 404)
-await setPeer({ npmStatus: 200, npmVersion: ver(1, "100"), releasePresent: false, releaseBadIntegrity: false, releaseBadWalkDir: false });
+// 1. The main package is published but this machine's platform package not yet (npm metadata 404): the window seen at
+//    0.28.0-beta.3. Changed on purpose with ops/upgrade_offer.rs: the version is no longer offered in that window, so
+//    the status names no update and apply refuses before any download, saying why, instead of failing at the download.
+await setPeer({ npmStatus: 200, npmVersion: ver(1, "100"), platformPublished: false, releasePresent: false, releaseBadIntegrity: false, releaseBadWalkDir: false });
+{
+  const offered = (await call("rs", "/api/upgrade?refresh=1")).body.data;
+  check("a release whose platform package is not on npm yet is not offered", offered.availableVersion === null, offered);
+}
 const missingAsset = await call("rs", "/api/upgrade/apply", "POST", {});
-check("a release not on npm yet returns 500 naming the platform package and leaves binary untouched",
+check("apply refuses a release whose platform package is not on npm yet, says why, and leaves the binary untouched",
   missingAsset.status === 500
     && typeof missingAsset.body.error === "string"
-    && /^Release @hienlh\/ppm-(linux|darwin|win32)-(x64|arm64)@/.test(missingAsset.body.error)
-    && missingAsset.body.error.endsWith(`@${ver(1, "100")} not yet available on npm — try again shortly`)
+    && missingAsset.body.error.startsWith(`v${ver(1, "100")} is not offered on this machine yet: `)
+    && /@hienlh\/ppm-(linux|darwin|win32)-(x64|arm64)@/.test(missingAsset.body.error)
+    && missingAsset.body.error.includes(`@${ver(1, "100")} is not on the registry yet`)
     && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
     && readFileSync(stageWeb, "utf8") === origWeb
     && !hasLeftovers(),
   missingAsset);
+await setPeer({ platformPublished: true });
 
 // 2. A tarball that does not match its dist.integrity refuses before extracting and leaves binary untouched
 await setPeer({ releasePresent: true, releaseBadIntegrity: true, releaseBadWalkDir: false, releaseVersion: ver(1, "100") });

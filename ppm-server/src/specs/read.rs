@@ -254,7 +254,7 @@ pub(super) fn drawing_hash(
 pub(super) async fn view(input: Value) -> Result<Value, Failure> {
     let bytes = serde_json::to_vec(&input).map_err(internal)?;
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let mut child = tokio::process::Command::new("bun")
+        let mut child = tokio::process::Command::new(crate::install_parts::bun_program())
             .arg("--no-install")
             .arg(crate::app_files::script("scripts/converters/spec-view.ts"))
             .stdin(Stdio::piped())

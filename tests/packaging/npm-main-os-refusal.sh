@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # A machine the main package's `os` leaves out keeps its TS install when TS 0.27's updater offers it 0.28 (ppm/95
-# T12). Windows has no Rust binary until 0.28.x, so `@hienlh/ppm` lists only darwin and linux (`MAIN_OS` in
-# scripts/npm-packages.ts); a TS 0.27 machine on Windows following the beta channel still sees 0.28.0-beta.N on the
-# `next` tag and runs `npm install -g @hienlh/ppm@<it>` or `bun install -g --no-cache @hienlh/ppm@<it>`
-# (`upgrade.service.ts` `buildUpgradeCommand`). There is no Windows here, so this host stands in for it: the main
+# T12). `@hienlh/ppm` lists darwin, linux and win32 (`MAIN_OS` in scripts/npm-packages.ts); a system outside that list
+# (freebsd, say) following the beta channel still sees 0.28.0-beta.N on the `next` tag and runs
+# `npm install -g @hienlh/ppm@<it>` or `bun install -g --no-cache @hienlh/ppm@<it>`
+# (`upgrade.service.ts` `buildUpgradeCommand`). There is no such system here, so this host stands in for it: the main
 # package laid out by the script is repacked with `os` naming every system but this one, then installed over a TS
 # stand-in from a fake registry on loopback, inside a network namespace of its own. Nothing is published.
 #
@@ -32,7 +32,7 @@ bun "$repo/scripts/npm-packages.ts" --bin "$here=$scratch/bin/ppm" --web "$scrat
 main="$scratch/out/packages/ppm"
 version=$(node -p 'require(process.argv[1]).version' "$main/package.json")
 os=$(node -p 'JSON.stringify(require(process.argv[1]).os)' "$main/package.json")
-[ "$os" = '["darwin","linux"]' ] || fail "the main package's os is $os"
+[ "$os" = '["darwin","linux","win32"]' ] || fail "the main package's os is $os"
 # This host plays the part of a system the package leaves out.
 node -e '
 const f = process.argv[1], m = require(f);

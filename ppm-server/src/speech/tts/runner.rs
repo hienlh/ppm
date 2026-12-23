@@ -117,7 +117,7 @@ fn script_path() -> Result<PathBuf, String> {
 async fn run_once(req: &SynthRequest, mut on_chunk: Option<OnChunk>, limit: Duration) -> Result<SynthDone, String> {
     let script = script_path()?;
     let (key, value) = library_path_var(std::env::var_os(library_path_key()).as_deref(), &req.lib_dir);
-    let mut cmd = Command::new("bun");
+    let mut cmd = Command::new(crate::install_parts::bun_program());
     cmd.arg("--no-install").arg(&script).arg(SENTINEL).current_dir(&req.lib_dir).env(key, value)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]

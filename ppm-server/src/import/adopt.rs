@@ -206,6 +206,30 @@ pub(crate) fn adopt(home: &Path, rust_db: &str, running: &dyn Fn(&Path) -> Optio
     import(home, rust_db, &ts_db, &mut lock)
 }
 
+/// `Err` naming the first of `names` (in `home`) that another process holds open. Windows only: there a file opened
+/// with no sharing at all fails while any other handle to it is open, which is exactly what a rename would meet. Every
+/// other system renames open files, and this answers `Ok`.
+pub(crate) fn files_not_held(home: &Path, names: &[String]) -> Result<()> {
+    #[cfg(windows)]
+    for name in names {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = home.join(name);
+        if !path.exists() {
+            continue;
+        }
+        if let Err(e) = fs::OpenOptions::new().read(true).share_mode(0).open(&path) {
+            return Err(format!(
+                "{name} is still open in another process ({e}): close any PPM 0.27 command, MCP server or database \
+                 browser using it, then start PPM again; nothing was changed"
+            )
+            .into());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (home, names);
+    Ok(())
+}
+
 /// A test or contract run never renames the user's real `~/.ppm`, whatever environment it forgot to scrub.
 pub(crate) fn refuse_real_folder_under_test(home: &Path) -> Result<()> {
     match test_harness_marker() {
@@ -318,8 +342,9 @@ fn system_home() -> Option<PathBuf> {
 fn both_present(home: &Path, rust_db: &str, ts_db: &str) -> String {
     format!(
         "both {ts_db} (PPM 0.27's data) and {rust_db} (this version's) are in {}: this happens after going back to \
-         0.27 and upgrading again. To import 0.27's data again, rename {rust_db} aside (for example to \
-         {rust_db}.old); to keep this version's data, rename {ts_db} aside. See docs/upgrade-from-0.27.md",
+         0.27 and upgrading again. To import 0.27's data again, rename {rust_db} aside together with its {rust_db}-wal \
+         and {rust_db}-shm when they exist (for example to {rust_db}.old, {rust_db}.old-wal and {rust_db}.old-shm), \
+         and delete ts-handover.json; to keep this version's data, rename {ts_db} aside. See docs/upgrade-from-0.27.md",
         home.display()
     )
 }
@@ -388,9 +413,13 @@ fn import(home: &Path, rust_db: &str, ts_db: &str, lock: &mut DestImportLock) ->
     if fingerprint(home, ts_db) != before {
         return Err(format!("{ts_db} changed during the import: stop every PPM 0.27 command and start again; nothing was changed").into());
     }
+    // Windows will not rename a file another process holds open, and the renames come after the commit point: anything
+    // still holding 0.27's database (a 0.27 command, an MCP server it left, a database browser) must let go first.
+    files_not_held(home, &[ts_db.to_owned(), format!("{ts_db}-wal"), format!("{ts_db}-shm")])?;
 
     // 5. Record, publish (the commit point), then rename TS's files to their backups.
     let date = chrono::Utc::now().format("%Y%m%d").to_string();
+    set_aside_orphan_wal(home, rust_db, &date)?;
     let (backup, vault_backup) = backup_names(home, ts_db, &vault_dir, ts_schema, &date, has_vault);
     let rec = AdoptRecord {
         state: "publishing".into(),
@@ -413,6 +442,30 @@ fn import(home: &Path, rust_db: &str, ts_db: &str, lock: &mut DestImportLock) ->
     guard.disarm();
     finish(home, rust_db, &rec, lock)?;
     Ok(Adopted::Imported { ts_schema, backup, report })
+}
+
+/// A `-wal`/`-shm` left where the new database is about to be published belongs to a database that was moved away
+/// without them (a way back to 0.27 done by hand): SQLite would replay that WAL into the new database and lose or garble
+/// rows (ppm/415: the Telegram settings went missing). They are renamed aside, never deleted, before the publish; they
+/// can only be there while no database of that name is.
+fn set_aside_orphan_wal(home: &Path, rust_db: &str, date: &str) -> Result<()> {
+    if exists(&home.join(rust_db)) {
+        return Ok(());
+    }
+    for suffix in ["-wal", "-shm"] {
+        let orphan = home.join(format!("{rust_db}{suffix}"));
+        if !exists(&orphan) {
+            continue;
+        }
+        let aside = (1..)
+            .map(|n| home.join(format!("{rust_db}{suffix}.orphan-{date}{}", if n == 1 { String::new() } else { format!("-{n}") })))
+            .find(|p| !exists(p))
+            .expect("an unused name");
+        fs::rename(&orphan, &aside).map_err(|e| {
+            format!("cannot move the leftover {} aside ({e}); move it away by hand and start again; nothing was changed", orphan.display())
+        })?;
+    }
+    Ok(())
 }
 
 /// The new database is whole, consistent, at this build's schema, and holds every project.
@@ -895,12 +948,49 @@ mod tests {
         let err = adopt(h, "ppm-rs.db", &not_running).unwrap_err().to_string();
         assert!(err.contains("both ppm.db") && err.contains("ppm-rs.db.old"), "{err}");
         assert!(h.join("ppm.db").exists() && h.join("ppm-rs.db").exists());
+        assert!(err.contains("ppm-rs.db-wal") && err.contains("ts-handover.json"), "the advice names every file: {err}");
         // Following its advice imports again, under a backup name that does not clash with the first.
         fs::rename(h.join("ppm-rs.db"), h.join("ppm-rs.db.old")).unwrap();
         fs::rename(h.join("vault-files"), h.join("vault-files.rs-old")).unwrap();
         fs::rename(h.join(rec.vault_backup.as_ref().unwrap()), h.join("vault-files")).unwrap();
         let Adopted::Imported { backup: second, .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
         assert_eq!(second, format!("{backup}-2"));
+    }
+
+    /// Upgrade, the way back done without the database's `-wal`/`-shm`, upgrade again: the leftovers are set aside
+    /// before the publish, never replayed into the new database, which holds 0.27's data whole (ppm/415).
+    #[test]
+    fn a_leftover_wal_of_a_moved_database_is_set_aside_not_replayed() {
+        let home = ts_home(89);
+        let h = home.path();
+        let Adopted::Imported { backup, .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
+        let rec = read_record(&h.join("ppm-rs.db.ts-adopt.json")).unwrap().unwrap();
+        // The way back by hand: 0.27's files back, this version's database moved aside but its WAL and SHM left.
+        for s in ["", "-wal"] {
+            if exists(&h.join(format!("{backup}{s}"))) {
+                fs::rename(h.join(format!("{backup}{s}")), h.join(format!("ppm.db{s}"))).unwrap();
+            }
+        }
+        fs::rename(h.join("ppm-rs.db"), h.join("ppm-rs.db.old")).unwrap();
+        fs::write(h.join("ppm-rs.db-wal"), b"the WAL of the database moved away").unwrap();
+        fs::write(h.join("ppm-rs.db-shm"), b"stale").unwrap();
+        fs::rename(h.join("vault-files"), h.join("vault-files.rs-old")).unwrap();
+        fs::rename(h.join(rec.vault_backup.as_ref().unwrap()), h.join("vault-files")).unwrap();
+
+        let Adopted::Imported { .. } = adopt(h, "ppm-rs.db", &not_running).unwrap() else { panic!() };
+        let orphans: Vec<String> = fs::read_dir(h)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("ppm-rs.db-wal.orphan-") || n.starts_with("ppm-rs.db-shm.orphan-"))
+            .collect();
+        assert_eq!(orphans.len(), 2, "both leftovers set aside: {orphans:?}");
+        let wal_aside = orphans.iter().find(|n| n.starts_with("ppm-rs.db-wal.")).unwrap();
+        assert_eq!(fs::read(h.join(wal_aside)).unwrap(), b"the WAL of the database moved away", "kept, not deleted");
+        let db = Connection::open_with_flags(h.join("ppm-rs.db"), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let check: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok");
+        let projects: i64 = db.query_row("SELECT count(*) FROM projects", [], |r| r.get(0)).unwrap();
+        assert!(projects > 0, "0.27's projects are in the new database");
     }
 
     #[test]
@@ -921,5 +1011,22 @@ mod tests {
         assert!(h.join("ppm-rs.dev.db").exists() && !h.join("ppm.dev.db").exists());
         assert!(h.join("vault-files.dev").join(VAULT_FILE).exists());
         assert!(names(h).iter().any(|n| n.starts_with("vault-files.dev.bak-v90-")));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod held_file_tests {
+    use super::files_not_held;
+
+    #[test]
+    fn a_file_another_handle_holds_is_named_and_a_free_one_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ppm.db"), "x").unwrap();
+        let names = ["ppm.db".to_owned(), "ppm.db-wal".to_owned()];
+        assert!(files_not_held(dir.path(), &names).is_ok());
+        let held = std::fs::File::open(dir.path().join("ppm.db")).unwrap();
+        assert!(files_not_held(dir.path(), &names).unwrap_err().to_string().contains("ppm.db is still open"));
+        drop(held);
+        assert!(files_not_held(dir.path(), &names).is_ok());
     }
 }

@@ -52,6 +52,7 @@ pub(crate) fn open_cmd() -> Cmd {
 pub(crate) fn upgrade_cmd() -> Cmd {
     Cmd::new("upgrade", "Check for and install PPM updates")
         .opt("--check", "Only check for updates, don't install")
+        .opt("--rollback", "Go back to the build this one replaced (a release folder only)")
 }
 
 pub(crate) fn report_cmd() -> Cmd {

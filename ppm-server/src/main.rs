@@ -72,6 +72,7 @@ mod usage_breakdown;
 mod remote_desktop;
 mod static_files;
 mod app_files;
+mod install_parts;
 mod supervisor;
 pub(crate) mod hidden_spawn;
 pub(crate) mod memory_guard;
@@ -281,6 +282,10 @@ fn main() -> storage::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("__smart_judge_check__") {
         return smart_approval::run_smart_judge_check_cli().map_err(Into::into);
     }
+    if std::env::args().nth(1).as_deref() == Some("__pm_upgrade__") {
+        let args: Vec<String> = std::env::args().collect();
+        return ops::pm_upgrade::run_helper_cli(&args);
+    }
     if std::env::args().nth(1).as_deref() == Some("__ensure_supervisor__") {
         let args: Vec<String> = std::env::args().collect();
         return supervisor::watchdog::run_ensure_supervisor_cli(&args);
@@ -371,6 +376,15 @@ async fn run() -> storage::Result<()> {
 
     let effective_profile = storage::active_profile_resolved()?;
     let db_file = storage::db_file_name(effective_profile.as_deref())?;
+    // Started as the server of a PPM 0.27 binary install whose upgrade stalled (proven: its parent is 0.27's supervisor
+    // running this binary renamed aside, and 0.27's data is not moved yet): hand over to PPM's watchdog check, which
+    // stops 0.27 and starts this build, before the open below refuses the unmoved data. After a hand-over this server
+    // exits: the build it started runs its own server, and one carrying on here (once the data is moved) would run
+    // beside it with no supervisor above it.
+    #[cfg(windows)]
+    if serve_opts.is_some() && supervisor::stalled_027_serve_role::hand_over(&home, &db_file) {
+        return Ok(());
+    }
     let token_door = args.get(1).map(String::as_str) == Some("token") && cli::unknown_command::dev_doors_on();
     // A server started by hand must not join a live PPM's database (an inherited PPM_RS_HOME beats a script's PPM_HOME).
     // The `token` dev door only prints the token, and contract suites ask a running scratch server for it.
@@ -387,6 +401,7 @@ async fn run() -> storage::Result<()> {
     plog::apply_config_level(notifications::read(&db, "log_level").as_ref().and_then(|v| v.as_str()));
     chat::sdk_host::init(chat::sdk_host::switch_in(&db), home.clone());
     chat::sdk_host::start_if_on();
+    install_parts::start_if_needed(home.clone());
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let port = listener.local_addr()?.port();
     let public_port = std::env::var("PPM_PUBLIC_PORT")

@@ -56,7 +56,7 @@ async fn step(
     name: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let mut child = Command::new("bun")
+    let mut child = Command::new(crate::install_parts::bun_program())
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())

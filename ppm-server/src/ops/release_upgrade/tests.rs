@@ -1,0 +1,314 @@
+use super::*;
+
+fn put(path: &Path, body: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+/// A folder holding one build's parts, each file saying which build it is.
+fn build(dir: &Path, tag: &str) {
+    if tag == "old" {
+        // The live folder, owned by the test's home (`tmp`, its parent).
+        let home = dir.parent().unwrap();
+        put(&dir.join(crate::install_parts::MARKER), &serde_json::json!({ "home": home }).to_string());
+    }
+    let [exe, walk, app, web] = parts();
+    put(&dir.join(exe), tag);
+    put(&dir.join(walk), tag);
+    put(&dir.join(app).join("scripts/extension-host/main.js"), tag);
+    put(&dir.join(web).join("index.html"), tag);
+}
+
+fn tag_of(dir: &Path) -> (String, String) {
+    (read(&dir.join(parts()[0])), read(&dir.join("web/index.html")))
+}
+
+#[test]
+fn a_staged_release_swaps_in_and_the_previous_build_is_kept_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    put(&live.join("node_modules/@anthropic-ai/claude-agent-sdk/package.json"), "{}");
+    build(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    assert_eq!(staged(&live).map(|(_, f, t)| (f, t)), Some(("0.28.0".into(), "0.28.1".into())));
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()), "staging touches nothing live");
+
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), Some(("0.28.0".into(), "0.28.1".into())));
+    assert_eq!(tag_of(&live), ("new".into(), "new".into()));
+    assert!(live.join("node_modules/@anthropic-ai/claude-agent-sdk/package.json").is_file(), "the SDK is not swapped");
+    assert!(staged(&live).is_none() && !live.join(STAGE_DIR).exists());
+    assert_eq!(previous_version(&live).as_deref(), Some("0.28.0"));
+    let rec: Value = serde_json::from_str(&read(&live.join(PROBATION_FILE))).unwrap();
+    assert_eq!((rec["from"].as_str(), rec["to"].as_str()), (Some("0.28.0"), Some("0.28.1")));
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), None, "nothing staged any more");
+}
+
+#[test]
+fn a_failed_new_build_is_swapped_back_and_its_parts_are_set_aside() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
+
+    assert_eq!(swap_back(&live).unwrap(), "0.28.0");
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+    assert!(!live.join(PROBATION_FILE).exists());
+    assert_eq!(previous_version(&live), None, "nothing left to go back to");
+    assert!(swap_back(&live).is_err());
+}
+
+#[test]
+fn going_back_by_hand_stages_the_previous_build_and_keeps_the_one_it_leaves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
+
+    let version = stage_previous(&live, tmp.path()).unwrap();
+    assert_eq!(version, "0.28.0");
+    assert_eq!(previous_version(&live).as_deref(), Some("0.28.0"), "copied, so the previous build stays whole until the swap");
+    swap_in(&live, tmp.path()).unwrap();
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+    // `VERSION` is what the running build calls itself; the stage recorded it as `from`.
+    assert_eq!(previous_version(&live).as_deref(), Some(crate::ops::upgrade::VERSION));
+}
+
+#[test]
+fn a_release_without_its_binary_or_web_is_not_staged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    put(&pkg.join("web/index.html"), "new");
+    assert!(lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap_err().contains("every part"));
+}
+
+#[test]
+fn a_sweep_removes_old_builds_and_keeps_the_one_the_pointer_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    put(&live.join(".upgrade-prev-stale/ppm"), "x");
+    put(&live.join(".upgrade-failed-stale/ppm"), "x");
+    put(&live.join(".upgrade-something-else/keep"), "x");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
+    assert!(!live.join(".upgrade-prev-stale").exists() && !live.join(".upgrade-failed-stale").exists());
+    assert!(live.join(".upgrade-something-else/keep").exists());
+    assert_eq!(previous_version(&live).as_deref(), Some("0.28.0"));
+}
+
+#[test]
+fn a_pointer_naming_a_folder_outside_is_not_followed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live = tmp.path().join("bin");
+    build(&live, "old");
+    build(&tmp.path().join("elsewhere"), "x");
+    write_json(&live.join(PREV_POINTER), &json!({ "dir": "../elsewhere", "version": "0.1.0" })).unwrap();
+    assert_eq!(previous_version(&live), None);
+}
+
+#[test]
+fn only_the_build_the_swap_named_serves_the_probation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let home = dir.join(".ppm");
+    put(&dir.join(crate::install_parts::MARKER), &serde_json::json!({ "home": home }).to_string());
+    write_json(&dir.join(PROBATION_FILE), &json!({ "from": "0.0.1", "to": crate::ops::upgrade::VERSION })).unwrap();
+    count_probation_start(dir, &home);
+    count_probation_start(dir, &home);
+    assert_eq!(on_probation(dir, &home).map(|(f, _, n)| (f, n)), Some(("0.0.1".to_owned(), 2)));
+    // Another data home neither counts nor sees the probation.
+    let scratch = dir.join("scratch");
+    count_probation_start(dir, &scratch);
+    assert_eq!(on_probation(dir, &scratch), None);
+    assert_eq!(on_probation(dir, &home).map(|(_, _, n)| n), Some(2));
+    write_json(&dir.join(PROBATION_FILE), &json!({ "from": "0.0.1", "to": "9.9.9" })).unwrap();
+    assert_eq!(on_probation(dir, &home), None);
+    end_probation(dir);
+    assert!(!dir.join(PROBATION_FILE).exists());
+}
+
+#[test]
+fn an_incomplete_stage_is_dropped_not_applied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    let (stage, _, _) = staged(&live).unwrap();
+    fs::remove_dir_all(stage.join("app")).unwrap();
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), None);
+    assert!(!live.join(STAGE_DIR).exists());
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+}
+
+/// A move that fails half way puts every part moved before it back: the folder is whole and old.
+#[test]
+fn a_failure_half_way_puts_every_part_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, incoming, outgoing) = (tmp.path().join("bin"), tmp.path().join("in"), tmp.path().join("out"));
+    build(&live, "old");
+    build(&incoming, "new");
+    fs::create_dir_all(&outgoing).unwrap();
+    let fail_web_in = |a: &Path, b: &Path| {
+        if a == incoming.join("web") {
+            return Err("web is held".to_owned());
+        }
+        fs::rename(a, b).map_err(|e| e.to_string())
+    };
+    let err = exchange_with(&live, &incoming, &outgoing, &fail_web_in).unwrap_err();
+    assert!(err.owed.is_empty(), "{err:?}");
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+    assert_eq!(read(&live.join("app/scripts/extension-host/main.js")), "old");
+    assert_eq!(tag_of(&incoming), ("new".into(), "new".into()));
+}
+
+/// When putting back fails too, the moves still owed are returned, and `swap_in` records them and deletes nothing:
+/// the old parts stay where they are until `repair` brings them back.
+#[test]
+fn a_stuck_put_back_is_owed_and_repaired_never_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Inside the release folder, as a stage and a previous build are: `repair` makes no move that leaves it.
+    let live = tmp.path().join("bin");
+    let (incoming, outgoing) = (live.join(".upgrade-stage/0.28.1"), live.join(".upgrade-prev-x"));
+    build(&live, "old");
+    build(&incoming, "new");
+    fs::create_dir_all(&outgoing).unwrap();
+    // `web` cannot go in, and the new `app` cannot come back out of the live folder.
+    let stuck = |a: &Path, b: &Path| {
+        if a == incoming.join("web") || (a == live.join("app") && b == incoming.join("app")) {
+            return Err("held".to_owned());
+        }
+        fs::rename(a, b).map_err(|e| e.to_string())
+    };
+    let err = exchange_with(&live, &incoming, &outgoing, &stuck).unwrap_err();
+    assert_eq!(err.owed.len(), 2, "{err:?}");
+    record_owed(&live, &err.owed, &err.message);
+    assert_eq!(read(&outgoing.join("app/scripts/extension-host/main.js")), "old", "the old app/ is kept");
+    sweep(&live);
+    assert!(outgoing.exists());
+    repair(&live).unwrap();
+    assert_eq!(read(&live.join("app/scripts/extension-host/main.js")), "old");
+    assert!(!live.join(BROKEN_FILE).exists());
+}
+
+#[test]
+fn another_data_home_never_stages_or_swaps_this_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    let scratch = tmp.path().join("scratch");
+    assert!(swap_in(&live, &scratch).unwrap_err().contains("another PPM's data folder"));
+    assert!(staged(&live).is_some(), "the owner's stage is left alone");
+    assert!(stage_previous(&live, &scratch).is_err());
+}
+
+#[test]
+fn going_back_from_a_failed_probation_sets_the_failed_build_aside_with_no_probation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    swap_in(&live, tmp.path()).unwrap();
+    assert_eq!(stage_after_failed_probation(&live, tmp.path()).unwrap(), "0.28.0");
+    swap_in(&live, tmp.path()).unwrap();
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+    assert!(!live.join(PROBATION_FILE).exists(), "no probation for the build gone back to");
+    assert_eq!(previous_version(&live), None, "the failed build is never offered to go back to");
+    // The failed version is not staged again within the day.
+    assert!(refuse_failed_version(&live, crate::ops::upgrade::VERSION).is_err());
+}
+
+#[test]
+fn an_exchange_that_cannot_start_moves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, incoming, outgoing) = (tmp.path().join("bin"), tmp.path().join("in"), tmp.path().join("out"));
+    build(&live, "old");
+    build(&incoming, "new");
+    // `outgoing` is a file, so not even the first live part can be moved aside.
+    fs::write(&outgoing, "not a folder").unwrap();
+    assert!(exchange(&live, &incoming, &outgoing).is_err());
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+    assert_eq!(tag_of(&incoming), ("new".into(), "new".into()));
+}
+
+#[test]
+fn a_stage_older_than_its_lifetime_is_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    let stage = lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    write_json(&stage.join(STAGE_RECORD), &json!({ "from": "0.28.0", "to": "0.28.1", "at": 1 })).unwrap();
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), None);
+    assert!(!live.join(STAGE_DIR).exists());
+    assert_eq!(tag_of(&live), ("old".into(), "old".into()));
+}
+
+#[test]
+fn a_staged_app_records_the_version_it_belongs_to() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (live, pkg) = (tmp.path().join("bin"), tmp.path().join("package"));
+    build(&live, "old");
+    build(&pkg, "new");
+    let stage = lay_out_stage(&live, &pkg, "0.28.0", "0.28.1", Kind::Upgrade, true).unwrap();
+    assert_eq!(read(&stage.join("app").join(crate::install_parts::APP_VERSION_FILE)), "0.28.1");
+}
+
+/// A repair that gets only half way stops at the move that fails and makes none after it: run later, it finishes in
+/// order, and the old `app/` ends up in the live folder, never moved away again.
+#[test]
+fn a_repair_that_fails_half_way_keeps_its_order_and_loses_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live = tmp.path().join("bin");
+    let (stage, prev) = (live.join(".upgrade-stage/0.28.1"), live.join(".upgrade-prev-x"));
+    build(&live, "new");
+    build(&prev, "old");
+    fs::create_dir_all(&stage).unwrap();
+    // Owed, in order: the new app/ back into the stage, then the old one into the live folder.
+    let owed = vec![(live.join("app"), stage.join("app")), (prev.join("app"), live.join("app"))];
+    record_owed(&live, &owed, "test");
+    // Something sits where the first move goes: it fails, and the second must not run.
+    put(&stage.join("app/blocker"), "x");
+    assert!(repair(&live).is_err());
+    assert_eq!(read(&live.join("app/scripts/extension-host/main.js")), "new", "the second move did not run");
+    assert_eq!(read(&prev.join("app/scripts/extension-host/main.js")), "old", "the old app/ is untouched");
+    assert!(live.join(BROKEN_FILE).exists());
+    // A swap meanwhile leaves the stage alone: the owed move still has somewhere to go.
+    assert_eq!(swap_in(&live, tmp.path()).unwrap(), None);
+    assert!(stage.exists());
+    // The blocker gone, the next repair makes both moves in order.
+    fs::remove_dir_all(stage.join("app")).unwrap();
+    repair(&live).unwrap();
+    assert_eq!(read(&live.join("app/scripts/extension-host/main.js")), "old");
+    assert!(!live.join(BROKEN_FILE).exists());
+    // And once more, with nothing owed: nothing moves.
+    repair(&live).unwrap();
+    assert_eq!(read(&live.join("app/scripts/extension-host/main.js")), "old");
+}
+
+/// The record cannot send a move outside the folder, `..` included.
+#[test]
+fn repair_ignores_a_move_that_leaves_the_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live = tmp.path().join("bin");
+    build(&live, "old");
+    let escape = live.join("..").join("elsewhere");
+    record_owed(&live, &[(live.join("web"), escape.clone())], "test");
+    repair(&live).unwrap();
+    assert!(live.join("web/index.html").exists());
+    assert!(!tmp.path().join("elsewhere").exists());
+}

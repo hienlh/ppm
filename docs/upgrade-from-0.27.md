@@ -29,6 +29,76 @@ to a scratch folder. Test: `tests/packaging/live-home-guard.sh <ppm-server binar
 Code: `ppm-server/src/import/adopt.rs` (`storage::ts_adopt`). Test against the real TS builds:
 `tests/packaging/ts-adopt-real.sh <ppm-server binary>`.
 
+## How each kind of 0.27 install gets here (ppm/285)
+
+0.27 offers 0.28 only when this machine can install it (0.27.4's check; older 0.27s offer whatever `latest` is). Then:
+
+| 0.27 install | What 0.27's updater does | What starts 0.28 |
+|---|---|---|
+| npm or bun (`npm i -g`, `bun add -g`), every platform | installs `@hienlh/ppm`, whose platform package holds the binary | 0.27's supervisor runs its entry again: now the package's launcher of this binary |
+| compiled binary (`install.sh`, `install.ps1`, in `~/.ppm/bin`) | swaps `ppm[.exe]` and `web/` for the release archive's (`ppm-<os>-<arch>.tar.gz`/`.zip`) | under systemd or launchd, the unit starts the new binary once 0.27 exits; on Windows, the `\PPM` task's watchdog (see below) |
+
+**A Windows binary install.** 0.27 compiled with Bun respawns itself from `process.argv`, whose first word in a
+compiled binary is `"bun"`, not its exe, so its respawn fails ("Self-replace failed … keeping this supervisor") and it
+goes on running from `ppm.exe.old`, the name its updater gave the binary it replaced. Two paths then reach this
+version, whichever comes first:
+
+- 0.27's supervisor restarts its server as `ppm.exe __serve__ …`, which is now this binary. Seeing that its parent is
+  that 0.27 (the supervisor `status.json` names, running exactly this `ppm.exe` plus `.old`) and that 0.27's data is not
+  moved yet, it starts PPM's watchdog check instead of only refusing (`supervisor/stalled_027_serve_role.rs`).
+- Within about 2 minutes the `\PPM` task runs the same watchdog check (`__ensure_supervisor__`).
+
+The check finds that 0.27, proven by its executable being this `ppm.exe` plus `.old` (never by age or folder), logs
+it, stops it through a handle pinned to it, and starts this version, which takes over and imports as below. The
+restart news then says "Finished the upgrade from PPM 0.27" (`supervisor/stalled_027.rs`).
+
+0.27's own task often cannot help. It runs `wscript run-ppm.vbs`, and VBScript is a Windows feature that new Windows 11
+installs no longer have: there wscript stops on "There is no script engine for file extension .vbs" and waits on that
+box, and with no time limit that one run makes the task skip every later check. (Where VBScript exists, a failed start
+of `ppm.exe` leaves the same box.) This version's first start re-registers the task: it now runs a JScript launcher,
+`wscript //B //Nologo //E:JScript run-ppm.js`, which needs no VBScript and never shows a box, with a 5-minute limit on
+a run. Every start also looks for a run still stuck on the old `run-ppm.vbs`, at once and then once a minute for 10
+minutes, and ends it (only a childless `wscript` on that file running over 2 minutes, never one in its own parent
+chain or one that may share its job; `supervisor/stuck_task_run.rs`). If PPM still reports 0.27 a few minutes
+after the upgrade (the task disabled, a stuck task and no server restart), restart PPM: sign out of Windows and back
+in, or reboot; or run `ppm stop` (`ppm stop --kill` if 0.27 keeps restarting), then `ppm start`, in a new terminal.
+
+**Known 0.27 limit on a new Windows 11.** Without VBScript, 0.27's `\PPM` task never starts PPM, at logon or every 2
+minutes, on any install kind. 0.27 is not patched for it: 0.28's task does not depend on VBScript. On such a machine,
+a 0.27 kept or put back (see "Going back to 0.27") starts only by hand (`ppm start`). To check a machine: if
+`C:\Windows\System32\vbscript.dll` is missing, VBScript is not installed (Settings → System → Optional features →
+VBSCRIPT adds it back).
+
+Either way the first start hands over from 0.27's supervisor (it writes its PID into 0.27's `status.json`), waits for
+it to exit, stops 0.27's edge, share host and tunnels by PID, and only then imports. On Windows that order matters:
+0.27's supervisor and edge keep `ppm.db` open, and Windows will not rename an open file. 0.27's processes are told
+apart from this build's by their executable (`bun`, or a Linux binary marked deleted) or, where the path is the same
+(a binary install on macOS or Windows), by having started before this process in a folder with no database of this
+build yet. A Windows `\PPM` task whose `run-ppm.vbs` still runs 0.27's entry through bun is registered again to run
+this binary through `run-ppm.js` (`supervisor/ts_upgrade.rs`, `take_over_ts_autostart`).
+
+A binary install arrives with only `ppm[.exe]` and `web/`. The server fetches the rest in the background: `app/` and
+`ppm-walk` from this release's platform package, the Claude Agent SDK and its Claude CLI at the versions the SDK host
+pins, and Bun 1.4.4 into `<home>/runtime/` when the `bun` on `PATH` is missing or too old (Windows needs 1.4.4). Each
+part is checked against npm's `dist.integrity` or the pinned SHA-256 before it is moved into place; when all are there
+the supervisor restarts the server once. Until then a chat says PPM is finishing its install.
+`GET /api/upgrade/parts` shows the progress, `POST /api/upgrade/parts/retry` tries again after a failure
+(`ppm-server/src/install_parts/`).
+
+### Upgrading 0.28 after that
+
+- **npm or bun on macOS and Linux:** the package manager installs over the running build (`ops/upgrade.rs`).
+- **npm or bun on Windows:** the package manager cannot replace the folder a running `ppm.exe` lives in. The
+  supervisor hands the install to a copy of itself in `<home>/upgrade/`, stops the edge and exits; the copy waits for
+  them, installs, puts the previous version back if that failed, and starts the supervisor again (`ops/pm_upgrade.rs`).
+  The public address is down for the length of the install.
+- **A release folder** (a binary install after its upgrade, or a folder laid out by hand): the server stages the new
+  platform package beside the running build, and the supervisor swaps it in once the server has stopped, keeping the
+  previous build in `.upgrade-prev-<id>/`. A new build whose server does not answer its health check within three
+  minutes puts the previous one back by itself. `ppm upgrade --rollback` (or `POST /api/upgrade/rollback`) goes back
+  by hand; `GET /api/upgrade/previous` names the build it would go back to (`ops/release_upgrade.rs`). The SDK is not
+  part of the swap: a release that pins another one fetches it at its first start, as above.
+
 ## What the first start does
 
 It runs before anything opens this version's database, and only from `ppm start`: in the command itself (unless 0.27
@@ -111,6 +181,12 @@ too, and 0.28 never writes or prunes it.
 
 What you get back is 0.27's data **as it was at the upgrade**. What was done in 0.28 since then is not in it.
 
+Before upgrading at all (ppm/394's e2e, 20/12): on Linux arm64, and from 0.27.0–0.27.3, do not press Upgrade in the app
+until those cases are fixed; 0.27.4 on the other platforms is the tested path. Until ppm/419 is fixed, `ppm stop --kill`
+run with a scratch `HOME` also stops the real service.
+
+Folders that never existed (no vault files, no `-wal`) are skipped by the commands below.
+
 1. Stop PPM 0.28 (`ppm stop`), and disable its autostart if 0.27 is to be started by hand.
 2. In `~/.ppm`, move 0.28's database and vault folder aside, and rename the backups back. For example, after an
    upgrade on 22/12/2026 from 0.27.0 (schema v90):
@@ -118,15 +194,39 @@ What you get back is 0.27's data **as it was at the upgrade**. What was done in 
    ```sh
    cd ~/.ppm
    mv ppm-rs.db ppm-rs.db.after-0.28
-   mv vault-files vault-files.after-0.28
-   mv vault-files.bak-v90-20261222 vault-files
+   [ -e ppm-rs.db-wal ] && mv ppm-rs.db-wal ppm-rs.db.after-0.28-wal
+   [ -e ppm-rs.db-shm ] && mv ppm-rs.db-shm ppm-rs.db.after-0.28-shm
+   rm -f ts-handover.json
+   [ -e vault-files ] && mv vault-files vault-files.after-0.28
+   [ -e vault-files.bak-v90-20261222 ] && mv vault-files.bak-v90-20261222 vault-files
    mv ppm.db.bak-v90-20261222 ppm.db
    [ -e ppm.db.bak-v90-20261222-wal ] && mv ppm.db.bak-v90-20261222-wal ppm.db-wal
    [ -e ppm.db.bak-v90-20261222-shm ] && mv ppm.db.bak-v90-20261222-shm ppm.db-shm
    ```
 
-   Rename all three database files back. The `-wal` file can hold the last changes 0.27 made.
+   Move 0.28's database **with its `-wal` and `-shm`**, under the same new name: the `-wal` can hold 0.28's last
+   changes, and one left behind would be read into the next import (0.28 now sets such a leftover aside as
+   `ppm-rs.db-wal.orphan-<date>` instead of reading it, but moving the three together keeps 0.28's data whole).
+   `ts-handover.json` records that 0.28 took over from 0.27; removing it is tidy, and 0.28 runs the takeover again on
+   its own once `ppm-rs.db` is gone. Rename all three of 0.27's database files back too: its `-wal` can hold the last
+   changes 0.27 made.
+
+   On Windows (PowerShell), in `%USERPROFILE%\.ppm`:
+
+   ```powershell
+   cd $env:USERPROFILE\.ppm
+   foreach ($s in '', '-wal', '-shm') { if (Test-Path "ppm-rs.db$s") { Rename-Item "ppm-rs.db$s" "ppm-rs.db.after-0.28$s" } }
+   Remove-Item ts-handover.json -ErrorAction SilentlyContinue
+   if (Test-Path vault-files) { Rename-Item vault-files vault-files.after-0.28 }
+   if (Test-Path vault-files.bak-v90-20261222) { Rename-Item vault-files.bak-v90-20261222 vault-files }
+   foreach ($s in '', '-wal', '-shm') { if (Test-Path "ppm.db.bak-v90-20261222$s") { Rename-Item "ppm.db.bak-v90-20261222$s" "ppm.db$s" } }
+   ```
 3. Install 0.27 (`bun add -g @hienlh/ppm@0.27.0`, or `npm i -g`) and start it.
+4. Run 0.27's `ppm autostart enable` once. 0.28 rewrote the autostart (systemd/launchd unit, or the Windows `\PPM`
+   task, which now runs `run-ppm.js`) to run its own binary, at a path the reinstall of 0.27 removes for an npm or bun
+   install: until then nothing starts PPM at logon or every 2 minutes (seen on Windows by ppm/394's e2e, 20/12). On a
+   Windows without VBScript, 0.27's task does not work even then (see "Known 0.27 limit on a new Windows 11"): start
+   0.27 by hand, or stay on 0.28.
 
 Things that do not go back:
 - **Claude sign-ins.** A Claude account whose token 0.28 refreshed has a refresh token that Anthropic revoked. 0.27
@@ -138,6 +238,12 @@ version reads its project and settings again.
 
 ## Upgrading again after going back
 
-The folder now has both `ppm.db` (0.27's, newer) and `ppm-rs.db.after-0.28`. 0.28 sees only `ppm.db` and imports it
-again, under a new backup name. If `ppm-rs.db` was left in place, 0.28 refuses to start: it says to rename
-`ppm-rs.db` aside (to import 0.27's data again), or rename `ppm.db` aside (to keep 0.28's data).
+The folder now has both `ppm.db` (0.27's, newer) and `ppm-rs.db.after-0.28`. 0.28 sees only `ppm.db`, takes over from
+the 0.27 that ran in between (its takeover runs again because `ppm-rs.db` is gone, or because 0.27 started it for the
+upgrade), and imports `ppm.db` again, under a new backup name. A `ppm-rs.db-wal`/`-shm` left behind is set aside as
+`*.orphan-<date>`, never read into the new database. If `ppm-rs.db` was left in place, 0.28 refuses to start: it says
+to rename `ppm-rs.db` (with its `-wal` and `-shm`) aside to import 0.27's data again, or rename `ppm.db` aside to keep
+0.28's data. `ppm start` typed while 0.27 still runs stops and says to stop 0.27 first (`ppm stop`, or
+`ppm stop --kill` if it keeps restarting).
+
+`tests/packaging/ts-adopt-real.sh` and the e2e of ppm/394 (upgrade → way back → upgrade) check this chain.

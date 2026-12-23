@@ -21,7 +21,9 @@ pub const PLIST_LABEL: &str = "com.hienlh.ppm";
 pub const TASK_NAME: &str = "PPM";
 pub const WIN_REG_KEY: &str = "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Bumped whenever the Windows task XML definition changes; older tasks are re-registered on startup.
-pub const WINDOWS_TASK_VERSION: u32 = 2;
+/// 3: the task runs a JScript launcher (`run-ppm.js`, `//B //E:JScript`) instead of `run-ppm.vbs`, and stops a run after
+/// 5 minutes (TS 0.27 writes 2).
+pub const WINDOWS_TASK_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoStartPlatform {
@@ -105,10 +107,10 @@ pub struct AutoStartMetadata {
 pub fn user_home_dir() -> storage::Result<PathBuf> {
     #[cfg(unix)]
     let home = env::var_os("HOME").filter(|v| !v.is_empty());
+    // Windows: the same folder the data folder hangs from (`storage::windows_user_home`), so `run-ppm.vbs` and
+    // `autostart.json` sit in the data folder PPM uses.
     #[cfg(windows)]
-    let home = env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+    let home = storage::windows_user_home().map(PathBuf::into_os_string);
     home.map(PathBuf::from)
         .ok_or_else(|| "HOME or USERPROFILE is required".into())
 }
@@ -151,8 +153,15 @@ pub fn get_service_path(user_home: &Path) -> PathBuf {
         .join("ppm.service")
 }
 
+/// TS 0.27's task wrapper (`wscript run-ppm.vbs`). This build no longer writes it: it is read to recognise 0.27's
+/// entry, matched to end a run stuck on it, and removed when this build registers its own task.
 pub fn get_vbs_path(user_home: &Path) -> PathBuf {
     default_data_dir(user_home).join("run-ppm.vbs")
+}
+
+/// This build's task launcher, run by `wscript //E:JScript` (`generate_js_launcher`).
+pub fn get_launcher_path(user_home: &Path) -> PathBuf {
+    default_data_dir(user_home).join("run-ppm.js")
 }
 
 pub fn get_task_xml_path(user_home: &Path) -> PathBuf {
@@ -180,10 +189,18 @@ fn normalize_path_for_compare(p: &Path) -> String {
 /// somewhere other than its default folder under `user_home`.
 /// Service-manager files live under `$HOME` and are machine-global, so isolated runs refuse to modify them.
 pub fn isolated_home_override(user_home: &Path) -> Option<String> {
-    let raw = env::var(home_var()).ok()?;
-    if raw.trim().is_empty() {
-        return None;
+    let raw = env::var(home_var()).ok().filter(|raw| !raw.trim().is_empty());
+    // Windows: the `\PPM` task is one per account, wherever `HOME` points. A run is only allowed to touch it when its
+    // data folder is the account's own (`<profile>\.ppm`), the profile read from Windows rather than from `HOME` or
+    // `USERPROFILE`, which a scratch run sets to its own folder (ppm/285).
+    #[cfg(windows)]
+    {
+        let data_dir = raw.as_ref().map_or_else(|| default_data_dir(user_home), PathBuf::from);
+        if let Some(why) = not_the_accounts_folder(&data_dir, account_profile_dir().as_deref(), home_dir_name()) {
+            return Some(why);
+        }
     }
+    let raw = raw?;
     let override_path = PathBuf::from(&raw);
     let default_dir = default_data_dir(user_home);
     if normalize_path_for_compare(&override_path) != normalize_path_for_compare(&default_dir) {
@@ -193,15 +210,64 @@ pub fn isolated_home_override(user_home: &Path) -> Option<String> {
     }
 }
 
+/// Why `data_dir` is not the account's own data folder (`<profile>/<dir_name>`), or `None` when it is. An unknown
+/// profile counts as not the account's: refusing to touch the task is safe, rewriting the wrong one is not.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn not_the_accounts_folder(data_dir: &Path, profile: Option<&Path>, dir_name: &str) -> Option<String> {
+    let Some(profile) = profile else {
+        return Some("the account's profile folder cannot be read".into());
+    };
+    let own = profile.join(dir_name);
+    (normalize_path_for_compare(data_dir) != normalize_path_for_compare(&own))
+        .then(|| format!("{} is not this account's {}", data_dir.display(), own.display()))
+}
+
+/// The account's profile folder as Windows records it (`SHGetKnownFolderPath(FOLDERID_Profile)`), which neither `HOME`
+/// nor `USERPROFILE` changes.
+#[cfg(windows)]
+pub(crate) fn account_profile_dir() -> Option<PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    // FOLDERID_Profile {5E6C858F-0E22-4760-9AFE-EA3317B67173}
+    const FOLDERID_PROFILE: Guid = Guid(0x5E6C_858F, 0x0E22, 0x4760, [0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73]);
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut c_void, path: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(p: *mut c_void);
+    }
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the out pointer is written by the call and freed with CoTaskMemFree, as the API requires, even on failure.
+    unsafe {
+        let hr = SHGetKnownFolderPath(&FOLDERID_PROFILE, 0, std::ptr::null_mut(), &mut raw);
+        let path = (hr >= 0 && !raw.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len)))
+        });
+        if !raw.is_null() {
+            CoTaskMemFree(raw.cast());
+        }
+        path
+    }
+}
+
 pub fn is_isolated_home(user_home: &Path) -> bool {
     isolated_home_override(user_home).is_some()
 }
 
 fn skip_isolated(action: &str, override_val: &str) -> String {
-    let msg = format!(
-        "Auto-start {action} skipped: {} is isolated ({override_val}) — refusing to modify the real service manager",
-        home_var()
-    );
+    let msg = if override_val.contains(" is not this account's ") || override_val.contains("profile folder") {
+        format!("Auto-start {action} skipped: {override_val} — only the account's own data folder registers the PPM task")
+    } else {
+        format!(
+            "Auto-start {action} skipped: {} is isolated ({override_val}) — refusing to modify the real service manager",
+            home_var()
+        )
+    };
     eprintln!("  {msg}");
     msg
 }
@@ -400,19 +466,19 @@ WantedBy=default.target\n"
     )
 }
 
-/// Generate Windows hidden VBScript wrapper running the watchdog check (`__ensure_supervisor__`).
-pub fn generate_vbs_wrapper(cmd: &[String]) -> String {
+/// The Windows task's launcher: JScript that starts the watchdog check (`__ensure_supervisor__`) hidden, without
+/// waiting, and exits. The task runs it as `wscript.exe //B //Nologo //E:JScript "<file>"` (`generate_task_xml`).
+///
+/// Not VBScript, as TS 0.27 wrote (`run-ppm.vbs`): VBScript is a Windows feature that new Windows 11 installs no longer
+/// have, and there wscript stops on "There is no script engine for file extension .vbs" before the first line, so the
+/// task never started PPM. `//E:JScript` names the engine, so the file's extension and its association (on many
+/// machines `.js` opens an editor) do not matter. wscript has no console window, so nothing flashes every 2 minutes
+/// (the exe itself, a console program, would). `try` and `//B` keep a failed start from leaving an error box behind.
+pub fn generate_js_launcher(cmd: &[String]) -> String {
     let exe = cmd.first().map(String::as_str).unwrap_or("");
-    let args = if cmd.len() > 1 {
-        cmd[1..].join(" ")
-    } else {
-        String::new()
-    };
-    format!(
-        "Set objShell = CreateObject(\"WScript.Shell\")\nobjShell.Run \"\"\"{}\"\" {}\", 0, False\n",
-        exe.replace('\\', "\\\\"),
-        args.replace('"', "\"\""),
-    )
+    let line = if cmd.len() > 1 { format!("\"{exe}\" {}", cmd[1..].join(" ")) } else { format!("\"{exe}\"") };
+    let js = line.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("try {{\n  new ActiveXObject(\"WScript.Shell\").Run(\"{js}\", 0, false);\n}} catch (e) {{}}\n")
 }
 
 /// The task's principal: the account Windows names for this process's token, else the environment's guess.
@@ -474,10 +540,15 @@ pub fn get_windows_user_id_from(
 }
 
 /// Generate Windows Task Scheduler XML (At-logon scoped to user + PT2M watchdog repetition,
-/// ExecutionTimeLimit=PT0S, Priority=5).
-pub fn generate_task_xml(vbs_path: &str, user_id: &str) -> String {
+/// ExecutionTimeLimit=PT5M, Priority=5).
+///
+/// A run only starts wscript, which starts the watchdog without waiting and exits, so a run still going after 5
+/// minutes is stuck (a dialog in wscript): Task Scheduler stops it and the next check runs. TS 0.27 writes PT0S (no
+/// limit), under which one stuck run blocked every later check for good. The action runs the JScript launcher
+/// (`generate_js_launcher`) with the engine named and errors kept quiet: `wscript.exe //B //Nologo //E:JScript`.
+pub fn generate_task_xml(launcher_path: &str, user_id: &str) -> String {
     let user = escape_xml(user_id);
-    let vbs = escape_xml(vbs_path);
+    let launcher = escape_xml(launcher_path);
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -522,13 +593,13 @@ pub fn generate_task_xml(vbs_path: &str, user_id: &str) -> String {
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
     <Priority>5</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
       <Command>wscript.exe</Command>
-      <Arguments>"{vbs}"</Arguments>
+      <Arguments>//B //Nologo //E:JScript "{launcher}"</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -967,26 +1038,26 @@ fn enable_windows(
     exe_path: &Path,
     config: &AutoStartConfig,
 ) -> storage::Result<String> {
-    let vbs_path = get_vbs_path(user_home);
+    let launcher_path = get_launcher_path(user_home);
     let xml_path = get_task_xml_path(user_home);
-    if let Some(parent) = vbs_path.parent() {
+    if let Some(parent) = launcher_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let vbs_str = vbs_path.to_string_lossy().into_owned();
+    let launcher_str = launcher_path.to_string_lossy().into_owned();
     let xml_str = xml_path.to_string_lossy().into_owned();
 
     // Windows Script Host reads a file without a BOM in the ANSI code page: a path with a character outside it
     // (`C:\Users\Hiền`, `O’Brien`) reached wscript mangled and the task never started PPM, silently (TS ppm/236).
-    fs::write(&vbs_path, encode_utf16le_bom(&generate_vbs_wrapper(&build_watchdog_command(exe_path))))?;
+    fs::write(&launcher_path, encode_utf16le_bom(&generate_js_launcher(&build_watchdog_command(exe_path))))?;
     // Task Scheduler requires UTF-16LE with BOM (0xFF 0xFE).
-    let xml = generate_task_xml(&vbs_str, &get_current_windows_user_id());
+    let xml = generate_task_xml(&launcher_str, &get_current_windows_user_id());
     fs::write(&xml_path, encode_utf16le_bom(&xml))?;
 
     let create_cmd = build_schtasks_create_command(&xml_str);
     let result = run_sync(&create_cmd);
     if result.as_ref().is_none_or(|r| r.exit_code != 0) {
         // Rollback both files so nothing half-registered remains on disk.
-        let _ = fs::remove_file(&vbs_path);
+        let _ = fs::remove_file(&launcher_path);
         let _ = fs::remove_file(&xml_path);
         let err = result
             .as_ref()
@@ -1003,29 +1074,32 @@ fn enable_windows(
         return Err(format!("schtasks create failed: {err}").into());
     }
 
-    // Remove any legacy HKCU\...\Run entry.
+    // Remove any legacy HKCU\...\Run entry, and the VBScript wrapper the task ran before (TS 0.27's, or an older one
+    // of this build's): the task no longer names it.
     run_quiet(&build_reg_delete_command());
+    let _ = fs::remove_file(get_vbs_path(user_home));
 
     save_metadata(
         user_home,
         &AutoStartMetadata {
             enabled: true,
             platform: AutoStartPlatform::Win32.as_str().into(),
-            service_path: vbs_str.clone(),
+            service_path: launcher_str.clone(),
             created_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             config: config.clone(),
             task_version: Some(WINDOWS_TASK_VERSION),
         },
     )?;
-    Ok(vbs_str)
+    Ok(launcher_str)
 }
 
 fn disable_windows(user_home: &Path) {
     run_quiet(&build_schtasks_delete_command());
     run_quiet(&build_reg_delete_command());
-    let vbs_path = get_vbs_path(user_home);
-    if vbs_path.exists() {
-        let _ = fs::remove_file(&vbs_path);
+    for path in [get_launcher_path(user_home), get_vbs_path(user_home)] {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
     }
     let xml_path = get_task_xml_path(user_home);
     if xml_path.exists() {
@@ -1035,8 +1109,8 @@ fn disable_windows(user_home: &Path) {
 }
 
 fn status_windows(user_home: &Path) -> AutoStartStatus {
-    let vbs_path = get_vbs_path(user_home);
-    let file_exists = vbs_path.exists();
+    // This build's launcher, else the VBScript wrapper of a task registered before it (TS 0.27's).
+    let service_path = [get_launcher_path(user_home), get_vbs_path(user_home)].into_iter().find(|p| p.exists());
     let task_exists = probe(&build_schtasks_query_command())
         .is_some_and(|(code, stdout)| code == 0 && stdout.contains(TASK_NAME));
 
@@ -1044,7 +1118,7 @@ fn status_windows(user_home: &Path) -> AutoStartStatus {
         enabled: task_exists,
         running: false,
         platform: "windows (Task Scheduler)".into(),
-        service_path: file_exists.then(|| vbs_path.to_string_lossy().into_owned()),
+        service_path: service_path.map(|p| p.to_string_lossy().into_owned()),
         details: if task_exists {
             "Registered (will run at next logon)".into()
         } else {
@@ -1127,9 +1201,21 @@ pub fn autostart_runs_ts_entry(user_home: &Path, platform: AutoStartPlatform) ->
     let path = match platform {
         AutoStartPlatform::Linux => get_service_path(user_home),
         AutoStartPlatform::Darwin => get_plist_path(user_home),
-        AutoStartPlatform::Win32 => return false,
+        AutoStartPlatform::Win32 => get_vbs_path(user_home),
     };
-    fs::read_to_string(path).is_ok_and(|content| runs_ts_entry(&content))
+    fs::read(path).is_ok_and(|raw| runs_ts_entry(&decode_text_file(&raw)))
+}
+
+/// A text file as Windows tools write it: UTF-16LE after a `FF FE` mark (the `run-ppm.vbs` both builds write since TS
+/// ppm/236), else UTF-8.
+fn decode_text_file(raw: &[u8]) -> String {
+    match raw {
+        [0xFF, 0xFE, rest @ ..] => {
+            let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(raw).into_owned(),
+    }
 }
 
 /// Return the config of a Windows task registered with an older `taskVersion`, or `None`.
@@ -1398,6 +1484,29 @@ fn shell_escape(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A scratch run (its own `HOME`, `USERPROFILE` and `PPM_HOME`) may never touch the account's `\PPM` task: only the
+    /// account's own `<profile>\.ppm` may, and an unreadable profile refuses (ppm/285).
+    #[test]
+    fn only_the_accounts_own_data_folder_may_touch_the_windows_task() {
+        let profile = Path::new("/Users/pc");
+        assert_eq!(not_the_accounts_folder(&profile.join(".ppm"), Some(profile), ".ppm"), None);
+        let scratch = Path::new("/scratch/ppm285/.ppm");
+        assert!(not_the_accounts_folder(scratch, Some(profile), ".ppm").unwrap().contains("not this account's"));
+        assert!(not_the_accounts_folder(&profile.join(".ppm-rs"), Some(profile), ".ppm").is_some());
+        assert!(not_the_accounts_folder(&profile.join(".ppm"), None, ".ppm").is_some());
+    }
+
+    /// On Windows the profile comes from Windows itself, so a scratch `HOME`/`USERPROFILE` cannot move it, and a
+    /// scratch data folder is refused whatever those variables say.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_profile_is_read_from_windows_and_a_scratch_folder_is_refused() {
+        let profile = account_profile_dir().expect("Windows names the account's profile");
+        assert!(profile.join("NTUSER.DAT").exists() || profile.is_dir(), "{}", profile.display());
+        let scratch = tempfile::tempdir().unwrap();
+        assert!(not_the_accounts_folder(&scratch.path().join(".ppm"), Some(&profile), ".ppm").is_some());
+    }
+
     /// A unit or plist TS 0.27 wrote (the generator's own output, with an npm global path) is told apart from one
     /// this binary wrote, so the supervisor rewrites the first and leaves the second alone (ppm/95 T3).
     #[test]
@@ -1627,14 +1736,18 @@ mod tests {
     }
 
     #[test]
-    fn generate_vbs_and_windows_task_xml_and_utf16le_bom_match_ts() {
-        let vbs = generate_vbs_wrapper(&[
-            r"C:\b\ppm.exe".into(),
-            "__ensure_supervisor__".into(),
-        ]);
-        assert!(vbs.contains(r#"CreateObject("WScript.Shell")"#));
-        assert!(vbs.contains(r#"objShell.Run """C:\\b\\ppm.exe"" __ensure_supervisor__", 0, False"#));
-        assert!(!vbs.contains("__supervise__"));
+    fn generate_js_launcher_and_windows_task_xml_and_utf16le_bom() {
+        // JScript, not VBScript (absent on new Windows 11 installs): hidden (0), not waited for (false), and a failed
+        // start caught rather than shown. Backslashes and quotes are escaped for a JScript string.
+        let js = generate_js_launcher(&[r"C:\b\ppm.exe".into(), "__ensure_supervisor__".into()]);
+        assert_eq!(
+            js,
+            "try {\n  new ActiveXObject(\"WScript.Shell\").Run(\"\\\"C:\\\\b\\\\ppm.exe\\\" __ensure_supervisor__\", 0, false);\n} catch (e) {}\n"
+        );
+        assert!(!js.contains("__supervise__"));
+        // A folder outside the ANSI code page stays whole (the file is written as UTF-16 with a BOM).
+        let js = generate_js_launcher(&[r"C:\Users\Hiền\.ppm\bin\ppm.exe".into(), "__ensure_supervisor__".into()]);
+        assert!(js.contains(r#"Run("\"C:\\Users\\Hiền\\.ppm\\bin\\ppm.exe\" __ensure_supervisor__", 0, false)"#), "{js}");
 
         assert_eq!(
             get_windows_user_id_from(Some("alice"), Some("MYPC"), Some("BOX")),
@@ -1646,14 +1759,18 @@ mod tests {
         );
         assert_eq!(get_windows_user_id_from(Some("alice"), None, None), "alice");
 
-        let xml = generate_task_xml(r"C:\a&b\run-ppm.vbs", r"MYPC\alice");
+        let xml = generate_task_xml(r"C:\a&b\run-ppm.js", r"MYPC\alice");
         assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#));
         assert!(xml.contains(r"<UserId>MYPC\alice</UserId>"));
         assert!(xml.contains("<Interval>PT2M</Interval>"));
-        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        // A stuck run is stopped so the next 2-minute check can start (IgnoreNew skips checks while one runs).
+        assert!(xml.contains("<ExecutionTimeLimit>PT5M</ExecutionTimeLimit>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains("<AllowHardTerminate>true</AllowHardTerminate>"));
         assert!(xml.contains("<Priority>5</Priority>"));
         assert!(xml.contains("<Command>wscript.exe</Command>"));
-        assert!(xml.contains(r#"<Arguments>"C:\a&amp;b\run-ppm.vbs"</Arguments>"#));
+        // The engine is named (the .js association may be an editor) and errors stay quiet (no box left waiting).
+        assert!(xml.contains(r#"<Arguments>//B //Nologo //E:JScript "C:\a&amp;b\run-ppm.js"</Arguments>"#));
 
         let encoded = encode_utf16le_bom(&xml);
         assert_eq!(&encoded[..2], &[0xFF, 0xFE]);
@@ -1711,6 +1828,21 @@ mod tests {
                 created_at: "2026-12-03T00:00:00.000Z".into(),
                 config: sample_cfg(),
                 task_version: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(stale_windows_task_config(dir.path()), Some(sample_cfg()));
+
+        // A task TS 0.27 registered (version 2: no `On Error Resume Next`, no run time limit) is re-registered.
+        save_metadata(
+            dir.path(),
+            &AutoStartMetadata {
+                enabled: true,
+                platform: AutoStartPlatform::Win32.as_str().into(),
+                service_path: r"C:\u\.ppm\run-ppm.vbs".into(),
+                created_at: "2026-12-03T00:00:00.000Z".into(),
+                config: sample_cfg(),
+                task_version: Some(2),
             },
         )
         .unwrap();

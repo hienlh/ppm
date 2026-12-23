@@ -225,7 +225,7 @@ async fn drive_script<R, W>(
 
 impl ScriptProcess {
     pub fn spawn(opts: SpawnOptions) -> std::io::Result<Self> {
-        let mut cmd = Command::new(std::env::var_os("PPM_RS_BUN").unwrap_or_else(|| "bun".into()));
+        let mut cmd = Command::new(std::env::var_os("PPM_RS_BUN").unwrap_or_else(crate::install_parts::bun_program));
         cmd.current_dir(&opts.cwd);
         cmd.env_clear();
         for (k, v) in std::env::vars_os() {

@@ -164,7 +164,9 @@ jobs:
             chmod 755 "bins/bin-$p/ppm" "bins/bin-$p/ppm-walk"
             args+=(--bin "$p=bins/bin-$p/ppm" --walk "$p=bins/bin-$p/ppm-walk")
           done
-          bun scripts/npm-packages.ts "${args[@]}" --web dist/web --out npm --pack
+          # --partial: this artifact has no win32-x64 (and no darwin unless DARWIN_RELEASE) and is never published as it
+          # is; a release packs every platform, and npm-packages.ts refuses one that does not.
+          bun scripts/npm-packages.ts "${args[@]}" --web dist/web --out npm --pack --partial
           ls -l npm/tarballs/*.tgz
 
       - uses: actions/upload-artifact@v4

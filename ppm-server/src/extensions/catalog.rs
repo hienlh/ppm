@@ -296,7 +296,7 @@ async fn link(
     ))
 }
 async fn package_manager(root: &FsPath, verb: &str, name: &str) -> Result<(), api::Failure> {
-    let mut cmd = tokio::process::Command::new("bun");
+    let mut cmd = tokio::process::Command::new(crate::install_parts::bun_program());
     cmd.args([verb, name, "--offline"])
         .current_dir(root)
         .kill_on_drop(true);

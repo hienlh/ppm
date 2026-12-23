@@ -411,6 +411,19 @@ pub(crate) async fn cmd_start(ctx: &CliContext, args: &[String]) {
         Ok(f) => f,
         Err(e) => fail(&e.to_string()),
     };
+    // 0.27's data still to be moved here means `ppm start`'s own import waited (0.27 still runs): the first-run setup
+    // must not run as if nothing were configured, nor an open of this version's database answer "run `ppm start`" to
+    // the very command typed (ppm/415). Say what to do instead.
+    if storage::home_kind() == storage::HomeKind::TsHome
+        && storage::ts_adopt::adoption_pending(&ctx.home, &db_file).unwrap_or(false)
+    {
+        let why = crate::supervisor::ts_upgrade::ts_still_running(&ctx.home)
+            .unwrap_or_else(|| "PPM 0.27's data has not been moved to this version yet".into());
+        fail(&format!(
+            "{why}. Stop PPM 0.27 first (`ppm stop`; if it keeps restarting, `ppm stop --kill`), then run `ppm start` \
+             again: it moves 0.27's data into this version. Nothing was changed."
+        ));
+    }
     // TS 0.27 runs the setup first when nothing is configured. An unreadable database is not
     // "nothing": setup would offer to overwrite it, so that is refused instead.
     match has_existing_config(&ctx.home, &db_file) {
@@ -2328,6 +2341,7 @@ pub(crate) fn cmd_open(ctx: &CliContext, args: &[String]) {
 
 pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
     let mut check_only = false;
+    let mut rollback = false;
     for a in args {
         match a.as_str() {
             "-h" | "--help" => {
@@ -2336,13 +2350,19 @@ pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
                      Check for and install PPM updates\n\n\
                      Options:\n\
                      \x20 --check     Only check for updates, don't install\n\
+                     \x20 --rollback  Go back to the build this one replaced (a release folder only)\n\
                      \x20 -h, --help  display help for command"
                 );
                 return;
             }
             "--check" => check_only = true,
+            "--rollback" => rollback = true,
             other => fail(&format!("unknown option '{other}'")),
         }
+    }
+    if rollback {
+        cmd_upgrade_rollback(ctx);
+        return;
     }
 
     // `update_channel` of this command's own database (`ppm config set update_channel beta`); a
@@ -2361,26 +2381,61 @@ pub(crate) async fn cmd_upgrade(ctx: &CliContext, args: &[String]) {
             }
         }
         println!("{up_to_date}");
+        if let Some(ref why) = check.not_offered {
+            println!("  {why}");
+        }
         return;
     }
 
     let Some(target_ver) = check.latest.filter(|_| check.available) else {
         println!("{up_to_date}");
+        if let Some(ref why) = check.not_offered {
+            println!("  {why}");
+        }
         return;
     };
 
     println!("  Upgrading from v{VERSION} to v{target_ver}...");
     match upgrade::apply_binary_upgrade(&ctx.home, channel).await {
         Ok(new_ver) => {
-            println!("  ✓  Upgraded to v{new_ver}");
             let _ = record_restart_caller(&ctx.home, "upgrade", None);
-            if upgrade::signal_supervisor_upgrade(&ctx.home).is_ok() {
-                println!("  Restarting PPM...");
-            } else {
-                println!("  Restart PPM manually with `ppm restart`");
+            match upgrade::signal_supervisor_upgrade(&ctx.home) {
+                Ok(()) => println!("  ✓  v{new_ver} is ready. Restarting PPM..."),
+                // A staged release folder or a pending Windows install is applied only by the supervisor.
+                Err(e) if upgrade::undo_pending_upgrade(&ctx.home) => {
+                    fail(&format!("PPM's supervisor could not be told ({e}); nothing was changed. Start PPM and run this again"))
+                }
+                Err(_) => {
+                    println!("  ✓  Upgraded to v{new_ver}");
+                    println!("  Restart PPM manually with `ppm restart`");
+                }
             }
         }
         Err(e) => fail(&format!("Upgrade failed: {e}")),
+    }
+}
+
+/// `ppm upgrade --rollback`: stages the build a release-folder upgrade kept (`ops::release_upgrade`) and hands the
+/// swap to the supervisor, as an upgrade does.
+fn cmd_upgrade_rollback(ctx: &CliContext) {
+    let Some(dir) = std::env::current_exe().ok().and_then(|exe| crate::ops::release_upgrade::release_folder(&exe)) else {
+        fail("Going back is offered for a release folder only; reinstall the previous version with the tool that installed PPM");
+    };
+    if crate::ops::release_upgrade::staged(&dir).is_some() {
+        fail("An upgrade is already waiting for the supervisor; try again in a minute");
+    }
+    match crate::ops::release_upgrade::stage_previous(&dir, &ctx.home) {
+        Ok(version) => {
+            let _ = record_restart_caller(&ctx.home, "upgrade", None);
+            match upgrade::signal_supervisor_upgrade(&ctx.home) {
+                Ok(()) => println!("  Going back to v{version}. Restarting PPM..."),
+                Err(e) => {
+                    crate::ops::release_upgrade::drop_stage(&dir);
+                    fail(&format!("PPM's supervisor could not be told ({e}); nothing was changed. Start PPM and run this again"));
+                }
+            }
+        }
+        Err(e) => fail(&format!("Cannot go back: {e}")),
     }
 }
 

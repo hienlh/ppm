@@ -25,7 +25,7 @@ printf 'not this machine\n' >"$scratch/bin/ppm-other"
 chmod 755 "$scratch/bin/ppm"
 printf '<html>web</html>' >"$scratch/web/index.html"
 bun "$repo/scripts/npm-packages.ts" --bin "$here=$scratch/bin/ppm" --bin "$other=$scratch/bin/ppm-other" --web "$scratch/web" \
-    --out "$scratch/beta" --pack >"$scratch/pack.log" 2>&1 || { cat "$scratch/pack.log"; fail "packing"; }
+    --out "$scratch/beta" --pack --partial >"$scratch/pack.log" 2>&1 || { cat "$scratch/pack.log"; fail "packing"; }
 beta=$(node -p 'require(process.argv[1]).version' "$scratch/beta/packages/ppm/package.json")
 case "$beta" in *-*) ;; *) fail "the checkout's version $beta is not a prerelease; this test expects one" ;; esac
 for f in repository publishConfig; do

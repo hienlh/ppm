@@ -52,7 +52,7 @@ pub const NPM_PACKAGE_OWNED: bool = true;
 #[cfg(feature = "contract-tests")]
 const TEST_PACKAGE_ENV: &str = "PPM_RS_TEST_NPM_PACKAGE";
 const UPDATES_OFF: &str = "Updates are off until the Rust build of PPM is published on npm";
-const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+pub(crate) const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 const LATEST_VERSION_CACHE_TTL: Duration = Duration::from_secs(300);
 const FETCH_TIMEOUT_SECS: u64 = 10;
 const ARCHIVE_TIMEOUT_SECS: u64 = 120;
@@ -103,6 +103,9 @@ pub struct UpdateCheck {
     pub current: &'static str,
     pub latest: Option<String>,
     pub channel: UpdateChannel,
+    /// A newer version the registry names but this machine is not offered, and why (`upgrade_offer`): "v0.28.1 is not
+    /// offered on this machine yet: …". `ppm upgrade --check` prints it, and an apply answers with it.
+    pub not_offered: Option<String>,
 }
 
 struct CacheEntry {
@@ -176,9 +179,85 @@ pub fn routes() -> Router<Server> {
         .route("/", get(status))
         .route("/channel", put(set_channel))
         .route("/apply", post(apply))
+        .route("/parts", get(parts_status))
+        .route("/parts/retry", post(parts_retry))
+        .route("/previous", get(previous_build))
+        .route("/rollback", post(rollback))
         .fallback(crate::static_files::unmatched_req)
         .method_not_allowed_fallback(crate::static_files::unmatched_req);
     Router::new().nest("/api/upgrade", upgrade)
+}
+
+/// `GET /api/upgrade/parts`: what this install still lacks beside its binary and how far the fetch is
+/// (`install_parts`), for Settings → Updates after an upgrade from a 0.27 binary install.
+async fn parts_status() -> Response {
+    ok(serde_json::to_value(crate::install_parts::status()).unwrap_or_default()).into_response()
+}
+
+/// `POST /api/upgrade/parts/retry`: fetches the missing parts again after a failure.
+async fn parts_retry(State(s): State<Server>) -> Response {
+    match crate::install_parts::retry(s.home.to_path_buf()) {
+        Ok(()) => ok(json!({})).into_response(),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+/// Drops what only the supervisor would have applied (a staged release folder, a pending Windows install), for an
+/// upgrade whose supervisor could not be told. True when there was something to drop.
+pub(crate) fn undo_pending_upgrade(home: &Path) -> bool {
+    let mut dropped = false;
+    if let Some(dir) = running_release_folder().filter(|d| super::release_upgrade::staged(d).is_some()) {
+        super::release_upgrade::drop_stage(&dir);
+        dropped = true;
+    }
+    dropped |= super::pm_upgrade::drop_pending(home);
+    dropped
+}
+
+fn running_release_folder() -> Option<PathBuf> {
+    let exe = EXEC_PATH.get().cloned().or_else(|| std::env::current_exe().ok())?;
+    super::release_upgrade::release_folder(&exe)
+}
+
+/// `GET /api/upgrade/previous`: the build a release folder can go back to (`release_upgrade`), `null` when none.
+async fn previous_build() -> Response {
+    let version = running_release_folder().and_then(|dir| super::release_upgrade::previous_version(&dir));
+    ok(json!({ "version": version })).into_response()
+}
+
+/// `POST /api/upgrade/rollback`: goes back to the previous build of a release folder, through the same swap and
+/// supervisor hand-over as an upgrade (`ppm upgrade --rollback` calls it).
+async fn rollback(State(s): State<Server>) -> Response {
+    if UPGRADE_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": "Upgrade already in progress" }))).into_response();
+    }
+    let _reset = ResetFlag;
+    let home = s.home.to_path_buf();
+    let staged = tokio::task::spawn_blocking(move || {
+        running_release_folder()
+            .ok_or_else(|| "Going back is offered for a release folder only; reinstall the previous version instead".to_owned())
+            .and_then(|dir| match super::release_upgrade::staged(&dir) {
+                Some(_) => Err("An upgrade is already waiting for the supervisor; try again in a minute".to_owned()),
+                None => super::release_upgrade::stage_previous(&dir, &home),
+            })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let version = match staged {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+    };
+    match signal_supervisor_upgrade(&s.home) {
+        Ok(()) => ok(json!({ "success": true, "version": version, "restart": true })).into_response(),
+        Err(err) => {
+            undo_pending_upgrade(&s.home);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("The supervisor could not be told ({err}); nothing was changed") })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// `Number.parseInt(s, 10)` made finite (`Number.isFinite(v) ? v : 0`): missing or non-numeric parts
@@ -406,6 +485,7 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
                 current: VERSION,
                 latest: None,
                 channel,
+                not_offered: None,
             };
         }
     };
@@ -417,6 +497,7 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
             current: VERSION,
             latest: None,
             channel,
+            not_offered: None,
         };
     }
     // Like TS `checkForUpdate`: a non-2xx answer is only named by its status when its body does not
@@ -447,6 +528,7 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
                 current: VERSION,
                 latest,
                 channel,
+                not_offered: None,
             }
         }
         Err(e) => {
@@ -456,6 +538,7 @@ async fn check_for_update_at(channel: UpdateChannel, url: &str) -> UpdateCheck {
                 current: VERSION,
                 latest: None,
                 channel,
+                not_offered: None,
             }
         }
     }
@@ -499,9 +582,10 @@ const NPM_INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// - `bun install -g`: `<BUN_INSTALL>/install/global/node_modules/<NPM_PACKAGE>-<platform>/ppm`.
 ///
 /// Both replace the platform package's folder while its binary runs (the old one stays mapped), and the new binary
-/// lands at the same path, so the supervisor's self-replace starts the new release. Anything else (a project-local
-/// install, a custom bun `globalDir`, Windows, where the running `ppm.exe` cannot be replaced until 0.28.x) is not
-/// recognised, and the upgrade is refused with the command to run instead.
+/// lands at the same path, so the supervisor's self-replace starts the new release. On Windows npm keeps no `lib`
+/// (`<prefix>\node_modules\…`, with its `ppm.cmd` in `<prefix>`), and neither manager can replace a folder whose
+/// `ppm.exe` runs, so the install runs once PPM has stopped (`ops::pm_upgrade`). Anything else (a project-local
+/// install, a custom bun `globalDir`) is not recognised, and the upgrade is refused with the command to run instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NpmInstall {
     Npm { prefix: PathBuf },
@@ -510,7 +594,7 @@ pub(crate) enum NpmInstall {
 
 impl NpmInstall {
     /// TS's `installMethod` for the same install (`getInstallMethod`).
-    fn method(&self) -> &'static str {
+    pub(crate) fn method(&self) -> &'static str {
         match self {
             NpmInstall::Npm { .. } => "npm",
             NpmInstall::Bun { .. } => "bun",
@@ -524,8 +608,17 @@ impl NpmInstall {
     fn command(&self, spec: &str) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
         match self {
             NpmInstall::Npm { prefix } => {
-                let bin = prefix.join("bin");
-                let npm = Some(bin.join("npm")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("npm"));
+                let (bin, npm) = if cfg!(windows) {
+                    // A Node install keeps `npm.cmd` beside `node.exe` (`Program Files\nodejs`), not in the global prefix,
+                    // and a bare `npm` would only find an `npm.exe` there is none of.
+                    let npm = windows_npm_cmd(prefix, std::env::var_os("PATH").as_deref())
+                        .unwrap_or_else(|| PathBuf::from("npm.cmd"));
+                    (npm.parent().map(Path::to_path_buf).unwrap_or_else(|| prefix.clone()), npm)
+                } else {
+                    let bin = prefix.join("bin");
+                    let npm = Some(bin.join("npm")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("npm"));
+                    (bin, npm)
+                };
                 // npm starts with `#!/usr/bin/env node`: the node of the same prefix comes first.
                 let path = std::env::var_os("PATH").unwrap_or_default();
                 let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
@@ -539,7 +632,8 @@ impl NpmInstall {
                 (npm, args, vec![("PATH".into(), path)])
             }
             NpmInstall::Bun { root } => {
-                let bun = Some(root.join("bin/bun")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("bun"));
+                let exe = if cfg!(windows) { "bin/bun.exe" } else { "bin/bun" };
+                let bun = Some(root.join(exe)).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("bun"));
                 // `--no-cache`: a cached manifest may not list the version the check just found (TS, same flag).
                 let args = ["install", "-g", "--no-cache", spec].map(String::from).to_vec();
                 (bun, args, vec![("BUN_INSTALL".into(), root.to_string_lossy().into_owned())])
@@ -548,27 +642,43 @@ impl NpmInstall {
     }
 
     /// `command(spec)` as a person would type it into a shell (bun's `BUN_INSTALL` in front; npm's `PATH` left out).
-    fn shown(&self, spec: &str) -> String {
+    pub(crate) fn shown(&self, spec: &str) -> String {
         let (program, args, env) = self.command(spec);
         let prefix = match self {
             NpmInstall::Npm { .. } => Vec::new(),
             NpmInstall::Bun { .. } => env.iter().map(|(k, v)| format!("{k}={}", shell_word(v))).collect(),
         };
+        // As on unix (`<prefix>/bin/npm` when the prefix has its own, else `npm`): on Windows an `npm.cmd` found on PATH,
+        // beside Node rather than in the prefix, is shown as the `npm` a person types.
+        let program = match self {
+            NpmInstall::Npm { prefix } if cfg!(windows) && program.parent() != Some(prefix.as_path()) => "npm".to_owned(),
+            _ => program.to_string_lossy().into_owned(),
+        };
         prefix
             .into_iter()
-            .chain(std::iter::once(shell_word(&program.to_string_lossy())))
+            .chain(std::iter::once(shell_word(&program)))
             .chain(args.iter().map(|a| shell_word(a)))
             .collect::<Vec<_>>()
             .join(" ")
     }
 }
 
+/// Windows: the `npm.cmd` to run for an install in `prefix`: the prefix's own when it has one (a Node installed into
+/// it), else the first `npm.cmd` on `path` (beside `node.exe`).
+fn windows_npm_cmd(prefix: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    std::iter::once(prefix.to_path_buf())
+        .chain(path.map(|p| std::env::split_paths(p).collect::<Vec<_>>()).unwrap_or_default())
+        .map(|dir| dir.join("npm.cmd"))
+        .find(|p| p.is_file())
+}
+
 /// The install `exe` (this binary) belongs to, if a package manager made it; `platform` is npm's name for this
 /// machine (`npm_platform`).
 pub(crate) fn npm_install_for(exe: &Path, package: &str, platform: &str) -> Option<NpmInstall> {
-    if cfg!(windows) {
-        return None;
-    }
+    npm_install_for_os(exe, package, platform, cfg!(windows))
+}
+
+fn npm_install_for_os(exe: &Path, package: &str, platform: &str, windows: bool) -> Option<NpmInstall> {
     let platform_package = format!("{package}-{platform}");
     let pkg_dir = exe.parent()?;
     if !pkg_dir.ends_with(&platform_package) {
@@ -585,8 +695,13 @@ pub(crate) fn npm_install_for(exe: &Path, package: &str, platform: &str) -> Opti
     }
     if holder.ends_with(package) {
         let global = up(holder, Path::new(package).components().count())?;
-        if global.ends_with("lib/node_modules") {
+        if !windows && global.ends_with("lib/node_modules") {
             return Some(NpmInstall::Npm { prefix: up(&global, 2)? });
+        }
+        // Windows npm: `<prefix>\node_modules`, and only a prefix holding npm's `ppm.cmd` launcher is a global one.
+        let prefix = up(&global, 1)?;
+        if windows && global.file_name()? == "node_modules" && prefix.join("ppm.cmd").is_file() {
+            return Some(NpmInstall::Npm { prefix });
         }
     }
     None
@@ -604,6 +719,11 @@ fn installed_platform_version(exe: &Path) -> Option<String> {
     let raw = fs::read(exe.parent()?.join("package.json")).ok()?;
     let manifest: Value = serde_json::from_slice(&raw).ok()?;
     manifest["version"].as_str().map(str::to_owned)
+}
+
+/// `upgrade_npm_install` for the Windows helper (`pm_upgrade`), which runs it once PPM has stopped.
+pub(crate) async fn install_with(install: &NpmInstall, exe: &Path, package: &str, version: &str) -> Result<(), String> {
+    upgrade_npm_install(install, exe, package, version).await
 }
 
 /// Installs `package@version` over `install` with its own package manager, then checks that the platform package
@@ -718,9 +838,20 @@ pub async fn check_for_update(channel: UpdateChannel) -> UpdateCheck {
             current: VERSION,
             latest: None,
             channel,
+            not_offered: None,
         };
     };
-    check_for_update_at(channel, &dist_tags_url(&package)).await
+    let mut check = check_for_update_at(channel, &dist_tags_url(&package)).await;
+    // A newer version is offered only when this machine can install it (`upgrade_offer`).
+    if let Some(version) = check.latest.clone().filter(|_| check.available) {
+        if let Err(why) = super::upgrade_offer::installable_here(NPM_REGISTRY, &package, &version).await {
+            super::upgrade_offer::note_not_offered(&version, &why);
+            check.available = false;
+            check.latest = None;
+            check.not_offered = Some(why.sentence(&version));
+        }
+    }
+    check
 }
 
 /// The registry's dist-tags of `package`; a scoped name's `/` is escaped as npm escapes it (`@hienlh%2fppm`).
@@ -1067,7 +1198,7 @@ pub(crate) fn cleanup_stale_binary_upgrade_artifacts(exec_path: &Path, is_window
 }
 
 /// Unpacks an npm tarball (`.tgz`) with the system `tar` (bsdtar on Windows 10 and later).
-async fn extract_archive(archive_path: &Path, extract_root: &Path) -> Result<(), String> {
+pub(crate) async fn extract_archive(archive_path: &Path, extract_root: &Path) -> Result<(), String> {
     let mut cmd = tokio::process::Command::new("tar");
     cmd.args(["-xzf"])
         .arg(archive_path)
@@ -1474,15 +1605,28 @@ pub(crate) async fn apply_binary_upgrade(home: &Path, channel: UpdateChannel) ->
     };
     let check = check_for_update(channel).await;
     let Some(new_version) = check.latest.filter(|_| check.available) else {
-        return Err("Already on latest version".into());
+        return Err(check.not_offered.unwrap_or_else(|| "Already on latest version".into()));
     };
     // npm owns an npm install: swapping the binary and web/ here would leave its app/ (the extension host and the
     // converters) on the old version, so the package manager that made it installs the release, as TS does.
     if crate::app_files::installed_app_dir().is_some() {
         let Some((install, exe)) = this_npm_install(&package) else {
             let exe = EXEC_PATH.get().cloned().or_else(|| std::env::current_exe().ok());
+            // A release folder of its own (a 0.27 binary install after its upgrade, HIEN-PC's ppm-rs): the release is
+            // staged beside it here and swapped in by the supervisor once the server has stopped (`release_upgrade`).
+            if let Some(dir) = exe.as_deref().and_then(super::release_upgrade::release_folder) {
+                let platform_package = format!("{package}-{}", npm_platform()?);
+                super::release_upgrade::stage(&dir, home, &platform_package, &new_version).await?;
+                return Ok(new_version);
+            }
             return Err(upgrade_refusal(exe.as_deref(), &package, &new_version));
         };
+        // Windows: the package manager cannot replace the running `ppm.exe`'s folder; the supervisor hands the install to
+        // a helper once PPM has stopped (`pm_upgrade`).
+        if cfg!(windows) {
+            super::pm_upgrade::write_pending(home, &install, &exe, &package, VERSION, &new_version)?;
+            return Ok(new_version);
+        }
         upgrade_npm_install(&install, &exe, &package, &new_version).await?;
         return Ok(new_version);
     }
@@ -1619,6 +1763,13 @@ async fn apply(State(s): State<Server>) -> Response {
             "restart": true,
         }))
         .into_response(),
+        // Only the supervisor applies a staged release folder or a pending Windows install: with no supervisor told,
+        // nothing changed, and a stage left behind would be applied by some later restart instead.
+        Err(err) if undo_pending_upgrade(&s.home) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("The supervisor could not be told ({err}); nothing was changed") })),
+        )
+            .into_response(),
         Err(err) => ok(json!({
             "success": true,
             "newVersion": new_version,
@@ -2008,6 +2159,38 @@ mod tests {
         ] {
             assert_eq!(npm_install_for(Path::new(other), p, "linux-x64"), None, "{other}");
         }
+    }
+
+    #[test]
+    fn windows_npm_is_the_prefixs_own_else_the_one_beside_node_on_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (prefix, nodejs) = (tmp.path().join("npm"), tmp.path().join("nodejs"));
+        fs::create_dir_all(&prefix).unwrap();
+        fs::create_dir_all(&nodejs).unwrap();
+        let path = std::env::join_paths([tmp.path().join("empty"), nodejs.clone()]).unwrap();
+        assert_eq!(windows_npm_cmd(&prefix, Some(&path)), None);
+        fs::write(nodejs.join("npm.cmd"), "").unwrap();
+        assert_eq!(windows_npm_cmd(&prefix, Some(&path)), Some(nodejs.join("npm.cmd")));
+        fs::write(prefix.join("npm.cmd"), "").unwrap();
+        assert_eq!(windows_npm_cmd(&prefix, Some(&path)), Some(prefix.join("npm.cmd")));
+    }
+
+    /// Windows: npm keeps no `lib` and its `ppm.cmd` sits in the prefix, which is what tells a global install from a
+    /// project's `node_modules`; bun's global folder is laid out as elsewhere.
+    #[test]
+    fn a_windows_npm_or_bun_install_is_recognised_by_its_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("AppData").join("Roaming").join("npm");
+        let exe = prefix.join("node_modules/@hienlh/ppm/node_modules/@hienlh/ppm-win32-x64/ppm.exe");
+        assert_eq!(npm_install_for_os(&exe, "@hienlh/ppm", "win32-x64", true), None, "no ppm.cmd: not a global prefix");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::write(prefix.join("ppm.cmd"), "").unwrap();
+        assert_eq!(npm_install_for_os(&exe, "@hienlh/ppm", "win32-x64", true), Some(NpmInstall::Npm { prefix: prefix.clone() }));
+        assert_eq!(npm_install_for_os(&exe, "@hienlh/ppm", "win32-x64", false), None, "Unix npm needs lib/node_modules");
+
+        let bun_root = tmp.path().join(".bun");
+        let bun = bun_root.join("install/global/node_modules/@hienlh/ppm-win32-x64/ppm.exe");
+        assert_eq!(npm_install_for_os(&bun, "@hienlh/ppm", "win32-x64", true), Some(NpmInstall::Bun { root: bun_root }));
     }
 
     #[cfg(unix)]

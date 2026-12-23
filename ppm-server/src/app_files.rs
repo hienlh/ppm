@@ -129,16 +129,23 @@ pub(crate) fn claude_cli() -> std::ffi::OsString {
     if let Some(cli) = std::env::var_os("PPM_RS_CLAUDE_CLI").filter(|v| !v.is_empty()) {
         return cli;
     }
-    static BUNDLED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    BUNDLED
-        .get_or_init(|| {
-            let dir = exe_dir()?;
-            installed_app(Some(dir))?;
-            bundled_claude_cli(dir, std::env::consts::OS, std::env::consts::ARCH, cfg!(target_env = "musl"), &|p| p.is_file())
-        })
-        .clone()
-        .map(PathBuf::into_os_string)
-        .unwrap_or_else(|| "claude".into())
+    // Only a found CLI is kept: an install that is still fetching its parts (`install_parts`) finds it a minute later.
+    static BUNDLED: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(found) = BUNDLED.get() {
+        return found.clone().into_os_string();
+    }
+    let found = exe_dir().filter(|dir| installed_app(Some(*dir)).is_some()).and_then(|dir| {
+        bundled_claude_cli(dir, std::env::consts::OS, std::env::consts::ARCH, cfg!(target_env = "musl"), &|p| p.is_file())
+    });
+    match found {
+        Some(cli) => BUNDLED.get_or_init(|| cli).clone().into_os_string(),
+        None => "claude".into(),
+    }
+}
+
+/// The Claude CLI the SDK ships for this machine, as an install whose binary is in `exe_dir` finds it.
+pub(crate) fn bundled_claude_cli_from(exe_dir: &Path) -> Option<PathBuf> {
+    bundled_claude_cli(exe_dir, std::env::consts::OS, std::env::consts::ARCH, cfg!(target_env = "musl"), &|p| p.is_file())
 }
 
 /// The SDK's own lookup (`@anthropic-ai/claude-agent-sdk-<os>-<arch>[-musl]/claude[.exe]`, glibc before musl unless

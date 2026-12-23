@@ -216,13 +216,14 @@ New-Item -ItemType Directory -Force $keep | Out-Null
    Open the PPM address (tunnel, Tailscale, `http://localhost:3214`), sign in with the same token, open a chat, a
    terminal, PPM Tasks; check that Telegram answers.
 
-8. **Autostart for 0.28** (rewrites `run-ppm.vbs` and the `\PPM` task to start `ppm.exe`, priority 5, logon + every
-   2 minutes):
+8. **Autostart for 0.28** (registers the `\PPM` task again to start `ppm.exe` through `run-ppm.js`, a JScript launcher
+   that needs no VBScript, priority 5, logon + every 2 minutes, a run stopped after 5 minutes; `run-ppm.vbs` is
+   removed):
 
    ```powershell
    ppm autostart enable
    Get-ScheduledTask -TaskName PPM | Select State
-   (Get-Content "$ppmDir\run-ppm.vbs" -Raw) -match 'ppm-rs\\ppm.exe'   # True
+   (Get-Content "$ppmDir\run-ppm.js" -Raw).Contains('ppm-rs\\ppm.exe')   # True (backslashes doubled in JScript)
    ```
 
 ## Going back (0.28 → 0.27)

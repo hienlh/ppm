@@ -48,7 +48,20 @@ fn parent_pid() -> u32 {
     {
         std::os::unix::process::parent_id()
     }
-    #[cfg(not(unix))]
+    // Windows keeps the creator's PID on every process (`InheritedFromUniqueProcessId`) even after the creator has
+    // exited, and that PID may since belong to another process: it counts only while a process holds it that started
+    // before this one. 0 otherwise, or when the table cannot be read.
+    #[cfg(windows)]
+    {
+        let me = std::process::id();
+        let Some(list) = crate::win_proc_tree::reaper::read_windows_process_list() else { return 0 };
+        let Some(own) = list.iter().find(|e| e.pid == me) else { return 0 };
+        list.iter()
+            .find(|e| e.pid == own.ppid)
+            .filter(|parent| parent.create_time_100ns > 0 && parent.create_time_100ns <= own.create_time_100ns)
+            .map_or(0, |parent| parent.pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }

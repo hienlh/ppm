@@ -129,6 +129,23 @@ pub fn request_tunnel_reload(home: &Path) -> &'static str {
     "sent"
 }
 
+/// Asks the supervisor to restart the server, as `ppm restart` does (`"sent"`, `"busy"` when another command waits,
+/// `"no-supervisor"` for a server started by hand).
+pub fn request_server_restart(home: &Path) -> &'static str {
+    let status = read_status(home);
+    let Some(pid) = status.get("supervisorPid").and_then(parse_positive_pid) else {
+        return "no-supervisor";
+    };
+    if !pid_alive(pid) {
+        return "no-supervisor";
+    }
+    if !write_cmd(home, "restart") {
+        return "busy";
+    }
+    send_sigusr2(pid);
+    "sent"
+}
+
 pub fn request_share_host_reload(home: &Path) -> &'static str {
     let status = read_status(home);
     let Some(pid) = status.get("supervisorPid").and_then(parse_positive_pid) else {
