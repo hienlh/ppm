@@ -165,7 +165,7 @@ impl TurnScrub {
         }
         self.fired = true;
         let (conversation, dirs) = (self.conversation.clone(), self.brain_dirs.clone());
-        self.redactor.schedule_turn_ended(self.session_id.clone(), move || agy_store_files(&conversation, &dirs));
+        self.redactor.schedule_turn_ended(self.session_id.clone(), super::redactor::never_running(), move || agy_store_files(&conversation, &dirs));
     }
 }
 
@@ -1192,7 +1192,7 @@ mod tests {
         let redactor = TranscriptRedactor::default();
         redactor.note("ppm-chat-1", &both_vals());
         let (conv, dirs) = (id.to_owned(), brain_dirs.clone());
-        redactor.schedule_turn_ended("ppm-chat-1".into(), move || agy_store_files(&conv, &dirs));
+        redactor.schedule_turn_ended("ppm-chat-1".into(), super::super::redactor::never_running(), move || agy_store_files(&conv, &dirs));
 
         let files = agy_store_files(id, &brain_dirs);
         assert_eq!(files.len(), 5);
