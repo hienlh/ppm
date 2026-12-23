@@ -115,7 +115,7 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
     }
   }, [card]);
 
-  // With no card that can take an answer, "Send all" could never send anything (ppm/213).
+  // With no card that can take an answer, nothing can be chosen or sent (ppm/213).
   const sendable = tabs.some(cardTakesAnswer);
   // An Overnight card takes no words, so it has no reply row.
   const rows = card ? decisionTiles(card).length + (isOvernightCard(card) ? 0 : 1) : 0;
@@ -232,7 +232,7 @@ export function DecisionSet({ scope = ALL, label = "decisions" }: {
       <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-text-primary">
         <span className={cn("flex shrink-0 items-center gap-1.5 [&_svg]:size-3.5", iconInk)}><BellRing />{heading}</span>
         <span className="min-w-0 flex-1 truncate text-right text-[10px] font-normal text-text-secondary @max-[34rem]/set:hidden">
-          ←→ cards · 1–9 choose · O other{sendable && " · Ctrl+Enter send all"}
+          ←→ cards{sendable && " · 1–9 choose · O other · Ctrl+Enter send all"}
         </span>
         <span className="flex-1 @[34rem]/set:hidden" />
         <span className="shrink-0 text-[11px] font-normal tabular-nums text-text-secondary @[26rem]/set:hidden">{index + 1}/{tabs.length}</span>
