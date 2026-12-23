@@ -104,10 +104,16 @@ pub(crate) struct Inputs<'a> {
 /// chat's own pick that already names `[1m]` keeps it, unless the turn turned 1M off. The name differs with the switch,
 /// so a warm or spare CLI started under the other setting is never reused for the turn (its fingerprint holds the argv).
 pub(crate) fn cli_model(model: &str, one_m: Option<bool>, provider: &Value) -> String {
+    let base_url = std::env::var("ANTHROPIC_BASE_URL").ok();
+    cli_model_with(model, one_m, provider, base_url.as_deref())
+}
+
+/// `cli_model` with the server's `ANTHROPIC_BASE_URL` given.
+fn cli_model_with(model: &str, one_m: Option<bool>, provider: &Value, env_base_url: Option<&str>) -> String {
     let bare = strip_1m(model);
     let picked_1m = bare.len() != model.len();
     let on = one_m.unwrap_or_else(|| picked_1m || one_m_switch(provider));
-    if on && (picked_1m || (takes_1m(bare) && !via_gateway(provider))) {
+    if on && (picked_1m || (takes_1m(bare) && !via_gateway(provider, env_base_url))) {
         format!("{bare}[1m]")
     } else {
         bare.to_owned()
@@ -120,10 +126,14 @@ pub(crate) fn window_on(one_m: Option<bool>, provider: &Value) -> bool {
 }
 
 /// Claude goes through a gateway rather than Anthropic's API: a base URL in the provider's settings, or one in the
-/// server's own environment other than PPM's own proxy (which forwards to Anthropic, as `claude_env::build` treats it).
-fn via_gateway(provider: &Value) -> bool {
-    let set = provider["base_url"].as_str().is_some_and(|u| !u.trim().is_empty());
-    set || std::env::var("ANTHROPIC_BASE_URL").is_ok_and(|u| !u.trim().is_empty() && !u.contains("/proxy"))
+/// server's own environment (`env_base_url`) other than PPM's own proxy (which forwards to Anthropic, as
+/// `claude_env::build` treats it). Anthropic's own API address named outright is no gateway.
+fn via_gateway(provider: &Value, env_base_url: Option<&str>) -> bool {
+    let gateway = |u: &str| {
+        let u = u.trim().to_ascii_lowercase();
+        !u.is_empty() && !u.contains("://api.anthropic.com")
+    };
+    provider["base_url"].as_str().is_some_and(gateway) || env_base_url.is_some_and(|u| gateway(u) && !u.contains("/proxy"))
 }
 
 /// The provider's "1M context" switch: on unless someone switched it off. PPM writes `context_1m` only when the switch
@@ -179,14 +189,58 @@ const OFF_WINDOW: &str = "200000";
 /// - On with a model that takes no `[1m]` (Haiku, Fable, a gateway's): nothing, as before.
 ///
 /// The entries are part of the CLI's fingerprint, so a CLI started under the other setting is never reused.
+///
+/// A window the user set themselves at 200K or below (`user_compact_window`) is left in force with 1M off: the CLI ranks
+/// the environment above the user's `autoCompactWindow`, so PPM's 200K would raise it.
 pub(crate) fn context_env(cli_model: &str, on: bool) -> Vec<(&'static str, String)> {
+    context_env_with(cli_model, on, user_compact_window())
+}
+
+/// `context_env` with the user's own auto-compact window given.
+fn context_env_with(cli_model: &str, on: bool, user_window: Option<u64>) -> Vec<(&'static str, String)> {
     if strip_1m(cli_model).len() != cli_model.len() {
         if COMPACT_AT_1M { vec![("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ONE_M_WINDOW.to_owned())] } else { Vec::new() }
     } else if !on {
-        vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned()), ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", OFF_WINDOW.to_owned())]
+        let mut env = vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned())];
+        if !user_window.is_some_and(|w| w <= OFF_WINDOW_TOKENS) {
+            env.push(("CLAUDE_CODE_AUTO_COMPACT_WINDOW", OFF_WINDOW.to_owned()));
+        }
+        env
     } else {
         Vec::new()
     }
+}
+
+const OFF_WINDOW_TOKENS: u64 = 200_000;
+
+/// The auto-compact window the user set for Claude Code themselves, the lower of: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in
+/// the server's environment (which the CLI inherits) and `autoCompactWindow` in their `settings.json` (in
+/// `CLAUDE_CONFIG_DIR`, else `~/.claude`). A project's own settings and a window saved per model with `/autocompact`
+/// are not read.
+fn user_compact_window() -> Option<u64> {
+    let from_env = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok().and_then(|v| parse_window(&Value::String(v)));
+    let from_settings = crate::platform::claude_config_dir()
+        .and_then(|dir| std::fs::read(dir.join("settings.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|s| parse_window(&s["autoCompactWindow"]));
+    [from_env, from_settings].into_iter().flatten().min()
+}
+
+/// A window as the CLI takes it: a number of tokens, or text with an optional `k` or `M` suffix ("150k", "1M").
+fn parse_window(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let s = v.as_str()?.trim().to_ascii_lowercase();
+    let (digits, scale) = match s.strip_suffix('k') {
+        Some(d) => (d, 1_000.0),
+        None => match s.strip_suffix('m') {
+            Some(d) => (d, 1_000_000.0),
+            None => (s.as_str(), 1.0),
+        },
+    };
+    let n: f64 = digits.trim().parse().ok()?;
+    (n.is_finite() && n > 0.0).then(|| (n * scale) as u64)
 }
 
 /// The arguments, and the accesses that must live as long as the process they were minted for.
@@ -697,8 +751,18 @@ fn truthy(v: &Value) -> bool {
 
 #[cfg(test)]
 mod cli_model_tests {
-    use super::{cli_model, strip_1m};
+    use super::strip_1m;
     use serde_json::json;
+
+    /// `cli_model` as if the server's environment named no `ANTHROPIC_BASE_URL`, whatever the shell running the tests has.
+    fn cli_model(model: &str, one_m: Option<bool>, provider: &serde_json::Value) -> String {
+        super::cli_model_with(model, one_m, provider, None)
+    }
+
+    /// `context_env` as if the user had set no auto-compact window of their own.
+    fn context_env(model: &str, on: bool) -> Vec<(&'static str, String)> {
+        super::context_env_with(model, on, None)
+    }
 
     #[test]
     fn the_1m_switch_reaches_the_model_argument() {
@@ -767,7 +831,7 @@ mod cli_model_tests {
 
     #[test]
     fn the_switch_names_the_window_in_the_cli_s_environment_too() {
-        use super::{context_env, window_on};
+        use super::window_on;
         let on = json!({"context_1m": true});
         let off = json!({"context_1m": false});
         let window = |model: &str, provider: &serde_json::Value| context_env(&cli_model(model, None, provider), window_on(None, provider));
@@ -808,6 +872,49 @@ mod cli_model_tests {
         assert_eq!(cli_model("claude-opus-5-6", None, &gateway), "claude-opus-5-6");
         assert_eq!(cli_model("claude-opus-5-6[1m]", None, &gateway), "claude-opus-5-6[1m]");
         assert_eq!(cli_model("claude-opus-5-6", None, &json!({"base_url": "  "})), "claude-opus-5-6[1m]", "a blank URL is no gateway");
+        assert_eq!(cli_model("claude-opus-5-6", None, &json!({"base_url": "https://api.anthropic.com"})), "claude-opus-5-6[1m]", "Anthropic's own API");
+        // The server's own environment: a gateway there counts, PPM's own proxy and Anthropic's API do not.
+        let with_env = |url| super::cli_model_with("claude-opus-5-6", None, &json!({}), Some(url));
+        assert_eq!(with_env("https://llm-gateway.corp.example/v1"), "claude-opus-5-6");
+        assert_eq!(with_env("http://127.0.0.1:8080/proxy"), "claude-opus-5-6[1m]");
+        assert_eq!(with_env("https://API.anthropic.com"), "claude-opus-5-6[1m]");
+    }
+
+    /// With 1M off, a window the user set at 200K or below stays theirs: the CLI ranks PPM's environment above their
+    /// `autoCompactWindow`, so PPM's 200K would raise it. A higher one is held down to 200K.
+    #[test]
+    fn one_m_off_keeps_a_lower_window_the_user_set() {
+        use super::{context_env_with, parse_window};
+        assert_eq!(context_env_with("claude-opus-5-6", false, Some(150_000)), vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned())]);
+        assert_eq!(context_env_with("claude-opus-5-6", false, Some(200_000)), vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned())]);
+        assert_eq!(
+            context_env_with("claude-opus-5-6", false, Some(400_000)),
+            vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned()), ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000".to_owned())]
+        );
+        assert!(context_env_with("claude-opus-5-6[1m]", true, Some(150_000)).is_empty(), "1M on says nothing either way");
+        for (raw, tokens) in [(json!(150000), Some(150_000)), (json!("150k"), Some(150_000)), (json!("1M"), Some(1_000_000)),
+            (json!(" 200000 "), Some(200_000)), (json!("lots"), None), (json!(null), None)] {
+            assert_eq!(parse_window(&raw), tokens, "{raw}");
+        }
+    }
+
+    /// The SDK-host side of the no-1M fallback: the options the turn is opened again with name the bare model, hold the
+    /// window to 200K and send no `context-1m` beta, and a respawn from them keeps all three.
+    #[test]
+    fn the_no_1m_fallback_on_the_sdk_host_drops_the_suffix_the_beta_and_the_window() {
+        use super::{host_options_without_1m, respawn_options};
+        let mut options = json!({"model": "claude-opus-5-6[1m]", "sessionId": "s", "betas": ["context-1m-2025-08-07"],
+            "env": {"PATH": "/bin", "ANTHROPIC_API_KEY": "k"}});
+        host_options_without_1m(&mut options);
+        assert_eq!(options["model"], "claude-opus-5-6");
+        assert!(options.get("betas").is_none());
+        assert_eq!(options["env"]["CLAUDE_CODE_DISABLE_1M_CONTEXT"], "1");
+        assert_eq!(options["env"]["PATH"], "/bin", "the rest of the environment is kept");
+        let env = [("ANTHROPIC_API_KEY".to_owned(), "k".to_owned())].into_iter().collect();
+        let again = respawn_options(&options, env, &json!({}), true);
+        assert_eq!((again["model"].as_str(), again.get("betas")), (Some("claude-opus-5-6"), None));
+        assert_eq!(again["env"]["CLAUDE_CODE_DISABLE_1M_CONTEXT"], "1");
+        assert_eq!(again["resume"], "s");
     }
 
     /// The `context-1m` beta of an SDK host CLI opened again follows its model's own name, as the first open's does.

@@ -13,6 +13,9 @@ import json, os, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "argv.log"), "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
+with open(os.path.join(here, "env.log"), "a") as f:
+    keys = ["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_DISABLE_1M_CONTEXT"]
+    f.write(json.dumps({k: os.environ.get(k) for k in keys}) + "\n")
 out = open(os.path.join(here, "answers.jsonl"), "a")
 queue = []
 
@@ -431,6 +434,98 @@ async fn a_long_context_refusal_runs_the_turn_again_without_1m_on_the_same_accou
     let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
     let record = crate::accounts::store::account(&db, "claude", account).unwrap().unwrap();
     assert!(record["cooldownUntil"].is_null(), "not cooled down as a rate limit: {record}");
+}
+
+/// Each CLI start's `--model`, in order.
+fn started_models(st: &Setup) -> Vec<String> {
+    std::fs::read_to_string(st.cli_dir.join("argv.log")).unwrap_or_default().lines().map(|l| {
+        let a: Vec<String> = serde_json::from_str(l).unwrap();
+        a[a.iter().position(|x| x == "--model").unwrap() + 1].clone()
+    }).collect()
+}
+
+/// Each CLI start's window environment, in order.
+fn started_windows(st: &Setup) -> Vec<Value> {
+    std::fs::read_to_string(st.cli_dir.join("env.log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+/// Sends a person's message and waits for its turn to end; panics on an error frame. Answers the turn's `done`.
+async fn person_turn(chat: &DeliveryChat, events: &mut broadcast::Receiver<Value>, id: &str) -> Value {
+    chat.submit(json!({"type":"message","content":"hi","permissionMode":"default","clientMessageId":id,"_fromUserSocket":true})).unwrap();
+    // Only the `done` after this message's own `turn_started` is its result: an earlier turn's events may still be queued.
+    let mut started = false;
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
+        match ev["type"].as_str() {
+            Some("turn_started") if ev["clientMessageId"] == id => started = true,
+            Some("error") if started => panic!("the turn ended in an error: {ev}"),
+            Some("done") if started => return ev,
+            _ => {}
+        }
+    }
+}
+
+fn set_ai(server: &Server, ai: Value) {
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai',?1)", [ai.to_string()]).unwrap();
+}
+
+/// A CLI an internal message opens with 1M off (a group-chat turn) is parked as what it is, held to 200K: another such
+/// message still goes into it, but the chat's next 1M turn starts a CLI of its own instead of running in that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cli_opened_without_1m_is_never_taken_for_a_1m_turn() {
+    let st = setup(json!([]));
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    for _ in 0..2 {
+        let mut request = Request::new("member turn", Origin::Scheduler);
+        request.mode = Some("default".into());
+        request.one_m_context = Some(false);
+        let outcome = internal_turn::run(&chat, &request, Duration::from_secs(30), |_| {}, std::future::pending()).await;
+        assert!(outcome.ok, "{outcome:?}");
+    }
+    assert_eq!(started_models(&st), ["claude-opus-5-6"], "two 1M-off messages, one CLI");
+    let mut events = chat.events();
+    let done = person_turn(&chat, &mut events, "person-1").await;
+    assert_eq!(started_models(&st), ["claude-opus-5-6", "claude-opus-5-6[1m]"], "the 1M turn got its own CLI; its done: {done}");
+    let windows = started_windows(&st);
+    assert_eq!(windows[0], json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000", "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1"}));
+    assert_eq!(windows[1], json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": null, "CLAUDE_CODE_DISABLE_1M_CONTEXT": null}));
+}
+
+/// Turning the 1M switch off between two turns closes the kept 1M CLI; the next turn starts held to 200K.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_1m_off_restarts_the_kept_cli_in_200k() {
+    let st = setup(json!([]));
+    let server = st.server.clone();
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    person_turn(&chat, &mut events, "person-1").await;
+    set_ai(&server, json!({"providers": {"claude": {"context_1m": false}}}));
+    person_turn(&chat, &mut events, "person-2").await;
+    assert_eq!(started_models(&st), ["claude-opus-5-6[1m]", "claude-opus-5-6"]);
+    assert_eq!(started_windows(&st)[1], json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000", "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1"}));
+}
+
+/// A spare started with 1M on is not taken by a new chat's first turn once the switch is off: that turn starts its own CLI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spare_started_under_the_other_1m_setting_is_not_adopted() {
+    let st = setup(json!([]));
+    let server = st.server.clone();
+    super::super::claude_spare::prewarm(server.clone(), "demo".into(), st.proj.clone(), json!({"permissionMode": "default"})).await;
+    for _ in 0..100 {
+        if !started_models(&st).is_empty() { break }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(started_models(&st), ["claude-opus-5-6[1m]"], "the spare runs with 1M on");
+    set_ai(&server, json!({"providers": {"claude": {"context_1m": false}}}));
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    person_turn(&chat, &mut events, "person-1").await;
+    assert_eq!(started_models(&st), ["claude-opus-5-6[1m]", "claude-opus-5-6"], "the turn started its own CLI");
 }
 
 /// A cap changes the login fingerprint, closing the warm CLI as options_changed.
