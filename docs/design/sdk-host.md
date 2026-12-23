@@ -10,7 +10,8 @@ the host calls follow TS (§1, Deviations removed).
 ## TL;DR
 
 - ppm-rs starts **one** Bun process per server, the *SDK host* (`app/scripts/sdk-host/main.js`). It loads only
-  `@anthropic-ai/claude-agent-sdk` 0.3.322 (pinned exactly, as TS does) and a few PPM TS helpers ported next to it.
+  `@anthropic-ai/claude-agent-sdk` at `package.json`'s exact pin (0.3.322 when this was designed, as TS pins it;
+  0.3.357 since ppm/441, see docs/deviations.md) and a few PPM TS helpers ported next to it.
 - Rust and the host talk over **JSON Lines on the host's stdin/stdout**, with transport-level fragments, so a
   message of any size gets through (§2). The host calls the SDK the way `src/providers/claude-agent-sdk.ts` does.
   Every decision (permissions, Smart approvals, hard limits, accounts, env, options, MCP endpoints, trace) stays

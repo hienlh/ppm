@@ -22,7 +22,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// The protocol this build speaks; the host says the same in `hello`.
 pub const PROTOCOL: u64 = 1;
-/// The SDK version the host must have loaded (the TS reference's exact pin).
+/// The SDK version the host must have loaded: `package.json`'s exact pin (the TS reference pins its own; see
+/// docs/deviations.md, "Claude Agent SDK pin").
 pub const SDK_VERSION: &str = "0.3.357";
 /// The oldest Bun the host runs on (docs/design/sdk-host.md §4): older Windows releases leak every idle helper
 /// thread's handle and memory, which the TS reference also refuses (`bun-runtime-advisory.ts`).
