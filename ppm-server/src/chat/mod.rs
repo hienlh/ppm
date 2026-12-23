@@ -39,6 +39,7 @@ pub(crate) mod turn_bindings;
 pub(crate) mod prompt_turn_binder;
 pub mod socket;
 mod queue_merge;
+pub(crate) mod queue_sender;
 pub(crate) mod internal;
 pub(crate) mod internal_turn;
 pub(crate) mod claude_env;

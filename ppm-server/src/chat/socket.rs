@@ -2408,6 +2408,9 @@ mod retry_prompt_tests {
     }
 }
 
+/// Why Edit does not take back a queued message another chat or the PPM Assistant sent.
+const AI_MESSAGE_EDIT_REFUSED: &str = "A message another chat or the PPM Assistant sent cannot be edited: if it were not sent again, neither chat would know. Remove it with X if the AI should not read it.";
+
 /// TS's answer to a `queue_take_back` it cannot honour: no such entry, or the AI started reading it.
 fn take_back_refused(id: &str) -> Value {
     json!({"type":"queue_taken_back","id":id,"error":"The AI has already started reading it"})
@@ -4901,7 +4904,7 @@ async fn attach(mut ws: WebSocket, h: Handle, grant_scope: crate::tab_tools::Gra
                             let id=v["id"].as_str().unwrap_or("").to_owned();
                             let (tx,reply_rx)=tokio::sync::oneshot::channel();
                             let reply_id={let mut p=h.preview.lock().unwrap();p.next_take_back+=1;let n=p.next_take_back;p.take_back_replies.insert(n,tx);n};
-                            if h.is_deleted() || h.commands.send(json!({"type":"queue_take_back","id":id,"_replyId":reply_id})).await.is_err(){return}
+                            if h.is_deleted() || h.commands.send(json!({"type":"queue_take_back","id":id,"discard":v["discard"]==true,"_replyId":reply_id})).await.is_err(){return}
                             let reply=match tokio::time::timeout(std::time::Duration::from_secs(10),reply_rx).await{
                                 Ok(Ok(reply))=>reply,
                                 _=>{h.preview.lock().unwrap().take_back_replies.remove(&reply_id);take_back_refused(&id)}
@@ -5741,7 +5744,8 @@ impl Turn {
             self.server.collab_waits.incoming(&self.id, json!({"kind":"ppm","queued":true}));
         }
         let entry=json!({"id":uuid::Uuid::new_v4().to_string(),"queuedAt":jiff::Timestamp::now().to_string(),
-            "imageCount":msg["images"].as_array().map_or(0,Vec::len),"content":msg["content"],"clientMessageId":msg["clientMessageId"]});
+            "imageCount":msg["images"].as_array().map_or(0,Vec::len),"content":msg["content"],"clientMessageId":msg["clientMessageId"],
+            "from":super::queue_sender::queued_from(&msg)});
         enqueue_prioritized(&mut self.queue, msg, entry);
         self.sync_next_origin();
         self.announce_queue();
@@ -5776,9 +5780,23 @@ impl Turn {
         self.announce_queue();
         json!({"type":"queue_taken_back","id":entry["id"],"content":entry["content"],"imageCount":entry["imageCount"]})
     }
+    /// A `queue_take_back` to edit a message another chat or the PPM Assistant sent: refused, whoever holds it (PPM or
+    /// the Claude CLI), so a tab with older web code cannot lose it either. X sends `discard` and removes it as before.
+    fn edit_refused(&self, cmd: &Value) -> Option<Value> {
+        if cmd["discard"] == true {
+            return None;
+        }
+        let id = cmd["id"].as_str()?;
+        self.queue.iter().find(|(_, e)| e["id"] == id && e["from"] == super::queue_sender::AI)?;
+        Some(json!({"type":"queue_taken_back","id":id,"error":AI_MESSAGE_EDIT_REFUSED}))
+    }
     /// `queue_take_back` for an entry PPM holds (TS `native: false`), which comes back at once. An id the queue does not
     /// hold is already being read.
     fn take_back_held(&mut self, cmd: &Value) {
+        if let Some(reply) = self.edit_refused(cmd) {
+            self.reply_take_back(cmd, reply);
+            return;
+        }
         let id = cmd["id"].as_str().unwrap_or("");
         let reply = match self.queue.iter().position(|(_, e)| e["id"] == id) {
             Some(at) => self.remove_queued(at),
@@ -7318,7 +7336,9 @@ impl Turn {
                         // TS `takeBackQueued`: an entry pushed into the CLI comes back only if the CLI cancels it
                         // (`cancelAsyncMessage`), i.e. it has not started reading it; one PPM holds comes back at once.
                         let id=v["id"].as_str().unwrap_or("").to_owned();
-                        if steered.iter().any(|(s,_)|*s==id) {
+                        if let Some(reply)=self.edit_refused(&v) {
+                            self.reply_take_back(&v,reply);
+                        } else if steered.iter().any(|(s,_)|*s==id) {
                             let request_id=uuid::Uuid::new_v4().to_string();
                             conn.send(&json!({"type":"control_request","request_id":request_id,"request":{"subtype":"cancel_async_message","message_uuid":id}})).await?;
                             take_backs.insert(request_id,(id,v));
@@ -15978,6 +15998,10 @@ mod notify_done_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_send_now_tests.rs"]
 mod send_now_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_queue_sender_tests.rs"]
+mod queue_sender_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_database_busy_tests.rs"]

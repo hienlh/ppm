@@ -8,6 +8,13 @@
  * person sends or edits it.
  */
 
+/**
+ * Who sent a queued message, as the server read it from its own flags (never from the words): the person (`user`),
+ * another chat or the PPM Assistant (`ai`), or PPM itself (`ppm`: a schedule, a note, a watch report). An older
+ * server sends none.
+ */
+export type QueuedMessageSender = "user" | "ai" | "ppm";
+
 export interface QueuedMessage {
   /** The id the provider knows it by (Claude's command uuid); stable for the message's life. */
   id: string;
@@ -18,6 +25,23 @@ export interface QueuedMessage {
   queuedAt: string;
   /** Kept through a Stop: it goes out only when the person sends it (Send now) or edits it. */
   paused?: true;
+  from?: QueuedMessageSender;
+}
+
+/**
+ * Whether Edit may take this message back into the composer. Not one another chat or the PPM Assistant sent: if the
+ * person never sent it again, neither chat would know it was gone. The server refuses that edit too.
+ */
+export function canEditQueued(message: Pick<QueuedMessage, "from">): boolean {
+  return message.from !== "ai";
+}
+
+/**
+ * The frame that takes a queued message back. `discard` (X) says nothing should come back to the composer, which the
+ * server needs to remove a message an AI sent; Edit sends the frame it always did.
+ */
+export function queueTakeBackFrame(id: string, discard: boolean): string {
+  return JSON.stringify(discard ? { type: "queue_take_back", id, discard: true } : { type: "queue_take_back", id });
 }
 
 /** What a provider reports about one queued message: Claude's `command_lifecycle` states. */

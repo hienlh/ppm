@@ -50,7 +50,7 @@ import { noteServerTime, serverNowIso } from "@/lib/server-clock";
 import { VAULT_CARD_APPROVAL, VAULT_NOTIFICATION_BODY } from "../../shared/vault";
 import type { AutoApprovedEvent } from "../../shared/remembered-approvals";
 import { marksFromGreeting } from "../components/chat/ai-approved-marks-context";
-import type { QueuedMessage } from "../../shared/chat-queue";
+import { queueTakeBackFrame, type QueuedMessage } from "../../shared/chat-queue";
 import { isSuggestionStale, rememberTurnId, suggestionFromWire, type ChatSuggestion } from "@/lib/next-message-suggestion";
 import type { SuggestionFeedbackMessage } from "../../shared/next-message-suggestions";
 
@@ -2029,7 +2029,7 @@ export function useChat(
    */
   const takeBackQueued = useCallback((id: string, discard = false) => {
     if (discard) discardIdsRef.current.add(id);
-    send(JSON.stringify({ type: "queue_take_back", id }));
+    send(queueTakeBackFrame(id, discard));
   }, [send]);
   /** Claude Code's Send now: the AI reads the queue now instead of at its next step. */
   const sendQueuedNow = useCallback(() => {

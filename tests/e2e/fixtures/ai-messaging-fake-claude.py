@@ -3,7 +3,10 @@
 # (`--mcp-config`), and for every line `CALL <server> <tool> <json args>` in a user message it calls that tool on PPM's
 # real endpoint with PPM's own token, shows the call as a tool_use / tool_result pair (so PPM draws the tool card), and
 # answers. Every input is written to inputs.jsonl and every call to calls.jsonl beside this file, with the chat id.
-import json, os, sys, urllib.request
+# A line `HOLD <seconds>` keeps the turn running that long before it answers, so messages sent meanwhile queue up. While
+# it holds, it still answers PPM's control requests, as the real CLI does mid-turn: a message PPM pushed in meanwhile is
+# kept for later and given back on `cancel_async_message`.
+import json, os, queue, sys, threading, time, urllib.request
 here = os.path.dirname(os.path.abspath(__file__))
 servers = {}
 args = sys.argv[1:]
@@ -43,11 +46,49 @@ def call(server, tool, arguments):
         return {"isError": True, "content": [{"type": "text", "text": "call failed: " + str(e)}]}
     return out.get("result") or {"isError": True, "content": [{"type": "text", "text": json.dumps(out.get("error"))}]}
 
+inbox = queue.Queue()
+def reader():
+    for line in sys.stdin:
+        if line.strip():
+            inbox.put(json.loads(line))
+    inbox.put(None)
+threading.Thread(target=reader, daemon=True).start()
+
+held = []  # messages PPM pushed in while a turn was held, read once it is over
+def control(m):
+    response = {}
+    request = m.get("request") or {}
+    if request.get("subtype") == "cancel_async_message":
+        uid = request.get("message_uuid")
+        found = any(h.get("uuid") == uid for h in held)
+        held[:] = [h for h in held if h.get("uuid") != uid]
+        response = {"cancelled": found}
+    send({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": response}})
+
 def read():
-    line = sys.stdin.readline()
-    if not line:
+    if held:
+        return held.pop(0)
+    m = inbox.get()
+    if m is None:
         sys.exit(0)
-    return json.loads(line)
+    return m
+
+def hold(seconds):
+    end = time.time() + seconds
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            return
+        try:
+            m = inbox.get(timeout=left)
+        except queue.Empty:
+            return
+        if m is None:
+            sys.exit(0)
+        if m.get("type") == "control_request":
+            control(m)
+        elif m.get("type") == "user":
+            held.append(m)
 
 # The transcript the real CLI keeps, which PPM reads a chat's history from once a turn is over:
 # <CLAUDE_CONFIG_DIR or ~/.claude>/projects/<cwd with every non-alphanumeric as ->/<session>.jsonl, one parent-chained line per message.
@@ -71,7 +112,7 @@ n = 0
 while True:
     m = read()
     if m.get("type") == "control_request":
-        send({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+        control(m)
         continue
     if m.get("type") != "user":
         continue
@@ -81,6 +122,9 @@ while True:
     transcript(sid, "user", m["message"]["content"])
     for line in text.splitlines():
         line = line.strip()
+        if line.startswith("HOLD "):
+            hold(float(line.split()[1]))
+            continue
         if not line.startswith("CALL "):
             continue
         _, server, tool, rest = line.split(" ", 3)

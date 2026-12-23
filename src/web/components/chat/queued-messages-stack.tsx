@@ -2,7 +2,8 @@
  * Messages sent while the AI was working, shown above the composer until the AI reads them
  * (Claude Code's queue). The list is the server's (`queue_state`), so every device shows the same
  * stack. Send now has the AI read the queue at once; Edit puts a message back into the composer;
- * Remove drops it. A message the AI has already started on cannot be taken back, and the server
+ * Remove drops it. A message another chat or the PPM Assistant sent has no Edit: taken out and never sent again, it
+ * would be lost with neither chat knowing. A message the AI has already started on cannot be taken back, and the server
  * says so. After a Stop the messages stay, held: they go only on Send now or through Edit. Attached images show as the same thumbnails the sent bubble draws, from the paths in
  * the message's attachment markers, never as the markers' text.
  */
@@ -11,7 +12,7 @@ import { Clock, FileText, Image, Pencil, Send, X } from "@/lib/icons";
 import { GALLERY_ROOT_ATTR } from "@/lib/image-gallery";
 import { basename } from "@/lib/utils";
 import { parseUserMessage, typedText } from "../../../shared/user-message-parse";
-import type { QueuedMessage } from "../../../shared/chat-queue";
+import { canEditQueued, type QueuedMessage } from "../../../shared/chat-queue";
 import { AuthImageThumbnail, isImagePath } from "./message-media";
 
 interface QueuedMessagesStackProps {
@@ -91,9 +92,11 @@ export const QueuedMessagesStack = memo(function QueuedMessagesStack({ messages,
                   {unshown}
                 </span>
               )}
-              <button type="button" onClick={() => onEdit(message.id)} className={ROW_BUTTON} title="Edit — move back to the input" aria-label="Edit queued message">
-                <Pencil />
-              </button>
+              {canEditQueued(message) && (
+                <button type="button" onClick={() => onEdit(message.id)} className={ROW_BUTTON} title="Edit — move back to the input" aria-label="Edit queued message">
+                  <Pencil />
+                </button>
+              )}
               <button type="button" onClick={() => onRemove(message.id)} className={ROW_BUTTON} title="Remove from queue" aria-label="Remove queued message">
                 <X />
               </button>
