@@ -11,7 +11,7 @@ import { click, installDom, mount, uninstallDom, type Mounted } from "./helpers/
 installDom();
 afterAll(uninstallDom);
 const { queuedEditStatus, queueEditStartFrame, queueEditCancelFrame } = await import("../../src/shared/chat-queue");
-const { splitQueuedEditLink, withQueuedEditLink, QUEUED_EDIT_LIMIT_MS, queuedEditBlocked, QUEUED_EDIT_BLOCKED } = await import("../../src/web/lib/queued-edit-draft");
+const { splitQueuedEditLink, withQueuedEditLink, queuedEditBlocked, QUEUED_EDIT_BLOCKED } = await import("../../src/web/lib/queued-edit-draft");
 const { QueuedMessagesStack } = await import("../../src/web/components/chat/queued-messages-stack");
 const { QueuedEditBanner } = await import("../../src/web/components/chat/queued-edit-banner");
 const { useQueuedEdit } = await import("../../src/web/hooks/use-queued-edit");
@@ -28,6 +28,7 @@ it("reads where an edit stands from the server's queue", () => {
   expect(queuedEditStatus("a", [q("a", "x", { editing: true })])).toBe("editing");
   expect(queuedEditStatus("a", [q("a", "x")])).toBe("returned");
   expect(queuedEditStatus("a", [q("b", "x")])).toBe("sent");
+  expect(queuedEditStatus("a", [q("a", "x", { paused: true })])).toBe("paused");
   expect(JSON.parse(queueEditStartFrame("a"))).toEqual({ type: "queue_edit_start", id: "a" });
   expect(JSON.parse(queueEditCancelFrame("a"))).toEqual({ type: "queue_edit_cancel", id: "a" });
 });
@@ -79,7 +80,7 @@ function Probe(props: Parameters<typeof useQueuedEdit>[0] & { out: { current: Qu
 it("Edit, Send and Cancel: only an edit that holds its message replaces it", async () => {
   const starts: [string, boolean | undefined][] = [], stops: string[] = [];
   const out = { current: null as QueuedEdit | null };
-  const props = (queue: Queued[]) => ({ queue, isConnected: true, draftReady: true, draftLink: null, refused: null,
+  const props = (queue: Queued[]) => ({ queue, draftReady: true, draftLink: null, refused: null,
     start: (id: string, reclaim?: boolean) => starts.push([id, reclaim]), stop: (id: string) => stops.push(id), out });
   view = await mount(<Probe {...props([q("a", "x")])} />);
   const { act } = await import("react");
@@ -107,24 +108,24 @@ it("Edit, Send and Cancel: only an edit that holds its message replaces it", asy
   expect(replaces).toBeUndefined();
 });
 
-it("takes an edit back after a reload within the time limit, never past it", async () => {
+it("never takes an edit back by itself: a draft whose message went back to waiting shows it and offers Edit again", async () => {
   const starts: [string, boolean | undefined][] = [];
   const out = { current: null as QueuedEdit | null };
+  // Connected, as a tab that reloads or reconnects is: an older hook took the edit back then.
   const props = (since: number) => ({ queue: [q("a", "x")], isConnected: true, draftReady: true, draftLink: { id: "a", since }, refused: null,
     start: (id: string, reclaim?: boolean) => starts.push([id, reclaim]), stop: () => {}, out });
   view = await mount(<Probe {...props(Date.now() - 60_000)} />);
-  expect(starts).toEqual([["a", true]]);
-  expect(out.current!.status).toBe("editing");
-  await view.unmount();
-  starts.length = 0;
-  view = await mount(<Probe {...props(Date.now() - QUEUED_EDIT_LIMIT_MS - 1)} />);
   expect(starts).toEqual([]);
   expect(out.current!.status).toBe("returned");
+  const { act } = await import("react");
+  await act(async () => out.current!.editAgain());
+  expect(starts).toEqual([["a", true]]);
+  expect(out.current!.status).toBe("editing");
 });
 
 it("an edit the server refused keeps its link, reads as already being read, and never replaces", async () => {
   const out = { current: null as QueuedEdit | null };
-  const props = (refused: { id: string } | null) => ({ queue: [q("a", "x")], isConnected: true, draftReady: true, draftLink: null, refused,
+  const props = (refused: { id: string } | null) => ({ queue: [q("a", "x")], draftReady: true, draftLink: null, refused,
     start: () => {}, stop: () => {}, out });
   view = await mount(<Probe {...props(null)} />);
   const { act } = await import("react");
@@ -159,4 +160,23 @@ it("says how many images stay with the message being edited", async () => {
   expect(view.container.textContent).toContain("3 images kept");
   await view.rerender(<QueuedEditBanner status="sent" imagesKept={3} onCancel={() => {}} onDismiss={() => {}} onEditAgain={() => {}} />);
   expect(view.container.textContent).not.toContain("kept");
+});
+
+it("says the edit time ran out and offers to edit again", async () => {
+  const calls: string[] = [];
+  view = await mount(<QueuedEditBanner status="paused" onCancel={() => {}} onDismiss={() => {}} onEditAgain={() => calls.push("again")} />);
+  expect(view.container.textContent).toContain("The edit time ran out; the original is paused in the queue");
+  await click([...view.container.querySelectorAll("button")].find((b) => b.textContent === "Edit again")!);
+  expect(calls).toEqual(["again"]);
+});
+
+it("a Send right after Edit, before the server confirmed it, still replaces", async () => {
+  const out = { current: null as QueuedEdit | null };
+  const props = { queue: [q("a", "x")], draftReady: true, draftLink: null, refused: null, start: () => {}, stop: () => {}, out };
+  view = await mount(<Probe {...props} />);
+  const { act } = await import("react");
+  await act(async () => out.current!.begin("a"));
+  let replaces: string | undefined;
+  await act(async () => { replaces = out.current!.consumeForSend(); });
+  expect(replaces).toBe("a");
 });

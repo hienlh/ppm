@@ -12,6 +12,7 @@ const TEXT = {
   editing: "Editing a queued message",
   sent: "The original was already sent; Send adds this as a new message.",
   returned: "The original went back to the queue as it was; Send adds this as a new message.",
+  paused: "The edit time ran out; the original is paused in the queue",
   reading: "The original is already being read; Send adds this as a new message.",
 } satisfies Record<QueuedEditView, string>;
 
@@ -49,7 +50,7 @@ export function QueuedEditBanner({ status, imagesKept = 0, onCancel, onDismiss, 
           Cancel edit
         </button>
       )}
-      {status === "returned" && (
+      {(status === "returned" || status === "paused") && (
         <button type="button" onClick={onEditAgain} className={TEXT_ACTION}>
           Edit again
         </button>

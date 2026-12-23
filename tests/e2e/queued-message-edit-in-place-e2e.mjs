@@ -2,8 +2,8 @@
 // Claude CLI (fixtures/ai-messaging-fake-claude.py, `HOLD`), so the person's queued messages sit inside the CLI and an
 // edit first asks for them back. Checks, at 1440 and at 390px: Edit keeps the message in the queue marked "Being
 // edited" on the editing tab and on a second tab, the composer gets its text and says it is an edit; Cancel leaves it
-// as it was and empties the composer. Send replaces it in place (same id, new text, one entry). The editing tab closing
-// puts it back to waiting; a reload of the editing tab takes the edit back with the edited text. The same edit on a
+// as it was and empties the composer. Send replaces it in place (its place, new text, one entry). The editing tab
+// closing gives nothing up; a reload or a reconnect takes the edit up again. The same edit on a
 // Codex chat (fixtures/send-now-fake-codex.py), whose queue PPM holds.
 // Usage: PORT=<odd> PLAYWRIGHT_MODULE=<index.mjs> CHROME=<chrome> PPM_RS_BINARY=<exe> PPM_RS_WEB=<dist/web> BUN_DIR=<folder of bun> node queued-message-edit-in-place-e2e.mjs <out dir>
 import assert from "node:assert/strict";
@@ -68,8 +68,8 @@ try {
   const chat = async (providerId, title) => (await call("POST", "/api/project/alpha/chat/sessions", { providerId, title }))[1].data.id;
 
   // A chat's socket as a person's tab holds it: every frame it gets is kept.
-  const open = (id, providerId) => new Promise((done, fail) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/project/alpha/chat/${id}?providerId=${providerId}&token=${encodeURIComponent(token)}`);
+  const open = (id, providerId, extra = "") => new Promise((done, fail) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/project/alpha/chat/${id}?providerId=${providerId}&token=${encodeURIComponent(token)}${extra}`);
     const tab = { ws, frames: [], send: (o) => ws.send(JSON.stringify(o)) };
     sockets.push(ws);
     ws.onmessage = (e) => { const f = JSON.parse(String(e.data)); tab.frames.push(f); if (f.type === "session_state") done(tab); };
@@ -79,8 +79,16 @@ try {
   const entry = (tab, text) => lastQueue(tab).find((e) => String(e.content).includes(text));
 
   browser = await chromium.launch({ executablePath: need("CHROME"), headless: true });
-  const page = async (url, width = 1440, height = 900) => {
+  // `hold`: the page's chat socket goes through a route that can hold back the server's queue updates, so the tab is stale.
+  const page = async (url, width = 1440, height = 900, hold = null) => {
     const ctx = await browser.newContext({ viewport: { width, height }, serviceWorkers: "block", deviceScaleFactor: 2 });
+    if (hold) {
+      await ctx.routeWebSocket(/\/ws\/project\//, (route) => {
+        const server = route.connectToServer();
+        route.onMessage((m) => server.send(m));
+        server.onMessage((m) => { if (!(hold.queue && String(m).includes('"type":"queue_state"'))) route.send(m); });
+      });
+    }
     await ctx.addInitScript((t) => {
       localStorage.setItem("ppm-auth-token", t);
       localStorage.setItem("ppm-onboarding-v1", JSON.stringify({ version: 1, status: "dismissed", completed: [], skipped: [] }));
@@ -217,6 +225,7 @@ Check this screenshot.`, images: [{ data: png, mediaType: "image/png" }], imageP
     const edit = row(a.pg, "tablet one").locator('[aria-label="Edit queued message"]');
     if (await edit.count()) await edit.click();
     await waitFor("held for the edit", () => entry(tab, "tablet one")?.editing === true);
+    await waitFor("the composer has its text", async () => (await composer(a.pg).inputValue()).includes("And the tablet one."));
     await composer(a.pg).fill("And the tablet one, in landscape.");
     await a.pg.waitForTimeout(1600); // the draft's debounced save
     await a.pg.reload();
@@ -287,6 +296,46 @@ Check this screenshot.`, images: [{ data: png, mediaType: "image/png" }], imageP
     assert.equal(await composer(b.pg).inputValue(), "", device + ": the composer is empty after Send");
     await b.ctx.close();
     ok(device + ": a socket drop while idle keeps the edit; after the reconnect the CLI reads only the edit");
+  }
+
+  // 7. Only a person's browser tab starts an edit: a script's socket (`?origin=`) is refused, and nothing is held.
+  {
+    const waiting = entry(tab, "tablet one");
+    const script = await open(worker, "claude", "&origin=script");
+    script.send({ type: "queue_edit_start", id: waiting.id });
+    const answer = await waitFor("the script's edit is answered", () => script.frames.find((f) => f.type === "queue_edit_started"));
+    assert.ok(!("content" in answer) && /browser tab/.test(answer.error ?? ""), JSON.stringify(answer));
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(!entry(tab, "tablet one").editing, "nothing held");
+    ok("a script's socket cannot start an edit");
+  }
+
+  // 8. A tab that has not heard the edit ended (another tab cancelled it) sends its edit: refused before anything
+  // accepts it, nothing is queued, and the text comes back to the composer.
+  {
+    const stale = await chat("claude", "Stale");
+    const stab = await open(stale, "claude");
+    stab.send({ type: "message", content: "HOLD 600", clientMessageId: crypto.randomUUID() });
+    await waitFor("the turn runs", () => stab.frames.some((f) => f.type === "phase_changed" && f.phase !== "idle"));
+    stab.send({ type: "message", content: "Waiting words.", clientMessageId: crypto.randomUUID() });
+    await waitFor("queued", () => entry(stab, "Waiting words."));
+    const hold = { queue: false };
+    const a = await page(`${base}/project/alpha/chat/claude/${stale}`, 1440, 900, hold);
+    await row(a.pg, "Waiting words.").locator('[aria-label="Edit queued message"]').click();
+    await waitFor("held for the edit", () => entry(stab, "Waiting words.")?.editing === true);
+    await waitFor("the tab shows it held", async () => (await row(a.pg, "Waiting words.").locator('[data-testid="queued-being-edited"]').count()) === 1);
+    hold.queue = true; // the tab stops hearing about the queue
+    stab.send({ type: "queue_edit_cancel", id: entry(stab, "Waiting words.").id });
+    await waitFor("cancelled from another tab", () => !entry(stab, "Waiting words.").editing);
+    await composer(a.pg).fill("A stale edit.");
+    await composer(a.pg).press("Enter");
+    await waitFor("the text comes back", async () => (await composer(a.pg).inputValue()).includes("A stale edit."), 20000);
+    await a.pg.screenshot({ path: join(out, "edit-desktop-stale-refused.png") });
+    assert.ok(!lastQueue(stab).some((e) => String(e.content).includes("A stale edit.")), "nothing was queued");
+    assert.ok(!stab.frames.some((f) => f.type === "message_accepted" && String(f.content ?? "").includes("A stale edit.")), "never accepted");
+    hold.queue = false;
+    await a.ctx.close();
+    ok("a stale tab's edit is refused before it is accepted, and its text comes back");
   }
 
   writeFileSync(join(out, "result.json"), JSON.stringify({ ok: true, passed: results }, null, 2));
