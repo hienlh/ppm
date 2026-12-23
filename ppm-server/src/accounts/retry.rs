@@ -219,6 +219,11 @@ pub(crate) fn api_error_hint(code: &str, frame: &Value, cwd: &std::path::Path, c
     if frame["isApiErrorMessage"] == true && IMAGE_REJECTION.is_match(&text) {
         return text;
     }
+    // The CLI ending a turn because compaction cannot keep up says why and what to do in its own words; no code's hint
+    // says that. Only its own error record (`isApiErrorMessage`) counts, as for an image.
+    if frame["isApiErrorMessage"] == true && text.trim_start().starts_with(AUTOCOMPACT_THRASHING) {
+        return text;
+    }
     if code == "authentication_failed" && cli_sign_in && CLI_SIGN_IN.is_match(&text) {
         let said = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>();
         let quoted = if said.is_empty() { String::new() } else { format!("Claude said: “{said}”. ") };
@@ -248,6 +253,10 @@ pub(crate) fn is_image_limit_rejection(frame: &Value) -> bool {
     let text = content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<String>();
     !text.is_empty() && IMAGE_REJECTION.is_match(&text)
 }
+
+/// How the Claude CLI begins the error it ends a turn with when the context refills to the limit right after each
+/// compaction ("Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact…").
+const AUTOCOMPACT_THRASHING: &str = "Autocompact is thrashing";
 
 /// TS `IMAGE_REJECTION_WORDING` (`image-limit-detection.ts`).
 static IMAGE_REJECTION: LazyLock<Regex> =
@@ -653,6 +662,21 @@ mod tests {
         assert_eq!(api_error_hint("invalid_request", &image, cwd, false), image["message"]["content"][0]["text"].as_str().unwrap());
         // A refusal with no text falls back to the code's hint.
         assert_eq!(api_error_hint("invalid_request", &api_error("invalid_request", "refusal", ""), cwd, false), "Invalid request sent to the API.");
+    }
+
+    #[test]
+    fn autocompact_thrashing_keeps_the_cli_s_own_words() {
+        // The CLI stops a turn whose context refills right after every compaction with this text (seen on Opus 5.6,
+        // 23/12/2026); "Invalid request sent to the API." told the user nothing about the cause or what to do.
+        let cwd = std::path::Path::new("/work/app");
+        let said = "Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row. A file being read or a tool output is likely too large for the context window. Try reading in smaller chunks, or use /clear to start fresh.";
+        for code in ["invalid_request", "unknown", "server_error"] {
+            let frame = api_error(code, "stop_sequence", said);
+            assert_eq!(api_error_hint(code, &frame, cwd, false), said, "{code}");
+        }
+        // Only the CLI's own error record counts: a chat that merely quotes the words keeps the code's hint.
+        let quoted = json!({"type":"assistant","error":"invalid_request","message":{"stop_reason":"stop_sequence","content":[{"type":"text","text":said}]}});
+        assert_eq!(api_error_hint("invalid_request", &quoted, cwd, false), "Invalid request sent to the API.");
     }
 
     #[test]

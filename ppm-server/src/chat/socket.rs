@@ -6526,7 +6526,7 @@ impl Turn {
         let worktree_request=self.preview.lock().unwrap().worktree_request.clone();
         let spawn_plan=super::claude_spawn::plan(super::claude_spawn::Inputs{server:&self.server,project:&self.project,id:&self.id,started:self.started,
             mode,model:&effective_model,effort:effective_effort.as_deref(),binding:&binding,extension_turn:msg["_extension"].is_string(),
-            restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools,worktree:worktree_request.as_deref()}).await?;
+            restricted,design,sessions_on,tabs_on,ai:&ai,assistant_cfg:&assistant_cfg,limit:&limit,ppm_tools,worktree:worktree_request.as_deref(),one_m}).await?;
         let warm_paths:Vec<String>=spawn_plan.config_paths().into_iter().map(str::to_owned).collect();
         self.preview.lock().unwrap().ppm_servers=Some(super::feature_hints::Attached{
             tabs:spawn_plan.tab_access.is_some(),
@@ -6581,12 +6581,15 @@ impl Turn {
                 cli:&cli,started:self.started,mode,model,effort:effective_effort.as_deref(),ai:&ai,restricted,extension_policy:policy.is_some(),
                 token:login.token.as_deref(),limit:&limit,one_m}).await?)
         }else{None};
-        let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_check_tool,..}=spawn_plan;
+        let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_check_tool,context_env,..}=spawn_plan;
         // A design chat in Smart runs under the design policy, which follows the mode the CLI is in (`designPolicyNow`).
         let design_capable=!restricted && policy.is_none() && design;
         let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
         let mut retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
-        let claude_env = super::claude_spawn::child_env(&self.server, &self.project);
+        // The "1M context" switch is said in the environment too (`context_env`); a kept CLI is only ever taken in the same
+        // window (`with_kept_picks`), so the turn's own entries hold for whichever CLI runs it.
+        let mut claude_env = super::claude_spawn::child_env(&self.server, &self.project);
+        claude_env.extend(context_env);
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake. The hooks are the
         // same in every mode: each handler asks the mode the CLI is in per call, which can change while it runs.
         let hooks_init = super::claude_spawn::chat_init(&ai);

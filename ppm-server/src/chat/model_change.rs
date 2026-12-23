@@ -173,7 +173,13 @@ pub(crate) fn view(db: &Connection, ai: &Value, session: &str, provider: &str, l
     let now = current(db, ai, session, provider)?;
     let running = live["phase"] != "idle";
     let running_model = if running { live["model"].clone() } else { Value::Null };
-    let applies = if running_model.is_string() && running_model != json!(now.model) { "next_turn" } else { "now" };
+    // The `[1m]` context suffix is not another model: a turn on "claude-opus-5-6" runs the pick "claude-opus-5-6[1m]".
+    let differs = match (running_model.as_str(), now.model.as_deref()) {
+        (Some(running), Some(picked)) => bare(running) != bare(picked),
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let applies = if differs { "next_turn" } else { "now" };
     Ok(json!({
         "model": now.model, "effort": now.effort,
         "modelIsChatsOwn": own_model.is_some(), "effortIsChatsOwn": own_effort.is_some(),
@@ -272,6 +278,23 @@ mod tests {
         session_picks::store_effort(&db, "c1", "low").unwrap();
         assert_eq!(current(&db, &ai, "c1", "claude").unwrap(), picks("claude-sonnet-5-5", "low"));
         assert_eq!(current(&db, &ai, "codex-chat", "codex").unwrap(), Picks::default(), "no setting, no pick");
+    }
+
+    #[test]
+    fn the_1m_suffix_is_not_a_model_change_for_the_running_turn() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE chat_model_picks(id TEXT PRIMARY KEY,model TEXT,effort TEXT);
+             CREATE TABLE chat_thinking_budgets(id TEXT PRIMARY KEY,budget INTEGER NOT NULL);",
+        )
+        .unwrap();
+        let ai = json!({"providers": {"claude": {"model": "claude-opus-5-6", "effort": "high"}}});
+        session_picks::store_model(&db, "c1", "claude-opus-5-6[1m]").unwrap();
+        let running = |model: &str| json!({"phase": "streaming", "model": model});
+        assert_eq!(view(&db, &ai, "c1", "claude", &running("claude-opus-5-6")).unwrap()["appliesFrom"], "now");
+        assert_eq!(view(&db, &ai, "c1", "claude", &running("claude-opus-5-6[1m]")).unwrap()["appliesFrom"], "now");
+        assert_eq!(view(&db, &ai, "c1", "claude", &running("claude-opus-5-5")).unwrap()["appliesFrom"], "next_turn");
+        assert_eq!(view(&db, &ai, "c1", "claude", &json!({"phase": "idle", "model": "claude-opus-5-5"})).unwrap()["appliesFrom"], "now");
     }
 
     #[test]

@@ -191,10 +191,16 @@ fn picks(args: &[String]) -> Vec<String> {
 /// (`pushMessage` ignores them), so when this line's fingerprint is the kept CLI's, that CLI takes the turn and runs it
 /// on its own picks. Everything else (the session flag, the MCP config paths) stays this turn's, as the fingerprint
 /// already compares it.
+///
+/// Not across the "1M context" switch: the CLI's window comes from its `--model` and the environment that name gives it
+/// (`claude_spawn::cli_model`, `claude_spawn::context_env`), so a kept CLI started with another window would run the
+/// turn in it. None then, and the turn starts a CLI of its own.
 pub(crate) fn with_kept_picks(new: &[String], old: &[String]) -> Option<Vec<String>> {
     let kept = picks(old);
     let at = new.iter().position(|a| a == "--model")?;
-    if !kept.iter().any(|a| a == "--model") {
+    let kept_model = kept.iter().position(|a| a == "--model").and_then(|i| kept.get(i + 1))?;
+    let new_model = new.get(at + 1)?;
+    if super::claude_spawn::context_env(kept_model) != super::claude_spawn::context_env(new_model) {
         return None;
     }
     let mut out = Vec::with_capacity(new.len());
@@ -363,6 +369,32 @@ mod tests {
         let no_effort = v(&["-p", "--session-id", "s", "--model", "a"]);
         assert_eq!(with_kept_picks(&new, &no_effort), Some(v(&["-p", "--resume", "s", "--model", "a", "--mcp-config", "/tmp/2"])));
         assert_eq!(with_kept_picks(&v(&["-p"]), &old), None);
+    }
+
+    #[test]
+    fn a_kept_cli_never_takes_a_turn_across_the_1m_switch() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let kept_200k = v(&["-p", "--session-id", "s", "--model", "claude-opus-5-6", "--effort", "high"]);
+        let kept_1m = v(&["-p", "--session-id", "s", "--model", "claude-opus-5-6[1m]", "--effort", "high"]);
+        let turn_1m = v(&["-p", "--resume", "s", "--model", "claude-opus-5-6[1m]", "--effort", "high"]);
+        let turn_200k = v(&["-p", "--resume", "s", "--model", "claude-opus-5-6", "--effort", "high"]);
+        // Turned on since the CLI started, or off: the turn needs a CLI with the other window.
+        assert_eq!(with_kept_picks(&turn_1m, &kept_200k), None);
+        assert_eq!(with_kept_picks(&turn_200k, &kept_1m), None);
+        // Same window, another model: the kept CLI still takes it on its own picks, as before.
+        let other_1m = v(&["-p", "--resume", "s", "--model", "claude-opus-5-5[1m]", "--effort", "high"]);
+        assert_eq!(with_kept_picks(&other_1m, &kept_1m), Some(turn_1m.clone()));
+        // A Haiku CLI (no window said) never takes an Opus turn held to 200K, nor the reverse.
+        let kept_haiku = v(&["-p", "--session-id", "s", "--model", "claude-haiku-5-5", "--effort", "high"]);
+        assert_eq!(with_kept_picks(&turn_200k, &kept_haiku), None);
+        let turn_haiku = v(&["-p", "--resume", "s", "--model", "claude-haiku-5-5", "--effort", "high"]);
+        assert_eq!(with_kept_picks(&turn_haiku, &kept_200k), None);
+        // And the fingerprint itself tells the two windows apart, so neither a kept nor a spare CLI matches.
+        let print = |args: &[String]| {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            SpawnPrint::new(&refs, &[], json!({})).digest(Some("k"))
+        };
+        assert_ne!(print(&turn_1m), print(&turn_200k));
     }
 
     #[test]
