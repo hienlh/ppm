@@ -369,7 +369,13 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         .digest(token.as_deref())
     };
     let ttl = super::claude_warm::credential_cache_ttl_ms(provider, token.as_deref());
-    let cli = crate::app_files::claude_cli();
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut cli = crate::app_files::claude_cli();
+    // A test's fake CLI for the folder, as the chat's own turn takes it (`socket::set_test_cli`).
+    #[cfg(test)]
+    if let Some(fake) = super::socket::test_cli_for(&cwd) {
+        cli = fake;
+    }
     // `ai.claude_sdk_host`: the spare is a query on the SDK host, with the options its turn would open (`prewarm`).
     let host_options = if super::sdk_host::enabled() {
         let env = super::claude_env::query_env(super::claude_env::EnvInputs {

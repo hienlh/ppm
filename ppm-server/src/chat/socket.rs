@@ -3556,7 +3556,7 @@ pub(crate) fn set_test_cli(folder: &std::path::Path, cli: &std::ffi::OsStr) {
     TEST_CLIS.lock().unwrap().push((folder.to_path_buf(), cli.to_os_string()));
 }
 #[cfg(test)]
-fn test_cli_for(folder: &std::path::Path) -> Option<std::ffi::OsString> {
+pub(crate) fn test_cli_for(folder: &std::path::Path) -> Option<std::ffi::OsString> {
     TEST_CLIS.lock().unwrap().iter().rev().find(|(f, _)| f == folder).map(|(_, c)| c.clone())
 }
 

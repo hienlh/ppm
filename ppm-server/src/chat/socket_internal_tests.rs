@@ -484,6 +484,13 @@ async fn a_cli_opened_without_1m_is_never_taken_for_a_1m_turn() {
         assert!(outcome.ok, "{outcome:?}");
     }
     assert_eq!(started_models(&st), ["claude-opus-5-6"], "two 1M-off messages, one CLI");
+    // Once that CLI is parked between turns (a message sent while its turn is still closing goes into it as TS pushes
+    // into a live stream), the chat's 1M turn must not take it.
+    for _ in 0..100 {
+        if !chat.live().running { break }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
     person_turn(&chat, &mut events, "person-1").await;
     assert_eq!(started_models(&st), ["claude-opus-5-6", "claude-opus-5-6[1m]"], "the 1M turn got its own CLI");
     let windows = started_windows(&st);
