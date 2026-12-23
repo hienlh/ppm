@@ -6624,20 +6624,44 @@ impl Turn {
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake. The hooks are the
         // same in every mode: each handler asks the mode the CLI is in per call, which can change while it runs.
         let hooks_init = super::claude_spawn::chat_init(&ai);
-        let print_of=|args:&[String]|{
+        // The fingerprint of a CLI started with `args` and `env`, exactly as they are.
+        let real_print_of=|args:&[String],env:&[(&'static str,String)]|{
             let refs:Vec<&str>=args.iter().map(String::as_str).collect();
-            let mut print_args=fingerprint_args(&refs,&limit,&provider_limit);
-            if one_m.is_some() {
-                fingerprint_model(&mut print_args,&effective_model,&own_model);
-            }
-            let print_env=window_env_of(&print_args);
+            let print_args=fingerprint_args(&refs,&limit,&provider_limit);
             let print_refs:Vec<&str>=print_args.iter().map(String::as_str).collect();
-            super::claude_spawn::print(&print_refs,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&print_env,restricted,
+            super::claude_spawn::print(&print_refs,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env,restricted,
                 assistant_cfg:&assistant_cfg,binding:&binding,design,specs:spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),
                 config_dir:&login.config_dir,init:&hooks_init})
         };
+        // A kept CLI is matched by this: a message's own `oneMContext` left out (`fingerprint_model`), the window env the
+        // chat's own settings give the model.
+        let fingerprint_args_of=|args:&[String]|{
+            let mut out=args.to_vec();
+            if one_m.is_some() {
+                fingerprint_model(&mut out,&effective_model,&own_model);
+            }
+            out
+        };
+        let print_of=|args:&[String]|{
+            let matched=fingerprint_args_of(args);
+            real_print_of(&matched,&window_env_of(&matched))
+        };
         let mut warm_print=print_of(&retry_args);
         let warm_digest=warm_print.digest(login.token.as_deref());
+        // What a CLI this turn starts really is: its own window. A kept CLI that is exactly that also takes the turn, and a
+        // CLI parked after this turn is kept under it, so a CLI held to 200K is never taken for a 1M one (or the reverse).
+        let own_print=real_print_of(&retry_args,&claude_env);
+        let own_digest=own_print.digest(login.token.as_deref());
+        // The same turn again without 1M after a long-context refusal (`Failure::LongContext`): its arguments, environment
+        // and real fingerprint, worked out now because the turn loop below may not borrow what a fingerprint reads.
+        let mut fallback=retry_args.iter().any(|a|a.to_ascii_lowercase().ends_with("[1m]")).then(||{
+            let mut args=retry_args.clone();
+            super::claude_spawn::args_without_1m(&mut args);
+            let mut env=child_env.clone();
+            env.extend(super::claude_spawn::context_env("",false));
+            let print=real_print_of(&args,&env);
+            (args,env,print)
+        });
         // TS pushes a message into the live stream whatever model, effort or thinking it carries: a kept CLI that differs
         // from this turn's only there takes the turn, which then runs on the picks it was started with (the message's are
         // kept for the chat all the same).
@@ -6654,10 +6678,12 @@ impl Turn {
                 }
             }
         }
-        let kept_picks=self.claude_warm.as_ref().filter(|p|p.fingerprint!=warm_digest)
-            .and_then(|p|super::claude_warm::with_kept_picks(&retry_args,&p.args))
+        // Picks are compared as the fingerprint compares the model: a message's own `oneMContext` left out.
+        let kept_picks=self.claude_warm.as_ref().filter(|p|p.fingerprint!=warm_digest && p.fingerprint!=own_digest)
+            .and_then(|p|super::claude_warm::with_kept_picks(&fingerprint_args_of(&retry_args),&p.args))
             .map(|kept|{let print=print_of(&kept);let digest=print.digest(login.token.as_deref());(kept,print,digest)});
-        let kept=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.events,&self.id,&warm_digest,kept_picks.as_ref().map(|(_,_,d)|d.as_str()),&retry_args);
+        let also=kept_picks.as_ref().map(|(_,_,d)|d.as_str()).or((own_digest!=warm_digest).then_some(own_digest.as_str()));
+        let kept=Self::take_warm_claude(&mut self.claude_warm,&self.preview,&self.events,&self.id,&warm_digest,also,&retry_args);
         // Whether this CLI has finished a turn (TS `yieldedDone`, per query): a kept CLI has, a new or prewarmed one not yet.
         let mut cli_turn_done=kept.is_some();
         let adopted=match kept {
@@ -6666,11 +6692,23 @@ impl Turn {
             kept => kept,
         };
         let reused=adopted.is_some();
+        let taken_as_own=adopted.as_ref().is_some_and(|p|p.fingerprint==own_digest && own_digest!=warm_digest);
         if let Some((kept,print,_))=kept_picks.filter(|(_,_,d)|adopted.as_ref().is_some_and(|p|p.fingerprint==*d)){
             // A CLI started again for this turn (a retry) is the kept one's: its picks and the window they give it.
             claude_env=window_env_of(&kept);
+            fallback=kept.iter().any(|a|a.to_ascii_lowercase().ends_with("[1m]")).then(||{
+                let mut args=kept.clone();
+                super::claude_spawn::args_without_1m(&mut args);
+                let mut env=child_env.clone();
+                env.extend(super::claude_spawn::context_env("",false));
+                let print=real_print_of(&args,&env);
+                (args,env,print)
+            });
             retry_args=kept;
             warm_print=print;
+        } else if !reused || taken_as_own {
+            // A CLI this turn starts, or one that is exactly what it would start, is parked under what it really is.
+            warm_print=own_print;
         }
         // A kept CLI calls the extension's tools with the token it was started with: that token must name this turn's origin.
         if reused && extension_access.is_some() {
@@ -6754,8 +6792,6 @@ impl Turn {
         let mut usage_limited=Vec::<String>::new();
         let mut rate_limited=Vec::<String>::new();
         let mut retry_at=None::<tokio::time::Instant>;
-        // This turn already went again without 1M after a long-context refusal (`Failure::LongContext`): once only.
-        let mut long_fallback=false;
         if !host_turns{crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));}
         // The reference learns a turn's id from the CLI's prompt hook, which runs once the CLI has started the turn
@@ -7434,11 +7470,13 @@ impl Turn {
                                         // of the pool would most likely refuse it the same way). It is kept off 1M for a
                                         // while, and this turn goes again once, on the same account, without 1M.
                                         retry::mark_no_long_context(&id);
-                                        if !long_fallback{
-                                            long_fallback=true;
-                                            super::claude_spawn::args_without_1m(&mut retry_args);
-                                            claude_env=child_env.clone();
-                                            claude_env.extend(super::claude_spawn::context_env("",false));
+                                        // Once only (`take`), and only for a turn that asked for 1M. The CLI started
+                                        // again is parked under its real 200K fingerprint: the account's next turn (held
+                                        // off 1M) takes it, a turn that should get 1M starts its own.
+                                        if let Some((args,env,print))=fallback.take(){
+                                            retry_args=args;
+                                            claude_env=env;
+                                            warm_print=print;
                                             if let Some(options)=host_options.as_mut(){super::claude_spawn::host_options_without_1m(options);}
                                             let lookup=id.clone();
                                             let label=if lookup.is_empty(){"the same account".to_owned()}else{
@@ -7452,7 +7490,7 @@ impl Turn {
                                             self.emit(event);
                                             retry_at=Some(tokio::time::Instant::now());continue 'frames;
                                         }
-                                        retry::LONG_CONTEXT_FALLBACK.to_owned()
+                                        retry::LONG_CONTEXT_REFUSED.to_owned()
                                     }
                                     Failure::Transient|Failure::Overloaded=>{
                                         // A server error is Anthropic's, not the account's: it waits on the same account.
