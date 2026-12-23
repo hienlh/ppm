@@ -297,6 +297,26 @@ fn read_session_messages_puts_back_parallel_calls_and_delivers_a_queued_command(
 }
 
 #[test]
+fn a_cross_session_message_reaches_the_history_with_its_sender_whether_the_chat_was_idle_or_busy() {
+    let (tmp, mut t) = transcript();
+    let block = |body: &str| format!("<cross-session-message from=\"uds:/x\" from-name=\"work-a8\">\n{body}\n</cross-session-message>");
+    let origin = |body: &str| json!({"kind": "peer", "name": "work-a8", "body": body});
+    t.prompt("start");
+    let queued = t.rec("attachment", json!({"attachment": {"type": "queued_command", "prompt": block("while busy"), "commandMode": "prompt", "isMeta": true, "origin": origin("while busy")}}));
+    t.reply("msg_busy", json!([{"type": "text", "text": "noted"}]));
+    let idle = t.rec("user", json!({"isMeta": true, "origin": origin("while idle"), "message": {"role": "user", "content": format!("Another Claude session sent a message:\n{}\n\nNote.", block("while idle"))}}));
+    t.reply("msg_idle", json!([{"type": "text", "text": "read"}]));
+    let file = File::open(tmp.path()).unwrap();
+    let (messages, _) = read_session_messages(&file, t.size(), SESSION).unwrap();
+    for (uuid, text) in [(&queued, "while busy"), (&idle, "while idle")] {
+        let record = messages.iter().find(|m| m["uuid"] == json!(uuid)).expect("listed");
+        let msg = crate::basic::jsonl_parse::parse_sdk_message(record).to_value();
+        assert_eq!(msg["peer"], json!({"name": "work-a8", "text": text}));
+        assert_eq!(msg["notPrompt"], true);
+    }
+}
+
+#[test]
 fn a_two_gib_transcript_is_read_from_its_tail_in_bounded_memory() {
     // Sparse: two GiB of hole, then a compacted conversation. Only the tail is ever read.
     let tmp = tempfile::NamedTempFile::new().unwrap();

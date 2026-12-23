@@ -105,7 +105,9 @@ function originKind(origin: unknown): unknown {
 export function isFlaggedNonPromptRecord(record: ClaudePromptRecord): boolean {
   if (record.isMeta === true || record.isSidechain === true || record.isCompactSummary === true) return true;
   if (record.isVisibleInTranscriptOnly === true || record.queueTranscriptOnly === true) return true;
-  return record.turnOrigin === "task_notification" || originKind(record.origin) === "task-notification";
+  const kind = originKind(record.origin);
+  // `peer`: another session or a subagent wrote it (`SendMessage`), even where the meta flag was not kept.
+  return record.turnOrigin === "task_notification" || kind === "task-notification" || kind === "peer";
 }
 
 /** A Claude transcript record that opened a turn. */

@@ -202,6 +202,8 @@ pub(crate) struct Msg {
     pub timestamp: Value,
     pub not_prompt: bool,
     pub compaction: Option<Value>,
+    /// The sender and words of another Claude Code session's message (`basic::peer_message`).
+    pub peer: Option<Value>,
 }
 
 impl Msg {
@@ -220,6 +222,9 @@ impl Msg {
         }
         if let Some(c) = &self.compaction {
             m.insert("compaction".into(), c.clone());
+        }
+        if let Some(p) = &self.peer {
+            m.insert("peer".into(), p.clone());
         }
         Value::Object(m)
     }
@@ -259,7 +264,7 @@ fn parse_message(entry: &Value, ordered_message: Option<&Ordered>) -> Msg {
         Value::Null => json!(now_iso()),
         other => other.clone(),
     };
-    let blank = |timestamp: Value| Msg { id: id.clone(), role: role.clone(), content: String::new(), events: None, timestamp, not_prompt: false, compaction: None };
+    let blank = |timestamp: Value| Msg { id: id.clone(), role: role.clone(), content: String::new(), events: None, timestamp, not_prompt: false, compaction: None, peer: None };
     if is_error_message(entry, message) || is_no_op_assistant(&role, message) {
         return blank(timestamp);
     }
@@ -330,14 +335,17 @@ fn parse_message(entry: &Value, ordered_message: Option<&Ordered>) -> Msg {
     if role == "user" && (events.iter().any(|e| e["type"] == "tool_result") || text.contains("<teammate-message")) {
         text.clear();
     }
+    let content = if role == "user" { super::turns::strip_shared_context(&text) } else { text };
+    let peer = if role == "user" { super::peer_message::peer_of(entry, &content) } else { None };
     Msg {
         id: id.clone(),
         role: role.clone(),
-        content: if role == "user" { super::turns::strip_shared_context(&text) } else { text },
+        content,
         events: if events.is_empty() { None } else { Some(events) },
         timestamp,
         not_prompt: role == "user" && super::turns::flagged(entry),
         compaction: None,
+        peer,
     }
 }
 
@@ -647,6 +655,13 @@ pub(crate) fn parse_lines<S: AsRef<str>>(lines: impl IntoIterator<Item = S>, opt
         }
         if opts.one_segment && entry["isCompactSummary"] == true {
             parsed.clear();
+        }
+        // A busy chat records another session's message only as a queued command.
+        if let Some(queued) = super::peer_message::queued_entry(&entry) {
+            if queued["uuid"].as_str().is_some_and(|u| parsed.iter().all(|m| m.id != u)) {
+                parsed.push(parse_message(&queued, None));
+            }
+            continue;
         }
         if entry["type"] != "user" && entry["type"] != "assistant" {
             continue;

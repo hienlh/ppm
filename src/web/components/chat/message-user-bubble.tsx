@@ -24,7 +24,7 @@ import { cn, basename } from "@/lib/utils";
 import { MessageActionBar, ActionButton, ACTIONS_LOCKED_TITLE } from "./message-action-bar";
 import { VersionSwitcher } from "./version-switcher";
 import { parseUserMessage, typedText, type ParsedUserMessage, type SystemTag } from "../../../shared/user-message-parse";
-import { FromSessionBubble } from "./from-session-bubble";
+import { FromSessionBubble, PeerBubble } from "./from-session-bubble";
 import { RewindCodeButton } from "./rewind-code-button";
 import { ScheduleRunLine } from "./schedule-run-line";
 import type { VersionGroup } from "../../../types/api";
@@ -44,6 +44,8 @@ const SYSTEM_TAG_NAMES = new Set(["task-notification", "environment_details", "l
 
 type UserBubbleProps = {
   content: string;
+  /** Set when another Claude Code session sent the message; drawn from it, never from `content`'s text. */
+  peer?: ChatMessage["peer"];
   messageId?: string;
   /** False for a user message that is not a prompt the person sent: its turn chips are not drawn. */
   prompt?: boolean;
@@ -81,6 +83,8 @@ export function UserBubble(props: UserBubbleProps) {
     () => (isAssistantProject(props.projectName) ? decodeAiMessagesBlock(decodeMessageBlocks(props.content).content) : null),
     [props.content, props.projectName],
   );
+  // First: whatever another session wrote in it stays plain text, never one of PPM's own blocks.
+  if (props.peer) return <PeerBubble peer={props.peer} timestamp={props.timestamp} projectName={props.projectName} />;
   if (aiMessages?.rows) return <AiMessagesLine opener={aiMessages.content} rows={aiMessages.rows} />;
   if (parsed.fromSession) {
     return (

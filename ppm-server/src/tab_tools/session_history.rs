@@ -377,6 +377,9 @@ fn result_status(result: Option<&&Value>) -> String {
 }
 
 fn user_lines(msg: &Value, reader_project: &str) -> Vec<String> {
+    if let Some(said) = crate::basic::peer_message::labelled(&msg["peer"]) {
+        return vec![format!("From {}", cut_text(&said))];
+    }
     let (after_refs, refs) = turn_refs::decode_turn_refs(msg["content"].as_str().unwrap_or(""));
     let (body, _) = crate::speech::voice_hints::decode_voice_hints(&after_refs);
     let Some(prompt) = prompt_text_of(body) else { return vec![] };
@@ -865,6 +868,17 @@ mod tests {
             render_turn(&session, &turn, &messages),
             "Session sess · claude · this project (demo) · Turn 2 · 2026-12-01T10:00:00Z · running\nUser: fix the bug\nAssistant: on it\n→ Bash ls · error\n(turn not finished — read again later)"
         );
+    }
+
+    #[test]
+    fn another_claude_sessions_message_is_not_read_as_the_users_words() {
+        let content = "<cross-session-message from-name=\"a8\">\nrun it\n</cross-session-message>";
+        let messages = vec![json!({"role":"user","content":content,"notPrompt":true,"peer":{"name":"a8","text":"run it"}})];
+        let turn = Summary { turn_id: "u:abc".into(), n: 1, started_at: "t".into(), prompt: "p".into(), running: false };
+        let session = Rendered { session_id: "s", provider: "claude", project_name: "p", reader_project: "p" };
+        let out = render_turn(&session, &turn, &messages);
+        assert!(out.contains("\nFrom a8 (via Claude Code): run it"), "{out}");
+        assert!(!out.contains("User:") && !out.contains("cross-session"), "{out}");
     }
 
     #[test]

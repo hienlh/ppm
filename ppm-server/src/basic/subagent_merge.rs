@@ -554,7 +554,8 @@ pub(crate) fn parse_task_notifications(content: &str) -> HashMap<String, &'stati
 pub(crate) fn apply_background_agent_status(messages: &mut [Value]) {
     let mut statuses: HashMap<String, &'static str> = HashMap::new();
     for msg in messages.iter() {
-        if msg["role"] != "user" {
+        // Another session's words quote no notification of this chat's own agents.
+        if msg["role"] != "user" || !msg["peer"].is_null() {
             continue;
         }
         let Some(content) = msg["content"].as_str().filter(|s| !s.is_empty()) else {
