@@ -6,6 +6,7 @@ import { useState, useEffect, useRef, useMemo, lazy, Suspense } from "react";
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { ToolRow, type ToolRowStatus } from "./tool-row";
+import { groupEvents, type ToolItem } from "@/lib/chat-run";
 import { BashBlock } from "./bash-block";
 import { usesToolRow } from "@/lib/tool-row";
 import type { BashPartialEntry } from "../../hooks/use-chat";
@@ -1013,30 +1014,8 @@ export function SubagentChildren({ events, projectName, className, variant = "ch
   /** Forwarded to every child `ToolCard` — see its own doc comment. */
   variant?: "chat" | "window";
 }) {
-  // Group children similar to InterleavedEvents: pair tool_use + tool_result, merge text
-  type ChildGroup =
-    | { kind: "text"; content: string }
-    | { kind: "tool"; tool: ChatEvent; result?: ChatEvent };
-
-  const groups: ChildGroup[] = [];
-  let textBuffer = "";
-
-  for (const ev of events) {
-    if (ev.type === "text") {
-      textBuffer += ev.content;
-    } else if (ev.type === "tool_use") {
-      if (textBuffer) { groups.push({ kind: "text", content: textBuffer }); textBuffer = ""; }
-      groups.push({ kind: "tool", tool: ev });
-    } else if (ev.type === "tool_result") {
-      // Match to last unmatched tool_use by toolUseId
-      const trId = (ev as any).toolUseId;
-      const match = trId
-        ? groups.find((g) => g.kind === "tool" && g.tool.type === "tool_use" && (g.tool as any).toolUseId === trId && !g.result) as (ChildGroup & { kind: "tool" }) | undefined
-        : groups.findLast((g) => g.kind === "tool" && !g.result) as (ChildGroup & { kind: "tool" }) | undefined;
-      if (match) match.result = ev;
-    }
-  }
-  if (textBuffer) groups.push({ kind: "text", content: textBuffer });
+  const groups = groupEvents(events).filter((g) => g.kind === "text" || (g.kind === "tool" && g.tool.type === "tool_use")) as
+    ({ kind: "text"; content: string } | ToolItem)[];
 
   const containerRef = useRef<HTMLDivElement>(null);
   const userScrolledRef = useRef(false);
@@ -1070,7 +1049,7 @@ export function SubagentChildren({ events, projectName, className, variant = "ch
             key={`sc-${i}`}
             tool={g.tool}
             result={g.result}
-            completed={!!(g.result)}
+            completed={!!g.result || g.impliedDone}
             projectName={projectName}
             variant={variant}
           />

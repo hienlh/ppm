@@ -678,11 +678,11 @@ export function useChat(
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       if (last && isStreamingAnswer(last)) {
-        return [...prev.slice(0, -1), { ...last, id: finalizedId, content: finalContent || last.content, events: finalEvents.length > 0 ? finalEvents : last.events }];
+        return [...prev.slice(0, -1), { ...last, id: finalizedId, content: finalContent || last.content, events: finalEvents.length > 0 ? finalEvents : last.events, splitMidTurn: true }];
       }
       // What streamed was not drawn yet: an answer of its own, never folded into an earlier turn's.
       if (!finalContent && finalEvents.length === 0) return prev;
-      return [...prev, { id: finalizedId, role: "assistant" as const, content: finalContent, events: finalEvents, timestamp: serverNowIso(), ...account }];
+      return [...prev, { id: finalizedId, role: "assistant" as const, content: finalContent, events: finalEvents, timestamp: serverNowIso(), ...account, splitMidTurn: true }];
     });
     streamingContentRef.current = "";
     streamingEventsRef.current = [];

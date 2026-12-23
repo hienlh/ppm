@@ -29,7 +29,7 @@ export function assistantMessageText(msg: ChatMessage): string {
     : msg.content;
 }
 
-export const MessageBubble = memo(function MessageBubble({ message, isStreaming, voiceAnswer, isLastAssistantInTurn, turnCopyText, turnChanges, turn, onJumpToEdit, projectName, onFork, onEdit, isEditing, onDismiss, prevMsgId, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled, bashPartialOutput, onReply, replyTarget, onJumpToReply, replyAvailable, listenVoicePath }: {
+export const MessageBubble = memo(function MessageBubble({ message, isStreaming, turnRunning, voiceAnswer, isLastAssistantInTurn, turnCopyText, turnChanges, turn, onJumpToEdit, projectName, onFork, onEdit, isEditing, onDismiss, prevMsgId, sessionId, providerId, versionGroup, onNavigateVersion, versionNavDisabled, bashPartialOutput, onReply, replyTarget, onJumpToReply, replyAvailable, listenVoicePath }: {
   onReply?: (message: ChatMessage) => void;
   /** Assistant only: the recording of the voice message this answer replies to, for Listen. */
   listenVoicePath?: string;
@@ -38,7 +38,10 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
   onJumpToReply?: (reply: ReplyReference) => void;
   /** Whether the message this one quotes is in the list; undefined when it quotes none. */
   replyAvailable?: boolean;
-  message: ChatMessage; isStreaming: boolean; isLastAssistantInTurn?: boolean; turnCopyText?: string; projectName?: string;
+  message: ChatMessage; isStreaming: boolean;
+  /** Assistant only: the turn these calls belong to is still running. */
+  turnRunning?: boolean;
+  isLastAssistantInTurn?: boolean; turnCopyText?: string; projectName?: string;
   /** Assistant only: this message opens the answer to a voice message sent as heard, so its "Hiểu là" line is drawn. */
   voiceAnswer?: boolean;
   /** Files this turn changed — drives the action-bar change pill. */
@@ -122,7 +125,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
   return (
     <div className="flex flex-col gap-2">
       {message.events && message.events.length > 0
-        ? <InterleavedEvents events={message.events} isStreaming={isStreaming} projectName={projectName} bashPartialOutput={bashPartialOutput} voiceAnswer={voiceAnswer} />
+        ? <InterleavedEvents events={message.events} isStreaming={isStreaming} turnRunning={turnRunning} projectName={projectName} bashPartialOutput={bashPartialOutput} voiceAnswer={voiceAnswer} />
         : message.content && (
             <AnswerText content={message.content} projectName={projectName} voiceAnswer={voiceAnswer} />
           )}

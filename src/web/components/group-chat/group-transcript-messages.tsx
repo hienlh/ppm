@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ChevronRight, Brain, Settings2 } from "@/lib/icons";
 import { MarkdownRenderer } from "@/components/shared/markdown-renderer";
 import { ToolCard } from "@/components/chat/tool-cards";
+import { groupEvents } from "@/lib/chat-run";
 import { cn } from "@/lib/utils";
 import type { ChatMessage, ChatEvent } from "../../../types/chat";
 import type { TranscriptConfig } from "@/lib/api-group-chat";
@@ -41,25 +42,19 @@ function MessageBody({ message, projectName }: { message: ChatMessage; projectNa
       ? <MarkdownRenderer content={message.content} />
       : null;
   }
-  // Match tool_result events to their tool_use by id (rendered inside the ToolCard).
-  const resultById = new Map<string, ChatEvent>();
-  for (const ev of events) {
-    if (ev.type === "tool_result" && ev.toolUseId) resultById.set(ev.toolUseId, ev);
-  }
   return (
     <div className="flex flex-col gap-2">
-      {events.map((ev, i) => {
-        if (ev.type === "text") {
-          return ev.content.trim() ? <MarkdownRenderer key={i} content={ev.content} /> : null;
+      {groupEvents(events).map((item, i) => {
+        if (item.kind === "text") {
+          return item.content.trim() ? <MarkdownRenderer key={i} content={item.content} /> : null;
         }
-        if (ev.type === "thinking") {
-          return <ThinkingBlock key={i} content={ev.content} />;
+        if (item.kind === "thinking") {
+          return <ThinkingBlock key={i} content={item.content} />;
         }
-        if (ev.type === "tool_use") {
-          const result = ev.toolUseId ? resultById.get(ev.toolUseId) : undefined;
-          return <ToolCard key={i} tool={ev} result={result} completed={!!result} projectName={projectName} />;
+        if (item.kind === "tool" && item.tool.type === "tool_use") {
+          return <ToolCard key={i} tool={item.tool} result={item.result} completed={!!item.result || item.impliedDone} projectName={projectName} />;
         }
-        return null; // tool_result rendered via its tool_use
+        return null;
       })}
     </div>
   );
