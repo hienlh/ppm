@@ -51,11 +51,17 @@ function build(kind: "line" | "code-line" | "text", text: string[], rows: () => 
   block.querySelectorAll(".line, .code-line").forEach((el, i) => fake(el, () => lineBox(l, i)));
   if (kind === "text") {
     const value = text.join("\n");
-    // A range's line is the number of newlines before its first character.
-    const of = (r: Range) => value.slice(0, r.startOffset).split("\n").length - 1;
+    // As a browser draws it: a range's box covers the rows of the characters inside it, so one that
+    // stops short of its line's end covers only that line's first row here.
+    const of = (r: Range) => {
+      const line = value.slice(0, r.startOffset).split("\n").length - 1;
+      const end = value.indexOf("\n", r.startOffset);
+      const whole = r.endOffset >= (end < 0 ? value.length : end);
+      return whole ? lineBox(l, line) : box(lineBox(l, line).top, TEXT);
+    };
     document.createRange = () => {
       const range = new (window as unknown as { Range: new () => Range }).Range();
-      fake(range as unknown as Element, () => lineBox(l, of(range)));
+      fake(range as unknown as Element, () => of(range));
       return range;
     };
   }

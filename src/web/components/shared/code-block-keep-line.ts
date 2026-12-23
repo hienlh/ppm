@@ -25,10 +25,11 @@ function linesOf(pre: HTMLElement): ArrayLike<Line> {
   const lines: Range[] = [];
   const value = text.textContent ?? "";
   for (let at = 0; at < value.length; at = value.indexOf("\n", at) + 1 || value.length) {
-    // The line's first character; on an empty line that is its own newline.
+    // The whole line, so its box covers every row it wraps to; an empty line is its own newline.
+    const end = value.indexOf("\n", at);
     const range = document.createRange();
     range.setStart(text, at);
-    range.setEnd(text, at + 1);
+    range.setEnd(text, end === at ? at + 1 : end < 0 ? value.length : end);
     lines.push(range);
   }
   return lines;
