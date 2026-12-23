@@ -49,11 +49,17 @@ pub(crate) struct Parked {
     pub(crate) tabless: bool,
     /// The mode its hooks read, shared with the turn that parked it, so a mode change while it waits reaches them.
     pub(crate) live: Option<std::sync::Arc<super::live_mode::LiveMode>>,
+    /// The account it is signed in to, with its token: a turn the CLI opens by itself runs on it.
+    pub(crate) account: Option<(String, String)>,
+    /// Whose turn it ran last.
+    pub(crate) origin: Option<crate::assistant::full_mode::TurnOrigin>,
+    /// It has opened a turn by itself ([`Idle::OwnTurn`]), which the chat is about to run on it.
+    pub(crate) own_turn: bool,
 }
 
 impl Parked {
     pub(crate) fn new(conn: Connection, keep: Keep, fingerprint: String, args: Vec<String>, started: Instant, cache_ttl_ms: i64) -> Self {
-        Self { conn, keep, fingerprint, args, started, last_turn_ended_ms: jiff::Timestamp::now().as_millisecond(), cache_ttl_ms, tabless: false, live: None }
+        Self { conn, keep, fingerprint, args, started, last_turn_ended_ms: jiff::Timestamp::now().as_millisecond(), cache_ttl_ms, tabless: false, live: None, account: None, origin: None, own_turn: false }
     }
 
     pub(crate) fn started(&self) -> Instant {
@@ -90,18 +96,27 @@ pub(crate) enum Idle<T = Value> {
     Tick,
     /// The CLI cannot be handed to another turn; the reason is its teardown reason.
     Gone(&'static str),
+    /// The CLI opened a turn by itself: another Claude Code session wrote to it, which PPM does not see go in. The turn's
+    /// first frame is unread again, for the turn that is run on this CLI to start with.
+    OwnTurn,
     /// A frame the chat shows between turns: the `prompt_suggestion` the CLI writes after a turn's `result`.
     Frame(Value),
 }
 
 /// Waits for the chat's next command while reading the parked CLI, which is what delivers the answers to `/btw` and
-/// `/context-usage` asked between turns. A CLI that exits is `stream_ended`; one that starts work of its own with no turn
-/// to show it in (a message, a result, a permission request nobody can answer) is closed as `idle_output`.
+/// `/context-usage` asked between turns. A CLI that exits is `stream_ended`. Every turn starts with an `init`, and through
+/// the SDK host with the question that names its prompt before it, so one that comes here is a turn of the CLI's own;
+/// anything of a turn without them (a message, a result, a permission request nobody can answer) closes the CLI as
+/// `idle_output`.
 pub(crate) async fn idle_wait<T>(parked: &mut Parked, command: impl Future<Output = Option<T>>) -> Idle<T> {
     tokio::select! {
         cmd = command => Idle::Command(cmd),
         frame = parked.conn.receive() => match frame {
             Err(_) => Idle::Gone("stream_ended"),
+            Ok(f) if (f["type"] == "system" && f["subtype"] == "init") || f["request"]["callback_id"] == crate::claude_host::PROMPT_TURN_HOOK => {
+                parked.conn.unread(f);
+                Idle::OwnTurn
+            }
             Ok(f) if matches!(f["type"].as_str(), Some("assistant" | "user" | "result" | "stream_event" | "control_request")) => Idle::Gone("idle_output"),
             Ok(f) if f["type"] == "prompt_suggestion" => Idle::Frame(f),
             Ok(_) => Idle::Tick,
@@ -164,6 +179,11 @@ impl SpawnPrint {
 
 fn is_pick_flag(arg: &str) -> bool {
     ["--thinking=", "--max-thinking-tokens=", "--thinking-display="].iter().any(|p| arg.starts_with(p))
+}
+
+/// The model a CLI was started on.
+pub(crate) fn model_arg(args: &[String]) -> Option<&str> {
+    args.iter().position(|a| a == "--model").and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
 /// What a turn's model, effort and thinking picks put on a command line, in its order.
@@ -442,6 +462,8 @@ for line in sys.stdin:
         print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": f["request_id"], "response": {"response": "idle answer"}}}), flush=True)
     elif sub == "emit_status":
         print(json.dumps({"type": "system", "subtype": "status"}), flush=True)
+    elif sub == "emit_init":
+        print(json.dumps({"type": "system", "subtype": "init", "session_id": "s"}), flush=True)
     elif sub == "emit_assistant":
         print(json.dumps({"type": "assistant", "message": {"content": []}}), flush=True)
     elif sub == "die":
@@ -458,6 +480,7 @@ for line in sys.stdin:
                     Idle::Tick if done() => return None,
                     Idle::Tick => {}
                     Idle::Gone(why) => return Some(why),
+                    Idle::OwnTurn => return Some("own_turn"),
                     Idle::Command(_) => unreachable!("no command was sent"),
                     Idle::Frame(f) => unreachable!("the CLI wrote no suggestion: {f}"),
                 }
@@ -484,6 +507,14 @@ for line in sys.stdin:
         assert!(matches!(idle_wait(&mut parked, std::future::pending::<Option<Value>>()).await, Idle::Tick));
         assert!(started.elapsed() < Duration::from_millis(900), "the status frame woke it, not the timer");
         status.abort();
+        // A turn of its own is handed on whole: its first frame is the next one read.
+        let init = tokio::spawn({
+            let control = control.clone();
+            async move { control.request(json!({"subtype": "emit_init"}), false).await }
+        });
+        assert_eq!(settle(&mut parked, || false).await, Some("own_turn"));
+        assert_eq!(parked.conn.receive().await.unwrap()["subtype"], "init");
+        init.abort();
         tokio::spawn(async move { control.request(json!({"subtype": "emit_assistant"}), false).await });
         assert_eq!(settle(&mut parked, || false).await, Some("idle_output"));
         parked.close("s", "idle_output");
