@@ -8,7 +8,7 @@
 import { DB_EXECUTE_TOOL } from "../../../shared/db-ai-tools";
 import { DB_TOOL_LABELS, type DbToolCall } from "@/lib/db-tool-call";
 
-const firstLine = (text: string) => text.split("\n").find((l) => l.trim())?.trim() ?? "";
+export const firstLine = (text: string) => text.split("\n").find((l) => l.trim())?.trim() ?? "";
 const cap = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text);
 
 /** One-line header: what the tool does, on which connection, and its reason or first SQL line. */
