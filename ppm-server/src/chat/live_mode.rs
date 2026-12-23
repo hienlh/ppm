@@ -7,41 +7,104 @@
 //!   stands aside in the modes it does not belong to, and with `--allow-dangerously-skip-permissions`: the CLI refuses a
 //!   switch to Bypass otherwise ("Cannot set permission mode to bypassPermissions because the session was not launched
 //!   with --dangerously-skip-permissions", measured in TS). The allowance permits the switch and makes none.
+//!   While a switch is unanswered, and after a refused one, a call is decided in the stricter of the CLI's mode and
+//!   the picked one.
 //! - **Codex**: a turn's approval and sandbox policy are fixed when it starts, so the running turn is stopped at the first
 //!   safe point (no tool call running) and the chat goes on in the new mode with a continue of PPM's own, unless a queued
 //!   message already does. Every Codex turn here opens its own app-server, so the next turn starts in the stored mode with
 //!   its MCP setup made for it: there is nothing to respawn.
 //! - A PPM Assistant chat and a chat an extension bound with a tool policy are never switched: their policy decides.
 
+use super::permission_mode::rank;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub(crate) const BYPASS: &str = "bypassPermissions";
 
-/// The mode one running Claude CLI is in, read by its hooks on every call (`LivePermissionMode`).
+/// The mode one running Claude CLI is in, and the mode picked for its chat. They differ while a switch is being
+/// answered, and after the CLI refused one. Every decision is made in the stricter of the two ([`LiveMode::judged`]):
+/// a lowering holds from the moment it is picked, a raise once the CLI has taken it.
 pub(crate) struct LiveMode {
-    /// The chat's mode (what a message carries) and the CLI's (what its hooks act on).
-    modes: Mutex<(String, String)>,
+    modes: Mutex<Modes>,
+    /// One switch at a time, so the CLI takes and answers them in the order they were picked.
+    switching: tokio::sync::Mutex<()>,
     pub(crate) switchable: bool,
 }
+
+struct Modes {
+    /// The chat's mode as a message carries it. Only a policy session's differs from `cli`.
+    chat: String,
+    /// The mode the CLI confirmed: what it was started in, or last answered a switch with.
+    cli: String,
+    /// The latest pick.
+    wanted: String,
+    /// The mode each recent tool call is judged in, by `tool_use_id`, oldest first.
+    calls: VecDeque<(String, String)>,
+}
+
+impl Modes {
+    fn judged(&self) -> &str {
+        if rank(Some(&self.wanted)) < rank(Some(&self.cli)) { &self.wanted } else { &self.cli }
+    }
+}
+
+/// How many tool calls' modes are kept: far more than a turn runs at once.
+const CALLS_KEPT: usize = 256;
 
 impl LiveMode {
     /// `cli_mode` is the mode the CLI was started in, which for a policy session is its policy's.
     pub(crate) fn new(chat_mode: &str, cli_mode: &str, switchable: bool) -> Arc<Self> {
-        Arc::new(Self { modes: Mutex::new((chat_mode.to_owned(), cli_mode.to_owned())), switchable })
+        let modes = Modes { chat: chat_mode.to_owned(), cli: cli_mode.to_owned(), wanted: cli_mode.to_owned(), calls: VecDeque::new() };
+        Arc::new(Self { modes: Mutex::new(modes), switching: tokio::sync::Mutex::new(()), switchable })
     }
+    /// The chat's mode, which a message with none of its own carries.
     pub(crate) fn chat(&self) -> String {
-        self.modes.lock().unwrap().0.clone()
+        let modes = self.modes.lock().unwrap();
+        if self.switchable { modes.judged().to_owned() } else { modes.chat.clone() }
     }
+    /// The mode the CLI itself is in, as far as it has said. What to start, park or switch it by, never what to
+    /// decide a call by.
     pub(crate) fn cli(&self) -> String {
-        self.modes.lock().unwrap().1.clone()
+        self.modes.lock().unwrap().cli.clone()
     }
-    pub(crate) fn is_bypass(&self) -> bool {
-        self.modes.lock().unwrap().1 == BYPASS
+    pub(crate) fn wanted(&self) -> String {
+        self.modes.lock().unwrap().wanted.clone()
     }
-    /// Records a mode the CLI accepted: a switchable CLI runs in the chat's own mode.
-    pub(crate) fn set(&self, chat_mode: &str) {
-        *self.modes.lock().unwrap() = (chat_mode.to_owned(), chat_mode.to_owned());
+    /// The mode to decide by now.
+    pub(crate) fn judged(&self) -> String {
+        self.modes.lock().unwrap().judged().to_owned()
+    }
+    /// The mode to decide one tool call by. The CLI asks several hooks about one call, each standing aside in the
+    /// modes it is not for: all get the mode the first one got, or a change between two could leave nobody asking.
+    pub(crate) fn for_call(&self, call: Option<&str>) -> String {
+        let mut modes = self.modes.lock().unwrap();
+        let Some(call) = call.filter(|c| !c.is_empty()) else { return modes.judged().to_owned() };
+        if let Some((_, mode)) = modes.calls.iter().find(|(id, _)| id == call) {
+            return mode.clone();
+        }
+        let mode = modes.judged().to_owned();
+        if modes.calls.len() >= CALLS_KEPT {
+            modes.calls.pop_front();
+        }
+        modes.calls.push_back((call.to_owned(), mode.clone()));
+        mode
+    }
+    /// Records a pick, before the CLI is asked. A policy session's mode is not picked.
+    pub(crate) fn want(&self, mode: &str) {
+        if self.switchable {
+            self.modes.lock().unwrap().wanted = mode.to_owned();
+        }
+    }
+    /// A CLI newly started in `mode` takes the old one's place.
+    pub(crate) fn started(&self, mode: &str) {
+        let mut modes = self.modes.lock().unwrap();
+        modes.cli = mode.to_owned();
+        modes.wanted = mode.to_owned();
+    }
+    fn confirm(&self, mode: &str) {
+        self.modes.lock().unwrap().cli = mode.to_owned();
     }
 }
 
@@ -84,22 +147,37 @@ pub(crate) fn set_mode_request(cli_mode: &str) -> Value {
     json!({"subtype": "set_permission_mode", "mode": cli_mode})
 }
 
-/// Asks the running CLI to take `chat_mode` and, once it has, records it: nothing is recorded when the CLI refuses, so the
-/// hooks never act on a mode the CLI itself is not in (`switchLivePermissionMode`).
-pub(crate) async fn switch_claude(live: &LiveMode, control: &crate::claude::Controller, chat_mode: &str) -> LiveSwitch {
+/// How long a running CLI has to answer a switch. Short under test, where one is made to say nothing.
+const SWITCH_WAIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
+
+/// Brings the running CLI to the mode last picked ([`LiveMode::want`]). Its answer is recorded by the loop that reads
+/// it, before that loop reads the CLI's next frame — the direct CLI only: the SDK host answers a control request from a
+/// task of its own, so a call asked right after the CLI took a raise may still be judged in the old mode, and ask once
+/// more than it had to. A lowering holds from the pick either way. Nothing is recorded when the CLI refuses or says nothing: its
+/// confirmed mode stays, and the calls are still decided in the stricter of that and the pick
+/// (`switchLivePermissionMode`).
+pub(crate) async fn switch_claude(live: &Arc<LiveMode>, control: &crate::claude::Controller) -> LiveSwitch {
     if !live.switchable {
         return LiveSwitch::Refused("the session's mode is its policy's".into());
     }
-    if live.cli() != chat_mode {
-        let ask = control.request(set_mode_request(chat_mode), false);
-        match tokio::time::timeout(std::time::Duration::from_secs(30), ask).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return LiveSwitch::Refused(e.to_string()),
-            Err(_) => return LiveSwitch::Refused("the CLI did not answer".into()),
+    let _one = live.switching.lock().await;
+    // A pick made while the CLI was answering goes next; one it replaced is never sent.
+    loop {
+        let mode = live.wanted();
+        if live.cli() == mode {
+            return LiveSwitch::took(TakesEffect::NextToolCall);
+        }
+        let (took, answered) = (live.clone(), mode.clone());
+        let ask = control.request_then(set_mode_request(&mode), false, move || took.confirm(&answered));
+        let why = match tokio::time::timeout(SWITCH_WAIT, ask).await {
+            Ok(Ok(_)) => continue,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the CLI did not answer".into(),
+        };
+        if live.wanted() == mode {
+            return LiveSwitch::Refused(why);
         }
     }
-    live.set(chat_mode);
-    LiveSwitch::took(TakesEffect::NextToolCall)
 }
 
 /// The value after `--permission-mode` on a command line.
@@ -188,14 +266,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_live_mode_follows_each_change() {
+    fn a_lowering_is_judged_at_once_and_a_raise_once_the_cli_took_it() {
         let live = LiveMode::new("default", "default", true);
-        assert!(!live.is_bypass());
-        live.set(BYPASS);
-        assert_eq!((live.chat(), live.cli()), (BYPASS.to_owned(), BYPASS.to_owned()));
-        assert!(live.is_bypass());
-        live.set("plan");
-        assert_eq!(live.cli(), "plan");
+        live.want(BYPASS);
+        assert_eq!((live.judged(), live.cli()), ("default".to_owned(), "default".to_owned()));
+        live.confirm(BYPASS);
+        assert_eq!(live.judged(), BYPASS);
+        for lower in ["acceptEdits", "default", "plan"] {
+            live.want(lower);
+            assert_eq!((live.judged(), live.cli(), live.chat()), (lower.to_owned(), BYPASS.to_owned(), lower.to_owned()));
+        }
+        live.started("acceptEdits");
+        assert_eq!((live.judged(), live.cli()), ("acceptEdits".to_owned(), "acceptEdits".to_owned()));
+    }
+
+    #[test]
+    fn one_calls_hooks_all_get_one_mode() {
+        let live = LiveMode::new("acceptEdits", "acceptEdits", true);
+        assert_eq!(live.for_call(Some("a")), "acceptEdits");
+        live.started(BYPASS);
+        assert_eq!(live.for_call(Some("a")), "acceptEdits");
+        assert_eq!(live.for_call(Some("b")), BYPASS);
+        assert_eq!(live.for_call(None), BYPASS);
+        for n in 0..CALLS_KEPT {
+            live.for_call(Some(&n.to_string()));
+        }
+        assert_eq!(live.for_call(Some("a")), BYPASS, "the oldest calls are forgotten");
+    }
+
+    #[test]
+    fn a_policy_sessions_mode_is_not_picked() {
+        let live = LiveMode::new(BYPASS, "plan", false);
+        live.want("default");
+        assert_eq!((live.chat(), live.cli(), live.judged()), (BYPASS.to_owned(), "plan".to_owned(), "plan".to_owned()));
+    }
+
+    /// A CLI that answers a mode switch and asks its next tool call in the same write.
+    const ANSWERS_THEN_ASKS: &str = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("type") == "control_request":
+        ok = {"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}}
+        ask = {"type": "control_request", "request_id": "r1", "request": {"subtype": "hook_callback"}}
+        sys.stdout.write(json.dumps(ok) + "\n" + json.dumps(ask) + "\n"); sys.stdout.flush()
+"#;
+
+    #[tokio::test]
+    async fn the_call_read_after_the_clis_answer_is_judged_in_the_new_mode() {
+        for (from, to) in [(BYPASS, "acceptEdits"), ("acceptEdits", BYPASS)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cli = dir.path().join("fake-cli.py");
+            crate::test_fake_script::write_fake_script(&cli, ANSWERS_THEN_ASKS);
+            let mut conn = crate::claude::Connection::spawn(&cli, dir.path(), &Default::default(), &[]).unwrap();
+            let live = LiveMode::new(from, from, true);
+            let control = conn.controller();
+            live.want(to);
+            let switch = switch_claude(&live, &control);
+            tokio::pin!(switch);
+            // The chat's loop holds the CLI's next call before the switching task has run again.
+            let frame = tokio::select! {
+                biased;
+                frame = conn.receive() => frame.unwrap(),
+                _ = &mut switch => panic!("the switch ended before the next frame was read"),
+            };
+            assert_eq!(frame["request_id"], "r1");
+            assert_eq!(live.cli(), to, "{from} -> {to}");
+        }
     }
 
     #[test]

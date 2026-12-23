@@ -417,7 +417,7 @@ async fn a_turn_records_the_mode_its_subprocess_started_in_and_the_assistants_is
     assert_eq!(asked.live_mode.as_deref(), Some("default"));
 }
 
-fn set_limits_in_bypass(server: &Server, on: bool) {
+pub(super) fn set_limits_in_bypass(server: &Server, on: bool) {
     let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
     crate::smart_approval::hard_limits_in_bypass::set_hard_limits_in_bypass(&db, on).unwrap();
 }

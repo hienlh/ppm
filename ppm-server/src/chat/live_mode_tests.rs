@@ -165,7 +165,7 @@ impl Fixture {
 }
 
 use super::super::live_mode::{LiveSwitch, TakesEffect};
-use super::smart_tests::make_design;
+use super::smart_tests::{make_design, set_limits_in_bypass};
 
 fn took(applied: &ModeInForce) -> Option<(TakesEffect, bool)> {
     match &applied.live {
@@ -818,4 +818,366 @@ async fn a_design_codex_chat_in_bypass_brings_its_commands_to_ppm_for_the_hard_l
         let threads: Vec<Value> = f.lines("requests.jsonl").into_iter().filter(|r| r["method"] == "thread/start" || r["method"] == "thread/resume").collect();
         assert_eq!(policy(&threads[0]), (json!(expected), json!("danger-full-access")), "design {design}");
     }
+}
+
+/// A CLI whose turn holds still around a mode switch, by the word in the message: `SWITCH-BEFORE` asks a call before
+/// it answers the switch, `SWITCH-BACK` answers only once the test has made a second pick, `LOWER` and `RAISE` answer
+/// and then wait, `TWO-HOOKS-*` asks two hooks about one call with the switch between them, and `RETRY` is refused with
+/// a 401 once. A `refuse` or `mute` file makes it refuse or ignore every switch; `hold-init` holds its start.
+const FAKE_HELD_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, os, queue, sys, threading, time
+here = os.path.dirname(os.path.abspath(__file__))
+inbox = queue.Queue()
+
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+
+def log(name, o):
+    with open(os.path.join(here, name), "a") as f:
+        f.write(json.dumps(o) + "\n")
+
+def reader():
+    for line in sys.stdin:
+        m = json.loads(line)
+        inbox.put(m)
+        if m.get("type") == "control_request":
+            log("controls.jsonl", m["request"])
+        if m.get("type") == "user":
+            log("users.jsonl", {"uuid": m.get("uuid")})
+    inbox.put(None)
+
+threading.Thread(target=reader, daemon=True).start()
+
+def there(name):
+    return os.path.exists(os.path.join(here, name))
+
+def wait_for(name):
+    while not there(name):
+        time.sleep(0.01)
+
+def reply(m):
+    switching = m["request"].get("subtype") == "set_permission_mode"
+    if switching and there("mute"):
+        return
+    if switching and there("refuse"):
+        send({"type": "control_response", "response": {"subtype": "error", "request_id": m["request_id"], "error": "no"}})
+        return
+    send({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+
+def read(until):
+    while True:
+        m = inbox.get()
+        if m is None:
+            sys.exit(0)
+        if until(m):
+            return m
+        if m.get("type") == "control_request":
+            if m["request"].get("subtype") == "initialize" and there("hold-init"):
+                wait_for("go")
+            reply(m)
+
+def ask(rid, hook="approve-write", call=None):
+    send({"type": "control_request", "request_id": rid, "request": {"subtype": "hook_callback", "callback_id": hook,
+          "input": {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": call or "call-" + rid,
+                    "tool_input": {"command": "git push --force origin main"}}}})
+
+def answered(rid):
+    answer = read(lambda m: m.get("type") == "control_response" and m["response"].get("request_id") == rid)
+    log("answers.jsonl", {"id": rid, "answer": answer["response"].get("response", {})})
+
+def switch():
+    return read(lambda m: m.get("type") == "control_request" and m["request"].get("subtype") == "set_permission_mode")
+
+def refuse_token(session):
+    open(os.path.join(here, "refused-once"), "w").close()
+    wait_for("go-401")
+    send({"type": "assistant", "session_id": session, "parent_tool_use_id": None, "uuid": "refused", "error": "authentication_failed",
+          "message": {"role": "assistant", "content": [{"type": "text", "text": "Failed to authenticate: OAuth token revoked."}]}})
+
+while True:
+    m = read(lambda m: m.get("type") == "user")
+    content = m["message"]["content"]
+    text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content if b.get("type") == "text")
+    log("inputs.jsonl", {"pid": os.getpid(), "mode": sys.argv[sys.argv.index("--permission-mode") + 1]})
+    if "SWITCH-BEFORE" in text:
+        ask("r1")
+        answered("r1")
+        asked = switch()
+        ask("r2")
+        reply(asked)
+        answered("r2")
+    elif "SWITCH-BACK" in text:
+        asked = switch()
+        wait_for("go")
+        reply(asked)
+        ask("r2")
+        answered("r2")
+    elif "LOWER" in text or "RAISE" in text:
+        if "LOWER" in text:
+            ask("r1")
+            answered("r1")
+        reply(switch())
+        wait_for("go")
+        ask("r2")
+        answered("r2")
+    elif "TWO-HOOKS" in text:
+        first, second = ("hard-limit", "approve-write") if "TWO-HOOKS-SMART" in text else ("approve-write", "hard-limit")
+        ask("r1", first, "one-call")
+        answered("r1")
+        reply(switch())
+        ask("r2", second, "one-call")
+        answered("r2")
+    elif "STEER" in text and not there("refused-once"):
+        second = read(lambda m: m.get("type") == "user")
+        log("steered.jsonl", {"uuid": second["uuid"]})
+        reply(switch())
+        wait_for("go")
+        send({"type": "command_lifecycle", "state": "started", "command_uuid": second["uuid"]})
+        if "STEER-401" in text:
+            refuse_token(m["session_id"])
+            continue
+        ask("r2")
+        answered("r2")
+    elif "PENDING-BYPASS" in text:
+        asked = switch()
+        wait_for("go-ask")
+        ask("r2")
+        answered("r2")
+        wait_for("go")
+        reply(asked)
+    elif "RETRY" in text and not there("refused-once"):
+        refuse_token(m["session_id"])
+        continue
+    else:
+        ask("r2")
+        answered("r2")
+    send({"type": "result", "subtype": "success", "session_id": m["session_id"], "is_error": False, "result": "ok"})
+"#;
+
+impl Fixture {
+    /// A mode picked while the test goes on.
+    fn pick(&self, mode: &'static str) -> tokio::task::JoinHandle<()> {
+        let (server, sid) = (self.server.clone(), self.sid.clone());
+        tokio::spawn(async move {
+            server.chats.apply_permission_mode(&server, &sid, mode, crate::chat::socket::ModeAnnounce::All).await.unwrap();
+        })
+    }
+    /// The call `r2` must wait on a card, not run.
+    async fn r2_waits_on_a_card(&mut self) {
+        let ev = self.until("a card or the turn's end", |e| e["type"] == "approval_request" || e["type"] == "done").await;
+        assert_eq!(ev["type"], "approval_request", "the call ran unasked: {:?}", self.lines("answers.jsonl"));
+        assert_eq!(ev["requestId"], "r2");
+        approve(self, &ev).await;
+        self.until("done", |e| e["type"] == "done").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_asked_before_the_cli_answers_a_lowering_is_judged_in_the_lower_mode() {
+    for mode in ["acceptEdits", "default", "plan"] {
+        let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+        f.send("SWITCH-BEFORE", "bypassPermissions", "c-1");
+        f.until_lines("answers.jsonl", "the Bypass call", 1, |_| true).await;
+        let picked = f.pick(mode);
+        f.r2_waits_on_a_card().await;
+        picked.await.unwrap();
+        f.idle().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowering_picked_while_a_raise_is_still_unanswered_wins() {
+    let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+    f.send("SWITCH-BACK", "acceptEdits", "c-1");
+    f.until_lines("inputs.jsonl", "the turn", 1, |_| true).await;
+    let switched = |l: &Value| l["subtype"] == "set_permission_mode";
+    let raise = f.pick("bypassPermissions");
+    f.until_lines("controls.jsonl", "the raise", 1, switched).await;
+    let lower = f.pick("acceptEdits");
+    f.until_live("the second pick", |live| live.wanted() == "acceptEdits").await;
+    std::fs::write(f.cli_dir.join("go"), "").unwrap();
+    f.r2_waits_on_a_card().await;
+    raise.await.unwrap();
+    lower.await.unwrap();
+    f.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowering_picked_while_the_cli_is_starting_reaches_its_first_turn() {
+    let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+    std::fs::write(f.cli_dir.join("hold-init"), "").unwrap();
+    f.send("start", "bypassPermissions", "c-1");
+    f.until_lines("controls.jsonl", "the CLI's start", 1, |l| l["subtype"] == "initialize").await;
+    f.change_mode("acceptEdits").await;
+    std::fs::write(f.cli_dir.join("go"), "").unwrap();
+    f.r2_waits_on_a_card().await;
+    f.idle().await;
+}
+
+impl Fixture {
+    fn live(&self) -> Option<std::sync::Arc<crate::chat::live_mode::LiveMode>> {
+        let handle = self.server.chats.handle(&format!("demo/{}", self.sid))?;
+        let live = handle.preview.lock().unwrap().claude_live.clone();
+        live
+    }
+    async fn until_live(&self, what: &str, done: impl Fn(&crate::chat::live_mode::LiveMode) -> bool) {
+        for _ in 0..400 {
+            if self.live().is_some_and(|live| done(&live)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("waited for {what}; chat {}", self.chat.state());
+    }
+    fn file(&self, name: &str) {
+        std::fs::write(self.cli_dir.join(name), "").unwrap();
+    }
+    /// The chat's mode as its next turn will read it.
+    fn stored_mode(&self) -> String {
+        let db = crate::storage::open_known(&self.server.home, Some(self.server.db_id)).unwrap();
+        db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?1", [&self.sid], |r| r.get(0)).unwrap()
+    }
+    /// A Bypass turn that has a second message pushed into its CLI, and then Smart picked.
+    async fn steer_then_lower(&self, turn: &str) {
+        self.send(turn, "bypassPermissions", "c-1");
+        self.until_lines("inputs.jsonl", "the turn", 1, |_| true).await;
+        self.send("two", "bypassPermissions", "c-2");
+        self.until_lines("steered.jsonl", "the message in the CLI", 1, |_| true).await;
+        self.change_mode("acceptEdits").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowering_the_cli_refuses_or_ignores_still_holds_until_it_restarts() {
+    for trouble in ["refuse", "mute"] {
+        let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+        f.file(trouble);
+        // A first turn, so that the CLI is one PPM keeps: only such a one is marked to restart.
+        f.send("one", "bypassPermissions", "c-0");
+        f.until("done", |e| e["type"] == "done").await;
+        f.idle().await;
+        f.send("LOWER", "bypassPermissions", "c-1");
+        f.until_lines("answers.jsonl", "the Bypass calls", 2, |_| true).await;
+        let applied = f.change_mode("acceptEdits").await;
+        assert_eq!(applied.restart, "after-turn", "{trouble}");
+        let live = f.live().unwrap();
+        assert_eq!((live.cli(), live.judged()), ("bypassPermissions".to_owned(), "acceptEdits".to_owned()), "{trouble}");
+        f.file("go");
+        f.r2_waits_on_a_card().await;
+        f.idle().await;
+        f.send("again", "acceptEdits", "c-2");
+        f.r2_waits_on_a_card().await;
+        let inputs = f.lines("inputs.jsonl");
+        assert_eq!(inputs[0]["pid"], inputs[1]["pid"], "{trouble}: the lowering found the kept CLI");
+        assert_ne!(inputs[1]["pid"], inputs[2]["pid"], "{trouble}: the CLI was restarted");
+        assert_eq!(inputs[2]["mode"], "acceptEdits", "{trouble}");
+        f.idle().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raise_the_cli_refuses_changes_nothing_in_the_running_turn() {
+    let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+    f.file("refuse");
+    f.send("RAISE", "acceptEdits", "c-1");
+    f.until_lines("inputs.jsonl", "the turn", 1, |_| true).await;
+    f.change_mode("bypassPermissions").await;
+    f.file("go");
+    f.r2_waits_on_a_card().await;
+    f.idle().await;
+}
+
+/// Hooks of one call stand aside in different modes: a change between two of them must not leave none asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_between_one_calls_hooks_leaves_one_of_them_asking() {
+    for (word, from, to) in [("TWO-HOOKS-SMART", "acceptEdits", "bypassPermissions"), ("TWO-HOOKS-BYPASS", "bypassPermissions", "acceptEdits")] {
+        let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+        set_limits_in_bypass(&f.server, true);
+        f.send(word, from, "c-1");
+        f.until_lines("answers.jsonl", "the first hook", 1, |_| true).await;
+        let picked = f.pick(to);
+        f.r2_waits_on_a_card().await;
+        picked.await.unwrap();
+        f.idle().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowering_picked_between_turns_holds_for_a_message_sent_at_once() {
+    let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+    f.send("one", "bypassPermissions", "c-1");
+    f.until("done", |e| e["type"] == "done").await;
+    f.idle().await;
+    let picked = f.pick("acceptEdits");
+    f.send("two", "acceptEdits", "c-2");
+    f.r2_waits_on_a_card().await;
+    picked.await.unwrap();
+    f.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowering_picked_while_a_retry_is_starting_its_cli_reaches_it() {
+    let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+    crate::accounts::seed_claude_account(&f.server, "acc", "token-old");
+    f.send("RETRY", "bypassPermissions", "c-1");
+    f.until_lines("inputs.jsonl", "the first CLI", 1, |_| true).await;
+    f.file("hold-init");
+    crate::accounts::seed_claude_account(&f.server, "acc", "token-new");
+    f.file("go-401");
+    f.until_lines("controls.jsonl", "both CLIs' starts", 2, |l| l["subtype"] == "initialize").await;
+    let picked = f.pick("acceptEdits");
+    f.until_live("the pick", |live| live.wanted() == "acceptEdits").await;
+    f.file("go");
+    f.r2_waits_on_a_card().await;
+    picked.await.unwrap();
+    f.idle().await;
+}
+
+/// A message pushed into the running CLI carries the mode that was in force then, not the one picked since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steered_message_does_not_write_its_mode_over_a_later_lowering() {
+    let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+    f.steer_then_lower("STEER").await;
+    f.file("go");
+    f.r2_waits_on_a_card().await;
+    assert_eq!(f.chat.state()["permissionMode"], "acceptEdits");
+    assert_eq!(f.stored_mode(), "acceptEdits");
+    f.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cli_rebuilt_after_a_steered_message_stays_in_the_lower_mode() {
+    let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+    crate::accounts::seed_claude_account(&f.server, "acc", "token-old");
+    f.steer_then_lower("STEER-401").await;
+    f.file("go");
+    crate::accounts::seed_claude_account(&f.server, "acc", "token-new");
+    f.file("go-401");
+    f.until_lines("inputs.jsonl", "the new CLI's prompt", 2, |_| true).await;
+    assert_eq!(f.live().unwrap().wanted(), "acceptEdits");
+    f.r2_waits_on_a_card().await;
+    assert_eq!(f.stored_mode(), "acceptEdits");
+    f.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bypass_message_sent_while_the_raise_is_unanswered_does_not_join_the_smart_turn() {
+    let mut f = fixture_with("claude", FAKE_HELD_CLAUDE).await;
+    f.send("PENDING-BYPASS", "acceptEdits", "c-1");
+    f.until_lines("inputs.jsonl", "the turn", 1, |_| true).await;
+    let raise = f.pick("bypassPermissions");
+    f.until_lines("controls.jsonl", "the raise", 1, |l| l["subtype"] == "set_permission_mode").await;
+    f.send("two", "bypassPermissions", "c-2");
+    f.until("the message queued", |e| e["type"] == "queue_state" && e["queue"].as_array().is_some_and(|q| !q.is_empty())).await;
+    f.file("go-ask");
+    let card = f.until("a card or the turn's end", |e| e["type"] == "approval_request" || e["type"] == "done").await;
+    assert_eq!(card["type"], "approval_request", "the call ran unasked");
+    approve(&f, &card).await;
+    f.until_lines("answers.jsonl", "the card's answer", 1, |_| true).await;
+    assert_eq!(f.lines("users.jsonl").len(), 1, "the message reached a CLI still in Smart");
+    f.file("go");
+    raise.await.unwrap();
+    f.until_lines("users.jsonl", "the message", 2, |_| true).await;
+    f.idle().await;
+    assert_eq!(f.stored_mode(), "bypassPermissions");
 }
