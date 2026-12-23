@@ -324,9 +324,26 @@ pub struct Connection {
 
 #[derive(Default)]
 struct Waiters {
-    pending: HashMap<String, oneshot::Sender<Value>>,
+    pending: HashMap<String, Waiter>,
     /// The CLI's output ended or its connection went: no answer can come any more.
     closed: bool,
+}
+
+struct Waiter {
+    answer: oneshot::Sender<Value>,
+    /// Run by the reader when the CLI accepts the request, before it reads the CLI's next frame.
+    accepted: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Waiter {
+    fn deliver(self, response: &Value) {
+        if response["subtype"] == "success" {
+            if let Some(accepted) = self.accepted {
+                accepted();
+            }
+        }
+        let _ = self.answer.send(response.clone());
+    }
 }
 
 /// Who is waiting for which `control_response`. Whoever reads the CLI's output hands each answer over (`receive`).
@@ -335,19 +352,19 @@ pub(crate) struct ControlRouter(Arc<Mutex<Waiters>>);
 
 impl ControlRouter {
     /// Registers a waiter, unless nothing can answer it any more.
-    fn wait(&self, id: &str) -> Option<oneshot::Receiver<Value>> {
+    fn wait(&self, id: &str, accepted: Option<Box<dyn FnOnce() + Send>>) -> Option<oneshot::Receiver<Value>> {
         let mut waiters = self.0.lock().unwrap();
         if waiters.closed {
             return None;
         }
         let (tx, rx) = oneshot::channel();
-        waiters.pending.insert(id.to_owned(), tx);
+        waiters.pending.insert(id.to_owned(), Waiter { answer: tx, accepted });
         Some(rx)
     }
     fn forget(&self, id: &str) {
         self.0.lock().unwrap().pending.remove(id);
     }
-    fn take(&self, id: &str) -> Option<oneshot::Sender<Value>> {
+    fn take(&self, id: &str) -> Option<Waiter> {
         self.0.lock().unwrap().pending.remove(id)
     }
     /// Fails every waiter (their senders are dropped) and refuses new ones.
@@ -379,9 +396,19 @@ impl Controller {
     /// One control request, answered with its `response` or the CLI's `error`. `cancel_on_drop` sends
     /// `control_cancel_request` when the caller gives up first (the SDK does so for an aborted request).
     pub(crate) async fn request(&self, request: Value, cancel_on_drop: bool) -> io::Result<Value> {
+        self.ask(request, cancel_on_drop, None).await
+    }
+
+    /// [`Controller::request`], with `accepted` run by the reader of the CLI's output the moment it reads that the CLI
+    /// accepted: what the CLI writes next is already handled with it done.
+    pub(crate) async fn request_then(&self, request: Value, cancel_on_drop: bool, accepted: impl FnOnce() + Send + 'static) -> io::Result<Value> {
+        self.ask(request, cancel_on_drop, Some(Box::new(accepted))).await
+    }
+
+    async fn ask(&self, request: Value, cancel_on_drop: bool, accepted: Option<Box<dyn FnOnce() + Send>>) -> io::Result<Value> {
         let closed = || io::Error::new(io::ErrorKind::UnexpectedEof, "Claude closed its output");
         let id = uuid::Uuid::new_v4().to_string();
-        let rx = self.router.wait(&id).ok_or_else(closed)?;
+        let rx = self.router.wait(&id, accepted).ok_or_else(closed)?;
         /// Forgets the waiter if the caller gives up, and then tells the CLI, once the request itself is written.
         struct Waiting<'a> {
             owner: &'a Controller,
@@ -655,7 +682,7 @@ impl Connection {
             if frame["type"] == "control_response" {
                 let waiter = frame["response"]["request_id"].as_str().and_then(|id| self.router.0.take(id));
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(frame["response"].clone());
+                    waiter.deliver(&frame["response"]);
                     continue;
                 }
             }
