@@ -87,7 +87,8 @@ export function MarkdownRenderer({ content, projectName, className = "", codeAct
     projectName, codeActions, isStreaming, assistantContent, card, openFileOrSearch,
     openImageOverlay: openImageOverlayFn,
     openDiagramOverlay: openDiagramOverlayFn,
-  }), [projectName, codeActions, isStreaming, assistantContent, card, openFileOrSearch, openImageOverlayFn, openDiagramOverlayFn]);
+    source,
+  }), [projectName, codeActions, isStreaming, assistantContent, card, openFileOrSearch, openImageOverlayFn, openDiagramOverlayFn, source]);
 
   return (
     <MdContext.Provider value={ctx}>
