@@ -397,6 +397,7 @@ async fn run() -> storage::Result<()> {
         let path = storage::db_path(&home).map_err(|e| e.to_string())?;
         database::backup::backup_db_sync(database::backup::BackupReason::Premigrate, database::backup::BackupOptions::for_path(&path)).map(|b| b.path)
     });
+    memory::fold_dirs::at_start(&home);
     chat::sdk_host::init(chat::sdk_host::switch_in(&db), home.clone());
     chat::sdk_host::start_if_on();
     let listener = bound.expect("bound above unless the token door, which returned");

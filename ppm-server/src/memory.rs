@@ -4,6 +4,7 @@ pub(crate) mod embedder;
 pub(crate) mod host;
 pub(crate) mod status;
 mod bounded;
+pub(crate) mod fold_dirs;
 pub(crate) mod index;
 pub(crate) mod store;
 pub(crate) mod search;

@@ -263,7 +263,7 @@ fn check_revision(existing: &Record, expected: Option<&str>, required: bool) -> 
     ))
 }
 
-fn new_id(dir: &Path) -> String {
+pub(super) fn new_id(dir: &Path) -> String {
     loop {
         let id = format!("m-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         if !dir.join(format!("{id}.md")).exists() {
