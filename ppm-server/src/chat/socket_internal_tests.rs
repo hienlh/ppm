@@ -452,11 +452,14 @@ fn started_windows(st: &Setup) -> Vec<Value> {
 /// Sends a person's message and waits for its turn to end; panics on an error frame. Answers the turn's `done`.
 async fn person_turn(chat: &DeliveryChat, events: &mut broadcast::Receiver<Value>, id: &str) -> Value {
     chat.submit(json!({"type":"message","content":"hi","permissionMode":"default","clientMessageId":id,"_fromUserSocket":true})).unwrap();
+    // Only the `done` after this message's own `turn_started` is its result: an earlier turn's events may still be queued.
+    let mut started = false;
     loop {
         let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
         match ev["type"].as_str() {
-            Some("error") => panic!("the turn ended in an error: {ev}"),
-            Some("done") => return ev,
+            Some("turn_started") if ev["clientMessageId"] == id => started = true,
+            Some("error") if started => panic!("the turn ended in an error: {ev}"),
+            Some("done") if started => return ev,
             _ => {}
         }
     }
@@ -475,7 +478,6 @@ async fn a_cli_opened_without_1m_is_never_taken_for_a_1m_turn() {
     let server = st.server.clone();
     let sid = new_chat(&server);
     let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
-    let mut events = chat.events();
     for _ in 0..2 {
         let mut request = Request::new("member turn", Origin::Scheduler);
         request.mode = Some("default".into());
@@ -484,10 +486,7 @@ async fn a_cli_opened_without_1m_is_never_taken_for_a_1m_turn() {
         assert!(outcome.ok, "{outcome:?}");
     }
     assert_eq!(started_models(&st), ["claude-opus-5-6"], "two 1M-off messages, one CLI");
-    // Once that CLI is parked between turns (a message sent while its turn is still closing goes into it as TS pushes
-    // into a live stream), the chat's 1M turn must not take it. `live().running` reads false through an internal turn,
-    // so the test waits out the closing turn instead.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut events = chat.events();
     let done = person_turn(&chat, &mut events, "person-1").await;
     assert_eq!(started_models(&st), ["claude-opus-5-6", "claude-opus-5-6[1m]"], "the 1M turn got its own CLI; its done: {done}");
     let windows = started_windows(&st);
