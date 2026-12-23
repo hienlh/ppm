@@ -3,17 +3,28 @@
 // <name>` resolves the main package, its platform package and its dependencies the way it does against the real
 // registry, with no network. Anything it does not hold is a 404 (npm skips an optional dependency it cannot get).
 //
-//   bun tests/packaging/fake-npm-registry.mjs <tarball dir> <port> [--writable]
+//   bun tests/packaging/fake-npm-registry.mjs <tarball dir> <port> [--writable] [--passthrough] [--withhold <name,…>]
+//     [--slow <path text>=<ms>]
 //
 // `--writable` (npm-publish.sh's test) also takes `npm publish`: a PUT with a bearer token adds the version and moves
 // the dist-tag it names, a version it already has is refused as the real registry refuses it (403), and every publish
 // is logged as `published <name>@<version> <tag>` on stdout, in order.
+//
+// `--passthrough` (npm-selfheal-e2e.sh) reads, GET only, what it does not hold from registry.npmjs.org: other
+// packages, their tarballs, and the real versions of a package it holds, merged under its own (its own win, and its
+// own `latest`). Tarball URLs in what it passes on point back here, so npm needs no proxy. `--withhold` names packages
+// answered 404 whatever the real registry has: a platform package npm has not got yet.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const [dir, port, mode] = process.argv.slice(2);
-const writable = mode === "--writable";
+const [dir, port, ...flags] = process.argv.slice(2);
+const writable = flags.includes("--writable");
+const passthrough = flags.includes("--passthrough");
+const withheld = new Set(flags.includes("--withhold") ? (flags[flags.indexOf("--withhold") + 1] ?? "").split(",").filter(Boolean) : []);
+// `--slow <text>=<ms>`: answers whose path contains <text> wait <ms> first (a slow install, for timeout tests).
+const [slowText, slowMs] = flags.includes("--slow") ? (flags[flags.indexOf("--slow") + 1] ?? "").split("=") : [];
+const UPSTREAM = "https://registry.npmjs.org";
 const packuments = new Map();
 const tarballs = new Map();
 
@@ -38,16 +49,37 @@ for (const file of readdirSync(dir).filter((f) => f.endsWith(".tgz"))) {
 Bun.serve({
   hostname: "127.0.0.1",
   port: Number(port),
+  // Bun closes a connection idle for 10 s by default; a --slow answer must outlast that (255 s is the most Bun allows).
+  idleTimeout: slowText ? 255 : 10,
   async fetch(req) {
     const path = decodeURIComponent(new URL(req.url).pathname);
+    if (slowText && path.includes(slowText)) await Bun.sleep(Number(slowMs));
     if (req.method === "PUT" && writable) return publish(path.slice(1), req);
     if (tarballs.has(path)) return new Response(tarballs.get(path), { headers: { "content-type": "application/octet-stream" } });
+    const notFound = () => new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: { "content-type": "application/json" } });
+    const name = path.slice(1).replace(/\/-\/.*$/, "");
+    if (withheld.has(name)) return notFound();
     const doc = packuments.get(path.slice(1));
+    if (doc && !passthrough) return Response.json(doc);
+    if (passthrough && req.method === "GET") return fromUpstream(req, path, doc);
     if (doc) return Response.json(doc);
-    return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: { "content-type": "application/json" } });
+    return notFound();
   },
 });
-console.log(`fake registry on ${port}: ${[...packuments.keys()].join(", ")}`);
+console.log(`fake registry on ${port}: ${[...packuments.keys()].join(", ")}${passthrough ? " (+ registry.npmjs.org, read only)" : ""}${withheld.size ? `; withheld: ${[...withheld].join(", ")}` : ""}`);
+
+/** `--passthrough`: the real registry's answer, its tarball URLs pointed here, merged under a packument held here. */
+async function fromUpstream(req, path, own) {
+  // A scoped packument is asked for as `@scope%2fname`; a tarball keeps its plain path.
+  const upstreamPath = path.includes("/-/") ? path : path.replace(/^\/(@[^/]+)\//, "/$1%2f");
+  const res = await fetch(`${UPSTREAM}${upstreamPath}`, { headers: { accept: own ? "application/json" : (req.headers.get("accept") ?? "*/*") } });
+  const type = res.headers.get("content-type") ?? "application/octet-stream";
+  if (!type.includes("json")) return new Response(await res.arrayBuffer(), { status: res.status, headers: { "content-type": type } });
+  const text = (await res.text()).replaceAll(`${UPSTREAM}/`, `http://127.0.0.1:${port}/`);
+  if (!own) return new Response(text, { status: res.status, headers: { "content-type": type } });
+  const real = res.ok ? JSON.parse(text) : { versions: {}, "dist-tags": {} };
+  return Response.json({ ...own, versions: { ...real.versions, ...own.versions }, "dist-tags": { ...real["dist-tags"], ...own["dist-tags"] } });
+}
 
 async function publish(name, req) {
   const refuse = (status, error) => Response.json({ error }, { status });

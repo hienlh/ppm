@@ -53,7 +53,7 @@ export const PLATFORMS = {
   "darwin-x64": { os: "darwin", cpu: "x64", exe: "" },
   "win32-x64": { os: "win32", cpu: "x64", exe: ".exe" },
 } as const;
-type Platform = keyof typeof PLATFORMS;
+export type Platform = keyof typeof PLATFORMS;
 
 /** The command the main package installs: the TS build's, so scripts and habits keep working (anh, 2026-12-09). */
 const BIN_NAME = "ppm";
@@ -177,27 +177,48 @@ function requireReleasableBinary(path: string, what: string) {
   }
 }
 
-function shim(name: string, platforms: Platform[]): string {
+/**
+ * The main package's copy of `scripts/npm-launcher/missing-platform-selfheal.cjs`: what a launcher runs when this
+ * machine has no binary (none built for it, or npm installed the main package without its platform package).
+ */
+export const SELFHEAL_FILE = "bin/missing-platform-selfheal.cjs";
+const SELFHEAL_SOURCE = join(repo, "scripts/npm-launcher/missing-platform-selfheal.cjs");
+
+/** The two sentences a launcher says when it has no binary, as JS expressions over `key` and `entry`. */
+const noBuildProblem = (name: string, version: string) =>
+  `"${name} ${version} has no prebuilt binary for " + key + " (built: " + Object.keys(PLATFORMS).join(", ") + ")"`;
+const notInstalledProblem = (version: string) =>
+  `entry[0] + "@${version} is not installed (npm skipped the optional dependency: --omit=optional, or the registry did not have it yet)"`;
+
+function shim(name: string, version: string, platforms: Platform[]): string {
   const table = Object.fromEntries(platforms.map((p) => [`${PLATFORMS[p].os} ${PLATFORMS[p].cpu}`, [`${name}-${p}`, `ppm${PLATFORMS[p].exe}`]]));
   return `#!/usr/bin/env bun
 "use strict";
 // Runs the ppm binary from this machine's platform package (an optionalDependency of ${name}).
 const { spawnSync } = require("node:child_process");
+const { join } = require("node:path");
 const PLATFORMS = ${JSON.stringify(table, null, 2)};
 const key = process.platform + " " + process.arch;
 const entry = PLATFORMS[key];
-if (!entry) {
-  console.error("ppm: ${name} has no prebuilt binary for " + key + " (built: " + Object.keys(PLATFORMS).join(", ") + ")");
-  process.exit(1);
-}
 let bin;
-try {
-  bin = require.resolve(entry[0] + "/" + entry[1]);
-} catch {
-  console.error("ppm: " + entry[0] + " is not installed (npm skips optional dependencies with --omit=optional). Reinstall: npm install -g ${name}");
-  process.exit(1);
+let args = process.argv.slice(2);
+let env = process.env;
+// No binary for this machine: go back to the last TS release once, and run its \`ppm\` instead (${SELFHEAL_FILE}).
+function noBinary(problem) {
+  const healed = require("./missing-platform-selfheal.cjs").heal({ packageRoot: join(__dirname, ".."), installedVersion: "${version}", problem, entry: "bin", args });
+  if (healed.exitCode !== undefined) process.exit(healed.exitCode);
+  [bin, ...args] = healed.run;
+  env = healed.env;
 }
-const result = spawnSync(bin, process.argv.slice(2), { stdio: "inherit", windowsHide: false });
+if (!entry) noBinary(${noBuildProblem(name, version)});
+else {
+  try {
+    bin = require.resolve(entry[0] + "/" + entry[1]);
+  } catch {
+    noBinary(${notInstalledProblem(version)});
+  }
+}
+const result = spawnSync(bin, args, { stdio: "inherit", windowsHide: false, env });
 if (result.error) {
   console.error("ppm: could not start " + bin + ": " + result.error.message);
   process.exit(1);
@@ -218,31 +239,41 @@ process.exit(result.status === null ? 1 : result.status);
  *   what lets the supervisor rewrite a TS-era unit or plist to run the binary itself (ppm/95 T3); the binary reads both
  *   variables once at start and removes them, so none of its children inherits them.
  */
-export function tsEntryLauncher(name: string, platforms: Platform[], entry: string): string {
+export function tsEntryLauncher(name: string, version: string, platforms: Platform[], entry: string): string {
   const table = Object.fromEntries(platforms.map((p) => [`${PLATFORMS[p].os} ${PLATFORMS[p].cpu}`, [`${name}-${p}`, `ppm${PLATFORMS[p].exe}`]]));
+  const up = "../".repeat(entry.split("/").length - 1);
   return `// ${entry} of ${name}: TS 0.27 installs started PPM from this file under bun, and their autostart units still do.
 // It runs the Rust build's binary from this machine's platform package (an optionalDependency of ${name}).
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { constants } from "node:os";
+import { join } from "node:path";
 
 const PLATFORMS: Record<string, [string, string]> = ${JSON.stringify(table, null, 2)};
 const key = process.platform + " " + process.arch;
 const entry = PLATFORMS[key];
-if (!entry) {
-  console.error("ppm: ${name} has no prebuilt binary for " + key + " (built: " + Object.keys(PLATFORMS).join(", ") + ")");
-  process.exit(1);
+const load = createRequire(import.meta.url);
+let bin = "";
+let args = process.argv.slice(2);
+let env: Record<string, string | undefined> = { ...process.env, PPM_SHIM_PID: String(process.pid), PPM_SHIM_ENTRY: import.meta.path };
+// No binary for this machine: go back to the last TS release once, and run this same file of it (${SELFHEAL_FILE}).
+function noBinary(problem: string): void {
+  const healed = load("${up}${SELFHEAL_FILE}").heal({ packageRoot: join(import.meta.dir, "${up || "."}"), installedVersion: "${version}", problem, entry: import.meta.path, args });
+  if (healed.exitCode !== undefined) process.exit(healed.exitCode);
+  [bin, ...args] = healed.run;
+  env = healed.env;
 }
-let bin: string;
-try {
-  bin = createRequire(import.meta.url).resolve(entry[0] + "/" + entry[1]);
-} catch {
-  console.error("ppm: " + entry[0] + " is not installed (optional dependencies were skipped). Reinstall: npm install -g ${name}");
-  process.exit(1);
+if (!entry) noBinary(${noBuildProblem(name, version)});
+else {
+  try {
+    bin = load.resolve(entry[0] + "/" + entry[1]);
+  } catch {
+    noBinary(${notInstalledProblem(version)});
+  }
 }
-const child = spawn(bin, process.argv.slice(2), {
+const child = spawn(bin, args, {
   stdio: "inherit",
-  env: { ...process.env, PPM_SHIM_PID: String(process.pid), PPM_SHIM_ENTRY: import.meta.path },
+  env,
   windowsHide: true,
 });
 const FORWARDED: NodeJS.Signals[] = process.platform === "win32" ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP", "SIGUSR1", "SIGUSR2"];
@@ -268,6 +299,21 @@ child.on("exit", (code, signal) => {
   process.exit(code ?? 1);
 });
 `;
+}
+
+/**
+ * The main package's launchers in folder `main`: `bin/ppm.js`, the TS entry files, and the self-heal they call when
+ * this machine has no binary. Also used by tests/packaging/selfheal-repack-main.ts on an already packed main package.
+ */
+export function writeLaunchers(main: string, name: string, version: string, platforms: Platform[]) {
+  mkdirSync(join(main, "bin"), { recursive: true });
+  writeFileSync(join(main, "bin/ppm.js"), shim(name, version, platforms));
+  chmodSync(join(main, "bin/ppm.js"), 0o755);
+  copyFileSync(SELFHEAL_SOURCE, join(main, SELFHEAL_FILE));
+  for (const entry of TS_ENTRY_FILES) {
+    mkdirSync(dirname(join(main, entry)), { recursive: true });
+    writeFileSync(join(main, entry), tsEntryLauncher(name, version, platforms, entry));
+  }
 }
 
 /** The scripts the server runs with bun, bundled with everything they import (`app_files::script` finds them). */
@@ -384,6 +430,10 @@ Agent SDK. Claude chats, extensions, DOCX previews, chat drafts and spec views r
 (1.3.11 or newer; 1.4.4 or newer on Windows), which must be on \`PATH\`.
 
 Then \`ppm init\` and \`ppm start\`.
+
+If this machine has no build (no \`${name}-<platform>\` package for it, or npm could not get it), \`ppm\` installs
+the last 0.27 release instead, with the same package manager, and starts it; your data is not touched. See
+docs/upgrade-from-0.27.md in the repository.
 `;
 
 function copyLegal(dir: string) {
@@ -443,13 +493,7 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
   }
 
   const main = join(root, stem(name));
-  mkdirSync(join(main, "bin"), { recursive: true });
-  writeFileSync(join(main, "bin/ppm.js"), shim(name, platforms));
-  chmodSync(join(main, "bin/ppm.js"), 0o755);
-  for (const entry of TS_ENTRY_FILES) {
-    mkdirSync(dirname(join(main, entry)), { recursive: true });
-    writeFileSync(join(main, entry), tsEntryLauncher(name, platforms, entry));
-  }
+  writeLaunchers(main, name, version, platforms);
   for (const [file, source] of Object.entries(TS_IMPORT_STANDINS)) {
     mkdirSync(dirname(join(main, file)), { recursive: true });
     writeFileSync(join(main, file), source);

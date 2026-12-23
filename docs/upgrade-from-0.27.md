@@ -247,3 +247,59 @@ to rename `ppm-rs.db` (with its `-wal` and `-shm`) aside to import 0.27's data a
 `ppm stop --kill` if it keeps restarting).
 
 `tests/packaging/ts-adopt-real.sh` and the e2e of ppm/394 (upgrade → way back → upgrade) check this chain.
+
+## No 0.28 build for this machine: PPM goes back to 0.27.4 by itself
+
+0.27.0–0.27.3 offer 0.28 to any machine, including one 0.28 has no build for (Linux arm64 at 0.28.0). npm then
+installs the main package and skips the platform package, and the same happens anywhere while the registry has the
+main package but not yet the platform package. 0.28's launchers (`bin/ppm.js`, and `src/services/supervisor.ts` /
+`src/index.ts`, which 0.27's autostart runs) would have nothing to start.
+
+Instead they call `bin/missing-platform-selfheal.cjs` (source: `scripts/npm-launcher/missing-platform-selfheal.cjs`).
+It reinstalls by itself only for a command that starts PPM (`ppm start`, the supervisor's `__supervise__` that 0.27's
+units and self-replace run, Windows' `__ensure_supervisor__`) on a machine that already has 0.27 data (`ppm.db` or
+`ppm.<profile>.db` in the PPM folder):
+- a read-only command (`--version`, `--help`, `status`, `logs`, no argument) prints "0.28 has no build for this machine
+  yet. PPM 0.27.4 runs here: npm install -g @hienlh/ppm@0.27.4" (or the bun command) on stderr and exits 0;
+  `--version` still prints the installed version on stdout;
+- any other command prints the same and "this command did not run", exit 1;
+- `ppm start` on a fresh machine (no 0.27 data) prints the same install command, then "ppm init, ppm start", and
+  exits 1. Nothing is written there. `scripts/install.sh` already picks 0.27.4 on such a machine.
+
+On an upgrade machine, a start:
+
+1. It installs `@hienlh/ppm@0.27.4` (or the exact version in `PPM_SELFHEAL_VERSION`) with the manager that installed
+   this copy, decided as 0.27.3+ decides it: bun's global folder means `bun install -g`, an npm prefix (with npm's
+   `ppm` launcher in it) means that prefix's npm with `npm_config_prefix` set.
+2. It then runs the same entry of 0.27.4 with the same arguments: `ppm start` stays `ppm start`, and the supervisor
+   the autostart unit asked for is 0.27.4's supervisor, so the service comes back as it was.
+3. It prints and logs (`[selfheal]` in `ppm.log`) "0.28 has no build for this machine yet; PPM went back to 0.27.4",
+   writes `selfheal-0.28.json` in the PPM folder (from, to, method, result), and leaves a `.restart-reason` so
+   0.27.4's restart news gives the same reason.
+
+When it is started as the supervisor of 0.27's own upgrade, it first keeps that hand-over waiting: it writes its PID
+into `status.json` (0.27.0–0.27.3 kill a replacement that has not done so within 30 s), and under systemd asks for
+more start time (`EXTEND_TIMEOUT_USEC`; the 0.27 unit allows 60 s).
+
+The data is not touched: 0.28 never started, so the folder still holds 0.27's `ppm.db`. It does **not** heal, and
+prints the way back instead, exiting 1, when:
+- 0.28 data exists: `ppm-rs.db` or `ppm-rs.<profile>.db` in the PPM folder or in the real `~/.ppm` (whatever
+  `PPM_HOME` says, since the package serves the whole machine), or also `ppm.<profile>.db` in `PPM_RS_HOME` or
+  `~/.ppm-rs` (a `PPM_RS_HOME` that is the 0.27 folder itself is read like the PPM folder: 0.27's own `ppm.db` and
+  `ppm.<profile>.db` live there).
+  Follow "Going back to 0.27" above;
+- this copy is not an npm or bun global install, or `PPM_SELFHEAL_VERSION` is not an exact version below 0.28;
+- it already went back once from this 0.28 version, whatever came of it (failed, killed half-way, or worked and the
+  same version came back without its binary, as with npm's `omit=optional`): one heal per 0.28 version. Delete
+  `selfheal-0.28.json` to let it try again, or run the printed command;
+- it was started by a heal minutes ago (`PPM_SELFHEAL_FROM`), or a live process holds `selfheal-0.28.lock`.
+
+A refusal is written to `ppm.log` once (systemd repeats it every 3 s; the journal has each one).
+
+If the install is cut off (`systemctl stop`, a reboot), npm may leave the package half-replaced and the marker says
+the heal did not finish, so it is not retried: run `npm install -g @hienlh/ppm@0.27.4` (or `bun install -g …`) by
+hand, then `ppm start`. A lock left behind is taken over once its process is gone.
+
+Tests: `tests/unit/packaging/missing-platform-selfheal.test.ts` (the decision, npm/bun on Linux and Windows layouts),
+and `tests/packaging/npm-selfheal-e2e.sh` (in a container: 0.27.3 presses Upgrade to a 0.28.0 whose platform package
+is withheld, and ends on 0.27.4 with its data; then the refusals, for real).
