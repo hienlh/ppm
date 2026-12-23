@@ -51,6 +51,8 @@ export function useQueuedEdit({ queue, draftReady, draftLink, refused, start, st
   statusRef.current = status;
   // Asked for and not answered yet: the message is still waiting as it was, and shows as being edited meanwhile.
   const [pending, setPending] = useState(false);
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
   useEffect(() => {
     if (status !== "returned" && status !== "paused") setPending(false);
   }, [status]);
@@ -109,7 +111,9 @@ export function useQueuedEdit({ queue, draftReady, draftLink, refused, start, st
     setLink(null);
     const refusedNow = refusedRef.current;
     setRefusedEdit(false);
-    return statusRef.current === "editing" && !refusedNow ? current.id : undefined;
+    // An edit the server has not confirmed yet still replaces: this socket's start went out before this Send, and the
+    // server reads them in order, so it holds the message by then; refused, the replace is refused and the text returns.
+    return (statusRef.current === "editing" || pendingRef.current) && !refusedNow ? current.id : undefined;
   }, []);
   const view: QueuedEditView | null = link && refusedEdit ? "reading" : pending && (status === "returned" || status === "paused") ? "editing" : status;
   return { link, status: view, begin, cancel, dismiss, editAgain, consumeForSend };

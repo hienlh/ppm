@@ -225,6 +225,7 @@ Check this screenshot.`, images: [{ data: png, mediaType: "image/png" }], imageP
     const edit = row(a.pg, "tablet one").locator('[aria-label="Edit queued message"]');
     if (await edit.count()) await edit.click();
     await waitFor("held for the edit", () => entry(tab, "tablet one")?.editing === true);
+    await waitFor("the composer has its text", async () => (await composer(a.pg).inputValue()).includes("And the tablet one."));
     await composer(a.pg).fill("And the tablet one, in landscape.");
     await a.pg.waitForTimeout(1600); // the draft's debounced save
     await a.pg.reload();
@@ -322,6 +323,7 @@ Check this screenshot.`, images: [{ data: png, mediaType: "image/png" }], imageP
     const a = await page(`${base}/project/alpha/chat/claude/${stale}`, 1440, 900, hold);
     await row(a.pg, "Waiting words.").locator('[aria-label="Edit queued message"]').click();
     await waitFor("held for the edit", () => entry(stab, "Waiting words.")?.editing === true);
+    await waitFor("the tab shows it held", async () => (await row(a.pg, "Waiting words.").locator('[data-testid="queued-being-edited"]').count()) === 1);
     hold.queue = true; // the tab stops hearing about the queue
     stab.send({ type: "queue_edit_cancel", id: entry(stab, "Waiting words.").id });
     await waitFor("cancelled from another tab", () => !entry(stab, "Waiting words.").editing);

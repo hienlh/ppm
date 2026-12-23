@@ -111,7 +111,8 @@ it("Edit, Send and Cancel: only an edit that holds its message replaces it", asy
 it("never takes an edit back by itself: a draft whose message went back to waiting shows it and offers Edit again", async () => {
   const starts: [string, boolean | undefined][] = [];
   const out = { current: null as QueuedEdit | null };
-  const props = (since: number) => ({ queue: [q("a", "x")], draftReady: true, draftLink: { id: "a", since }, refused: null,
+  // Connected, as a tab that reloads or reconnects is: an older hook took the edit back then.
+  const props = (since: number) => ({ queue: [q("a", "x")], isConnected: true, draftReady: true, draftLink: { id: "a", since }, refused: null,
     start: (id: string, reclaim?: boolean) => starts.push([id, reclaim]), stop: () => {}, out });
   view = await mount(<Probe {...props(Date.now() - 60_000)} />);
   expect(starts).toEqual([]);
@@ -167,4 +168,15 @@ it("says the edit time ran out and offers to edit again", async () => {
   expect(view.container.textContent).toContain("The edit time ran out; the original is paused in the queue");
   await click([...view.container.querySelectorAll("button")].find((b) => b.textContent === "Edit again")!);
   expect(calls).toEqual(["again"]);
+});
+
+it("a Send right after Edit, before the server confirmed it, still replaces", async () => {
+  const out = { current: null as QueuedEdit | null };
+  const props = { queue: [q("a", "x")], draftReady: true, draftLink: null, refused: null, start: () => {}, stop: () => {}, out };
+  view = await mount(<Probe {...props} />);
+  const { act } = await import("react");
+  await act(async () => out.current!.begin("a"));
+  let replaces: string | undefined;
+  await act(async () => { replaces = out.current!.consumeForSend(); });
+  expect(replaces).toBe("a");
 });
