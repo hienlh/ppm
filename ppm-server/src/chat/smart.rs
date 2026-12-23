@@ -20,6 +20,7 @@ use crate::{
     },
     Server,
 };
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -134,7 +135,7 @@ fn names_server_and_tool(rest: &str) -> bool {
 
 /// `smartDecisionFor`: `None` when Smart does not apply and the card flow stays as it was (the PPM
 /// Assistant's chats, an extension-bound chat, a Design chat outside Bypass, questions, and Bypass
-/// with the always-ask limits off).
+/// with the always-ask limits off outside a Design chat).
 pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &str, input: &Value) -> Option<SmartDecision> {
     if matches!(tool, "AskUserQuestion" | "ExitPlanMode") || chat.bound_by_extension {
         return None;
@@ -151,7 +152,7 @@ pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &s
         }
     };
     let bypass = chat.mode == Some("bypassPermissions");
-    if bypass && !hard_limits_in_bypass(&db) {
+    if bypass && !bypass_stops_at_limits(Some(&db), chat.design) {
         return None;
     }
     if chat.design && !bypass {
@@ -169,10 +170,17 @@ pub(crate) fn smart_decision_for(server: &Server, chat: &SmartChat<'_>, tool: &s
     Some(decide_smart(&facts, chat.mode, chat.provider == "codex")) // provider-lint: allow(TS chat-smart-approval.ts:61 `bypassAsksForEverything: chat.providerId === "codex"`)
 }
 
-/// `hardLimitsInBypass()` with the server's database: unreadable settings are Bypass as the user
-/// chose it, with no card.
-pub(crate) fn limits_in_bypass(server: &Server) -> bool {
-    crate::storage::open_known(&server.home, Some(server.db_id)).is_ok_and(|db| hard_limits_in_bypass(&db))
+/// Whether Bypass stops at the hard limits: the user's "Always-ask limits also in Bypass" switch
+/// (`hardLimitsInBypass()`), and always in a Design chat, whatever the switch says and whether or not
+/// it can be read (ppm/288, thẻ 9a62b3e2; TS follows the switch there too).
+fn bypass_stops_at_limits(db: Option<&Connection>, design: bool) -> bool {
+    design || db.is_some_and(hard_limits_in_bypass)
+}
+
+/// [`bypass_stops_at_limits`] with the server's database: outside a Design chat, unreadable settings
+/// are Bypass as the user chose it, with no card.
+pub(crate) fn limits_in_bypass(server: &Server, design: bool) -> bool {
+    bypass_stops_at_limits(crate::storage::open_known(&server.home, Some(server.db_id)).ok().as_deref(), design)
 }
 
 /// `claudeHardLimits` with the server's database: a call that cannot be checked is a hard limit, never

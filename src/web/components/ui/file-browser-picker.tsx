@@ -10,7 +10,7 @@ import {
   Home, Monitor, FileText, FolderPlus, Trash2,
   Download, ChevronRight, ArrowLeft, Search, Loader2, Clock, Eye, EyeOff,
 } from "@/lib/icons";
-import { cn } from "@/lib/utils";
+import { cn, folderName } from "@/lib/utils";
 import { FileIcon } from "@/lib/file-icons";
 import { formatRelativeTime, formatSize } from "@/components/os-explorer/format-file-meta";
 
@@ -280,7 +280,7 @@ export function FileBrowserPicker({
                     className="flex items-center gap-2 w-full px-2 py-1 text-xs rounded-md hover:bg-surface-hover text-left truncate"
                   >
                     <Clock className="size-3 shrink-0" />
-                    <span className="truncate">{rp.split("/").pop()}</span>
+                    <span className="truncate">{folderName(rp) || rp}</span>
                   </button>
                 ))}
               </>

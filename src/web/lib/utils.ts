@@ -10,6 +10,11 @@ export function basename(filePath: string): string {
   return filePath.split(/[/\\]/).pop() ?? filePath;
 }
 
+/** The last folder of a host path, `/` or `\`, trailing separators aside; a drive root is its letter. */
+export function folderName(path: string): string {
+  return basename(path.replace(/[/\\]+$/, ""));
+}
+
 /**
  * A short random id: 8 characters, not a UUID. Works on plain HTTP, where `crypto.randomUUID`
  * does not exist; `uuidV4()` in `device-id.ts` makes a real one.

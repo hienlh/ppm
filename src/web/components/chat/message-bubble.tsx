@@ -90,6 +90,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
     return (
       <UserBubble
         content={message.content}
+        peer={message.peer}
         messageId={message.id}
         prompt={prompt}
         turn={prompt ? message : undefined}

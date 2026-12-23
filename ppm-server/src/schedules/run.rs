@@ -359,7 +359,7 @@ async fn drive_codex(
             schedule.get("permission_mode").filter(|v| !v.is_null()),
             None,
             false,
-            crate::chat::smart::limits_in_bypass(s),
+            crate::chat::smart::limits_in_bypass(s, false),
         )
         .map_err(|e| e.1)?;
 
@@ -410,6 +410,8 @@ async fn drive_codex(
         }
         let method = if let Some(ref thread_id) = target.provider_id_on_disk {
             params["threadId"] = json!(thread_id);
+            // The history can pass the line limit of `codex.rs`, and nothing here reads it.
+            params["excludeTurns"] = json!(true);
             "thread/resume"
         } else {
             "thread/start"
@@ -801,6 +803,8 @@ for line in sys.stdin:
             .collect();
         let resume2 = frames2.iter().find(|f| f["method"] == "thread/resume").expect("expected thread/resume");
         assert_eq!(resume2["params"]["threadId"], "codex-thr-1");
+        assert_eq!(resume2["params"]["excludeTurns"], true);
+        assert!(ts1["params"].get("excludeTurns").is_none());
         {
             let db = server._db_anchor.lock().unwrap();
             let has_codex_row: bool = db

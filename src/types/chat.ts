@@ -652,6 +652,11 @@ export interface ChatMessage {
    * alone does not show, so it is never mistaken for a prompt (`shared/user-prompt-kind.ts`).
    */
   notPrompt?: boolean;
+  /**
+   * The sender and words of a message another Claude Code session sent with its own `SendMessage`, read by the server
+   * from the record's `origin`. `content` stays as recorded.
+   */
+  peer?: { name: string; text: string };
 }
 
 /**

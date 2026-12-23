@@ -148,7 +148,7 @@ impl Client {
             let end = buf.iter().position(|b| *b == b'\n');
             let n = end.unwrap_or(buf.len());
             if n + self.partial.len() > 50 * 1024 * 1024 {
-                return Err(io::Error::other("Codex frame exceeded 50 MiB"));
+                return Err(io::Error::other("Codex frame exceeded 50 MiB: Codex sent more data at once than PPM can read. Updating the Codex CLI may fix this."));
             }
             self.partial.extend_from_slice(&buf[..n]);
             self.output.consume(n + usize::from(end.is_some()));

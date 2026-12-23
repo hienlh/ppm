@@ -140,8 +140,9 @@ fn cli_from(override_cli: Option<OsString>, path_env: Option<&OsStr>, cwd: Optio
 }
 
 /// `<path> --version`'s first line, or why there is none. Bounded at 10 s.
-fn version(path: &Path) -> String {
-    let child = std::process::Command::new(path)
+pub(crate) fn version(path: &Path) -> String {
+    let mut command = std::process::Command::new(path);
+    let child = crate::platform::hide_console(&mut command)
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

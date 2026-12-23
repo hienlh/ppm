@@ -6217,11 +6217,11 @@ impl Turn {
             .filter(|e| crate::assistant::persona::EFFORT_LEVELS.contains(e))
             .map(str::to_owned);
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
-        let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
+        let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else { mode };
         // The mode the CLI's hooks read on every call: it can change while the CLI runs (`live_mode.rs`). A PPM Assistant
         // chat's and an extension-bound chat's mode is their policy's, never switched.
         let switchable = !restricted && policy.is_none();
-        let live = super::live_mode::LiveMode::new(selected_mode, mode, switchable, design);
+        let live = super::live_mode::LiveMode::new(selected_mode, mode, switchable);
         // The design policy as of each call: it follows the mode.
         let design_capable = switchable && design;
         self.state.lock().unwrap()["turnStop"]=Value::Null;
@@ -7626,7 +7626,7 @@ impl Turn {
                             }
                             let mut limit_hits = None;
                             if limit_hook {
-                                if tool_name.is_empty() || tool_name == "AskUserQuestion" || !live.is_bypass() || !super::smart::limits_in_bypass(&self.server) {
+                                if tool_name.is_empty() || tool_name == "AskUserQuestion" || !live.is_bypass() || !super::smart::limits_in_bypass(&self.server, design) {
                                     conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                     continue;
                                 }
@@ -8745,7 +8745,7 @@ impl Turn {
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         {let mut p=self.preview.lock().unwrap();p.live_mode=Some(live_mode_of(&self.project,active_mode));p.pending_live_mode=None;}
         // Bypass brings its commands to PPM for the hard limits only while the switch is on when the thread starts.
-        let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server);
+        let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server, design);
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
@@ -8807,8 +8807,8 @@ impl Turn {
         let fake_cli=test_cli_for(&self.cwd);
         #[cfg(not(test))]
         let fake_cli:Option<std::ffi::OsString>=None;
-        let mut rpc=match fake_cli {
-            Some(cli)=>crate::codex::Client::open_with_cli_env(&cli,&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
+        let mut rpc=match &fake_cli {
+            Some(cli)=>crate::codex::Client::open_with_cli_env(cli,&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
             None=>crate::codex::Client::open_scoped_with_env(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
         };
         if self.project!="__assistant__" {
@@ -8819,7 +8819,8 @@ impl Turn {
         }
         params["cwd"]=json!(self.cwd);
         if let Some(ref m) = effective_codex_model {params["model"]=json!(m);}
-        let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
+        // PPM reads history from the rollout; with it, the answer's one line can pass `codex.rs`'s limit.
+        let method=if let Some(t)=&thread {params["threadId"]=json!(t);params["excludeTurns"]=json!(true);"thread/resume"}else{"thread/start"};
         let response=rpc.request(method,params.clone()).await?;
         self.preview.lock().unwrap().model=effective_codex_model.clone().or_else(||response["model"].as_str().map(str::to_owned));
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
@@ -8969,7 +8970,10 @@ impl Turn {
                             let (server,path,cwd,thread)=(self.server.clone(),std::path::PathBuf::from(&dir),self.cwd.clone(),canonical.clone());
                             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
                             rpc.close().await;
-                            rpc=crate::codex::Client::open_scoped_with_env(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?;
+                            rpc=match &fake_cli {
+                                Some(cli)=>crate::codex::Client::open_with_cli_env(cli,&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
+                                None=>crate::codex::Client::open_scoped_with_env(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref(),&codex_env).await?,
+                            };
                             // The new app-server loads the new account's config: its MCP servers are read again.
                             if !is_assistant {
                                 if let Err(refused)=super::codex_mcp_approval::plan_prompts(&mut rpc,&self.cwd,&mut params).await {
@@ -8980,6 +8984,8 @@ impl Turn {
                             account=Some((next,dir));
                             pending.clear();steer_calls.clear();name_calls.clear();smart_waiting.clear();turn_error=None;
                             params["threadId"]=json!(canonical);
+                            // Set here too: a new chat's turn opened with `thread/start`, whose params have none.
+                            params["excludeTurns"]=json!(true);
                             rpc.request("thread/resume",params.clone()).await?;
                             let mut turn_params = json!({"threadId":canonical,"input":initial_input.clone()});
                             if let Some(ref model) = effective_codex_model {
@@ -15809,6 +15815,10 @@ mod agy_vault_tests;
 #[cfg(all(test, unix))]
 #[path = "live_mode_tests.rs"]
 mod live_mode_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_codex_resume_tests.rs"]
+mod codex_resume_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_phase_tests.rs"]
