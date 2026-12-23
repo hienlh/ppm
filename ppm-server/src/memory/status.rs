@@ -8,8 +8,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, path::Path};
 
+/// A project's folder name, as TypeScript PPM names it: on Windows two spellings of one folder share it.
 pub(crate) fn project_key(path: &str) -> String {
-    format!("{:x}", Sha256::digest(path.as_bytes()))[..16].to_owned()
+    key_for(path, cfg!(windows))
+}
+
+pub(super) fn key_for(path: &str, windows: bool) -> String {
+    format!("{:x}", Sha256::digest(crate::project_key::fold(path, windows).as_bytes()))[..16].to_owned()
 }
 
 fn unavailable(e: impl std::fmt::Display) -> api::Failure {
