@@ -48,13 +48,15 @@ pub(crate) enum Failure {
     LongContext,
 }
 
-/// The API refusing a long-context (`[1m]`) request on an account that has no access to it: a subscription without
-/// usage credits ("Usage credits are required for long context requests.", a 429 with the `rate_limit` code, CLI
-/// `extra-usage-required`), the CLI's own wording of it ("Usage credits required for 1M context"), or an account the
-/// long-context beta is not open to ("The long context beta is not yet available for this subscription.", a 400).
-/// Checked before the code: as a rate limit it cooled every account of the pool down in turn.
+/// The API refusing a long-context (`[1m]`) request on an account that has no access to it, in every phrasing CLI 2.1.357
+/// carries: a subscription without usage credits ("Usage credits are required for long context requests.", a 429 with
+/// the `rate_limit` code, CLI `extra-usage-required`), the same refusal for an API key or a login the CLI does not count
+/// as a subscriber's ("Extra usage is required for long context requests.", passed through as the API wrote it), the
+/// CLI's rewrite of either ("Usage credits required for 1M context"), its own "1M context is not available for your
+/// account", and an account the long-context beta is not open to ("The long context beta is not yet available for this
+/// subscription.", a 400). Checked before the code: as a rate limit it cooled every account of the pool down in turn.
 static LONG_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)credits?\s+(?:are\s+)?required\s+for\s+(?:long[\s-]context|1m\s+context)|long[\s-]context\s+beta[^\n]{0,80}not\s+(?:yet\s+)?available").unwrap()
+    Regex::new(r"(?i)(?:credits?\s+(?:are\s+)?|extra\s+usage\s+(?:is\s+)?)required\s+for\s+(?:long[\s-]context|1m\s+context)|long[\s-]context\s+beta[^\n]{0,80}not\s+(?:yet\s+)?available|1m\s+context\s+is\s+not\s+available").unwrap()
 });
 
 /// How long an account that refused a long-context request is kept off 1M: a turn on it starts without `[1m]` until then,
@@ -81,6 +83,10 @@ pub(crate) fn no_long_context(account: &str) -> bool {
 /// The line a chat shows when its turn goes on without 1M.
 pub(crate) const LONG_CONTEXT_FALLBACK: &str =
     "1M context is not available on this account; this chat continues with 200K (Settings → AI Provider → 1M Context Window)";
+
+/// The error a turn ends with when its retry without 1M was refused for long context too.
+pub(crate) const LONG_CONTEXT_REFUSED: &str =
+    "1M context is not available on this account, and the retry without 1M was refused as well. Turn 1M off in Settings → AI Provider → 1M Context Window, or choose another account.";
 
 static CODEX_AUTH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b401\b[^\n]{0,40}unauthori[sz]ed|unauthori[sz]ed[^\n]{0,40}\b401\b|\btoken_revoked\b|invalidated\s+oauth\s+token|refresh\s+token\s+(?:was|has\s+been)\s+(?:revoked|invalidated|already\s+used)|(?:log|sign)\s+(?:out\s+and\s+sign\s+)?in\s+again").unwrap()
@@ -725,10 +731,15 @@ mod tests {
     fn a_long_context_refusal_is_its_own_failure_not_a_rate_limit() {
         // The CLI's error record for the headerless 429 (`extra-usage-required`, code `rate_limit`), as the CLI writes it
         // and with the API's JSON body it may carry.
+        // Every phrasing CLI 2.1.357 carries: the API's two (a subscription's, and an API key's or a login the CLI does
+        // not count as a subscriber's, which passes through unchanged), the CLI's rewrite of either, and its own line.
         for text in [
             "Usage credits are required for long context requests.",
             "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Usage credits are required for long context requests.\"}}",
             "Usage credits required for 1M context",
+            "Extra usage is required for long context requests.",
+            "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Extra usage is required for long context requests.\"}}",
+            "1M context is not available for your account",
         ] {
             assert!(matches!(classify(&api_error("rate_limit", "stop_sequence", text)), Some(Failure::LongContext)), "{text}");
         }
