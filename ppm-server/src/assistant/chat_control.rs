@@ -391,7 +391,7 @@ mod card_withdrawal_tests {
     /// The user's answer to ANOTHER card, forwarded into the chat, never withdraws the card the chat waits on: it waits
     /// behind it. Real case (QL Nxsys, 23/12 10:48:48 UK): a database change card opened, the user pressed OK on an
     /// unrelated card two seconds later, and the database card was withdrawn. Words the user typed for the chat itself
-    /// (a reply with no card, Telegram words about a task) still withdraw it; words that answer it leave it to the answer.
+    /// (today only their Telegram words about a task, which carry no card) still withdraw it; words that answer it leave it to the answer.
     #[tokio::test]
     async fn a_card_answer_forwarded_into_the_chat_waits_behind_its_ppm_card_and_typed_words_withdraw_it() {
         let dir = tempfile::tempdir().unwrap();

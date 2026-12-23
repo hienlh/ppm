@@ -225,11 +225,13 @@ pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, abo
                 target_ids: vec![to.id.clone(), to.original.clone()],
                 target_project: to.project.clone(),
                 target_title: to.title.clone(),
+                delivery_id: delivery.clone(),
                 card_request_id: card.request_id,
                 card_kind: card.kind.into(),
                 card_title: card.title,
                 text_start: crate::chat::messages_behind_cards::text_start(&m.text),
                 at: crate::notifications::now_ms(),
+                seen: false,
             });
         }
     }
@@ -323,7 +325,7 @@ mod tests {
         assert_eq!(out["state"], "queued", "{out}");
         assert!(commands.try_recv().is_ok(), "the message reached the chat's queue");
         let why = out["waitingBehindCard"].as_str().expect("the sender hears why its message waits");
-        assert!(why.contains("ppm:db_execute") && why.contains("A PPM restart before then loses it"), "{why}");
+        assert!(why.contains("ppm:db_execute") && why.contains("A PPM restart before then drops it unread, and PPM tells you"), "{why}");
         assert!(!out.to_string().contains("UPDATE t SET"), "never the card's content");
         assert!(s.db_approvals.has("db-mm") && rx.try_recv().is_err(), "the card still waits");
         let status = s.card_withdrawals.behind.status(&s, &[mb]).unwrap();

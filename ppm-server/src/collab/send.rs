@@ -572,11 +572,13 @@ async fn call_inner(
                 target_ids: vec![to.id.clone(), to.original.clone()],
                 target_project: to.project.clone(),
                 target_title: to.title.clone(),
+                delivery_id: delivery.clone(),
                 card_request_id: card.request_id.clone(),
                 card_kind: card.kind.into(),
                 card_title: card.title.clone(),
                 text_start: crate::chat::messages_behind_cards::text_start(message),
                 at: crate::notifications::now_ms(),
+                seen: false,
             });
         }
         Ok::<_, Failure>((delivered, wait))

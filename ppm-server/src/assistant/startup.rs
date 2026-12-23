@@ -813,8 +813,11 @@ pub fn start(s: Server) -> Option<Arc<Started>> {
     if let Some(scans) = found.into_inner().unwrap().filter(|_| queued) {
         tell_managers_after_restart(s.clone(), start.restart.clone(), scans);
     }
-    // AI messages the last planned stop dropped while they waited behind a card: each sender is told once.
-    tokio::spawn(crate::chat::messages_behind_cards::tell_senders_after_restart(s.clone()));
+    // AI messages the last run dropped unread while they waited behind a card (killed, crashed or stopped): taken off the
+    // disk now, before any chat can send, and each sender told once, a few seconds apart.
+    if let Some(left) = crate::chat::messages_behind_cards::take_left_list(&s) {
+        tokio::spawn(crate::chat::messages_behind_cards::tell_senders_after_restart(s.clone(), left, crate::chat::messages_behind_cards::NOTE_GAP));
+    }
 
     // Order of the reference: watch, restart news, wake queue, digest.
     watch.start(lifecycle.subscribe());
@@ -1011,8 +1014,8 @@ pub fn stop() {
 /// stops the Telegram bridge, and tears down the Assistant wake services.
 pub(crate) async fn shutdown(s: &Server, trigger: &str) {
     record_clean_stop(s, trigger);
-    // Before any chat goes: the AI messages still waiting behind a card are lost with this run, so their senders are told
-    // at the next start.
+    // Before any chat goes: the list of AI messages still waiting behind a card is brought up to date for the next start
+    // (it is kept on disk as it changes, so a kill leaves it too).
     crate::chat::messages_behind_cards::record_on_shutdown(s);
     s.terminals.kill_all().await;
     crate::schedules::stop(s).await;

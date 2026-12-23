@@ -1510,5 +1510,23 @@ mod card_end_tests {
         TEST_WAIT_MS.lock().unwrap().remove(session);
         assert!(matches!(outcome, CardOutcome::TimedOut(_)), "{outcome:?}");
         assert_eq!(resolved_for_test(&id), vec![("expired", false)]);
+
+        // 4. The user declines it: that one is an answer, the user's Deny.
+        let task = propose();
+        let id = pending(&s, session).await;
+        let no = json!({"approved": false}).as_object().cloned();
+        let kdf = Arc::new(tokio::sync::Mutex::new(()));
+        let grants = Arc::new(VaultGrants::default());
+        let answered = s.vault.broker.answer(&id, no, &kdf, &grants, || Err(VaultError::bad("not opened for a decline"))).await;
+        assert!(matches!(answered, AnswerOutcome::Ok(_)));
+        assert!(matches!(task.await.unwrap(), CardOutcome::Declined(_)));
+        assert_eq!(resolved_for_test(&id), vec![("answered", false)]);
+
+        // 5. The user types a reply instead of answering: withdrawn, never "request ended".
+        let task = propose();
+        let id = pending(&s, session).await;
+        assert_eq!(crate::chat::card_withdrawal::withdraw_for_typed_reply(&s, &[session]).withdrawn, vec![id.clone()]);
+        assert!(matches!(task.await.unwrap(), CardOutcome::Withdrawn(_)));
+        assert_eq!(resolved_for_test(&id), vec![("withdrawn", false)]);
     }
 }
