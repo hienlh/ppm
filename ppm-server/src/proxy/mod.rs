@@ -1,6 +1,7 @@
 //! `/proxy` — 10 HTTP routes exposing PPM accounts behind Anthropic & OpenAI API dialects.
 //! Mounted ahead of PPM's auth middleware; authenticates with its own `proxy_auth_key`.
 pub mod agent;
+mod direct_stream;
 pub mod format;
 pub mod oauth_passthrough;
 #[cfg(test)]
@@ -298,7 +299,7 @@ async fn post_messages(State(s): State<Server>, headers: HeaderMap, body: Bytes)
                     Some(start.elapsed().as_millis() as i64),
                 )
                 .await;
-                return oauth_passthrough::tool_passthrough_off();
+                return oauth_passthrough::tool_passthrough_off(oauth_passthrough::Refused::ToolRequest);
             }
             let slot = match oauth_passthrough::acquire_passthrough_slot(&s) {
                 Ok(slot) => slot,
@@ -369,6 +370,23 @@ async fn post_count_tokens(State(s): State<Server>, headers: HeaderMap, body: By
             json!({ "type": "error", "error": { "type": "authentication_error", "message": "No active accounts available" } }),
         );
     };
+    // On a subscription account a token count is a raw call on that account too: only with the switch on.
+    if account.access_token.starts_with("sk-ant-oat")
+        && !api::db(s.clone(), |db| Ok(oauth_passthrough::tool_passthrough_on(db))).await.unwrap_or(false)
+    {
+        insert_proxy_request(
+            &s,
+            "/v1/messages/count_tokens",
+            parse_model(&text),
+            Some(account.id.clone()),
+            Some(account.label().to_string()),
+            &caller,
+            "error",
+            None,
+        )
+        .await;
+        return oauth_passthrough::tool_passthrough_off(oauth_passthrough::Refused::TokenCount);
+    }
     let req_headers = collect_anthropic_headers(&headers);
     forward_direct(
         &s,

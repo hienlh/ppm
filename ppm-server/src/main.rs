@@ -1888,6 +1888,13 @@ mod router_fallback_tests {
         assert_eq!(parsed["data"]["oauthToolPassthrough"], true);
         assert_eq!(app.clone().oneshot(put(r#"{"enabled":"yes"}"#)).await.unwrap().status(), StatusCode::BAD_REQUEST);
         assert_eq!(app.clone().oneshot(put(r#"{"enabled":false}"#)).await.unwrap().status(), StatusCode::OK);
+        // A chat holding the user's token is refused, and the switch stays off: only the Assistant's card flips it.
+        let mut from_chat = put(r#"{"enabled":true}"#);
+        from_chat.headers_mut().insert("x-ppm-ai-chat", "1".parse().unwrap());
+        assert_eq!(app.clone().oneshot(from_chat).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let (_, _, body) = send(&app, Method::GET, "/api/settings/proxy", &[auth]).await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["data"]["oauthToolPassthrough"], false);
     }
 
     #[tokio::test]

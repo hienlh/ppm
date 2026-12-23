@@ -1,8 +1,12 @@
 //! Direct HTTP forwarding to Anthropic upstream (streaming-safe via `curl --no-buffer`)
 //! and Claude account selection + feedback callbacks (`onSuccess`, `onRateLimit`, `onAuthError`).
 use super::agent::TurnSlot;
+use super::direct_stream::upstream_stream;
 use super::format::anthropic_error;
-use super::oauth_passthrough::{api_base, error_body_with_note, is_returned_header, upstream_headers, MAX_ERROR_BODY_BYTES};
+use super::oauth_passthrough::{
+    api_base, error_body_with_note, is_returned_header, stream_idle_secs, upstream_headers, MAX_ERROR_BODY_BYTES,
+    STREAM_HARD_CAP_SECS,
+};
 use super::{insert_proxy_request, CallerMeta};
 use crate::{api, basic::settings_store, Server};
 use axum::{
@@ -223,6 +227,8 @@ pub(super) async fn forward_direct(
         body_file = Some(f);
     }
 
+    let idle_secs = stream_idle_secs();
+    let (idle, hard_cap) = (idle_secs.to_string(), STREAM_HARD_CAP_SECS.to_string());
     let mut child = match Command::new("curl")
         .args([
             "-q",
@@ -232,8 +238,13 @@ pub(super) async fn forward_direct(
             "--globoff",
             "--proto",
             "=http,https",
+            // No byte from Anthropic for `idle` seconds ends the request; a steady stream may run up to the hard cap.
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            idle.as_str(),
             "--max-time",
-            "300",
+            hard_cap.as_str(),
             "--include",
             "--config",
             "-",
@@ -301,6 +312,9 @@ pub(super) async fn forward_direct(
 
     s.proxy.inc_request_count();
     let duration_ms = start.elapsed().as_millis() as i64;
+    // A 429 or 401 cools the account down, on a subscription tool pass-through too. The 429 is Anthropic's own
+    // answer for that account, so the account really is limited, for PPM's own chats as much as for this caller:
+    // moving the chats off it is right. (The plan-mode bridge never fed this backoff; passing through does, on purpose.)
     let req_status = if status_code == 429 {
         on_rate_limit(s, &account.id).await;
         "rate_limited"
@@ -341,9 +355,13 @@ pub(super) async fn forward_direct(
             return anthropic_error(StatusCode::BAD_GATEWAY, format!("upstream error body could not be read: {e}"));
         }
         if raw.len() <= MAX_ERROR_BODY_BYTES {
-            let _ = child.wait().await;
+            let exit = child.wait().await;
             drop(body_file);
             drop(slot);
+            // curl failed mid-body (a reset, a short read): what was read is not the whole error.
+            if !exit.is_ok_and(|e| e.success()) {
+                return anthropic_error(StatusCode::BAD_GATEWAY, "upstream error body was cut off");
+            }
             let out = error_body_with_note(&raw, note).unwrap_or(raw);
             let mut resp = Response::new(Body::from(out));
             *resp.status_mut() = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -352,14 +370,14 @@ pub(super) async fn forward_direct(
         }
         // Too large to be an error JSON: send what was read, then the rest as a stream.
         let head = stream::once(async move { Ok::<Bytes, std::io::Error>(Bytes::from(raw)) });
-        let rest = upstream_stream(reader, child, body_file, slot);
+        let rest = upstream_stream(reader, child, body_file, slot, idle_secs);
         let mut resp = Response::new(Body::from_stream(futures_util::StreamExt::chain(head, rest)));
         *resp.status_mut() = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
         copy_returned_headers(&mut resp, resp_headers);
         return resp;
     }
 
-    let body_stream = upstream_stream(reader, child, body_file, slot);
+    let body_stream = upstream_stream(reader, child, body_file, slot, idle_secs);
     let mut resp = Response::new(Body::from_stream(body_stream));
     *resp.status_mut() = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
     copy_returned_headers(&mut resp, resp_headers);
@@ -383,54 +401,6 @@ fn copy_returned_headers(resp: &mut Response, resp_headers: Vec<(String, String)
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
     );
-}
-
-/// Streams the rest of curl's stdout without buffering to EOF. On EOF, curl's exit status is checked so a
-/// mid-stream upstream reset reaches the caller as a stream error instead of a clean end. `slot` is held until then.
-fn upstream_stream(
-    reader: BufReader<tokio::process::ChildStdout>,
-    child: tokio::process::Child,
-    body_file: Option<tempfile::NamedTempFile>,
-    slot: Option<TurnSlot>,
-) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
-    stream::unfold(
-        Some((reader, child, body_file, slot)),
-        |state| async move {
-            let (mut reader, mut child, body_file, slot) = state?;
-            let mut buf = vec![0u8; 8192];
-            match reader.read(&mut buf).await {
-                Ok(0) => {
-                    let status = child.wait().await;
-                    drop(body_file);
-                    drop(slot);
-                    match status {
-                        Ok(s) if s.success() => None,
-                        Ok(s) => Some((
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                format!("upstream stream ended abnormally ({s})"),
-                            )),
-                            None,
-                        )),
-                        Err(e) => Some((Err(e), None)),
-                    }
-                }
-                Ok(n) => {
-                    buf.truncate(n);
-                    Some((
-                        Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                        Some((reader, child, body_file, slot)),
-                    ))
-                }
-                Err(e) => {
-                    let _ = child.kill().await;
-                    drop(body_file);
-                    drop(slot);
-                    Some((Err(e), None))
-                }
-            }
-        },
-    )
 }
 
 async fn read_http_head(
