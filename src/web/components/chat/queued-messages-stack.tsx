@@ -2,16 +2,19 @@
  * Messages sent while the AI was working, shown above the composer until the AI reads them
  * (Claude Code's queue). The list is the server's (`queue_state`), so every device shows the same
  * stack. Send now has the AI read the queue at once; Edit puts a message back into the composer;
- * Remove drops it. A message the AI has already started on cannot be taken back, and the server
+ * Remove drops it. Only the person's own message has Edit: one PPM, another chat or the PPM Assistant sent, taken
+ * out and never sent again, would be lost with no one knowing. A message being edited stays in its place, marked, on
+ * every device, until the edit is sent (it then reads the new text), cancelled or given up. A message the AI has already started on cannot be taken back, and the server
  * says so. After a Stop the messages stay, held: they go only on Send now or through Edit. Attached images show as the same thumbnails the sent bubble draws, from the paths in
  * the message's attachment markers, never as the markers' text.
  */
 import { memo } from "react";
 import { Clock, FileText, Image, Pencil, Send, X } from "@/lib/icons";
+import { PHONE_ICON_CONTROL_SIZE, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { GALLERY_ROOT_ATTR } from "@/lib/image-gallery";
 import { basename } from "@/lib/utils";
 import { parseUserMessage, typedText } from "../../../shared/user-message-parse";
-import type { QueuedMessage } from "../../../shared/chat-queue";
+import { canEditQueued, type QueuedMessage } from "../../../shared/chat-queue";
 import { AuthImageThumbnail, isImagePath } from "./message-media";
 
 interface QueuedMessagesStackProps {
@@ -23,9 +26,10 @@ interface QueuedMessagesStackProps {
   onRemove: (id: string) => void;
 }
 
+// The design rule's sizes (control-size.ts): a row's icon buttons are 22px on a phone, "Send now" 26px.
 const ROW_BUTTON =
   "inline-flex shrink-0 items-center justify-center rounded-md text-text-3 transition-colors " +
-  "can-hover:hover:bg-surface-hover can-hover:hover:text-text size-11 md:size-7 [&_svg]:size-3.5";
+  `can-hover:hover:bg-surface-hover can-hover:hover:text-text size-7 ${PHONE_ICON_CONTROL_SIZE} [&_svg]:size-3.5`;
 
 const imagesLabel = (n: number) => (n === 1 ? "1 image" : `${n} images`);
 
@@ -47,7 +51,7 @@ export const QueuedMessagesStack = memo(function QueuedMessagesStack({ messages,
         <button
           type="button"
           onClick={onSendNow}
-          className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-md px-2.5 font-medium text-text-2 transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text md:min-h-7 [&_svg]:size-3.5"
+          className={`inline-flex ${TEXT_CONTROL_HEIGHT} shrink-0 items-center gap-1.5 rounded-md px-2.5 font-medium text-text-2 transition-colors can-hover:hover:bg-surface-hover can-hover:hover:text-text [&_svg]:size-3.5`}
           title="Have the AI read the queue now (Ctrl+Enter)"
         >
           <Send />
@@ -85,15 +89,22 @@ export const QueuedMessagesStack = memo(function QueuedMessagesStack({ messages,
                   <span className="text-text-3">(no text)</span>
                 ) : null}
               </div>
+              {message.editing && (
+                <span className="shrink-0 rounded-full bg-surface-hover px-1.5 py-px text-[11px] text-text-3" data-testid="queued-being-edited">
+                  Being edited
+                </span>
+              )}
               {unshown > 0 && (
                 <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-text-3" title={imagesLabel(unshown)}>
                   <Image className="size-3.5" />
                   {unshown}
                 </span>
               )}
-              <button type="button" onClick={() => onEdit(message.id)} className={ROW_BUTTON} title="Edit — move back to the input" aria-label="Edit queued message">
-                <Pencil />
-              </button>
+              {canEditQueued(message) && !message.editing && (
+                <button type="button" onClick={() => onEdit(message.id)} className={ROW_BUTTON} title="Edit — move back to the input" aria-label="Edit queued message">
+                  <Pencil />
+                </button>
+              )}
               <button type="button" onClick={() => onRemove(message.id)} className={ROW_BUTTON} title="Remove from queue" aria-label="Remove queued message">
                 <X />
               </button>

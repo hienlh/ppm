@@ -56,6 +56,10 @@ import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment } from "./message-input";
 import { QueuedMessagesStack } from "./queued-messages-stack";
+import { QueuedEditBanner } from "./queued-edit-banner";
+import { QUEUED_EDIT_BLOCKED, queuedEditBlocked } from "@/lib/queued-edit-draft";
+import { useQueuedEdit } from "@/hooks/use-queued-edit";
+import type { QueuedEditLink } from "@/lib/queued-edit-draft";
 import { SlashCommandPicker, type SlashItem } from "./slash-command-picker";
 import { FilePicker } from "./file-picker";
 import { ChatFooterTools } from "./chat-footer-tools";
@@ -440,7 +444,9 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   const loadedDraftRef = useRef(draft);
   loadedDraftRef.current = draft;
   /** Everything the draft keeps besides the text, as it stands now. */
-  const draftBlocks = useCallback(() => ({ replyTo: replyToRef.current, turnRefs: turnRefsRef.current, voice: voiceDraftRef.current }), [turnRefsRef]);
+  // The queued message the composer's text edits, kept with the draft (set from `useQueuedEdit` below).
+  const queuedEditLinkRef = useRef<QueuedEditLink | null>(null);
+  const draftBlocks = useCallback(() => ({ replyTo: replyToRef.current, turnRefs: turnRefsRef.current, voice: voiceDraftRef.current, queuedEdit: queuedEditLinkRef.current }), [turnRefsRef]);
   const composerDraftRef = useRef<{ owner: string; text: string; observed?: boolean; attachments?: DraftAttachment[] }>({ owner: replyOwner, text: "" });
   const rejectedSendRef = useRef<(event: { content: string; replyTo?: ReplyReference | null; turnRefs?: TurnReference[] | null; message: string }) => void>(() => {});
   const replyTransportOptions = useMemo(() => ({
@@ -652,12 +658,31 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     setWorktreeWanted,
     queuedMessages,
     takeBackQueued,
+    startQueuedEdit,
+    cancelQueuedEdit,
+    queuedEditRefused,
     sendQueuedNow,
     takenBack,
     clearTakenBack,
     suggestion,
     sendSuggestionFeedback,
   } = useChat(sessionId, providerId, projectName, handleSessionMigrated, observeAttempt, replyTransportOptions);
+  const queuedEdit = useQueuedEdit({
+    queue: queuedMessages, isConnected, draftReady: !draftLoading, draftLink: draft?.queuedEdit,
+    refused: queuedEditRefused, start: startQueuedEdit, stop: cancelQueuedEdit,
+  });
+  queuedEditLinkRef.current = queuedEdit.link;
+  // The draft keeps the link as it changes (an edit begun, given up, taken back), not only on the next keystroke.
+  const savedEditLinkRef = useRef<string | null>(null);
+  useEffect(() => {
+    const key = queuedEdit.link ? `${queuedEdit.link.id}@${queuedEdit.link.since}` : null;
+    if (key === savedEditLinkRef.current) return;
+    const first = savedEditLinkRef.current === null && key !== null && draft?.queuedEdit?.id === queuedEdit.link?.id;
+    savedEditLinkRef.current = key;
+    const current = composerDraftRef.current;
+    if (first || (!key && !current.text)) return;
+    saveDraft(current.observed ? current.text : draft?.content ?? current.text, current.attachments ?? draft?.attachments, draftBlocks());
+  }, [queuedEdit.link, draft, saveDraft, draftBlocks]);
   sendPermissionModeRef.current = sendPermissionMode;
   // Servers a call of this chat was refused for: its sign-in bar names them even when hidden there.
   const mcpSignInNotices = useMcpSignInNoticesFor(assistant ? null : sessionId);
@@ -849,7 +874,11 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
    * rather than the bare string: the text is often identical to the draft the
    * composer was prefilled with, and a value that does not change applies nothing.
    */
-  const [restore, setRestore] = useState<{ text: string; nonce: number; replace?: boolean } | null>(null);
+  const [restore, setRestore] = useState<{ text: string; nonce: number; replace?: boolean; clear?: boolean } | null>(null);
+  // Cancel edit: the queued message stays as it was, so its edited text leaves the composer (sending it would add both).
+  const cancelQueuedEditAndClear = useCallback(() => {
+    if (queuedEdit.cancel()) setRestore({ text: "", nonce: Date.now(), replace: true, clear: true });
+  }, [queuedEdit.cancel]);
 
   // The next-message suggestion: ghost text in the desktop box, a chip in the context row on a
   // phone. Shown while the chat is idle and the box is empty, and never again once this tab used
@@ -930,12 +959,10 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
 
   const removeQueued = useCallback((id: string) => takeBackQueued(id, true), [takeBackQueued]);
 
-  // A queued message taken back with Edit joins what is in the composer, its reply card and turn
-  // chips included, the way Claude Code's Up puts queued messages back into the input.
-  useEffect(() => {
-    if (!takenBack) return;
-    clearTakenBack();
-    const decoded = decodeMessageBlocks(takenBack.content);
+  // A queued message's text goes into the composer, its reply card and turn chips included, the way
+  // Claude Code's Up puts queued messages back into the input. Answers the text put in.
+  const putQueuedTextInComposer = useCallback((content: string) => {
+    const decoded = decodeMessageBlocks(content);
     if (decoded.replyTo) {
       replyToRef.current = decoded.replyTo;
       setReplySelection({ owner: replyOwner, reply: decoded.replyTo });
@@ -943,7 +970,39 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     const overflow = mergeTurnChips(decoded.turnRefs);
     const text = [decoded.content, ...overflow.map((ref) => buildTurnLink(window.location.origin, ref))].filter(Boolean).join("\n");
     if (text) setRestore({ text, nonce: Date.now() });
-  }, [takenBack, clearTakenBack, replyOwner, mergeTurnChips]);
+    return text;
+  }, [replyOwner, mergeTurnChips]);
+
+  // A queued message taken out by an older server's take-back.
+  useEffect(() => {
+    if (!takenBack) return;
+    clearTakenBack();
+    putQueuedTextInComposer(takenBack.content);
+  }, [takenBack, clearTakenBack, putQueuedTextInComposer]);
+
+  // Edit puts the message's text in the composer at once, from the queue this tab already has: the server's answer
+  // can come after the person has typed or even sent, and text arriving then would join or follow the edit, so the
+  // chat would get both. Only into an empty composer: text already there would mix two messages into one.
+  const insertedEditRef = useRef<{ id: string; text: string } | null>(null);
+  const beginQueuedEdit = useCallback((id: string) => {
+    if (queuedEditBlocked(composerDraftRef.current.text)) {
+      toast.info(QUEUED_EDIT_BLOCKED);
+      return;
+    }
+    const entry = queuedMessages.find((m) => m.id === id);
+    queuedEdit.begin(id);
+    insertedEditRef.current = entry ? { id, text: putQueuedTextInComposer(entry.content) } : null;
+  }, [queuedMessages, queuedEdit.begin, putQueuedTextInComposer]);
+  // A refused edit (the AI is already reading the message): its text leaves the composer again if the person has not
+  // changed it; changed, it stays, and the banner says Send adds it as a new message.
+  useEffect(() => {
+    const inserted = insertedEditRef.current;
+    if (!queuedEditRefused || inserted?.id !== queuedEditRefused.id) return;
+    insertedEditRef.current = null;
+    if (composerDraftRef.current.text !== inserted.text) return;
+    queuedEdit.dismiss();
+    setRestore({ text: "", nonce: Date.now(), replace: true, clear: true });
+  }, [queuedEditRefused, queuedEdit.dismiss]);
 
   rejectedSendRef.current = (event) => {
     // The task chips that went with it come back too, joining any added since.
@@ -1342,11 +1401,13 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
           return;
         }
       }
-      sendMessage(fullContent, { permissionMode, ...(sendNow && { sendNow }), replyTo: selectedReply ?? undefined, ...(turnRefs && { turnRefs }), ...(taskRefs && { taskRefs }), ...(images.length > 0 && { images }), ...(imagePaths.length > 0 && { imagePaths }), ...(mediaPaths.length > 0 && { mediaPaths }) });
+      // An edit of a queued message that still holds it replaces it; otherwise the text is a new message.
+      const replacesQueued = queuedEdit.consumeForSend();
+      sendMessage(fullContent, { permissionMode, ...(sendNow && { sendNow }), ...(replacesQueued && { replacesQueued }), replyTo: selectedReply ?? undefined, ...(turnRefs && { turnRefs }), ...(taskRefs && { taskRefs }), ...(images.length > 0 && { images }), ...(imagePaths.length > 0 && { imagePaths }), ...(mediaPaths.length > 0 && { mediaPaths }) });
       // Only now: the message is on (or queued for) a live session's socket.
       clearDraft();
     },
-    [sessionId, providerId, projectName, sendMessage, permissionMode, metadata, queuePendingSend, restoreUnsentMessage, clearDraft, forgetLoadedDraft, designSlug, assistant, moveDraft, preparation, ensureAccountClaim, tabId, permissionReplaceable, specStart],
+    [sessionId, providerId, projectName, sendMessage, permissionMode, metadata, queuePendingSend, restoreUnsentMessage, clearDraft, forgetLoadedDraft, designSlug, assistant, moveDraft, preparation, ensureAccountClaim, tabId, permissionReplaceable, specStart, queuedEdit.consumeForSend],
   );
 
   // Read through a ref so handleInputSend keeps a stable identity — it is passed to
@@ -1852,8 +1913,15 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
           messages={queuedMessages}
           projectName={projectName}
           onSendNow={sendQueuedNow}
-          onEdit={takeBackQueued}
+          onEdit={beginQueuedEdit}
           onRemove={removeQueued}
+        />
+        <QueuedEditBanner
+          status={queuedEdit.status}
+          imagesKept={queuedMessages.find((m) => m.id === queuedEdit.link?.id)?.imageCount ?? 0}
+          onCancel={cancelQueuedEditAndClear}
+          onDismiss={queuedEdit.dismiss}
+          onEditAgain={queuedEdit.editAgain}
         />
 
         {composerOverride}

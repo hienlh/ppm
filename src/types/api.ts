@@ -53,7 +53,7 @@ export type ChatWsClientMessage =
   /** Stop one of the CLI's background tasks (`background_tasks`) directly, with no model turn. */
   | { type: "stop_background_task"; taskId: string }
   /** Take a queued message out of the queue; answered to the sender with `queue_taken_back`. */
-  | { type: "queue_take_back"; id: string }
+  | { type: "queue_take_back"; id: string; discard?: boolean }
   /** Have the AI read the queue now (Claude Code's Send now). */
   | { type: "queue_send_now" }
   /** What became of a next-message suggestion (`src/shared/next-message-suggestions.ts`). */

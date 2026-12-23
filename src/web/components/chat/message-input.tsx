@@ -171,7 +171,8 @@ interface MessageInputProps {
    * reacts to a *changed* value, and the text of a failed send is often exactly the
    * draft the composer was already prefilled with.
    */
-  restore?: { text: string; nonce: number; replace?: boolean } | null;
+  /** `clear`: empty the composer (with `replace`), as an edit given up does. */
+  restore?: { text: string; nonce: number; replace?: boolean; clear?: boolean } | null;
   /** Called on content change for draft auto-save */
   onContentChange?: (content: string, attachments?: Array<{ name: string; path: string }>) => void;
   /** Returns this session's user messages, oldest first — powers ArrowUp/Down recall */
@@ -588,7 +589,7 @@ export const MessageInput = memo(function MessageInput({
   // rather than over it. Reported as a content change so it is saved as the draft
   // again; `writeTextareas` alone tells nobody.
   useEffect(() => {
-    if (!restore?.nonce || !restore.text) return;
+    if (!restore?.nonce || (!restore.text && !(restore.replace && restore.clear))) return;
     const current = valueRef.current;
     const next = !restore.replace && current.trim() ? `${current}\n\n${restore.text}` : restore.text;
     writeTextareas(next);

@@ -21,6 +21,10 @@ impl Unread {
         }
         taken.push_back(message.to_owned());
     }
+    /// The person removed the message from the target's queue before any turn read it: no longer unread, and never taken.
+    pub(crate) fn dropped(&self, message: &str) {
+        self.0.lock().unwrap().retain(|(_, _, id)| id != message);
+    }
     /// Whether a turn of the target has taken this message (the reference's wait `taken()`: its turn was named).
     pub(crate) fn was_taken(&self, message: &str) -> bool {
         self.1.lock().unwrap().iter().any(|id| id == message)

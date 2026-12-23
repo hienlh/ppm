@@ -6,7 +6,7 @@
 use super::*;
 use std::time::Duration;
 
-fn turn_of(server: &Server, dir: &std::path::Path, sid: &str) -> (Turn, broadcast::Receiver<Value>) {
+pub(super) fn turn_of(server: &Server, dir: &std::path::Path, sid: &str) -> (Turn, broadcast::Receiver<Value>) {
     let (events, rx) = broadcast::channel(256);
     let turn = Turn {
         provider: Provider::Claude,
@@ -40,7 +40,7 @@ fn turn_of(server: &Server, dir: &std::path::Path, sid: &str) -> (Turn, broadcas
     (turn, rx)
 }
 
-fn drain(rx: &mut broadcast::Receiver<Value>) -> Vec<Value> {
+pub(super) fn drain(rx: &mut broadcast::Receiver<Value>) -> Vec<Value> {
     let mut out = Vec::new();
     while let Ok(ev) = rx.try_recv() {
         out.push(ev);

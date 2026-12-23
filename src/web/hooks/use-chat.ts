@@ -50,7 +50,7 @@ import { noteServerTime, serverNowIso } from "@/lib/server-clock";
 import { VAULT_CARD_APPROVAL, VAULT_NOTIFICATION_BODY } from "../../shared/vault";
 import type { AutoApprovedEvent } from "../../shared/remembered-approvals";
 import { marksFromGreeting } from "../components/chat/ai-approved-marks-context";
-import type { QueuedMessage } from "../../shared/chat-queue";
+import { queueEditCancelFrame, queueEditStartFrame, queueTakeBackFrame, type QueuedMessage } from "../../shared/chat-queue";
 import { isSuggestionStale, rememberTurnId, suggestionFromWire, type ChatSuggestion } from "@/lib/next-message-suggestion";
 import type { SuggestionFeedbackMessage } from "../../shared/next-message-suggestions";
 
@@ -125,6 +125,11 @@ export interface SendMessageOptions {
   taskRefs?: string[];
   /** Sent mid-turn: have the AI read the queue at once (Ctrl+Enter, Claude Code's Send now). */
   sendNow?: boolean;
+  /**
+   * The id of the person's queued message this text is an edit of: the server puts it in that message's place, so the
+   * chat never reads both. It goes through the queue even when the chat is idle.
+   */
+  replacesQueued?: string;
 }
 
 interface UseChatReturn {
@@ -235,6 +240,15 @@ interface UseChatReturn {
   /** Messages sent while the AI worked, not yet read by it, in the order it will read them. */
   queuedMessages: QueuedMessage[];
   takeBackQueued: (id: string, discard?: boolean) => void;
+  /**
+   * Edit the person's own queued message in place: it stays queued, held for the edit. The caller puts its text in the
+   * composer. `reclaim`: take back an edit this composer already holds (after a reload or reconnect): a refusal is quiet.
+   */
+  startQueuedEdit: (id: string, reclaim?: boolean) => void;
+  /** Give the edit up: the message goes back to waiting as it was. */
+  cancelQueuedEdit: (id: string) => void;
+  /** The last edit the server refused (its message is not the person's, or the AI is reading it); a new object each time. */
+  queuedEditRefused: { id: string } | null;
   sendQueuedNow: () => void;
   /** A queued message this device took back, for the composer; cleared with `clearTakenBack`. */
   takenBack: { id: string; content: string } | null;
@@ -353,6 +367,9 @@ export function useChat(
   /** The text of a queued message this device took back, for the composer to pick up. */
   const [takenBack, setTakenBack] = useState<{ id: string; content: string } | null>(null);
   const discardIdsRef = useRef(new Set<string>());
+  /** Edits taken back after a reload or reconnect: the composer has their text already. */
+  const reclaimIdsRef = useRef(new Set<string>());
+  const [queuedEditRefused, setQueuedEditRefused] = useState<{ id: string } | null>(null);
   // A ref, not state: nothing draws it, and every `turn_started` would redraw the whole chat tab.
   const currentTurnIdRef = useRef<string | null>(null);
   const [suggestion, setSuggestion] = useState<ChatSuggestion | null>(null);
@@ -1342,6 +1359,14 @@ export function useChat(
       if (Array.isArray(queue)) setQueuedMessages(queue);
       return;
     }
+    if ((data as any).type === "queue_edit_started") {
+      const { id, content, error } = data as unknown as { id: string; content?: string; error?: string };
+      // No text from here: the composer put it in when Edit was pressed (`chat-tab`), so an answer arriving after the
+      // person typed or sent cannot join or follow the edit.
+      const reclaim = reclaimIdsRef.current.delete(id);
+      if (typeof content !== "string" && error) { if (!reclaim) toast.info(error); setQueuedEditRefused({ id }); }
+      return;
+    }
     if ((data as any).type === "queue_taken_back") {
       const { id, content, error } = data as unknown as { id: string; content?: string; error?: string };
       const discard = discardIdsRef.current.delete(id);
@@ -1887,7 +1912,7 @@ export function useChat(
       // Keep only recent unacknowledged sends; rejection is an immediate response.
       if (pendingSendsRef.current.length > 20) pendingSendsRef.current.shift();
 
-      if (phaseRef.current !== "idle") {
+      if (phaseRef.current !== "idle" || opts?.replacesQueued) {
         // Sent while the AI works: it waits in the queue under the conversation (`queue_state`) and
         // joins the conversation as `user_message` when the AI starts reading it. Nothing is drawn
         // here, and the reply streaming now goes on untouched. A rejection still finds it above,
@@ -1898,6 +1923,7 @@ export function useChat(
           content,
           queued: true,
           ...(opts?.sendNow ? { sendNow: true } : {}),
+          ...(opts?.replacesQueued ? { replacesQueued: opts.replacesQueued } : {}),
           permissionMode: opts?.permissionMode,
           images: opts?.images,
           imagePaths: opts?.imagePaths,
@@ -2029,7 +2055,14 @@ export function useChat(
    */
   const takeBackQueued = useCallback((id: string, discard = false) => {
     if (discard) discardIdsRef.current.add(id);
-    send(JSON.stringify({ type: "queue_take_back", id }));
+    send(queueTakeBackFrame(id, discard));
+  }, [send]);
+  const startQueuedEdit = useCallback((id: string, reclaim = false) => {
+    if (reclaim) reclaimIdsRef.current.add(id);
+    send(queueEditStartFrame(id));
+  }, [send]);
+  const cancelQueuedEdit = useCallback((id: string) => {
+    send(queueEditCancelFrame(id));
   }, [send]);
   /** Claude Code's Send now: the AI reads the queue now instead of at its next step. */
   const sendQueuedNow = useCallback(() => {
@@ -2323,6 +2356,9 @@ export function useChat(
     sendMessage,
     queuedMessages,
     takeBackQueued,
+    startQueuedEdit,
+    cancelQueuedEdit,
+    queuedEditRefused,
     sendQueuedNow,
     takenBack,
     clearTakenBack,

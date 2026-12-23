@@ -32,7 +32,7 @@ pub(super) async fn send(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Refusal> 
     let target = crate::chat::socket::open_for_delivery_provider(ctx.s.clone(), chat.project.name, chat.session_id, "codex")
         .await.map_err(|e| Refusal::Text(e.1))?;
     let queued = target.submit(json!({"type":"message","content":prompt,"mediaPaths":[uploaded],
-        "clientMessageId":uuid::Uuid::new_v4().to_string(),"priority":"later"}))
+        "clientMessageId":uuid::Uuid::new_v4().to_string(),"priority":"later","_queuedBy":ctx.session}))
         .map_err(|e| Refusal::Text(e.to_string()))?;
     Ok(json!({"queued":queued,"sent":true}))
 }
