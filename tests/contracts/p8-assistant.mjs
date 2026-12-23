@@ -13,6 +13,13 @@ const noManagerOk=(v,rust)=>{
   }
   return v;
 };
+// A deliberate difference (docs/deviations.md, ppm/269): ppm-rs also has a switch in Settings for this, so its refusal
+// names it. Each side must say exactly its own sentence; the transcripts then hold one token for both.
+const approvesOnlyOff={
+  rust:"approves can only be turned off here; turn it on with the switch in Settings → PPM Assistant → Manager chats, or on the card the manager chat shows",
+  ts:"approves can only be turned off here; the manager chat asks you on a card to turn it on",
+};
+const sameApprovesRefusal=(v,rust)=>v===(rust?approvesOnlyOff.rust:approvesOnlyOff.ts)?"<approves can only be turned off here>":v;
 for (const [port,home,file,query] of [
   [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
   [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -26,7 +33,7 @@ for (const [port,home,file,query] of [
   async function request(method,path,body){
     const res=await fetch("http://127.0.0.1:"+port+"/api/assistant/"+path,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
     const value=await res.json();
-    transcript.push([method,path,res.status,JSON.parse(JSON.stringify(value,(k,v)=>["createdAt","updatedAt","approvedAt"].includes(k)&&v!=null?"<time>":noManagerOk(v,rust)))]);
+    transcript.push([method,path,res.status,JSON.parse(JSON.stringify(value,(k,v)=>["createdAt","updatedAt","approvedAt"].includes(k)&&v!=null?"<time>":sameApprovesRefusal(noManagerOk(v,rust),rust)))]);
     return value;
   }
   const settings=(await request("GET","settings")).data;
