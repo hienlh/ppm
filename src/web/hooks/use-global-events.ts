@@ -29,7 +29,7 @@ import { SETTINGS_CHANGED_EVENT, isSettingsSection, settingsClientIdFrom } from 
 import { EXTENSIONS_CHANGED_EVENT } from "../../shared/extensions-events";
 import { handleExtensionsChanged } from "@/lib/extensions-live-refresh";
 import { handleSettingsChanged } from "@/lib/settings-live-refresh";
-import { checkServerVersion } from "@/lib/stale-web-version";
+import { checkServerOnReady } from "@/lib/stale-web-version";
 import { getChatClientId } from "@/lib/chat-client-id";
 import { CHAT_CLIENT_ID_PARAM } from "../../shared/chat-client-id";
 import { USER_OPEN_EVENT } from "../../shared/open-for-user";
@@ -148,8 +148,8 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
       // Sent by the server on every (re)connect — re-arm watching for the project
       // that is active right now, which may have changed since the last connect.
       if (type === "global_ready") {
-        // A page left open across an upgrade runs the old bundle until it is reloaded.
-        checkServerVersion(data.version);
+        // A page left open across an upgrade or a redeploy runs the old bundle until it is reloaded.
+        checkServerOnReady(data.version);
         if (projectRef.current) {
           client.send(JSON.stringify({ type: "watch", projectName: projectRef.current }));
         }
