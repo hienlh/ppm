@@ -123,7 +123,7 @@ pub(crate) fn stamp_codex(server: &Server, project: &str, id: &str, messages: &m
 
 /// The messages and the rollout they were read from (`getMessages`): the first sessions folder, in `codexSessionsDirs` order, that
 /// has a rollout of the thread run in this project.
-fn read_located(server: &Server, project: &str, id: &str) -> Result<(Vec<Value>, Option<PathBuf>), api::Failure> {
+pub(crate) fn read_located(server: &Server, project: &str, id: &str) -> Result<(Vec<Value>, Option<PathBuf>), api::Failure> {
     let dirs = match crate::storage::open_db_file(&server.home, &server.db_file, Some(server.db_id)) {
         Ok(db) => super::codex_history::history_dirs(&db, id),
         Err(e) => return Err(api::bad(e.to_string())),
