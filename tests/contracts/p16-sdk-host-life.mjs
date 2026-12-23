@@ -96,7 +96,7 @@ const h = new Harness(home);
 try {
   h.send({ cmd: "start", home, script: SCRIPT, backoffMs: [200], crashLimit: 5 });
   const r1 = await h.ready(1);
-  check("host starts: hello checked (protocol, generation, SDK 0.3.322)", r1.sdk === "0.3.322", JSON.stringify(r1));
+  check("host starts: hello checked (protocol, generation, SDK 0.3.357)", r1.sdk === "0.3.357", JSON.stringify(r1));
 
   // 1. A turn on session s1 whose CLI ignores SIGTERM, and a one-shot whose CLI does not.
   h.send({ cmd: "turn", q: "q1", session: "s1", ignoreTerm: true });

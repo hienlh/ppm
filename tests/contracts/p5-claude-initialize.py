@@ -8,7 +8,7 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 reference = Path(os.environ.get("PPM_REFERENCE", root.parent / "ppm"))
 package = reference / "node_modules/@anthropic-ai"
-assert json.loads((package / "claude-agent-sdk/package.json").read_text())["version"] == "0.3.322"
+assert json.loads((package / "claude-agent-sdk/package.json").read_text())["version"] == "0.3.357"
 cli = package / "claude-agent-sdk-linux-x64/claude"
 with tempfile.TemporaryDirectory() as home:
     command = [
@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as home:
         "--ro-bind", str(cli), "/cli", "/cli",
     ]
     version = subprocess.check_output(command + ["--version"], text=True, timeout=10).strip()
-    assert version == "2.1.322 (Claude Code)", version
+    assert version == "2.1.357 (Claude Code)", version
     request = {"type": "control_request", "request_id": "fixture", "request": {"subtype": "initialize"}}
     result = subprocess.run(
         command + ["-p", "--verbose", "--input-format", "stream-json",
@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as home:
     replies = [frame["response"] for frame in frames if frame["type"] == "control_response"]
     assert len(replies) == 1 and replies[0]["request_id"] == "fixture"
     assert replies[0]["subtype"] == "success"
-    print("PASS SDK 0.3.322 / Claude CLI 2.1.322 initializes over offline stdio")
+    print("PASS SDK 0.3.357 / Claude CLI 2.1.357 initializes over offline stdio")
     server = Path(os.environ.get("PPM_RS_BINARY", root / "target/debug/ppm-server")).resolve()
     check = command[:-1] + ["--ro-bind", str(server), "/server", "--setenv", "PPM_RS_DEV_DOORS", "1", "--setenv",
                             "CLAUDE_CONFIG_DIR", "/scratch/selected-account",

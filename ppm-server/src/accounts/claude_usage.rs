@@ -182,7 +182,7 @@ fn grants(raw: &Value) -> Option<Value> {
 /// The Claude Code version the two calls below go out as. It must equal `CLAUDE_CLI_VERSION` in
 /// TS's `src/services/claude-cli-identity.ts`, which is the Claude Code the bundled Agent SDK
 /// ships (`claudeCodeVersion`); `cli_version_follows_the_pinned_agent_sdk` checks the pin.
-const CLAUDE_CLI_VERSION: &str = "2.1.322";
+const CLAUDE_CLI_VERSION: &str = "2.1.357";
 /// The headers Claude Code's own CLI sends, ported from TS's `src/services/claude-cli-identity.ts`
 /// (commit fa6c93e58, 2026-11-13).
 ///
@@ -723,7 +723,7 @@ mod tests {
         for headers in [usage_headers("sk-ant-oat-x"), claim_headers("sk-ant-oat-x")] {
             assert_eq!(
                 header(&headers, "User-Agent"),
-                Some("claude-cli/2.1.322 (external, cli)")
+                Some("claude-cli/2.1.357 (external, cli)")
             );
             assert_eq!(header(&headers, "x-app"), Some("cli"));
             assert_eq!(
