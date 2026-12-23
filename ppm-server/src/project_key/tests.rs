@@ -458,7 +458,7 @@ fn rows_that_cannot_move_do_not_keep_a_project_from_being_saved() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = database(dir.path(), NEW);
     used(&db, OLD);
-    db.execute_batch("CREATE TRIGGER refuse BEFORE DELETE ON approval_pattern_tallies BEGIN SELECT RAISE(ABORT,'no'); END").unwrap();
+    db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT,'no'); END").unwrap();
     let before = cells(&db, |v| v.contains(OLD));
     let tx = db.transaction().unwrap();
     tx.execute("INSERT INTO projects(name,path,sort_order) VALUES('Other','E:\\Other',1)", []).unwrap();

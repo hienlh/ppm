@@ -96,15 +96,22 @@ pub(crate) fn resolve(p: &str) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
     };
-    let mut out = PathBuf::new();
-    for part in base.join(p).components() {
+    fold_dots(&base.join(p), cfg!(windows))
+}
+
+/// `abs` without `.` and `..`. A Windows path goes by its text, which keeps its drive or share: `C:\App` once became `/App` here.
+fn fold_dots(abs: &Path, windows: bool) -> PathBuf {
+    if windows {
+        return crate::project_key::resolve(&abs.to_string_lossy(), true).into();
+    }
+    let mut out = PathBuf::from("/");
+    for part in abs.components() {
         match part {
-            Component::Prefix(_) | Component::RootDir => out.push(part.as_os_str()),
             Component::ParentDir => {
                 out.pop();
             }
             Component::Normal(x) => out.push(x),
-            Component::CurDir => (),
+            _ => (),
         }
     }
     if out.as_os_str().is_empty() {
@@ -181,5 +188,36 @@ mod resolve_tests {
         want.push(r"\Users\bob");
         assert_eq!(resolve(r"\Users\bob"), want);
         assert_eq!(resolve("rel"), cwd.join("rel"));
+    }
+}
+
+#[cfg(test)]
+mod fold_dots_tests {
+    use super::*;
+
+    #[test]
+    fn a_windows_path_keeps_its_drive_or_share() {
+        for (path, want) in [
+            (r"C:\App", r"C:\App"),
+            ("C:/App/", r"C:\App"),
+            (r"D:\Work\.\x\..\App", r"D:\Work\App"),
+            (r"C:\", r"C:\"),
+            (r"C:\..", r"C:\"),
+            (r"C:\..\..\App", r"C:\App"),
+            (r"\\nas\share\App\..\Other", r"\\nas\share\Other"),
+            (r"\\nas\share\..", r"\\nas\share\"),
+            (r"\\?\C:\App", r"\\?\C:\App"),
+        ] {
+            assert_eq!(fold_dots(Path::new(path), true), Path::new(want), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_path_resolves_as_before() {
+        for (path, want) in [("/a/./b/../c/", "/a/c"), ("/..", "/"), ("/", "/"), (r"/a\b", r"/a\b")] {
+            assert_eq!(resolve(path), Path::new(want), "{path}");
+        }
+        assert_eq!(resolve("x/../y"), std::env::current_dir().unwrap().join("y"));
     }
 }
