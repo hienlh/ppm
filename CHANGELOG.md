@@ -39,7 +39,7 @@ PPM is now written in Rust. It is the same app: the same `ppm` command, the same
 
 Everything else that changed during the betas is listed under 0.28.0-beta.3 and 0.28.0-beta.2 below.
 
-## 0.28.0-beta.3
+## [0.28.0-beta.3] - 2026-12-20
 
 ### Added
 - Usage caps per account (5-hour, weekly, Claude Fable weekly); an account at its cap is skipped.
@@ -113,7 +113,7 @@ Everything else that changed during the betas is listed under 0.28.0-beta.3 and 
 - Codex fallback to Business accounts only is a per-project setting, off by default; projects that had the rule keep it.
 - linux-arm64 is not in this beta: Linux ARM machines stay on their current version.
 
-## 0.28.0-beta.2
+## [0.28.0-beta.2] - 2026-12-12
 
 ### Added
 - Voice replies read aloud on the host: Listen, auto-listen, and Telegram voice notes.
