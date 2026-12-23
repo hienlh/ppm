@@ -47,6 +47,9 @@ fn build(
 ) -> HashMap<String, String> {
     let mut env = shell.clone();
     env.insert("CLAUDE_CODE_ENTRYPOINT".into(), "ppm".into());
+    // A chat resumed on another account goes on (`claude::ACCOUNT_SWITCH_ENV`), as on the argv path.
+    let (switch_key, switch_on) = crate::claude::ACCOUNT_SWITCH_ENV;
+    env.insert(switch_key.into(), switch_on.into());
     for (k, v) in extra {
         env.insert((*k).into(), v.clone());
     }
@@ -130,6 +133,7 @@ mod tests {
         let env = build(&shell(&[("PATH", "/bin")]), &[], false, None, &json!({}), false);
         assert_eq!(auth(&env), ["", "", "", ""]);
         assert_eq!(env["CLAUDE_CODE_ENTRYPOINT"], "ppm");
+        assert_eq!(env["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"], "1");
         let env = build(&shell(&[("ANTHROPIC_API_KEY", "shell-key")]), &[], false, None, &json!({}), false);
         assert_eq!(auth(&env), ["shell-key", "", "", ""]);
     }
