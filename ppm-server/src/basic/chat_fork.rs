@@ -158,6 +158,7 @@ async fn codex_fork_thread(cli: &std::ffi::OsStr, cwd: &std::path::Path, thread:
         // The reference's `extractThreadId` (`thread.id ?? threadId ?? id`, where only null and a missing field fall through)
         // followed by `if (!forkId) throw`: an empty id is refused before anything is rolled back or written.
         let id = forked["thread"]["id"].as_str().or_else(|| forked["threadId"].as_str()).or_else(|| forked["id"].as_str()).filter(|id| !id.is_empty()).ok_or("thread/fork returned no thread id")?.to_owned();
+        // No `excludeTurns` on this fork: an empty list would count 0 turns and leave the copy uncut without saying so.
         let total = forked["thread"]["turns"].as_array().map_or(turns_to_keep, Vec::len);
         let drop = total.saturating_sub(turns_to_keep);
         if drop > 0 {
