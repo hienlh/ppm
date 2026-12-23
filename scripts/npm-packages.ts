@@ -413,29 +413,6 @@ export function buildApp(dir: string) {
   }
 }
 
-const README = (name: string) => `# ${name}
-
-PPM (Project & Process Manager), the Rust build: a web IDE and project manager with AI chat.
-
-## Install
-
-    npm install -g ${name}
-
-This is the Rust build of PPM. It is released under the same name as the TypeScript build (0.27 and earlier) and
-installs the same \`ppm\` command, so an existing install upgrades in place. Linux and macOS only for now; Windows
-follows in a later 0.28.x.
-
-npm installs the main package, the one \`${name}-<platform>\` package that matches this machine, and the Claude
-Agent SDK. Claude chats, extensions, DOCX previews, chat drafts and spec views run under [Bun](https://bun.sh)
-(1.3.11 or newer; 1.4.4 or newer on Windows), which must be on \`PATH\`.
-
-Then \`ppm init\` and \`ppm start\`.
-
-If this machine has no build (no \`${name}-<platform>\` package for it, or npm could not get it), \`ppm\` installs
-the last 0.27 release instead, with the same package manager, and starts it; your data is not touched. See
-docs/upgrade-from-0.27.md in the repository.
-`;
-
 function copyLegal(dir: string) {
   for (const f of ["LICENSE", "THIRD-PARTY-NOTICES.md"]) {
     if (existsSync(join(repo, f))) copyFileSync(join(repo, f), join(dir, f));
@@ -499,7 +476,9 @@ export function layOut(opts: ReturnType<typeof parseArgs>, root: string) {
     writeFileSync(join(main, file), source);
   }
   copyLegal(main);
-  writeFileSync(join(main, "README.md"), README(name));
+  // The page npm shows for the package is the repository's README.md, so the install steps are written once.
+  requireFile(join(repo, "README.md"), "README.md");
+  copyFileSync(join(repo, "README.md"), join(main, "README.md"));
   writeFileSync(join(main, "package.json"), `${JSON.stringify({
     name,
     ...common,

@@ -109,7 +109,68 @@ No other secret is needed: the workflow reads the draft and publishes the releas
   `v<version>/ppm-<os>-<arch>.tar.gz` and `SHA256SUMS`. The Rust release attaches other names, so such a machine
   answers "Release asset not yet available on GitHub" and keeps TS. Giving those machines a path is open.
 - Once `0.28.0` is `latest`, a TS 0.27.x fix published with `--tag latest` (TS `release.sh`) would move `latest` back
-  to TS for new installs. Such fixes need another dist-tag.
+  to TS for new installs. Such fixes need another dist-tag: `ts-0.27`, see "Stable releases and dist-tags" below.
+
+## Stable releases and dist-tags (0.28.0 and later)
+
+### Dist-tag rules
+
+| Dist-tag | Holds | Followed by |
+|---|---|---|
+| `latest` | The newest Rust stable: `0.28.0`, `0.28.1`, … Never a prerelease, never a TS build. | The stable update channel, `npm install -g @hienlh/ppm`, the install scripts |
+| `next` | The newest Rust beta: `0.28.1-beta.N`, … | The beta update channel (`ppm config set update_channel beta`) |
+| `rust-beta` | The Rust betas before 0.28.0 (`0.28.0-beta.N`). Installed by name only; no channel follows it. After 0.28.0 it is not moved again: betas go to `next`. | Nobody |
+| `ts-0.27` | TS patches after 0.28.0 (`0.27.5`, …). Never `latest`. | Someone who needs the TS line |
+
+`scripts/npm-publish.sh` enforces the Rust side: a prerelease never goes to `latest`, and a release goes to `latest`
+whatever `NPM_DIST_TAG` says (it refuses another one). It does not and cannot enforce the TS side: TS `scripts/release.sh`
+takes its dist-tag from `release-channel.ts plan`, which gives a stable version `latest`. **Before the first TS patch after
+0.28.0**, that script must publish with `--tag ts-0.27` (or the patch is published by hand with
+`npm publish --tag ts-0.27`). Never run `npm publish` for either line without `--tag`: npm then moves `latest`.
+
+After every publish of either line, look: `npm view @hienlh/ppm dist-tags` must show `latest` = the newest Rust stable.
+If a TS release took it, put it back at once with `npm dist-tag add @hienlh/ppm@<rust version> latest`. Machines that
+looked in between saw the TS version.
+
+A release that turns out broken keeps its version number: point `latest` away from it
+(`npm dist-tag add @hienlh/ppm@<previous good version> latest`; for the first stable that is `0.27.4`), then fix it in the
+next patch. Machines already on the broken version stay on it until the fix is out.
+
+### Steps for a stable
+
+Same as a beta (build by hand on the Mac, darwin-arm64, then linux-x64, then darwin-x64, one at a time, fat LTO; pack
+once with every platform binary; copy to HIEN-PC and check each sha256), with these differences:
+
+1. **Version.** Bump `0.28.0` in `package.json`, `ppm-server/Cargo.toml` and `Cargo.lock` on the `release/0.28` branch,
+   cut from the release candidate that has had 3 quiet days. The bump commit changes the version and `CHANGELOG.md`
+   (the `## [0.28.0]` section, kept byte for byte in `plans/reports/changelog-final-<date>-0.28.0.md`) and nothing else.
+2. **Pack every platform the main package names.** `npm-publish.sh` refuses a folder where the main package names a
+   platform package that is missing. A platform left out of the pack is silently left out of `optionalDependencies`
+   too, so check the list: macOS arm64 and x64, Linux x64, and Windows x64 once its package exists.
+3. **Dry run.** `NPM_DIST_TAG=latest bash scripts/npm-publish.sh <tarballs> --dry-run` from the release worktree in Git
+   Bash (PowerShell's `bash` is WSL). The summary line must say `dist-tag latest`.
+4. **Publish**, after the user's OK on the publish card: the same command without `--dry-run`. It publishes the
+   platform packages first and the main package last, and skips a version the registry already has, so it can be run
+   again after a partial publish.
+5. **Wait for every package, then check.** npm answers "Your package is being processed" and shows the packages late
+   and out of order: for beta.3 the main package appeared 9 minutes before the last platform package. A stable machine
+   that reads `latest` in that window is offered a version it cannot install yet. So do not announce, push the tag or
+   tell anyone to upgrade until `npm view @hienlh/ppm-<platform> version` answers the new version for **every** platform
+   package, and `npm view @hienlh/ppm dist-tags` shows `latest` = the new version and `next` unchanged. A `npm view`
+   404 right after a successful publish is normal: wait 10–15 minutes, do not publish again. Then check each
+   `dist.integrity` against the local tarballs and install into a scratch prefix.
+6. **Tag after publish.** Only now push the annotated tag `v0.28.0`, no force. The tag starts `publish.yml`, which would
+   build and publish on its own if it ran before the manual publish. Then push the release branch fast-forward.
+7. **GitHub release.** `ppm.sh` is on Cloudflare (zone `ppm.sh`, name servers `*.ns.cloudflare.com`) and answers
+   `/install` and `/install.ps1` with a 302 to `https://raw.githubusercontent.com/hienlh/ppm/main/scripts/install.sh`
+   and `.../install.ps1` (checked 2026-12-19). Nothing on `ppm.sh` has to change: it serves whatever is at those
+   paths on `main`. So the Rust scripts go live when `main` becomes the Rust code (raw.githubusercontent caches for
+   a few minutes), and not before. Until then `ppm.sh` still serves TS's `install.sh`, which reads `releases/latest`
+   and downloads `ppm-<os>-<arch>.tar.gz`, a name a Rust release does not attach. So **mark `v0.28.0` as Latest only
+   after `main` holds the Rust `scripts/install.*`**; until then `v0.27.4` stays Latest. The Rust scripts do not read
+   GitHub releases at all, so which release is Latest does not matter to them.
+
+`NPM_DIST_TAG` is only for prereleases: leave it unset for a stable, or set it to `latest`, as step 3 does.
 
 ## Fat LTO (anh, 2026-12-09)
 
