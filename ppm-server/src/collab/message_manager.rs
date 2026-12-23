@@ -325,7 +325,7 @@ mod tests {
         assert_eq!(out["state"], "queued", "{out}");
         assert!(commands.try_recv().is_ok(), "the message reached the chat's queue");
         let why = out["waitingBehindCard"].as_str().expect("the sender hears why its message waits");
-        assert!(why.contains("ppm:db_execute") && why.contains("A PPM restart before then loses it"), "{why}");
+        assert!(why.contains("ppm:db_execute") && why.contains("A PPM restart before then drops it unread, and PPM tells you"), "{why}");
         assert!(!out.to_string().contains("UPDATE t SET"), "never the card's content");
         assert!(s.db_approvals.has("db-mm") && rx.try_recv().is_err(), "the card still waits");
         let status = s.card_withdrawals.behind.status(&s, &[mb]).unwrap();

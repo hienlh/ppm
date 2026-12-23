@@ -10,7 +10,7 @@
 //!   messages from many sources, and each one took a card away before the user could answer it. The chat stays blocked
 //!   until the user answers or the card times out (a database change 30 minutes, a session tool's card 60). The waiting
 //!   message sits in that chat's queue: a restart before then drops it unread (`chat::messages_behind_cards`
-//!   tells its sender after a graceful one; a crash loses it without a word).
+//!   keeps a list of them on disk and tells their senders after any restart).
 //! - The user's answer to another card, forwarded into the chat, is not words typed for it: it waits behind the card too
 //!   (`assistant::chat_control`).
 //! - PPM's own messages (news, a schedule, restart news, the digest) never withdraw either. Callers pass only real doors.
@@ -409,7 +409,7 @@ mod tests {
             let behind = out.waiting_behind_card().expect("the sender hears why its message waits");
             assert!(behind.contains("ppm:session_collab") && behind.contains("never withdraws"), "{behind}");
             assert!(!behind.contains("already withdrawn"), "{behind}");
-            // The message waits in memory: the sender is told a restart loses it, never "do not send it again".
+            // The message waits in memory: the sender is told a restart drops it unread, never "do not send it again".
             assert!(behind.contains("waits in that chat's queue") && behind.contains("A PPM restart before then drops it unread, and PPM tells you"), "{behind}");
             assert!(!behind.contains("Do not send it again"), "{behind}");
         }
