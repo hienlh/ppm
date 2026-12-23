@@ -211,15 +211,19 @@ pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, abo
             return Ok(out);
         }
     };
-    // Like any real message: a PPM card holding the target's tool call is withdrawn so it reads this, and it is told who
-    // wrote to it.
-    let _ = s.card_withdrawals.withdraw_for_message(s, &[&to.id, &to.original], crate::chat::card_withdrawal::By::Session, false, crate::notifications::now_ms());
+    // Like any AI's message: a PPM card holding the target's tool call is never withdrawn by it; the message waits behind
+    // the card, and the sender is told so (`waitingBehindCard`).
+    let behind = s.card_withdrawals.withdraw_for_message(s, &[&to.id, &to.original], crate::chat::card_withdrawal::By::Session, false);
     s.collab_waits.incoming(&to.original, json!({"kind": "session", "sessionId": from.id, "title": m.from_title}));
     crate::tasks::child_alerts::chat_message_sent(&from.id, &to.id, &m.text, false);
     if paused_now {
         crate::ai_messages::pairs::file_pause_card(s, (&me.session_id, &m.from_title), (m.to_session.as_deref().unwrap_or(&to.original), &to.title)).await;
     }
-    Ok(json!({"state": if queued { "queued" } else { "started" }, "id": id, "target": target_json}))
+    let mut out = json!({"state": if queued { "queued" } else { "started" }, "id": id, "target": target_json});
+    if let Some(why) = behind.waiting_behind_card() {
+        out["waitingBehindCard"] = json!(why);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

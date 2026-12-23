@@ -475,7 +475,7 @@ mod tests {
         let task = tokio::spawn(async move { request(&s2, "proj", "chat-9", input, false).await });
         let id = first_pending(&s, "chat-9").await;
         let by = crate::chat::card_withdrawal::By::User;
-        assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &["chat-9"], by, false, 0).withdrawn, vec![id.clone()]);
+        assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &["chat-9"], by, false).withdrawn, vec![id.clone()]);
         assert!(matches!(task.await.unwrap(), Outcome::Refused { reason: "withdrawn", .. }));
         let press = || Bytes::from_static(br#"{"answer":"allow_once"}"#);
         let late = answer(State(s.clone()), Path(id.clone()), press()).await;

@@ -33,7 +33,7 @@ pub(crate) enum DbAttentionEvent {
 pub(crate) enum Decision {
     Approved,
     Declined,
-    /// Withdrawn because a real message reached the chat (`chat::card_withdrawal`): nothing ran, and the AI reads why.
+    /// Withdrawn because the user wrote to the chat (`chat::card_withdrawal`): nothing ran, and the AI reads why.
     Withdrawn(String),
 }
 struct Write {
@@ -126,7 +126,8 @@ struct Slot<'a> {
     project: &'a str,
     session: &'a str,
     id: String,
-    approved: bool,
+    /// How the card ended, recorded on its mirror; a call dropped before any answer ended it without one.
+    end: crate::chat::card_withdrawal::CardEnd,
     reminder: Option<tokio::task::AbortHandle>,
 }
 impl Drop for Slot<'_> {
@@ -143,7 +144,7 @@ impl Drop for Slot<'_> {
             .remove(&self.id);
         self.s
             .chats
-            .finish_db_card(self.project, self.session, &self.id, self.approved);
+            .finish_db_card(self.project, self.session, &self.id, self.end);
     }
 }
 pub(super) async fn ask(
@@ -176,7 +177,7 @@ pub(super) async fn ask(
         store.writes.insert(id.clone(), Write { session: session.to_owned(), input: input.clone(), reply: send });
     }
     let mut guard = Slot {
-        approved: false,
+        end: crate::chat::card_withdrawal::CardEnd::Ended,
         s,
         project,
         session,
@@ -223,14 +224,24 @@ pub(super) async fn ask(
             .abort_handle(),
         );
     }
+    use crate::chat::card_withdrawal::CardEnd;
     let message: String = match tokio::time::timeout(Duration::from_millis(DB_APPROVAL_WAIT_MS), recv).await {
         Ok(Ok(Decision::Approved)) => {
-            guard.approved = true;
+            guard.end = CardEnd::Answered { approved: true };
             return Ok(());
         }
-        Ok(Ok(Decision::Declined)) => "The user declined the change, so nothing ran.".into(),
-        Ok(Ok(Decision::Withdrawn(why))) => why,
-        Err(_) => "The user did not answer within 30 minutes, so nothing ran.".into(),
+        Ok(Ok(Decision::Declined)) => {
+            guard.end = CardEnd::Answered { approved: false };
+            "The user declined the change, so nothing ran.".into()
+        }
+        Ok(Ok(Decision::Withdrawn(why))) => {
+            guard.end = CardEnd::Withdrawn;
+            why
+        }
+        Err(_) => {
+            guard.end = CardEnd::Expired;
+            "The user did not answer within 30 minutes, so nothing ran.".into()
+        }
         _ => return Err(bad(
             "The call was cancelled before the user answered, so nothing ran.",
         )),
@@ -382,10 +393,10 @@ mod card_end_tests {
         // 1. Another chat's message waits behind the card; the user's own words withdraw it: recorded as withdrawn.
         let task = ask_once("DELETE FROM a");
         let id = pending(&s, target).await;
-        let kept = s.card_withdrawals.withdraw_for_message(&s, &[target], By::Session, false, 0);
+        let kept = s.card_withdrawals.withdraw_for_message(&s, &[target], By::Session, false);
         assert!(kept.withdrawn.is_empty(), "{kept:?}");
         assert!(s.db_approvals.has(&id), "an AI's message leaves the card waiting");
-        assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &[target], By::User, false, 0).withdrawn, vec![id.clone()]);
+        assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &[target], By::User, false).withdrawn, vec![id.clone()]);
         let why = task.await.unwrap().unwrap_err().1;
         assert!(why.starts_with("Interrupted: The user wrote to this chat"), "{why}");
         assert_eq!(resolved_for_test(&id), vec![("withdrawn", false)], "a withdrawn card is never the user's Deny");

@@ -120,6 +120,16 @@ pub(crate) fn answer_facts(card: &Value, hidden: bool, zone: Option<&str>) -> Op
     if card["status"] == "dismissed" {
         return with(vec![("what", json!(if a["by"] == "user" { "dismissed" } else { "closed" }))]);
     }
+    // A waiting card PPM ended without the user's answer (withdrawn when the user wrote to its chat, expired, its chat
+    // stopped): what happened, never read as the user's Deny.
+    if card["status"] == "resolved" && a["by"] == "ppm" {
+        let what = match a["note"].as_str() {
+            Some(super::waiting_cards::WITHDRAWN_NOTE) => "withdrawn",
+            Some(super::waiting_cards::EXPIRED_NOTE) => "expired",
+            _ => "no longer waiting",
+        };
+        return with(vec![("what", json!(what))]);
+    }
     if card["status"] == "answered" && a["by"] == "user" {
         if card["kind"] == "rules_change" {
             return with(vec![("what", json!(super::card_notes::listener::outcome(card)))]);

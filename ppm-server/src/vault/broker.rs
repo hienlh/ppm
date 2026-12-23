@@ -97,6 +97,8 @@ pub enum CardOutcome {
     Saved(Value),
     Declined(String),
     Cancelled(String),
+    /// Withdrawn because the user wrote to the chat (`chat::card_withdrawal`): nothing was done, and the AI reads why.
+    Withdrawn(String),
     Refused(String),
     TimedOut(String),
 }
@@ -163,7 +165,8 @@ struct CardCleanup<'a> {
     project: &'a str,
     session_id: &'a str,
     request_id: String,
-    approved: bool,
+    /// How the card ended, recorded on its mirror; a call dropped before any answer ended it without one.
+    end: crate::chat::card_withdrawal::CardEnd,
     announced: bool,
 }
 
@@ -175,7 +178,7 @@ impl Drop for CardCleanup<'_> {
                 self.project,
                 self.session_id,
                 &self.request_id,
-                self.approved,
+                self.end,
             );
         }
     }
@@ -227,7 +230,7 @@ impl VaultUnlockBroker {
             return false;
         }
         let mut entry = map.remove(request_id).unwrap();
-        entry.tx.take().is_some_and(|tx| tx.send(CardOutcome::Cancelled(message.to_string())).is_ok())
+        entry.tx.take().is_some_and(|tx| tx.send(CardOutcome::Withdrawn(message.to_string())).is_ok())
     }
 
     pub fn cancel_session(&self, session_id: &str, message: &str) -> bool {
@@ -330,7 +333,7 @@ impl VaultUnlockBroker {
             project,
             session_id,
             request_id: request_id.clone(),
-            approved: false,
+            end: crate::chat::card_withdrawal::CardEnd::Ended,
             announced: false,
         };
         let event = json!({
@@ -357,21 +360,26 @@ impl VaultUnlockBroker {
         }
         match tokio::time::timeout(Duration::from_millis(VAULT_CARD_WAIT_MS), rx).await {
             Ok(Ok(outcome)) => {
-                guard.approved = matches!(
-                    outcome,
-                    CardOutcome::ReadItems { .. }
-                        | CardOutcome::ShownToUser { .. }
-                        | CardOutcome::Saved(_)
-                );
+                use crate::chat::card_withdrawal::CardEnd;
+                guard.end = match outcome {
+                    CardOutcome::ReadItems { .. } | CardOutcome::ShownToUser { .. } | CardOutcome::Saved(_) => {
+                        CardEnd::Answered { approved: true }
+                    }
+                    CardOutcome::Declined(_) => CardEnd::Answered { approved: false },
+                    CardOutcome::Withdrawn(_) => CardEnd::Withdrawn,
+                    CardOutcome::TimedOut(_) => CardEnd::Expired,
+                    // The chat was deleted, or the answer could not be carried out: nobody denied it.
+                    CardOutcome::Cancelled(_) | CardOutcome::Refused(_) => CardEnd::Ended,
+                };
                 outcome
             }
             Ok(Err(_)) => {
                 CardOutcome::Cancelled("The call was cancelled before the user answered.".into())
             }
-            Err(_) => CardOutcome::TimedOut(format!(
-                "The user did not answer within {} minutes.",
-                VAULT_CARD_WAIT_MS / 60_000
-            )),
+            Err(_) => {
+                guard.end = crate::chat::card_withdrawal::CardEnd::Expired;
+                CardOutcome::TimedOut(format!("The user did not answer within {} minutes.", VAULT_CARD_WAIT_MS / 60_000))
+            }
         }
     }
 
@@ -1467,9 +1475,9 @@ mod card_end_tests {
         // 1. The Assistant's message waits behind the card; the user's words withdraw it: recorded as withdrawn.
         let task = propose();
         let id = pending(&s, session).await;
-        assert!(s.card_withdrawals.withdraw_for_message(&s, &[session], By::Assistant, false, 0).withdrawn.is_empty());
+        assert!(s.card_withdrawals.withdraw_for_message(&s, &[session], By::Assistant, false).withdrawn.is_empty());
         assert!(s.vault.broker.has(&id), "an AI's message leaves the card waiting");
-        assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &[session], By::User, false, 0).withdrawn, vec![id.clone()]);
+        assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &[session], By::User, false).withdrawn, vec![id.clone()]);
         let _ = task.await.unwrap();
         assert_eq!(resolved_for_test(&id), vec![("withdrawn", false)], "a withdrawn card is never the user's Deny");
 

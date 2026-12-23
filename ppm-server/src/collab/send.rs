@@ -535,32 +535,37 @@ async fn call_inner(
         let mut by = json!({"kind": if is_assistant { "assistant" } else { "session" }, "sessionId": from.id});
         if !title.is_empty() { by["title"] = json!(title); }
         s.collab_waits.incoming(&to.original, by);
-        // A card of PPM's own holds the target's tool call, so it would read this only once the user answered: the card
-        // is withdrawn (nothing done) and the chat asks again if it must. Never a provider's own card, and never a card
-        // the loop guard keeps (said back to the sender).
-        let mut delivered = if queued { "queued" } else { "started" };
-        // `queued` is false for the withdrawal (TS `queuedForNextTurn`): a session message goes with priority "next",
-        // so it is never held for a turn of its own.
-        let withdrawal = if started_by_ppm {
+        // A card of PPM's own holds the target's tool call, so it reads this only once the user answers that card (or it
+        // times out): a message from an AI never withdraws it. The sender is told the message waits behind it, so it can
+        // tell the user which card holds that chat.
+        let delivered = if queued { "queued" } else { "started" };
+        // `queued` is false here (TS `queuedForNextTurn`): a session message goes with priority "next", so it is never
+        // held for a turn of its own.
+        let behind = if started_by_ppm {
             crate::chat::card_withdrawal::Withdrawn::default()
         } else {
             let who = if is_assistant { crate::chat::card_withdrawal::By::Assistant } else { crate::chat::card_withdrawal::By::Session };
-            s.card_withdrawals.withdraw_for_message(&s, &[&to.id, &to.original], who, false, crate::notifications::now_ms())
+            s.card_withdrawals.withdraw_for_message(&s, &[&to.id, &to.original], who, false)
         };
-        waiting_behind_card = withdrawal.waiting_behind_card();
-        // Queued behind a card nothing withdraws (the provider's own: a Bash approval, a question): the sender is told
-        // which, and where the user can answer it.
-        // A PPM card just withdrawn leaves the screen once its call has read why (TS announces its end at once).
-        let live_card = if queued { s.chats.live_card_since(&to.original).or_else(|| s.chats.live_card_since(&to.id)) } else { None }
-            .filter(|(card, _)| !withdrawal.withdrawn.iter().any(|id| card["requestId"] == id.as_str()));
+        waiting_behind_card = behind.waiting_behind_card();
+        // Queued behind a provider's own card (a Bash approval, a question): the sender is told which, and where the
+        // user can answer it.
+        let live_card = if queued { s.chats.live_card_since(&to.original).or_else(|| s.chats.live_card_since(&to.id)) } else { None };
         if waiting_behind_card.is_none() {
             if let Some((card, shown_at)) = &live_card {
                 waiting_behind_card = Some(crate::chat::card_withdrawal::waiting_card_reason(card, *shown_at));
             }
         }
-        // Queued only behind the card just withdrawn: the chat reads it at its next step after all.
-        if queued && !withdrawal.withdrawn.is_empty() && withdrawal.kept.is_empty() && live_card.is_none() {
-            delivered = "inserted";
+        // A sender waiting for the answer is told at once that the chat stands on a card (`waiting_for_user`), as it is
+        // when a card comes up while it waits, rather than waiting out its whole wait for an answer that cannot come.
+        if wait.is_some() && waiting_behind_card.is_some() {
+            let card = match (behind.kept.first(), &live_card) {
+                (Some(kept), _) => json!({"kind": "approval", "title": crate::chat::card_withdrawal::card_title(&kept.tool)}),
+                (None, Some((card, _))) if card["isQuestion"] == true => json!({"kind": "question", "title": "A question"}),
+                (None, Some((card, _))) => json!({"kind": "approval", "title": card["tool"].as_str().unwrap_or("An approval")}),
+                (None, None) => json!({"kind": "approval", "title": "An approval"}),
+            };
+            s.collab_waits.target_card(&to.original, card);
         }
         Ok::<_, Failure>((delivered, wait))
     }
@@ -765,8 +770,18 @@ mod card_withdrawal_tests {
             assert!(commands.try_recv().is_ok());
             assert!(s.db_approvals.has(&id) && rx.try_recv().is_err(), "card {n} still waits: {out}");
             assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("ppm:db_execute")), "{out}");
-            assert!(s.card_withdrawals.withdraw_for_message(&s, &[target], crate::chat::card_withdrawal::By::User, false, 0).withdrawn == vec![id]);
+            assert!(s.card_withdrawals.withdraw_for_message(&s, &[target], crate::chat::card_withdrawal::By::User, false).withdrawn == vec![id]);
         }
+
+        // A sender that waits for the answer is told at once that the chat stands on a card, never left to wait it out.
+        let mut rx = s.db_approvals.register_for_test("db-wait", target, json!({"sql": "UPDATE c SET x=3"}));
+        let call = super::call(s.clone(), "proj".into(), sender.into(), json!({"session_id": target, "message": "reply please", "wait": true}));
+        let out = tokio::time::timeout(std::time::Duration::from_secs(20), call).await.expect("the wait ends at once").unwrap();
+        let out: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(commands.try_recv().is_ok());
+        assert_eq!(out["reply"], json!({"replied": false, "reason": "waiting_for_user", "card": {"kind": "approval", "title": "A database change"}}), "{out}");
+        assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("ppm:db_execute")), "{out}");
+        assert!(s.db_approvals.has("db-wait") && rx.try_recv().is_err(), "the card still waits");
     }
 
     /// TS `deliverToSession`: a message queued behind the provider's own card (nothing withdraws it) tells the sender
@@ -820,7 +835,7 @@ mod card_withdrawal_tests {
         assert_eq!(out["delivered"], "queued", "{out}");
         assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("ppm:db_execute")), "{out}");
         assert!(!out.to_string().contains("DELETE FROM"));
-        assert!(s.card_withdrawals.withdraw_for_message(&s, &[target], crate::chat::card_withdrawal::By::User, false, 0).withdrawn == vec!["db-1".to_owned()]);
+        assert!(s.card_withdrawals.withdraw_for_message(&s, &[target], crate::chat::card_withdrawal::By::User, false).withdrawn == vec!["db-1".to_owned()]);
 
         // The provider's card answered: a busy chat with no card queues the message and says nothing about cards.
         state.lock().unwrap()["pendingApproval"] = Value::Null;

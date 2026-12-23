@@ -476,8 +476,8 @@ export interface SendToSessionResult {
   status: SessionStatus;
   reply?: SessionWaitOutcome;
   /**
-   * Set when the message waits behind a card of PPM's own that the receiving chat stands on and
-   * that was not withdrawn (the same request was already withdrawn twice in ten minutes): why.
+   * Set when the message waits behind a card the receiving chat stands on (a provider's approval or
+   * question, or a card of PPM's own, which a message from an AI never withdraws): which card, and why.
    */
   waitingBehindCard?: string;
 }

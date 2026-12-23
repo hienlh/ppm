@@ -275,17 +275,19 @@ impl ChatControl for Control {
                     request.supersede,
                 )
                 .map_err(|e| e.to_string())?;
-            // The user's words withdraw a card of PPM's own the chat waits on (nothing done; the chat asks again if it
-            // must), or the words would sit unread until that card was answered. Words that answered the card already
-            // settled it.
-            if !request.supersede {
+            // Words the user typed for this chat (a reply with no card, Telegram words about a task) withdraw a card of
+            // PPM's own it waits on (nothing done; the chat asks again if it must), or they would sit unread until that
+            // card was answered. Words that answer that card already settled it. The user's answer to another card
+            // (an OK, a choice, a reply on it) is not words for this chat: it waits behind the card like any message,
+            // so pressing a card elsewhere never takes this one away (told apart by the card it came from, never by
+            // its text).
+            if !request.supersede && typed_for_the_chat(&request.user_words) {
                 let canonical = server.chats.canonical_of(&request.target_session_id);
                 server.card_withdrawals.withdraw_for_message(
                     &server,
                     &[&canonical, &request.target_session_id],
                     crate::chat::card_withdrawal::By::User,
                     false,
-                    crate::notifications::now_ms(),
                 );
             }
             Ok(Delivered {
@@ -295,6 +297,12 @@ impl ChatControl for Control {
             })
         })
     }
+}
+
+/// Words the user typed for the chat itself, not their answer to a card (an OK, a choice, a reply on a card) forwarded
+/// into it: only those withdraw a card of PPM's own the chat waits on.
+fn typed_for_the_chat(words: &forward_blocks::UserWords) -> bool {
+    words.card_id.is_none() && !words.ok && words.choice.is_none() && words.choices.is_empty()
 }
 
 /// Shared approval-answer path for both HTTP (`POST /api/assistant/cards/:id/answer`) and Telegram:

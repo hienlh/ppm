@@ -870,12 +870,18 @@ impl Chats {
         }
         true
     }
-    pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,approved:bool){
+    /// Ends a password card (a database change, a vault unlock) as it really ended: only the user's answer is recorded as
+    /// one, so a card withdrawn, timed out or dropped with its chat is never shown as the user's Deny.
+    pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,end:super::card_withdrawal::CardEnd){
         let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")).cloned() else {return};
         let ticket = h.reserve_unread();
+        let resolved = match end {
+            super::card_withdrawal::CardEnd::Answered { approved } => ResolvedCard::answered(approved,Some("ws".into()),None),
+            other => ResolvedCard::ended(false,other.reason(),true),
+        };
         let promoted = {
             let mut state=h.state.lock().unwrap();
-            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(ResolvedCard::answered(approved,Some("ws".into()),None)))
+            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(resolved))
         };
         if let Some(card) = promoted {
             h.notify_approval(card, ticket);

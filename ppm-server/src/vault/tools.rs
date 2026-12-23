@@ -439,6 +439,7 @@ fn render_read_outcome(s: &Server, session: &str, outcome: CardOutcome) -> Value
         CardOutcome::Saved(_) => text_result("Unexpected vault card outcome.", true),
         CardOutcome::Declined(msg)
         | CardOutcome::Cancelled(msg)
+        | CardOutcome::Withdrawn(msg)
         | CardOutcome::Refused(msg)
         | CardOutcome::TimedOut(msg) => text_result(&msg, true),
     }
@@ -519,6 +520,7 @@ async fn call_propose(
         )),
         CardOutcome::Declined(msg)
         | CardOutcome::Cancelled(msg)
+        | CardOutcome::Withdrawn(msg)
         | CardOutcome::Refused(msg)
         | CardOutcome::TimedOut(msg) => Ok(text_result(&msg, true)),
         _ => Ok(text_result("Unexpected vault card outcome.", true)),

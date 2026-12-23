@@ -169,6 +169,8 @@ fn reason_text(reason: &str) -> String {
         "request_ended" => "the request ended without an answer",
         // A session tool's card gives up after its wait: nothing was done, which the user should know.
         "expired" => "it expired — nobody answered in time, so nothing was done",
+        // One of PPM's own cards withdrawn because the user wrote to its chat: nobody denied it.
+        "withdrawn" => "the user wrote to the chat, so it was withdrawn and nothing was done",
         other => return other.replace('_', " "),
     }
     .to_owned()

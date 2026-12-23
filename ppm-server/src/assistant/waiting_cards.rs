@@ -16,6 +16,7 @@ pub const PPM_ONLY_REASON: &str = "Answer it in the chat in PPM: it needs a pass
 pub const EXPIRED_REASON: &str = "expired";
 pub const EXPIRED_NOTE: &str = "Expired: nobody answered in time, so nothing was done";
 /// A card of PPM's own withdrawn because the user wrote to its chat (`chat::card_withdrawal`): nobody denied it.
+pub const WITHDRAWN_REASON: &str = "withdrawn";
 pub const WITHDRAWN_NOTE: &str = "Withdrawn: the user wrote to the chat while it waited, so nothing was done";
 pub const UNTITLED_CHAT: &str = "Untitled chat";
 
@@ -239,6 +240,8 @@ pub fn resolved(session_id: &str, request_id: &str, approved: bool, reason: &str
         format!("Answered {chat}")
     } else if reason == EXPIRED_REASON {
         EXPIRED_NOTE.to_owned()
+    } else if reason == WITHDRAWN_REASON {
+        WITHDRAWN_NOTE.to_owned()
     } else {
         "No longer waiting".to_owned()
     };

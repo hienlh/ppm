@@ -445,6 +445,7 @@ pub fn resolve_open_request_card_in_db(
     let note = match where_str {
         Some(w) => format!("Answered {w}"),
         None if reason == EXPIRED_REASON => EXPIRED_NOTE.to_owned(),
+        None if reason == super::waiting_cards::WITHDRAWN_REASON => super::waiting_cards::WITHDRAWN_NOTE.to_owned(),
         None => "No longer waiting".to_owned(),
     };
     let mut answer = json!({
