@@ -16,7 +16,7 @@ export function ProxyOauthToolPassthroughRow({
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex items-center justify-between gap-3" data-settings-field="proxy.oauth_tool_passthrough">
       <div className="space-y-0.5">
         <Label className="text-xs">Pass tool requests through on subscription accounts</Label>
         <p className="text-[11px] text-muted-foreground">

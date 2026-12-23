@@ -18,7 +18,7 @@ export function ProxyAuthKeyRow({ authKey, revealed, saving, copied, onShow, onC
   onGenerate: () => void;
 }) {
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-1.5" data-settings-field="proxy.auth_key">
       <Label className="text-[11px]">Auth Key</Label>
       {authKey ? (
         <div className="flex gap-1.5">

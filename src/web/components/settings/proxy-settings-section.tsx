@@ -134,7 +134,7 @@ export function ProxySettingsSection() {
       </div>
 
       {/* Enable/Disable toggle */}
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between" data-settings-field="proxy.enabled">
         <div className="space-y-0.5">
           <Label className="text-xs">Enable Proxy</Label>
           <p className="text-[11px] text-muted-foreground">
