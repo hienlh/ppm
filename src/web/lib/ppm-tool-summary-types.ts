@@ -48,6 +48,8 @@ export interface PpmToolSummary {
   label: string;
   /** What the call was about and what it answered, one line. */
   detail?: string;
+  /** Nothing went wrong for the person (the AI was told to do it again): a gray line, not a card, error or not. */
+  quiet?: boolean;
   /** A short word on the right ("3 results", "4 schedules"). */
   badge?: string;
   /** The task code to open (`ppm/12`, `#12`). */

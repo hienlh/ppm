@@ -248,6 +248,17 @@ await typeAndSend(pg, `TABTOOL: ${JSON.stringify([["next_step", refusedStep], ["
 await waitFor("the box shows after the second call", async () => (await replies(pg)).join("|") === "Send|Not yet");
 assert.ok((await side()).results.some((r) => r.includes("Write your full answer now as normal text")), "the first call was refused with the reason");
 assert.ok((await side()).results.some((r) => r.includes("Shown under your answer when this turn ends")), "the second call was accepted");
+// ppm/280: the refused call is one gray line, not a red card, on a desktop and on a phone.
+await waitFor("the turn ended", async () => !(await pg.locator('[aria-label="Stop response"]').isVisible().catch(() => false)));
+const refusedLine = (page) => page.locator("[data-ppm-tool-quiet]:visible");
+await shot(pg, "desktop-box-refused.png");
+const phone3 = await open({ width: 390, height: 844 }, { isMobile: true, hasTouch: true, deviceScaleFactor: 3 });
+await waitFor("the phone shows the box", async () => (await replies(phone3)).join("|") === "Send|Not yet");
+await shot(phone3, "phone-box-refused.png");
+for (const page of [pg, phone3]) {
+  await waitFor("the gray line", async () => (await refusedLine(page).count()) === 1);
+  assert.equal((await refusedLine(page).innerText()).trim(), "Next step · not shown, the answer comes first");
+}
 console.log("PASS refused until the answer is written");
 
 await browser.close();
