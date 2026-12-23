@@ -542,6 +542,8 @@ export type ChatEvent =
   | { type: "thinking"; content: string; parentToolUseId?: string; arrivalSeq?: number }
   | {
       type: "tool_use"; tool: string; input: unknown; toolUseId?: string; parentToolUseId?: string; children?: ChatEvent[];
+      /** Codex: the spawned agent was interrupted before it reported. */
+      interrupted?: boolean;
       /** Terminal state of a backgrounded Agent/Task, once its `<task-notification>` arrives.
        *  Absent on a launched-but-unfinished agent — the card renders that as still running. */
       bgStatus?: import("../shared/background-agent-status").BackgroundAgentStatus;

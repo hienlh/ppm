@@ -570,3 +570,19 @@ fn a_reopened_mcp_result_is_its_text_with_no_picture_data_and_a_failure_keeps_it
     assert_eq!(events[3]["output"], r#"{"message":"No memory m-9"}"#);
     assert_eq!(events[3]["isError"], true);
 }
+
+/// The events the web decides a call's state from (ppm/289): `tests/web/chat-run.test.tsx` reads the same file.
+#[test]
+fn calls_that_carry_no_result_are_emitted_as_the_web_tests_read_them() {
+    let cases: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/codex-calls-without-results.json")).unwrap();
+    for (name, case) in cases.as_object().unwrap() {
+        let records = case["rollout"].as_array().unwrap();
+        let events: Vec<Value> = if name.starts_with("window") || name.ends_with("Window") {
+            let mut parser = RolloutTailParser::default();
+            records.iter().flat_map(|r| parser.feed_line(&r.to_string()).events).map(|e| e.ev).collect()
+        } else {
+            run(records, Mode::default()).iter().flat_map(|m| m["events"].as_array().cloned().unwrap_or_default()).collect()
+        };
+        assert_eq!(&Value::Array(events), &case["events"], "{name}");
+    }
+}
