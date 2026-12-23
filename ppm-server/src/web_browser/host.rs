@@ -595,6 +595,10 @@ impl WebBrowserState {
         self.inner.lock().unwrap().ai_control.grant(session_id);
     }
 
+    pub(crate) fn has_dialog(&self, session_id: &str) -> bool {
+        self.inner.lock().unwrap().dialogs.values().any(|d| d.session_id == session_id)
+    }
+
     pub fn ai_is_held_by_user(&self) -> bool {
         self.inner.lock().unwrap().ai_control.state().held_by_user
     }
@@ -1730,15 +1734,6 @@ impl WebBrowserState {
             let _ = self.navigate_tab(cdp, &target_id, url).await;
         }
         Some(target_id)
-    }
-
-    pub(crate) async fn navigate_tab_pub(
-        &self,
-        cdp: &Arc<CdpConnection>,
-        tab_id: &str,
-        url: &str,
-    ) -> Result<(), String> {
-        self.navigate_tab(cdp, tab_id, url).await
     }
 
     async fn navigate_tab(&self, cdp: &Arc<CdpConnection>, tab_id: &str, url: &str) -> Result<(), String> {
