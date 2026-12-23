@@ -3,7 +3,7 @@ import { Loader2, FolderOpen } from "@/lib/icons";
 import { useShallow } from "zustand/react/shallow";
 import { useProjectStore } from "@/stores/project-store";
 import { api } from "@/lib/api-client";
-import { cn } from "@/lib/utils";
+import { cn, folderName } from "@/lib/utils";
 import { BrowseButton } from "@/components/ui/browse-button";
 
 interface SuggestedDir {
@@ -178,7 +178,7 @@ export function AddProjectForm({ onSuccess, onCancel, footerClassName }: AddProj
                 mode="folder"
                 onSelect={(selectedPath) => {
                   setPath(selectedPath);
-                  if (!name) setName(selectedPath.split("/").pop() ?? "");
+                  if (!name) setName(folderName(selectedPath));
                   setError("");
                 }}
               />
