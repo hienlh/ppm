@@ -26,16 +26,30 @@ import {
 import {
   PROJECT_PROD_HOSTS_KEY, PROJECT_PROD_KEYWORDS_KEY, PROJECT_STRICTNESS_KEY, projectApprovalSettingsOf,
 } from "../../../shared/project-approval-settings";
+import type { RememberedApprovalsState } from "../../../shared/remembered-approvals";
 import { ProjectApprovalFields, splitMarkers, type ApprovalFieldsValue } from "./project-approval-fields";
 
 const DESCRIPTIONS: Record<ChatPermissionMode, string> = {
   plan: "Plans first; makes no changes until you approve the plan.",
   default: "Asks you before each edit and each command.",
   acceptEdits: "Edits files without asking; asks before commands.",
-  bypassPermissions: "Runs every tool without asking, except the calls that always ask.",
+  bypassPermissions: "Runs every tool without asking.",
 };
 
-const BYPASS_NOTE = "Every new chat here, and every chat they open, will run commands and edit files without asking you first. Messages to people, production, hard-to-undo deletes, money, secrets and permission changes still ask.";
+const ASKING_CALLS = "Messages to people, production, hard-to-undo deletes, money, secrets and permission changes";
+const BYPASS_WITH_LIMITS = "Runs every tool without asking, except the calls that always ask.";
+const LIMITS_SWITCH = "“Always-ask limits also in Bypass”";
+
+/**
+ * What Bypass still asks about follows Settings → Approvals' switch, which is off by default.
+ * `null`: PPM did not say (the read failed, or an older server), so the text names the switch.
+ */
+function bypassNote(limitsAsk: boolean | null): string {
+  const lead = "Every new chat here, and every chat they open, will run commands and edit files without asking you first.";
+  if (limitsAsk === true) return `${lead} ${ASKING_CALLS} still ask.`;
+  if (limitsAsk === false) return `${lead} ${ASKING_CALLS} run too: ${LIMITS_SWITCH} is off in Settings → Approvals.`;
+  return `${lead} ${ASKING_CALLS} ask only when ${LIMITS_SWITCH} is on in Settings → Approvals.`;
+}
 
 /** One choice: null is "the provider's default". */
 type Choice = ChatPermissionMode | null;
@@ -70,6 +84,7 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
   const [choice, setChoice] = useState<Choice>(null);
   const [providerDefault, setProviderDefault] = useState<string | null>(null);
   const [bypassAllowedAt, setBypassAllowedAt] = useState<string | null>(null);
+  const [limitsAsk, setLimitsAsk] = useState<boolean | null>(null);
   const [fields, setFields] = useState<ApprovalFieldsValue>({ strictness: "balanced", keywords: "", hosts: "" });
   const [savedFields, setSavedFields] = useState<ApprovalFieldsValue>({ strictness: "balanced", keywords: "", hosts: "" });
   const [revoking, setRevoking] = useState(false);
@@ -85,8 +100,10 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
     Promise.all([
       api.get<Record<string, unknown>>(`/api/projects/${encodeURIComponent(projectName)}/settings`),
       getAISettings().catch(() => null),
-    ]).then(([settings, ai]) => {
+      api.get<Partial<RememberedApprovalsState>>("/api/approval-rules").catch(() => null),
+    ]).then(([settings, ai, approvals]) => {
       if (cancelled) return;
+      setLimitsAsk(typeof approvals?.hardLimitsInBypass === "boolean" ? approvals.hardLimitsInBypass : null);
       const current = projectDefaultModeOf(settings);
       setSaved(current);
       setChoice(current);
@@ -158,10 +175,10 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
           onSelect={() => setChoice(mode)}
           icon={getModeIcon(mode)}
           title={CHAT_MODE_LABELS[mode]}
-          description={DESCRIPTIONS[mode]}
+          description={mode === "bypassPermissions" && limitsAsk ? BYPASS_WITH_LIMITS : DESCRIPTIONS[mode]}
         />
       ))}
-      {choice === "bypassPermissions" && <p className="pt-1 text-xs font-medium text-warning">{BYPASS_NOTE}</p>}
+      {choice === "bypassPermissions" && <p className="pt-1 text-xs font-medium text-warning">{bypassNote(limitsAsk)}</p>}
       <p className="pt-1 text-xs text-text-subtle">
         A chat another chat opens takes the higher of its creator's mode and this one.
       </p>
