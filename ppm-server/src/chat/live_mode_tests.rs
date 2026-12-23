@@ -1181,3 +1181,82 @@ async fn a_bypass_message_sent_while_the_raise_is_unanswered_does_not_join_the_s
     f.idle().await;
     assert_eq!(f.stored_mode(), "bypassPermissions");
 }
+
+/// A Design chat's cards in Smart stay per call, on Codex as on Claude (ppm/303): a remembered rule neither
+/// answers them, nor is offered, nor is recorded or tallied from them. Ask and Bypass Design chats, and ordinary
+/// chats, keep what they had.
+#[tokio::test]
+async fn a_design_codex_chat_in_smart_leaves_remembered_approvals_alone() {
+    let command = FAKE_CODEX
+        .replace("item/fileChange/requestApproval", "item/commandExecution/requestApproval")
+        .replace("\"reason\": \"write\"", "\"command\": \"make\"");
+    for (design, mode, seeded) in [
+        (true, "acceptEdits", true),
+        (true, "acceptEdits", false),
+        (true, "default", true),
+        (true, "bypassPermissions", true),
+        (false, "acceptEdits", true),
+        (false, "acceptEdits", false),
+    ] {
+        let case = format!("design={design} mode={mode} seeded={seeded}");
+        let mut f = fixture_with("codex", &command).await;
+        let proj = f._tmp.path().join("demo");
+        if design {
+            make_design(&f.server, &proj, &f.sid);
+        }
+        // Smart asks its judge about a command no rule answers; a fake one, so that no test reaches a real model.
+        crate::chat::smart::TEST_JUDGES.lock().unwrap().insert(
+            proj.to_string_lossy().into_owned(),
+            std::sync::Arc::new(|_: crate::smart_approval::judge::JudgeRequest| {
+                Box::pin(async { Ok(r#"{"verdict":"ask","hard_limit":null,"reason":"not sure"}"#.to_owned()) })
+            }),
+        );
+        let db = crate::storage::open_known(&f.server.home, Some(f.server.db_id)).unwrap();
+        db.execute("INSERT INTO settings(key,value) VALUES('remembered_approvals','{\"enabled\":true}') ON CONFLICT(key) DO UPDATE SET value=excluded.value", []).unwrap();
+        if seeded {
+            db.execute(
+                "INSERT INTO approval_rules(id,project_key,project_name,kind,pattern,label,created_at,created_via,last_used_at,use_count) VALUES('rule-make',?1,'demo','command','make','Run `make`',100,'chat',NULL,0)",
+                [crate::chat::remembered_approvals::project_key(&proj.to_string_lossy())],
+            )
+            .unwrap();
+        }
+        let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+        f.send("ASK", mode, "c-1");
+        if mode == "bypassPermissions" {
+            f.until_lines("requests.jsonl", "the answer to codex", 1, |l| l["id"] == 900 && l.get("result").is_some()).await;
+            while let Ok(ev) = f.events.try_recv() {
+                assert_ne!(ev["type"], "approval_request", "{case}: {ev}");
+            }
+            continue;
+        }
+        let first = f.until("the call's card or its approval", |e| e["type"] == "approval_request" || e["type"] == "auto_approved").await;
+        if seeded && !(design && mode == "acceptEdits") {
+            assert_eq!(first["type"], "auto_approved", "{case}: {first}");
+            assert_eq!(first["source"], "rule", "{case}: {first}");
+            continue;
+        }
+        assert_eq!(first["type"], "approval_request", "{case}: approved without a card: {first}");
+        assert_eq!(first.get("remember").is_some(), !design, "{case}: {first}");
+        // The second send of "remember" is what a browser with the box ticked sends; a Design chat ignores it.
+        let request = first["requestId"].as_str().unwrap().to_owned();
+        let handle = f.server.chats.handle(&format!("demo/{}", f.sid)).expect("live chat");
+        let ClaimOutcome::Claimed { token, .. } = handle.cards.lock().unwrap().claim(&handle.state.lock().unwrap(), &request) else {
+            panic!("{case}: the chat's own socket can claim {request}");
+        };
+        handle
+            .commands
+            .send(json!({"type":"approval_response","requestId":request,"_claimToken":token,"approved":true,"_allowRemember":true,"_fromUserSocket":true,"_answerBy":"ws"}))
+            .await
+            .unwrap();
+        // The card ends only after whatever the answer records has been written.
+        f.until("the card closed", |e| e["type"] == "approval_resolved" && e["requestId"] == request.as_str()).await;
+        let rules = count("SELECT count(*) FROM approval_rules");
+        let used = count("SELECT COALESCE(sum(use_count),0) FROM approval_rules");
+        let tallies = count("SELECT count(*) FROM approval_pattern_tallies");
+        if design {
+            assert_eq!((rules, used, tallies), (i64::from(seeded), 0, 0), "{case}: a Design chat used, recorded or tallied");
+        } else {
+            assert_eq!((rules, tallies), (1, 1), "{case}: an ordinary chat no longer records");
+        }
+    }
+}

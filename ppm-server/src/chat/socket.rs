@@ -8800,6 +8800,8 @@ impl Turn {
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
         if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         {let mut p=self.preview.lock().unwrap();p.live_mode=Some(live_mode_of(&self.project,active_mode));p.pending_live_mode=None;}
+        // A Design chat's cards stay per call, as on Claude: no remembered rule answers, offers or records.
+        let design_policy = design && active_mode == "acceptEdits";
         // Bypass brings its commands to PPM for the hard limits only while the switch is on when the thread starts.
         let codex_limits_in_bypass = super::smart::limits_in_bypass(&self.server, design);
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),self.project=="__assistant__",codex_limits_in_bypass){
@@ -9209,7 +9211,7 @@ impl Turn {
                                 let by = cmd["_answerBy"].as_str().map(str::to_owned)
                                     .or_else(|| (cmd["_fromUserSocket"] == true).then(|| "ws".into()))
                                     .or_else(|| is_extension_turn.then(|| "extension".into()));
-                                let remember = (cmd["_recordRemember"] != false && !is_assistant && entry.tool != "AskUserQuestion")
+                                let remember = (cmd["_recordRemember"] != false && !is_assistant && !design_policy && entry.tool != "AskUserQuestion")
                                     .then(|| {
                                         // Remembered only as a waiver of exactly the limits the card showed,
                                         // else the fixed rules' own (`rememberRequest`).
@@ -9444,7 +9446,7 @@ impl Turn {
                                     }
                                 }
                                 let asked = super::smart::asked_limits(smart.as_ref());
-                                if !is_assistant {
+                                if !is_assistant && !design_policy {
                                     if let Some(matched) = super::remembered_approvals::rule_for_limits(
                                         &self.server,
                                         tool_label,
@@ -9489,7 +9491,7 @@ impl Turn {
                                     stop_at_safe_point!();
                                     continue;
                                 }
-                                let remember = if !is_assistant {
+                                let remember = if !is_assistant && !design_policy {
                                     super::remembered_approvals::offer_for_limits(
                                         &self.server,
                                         tool_label,
