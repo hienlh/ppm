@@ -7,6 +7,7 @@
  * The answer goes over HTTP; the card leaves when `approval_resolved` reaches every device showing
  * the chat. Every title and text here came from an AI, so all of it renders as text.
  */
+import { SPEC_MANAGER_CAN, SPEC_RESET_WARNING } from "@/lib/spec-manager-grant";
 import { useState } from "react";
 import { ShieldAlert } from "@/lib/icons";
 import { cn } from "@/lib/utils";
@@ -220,10 +221,9 @@ function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
     return (
       <>
         <p className="text-xs text-text-primary">
-          It could then do everything you can do in the Spec pane for this project's specs: approve or request changes to each document,
-          run a task or Run all, reset a task, stop a run, check the suite and switch Thorough TDD.
+          It could then do everything you can do in the Spec pane for this project's specs: {SPEC_MANAGER_CAN}
         </p>
-        <p className="text-xs font-medium text-warning">Resetting a task in Thorough unlocks its locked tests, so the task's chat can change them.</p>
+        <p className="text-xs font-medium text-warning">{SPEC_RESET_WARNING}</p>
         <p className="text-xs text-text-subtle">Allow lasts until you revoke it in Settings → PPM Assistant, where every action it takes is listed.</p>
       </>
     );

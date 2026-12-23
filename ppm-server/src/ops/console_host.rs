@@ -100,7 +100,7 @@ fn host_only(raw: &str) -> Option<String> {
 }
 
 /// Hostname-only check matching TS `crossOrigin` in `routes/console-host.ts`.
-fn cross_origin(headers: &HeaderMap) -> Option<Response> {
+pub(crate) fn cross_origin(headers: &HeaderMap) -> Option<Response> {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())?;
     let origin_host = url::Url::parse(origin)
         .ok()

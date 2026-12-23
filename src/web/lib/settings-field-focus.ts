@@ -7,6 +7,7 @@
  * keys, `*` segments dropped). The pane mounts after the link is read (Settings is a lazy chunk, slow on a cold phone
  * page), so the field is waited for up to 10 s; a key no field carries opens the pane and nothing more.
  */
+import { useAssistantSettingsTab } from "@/components/settings/assistant-settings-tab-store";
 
 /** A key as a link may carry it: lower-case words, dots, dashes and underscores. */
 const FIELD = /^[a-z][a-z0-9_.-]{0,79}$/;
@@ -28,6 +29,8 @@ const HIGHLIGHT = ["ring-2", "ring-primary", "ring-offset-2", "ring-offset-backg
  */
 export function focusSettingsField(field: string, waitMs = 10_000, root: ParentNode = document): Promise<boolean> {
   if (!isSettingsField(field)) return Promise.resolve(false);
+  // A manager chat's row is on a sub-tab of its own, which is not mounted until it is chosen.
+  if (field.startsWith("managers.")) useAssistantSettingsTab.getState().setTab("managers");
   const selector = settingsFieldSelector(field);
   const started = Date.now();
   return new Promise((resolve) => {

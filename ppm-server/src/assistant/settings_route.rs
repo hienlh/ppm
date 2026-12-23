@@ -261,6 +261,13 @@ mod tests {
         assert!(check("PATCH", "/api/projects/web/settings", Some(&json!({"files":{"filesExclude":[]},"prodKeywords":["x"]}))).is_err(), "nothing but file filters");
         assert!(check("PATCH", "/api/projects/a/b/settings", Some(&json!({"files":{"useIgnoreFiles":true}}))).is_err());
         assert!(check("PUT", "/api/assistant/managers/web", Some(&json!({}))).is_err(), "assigning a manager is the manager tools' job");
+        // ppm/269: the switch that lets a manager chat approve specs is the user's own press, never a tool's.
+        for method in ["POST", "PUT", "PATCH"] {
+            assert!(check(method, "/api/assistant/managers/web/spec-approvals", Some(&json!({}))).is_err(), "{method}");
+        }
+        // Nor may any other tool family name it: a family's rules never start with /api/assistant.
+        let rule = crate::assistant::route_call::allow("POST", "/api/assistant/managers/:name/spec-approvals");
+        assert!(crate::assistant::route_call::rule_problem(&rule).is_some());
         assert!(check("PATCH", "/api/assistant/managers/web/rules", Some(&json!({}))).is_err());
         let rule = "/api/approval-rules/0f8fad5b-d9cb-469f-a165-70867728950e";
         assert_eq!(check("DELETE", rule, None).unwrap(), None);

@@ -3,6 +3,9 @@ use axum::extract::Query;
 use axum::Json;
 use std::collections::HashMap;
 
+#[path = "managers_spec_grant.rs"]
+pub(crate) mod spec_grant;
+
 pub(super) fn routes() -> Router<Server> {
     Router::new().route("/api/assistant/managers/{project}/check", get(check))
         .route("/api/assistant/managers", get(list))
@@ -13,6 +16,7 @@ pub(super) fn routes() -> Router<Server> {
         .route("/api/assistant/managers/{project}/glossary/decision",axum::routing::post(decide_glossary))
         .route("/api/assistant/managers/{project}/child-rules/decision",axum::routing::post(decide_child_rules))
         .route("/api/assistant/managers/{project}/spec-actions",get(actions))
+        .route("/api/assistant/managers/{project}/spec-approvals",axum::routing::post(spec_grant::turn_on))
 }
 async fn save_rules(State(s):State<Server>,Path(project):Path<String>,headers:axum::http::HeaderMap,raw:Bytes)->Reply{
     let v:Value=serde_json::from_slice(&raw).unwrap_or(Value::Null);
@@ -86,12 +90,19 @@ pub(crate) fn summaries(db: &Connection, server: &Server) -> Result<Vec<Value>, 
         let id: String = r.get(2)?;
         let provider: String = r.get(3)?;
         let mode = r.get::<_,Option<String>>(5)?.unwrap_or_else(||config["providers"][&provider]["permission_mode"].as_str().unwrap_or("bypassPermissions").to_owned());
-        managers.push(json!({"projectName":name,"projectPath":path,"sessionId":id,"providerId":provider,
+        let approves = r.get::<_,bool>(8)?;
+        let since = if approves { spec_grant::granted_since(db, &path)? } else { None };
+        let mut manager = json!({"projectName":name,"projectPath":path,"sessionId":id,"providerId":provider,
             "title":r.get::<_,Option<String>>(4)?,"phase":server.chats.phase(&name,&id)["phase"],
             "permissionMode":mode,"digest":r.get::<_,bool>(6)?,"telegramDetail":r.get::<_,String>(7)?,
-            "approves":r.get::<_,bool>(8)?,"rulesPending":r.get::<_,bool>(9)?,
+            "approves":approves,"rulesPending":r.get::<_,bool>(9)?,
             "toolsPending":server.chats.stream_predates(&name,&id,r.get(10)?),
-            "waiting":counts.query_row([&name],|r|r.get::<_,i64>(0))?}));
+            "waiting":counts.query_row([&name],|r|r.get::<_,i64>(0))?});
+        if let Some((at, by)) = since {
+            manager["approvedAt"] = json!(at);
+            if let Some(by) = by { manager["approvedBy"] = json!(by); }
+        }
+        managers.push(manager);
     }
     Ok(managers)
 }
@@ -682,7 +693,7 @@ async fn remove(State(s): State<Server>, Path(project): Path<String>) -> Reply {
 async fn update(State(s):State<Server>,Path(project):Path<String>,raw:Bytes)->Reply {
     let v=serde_json::from_slice::<Value>(&raw).ok().filter(Value::is_object).ok_or_else(||api::bad("Body must be a JSON object"))?;
     let revoke=v.get("approves").is_some();
-    if revoke && v["approves"]!=false{return Err(api::bad("approves can only be turned off here; the manager chat asks you on a card to turn it on"));}
+    if revoke && v["approves"]!=false{return Err(api::bad("approves can only be turned off here; turn it on with the switch in Settings → PPM Assistant → Manager chats, or on the card the manager chat shows"));}
     let digest=v.get("digest").map(|d|d.as_bool().ok_or_else(||api::bad("digest must be true or false"))).transpose()?;
     let telegram=v.get("telegramDetail").map(|d|d.as_str().filter(|s|matches!(*s,"title"|"full")).map(str::to_owned).ok_or_else(||api::bad("telegramDetail must be one of full, title"))).transpose()?;
     api::db(s.clone(),move |db|{

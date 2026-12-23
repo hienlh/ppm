@@ -120,7 +120,7 @@ impl Entry {
         self.never = Some(f);
         self
     }
-    pub(super) fn reached_by(mut self, way: &'static str) -> Self {
+    pub(super) fn reached_by(mut self, way: String) -> Self {
         self.never_way = Some(way);
         self
     }
