@@ -1314,7 +1314,7 @@ impl Chats {
             let mut state=h.state.lock().unwrap();
             let resolved = match answer {
                 Some(a) => ResolvedCard::answered(a != "deny", Some("ws".into()), Some(json!({"answer": a}))),
-                None => { let _ = end; ResolvedCard::ended(false, "request_ended", true) }
+                None => ResolvedCard::ended(false, end.reason(), true),
             };
             h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(resolved))
         };

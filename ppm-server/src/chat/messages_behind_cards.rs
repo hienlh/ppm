@@ -75,8 +75,12 @@ fn card_waits(s: &Server, w: &Waiting) -> bool {
 
 /// The start of a message's text, on one line, for its sender to recognise it.
 pub(crate) fn text_start(text: &str) -> String {
-    let _ = text;
-    String::new()
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut start: String = one.chars().take(TEXT_START_CHARS).collect();
+    if one.chars().count() > TEXT_START_CHARS {
+        start.push('…');
+    }
+    start
 }
 
 /// The server's notes of AI messages waiting behind cards.
@@ -86,44 +90,112 @@ pub(crate) struct MessagesBehindCards(Arc<Mutex<Vec<Waiting>>>);
 impl MessagesBehindCards {
     /// Notes a message just sent that waits behind a card; notes whose card has ended go first.
     pub(crate) fn note(&self, s: &Server, w: Waiting) {
-        let _ = (s, w);
+        let mut kept: Vec<Waiting> = std::mem::take(&mut *self.0.lock().unwrap());
+        kept.retain(|old| card_waits(s, old));
+        kept.push(w);
+        let over = kept.len().saturating_sub(MAX_NOTED);
+        kept.drain(..over);
+        // Put back beside anything noted meanwhile.
+        self.0.lock().unwrap().extend(kept);
     }
 
     /// The messages still waiting behind the card they were sent behind.
     pub(crate) fn still_waiting(&self, s: &Server) -> Vec<Waiting> {
-        let _ = s;
-        Vec::new()
+        let all = self.0.lock().unwrap().clone();
+        all.into_iter().filter(|w| card_waits(s, w)).collect()
     }
 
     /// What `session_status` says of a chat (`ids`) standing on a card: which card, and how many messages from whom wait
     /// behind it (senders' chat titles, never their text). None when no card holds it.
     pub(crate) fn status(&self, s: &Server, ids: &[&str]) -> Option<Value> {
-        let _ = (s, ids);
-        None
+        let card = holding_card(s, ids)?;
+        let behind: Vec<Waiting> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| w.card_request_id == card.request_id && w.target_ids.iter().any(|t| ids.contains(&t.as_str())))
+            .cloned()
+            .collect();
+        let mut from: Vec<String> = Vec::new();
+        for w in &behind {
+            if !from.contains(&w.sender_title) {
+                from.push(w.sender_title.clone());
+            }
+        }
+        let mut out = json!({"kind": card.kind, "title": card.title, "messagesWaiting": behind.len()});
+        if !from.is_empty() {
+            out["from"] = json!(from);
+        }
+        Some(out)
     }
 }
 
 /// A graceful shutdown: writes the messages still waiting behind a card, for the next start to tell their senders.
 pub(crate) fn record_on_shutdown(s: &Server) {
-    let _ = s;
+    let waiting = s.card_withdrawals.behind.still_waiting(s);
+    let path = s.home.join(SHUTDOWN_FILE);
+    if waiting.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let body = json!({"version": 1, "at": crate::notifications::now_ms(), "messages": waiting});
+    match std::fs::write(&path, body.to_string()) {
+        Ok(()) => plog!(Info, "chat", "", "{} AI message(s) waiting behind a card recorded at shutdown", waiting.len()),
+        Err(e) => plog!(Warn, "chat", "", "the AI messages waiting behind a card could not be recorded at shutdown: {e}"),
+    }
 }
 
 /// The note one sender gets after a restart, for its messages that were lost (all from that sender).
 pub(crate) fn lost_note(lost: &[Waiting], restarted_at: i64) -> String {
-    let _ = (lost, restarted_at);
-    String::new()
+    let when = crate::assistant::chat_tools::iso_ms(restarted_at);
+    let lines: Vec<String> = lost
+        .iter()
+        .map(|w| format!("- to the chat \"{}\" (project {}), behind {} the user had not answered. It began: \"{}\"", w.target_title, w.target_project, w.card_title.to_lowercase(), w.text_start))
+        .collect();
+    let one = lost.len() == 1;
+    format!(
+        "[PPM] PPM restarted at {when} while {} you sent waited behind a card in another chat, so {} never read:\n{}\nIf {} still needed, send {} again.",
+        if one { "a message" } else { "messages" },
+        if one { "that chat" } else { "those chats" },
+        lines.join("\n"),
+        if one { "it is" } else { "they are" },
+        if one { "it" } else { "them" },
+    )
 }
 
 /// The senders to tell and what: the file's messages grouped by sender, in the order they were sent.
 pub(crate) fn notes_from_file(text: &str) -> Vec<(Waiting, String)> {
-    let _ = text;
-    Vec::new()
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return Vec::new() };
+    let at = v["at"].as_i64().unwrap_or_default();
+    let messages: Vec<Waiting> = v["messages"].as_array().map(|a| a.iter().filter_map(|m| serde_json::from_value(m.clone()).ok()).collect()).unwrap_or_default();
+    let mut senders: Vec<String> = Vec::new();
+    for m in &messages {
+        if !senders.contains(&m.sender_id) {
+            senders.push(m.sender_id.clone());
+        }
+    }
+    senders
+        .into_iter()
+        .map(|sender| {
+            let lost: Vec<Waiting> = messages.iter().filter(|m| m.sender_id == sender).cloned().collect();
+            (lost[0].clone(), lost_note(&lost, at))
+        })
+        .collect()
 }
 
 /// On start: each sender whose message the last graceful shutdown dropped is told once. The file is removed first, so a
 /// second start never tells them again.
 pub(crate) async fn tell_senders_after_restart(s: Server) {
-    let _ = s;
+    let path = s.home.join(SHUTDOWN_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    for (sender, note) in notes_from_file(&text) {
+        match super::socket::deliver_system_note(s.clone(), sender.sender_project.clone(), sender.sender_id.clone(), sender.sender_provider.clone(), note).await {
+            Ok(_) => plog!(Info, "chat", "", "session={} told its message(s) behind a card were lost in the restart", sender.sender_id),
+            Err(e) => plog!(Warn, "chat", "", "session={} could not be told its message(s) were lost in the restart: {}", sender.sender_id, e.1),
+        }
+    }
 }
 
 #[cfg(test)]
