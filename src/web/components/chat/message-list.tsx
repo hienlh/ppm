@@ -445,13 +445,13 @@ export function MessageList({
     return () => el.removeEventListener(READER_EXPANDS_EVENT, onExpand);
   }, [scrollEl, stopScroll]);
 
-  // A code block re-flowed and put the reader's line back. Still at the bottom they were following:
-  // keep following. Anywhere else, that line is the place to keep.
+  // A code block re-flowed and put the reader's line back. Following the chat, and the change took
+  // the view no farther from the bottom: keep following. Otherwise that line is the place to keep.
   useEffect(() => {
     const el = scrollEl;
     if (!el) return;
-    const onHeld = () => {
-      if (stickState.isAtBottom && el.scrollHeight - el.scrollTop - el.clientHeight < 1) return;
+    const onHeld = (event: Event) => {
+      if (stickState.isAtBottom && !(event as CustomEvent<boolean>).detail) return;
       stopScroll();
       livePinRef.current?.keepHere();
     };
