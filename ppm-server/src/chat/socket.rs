@@ -5802,6 +5802,8 @@ impl Turn {
             return false;
         }
         let Some(at) = self.queue.iter().position(|(_, e)| e["id"] == target && e["editing"] == true) else { return false };
+        // The composer had only the text: the original's images go on while their marker lines are still in it.
+        super::queued_edit_images::keep_images(&self.queue[at].0, msg);
         let old = &self.queue[at].1;
         let entry = json!({"id":old["id"],"queuedAt":old["queuedAt"],"imageCount":msg["images"].as_array().map_or(0,Vec::len),
             "content":msg["content"],"clientMessageId":msg["clientMessageId"],"from":super::queue_sender::USER});

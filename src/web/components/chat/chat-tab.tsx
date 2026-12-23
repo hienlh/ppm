@@ -1887,6 +1887,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         />
         <QueuedEditBanner
           status={queuedEdit.status}
+          imagesKept={queuedMessages.find((m) => m.id === queuedEdit.link?.id)?.imageCount ?? 0}
           onCancel={cancelQueuedEditAndClear}
           onDismiss={queuedEdit.dismiss}
           onEditAgain={queuedEdit.editAgain}

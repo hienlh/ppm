@@ -145,3 +145,49 @@ fn a_browser_frame_cannot_carry_an_edit_s_server_marks() {
     strip_server_fields(&mut frame);
     assert!(frame.get("_editor").is_none() && frame.get("_editToken").is_none(), "{frame}");
 }
+
+/// The images of a message edited in place stay with it: the composer gets only the text, whose marker lines name
+/// them, so the edit keeps each original image whose line is still in the text, after any image the edit adds itself
+/// (its marker comes first in the text). A line the person deleted drops its image. The markers are the text's own and
+/// are never added again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_keeps_the_original_images_while_their_lines_stay() {
+    const A: &str = "[Attached image (contents included in this message): /up/a.png]";
+    const B: &str = "[Attached image (contents included in this message): /up/b.png]";
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-images");
+    let original = |client: &str| json!({"type": "message", "content": format!("{A}\n\nlook at this"), "clientMessageId": client, "_fromUserSocket": true,
+        "images": [{"data": "AAAA", "mediaType": "image/png"}], "imagePaths": ["/up/a.png"]});
+    let replace = |turn: &mut Turn, rx: &mut broadcast::Receiver<Value>, edited: Value| -> Value {
+        let id = last_queue(rx).as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_owned();
+        command(turn, json!({"type": "queue_edit_start", "id": id, "_editor": "tab-1"}));
+        let mut edited = edited;
+        edited["replacesQueued"] = json!(id);
+        turn.enqueue(edited);
+        assert_eq!(last_queue(rx).as_array().unwrap().len(), 1);
+        turn.take_queued_batch().expect("the edited message goes out")
+    };
+
+    // The line stays: the image stays, once.
+    turn.enqueue(original("u-1"));
+    let out = replace(&mut turn, &mut rx, mine(&format!("{A}\n\nlook at this closely"), "u-1b"));
+    assert_eq!(out["images"], json!([{"data": "AAAA", "mediaType": "image/png"}]), "{out}");
+    assert_eq!(out["imagePaths"], json!(["/up/a.png"]));
+    assert_eq!(out["content"].as_str().unwrap().matches(A).count(), 1, "the marker is not doubled: {out}");
+
+    // The line is gone: so is the image.
+    turn.enqueue(original("u-2"));
+    let out = replace(&mut turn, &mut rx, mine("just the text now", "u-2b"));
+    assert!(out["images"].as_array().map_or(true, Vec::is_empty), "{out}");
+    assert!(out["imagePaths"].as_array().map_or(true, Vec::is_empty), "{out}");
+
+    // An image added in the edit goes first, as its marker does; the original one follows.
+    turn.enqueue(original("u-3"));
+    let mut edited = mine(&format!("{B}\n\n{A}\n\nlook at both"), "u-3b");
+    edited["images"] = json!([{"data": "BBBB", "mediaType": "image/png"}]);
+    edited["imagePaths"] = json!(["/up/b.png"]);
+    let out = replace(&mut turn, &mut rx, edited);
+    assert_eq!(out["images"], json!([{"data": "BBBB", "mediaType": "image/png"}, {"data": "AAAA", "mediaType": "image/png"}]), "{out}");
+    assert_eq!(out["imagePaths"], json!(["/up/b.png", "/up/a.png"]));
+}

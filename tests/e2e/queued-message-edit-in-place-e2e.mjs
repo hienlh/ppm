@@ -148,6 +148,34 @@ try {
     ok("Send replaces the queued message in one step");
   }
 
+  // 2b. A message with an image: the image stays with the edit (the composer gets only its marker line), once.
+  {
+    const marker = "[Attached image (contents included in this message): /uploads/shot.png]";
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    tab.send({ type: "message", content: `${marker}
+
+Check this screenshot.`, images: [{ data: png, mediaType: "image/png" }], imagePaths: ["/uploads/shot.png"], clientMessageId: crypto.randomUUID() });
+    await waitFor("the image message is queued", () => entry(tab, "Check this screenshot") );
+    const shot = entry(tab, "Check this screenshot");
+    assert.equal(shot.imageCount, 1, JSON.stringify(shot));
+    const a = await page(url);
+    await row(a.pg, "Check this screenshot").locator('[aria-label="Edit queued message"]').click();
+    await waitFor("held for the edit", () => entry(tab, "Check this screenshot")?.editing === true);
+    await waitFor("the banner says the image stays", async () => (await banner(a.pg).textContent()).includes("1 image kept"));
+    await a.pg.screenshot({ path: join(out, "edit-desktop-image-kept.png") });
+    const text = await composer(a.pg).inputValue();
+    assert.ok(text.includes(marker), "the composer has the image's line: " + text);
+    await composer(a.pg).fill(text.replace("Check this screenshot.", "Check this screenshot, top left corner."));
+    await composer(a.pg).press("Enter");
+    await waitFor("replaced", () => entry(tab, "top left corner"));
+    const edited = entry(tab, "top left corner");
+    assert.equal(edited.id, shot.id, "in its place");
+    assert.equal(edited.imageCount, 1, "the image stays: " + JSON.stringify(edited));
+    assert.equal(edited.content.split(marker).length - 1, 1, "its marker once, not doubled: " + edited.content);
+    await a.ctx.close();
+    ok("an edited message keeps its image, and its marker once");
+  }
+
   // 3. The editing tab closing puts it back to waiting.
   {
     const a = await page(url);

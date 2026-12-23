@@ -133,3 +133,12 @@ it("an edit the server refused leaves no link behind", async () => {
   expect(out.current!.link).toBeNull();
   expect(out.current!.status).toBeNull();
 });
+
+it("says how many images stay with the message being edited", async () => {
+  view = await mount(<QueuedEditBanner status="editing" imagesKept={1} onCancel={() => {}} onDismiss={() => {}} onEditAgain={() => {}} />);
+  expect(view.container.textContent).toContain("Editing a queued message · 1 image kept");
+  await view.rerender(<QueuedEditBanner status="editing" imagesKept={3} onCancel={() => {}} onDismiss={() => {}} onEditAgain={() => {}} />);
+  expect(view.container.textContent).toContain("3 images kept");
+  await view.rerender(<QueuedEditBanner status="sent" imagesKept={3} onCancel={() => {}} onDismiss={() => {}} onEditAgain={() => {}} />);
+  expect(view.container.textContent).not.toContain("kept");
+});
