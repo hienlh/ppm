@@ -743,7 +743,10 @@ impl Chats {
             }
             let phase = state["phase"].as_str().unwrap_or("idle").to_owned();
             let pending_val = &state["pendingApproval"];
-            let canonical = handle.preview.lock().unwrap().canonical.clone();
+            let (canonical, own_turn, background_tasks) = {
+                let p = handle.preview.lock().unwrap();
+                (p.canonical.clone(), p.background_followup_active, p.running_tasks.len())
+            };
             let shown_since = handle.cards.lock().unwrap().shown_since();
             let pending = (!pending_val.is_null()).then(|| PendingCardState {
                 tool: pending_val["tool"].as_str().unwrap_or("").to_owned(),
@@ -754,6 +757,8 @@ impl Chats {
                 phase,
                 provider_id: handle.provider.as_str().to_owned(),
                 pending,
+                own_turn,
+                background_tasks,
             };
             if let Some(canon) = canonical {
                 if canon != raw_id {
@@ -3846,6 +3851,11 @@ pub(crate) struct LiveSessionState {
     pub phase: String,
     pub provider_id: String,
     pub pending: Option<PendingCardState>,
+    /// The Claude CLI is in a turn it opened by itself (a background task ended). `phase` stays `idle` through one until
+    /// it writes text, so a restart that asked the phase alone took the chat for one it would not cut (ppm/300).
+    pub own_turn: bool,
+    /// Background work (commands, agents) that ends with the chat's CLI.
+    pub background_tasks: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8206,6 +8216,10 @@ impl Turn {
                         let task_id = f["task_id"].as_str();
                         let status = task_status(&f);
                         let terminal = is_terminal_task_status(status);
+                        // As the reference's provider yields it: the restart news reads from these rows which chats had
+                        // background work running (`assistant::restart_scan`). The browser is told by other events.
+                        self.trace.lock().unwrap().observe(&json!({"type":"system","subtype":subtype,"taskId":f["task_id"],
+                            "taskToolUseId":f["tool_use_id"],"taskStatus":status,"outputFile":f["output_file"]}));
                         note_task_event(&mut live_tasks, subtype, task_id, status);
                         let task_ended = {
                             let mut p = self.preview.lock().unwrap();
@@ -16906,6 +16920,10 @@ mod notify_done_tests;
 #[cfg(all(test, unix))]
 #[path = "socket_own_turn_tests.rs"]
 mod own_turn_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_restart_cut_tests.rs"]
+mod restart_cut_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_image_removed_tests.rs"]

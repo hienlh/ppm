@@ -1,0 +1,69 @@
+--- a/tools/rs-deploy.ts	2026-12-24 01:34:50.399071090 +0700
++++ b/tools/rs-deploy.ts	2026-12-24 01:36:09.810209233 +0700
+@@ -76,6 +76,10 @@
+ type Status = {
+   sessionId: string; providerId: string | null; projectName: string | null; phase: string | null;
+   pending: { tool?: string } | null; lastTurn: { outcome: string; at: string } | null; updatedAt: string | null;
++  /** The Claude CLI is in a turn it opened by itself (a background command ended); `phase` still says idle (ppm/300). */
++  ownTurn?: boolean;
++  /** Background commands and agents that end with the restart. */
++  backgroundTasks?: number;
+ };
+ 
+ async function api<T>(path: string): Promise<T | null> {
+@@ -100,8 +104,9 @@
+ }
+ 
+ // A live chat's phase is the truth; lastTurn "running" alone (trace rows still open, 2-min grace) counts only for a
+-// chat with no live handle, e.g. a turn run by `ppm chat` in another process. A live "idle" chat is never cut.
+-const busy = (s: Status) => (s.phase ? s.phase !== "idle" : s.lastTurn?.outcome === "running");
++// chat with no live handle, e.g. a turn run by `ppm chat` in another process. A live "idle" chat is cut only in a turn
++// its CLI opened by itself: on 2026-12-23 nesku/c18d9abb was, and this said "Cut 0".
++const busy = (s: Status) => !!s.ownTurn || (s.phase ? s.phase !== "idle" : s.lastTurn?.outcome === "running");
+ const describe = (s: Status) =>
+   `${s.projectName ?? "?"}/${short(s.sessionId)} (${s.providerId ?? "?"}, ${s.phase ?? "?"}${s.pending ? `, card ${s.pending.tool ?? "?"} waiting` : ""})`;
+ 
+@@ -171,10 +176,14 @@
+ }
+ 
+ // 3. The snapshot, as close to the switch as possible, then the switch itself.
+-const snapshot = (await busyNow()) ?? [];
++const all = (await statuses()) ?? [];
++const snapshot = all.filter(busy);
++// Not cut (their turns are over), but what they left running stops with the server; the restart news tells the Assistant.
++const background = all.filter((s) => !busy(s) && s.backgroundTasks);
+ const cut = snapshot.filter((s) => !s.pending);
+ const cards = snapshot.filter((s) => s.pending);
+ log(`cutting ${snapshot.length}: ${snapshot.map(describe).join(" | ") || "none"}`);
++if (background.length) log(`background work that stops with it: ${background.map((s) => `${describe(s)} x${s.backgroundTasks}`).join(" | ")}`);
+ writeFileSync(`${W}/rs-deploy-snapshot.json`, JSON.stringify(snapshot, null, 2));
+ const oldInstance = await instanceId();
+ log(`old instance ${oldInstance}; running the switch`);
+@@ -248,6 +257,7 @@
+ 
+ writeFileSync(RESULT, JSON.stringify({ outcome, switchExit: swCode, oldInstance, newInstance: inst, snapshot, nudges: lines, checks }, null, 2));
+ await report(`${outcome}; instance ${inst} (was ${oldInstance}). Cut ${snapshot.length}. Nudge: ${lines.join("; ") || "none"}.` +
++  `${background.length ? ` Background work stopped: ${background.map((s) => `${describe(s)} x${s.backgroundTasks}`).join("; ")}.` : ""}` +
+   `${checks.length ? ` Check: ${checks.join("; ")}.` : ""}${cards.length ? ` Cards left for anh: ${cards.map(describe).join("; ")}.` : ""}${meCut ? " This chat was cut mid-turn too." : ""}`);
+ log("done");
+ 
+--- a/tools/rs-auto-retrigger.ts	2026-12-24 01:34:50.400731619 +0700
++++ b/tools/rs-auto-retrigger.ts	2026-12-24 01:36:09.810279714 +0700
+@@ -50,6 +50,8 @@
+ type Status = {
+   sessionId: string; providerId: string | null; projectName: string | null; phase: string | null;
+   pending: { tool?: string } | null; lastTurn: { outcome: string; at: string; message?: string } | null;
++  /** The Claude CLI is in a turn it opened by itself; `phase` still says idle (ppm/300). */
++  ownTurn?: boolean;
+ };
+ type Snapshot = { at: number; instanceId: string; busy: Status[] };
+ type State = { instanceId: string | null; snapshot: Snapshot | null; seen: { instanceId: string; at: number } | null };
+@@ -83,7 +85,7 @@
+   } catch { return null; }
+ }
+ // Same rule as rs-deploy: a live phase is the truth; a trace turn still open counts only with no live handle.
+-const busy = (s: Status) => (s.phase ? s.phase !== "idle" : s.lastTurn?.outcome === "running");
++const busy = (s: Status) => !!s.ownTurn || (s.phase ? s.phase !== "idle" : s.lastTurn?.outcome === "running");
+ /** The dead instance left this chat's turn open: no turn finished (or started) since. */
+ const leftOpen = (s: Status) => s.lastTurn?.outcome === "running" || (s.lastTurn?.outcome === "error" && s.lastTurn.message === UNFINISHED);
+ const describe = (s: Status) => `${s.projectName ?? "?"}/${short(s.sessionId)} (${s.providerId ?? "?"})`;
