@@ -638,13 +638,13 @@ mod tests {
         let text = render(&s, &[], NOW, Some("UTC")).unwrap();
         assert!(text.contains("- HIEN-PC memory: unknown (could not read: the commit counter could not be read)."), "{text}");
         assert!(text.contains("- HIEN-PC disks at 20:28 (old reading, 12 min ago): C: unreadable."), "{text}");
+        assert!(text.contains("- Watched machines: unknown (could not read Tailscale: tailscale is not installed)."), "{text}");
+        assert!(!text.contains("NOT short"), "no reading, no verdict");
         // A failed drive listing is a line that says so, never a missing line Miu would fill from memory.
         let mut listing_failed = snap();
         listing_failed.disks = Some(Reading { at: NOW, value: Err("could not list the drives".into()) });
-        let text = render(&listing_failed, &[], NOW, Some("UTC")).unwrap();
-        assert!(text.contains("- HIEN-PC disks: unknown (could not read: could not list the drives)."), "{text}");
-        assert!(text.contains("- Watched machines: unknown (could not read Tailscale: tailscale is not installed)."), "{text}");
-        assert!(!text.contains("NOT short"), "no reading, no verdict");
+        let listed = render(&listing_failed, &[], NOW, Some("UTC")).unwrap();
+        assert!(listed.contains("- HIEN-PC disks: unknown (could not read: could not list the drives)."), "{listed}");
     }
 
     #[test]
