@@ -213,7 +213,7 @@ function ReplyBlock({ text, projectName, onOpen }: { text: string; projectName: 
   const [open, setOpen] = useState(false);
   return (
     <div className="rounded-md border border-border bg-background/60 px-2 py-1.5" data-collab-reply="">
-      <div className={cn("text-text-secondary break-words select-text", !open && "line-clamp-2")}>
+      <div className={cn("text-text-secondary break-words select-text", !open && "line-clamp-2 max-h-11 overflow-hidden has-[:is(table,pre)]:[mask-image:linear-gradient(to_bottom,black_45%,transparent)]")}>
         <MarkdownContent content={text} projectName={projectName} rawHtml={false} />
       </div>
       <div className="mt-1 flex gap-3">
