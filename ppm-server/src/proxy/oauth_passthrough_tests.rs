@@ -51,6 +51,55 @@ async fn fake_upstream(status: u16, body: &'static str, headers: &'static [(&'st
     Upstream { base, seen }
 }
 
+/// A raw HTTP upstream for what axum will not send: it reads the request, writes `head` then `body`, then keeps the
+/// connection open (`hold`, a stalled Anthropic) or closes it (a body cut short of its Content-Length).
+async fn raw_upstream(head: &'static str, body: Vec<u8>, hold: bool) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                // Drain the request: curl sends it at once; stop after a quiet moment.
+                while let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(300), sock.read(&mut buf)).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+                if hold {
+                    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                } else {
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+    base
+}
+
+/// Waits up to 15 s for `done`, a place given back by the pump task.
+async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..150 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{what}");
+}
+
+const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+
+/// [`post`] with the idle limit shortened to `secs`.
+async fn post_idle(s: &Server, base: &str, body: &str, secs: u64) -> Response {
+    TEST_STREAM_IDLE_SECS.scope(secs, post(s, base, claude_code_headers(), body)).await
+}
+
 /// A server with the proxy on, a proxy key, one subscription account, and tool pass-through switched on.
 fn setup() -> (tempfile::TempDir, Server) {
     setup_with_passthrough(true)
@@ -99,7 +148,8 @@ fn claude_code_headers() -> HeaderMap {
     h.insert("authorization", HeaderValue::from_str(&format!("Bearer {PROXY_KEY}")).unwrap());
     h.insert("x-api-key", HeaderValue::from_static(PROXY_KEY));
     h.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-    h.insert("anthropic-beta", HeaderValue::from_static("claude-code-20250219,interleaved-thinking-2025-05-14"));
+    // With a 1M-context beta, which the proxy drops.
+    h.insert("anthropic-beta", HeaderValue::from_static("claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14"));
     h.insert("user-agent", HeaderValue::from_static("claude-cli/2.1.0 (external, cli)"));
     h.insert("x-app", HeaderValue::from_static("cli"));
     h.insert("content-type", HeaderValue::from_static("application/json"));
@@ -146,6 +196,15 @@ fn the_oauth_beta_is_added_once_and_the_callers_betas_kept() {
     assert_eq!(with_oauth_beta(None), OAUTH_BETA);
     assert_eq!(with_oauth_beta(Some("a, b")), format!("a,b,{OAUTH_BETA}"));
     assert_eq!(with_oauth_beta(Some(&format!("{OAUTH_BETA},a"))), format!("{OAUTH_BETA},a"));
+}
+
+#[test]
+fn a_proxied_request_never_gets_the_1m_context_beta() {
+    assert_eq!(with_oauth_beta(Some("context-1m-2025-08-07")), OAUTH_BETA);
+    assert_eq!(
+        with_oauth_beta(Some("claude-code-20250219, context-1m-2025-08-07,context-1m-2026-01-01,x")),
+        format!("claude-code-20250219,x,{OAUTH_BETA}")
+    );
 }
 
 #[test]
@@ -202,9 +261,8 @@ async fn a_subscription_tool_request_goes_straight_upstream_and_runs_nothing_her
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()["content-type"], "text/event-stream");
     assert_eq!(resp.headers()["request-id"], "req_ok");
-    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 1, "the place is held while the stream runs");
     assert_eq!(body_of(resp).await, SSE.as_bytes(), "the stream comes back untouched, tool_use and all");
-    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 0, "and given back when it ends");
+    wait_until("the place is given back when the stream ends", || s.proxy.passthrough_streams.load(Ordering::SeqCst) == 0).await;
     let seen = up.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].path, "/v1/messages");
@@ -218,12 +276,43 @@ async fn a_subscription_tool_request_goes_straight_upstream_and_runs_nothing_her
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_caller_that_hangs_up_mid_stream_gives_its_place_back() {
     let (_tmp, s) = setup();
-    let up = fake_upstream(200, SSE, &[("content-type", "text/event-stream")]).await;
-    let resp = post(&s, &up.base, claude_code_headers(), TOOL_REQUEST).await;
+    // Anthropic sends one event, then nothing (still well inside the 120 s idle limit).
+    let base = raw_upstream(SSE_HEAD, b"event: ping\ndata: {}\n\n".to_vec(), true).await;
+    let resp = post(&s, &base, claude_code_headers(), TOOL_REQUEST).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 1, "held while the stream runs");
     drop(resp);
-    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 0, "the stream dropped, its place with it");
+    wait_until("the caller hung up: the place is given back at once, not at the idle limit", || {
+        s.proxy.passthrough_streams.load(Ordering::SeqCst) == 0
+    })
+    .await;
+}
+
+/// Anthropic goes quiet: curl's low-speed limit ends the request, the caller's stream ends with an error (never as
+/// a whole answer), and the place is given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_upstream_ends_the_stream_at_the_idle_limit_and_frees_the_place() {
+    let (_tmp, s) = setup();
+    let base = raw_upstream(SSE_HEAD, b"event: ping\ndata: {}\n\n".to_vec(), true).await;
+    let resp = post_idle(&s, &base, TOOL_REQUEST, 2).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let read = tokio::time::timeout(std::time::Duration::from_secs(20), axum::body::to_bytes(resp.into_body(), 1 << 20)).await;
+    assert!(read.expect("the idle limit ends the stream").is_err(), "a cut stream ends with an error");
+    wait_until("the place is given back", || s.proxy.passthrough_streams.load(Ordering::SeqCst) == 0).await;
+}
+
+/// The caller keeps the connection but reads nothing: past the idle limit curl is stopped and the place given back
+/// while the response is still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_that_stops_reading_loses_its_place_at_the_idle_limit() {
+    let (_tmp, s) = setup();
+    let base = raw_upstream(SSE_HEAD, vec![b'x'; 512 * 1024], true).await;
+    let resp = post_idle(&s, &base, TOOL_REQUEST, 2).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    wait_until("a stalled reader does not pin a place", || s.proxy.passthrough_streams.load(Ordering::SeqCst) == 0).await;
+    let read = tokio::time::timeout(std::time::Duration::from_secs(20), axum::body::to_bytes(resp.into_body(), 4 << 20)).await;
+    assert!(read.expect("the body ends").is_err(), "what was buffered is followed by an error, not a clean end");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -242,11 +331,19 @@ async fn a_history_with_only_a_tool_result_also_goes_straight_upstream() {
 async fn the_proxy_key_never_reaches_upstream_and_the_callers_client_headers_do() {
     let (_tmp, s) = setup();
     let up = fake_upstream(200, SSE, &[("content-type", "text/event-stream")]).await;
-    let resp = post(&s, &up.base, claude_code_headers(), TOOL_REQUEST).await;
+    let mut caller = claude_code_headers();
+    // What a browser, a tunnel or a proxy in front would add: none of it is the caller's to pass on.
+    caller.insert("cookie", HeaderValue::from_static("ppm_session=secret-cookie"));
+    caller.insert("host", HeaderValue::from_static("evil.example"));
+    caller.insert("x-forwarded-for", HeaderValue::from_static("10.9.8.7"));
+    caller.insert("proxy-authorization", HeaderValue::from_static("Basic c2VjcmV0"));
+    let resp = post(&s, &up.base, caller, TOOL_REQUEST).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let _ = body_of(resp).await;
     let seen = up.seen.lock().unwrap().clone();
     let h = &seen[0].headers;
+    assert!(h.get("cookie").is_none() && h.get("x-forwarded-for").is_none() && h.get("proxy-authorization").is_none());
+    assert!(h["host"] != "evil.example", "curl names the upstream host itself");
     // Asserted, never printed: the headers carry credentials.
     assert_eq!(h.get_all("authorization").iter().count(), 1);
     assert!(h["authorization"] == format!("Bearer {SUB_TOKEN}").as_str(), "the account's OAuth token as a bearer");
@@ -290,9 +387,36 @@ async fn an_upstream_429_comes_back_with_retry_after_and_cools_the_account() {
     let v: Value = serde_json::from_slice(&body_of(resp).await).unwrap();
     assert_eq!(v["error"]["type"], "rate_limit_error");
     assert_eq!(s.proxy.retry_counts.lock().unwrap().get("acct-sub"), Some(&1), "the rate-limit backoff ran");
+    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 0, "a 429 gives its place back");
     // The same backoff a direct API-key request gets: the next one doubles it.
     on_rate_limit(&s, "acct-sub").await;
     assert_eq!(s.proxy.retry_counts.lock().unwrap().get("acct-sub"), Some(&2));
+}
+
+/// An error body cut short of its Content-Length is not passed on as if whole: a 502, and the place is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_error_body_is_a_502_and_frees_the_place() {
+    let (_tmp, s) = setup();
+    let head = "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n";
+    let base = raw_upstream(head, br#"{"type":"error","error":{"type":"invalid_req"#.to_vec(), false).await;
+    let resp = post(&s, &base, claude_code_headers(), TOOL_REQUEST).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let v: Value = serde_json::from_slice(&body_of(resp).await).unwrap();
+    assert_eq!(v["type"], "error");
+    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 0);
+}
+
+/// curl cannot reach Anthropic at all (nothing listens): a 502, and the place is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_curl_failure_is_a_502_and_frees_the_place() {
+    let (_tmp, s) = setup();
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let resp = post(&s, &closed, claude_code_headers(), TOOL_REQUEST).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(s.proxy.passthrough_streams.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -304,6 +428,7 @@ async fn the_passthrough_has_its_own_cap_of_16_apart_from_the_bridges_4() {
     let resp = post(&s, &up.base, claude_code_headers(), TOOL_REQUEST).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let _ = body_of(resp).await;
+    wait_until("the first stream's place is back", || s.proxy.passthrough_streams.load(Ordering::SeqCst) == 0).await;
     s.proxy.active_turns.store(0, Ordering::SeqCst);
     // 16 streams running: the 17th gets the bridge's busy answer, and nothing goes upstream for it.
     assert_eq!(MAX_CONCURRENT_PASSTHROUGH_STREAMS, 16);
@@ -349,6 +474,23 @@ async fn count_tokens_on_a_subscription_account_sends_bearer_and_the_oauth_beta(
     assert!(seen[0].headers["authorization"] == format!("Bearer {SUB_TOKEN}").as_str());
     assert!(seen[0].headers.get("x-api-key").is_none());
     assert!(seen[0].headers["anthropic-beta"].to_str().unwrap().ends_with(OAUTH_BETA));
+}
+
+/// Off, a token count on a subscription account is refused like a tool request, by name, and goes nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_the_switch_off_count_tokens_on_a_subscription_account_is_refused() {
+    let (_tmp, s) = setup_with_passthrough(false);
+    let up = fake_upstream(200, r#"{"input_tokens":12}"#, &[("content-type", "application/json")]).await;
+    let body = r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}"#;
+    let resp = TEST_UPSTREAM_BASE
+        .scope(up.base.clone(), super::post_count_tokens(State(s.clone()), claude_code_headers(), Bytes::from(body)))
+        .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let v: Value = serde_json::from_slice(&body_of(resp).await).unwrap();
+    assert_eq!(v["error"]["type"], "permission_error");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("token count") && msg.contains("proxy.oauth_tool_passthrough"), "{msg}");
+    assert!(up.seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

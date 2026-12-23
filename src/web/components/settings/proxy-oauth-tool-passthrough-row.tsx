@@ -21,7 +21,8 @@ export function ProxyOauthToolPassthroughRow({
         <Label className="text-xs">Pass tool requests through on subscription accounts</Label>
         <p className="text-[11px] text-muted-foreground">
           Lets Claude Code and other tool-running clients use a subscription account through the proxy key: its
-          requests go straight to Anthropic as sent, which is raw use of that account.
+          requests go straight to Anthropic as sent, which is raw use of that account by anyone holding the key.
+          Anthropic's terms may not allow this use of a subscription.
         </p>
       </div>
       <Switch checked={checked} onCheckedChange={onChange} disabled={disabled} />

@@ -27,12 +27,23 @@ pub fn tool_passthrough_on(db: &Connection) -> bool {
         == Some("true")
 }
 
-/// The answer to a subscription tool request while the switch is off: a refusal that names the switch, never the
-/// plan-mode bridge (which would drop the tools without a word).
-pub(super) fn tool_passthrough_off() -> Response {
+/// What a refused request was, as the refusal names it.
+#[derive(Clone, Copy)]
+pub(super) enum Refused {
+    ToolRequest,
+    TokenCount,
+}
+
+/// The answer to a subscription request that would go straight to Anthropic while the switch is off: a tool
+/// request (never sent to the plan-mode bridge, which would drop the tools without a word) or a token count.
+pub(super) fn tool_passthrough_off(what: Refused) -> Response {
+    let (opening, closing) = match what {
+        Refused::ToolRequest => ("this tool request", " PPM does not answer tool requests through its plan-mode bridge."),
+        Refused::TokenCount => ("this token count", ""),
+    };
     json_response(
         StatusCode::FORBIDDEN,
-        json!({ "type": "error", "error": { "type": "permission_error", "message": "PPM proxy: this request carries tools, and the Claude account it would use is a subscription account. Passing such requests straight to Anthropic is off on this PPM. Its owner can switch it on in Settings → API Proxy → \"Pass tool requests through on subscription accounts\" (setting proxy.oauth_tool_passthrough). PPM does not answer tool requests through its plan-mode bridge." } }),
+        json!({ "type": "error", "error": { "type": "permission_error", "message": format!("PPM proxy: {opening} would go straight to Anthropic on a Claude subscription account, and that is off on this PPM. Its owner can switch it on in Settings → API Proxy → \"Pass tool requests through on subscription accounts\" (setting proxy.oauth_tool_passthrough).{closing}") } }),
     )
 }
 
@@ -52,8 +63,26 @@ pub(super) const TOOL_PASSTHROUGH_ERROR_NOTE: &str = " (PPM proxy: this tool req
 /// Upstream error bodies read whole to add the note; a larger one is passed on as it came.
 pub(super) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
+/// A direct stream ends when no byte moved for this long, either way: Anthropic sent nothing (curl's low-speed
+/// limit; its SSE pings keep a slow answer alive), or the caller read nothing (it stopped reading but kept the
+/// connection open). Then curl is stopped and the stream's place given back, so a stalled caller cannot pin one.
+pub const STREAM_IDLE_SECS: u64 = 120;
+/// No direct request runs longer than this, however steadily it streams (a long answer runs far past 5 minutes).
+pub const STREAM_HARD_CAP_SECS: u64 = 3600;
+
 #[cfg(test)]
 tokio::task_local! { pub(crate) static TEST_UPSTREAM_BASE: String; }
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_STREAM_IDLE_SECS: u64; }
+
+/// The idle limit: [`STREAM_IDLE_SECS`], or a test's shorter one.
+pub(super) fn stream_idle_secs() -> u64 {
+    #[cfg(test)]
+    if let Ok(secs) = TEST_STREAM_IDLE_SECS.try_with(|s| *s) {
+        return secs;
+    }
+    STREAM_IDLE_SECS
+}
 
 /// Where `/v1/...` requests go: Anthropic, or a test's fake upstream.
 pub(super) fn api_base() -> String {
@@ -87,13 +116,15 @@ fn header<'a>(req_headers: &'a [(String, String)], name: &str) -> Option<&'a str
         .filter(|v| !v.is_empty())
 }
 
-/// The caller's `anthropic-beta` list with the OAuth beta added when it is missing.
+/// The caller's `anthropic-beta` list with the OAuth beta added when it is missing, and every `context-1m-*` beta
+/// dropped: a proxied request never gets the 1M window (the bridge's rule, `agent_request`), so a proxy-key holder
+/// cannot spend the account's extra usage on long context.
 pub(super) fn with_oauth_beta(caller: Option<&str>) -> String {
     let mut betas: Vec<&str> = caller
         .unwrap_or("")
         .split(',')
         .map(str::trim)
-        .filter(|b| !b.is_empty())
+        .filter(|b| !b.is_empty() && !b.starts_with("context-1m-"))
         .collect();
     if !betas.contains(&OAUTH_BETA) {
         betas.push(OAUTH_BETA);
