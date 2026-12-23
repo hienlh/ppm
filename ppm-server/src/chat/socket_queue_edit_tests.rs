@@ -1,7 +1,7 @@
 //! Editing the person's own queued message in place. The message stays in the queue, marked `editing`, while it is
 //! edited: nothing delivers it, and messages behind it go on. Sending the edit replaces it in one step, so the chat
-//! never reads both the old and the new text. Cancel, the editing tab going away, or 15 minutes with the edit open put
-//! it back to normal waiting.
+//! never reads both the old and the new text. Cancel puts it back to waiting; 15 minutes with the edit open pause it,
+//! as a Stop does; the editing tab going away gives nothing up.
 
 use super::stop_queue_tests::{drain, turn_of};
 use super::*;
@@ -102,7 +102,7 @@ async fn an_edit_whose_message_is_no_longer_held_is_refused_with_its_text_back()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_the_tab_leaving_or_the_time_limit_put_it_back_to_waiting() {
+async fn cancel_puts_it_back_the_tab_leaving_holds_and_the_time_limit_pauses() {
     let tmp = tempfile::tempdir().unwrap();
     let server = crate::test_server(tmp.path().join("home"));
     let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-release");
@@ -137,8 +137,41 @@ async fn cancel_the_tab_leaving_or_the_time_limit_put_it_back_to_waiting() {
     assert!(editing(&turn), "an older edit's timer does not end this one");
     let token = turn.queue[0].0["_editToken"].clone();
     command(&mut turn, json!({"type": "queue_edit_release", "id": id, "token": token}));
-    assert!(!editing(&turn) && turn.queue_ready(), "past the limit the original goes out as it was");
-    assert!(last_queue(&mut rx)[0].get("editing").is_none());
+    // Past the limit the original does not go out, between turns included: it waits paused, as after a Stop, for the
+    // person to resume, edit or remove it.
+    assert!(!editing(&turn), "the edit is over");
+    assert_eq!(turn.queue[0].1["paused"], true);
+    assert!(!turn.queue_ready() && turn.take_queued_batch().is_none(), "never sent by itself");
+    let shown = last_queue(&mut rx);
+    assert!(shown[0].get("editing").is_none() && shown[0]["paused"] == true, "every device shows it paused: {shown}");
+}
+
+/// A stale edit is refused before anything accepts it: no `message_accepted`, no receipt, nothing relayed or queued,
+/// and the tab gets its text back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_edit_is_refused_before_it_is_accepted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = crate::test_server(tmp.path().join("home"));
+    let (mut turn, mut rx) = turn_of(&server, tmp.path(), "queue-edit-accept");
+    turn.enqueue(mine("waiting", "u-1"));
+    let id = last_queue(&mut rx)[0]["id"].as_str().unwrap().to_owned();
+    let mut stale = mine("an edit of a message no longer held", "u-2");
+    stale["replacesQueued"] = json!(id);
+    assert!(!turn.accept_queued(&stale).await.unwrap(), "refused");
+    let events = drain(&mut rx);
+    assert!(events.iter().all(|e| e["type"] != "message_accepted"), "never accepted: {events:?}");
+    let rejected = events.iter().find(|e| e["type"] == "message_rejected").expect("a rejection");
+    assert_eq!((rejected["clientMessageId"].as_str(), rejected["content"].as_str()), (Some("u-2"), Some("an edit of a message no longer held")));
+    assert_eq!(turn.queue.len(), 1);
+
+    // Held for the edit, the same message is accepted and replaces it.
+    command(&mut turn, json!({"type": "queue_edit_start", "id": id}));
+    let mut held = mine("the edit", "u-3");
+    held["replacesQueued"] = json!(id);
+    assert!(turn.accept_queued(&held).await.unwrap(), "accepted");
+    turn.enqueue(held);
+    assert_eq!(turn.queue.len(), 1);
+    assert_eq!(turn.queue[0].1["content"], "the edit");
 }
 
 /// A start the asking tab stopped waiting for (its 10 s ran out) never marks the message: no tab would hold that edit,

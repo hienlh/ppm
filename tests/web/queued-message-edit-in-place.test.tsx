@@ -28,6 +28,7 @@ it("reads where an edit stands from the server's queue", () => {
   expect(queuedEditStatus("a", [q("a", "x", { editing: true })])).toBe("editing");
   expect(queuedEditStatus("a", [q("a", "x")])).toBe("returned");
   expect(queuedEditStatus("a", [q("b", "x")])).toBe("sent");
+  expect(queuedEditStatus("a", [q("a", "x", { paused: true })])).toBe("paused");
   expect(JSON.parse(queueEditStartFrame("a"))).toEqual({ type: "queue_edit_start", id: "a" });
   expect(JSON.parse(queueEditCancelFrame("a"))).toEqual({ type: "queue_edit_cancel", id: "a" });
 });
@@ -159,4 +160,12 @@ it("says how many images stay with the message being edited", async () => {
   expect(view.container.textContent).toContain("3 images kept");
   await view.rerender(<QueuedEditBanner status="sent" imagesKept={3} onCancel={() => {}} onDismiss={() => {}} onEditAgain={() => {}} />);
   expect(view.container.textContent).not.toContain("kept");
+});
+
+it("says the edit time ran out and offers to edit again", async () => {
+  const calls: string[] = [];
+  view = await mount(<QueuedEditBanner status="paused" onCancel={() => {}} onDismiss={() => {}} onEditAgain={() => calls.push("again")} />);
+  expect(view.container.textContent).toContain("The edit time ran out; the original is paused in the queue");
+  await click([...view.container.querySelectorAll("button")].find((b) => b.textContent === "Edit again")!);
+  expect(calls).toEqual(["again"]);
 });

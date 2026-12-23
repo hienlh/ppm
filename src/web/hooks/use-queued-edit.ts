@@ -4,8 +4,9 @@
  *
  * The link (which message, since when) lives here and in the composer's draft (`queued-edit-draft.ts`), so a reload, a
  * reconnect or another device keeps it. Where the edit stands is read from the server's queue (`queuedEditStatus`):
- * still held, already sent, or back to waiting as it was (the time limit, or the editing tab went). An edit within
- * the time limit is taken back by itself after a reload or reconnect; past it, the composer says Send adds a new message.
+ * still held (a closed or reloaded tab gives nothing up), already sent, back to waiting (another tab cancelled it), or
+ * paused after the 15-minute limit. An edit the server no longer holds is taken back by itself after a reload or
+ * reconnect within the limit; past it, the composer says what happened.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { queuedEditStatus, type QueuedEditStatus, type QueuedMessage } from "../../shared/chat-queue";
@@ -52,7 +53,7 @@ export function useQueuedEdit({ queue, isConnected, draftReady, draftLink, refus
   // Asked for and not answered yet: the message is still waiting as it was, and shows as being edited meanwhile.
   const [pending, setPending] = useState(false);
   useEffect(() => {
-    if (status !== "returned") setPending(false);
+    if (status !== "returned" && status !== "paused") setPending(false);
   }, [status]);
 
   const adopted = useRef(false);
@@ -120,6 +121,6 @@ export function useQueuedEdit({ queue, isConnected, draftReady, draftLink, refus
     setRefusedEdit(false);
     return statusRef.current === "editing" && !refusedNow ? current.id : undefined;
   }, []);
-  const view: QueuedEditView | null = link && refusedEdit ? "reading" : pending && status === "returned" ? "editing" : status;
+  const view: QueuedEditView | null = link && refusedEdit ? "reading" : pending && (status === "returned" || status === "paused") ? "editing" : status;
   return { link, status: view, begin, cancel, dismiss, editAgain, consumeForSend };
 }

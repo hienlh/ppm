@@ -89,13 +89,16 @@ export interface QueueEditStartedEvent {
  * Where a composer's edit of a queued message stands, from the server's queue:
  * - `editing`: still queued and held for the edit; Send replaces it.
  * - `sent`: no longer queued (the AI read it, or it was removed); Send adds a new message.
- * - `returned`: queued again as it was (the edit was given up: time limit, its tab went); Send adds a new message.
+ * - `returned`: queued again as it was (another tab cancelled the edit); Send adds a new message.
+ * - `paused`: the edit's 15 minutes ran out; the original waits paused, as after a Stop, for the person to resume, edit
+ *   or remove it.
  */
-export type QueuedEditStatus = "editing" | "sent" | "returned";
+export type QueuedEditStatus = "editing" | "sent" | "returned" | "paused";
 
-export function queuedEditStatus(id: string | null, queue: readonly Pick<QueuedMessage, "id" | "editing">[]): QueuedEditStatus | null {
+export function queuedEditStatus(id: string | null, queue: readonly Pick<QueuedMessage, "id" | "editing" | "paused">[]): QueuedEditStatus | null {
   if (!id) return null;
   const entry = queue.find((m) => m.id === id);
   if (!entry) return "sent";
-  return entry.editing ? "editing" : "returned";
+  if (entry.editing) return "editing";
+  return entry.paused ? "paused" : "returned";
 }
