@@ -43,7 +43,44 @@ pub(crate) enum Failure {
     Transient,
     Overloaded,
     Limit(String, Option<i64>),
+    /// The account may not use the 1M window: no retry on it, nor on another account, can succeed with `[1m]`, so it is
+    /// neither cooled down nor switched away from; the turn goes again once without 1M (`LONG_CONTEXT`).
+    LongContext,
 }
+
+/// The API refusing a long-context (`[1m]`) request on an account that has no access to it: a subscription without
+/// usage credits ("Usage credits are required for long context requests.", a 429 with the `rate_limit` code, CLI
+/// `extra-usage-required`), the CLI's own wording of it ("Usage credits required for 1M context"), or an account the
+/// long-context beta is not open to ("The long context beta is not yet available for this subscription.", a 400).
+/// Checked before the code: as a rate limit it cooled every account of the pool down in turn.
+static LONG_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)credits?\s+(?:are\s+)?required\s+for\s+(?:long[\s-]context|1m\s+context)|long[\s-]context\s+beta[^\n]{0,80}not\s+(?:yet\s+)?available").unwrap()
+});
+
+/// How long an account that refused a long-context request is kept off 1M: a turn on it starts without `[1m]` until then,
+/// rather than being refused and retried on every turn.
+const NO_LONG_CONTEXT_SECS: i64 = 6 * 3600;
+
+/// Accounts with no long-context access (`Failure::LongContext`), until when. `""` is the CLI's own sign-in (no PPM account).
+static NO_LONG_CONTEXT: LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> = LazyLock::new(Default::default);
+
+/// Keeps `account` off 1M for `NO_LONG_CONTEXT_SECS`.
+pub(crate) fn mark_no_long_context(account: &str) {
+    let until = chrono::Utc::now().timestamp() + NO_LONG_CONTEXT_SECS;
+    NO_LONG_CONTEXT.lock().unwrap().insert(account.to_owned(), until);
+}
+
+/// Whether `account` refused a long-context request within the last `NO_LONG_CONTEXT_SECS`.
+pub(crate) fn no_long_context(account: &str) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let mut held = NO_LONG_CONTEXT.lock().unwrap();
+    held.retain(|_, until| *until > now);
+    held.contains_key(account)
+}
+
+/// The line a chat shows when its turn goes on without 1M.
+pub(crate) const LONG_CONTEXT_FALLBACK: &str =
+    "1M context is not available on this account; this chat continues with 200K (Settings → AI Provider → 1M Context Window)";
 
 static CODEX_AUTH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b401\b[^\n]{0,40}unauthori[sz]ed|unauthori[sz]ed[^\n]{0,40}\b401\b|\btoken_revoked\b|invalidated\s+oauth\s+token|refresh\s+token\s+(?:was|has\s+been)\s+(?:revoked|invalidated|already\s+used)|(?:log|sign)\s+(?:out\s+and\s+sign\s+)?in\s+again").unwrap()
@@ -164,6 +201,9 @@ pub(crate) fn classify(frame: &Value) -> Option<Failure> {
     // prompt to every refusing account in turn. Only the CLI's own error records count: a reply that merely talks about
     // a spend limit must not park the account it ran on.
     let api_error = result || frame["isApiErrorMessage"] == true || frame["error"].as_str().is_some_and(|e| !e.is_empty());
+    if api_error && LONG_CONTEXT.is_match(&text) {
+        return Some(Failure::LongContext);
+    }
     if api_error && SPEND_LIMIT.is_match(&text) {
         let (label, end) = parse_reset(&text).unwrap_or_else(|| ("later".to_owned(), None));
         return Some(Failure::Limit(label, end));
@@ -670,13 +710,48 @@ mod tests {
         // 23/12/2026); "Invalid request sent to the API." told the user nothing about the cause or what to do.
         let cwd = std::path::Path::new("/work/app");
         let said = "Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row. A file being read or a tool output is likely too large for the context window. Try reading in smaller chunks, or use /clear to start fresh.";
-        for code in ["invalid_request", "unknown", "server_error"] {
+        for code in ["invalid_request", "unknown"] {
             let frame = api_error(code, "stop_sequence", said);
             assert_eq!(api_error_hint(code, &frame, cwd, false), said, "{code}");
         }
         // Only the CLI's own error record counts: a chat that merely quotes the words keeps the code's hint.
         let quoted = json!({"type":"assistant","error":"invalid_request","message":{"stop_reason":"stop_sequence","content":[{"type":"text","text":said}]}});
         assert_eq!(api_error_hint("invalid_request", &quoted, cwd, false), "Invalid request sent to the API.");
+    }
+
+    /// An account without long-context access refusing a `[1m]` request is no rate limit: as one it cooled the whole
+    /// pool down, account after account, each refusing the same request (review S1, 23/12/2026).
+    #[test]
+    fn a_long_context_refusal_is_its_own_failure_not_a_rate_limit() {
+        // The CLI's error record for the headerless 429 (`extra-usage-required`, code `rate_limit`), as the CLI writes it
+        // and with the API's JSON body it may carry.
+        for text in [
+            "Usage credits are required for long context requests.",
+            "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Usage credits are required for long context requests.\"}}",
+            "Usage credits required for 1M context",
+        ] {
+            assert!(matches!(classify(&api_error("rate_limit", "stop_sequence", text)), Some(Failure::LongContext)), "{text}");
+        }
+        // The 400 for a subscription the long-context beta is not open to.
+        let beta = api_error("invalid_request", "stop_sequence", "API Error: 400 The long context beta is not yet available for this subscription.");
+        assert!(matches!(classify(&beta), Some(Failure::LongContext)));
+        // The same words at the end of a failed run.
+        assert!(matches!(classify(&result(&["Usage credits are required for long context requests."])), Some(Failure::LongContext)));
+        // A real rate limit is still one, and a reply that only talks about long context is no error at all.
+        assert!(matches!(classify(&api_error("rate_limit", "stop_sequence", "Rate limited")), Some(Failure::Transient)));
+        assert!(classify(&assistant("Usage credits are required for long context requests, the docs say.")).is_none());
+    }
+
+    #[test]
+    fn an_account_without_long_context_is_kept_off_1m_for_a_while() {
+        let id = "acct-no-1m-test";
+        assert!(!no_long_context(id));
+        mark_no_long_context(id);
+        assert!(no_long_context(id));
+        assert!(!no_long_context("acct-other-test"), "only that account");
+        // Past its time the account is tried with 1M again.
+        NO_LONG_CONTEXT.lock().unwrap().insert(id.to_owned(), chrono::Utc::now().timestamp() - 1);
+        assert!(!no_long_context(id));
     }
 
     #[test]

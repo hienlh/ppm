@@ -5215,6 +5215,16 @@ fn fingerprint_args(args: &[&str], limit: &str, provider_limit: &str) -> Vec<Str
     }
     out
 }
+/// A fingerprint's `--model` as the chat's own settings name it (`own`, `cli_model` without the message's `oneMContext`),
+/// when it is this turn's model (`effective`): a message's own 1M choice is left out, as its `maxTurns` is. A kept CLI's
+/// other model (`with_kept_picks`) is left as it is.
+fn fingerprint_model(args: &mut [String], effective: &str, own: &str) {
+    let Some(at) = args.iter().position(|a| a == "--model").map(|i| i + 1).filter(|i| *i < args.len()) else { return };
+    let strip = super::claude_spawn::strip_1m;
+    if strip(&args[at]).eq_ignore_ascii_case(strip(effective)) {
+        args[at] = own.to_owned();
+    }
+}
 /// Which door a message came through, as the trace names it (`TraceOrigin`).
 fn trace_origin(msg: &Value) -> &'static str {
     if let Some(origin) = crate::assistant::full_mode::internal_origin(msg) {
@@ -6573,31 +6583,56 @@ impl Turn {
             trace.observe(&json!({"type":"account_info","accountId":account_id,"accountLabel":label}));
         }
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
+        // An account that refused a long-context request a short while ago (`retry::no_long_context`) runs this turn
+        // without 1M, as a turn that turned it off does, instead of being refused again.
+        let long_ok=!crate::accounts::retry::no_long_context(account.as_ref().map_or("",|(id,_)|id.as_str()));
+        let one_m=if long_ok {one_m} else {Some(false)};
         // `ai.claude_sdk_host`: the CLI is a query on the SDK host, started with TS's options (`buildQueryOptions`).
-        let host_options=if super::sdk_host::enabled(){
+        let mut host_options=if super::sdk_host::enabled(){
             // The model the CLI's command line names, the default included, as TS's options always carry one.
             let model=Some(effective_model.as_str());
             Some(super::claude_spawn::turn_host_options(&spawn_plan,super::claude_spawn::TurnHost{server:&self.server,project:&self.project,cwd:&self.cwd,id:&self.id,
                 cli:&cli,started:self.started,mode,model,effort:effective_effort.as_deref(),ai:&ai,restricted,extension_policy:policy.is_some(),
                 token:login.token.as_deref(),limit:&limit,one_m}).await?)
         }else{None};
-        let super::claude_spawn::Plan{args:spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_check_tool,context_env,..}=spawn_plan;
+        let super::claude_spawn::Plan{args:mut spawn_args,extension_access,spec_access,db_access,design_access,tab_access,assistant_access,attached_ppm_mcp,design_check_tool,context_env,..}=spawn_plan;
+        let context_env=if long_ok {context_env} else {
+            super::claude_spawn::args_without_1m(&mut spawn_args);
+            super::claude_spawn::context_env("",false)
+        };
         // A design chat in Smart runs under the design policy, which follows the mode the CLI is in (`designPolicyNow`).
         let design_capable=!restricted && policy.is_none() && design;
         let args:Vec<&str>=spawn_args.iter().map(String::as_str).collect();
         let mut retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
-        // The "1M context" switch is said in the environment too (`context_env`); a kept CLI is only ever taken in the same
-        // window (`with_kept_picks`), so the turn's own entries hold for whichever CLI runs it.
-        let mut claude_env = super::claude_spawn::child_env(&self.server, &self.project);
+        // The "1M context" switch is said in the environment too (`context_env`): a CLI this turn starts gets the turn's own
+        // entries.
+        let child_env = super::claude_spawn::child_env(&self.server, &self.project);
+        let mut claude_env = child_env.clone();
         claude_env.extend(context_env);
+        // A kept CLI is matched by the window the chat's own settings give it: a message's own `oneMContext` (an internal
+        // caller's) is left out of the fingerprint as its `maxTurns` is (`fingerprint_args`), so such a message goes into
+        // the chat's live CLI as TS pushes it into an existing stream.
+        // An account kept off 1M (`long_ok`) is matched as 1M off.
+        let switch_on = super::claude_spawn::one_m_switch(provider) && long_ok;
+        let own_model = super::claude_spawn::cli_model(&effective_model, (!long_ok).then_some(false), provider);
+        let window_env_of = |args: &[String]| {
+            let model = args.iter().position(|a| a == "--model").and_then(|i| args.get(i + 1)).map_or("", String::as_str);
+            let mut env = child_env.clone();
+            env.extend(super::claude_spawn::context_env(model, switch_on));
+            env
+        };
         // What else the CLI is started with: its environment, what its MCP config files hold and its handshake. The hooks are the
         // same in every mode: each handler asks the mode the CLI is in per call, which can change while it runs.
         let hooks_init = super::claude_spawn::chat_init(&ai);
         let print_of=|args:&[String]|{
             let refs:Vec<&str>=args.iter().map(String::as_str).collect();
-            let print_args=fingerprint_args(&refs,&limit,&provider_limit);
+            let mut print_args=fingerprint_args(&refs,&limit,&provider_limit);
+            if one_m.is_some() {
+                fingerprint_model(&mut print_args,&effective_model,&own_model);
+            }
+            let print_env=window_env_of(&print_args);
             let print_refs:Vec<&str>=print_args.iter().map(String::as_str).collect();
-            super::claude_spawn::print(&print_refs,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&claude_env,restricted,
+            super::claude_spawn::print(&print_refs,&warm_paths,super::claude_spawn::Facts{cwd:&self.cwd,env:&print_env,restricted,
                 assistant_cfg:&assistant_cfg,binding:&binding,design,specs:spec_access.as_ref().map(|a|[a.has_specs(),a.has_sessions()]),
                 config_dir:&login.config_dir,init:&hooks_init})
         };
@@ -6632,6 +6667,8 @@ impl Turn {
         };
         let reused=adopted.is_some();
         if let Some((kept,print,_))=kept_picks.filter(|(_,_,d)|adopted.as_ref().is_some_and(|p|p.fingerprint==*d)){
+            // A CLI started again for this turn (a retry) is the kept one's: its picks and the window they give it.
+            claude_env=window_env_of(&kept);
             retry_args=kept;
             warm_print=print;
         }
@@ -6717,6 +6754,8 @@ impl Turn {
         let mut usage_limited=Vec::<String>::new();
         let mut rate_limited=Vec::<String>::new();
         let mut retry_at=None::<tokio::time::Instant>;
+        // This turn already went again without 1M after a long-context refusal (`Failure::LongContext`): once only.
+        let mut long_fallback=false;
         if !host_turns{crate::accounts::session_status::resumed(self.server.clone(),self.id.clone()).await;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));}
         // The reference learns a turn's id from the CLI's prompt hook, which runs once the CLI has started the turn
@@ -7352,8 +7391,9 @@ impl Turn {
                     if !matches!(f["type"].as_str(),Some("control_request"|"control_response")){self.trace.lock().unwrap().heard();}
                     // A turn with no PPM account (the CLI's own sign-in, a key) still waits out a rate limit or a server
                     // error 15/30/60 s, as TS does whatever the account; there is just no account to switch to or mark.
+                    // A long-context refusal goes again without 1M whatever the login, so it is handled with none too.
                     let unaccounted_wait=account.is_none() && f["type"]=="assistant"
-                        && matches!(crate::accounts::retry::classify(&f),Some(crate::accounts::retry::Failure::Transient|crate::accounts::retry::Failure::Overloaded));
+                        && matches!(crate::accounts::retry::classify(&f),Some(crate::accounts::retry::Failure::Transient|crate::accounts::retry::Failure::Overloaded|crate::accounts::retry::Failure::LongContext));
                     if let Some(id)=account.clone().map(|(id,_)|id).or_else(||unaccounted_wait.then(String::new)){
                         {
                             use crate::accounts::retry::{self,Failure};
@@ -7389,6 +7429,31 @@ impl Turn {
                                         if switch_to!(usage_limited.clone(),"Usage limit reached — switching account"){continue 'frames;}
                                         format!("All accounts have hit their usage limit. Resets {text}. Add another account in Settings → Accounts or wait for the reset.")
                                     }
+                                    Failure::LongContext=>{
+                                        // The account has no long-context access: no cooldown and no switch (another account
+                                        // of the pool would most likely refuse it the same way). It is kept off 1M for a
+                                        // while, and this turn goes again once, on the same account, without 1M.
+                                        retry::mark_no_long_context(&id);
+                                        if !long_fallback{
+                                            long_fallback=true;
+                                            super::claude_spawn::args_without_1m(&mut retry_args);
+                                            claude_env=child_env.clone();
+                                            claude_env.extend(super::claude_spawn::context_env("",false));
+                                            if let Some(options)=host_options.as_mut(){super::claude_spawn::host_options_without_1m(options);}
+                                            let lookup=id.clone();
+                                            let label=if lookup.is_empty(){"the same account".to_owned()}else{
+                                                api::db(self.server.clone(),move|db|Ok(crate::accounts::store::account(db,"claude",&lookup)?
+                                                    .and_then(|a|a["label"].as_str().or(a["email"].as_str()).map(str::to_owned)))).await.ok().flatten()
+                                                    .unwrap_or_else(||"the same account".to_owned())
+                                            };
+                                            log_info!("accounts","session={} account {id:?} has no long-context access: the turn goes again without 1M",self.id);
+                                            let mut event=json!({"type":"account_retry","reason":retry::LONG_CONTEXT_FALLBACK,"accountLabel":label});
+                                            if !id.is_empty(){event["accountId"]=json!(id);}
+                                            self.emit(event);
+                                            retry_at=Some(tokio::time::Instant::now());continue 'frames;
+                                        }
+                                        retry::LONG_CONTEXT_FALLBACK.to_owned()
+                                    }
                                     Failure::Transient|Failure::Overloaded=>{
                                         // A server error is Anthropic's, not the account's: it waits on the same account.
                                         if matches!(failure,Failure::Transient) && account.is_some() {
@@ -7407,7 +7472,7 @@ impl Turn {
                                         else{"All accounts are rate limited right now. Add another account in Settings → Accounts, or wait for the limit to reset."}.to_owned()
                                     }
                                 };
-                                if !matches!(failure,Failure::Overloaded) && !retry::can_switch(max_account_retries,account_switches) {
+                                if !matches!(failure,Failure::Overloaded|Failure::LongContext) && !retry::can_switch(max_account_retries,account_switches) {
                                     message=format!("Stopped after {account_switches} account switches, the configured retry limit. Change Max Retry in Settings → Accounts or choose an account for the next message.");
                                 }
                                 self.last_error=Some(message.clone());self.emit(json!({"type":"error","message":message}));

@@ -146,6 +146,7 @@ impl OneShot for ClaudeOneShot {
                         Some(Failure::Auth) => ErrorCode::NoAccount,
                         Some(Failure::Limit(..)) => ErrorCode::RateLimited,
                         Some(Failure::Overloaded | Failure::Transient) => ErrorCode::ProviderUnavailable,
+                        Some(Failure::LongContext) => ErrorCode::Other,
                         None => ErrorCode::Other,
                     };
                     if let (Some((id, _)), Some(failure)) = (account, problem) {

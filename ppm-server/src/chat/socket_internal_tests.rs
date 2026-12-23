@@ -53,6 +53,11 @@ while True:
     user = next_user()
     sid = user["session_id"]
     n += 1
+    # An account with no long-context access: the API refuses every [1m] request (the CLI's error record for it).
+    if os.path.exists(os.path.join(here, "long-context.json")) and any(a.lower().endswith("[1m]") for a in sys.argv[1:]):
+        send({"type": "assistant", "error": "rate_limit", "isApiErrorMessage": True, "session_id": sid,
+              "message": {"content": [{"type": "text", "text": "Usage credits are required for long context requests."}]}})
+        continue
     rejection = os.path.join(here, "reject-first.json")
     if os.path.exists(rejection) and len(open(os.path.join(here, "argv.log")).readlines()) <= json.load(open(rejection)):
         send({"type": "assistant", "error": "rate_limit", "message": {"content": [{"type": "text", "text": "Rate limited"}]}})
@@ -388,6 +393,44 @@ async fn a_warm_cli_takes_a_schedule_message_without_restarting() {
     assert_eq!(outcome.text, "answer 2", "the same CLI answered its second message");
     let starts = std::fs::read_to_string(st.cli_dir.join("argv.log")).unwrap();
     assert_eq!(starts.lines().count(), 1, "one CLI for both turns");
+}
+
+/// A `[1m]` turn on an account with no long-context access goes again once, on the same account, without 1M: no cooldown,
+/// no switch, one plain line in the chat, and the account is kept off 1M for its next turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_context_refusal_runs_the_turn_again_without_1m_on_the_same_account() {
+    let st = setup(json!([]));
+    std::fs::write(st.cli_dir.join("long-context.json"), "{}").unwrap();
+    let server = st.server.clone();
+    let account = "acct-no-long-context";
+    crate::accounts::seed_claude_account(&server, account, "sk-ant-oat01-long-context-test");
+    let sid = new_chat(&server);
+    let chat = open_for_delivery(server.clone(), "demo".into(), sid.clone()).await.unwrap();
+    let mut events = chat.events();
+    chat.submit(json!({"type":"message","content":"hi","permissionMode":"default","clientMessageId":"person-1","_fromUserSocket":true})).unwrap();
+    let (mut lines, mut answer) = (Vec::new(), String::new());
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
+        match ev["type"].as_str() {
+            Some("account_retry") => lines.push(ev["reason"].as_str().unwrap_or("").to_owned()),
+            Some("error") => panic!("the turn ended in an error: {ev}"),
+            Some("text") => answer.push_str(ev["content"].as_str().unwrap_or("")),
+            Some("done") => break,
+            _ => {}
+        }
+    }
+    assert_eq!(lines, [crate::accounts::retry::LONG_CONTEXT_FALLBACK], "one plain line");
+    assert_eq!(answer, "answer 1");
+    let starts: Vec<Value> = std::fs::read_to_string(st.cli_dir.join("argv.log")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let model = |argv: &Value| {
+        let a = argv.as_array().unwrap();
+        a[a.iter().position(|x| x == "--model").unwrap() + 1].as_str().unwrap().to_owned()
+    };
+    assert_eq!(starts.iter().map(model).collect::<Vec<_>>(), ["claude-opus-5-6[1m]", "claude-opus-5-6"], "1M on by default, then once without");
+    assert!(crate::accounts::retry::no_long_context(account), "kept off 1M for its next turns");
+    let db = crate::storage::open_known(&server.home, Some(server.db_id)).unwrap();
+    let record = crate::accounts::store::account(&db, "claude", account).unwrap().unwrap();
+    assert!(record["cooldownUntil"].is_null(), "not cooled down as a rate limit: {record}");
 }
 
 /// A cap changes the login fingerprint, closing the warm CLI as options_changed.
