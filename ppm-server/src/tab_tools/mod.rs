@@ -55,8 +55,12 @@ use std::{
 
 const MAX_TOKENS: usize = 256;
 const MAX_TOKEN_CHARS: usize = 200;
-/// The providers' own timeout for a call; it exceeds the longest wait of any tool here.
-const TOOLS_TIMEOUT_MS: u64 = 60_000;
+/// Claude's own timeout for a call, after which its CLI reports the call failed while PPM goes on with it. It exceeds
+/// the longest a tool here can take: a `browser_*` call waits for the user's card inside the call, then works
+/// (`browser::BROWSER_TOOL_BUDGET`), plus 2 min margin (ppm/271).
+const TOOLS_TIMEOUT_MS: u64 = crate::collab::approvals::APPROVAL_WAIT.as_millis() as u64 + browser::BROWSER_TOOL_BUDGET.as_millis() as u64 + 120_000;
+/// Codex's: it is given no tool of this server that shows a card (`TAB_TOOLS`).
+const CODEX_TOOLS_TIMEOUT_SEC: u64 = 60;
 /// `TAB_TOOLS` of the pinned `ppm-tools.ts`, in its order: what a Codex thread is told it may use from this server.
 /// `list_tabs` and `close_tabs` are ppm-rs's own (`tabs.rs`) and come after the pinned build's tab tools.
 /// `ppm_logs_search` is ppm-rs's own here too: the Assistant's read of PPM's logs, offered to every chat (`docs/deviations.md`).
@@ -80,6 +84,8 @@ struct Store {
     order: Vec<(String, String)>,
     /// Tokens a running process still carries; one is skipped when the store evicts to make room.
     held: HashMap<String, usize>,
+    /// Tokens handed to agy, which ends every call after 3 minutes (`collab::ANSWER_BY`).
+    agy: std::collections::HashSet<String>,
 }
 
 /// Capability tokens, one per chat session.
@@ -120,6 +126,7 @@ impl Tokens {
             } else {
                 let (_, token) = store.order.remove(at);
                 store.by_digest.remove(&digest(&token));
+                store.agy.remove(&token);
             }
         }
         let mut bytes = [0u8; 32];
@@ -160,6 +167,14 @@ impl Tokens {
         self.0.lock().unwrap().by_digest.get(&digest(token)).cloned()
     }
 
+    fn mark_antigravity(&self, token: &str) {
+        self.0.lock().unwrap().agy.insert(token.to_owned());
+    }
+
+    fn is_antigravity(&self, token: &str) -> bool {
+        self.0.lock().unwrap().agy.contains(token)
+    }
+
     /// Every token of the session stops working (the session was deleted).
     pub(crate) fn revoke(&self, session: &str) {
         let mut guard = self.0.lock().unwrap();
@@ -169,6 +184,7 @@ impl Tokens {
             if mine {
                 store.by_digest.remove(&digest(token));
                 store.held.remove(token);
+                store.agy.remove(token);
             }
             !mine
         });
@@ -230,10 +246,11 @@ impl Access {
         cmd.env(CODEX_TOKEN_ENV, &self.token);
     }
     pub(crate) fn thread_config(&self) -> Value {
-        json!({"url":self.url,"bearer_token_env_var":CODEX_TOKEN_ENV,"enabled_tools":TAB_TOOLS,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":TOOLS_TIMEOUT_MS / 1000})
+        json!({"url":self.url,"bearer_token_env_var":CODEX_TOKEN_ENV,"enabled_tools":TAB_TOOLS,"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":CODEX_TOOLS_TIMEOUT_SEC})
     }
     /// `session/new` and `session/load`'s entry for the server (`agyMcpServers`).
     pub(crate) fn acp_descriptor(&self) -> Value {
+        self.tokens.mark_antigravity(&self.token);
         json!({"type":"http","name":"ppm-tabs","url":self.url,"headers":[{"name":"Authorization","value":format!("Bearer {}", self.token)}]})
     }
     /// The chat was renamed by its provider: the token follows it, so a call after the rename still names the chat.
@@ -313,7 +330,10 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
     if req.headers().get("origin").is_some_and(|v| !v.is_empty()) {
         return (StatusCode::FORBIDDEN, Json(json!({"error": "Browser requests are not accepted"}))).into_response();
     }
-    let Some(session) = bearer_token(&req).and_then(|t| s.tab_tokens.resolve(&t)) else {
+    let token = bearer_token(&req);
+    // agy ends the call after 3 minutes: a card it is shown must give up before that.
+    let answer_by = token.as_deref().is_some_and(|t| s.tab_tokens.is_antigravity(t)).then(|| tokio::time::Instant::now() + crate::collab::AGY_ANSWER_WITHIN);
+    let Some(session) = token.and_then(|t| s.tab_tokens.resolve(&t)) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "A chat session token is required"}))).into_response();
     };
     let msg = match message(req).await {
@@ -355,7 +375,7 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
                 } else {
                     let outcome = if browser::is_browser_tool(tool) {
                         let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
-                        browser::call(&s, &session, &wb, tool, &args).await
+                        crate::collab::ANSWER_BY.scope(answer_by, browser::call(&s, &session, &wb, tool, &args)).await
                     } else {
                         call(&s, &session, &ai, tool, &params["arguments"]).await
                     };
@@ -592,5 +612,65 @@ mod tests {
         assert!(!text.contains(secret) && !text.contains("/home/alice") && !text.contains("unrelated"), "{text}");
         let refused = call(&s, "chat-1", &json!({}), "ppm_logs_search", &json!({"pattern": "(a+)+", "regex": true})).await.unwrap();
         assert_eq!(refused["isError"], true, "an unsafe pattern is refused as for the Assistant: {refused}");
+    }
+
+    async fn pending_card(s: &Server, session: &str) -> String {
+        for _ in 0..500 {
+            if let Some(id) = s.collab_approvals.pending_id_for(session) {
+                return id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("no card appeared for {session}");
+    }
+
+    fn open_a_page(token: &str) -> Request {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"browser_open","arguments":{"url":"http://example.com/"}}});
+        Request::builder()
+            .method("POST")
+            .uri("/api/tab-tools-mcp")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// ppm/271: agy ends every MCP call after 3 minutes, so the browser's card it is shown gives up before that,
+    /// as its other cards do; a Claude chat's card waits the full hour. A call that is dropped (the turn stopped,
+    /// the CLI gone) takes its card with it, so nothing can be allowed afterwards.
+    #[tokio::test]
+    async fn a_browser_card_waits_as_long_as_its_caller_can_and_goes_with_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::api::db(s.clone(), |db| {
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('web_browser',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [json!({"enabled": true, "aiControl": true}).to_string()],
+            )?;
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj','/tmp/proj',0)", [])?;
+            for id in ["agy-1", "claude-1"] {
+                db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','New Chat','2026-12-09T00:00:00.000Z')", [id])?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.1)
+        .unwrap();
+        let _agy = s.chats.insert_test_handle(&s, "proj", proj.clone(), "agy-1", "thinking");
+        let _claude = s.chats.insert_test_handle(&s, "proj", proj.clone(), "claude-1", "thinking");
+        let agy_token = Access::remote(&s, "agy-1").acp_descriptor()["headers"][0]["value"]
+            .as_str().unwrap().trim_start_matches("Bearer ").to_owned();
+        let claude_token = s.tab_tokens.mint("claude-1");
+
+        for (session, token, at_most_ms) in [("agy-1", &agy_token, 170_000), ("claude-1", &claude_token, 3_600_000)] {
+            let task = tokio::spawn(handle(State(s.clone()), open_a_page(token)));
+            let id = pending_card(&s, session).await;
+            let left = s.collab_approvals.expires_at(&id).unwrap() - crate::assistant::startup::now_ms();
+            assert!(left <= at_most_ms && left > at_most_ms - 20_000, "{session}: the card waits {left} ms");
+            task.abort();
+            let _ = task.await;
+            assert!(!s.collab_approvals.has(&id), "{session}: the card outlived its call");
+        }
     }
 }

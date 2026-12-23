@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 
 const GONE: &str = "This request is no longer waiting: it was answered, cancelled or timed out.";
 /// How long a card waits for the user (TS `COLLAB_APPROVAL_WAIT_MS`).
-const APPROVAL_WAIT: Duration = Duration::from_secs(3600);
+pub(crate) const APPROVAL_WAIT: Duration = Duration::from_secs(3600);
 /// What the AI reads when its card gave up because Antigravity was about to end the call (TS
 /// `CALLER_DEADLINE_CARD_EXPIRED`).
 pub(crate) const CALLER_DEADLINE_CARD_EXPIRED: &str = "The user did not answer in time: Antigravity ends a tool call after 3 minutes, so the card was withdrawn before that and nothing was done. This is not a refusal. Call the tool again to ask the user again, or ask them in your reply first.";

@@ -487,6 +487,11 @@ fn key_press_events(key: &str) -> [Value; 2] {
     [down, up]
 }
 
+/// `end`, or the call's deadline when that comes first.
+fn within_the_call(end: Instant) -> Instant {
+    super::cdp::AI_DEADLINE.try_with(|by| end.min(by.into_std())).unwrap_or(end)
+}
+
 impl WebBrowserState {
     fn ai_cdp(&self) -> Result<Arc<CdpConnection>, AiActionError> {
         if self.ai_is_held_by_user() {
@@ -499,6 +504,20 @@ impl WebBrowserState {
     }
 
     async fn ai_tab(&self, create_with: Option<&str>) -> Result<(String, String), AiActionError> {
+        // Opening the tab and streaming it run in a task of their own: the call's deadline ends only the wait.
+        let host = self.clone();
+        let create_with = create_with.map(str::to_owned);
+        let task = tokio::spawn(async move { host.ai_tab_now(create_with.as_deref()).await });
+        let done = match super::cdp::AI_DEADLINE.try_with(|by| *by) {
+            Ok(by) => tokio::time::timeout_at(by, task)
+                .await
+                .map_err(|_| AiActionError::User("The AI's tab was not ready in the call's time.".into()))?,
+            Err(_) => task.await,
+        };
+        done.map_err(|e| AiActionError::Other(e.to_string()))?
+    }
+
+    async fn ai_tab_now(&self, create_with: Option<&str>) -> Result<(String, String), AiActionError> {
         let cdp = self.ai_cdp()?;
         let existing = self.newest_ai_tab();
         let tab_id = if let Some(t) = existing {
@@ -525,7 +544,7 @@ impl WebBrowserState {
     }
 
     async fn ai_wait_for_load(&self, tab_id: &str, timeout_ms: u64) -> Result<(), AiActionError> {
-        let end = Instant::now() + Duration::from_millis(timeout_ms);
+        let end = within_the_call(Instant::now() + Duration::from_millis(timeout_ms));
         tokio::time::sleep(Duration::from_millis(100)).await;
         while Instant::now() < end {
             let Some(tab) = self.tab_by_id(tab_id) else {
@@ -832,7 +851,7 @@ impl WebBrowserState {
             .map_err(AiActionError::Other)?;
         let ctx_id = world["executionContextId"].as_i64();
         let timeout_ms = ms.clamp(0.0, 15_000.0) as u64;
-        let end = Instant::now() + Duration::from_millis(timeout_ms);
+        let end = within_the_call(Instant::now() + Duration::from_millis(timeout_ms));
         let expr = format!(
             "document.body ? document.body.innerText.includes({}) : false",
             serde_json::to_string(needle).unwrap()
