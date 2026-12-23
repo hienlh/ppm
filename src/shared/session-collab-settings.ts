@@ -6,6 +6,11 @@
 export interface SessionCollabSettings {
   /** Ask the user before an AI creates a session. */
   askBeforeCreate: boolean;
+  /**
+   * Ask also when the AI is a project's manager chat. Off: a manager chat creates sessions without
+   * asking, unless the new one would get more rights than it has. Read only while `askBeforeCreate` is on.
+   */
+  askBeforeManagerCreate: boolean;
   /** How deep a chain of AI-created sessions may go (a session the user started is depth 0). */
   maxDepth: number;
   /** Messages two sessions may send each other automatically before the user is asked. */
@@ -29,10 +34,15 @@ export interface SessionCollabSettings {
 export type SessionCollabLimitMap = "projectPairLimits" | "pairLimits";
 export const SESSION_COLLAB_LIMIT_MAPS: readonly SessionCollabLimitMap[] = ["projectPairLimits", "pairLimits"];
 
-export type SessionCollabNumericSetting = Exclude<keyof SessionCollabSettings, "askBeforeCreate" | SessionCollabLimitMap>;
+/** The on/off settings. */
+export type SessionCollabSwitch = "askBeforeCreate" | "askBeforeManagerCreate";
+const SWITCH_KEYS: readonly SessionCollabSwitch[] = ["askBeforeCreate", "askBeforeManagerCreate"];
+
+export type SessionCollabNumericSetting = Exclude<keyof SessionCollabSettings, SessionCollabSwitch | SessionCollabLimitMap>;
 
 export const SESSION_COLLAB_DEFAULTS: Readonly<SessionCollabSettings> = Object.freeze({
   askBeforeCreate: true,
+  askBeforeManagerCreate: true,
   maxDepth: 3,
   maxAutoMessagesPerPair: 20,
   maxRunningSpawned: 5,
@@ -83,7 +93,10 @@ export function clampSessionCollabNumber(key: SessionCollabNumericSetting, value
 export function resolveSessionCollabSettings(stored: unknown): SessionCollabSettings {
   const raw = stored && typeof stored === "object" && !Array.isArray(stored) ? stored as Record<string, unknown> : {};
   const out: SessionCollabSettings = { ...SESSION_COLLAB_DEFAULTS };
-  if (typeof raw.askBeforeCreate === "boolean") out.askBeforeCreate = raw.askBeforeCreate;
+  for (const key of SWITCH_KEYS) {
+    const v = raw[key];
+    if (typeof v === "boolean") out[key] = v;
+  }
   for (const key of NUMERIC_KEYS) {
     const v = raw[key];
     if (typeof v === "number" && Number.isFinite(v)) out[key] = clampSessionCollabNumber(key, v);
@@ -102,9 +115,9 @@ export function parseSessionCollabPatch(
   if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, error: "session_collab must be an object" };
   const patch: Partial<SessionCollabSettings> = {};
   for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
-    if (key === "askBeforeCreate") {
-      if (typeof value !== "boolean") return { ok: false, error: "session_collab.askBeforeCreate must be a boolean" };
-      patch.askBeforeCreate = value;
+    if ((SWITCH_KEYS as readonly string[]).includes(key)) {
+      if (typeof value !== "boolean") return { ok: false, error: `session_collab.${key} must be a boolean` };
+      patch[key as SessionCollabSwitch] = value;
     } else if ((SESSION_COLLAB_LIMIT_MAPS as string[]).includes(key)) {
       if (!value || typeof value !== "object" || Array.isArray(value)) return { ok: false, error: `session_collab.${key} must be an object` };
       const map: Record<string, number | null> = {};

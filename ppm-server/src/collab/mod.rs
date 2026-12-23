@@ -316,10 +316,20 @@ pub(crate) fn enabled(ai:&serde_json::Value, name:&str)->bool{
 
 pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session","design_screenshot","design_share_create","design_share_list","design_share_revoke"].iter().any(|name|enabled(ai,name))}
 
+/// What a session tool's card asks for, from its `kind`. Cards of a Codex create once carried the declared work kind
+/// there (`code`, `media`...) in place of `create`; such a card is still read as the create it is.
+pub(crate) fn approval_card_kind(kind: &str) -> &str {
+    if crate::accounts::chat_work_kind::parse(kind).is_some() {
+        "create"
+    } else {
+        kind
+    }
+}
+
 /// Every key `ai.session_collab` holds besides the two limit maps. `PUT /api/settings/ai` refuses any other, and each
 /// has a row in the Assistant's settings catalog (`assistant::settings_collab`, enforced by its tests).
 pub(crate) const SETTING_KEYS: &[&str] =
-    &["askBeforeCreate", "pairLimitOn", "maxDepth", "maxAutoMessagesPerPair", "pairLimitWindowMinutes", "maxRunningSpawned", "waitTimeoutMinutes"];
+    &["askBeforeCreate", "askBeforeManagerCreate", "pairLimitOn", "maxDepth", "maxAutoMessagesPerPair", "pairLimitWindowMinutes", "maxRunningSpawned", "waitTimeoutMinutes"];
 
 /// A number of `ai.session_collab` as the reference's `resolveSessionCollabSettings` reads it: a finite number rounded
 /// (half up, as `Math.round`) and held to its range, anything else its default. Saving clamps too, but a value stored

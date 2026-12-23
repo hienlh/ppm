@@ -144,7 +144,7 @@ fn config_with_availability(
 ) -> Result<Value, api::Failure> {
     let mut result = json!({"default_provider":"claude","new_chat_provider_mode":"follow-focus","share_provider_context":true,
         "providers":{"claude":{"type":"agent-sdk","model":"claude-opus-5-6","effort":"high","max_turns":1000,"permission_mode":"acceptEdits","inherit_claude_mcp":true}},
-        "session_collab":{"askBeforeCreate":true,"maxDepth":3,"maxAutoMessagesPerPair":20,"maxRunningSpawned":5,"waitTimeoutMinutes":10,"pairLimitWindowMinutes":60}});
+        "session_collab":{"askBeforeCreate":true,"askBeforeManagerCreate":true,"maxDepth":3,"maxAutoMessagesPerPair":20,"maxRunningSpawned":5,"waitTimeoutMinutes":10,"pairLimitWindowMinutes":60}});
     if let Some(raw) = db
         .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
             r.get::<_, String>(0)
@@ -385,7 +385,7 @@ fn apply_changes(
                     if !crate::collab::SETTING_KEYS.contains(&k.as_str()) {
                         return Err(api::bad(format!("session_collab has no setting named \"{k}\"")));
                     }
-                    if k == "askBeforeCreate" || k == "pairLimitOn" {
+                    if matches!(k.as_str(), "askBeforeCreate" | "askBeforeManagerCreate" | "pairLimitOn") {
                         if !v.is_boolean() {
                             return Err(api::bad(format!(
                                 "session_collab.{k} must be a boolean",

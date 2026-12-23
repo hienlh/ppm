@@ -84,6 +84,14 @@ pub(super) fn collab_rows(db: &Connection) -> Vec<Entry> {
             )
             .when(|_, after| after == &json!(false), "when it stops asking")
             .reason(OPENS_CHATS),
+        Base::direct("collab.ask_before_manager_create", CATEGORY, format!("{PREFIX}Ask before a project's manager chat opens a chat"), Spec::Boolean)
+            .with(
+                |db| json!(ai(db)["session_collab"]["askBeforeManagerCreate"] != false),
+                |_, v| put("/api/settings/ai", json!({"session_collab":{"askBeforeManagerCreate":v}})),
+            )
+            .when(|_, after| after == &json!(false), "when it stops asking")
+            .reason(OPENS_CHATS)
+            .noted("Off: only a project's manager chat stops asking; a chat that would get more rights than the manager still asks. No effect while collab.ask_before_create is off."),
         Base::direct("collab.max_depth", CATEGORY, format!("{PREFIX}How deep chats may open chats"), Spec::Int { min: 1, max: 5, unit: Some("levels") })
             .with(|db| json!(crate::collab::collab_setting(&ai(db), "maxDepth")), |_, v| put("/api/settings/ai", json!({"session_collab":{"maxDepth":v}})))
             .when(raised, "when it raises the number")
@@ -189,6 +197,7 @@ mod tests {
             "maxAutoMessagesPerPair" => "collab.max_auto_messages_per_pair",
             "pairLimitWindowMinutes" => "collab.pair_limit_window_minutes",
             "askBeforeCreate" => "collab.ask_before_create",
+            "askBeforeManagerCreate" => "collab.ask_before_manager_create",
             "maxDepth" => "collab.max_depth",
             "maxRunningSpawned" => "collab.max_running_spawned",
             "waitTimeoutMinutes" => "collab.wait_timeout_minutes",
@@ -221,10 +230,13 @@ mod tests {
         assert_eq!(change_tier(&pair, &Value::Null, &json!(2)), Tier::Direct);
         assert_eq!(change_tier(&pair, &json!(2), &Value::Null), Tier::Card);
         // The rest of the block: anything that lets chats open more chats unasked asks with a card.
-        let ask = entry(&db, "collab.ask_before_create");
-        assert_eq!((ask.read)(&db), json!(true));
-        assert_eq!(change_tier(&ask, &json!(true), &json!(false)), Tier::Card);
-        assert_eq!(change_tier(&ask, &json!(false), &json!(true)), Tier::Direct);
+        for (key, stored) in [("collab.ask_before_create", "askBeforeCreate"), ("collab.ask_before_manager_create", "askBeforeManagerCreate")] {
+            let ask = entry(&db, key);
+            assert_eq!((ask.read)(&db), json!(true), "{key}");
+            assert_eq!((ask.write)(&db, &json!(false)).body, json!({"session_collab":{stored:false}}), "{key}");
+            assert_eq!(change_tier(&ask, &json!(true), &json!(false)), Tier::Card, "{key}");
+            assert_eq!(change_tier(&ask, &json!(false), &json!(true)), Tier::Direct, "{key}");
+        }
         for key in ["collab.max_depth", "collab.max_running_spawned"] {
             let e = entry(&db, key);
             assert_eq!(change_tier(&e, &json!(2), &json!(3)), Tier::Card, "{key}");

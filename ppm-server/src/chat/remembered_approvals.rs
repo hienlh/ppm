@@ -1327,6 +1327,18 @@ mod tests {
             pat(SESSION_COLLAB_TOOL, json!({"kind": "create"})).unwrap().kind,
             "collab:create"
         );
+        // A Codex create says what the work is beside its kind; that changes nothing about the rule.
+        assert_eq!(
+            pat(SESSION_COLLAB_TOOL, json!({"kind": "create", "workKind": "codex-only", "kindReason": "native video"})).unwrap().kind,
+            "collab:create"
+        );
+        assert_eq!(
+            pat(SESSION_COLLAB_TOOL, json!({"kind": "create", "workKind": "code", "moreRightsThanCreator": {"creatorMode": "default"}})),
+            None
+        );
+        assert_eq!(pat(SESSION_COLLAB_TOOL, json!({"kind": "create", "workKind": "code", "askedBy": "assistant"})), None);
+        // An older card with the work kind in `kind` is asked, not matched.
+        assert_eq!(pat(SESSION_COLLAB_TOOL, json!({"kind": "code", "title": "Fix it"})), None);
         assert_eq!(
             pat(SESSION_COLLAB_TOOL, json!({"kind": "pair_limit"})).unwrap().kind,
             "collab:pair_limit"

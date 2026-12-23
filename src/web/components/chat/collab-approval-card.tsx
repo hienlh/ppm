@@ -11,7 +11,7 @@ import { useState } from "react";
 import { ShieldAlert } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { answerCollabApproval, providerLabel } from "@/lib/session-collab-client";
-import { answerLabel, pairLimitCountText } from "@/lib/session-collab-card-text";
+import { answerLabel, pairLimitCountText, workKindText } from "@/lib/session-collab-card-text";
 import {
   sessionCollabAnswersFor, type SessionCollabAnswer, type SessionCollabApprovalInput,
 } from "../../../shared/session-collab";
@@ -137,6 +137,7 @@ function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
   // The server's own summary of the schedule, as the Assistant's schedule cards show it.
   if (input.kind === "schedule" || input.kind === "org" || input.kind === "mode") return <SummaryBody summary={input.summary} />;
   if (input.kind === "create") {
+    const work = workKindText(input);
     return (
       <>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
@@ -146,6 +147,16 @@ function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
             {providerLabel(input.providerId)}{input.model ? ` · ${input.model}` : ""} · depth {input.depth}
           </span>
         </div>
+        {work && (
+          <p className="text-xs text-text-subtle break-words">
+            Kind of work: <span className="font-medium text-text-primary">{work}</span>
+          </p>
+        )}
+        {input.routed && (
+          <p className="text-xs text-text-primary break-words">
+            Asked for on {providerLabel(input.routed.from)}, starts on {providerLabel(input.routed.to)}. {input.routed.reason}
+          </p>
+        )}
         {input.design && (
           <p className="text-xs text-text-subtle">
             Design chat for <span className="font-medium text-text-primary">{input.design.title}</span> (designs/{input.design.slug})

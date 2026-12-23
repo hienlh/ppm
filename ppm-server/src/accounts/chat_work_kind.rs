@@ -17,6 +17,20 @@ pub(crate) fn parse(kind: &str) -> Option<&'static str> {
     RESERVED_KINDS.iter().chain(ORDINARY_KINDS.iter()).find(|k| **k == kind).copied()
 }
 
+/// A kind in words, for a card a person reads. A word that is not a kind is shown as it is.
+pub(crate) fn label(kind: &str) -> &str {
+    match kind {
+        "media" => "Images, video or audio",
+        "script" => "Script writing",
+        "codex-only" => "Only Codex can do it",
+        "code" => "Code",
+        "test" => "Tests",
+        "review" => "Review",
+        "ops" => "Operations",
+        other => other,
+    }
+}
+
 pub(crate) fn is_reserved(kind: &str) -> bool {
     RESERVED_KINDS.contains(&kind)
 }
@@ -80,6 +94,7 @@ mod tests {
     fn kinds_are_parsed_by_name_and_everything_else_is_refused() {
         for k in ["media", "script", "codex-only", "code", "test", "review", "ops"] {
             assert_eq!(parse(k), Some(k));
+            assert_ne!(label(k), k, "{k} is shown in words");
         }
         assert_eq!(parse(" Media "), Some("media"));
         assert_eq!(parse("research"), None);

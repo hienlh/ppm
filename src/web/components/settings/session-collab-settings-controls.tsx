@@ -35,6 +35,14 @@ export function SessionCollabSettingsControls({ stored, onChange }: {
         checked={settings.askBeforeCreate}
         onChange={(on) => onChange({ askBeforeCreate: on })}
       />
+      <SwitchRow
+        label="Ask before a manager chat creates sessions"
+        note={settings.askBeforeCreate
+          ? "Off: a project's manager chat opens sessions without asking. One that would get more rights than the manager still asks, and so do all other chats."
+          : "Has no effect while \"Ask before creating sessions\" is off."}
+        checked={settings.askBeforeManagerCreate}
+        onChange={(on) => onChange({ askBeforeManagerCreate: on })}
+      />
       {NUMBERS.map((n) => (
         <NumberRow key={n.key} setting={n} value={settings[n.key]} onCommit={(v) => onChange({ [n.key]: v })} />
       ))}
