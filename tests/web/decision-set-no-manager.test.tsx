@@ -77,6 +77,8 @@ describe("a decision card with no manager chat", () => {
     await settle();
     expect(q("[data-decision-actions] [data-decision-dismiss]")).not.toBeNull();
     expect(q("[data-decision-send-all]")).toBeNull();
+    expect(view.container.textContent).toContain("←→ cards");
+    expect(view.container.textContent).not.toContain("1–9 choose");
     expect(view.container.textContent).not.toContain("Ctrl+Enter send all");
   });
 
@@ -86,7 +88,7 @@ describe("a decision card with no manager chat", () => {
     await settle();
     expect(q("[data-decision-actions] [data-decision-dismiss]")).not.toBeNull();
     expect(q("[data-decision-send-all]")).not.toBeNull();
-    expect(view.container.textContent).toContain("Ctrl+Enter send all");
+    expect(view.container.textContent).toContain("1–9 choose · O other · Ctrl+Enter send all");
   });
 
   it("offers Dismiss in the action row and in the head, and a press dismisses the card", async () => {
