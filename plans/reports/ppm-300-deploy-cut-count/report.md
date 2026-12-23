@@ -19,3 +19,7 @@ Fixed in two halves:
 subscriber ("Too many metrics subscribers"). Each open PPM window or tab holds one, a dropped one is kept up to 30 s, and the browser
 retries every 5 s. More than 8 open at once, or reloads in quick succession, is the likely reason. Which clients held them was not
 measured.
+
+**Known limit.** A CLI that dies *between* turns with background work running leaves no row in the trace, so the restart news does
+not count that work (the reference is the same: `trace-recorder.ts` `end()`). A CLI that dies inside a turn, and a restart of PPM, do
+leave one.
