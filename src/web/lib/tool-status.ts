@@ -37,24 +37,54 @@ function interruption(output: string): ToolStatus | null {
   return CLI_INTERRUPT_NOTES.some((note) => output.startsWith(note)) ? "stopped" : null;
 }
 
+/** Codex record types whose output, if there is one, is never filed under them. */
+const RESULTLESS_CALLS = new Set(["web_search_call", "tool_search_call", "image_generation_call"]);
+
 /**
- * The status a Codex item PPM has no card for carries itself. Such an item is listed only once it
- * ran, as a call with no result, so a missing result says nothing about it.
+ * The item of a Codex call PPM has no card for: the input itself, or in the Agent-session window the
+ * same as redacted JSON text, which is cut at 8 KB and then no longer parses.
  */
-function codexItemStatus(tool: ChatEvent): ToolStatus | null {
+function codexItem({ tool, toolUseId, input }: Extract<ChatEvent, { type: "tool_use" }>): { status?: unknown } | null {
+  let item = input as { type?: unknown; id?: unknown; status?: unknown } | null | undefined;
+  if (typeof input === "string") {
+    try {
+      item = JSON.parse(input);
+    } catch {
+      const cut = input.startsWith("{") && input.includes('"type":' + JSON.stringify(tool))
+        && input.includes('"id":' + JSON.stringify(toolUseId));
+      return cut ? {} : null;
+    }
+  }
+  return item && item.type === tool && item.id === toolUseId ? item : null;
+}
+
+/**
+ * What a Codex call says when its record never carries a result, so that a missing one says
+ * nothing about whether it was stopped. Null: a result is due.
+ */
+function withoutResult(tool: ChatEvent, running: boolean): ToolStatus | null {
   if (tool.type !== "tool_use") return null;
-  const input = tool.input as { type?: unknown; id?: unknown; status?: unknown } | null | undefined;
-  if (!input || input.type !== tool.tool || input.id !== tool.toolUseId) return null;
-  const status = typeof input.status === "string" ? input.status : "";
+  // A spawned agent reports only once it completed or failed.
+  if (tool.tool === "Agent" && tool.toolUseId?.startsWith("subagent-")) {
+    if (tool.interrupted) return "stopped";
+    return running ? "running" : "no-result";
+  }
+  if (RESULTLESS_CALLS.has(tool.tool)) return "done";
+  const item = codexItem(tool);
+  if (!item) return null;
+  // Listed only once it ran, so it is done unless it says otherwise.
+  const status = typeof item.status === "string" ? item.status : "";
   if (status === "failed" || status === "declined") return "error";
   return status === "inProgress" || status === "in_progress" ? null : "done";
 }
 
-export function toolStatus({ tool, result, running, impliedDone, answered, bgStatus }: {
+export function toolStatus({ tool, result, running, unknown, impliedDone, answered, bgStatus }: {
   tool: ChatEvent;
   result?: ChatEvent;
   /** The turn that made the call is still running. */
   running: boolean;
+  /** The record was read before the turn ended: how it ended is not in it. */
+  unknown?: boolean;
   /** Something later could only have happened once this call finished. */
   impliedDone?: boolean;
   /** A question the reader answered, or a request they allowed: it has no result of its own. */
@@ -69,5 +99,5 @@ export function toolStatus({ tool, result, running, impliedDone, answered, bgSta
     return interruption(String(result.output ?? "")) ?? "error";
   }
   if (answered || impliedDone) return "done";
-  return codexItemStatus(tool) ?? (running ? "running" : "stopped");
+  return withoutResult(tool, running) ?? (unknown ? "no-result" : running ? "running" : "stopped");
 }

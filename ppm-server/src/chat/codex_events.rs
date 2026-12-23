@@ -44,7 +44,11 @@ pub fn item_event(method: &str, item: &Value) -> Option<Value> {
             if !started && matches!(item["kind"].as_str(), Some("completed" | "failed")) {
                 json!({"type":"tool_result","toolUseId":key,"output":format!("{path} finished")})
             } else {
-                json!({"type":"tool_use","toolUseId":key,"tool":"Agent","input":{"description":path}})
+                let mut event = json!({"type":"tool_use","toolUseId":key,"tool":"Agent","input":{"description":path}});
+                if item["kind"] == "interrupted" {
+                    event["interrupted"] = json!(true);
+                }
+                event
             },
         );
     }
@@ -150,6 +154,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_an_interrupted_agent_is_marked_so() {
+        let card = |kind: &str| item_event("item/completed", &json!({"type":"subAgentActivity","agentThreadId":"t","agentPath":"/root/a","kind":kind})).unwrap();
+        assert_eq!(card("interrupted")["interrupted"], json!(true));
+        assert_eq!(card("started").get("interrupted"), None);
+        assert_eq!(card("completed")["type"], "tool_result");
+    }
 
     fn shown(item: Value) -> Value {
         item_event("item/started", &item).unwrap()["input"]["command"].clone()

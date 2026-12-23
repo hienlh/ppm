@@ -834,6 +834,7 @@ export function MessageList({
           onMerge={handleMerge}
           onBackToLatest={handleBackToLatest}
           liveActivity={liveActivity}
+          isStreaming={isStreaming}
           projectName={projectName}
           sessionId={sessionId}
           providerId={providerId}

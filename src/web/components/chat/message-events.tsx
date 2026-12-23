@@ -76,7 +76,7 @@ export function InterleavedEvents({ events, isStreaming, turnRunning = isStreami
         // By the call's own id first (kept across reloads and devices), else the live event's guess.
         const toolUseId = group.tool.type === "tool_use" ? group.tool.toolUseId : undefined;
         const mark = (toolUseId ? aiApprovedMarks.get(toolUseId) : undefined) ?? group.aiApproved;
-        return <ToolCard key={`tool-${i}`} tool={group.tool} result={group.result} completed={!turnRunning} impliedDone={group.impliedDone} mark={mark ? <AiApprovedMark event={mark} /> : undefined} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
+        return <ToolCard key={toolUseId ?? `tool-${i}`} tool={group.tool} result={group.result} completed={!turnRunning} impliedDone={group.impliedDone} mark={mark ? <AiApprovedMark event={mark} /> : undefined} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
       })}
     </>
   );

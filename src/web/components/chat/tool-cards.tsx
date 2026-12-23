@@ -3,6 +3,7 @@
  * Handles summary + details for all SDK tool types.
  */
 import { useState, useEffect, useRef, useMemo, useContext, lazy, Suspense, type ReactNode } from "react";
+import { OutcomeUnknownContext } from "./late-results-context";
 import { useChatViewMode } from "@/stores/chat-view-mode-store";
 import { ToolLine, statusWord } from "./tool-line";
 import { ToolOutput } from "./tool-output";
@@ -51,6 +52,12 @@ import {
   FileDiff,
 } from "@/lib/icons";
 import { ImagePlus, ShieldCheck } from "@/lib/icons";
+
+/** What a closed line says about a failure: the first line that is more than its exit code. */
+function failureLine(output: string): string {
+  const said = output.replace(/<\/?tool_use_error>/g, "").split("\n").find((line) => line.trim() && !/^exit code:? *\d+$/i.test(line.trim()));
+  return firstLine(said ?? output);
+}
 
 /**
  * Handle of an agent that can be addressed later, or null for a one-shot subagent.
@@ -245,6 +252,7 @@ export function ToolCard({
   // subagent-summary branch below — cheap, and `variant`/tool type are stable for the
   // life of one ToolCard instance, same as the `tool.type === "error"` early return above.
   const openAgentSession = useOpenAgentSession();
+  const outcomeUnknown = useContext(OutcomeUnknownContext);
   const agentSessionIdentity = useAgentSessionContext();
 
   if (tool.type === "error") {
@@ -286,7 +294,7 @@ export function ToolCard({
   const bgRunning = isBgAgent && bgStatus == null;
   const isDone = bgRunning ? false : (hasResult || hasAnswers || wasApproved || completed || impliedDone);
   const status: ToolStatus = bgRunning ? "running" : toolStatus({
-    tool, result, running: !completed, impliedDone, answered: hasAnswers || wasApproved, bgStatus,
+    tool, result, running: !completed, unknown: outcomeUnknown, impliedDone, answered: hasAnswers || wasApproved, bgStatus,
   });
   const marked = (card: ReactNode) => (mark ? <div>{card}{mark}</div> : card);
   // File-mutation tools show their change via the inline diff/content preview — the SDK's
@@ -478,7 +486,7 @@ export function ToolCard({
   ].filter(Boolean);
 
   const errorText = status === "error" && rawOutput
-    ? ppmSummary ? ppmToolErrorLine(rawOutput) : firstLine(textBlocksOf(rawOutput) ?? rawOutput)
+    ? ppmSummary ? ppmToolErrorLine(rawOutput) : failureLine(textBlocksOf(rawOutput) ?? rawOutput)
     : "";
   const outputTitle = `${label ? label.tool : toolName} output`;
   const answer = hasResult ? (result as any).output : undefined;
@@ -1028,7 +1036,7 @@ export function SubagentChildren({ events, projectName, className, variant = "ch
         }
         return (
           <ToolCard
-            key={`sc-${i}`}
+            key={(g.tool.type === "tool_use" && g.tool.toolUseId) || `sc-${i}`}
             tool={g.tool}
             result={g.result}
             completed={!running}

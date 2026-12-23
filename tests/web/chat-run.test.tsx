@@ -6,7 +6,7 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { installDom, mount, uninstallDom, type Mounted } from "./helpers/react-dom";
+import { click, installDom, mount, uninstallDom, type Mounted } from "./helpers/react-dom";
 import type { ChatEvent, ChatMessage } from "../../src/types/chat";
 
 installDom();
@@ -16,7 +16,9 @@ const { groupEvents, lateResults, liveMessageIds } = await import("../../src/web
 const { CLI_INTERRUPT_NOTES, toolStatus } = await import("../../src/web/lib/tool-status");
 
 let view: Mounted | null = null;
-afterEach(async () => { await view?.unmount(); view = null; });
+const { forgetToolChoices } = await import("../../src/web/lib/tool-choices");
+const { GroupTranscriptMessages } = await import("../../src/web/components/group-chat/group-transcript-messages");
+afterEach(async () => { await view?.unmount(); view = null; forgetToolChoices(); });
 
 const use = (id: string, tool = "Grep", input: unknown = { pattern: "x" }) =>
   ({ type: "tool_use", tool, toolUseId: id, input }) as ChatEvent;
@@ -129,5 +131,59 @@ describe("a call's state", () => {
     expect(call({ tool: item })).toBe("done");
     expect(call({ tool: use("w2", "webSearch", { type: "webSearch", id: "w2", status: "failed" }) })).toBe("error");
     expect(call({ tool: use("w3", "webSearch", { type: "webSearch", id: "w3", status: "inProgress" }) })).toBe("stopped");
+  });
+});
+
+describe("a Codex call whose record carries no result", () => {
+  // The events exactly as ppm-server emits them: its own test compares its parser with this file.
+  const cases = JSON.parse(readFileSync(join(import.meta.dir, "../fixtures/codex-calls-without-results.json"), "utf8")) as
+    Record<string, { events: ChatEvent[] }>;
+  const states = (name: string, running = false) =>
+    tools(groupEvents(cases[name]!.events)).map((t) => toolStatus({ tool: t.tool, running }));
+
+  it("is done for an item PPM has no card for, as an object or as the agent window's text", () => {
+    expect(states("historyItems")).toEqual(["done", "done", "done"]);
+    expect(states("windowItems")).toEqual(["done", "done", "done", "done"]);
+    expect(states("windowItems", true)).toEqual(["done", "done", "done", "done"]);
+  });
+
+  it("is done for a record an old rollout never writes an output for", () => {
+    expect(states("legacyHistory")).toEqual(["done"]);
+    expect(states("legacyWindow")).toEqual(["done"]);
+  });
+
+  it("says No result for a spawned agent that has not reported, and Stopped only when it was interrupted", () => {
+    expect(states("agents")).toEqual(["no-result", "no-result", "stopped"]);
+    expect(states("agents", true)).toEqual(["running", "running", "stopped"]);
+  });
+});
+
+describe("a line in a list that changes", () => {
+  const line = (id: string) => document.querySelector('[data-tool-ref="' + id + '"]')!;
+
+  it("keeps what the reader opened on the call they opened when an earlier call appears", async () => {
+    const draw = (ids: string[]) => <InterleavedEvents events={ids.map((id) => use(id))} isStreaming={false} />;
+    view = await mount(draw(["b"]));
+    await click(line("b").querySelector(".tl-row")!);
+    await view.rerender(draw(["a", "b"]));
+    expect([line("a").hasAttribute("data-open"), line("b").hasAttribute("data-open")]).toEqual([false, true]);
+    // The line is drawn anew when history is read back: the choice must still be there.
+    await view.unmount();
+    view = await mount(draw(["a", "b"]));
+    expect([line("a").hasAttribute("data-open"), line("b").hasAttribute("data-open")]).toEqual([false, true]);
+  });
+
+  it("shows the failure itself on a closed line, not the exit code before it", async () => {
+    view = await mount(<InterleavedEvents events={[use("x", "Bash", { command: "make" }), res("x", "Exit code 2\n\nmake: no rule", true)]} isStreaming={false} />);
+    expect(line("x").querySelector(".tl-err")!.textContent).toBe("make: no rule");
+    await view.rerender(<InterleavedEvents events={[use("y", "Bash", { command: "false" }), res("y", "Exit code 1", true)]} isStreaming={false} />);
+    expect(line("y").querySelector(".tl-err")!.textContent).toBe("Exit code 1");
+    await view.rerender(<InterleavedEvents events={[use("z", "Edit", { file_path: "/a" }), res("z", "<tool_use_error>String not found</tool_use_error>", true)]} isStreaming={false} />);
+    expect(line("z").querySelector(".tl-err")!.textContent).toBe("String not found");
+  });
+
+  it("pairs a result kept in a later message in a group member's transcript", async () => {
+    view = await mount(<GroupTranscriptMessages config={null} messages={[msg("m1", "assistant", [use("z")]), msg("m2", "assistant", [res("z")])]} />);
+    expect(line("z").getAttribute("data-tool-status")).toBe("done");
   });
 });
