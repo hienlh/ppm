@@ -214,6 +214,25 @@ pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, abo
     // Like any AI's message: a PPM card holding the target's tool call is never withdrawn by it; the message waits behind
     // the card, and the sender is told so (`waitingBehindCard`).
     let behind = s.card_withdrawals.withdraw_for_message(s, &[&to.id, &to.original], crate::chat::card_withdrawal::By::Session, false);
+    if behind.waiting_behind_card().is_some() {
+        if let Some(card) = crate::chat::messages_behind_cards::holding_card(s, &[&to.id, &to.original]) {
+            // Kept in memory only: noted, so session_status can say who waits and a planned restart can tell the sender.
+            s.card_withdrawals.behind.note(s, crate::chat::messages_behind_cards::Waiting {
+                sender_id: from.original.clone(),
+                sender_project: me.project_name.clone(),
+                sender_provider: from.provider.to_owned(),
+                sender_title: m.from_title.clone(),
+                target_ids: vec![to.id.clone(), to.original.clone()],
+                target_project: to.project.clone(),
+                target_title: to.title.clone(),
+                card_request_id: card.request_id,
+                card_kind: card.kind.into(),
+                card_title: card.title,
+                text_start: crate::chat::messages_behind_cards::text_start(&m.text),
+                at: crate::notifications::now_ms(),
+            });
+        }
+    }
     s.collab_waits.incoming(&to.original, json!({"kind": "session", "sessionId": from.id, "title": m.from_title}));
     crate::tasks::child_alerts::chat_message_sent(&from.id, &to.id, &m.text, false);
     if paused_now {
@@ -269,5 +288,45 @@ mod tests {
         assert_eq!(target_manager(&db, "nxsys").unwrap(), Some(("Nxsys".into(), Some("mgr-nx".into()))));
         assert_eq!(target_manager(&db, "Lonely").unwrap(), Some(("Lonely".into(), None)));
         assert_eq!(target_manager(&db, "nope").unwrap(), None);
+    }
+
+    /// A manager's message to another project's manager that waits on a card of PPM's own: it queues behind the card
+    /// (never withdraws it), the sender is told so (`waitingBehindCard`), and the target's status names who waits.
+    #[tokio::test]
+    async fn a_message_to_a_manager_waiting_on_a_ppm_card_waits_behind_it_and_the_sender_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let (a, b) = (dir.path().join("alpha"), dir.path().join("beta"));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (ma, mb) = ("aaaaaaaa-0000-4000-8000-0000000004a1", "bbbbbbbb-0000-4000-8000-0000000004b1");
+        let (pa, pb) = (a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned());
+        crate::api::db(s.clone(), move |db| {
+            db.execute("INSERT INTO projects(name,path,sort_order) VALUES('alpha',?1,0),('beta',?2,1)", [&pa, &pb])?;
+            for (id, p) in [(ma, "alpha"), (mb, "beta")] {
+                db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,?2,'QL','2026-12-23T00:00:00Z')", [id, p])?;
+            }
+            db.execute(
+                "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?1,?1,?2,'claude','user',1),(?3,?3,?4,'claude','user',1)",
+                rusqlite::params![pa, ma, pb, mb],
+            )?;
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('assistant','{\"ai_messaging_level\":\"managers\"}')", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (mut commands, _state) = s.chats.insert_test_handle(&s, "beta", b.clone(), mb, "thinking");
+        let mut rx = s.db_approvals.register_for_test("db-mm", mb, json!({"sql": "UPDATE t SET x=1"}));
+
+        let out = send(&s, ma, "beta", "Please check the release branch", None, "tool", false, true).await.unwrap();
+        assert_eq!(out["state"], "queued", "{out}");
+        assert!(commands.try_recv().is_ok(), "the message reached the chat's queue");
+        let why = out["waitingBehindCard"].as_str().expect("the sender hears why its message waits");
+        assert!(why.contains("ppm:db_execute") && why.contains("A PPM restart before then loses it"), "{why}");
+        assert!(!out.to_string().contains("UPDATE t SET"), "never the card's content");
+        assert!(s.db_approvals.has("db-mm") && rx.try_recv().is_err(), "the card still waits");
+        let status = s.card_withdrawals.behind.status(&s, &[mb]).unwrap();
+        assert_eq!((status["title"].as_str(), status["messagesWaiting"].as_u64()), (Some("A database change"), Some(1)), "{status}");
     }
 }

@@ -6,6 +6,7 @@ has one line per gotcha; the details follow under "Gotchas".
 ## Index
 
 1. Cargo reuses a stale path crate when a synced tree keeps commit-time mtimes
+2. A Mac lane retry under the same label reads an old "both lanes busy" and answers exit 75 while its job is queued
 
 ## Gotchas
 
@@ -24,3 +25,14 @@ has one line per gotcha; the details follow under "Gotchas".
     x86_64-pc-windows-gnu`) before trusting a result.
   - Release binaries are built in a clean target dir of their own, never a lane's, and the SDK pin inside each built
     binary is checked before it ships (`strings <bin> | grep 0.3.3`).
+- **A Mac lane retry under the same label reads an old "both lanes busy" and answers exit 75 while its job is
+  queued**: `lane.sh run --detach` starts the job with `nohup`, waits 4 s, then greps `~/.ppm-lane-run-<label>.log` for
+  "both lanes busy". That log is appended to and never cleared, so once one attempt under a label found both lanes
+  busy, every later attempt with the same label answers "both lanes busy" (exit 75) even when its own job got a lane or
+  is waiting for one. A retry loop then queues duplicates. Seen 23/12/2026 (ppm/444): two "busy" retries of one commit
+  had both queued, ran on both lanes (one ahead of another chat's turn), and one hit its step limit while the Mac was
+  asleep. `lane-send.ps1` names the label `<sha>-<mode>` by default, so its retries share the trap.
+  - Before a retry, read `lane.sh status` (or `<lane>/status.txt`): if a lane already shows your label, it is queued or
+    running; do not send again.
+  - Give each attempt its own label, or remove `~/.ppm-lane-run-<label>.log` before sending.
+  - Calling `lane.sh run` directly (not through `lane-send.ps1`) behaves the same.

@@ -1303,13 +1303,18 @@ impl Chats {
         Some(self.answer_provider_card(&handle, request_id, answer, by).await)
     }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
+        self.clear_card_as(project,id,request,answer,super::card_withdrawal::CardEnd::Ended)
+    }
+    /// `clear_card` for a card that ended without an answer in a known way (withdrawn, expired): recorded as that, as a
+    /// database or vault card's end is (`finish_db_card`).
+    pub(crate) fn clear_card_as(&self,project:&str,id:&str,request:&str,answer:Option<&str>,end:super::card_withdrawal::CardEnd){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
         let ticket = h.reserve_unread();
         let promoted = {
             let mut state=h.state.lock().unwrap();
             let resolved = match answer {
                 Some(a) => ResolvedCard::answered(a != "deny", Some("ws".into()), Some(json!({"answer": a}))),
-                None => ResolvedCard::ended(false, "request_ended", true),
+                None => ResolvedCard::ended(false, end.reason(), true),
             };
             h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(resolved))
         };

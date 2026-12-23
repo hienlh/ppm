@@ -1,13 +1,16 @@
 //! A chat waiting on one of PPM's own cards (a session tool's card, a `db_execute` change, a vault unlock) reads nothing:
-//! its tool call holds until the card is answered, for up to an hour. When the user writes to such a chat (words typed
-//! for it on Telegram or to the Assistant), the card is withdrawn: settled as not allowed with nothing done, the call
-//! returns, and the chat reads the words. It asks again if it still needs to (TS `src/server/ws/chat-ppm-card-withdrawal.ts`).
+//! its tool call holds until the card is answered, for up to an hour. When the user writes to such a chat (today the one
+//! door is the user's Telegram words about a task, `assistant::chat_control`), the card is withdrawn: settled as not
+//! allowed with nothing done, the call returns, and the chat reads the words. It asks again if it still needs to (TS
+//! `src/server/ws/chat-ppm-card-withdrawal.ts`, which still withdraws on any real message).
 //!
 //! Rules (03/12/2026 with the manager; narrowed 23/12/2026 with the user's OK):
 //! - Only the user's own words withdraw. A message from an AI (another chat, another project's manager, the PPM
 //!   Assistant) waits behind the card instead, and its sender is told the user must answer the card first: a manager gets
 //!   messages from many sources, and each one took a card away before the user could answer it. The chat stays blocked
-//!   until the user answers or the card times out (a database change 30 minutes, a session tool's card 60).
+//!   until the user answers or the card times out (a database change 30 minutes, a session tool's card 60). The waiting
+//!   message lives only in that chat's queue in memory: a restart before then loses it (`chat::messages_behind_cards`
+//!   tells its sender after a graceful one; a crash loses it without a word).
 //! - The user's answer to another card, forwarded into the chat, is not words typed for it: it waits behind the card too
 //!   (`assistant::chat_control`).
 //! - PPM's own messages (news, a schedule, restart news, the digest) never withdraw either. Callers pass only real doors.
@@ -30,7 +33,7 @@ use std::{
 const MAX_REMEMBERED: usize = 500;
 
 /// Why an AI's message waits behind a card of PPM's own, said back to its sender.
-const AN_AI_MESSAGE_WAITS: &str = "a message from another chat or the PPM Assistant never withdraws a card of PPM's own, so your message is read once the user answers that card or it times out. Do not send it again: tell the user which card holds that chat and that it needs their answer";
+const AN_AI_MESSAGE_WAITS: &str = "a message from another chat or the PPM Assistant never withdraws a card of PPM's own, so your message waits in that chat's queue until the user answers that card or it times out, and is read then. A PPM restart before then loses it (after a planned restart PPM tells you so). Tell the user which card holds that chat and that it needs their answer";
 
 /// How one of PPM's own cards ended, for the record its mirror keeps (the Assistant's card, `card_lookup`, Telegram).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +91,8 @@ pub(crate) fn interrupted_message(by: By, queued: bool) -> String {
 }
 
 /// Fields that change between two asks of the same request: the AI's own words for why (reworded each time) and the
-/// card's countdowns. Left out of a request's identity, or a chatty sender could withdraw the same card forever.
+/// card's countdowns. Left out of a request's identity, so a late press on a withdrawn card finds the same request asked
+/// again in other words.
 const VOLATILE_FIELDS: [&str; 7] = ["reason", "purpose", "attemptsLeft", "lockedUntil", "retryAfterMs", "expiresAt", "shownAt"];
 
 fn stable_input(value: &Value, depth: usize) -> Value {
@@ -166,9 +170,12 @@ struct Inner {
     order: VecDeque<String>,
 }
 
-/// The server's memory of withdrawn cards.
+/// The server's memory of withdrawn cards, and of the AI messages waiting behind a card (`behind`).
 #[derive(Clone, Default)]
-pub(crate) struct Withdrawals(Arc<Mutex<Inner>>);
+pub(crate) struct Withdrawals {
+    inner: Arc<Mutex<Inner>>,
+    pub(crate) behind: super::messages_behind_cards::MessagesBehindCards,
+}
 
 /// A card a message did not withdraw (an AI's message, or the user is answering it): the message waits behind it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,7 +223,7 @@ pub(crate) fn waiting_card_reason(card: &Value, shown_at: Option<i64>) -> String
         "It can be allowed only in PPM (Telegram can only deny it, and links to the chat)."
     };
     format!(
-        "The chat waits on the user's answer to {what}{since}, so your message is read once the user answers it. {place} Do not send the message again: tell the user which card holds the chat."
+        "The chat waits on the user's answer to {what}{since}, so your message waits in its queue and is read once the user answers it. A PPM restart before then loses it (after a planned restart PPM tells you so). {place} Tell the user which card holds the chat."
     )
 }
 
@@ -263,9 +270,9 @@ impl Withdrawals {
             }
             // Remembered before the cancel: a late press racing it is told the card was withdrawn.
             let key = request_key(session, card.tool, &card.input);
-            Self::remember(&mut self.0.lock().unwrap(), &card.request_id, ids, &key);
+            Self::remember(&mut self.inner.lock().unwrap(), &card.request_id, ids, &key);
             if !cancel(s, &card, &interrupted_message(by, queued)) {
-                self.0.lock().unwrap().withdrawn.remove(&card.request_id);
+                self.inner.lock().unwrap().withdrawn.remove(&card.request_id);
                 continue;
             }
             plog!(Info, "chat", "", "session={session} card {} ({}) withdrawn: a message from {by:?} arrived", card.request_id, card.tool);
@@ -276,7 +283,7 @@ impl Withdrawals {
 
     /// What a late press on `request_id` is told, or None for a card that was not withdrawn.
     pub(crate) fn note(&self, s: &Server, request_id: &str) -> Option<WithdrawnNote> {
-        let (ids, key) = self.0.lock().unwrap().withdrawn.get(request_id).cloned()?;
+        let (ids, key) = self.inner.lock().unwrap().withdrawn.get(request_id).cloned()?;
         let session = ids.first().cloned().unwrap_or_default();
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let again = pending_cards(s, &refs)
@@ -284,11 +291,11 @@ impl Withdrawals {
             .find(|c| c.request_id != request_id && request_key(&session, c.tool, &c.input) == key);
         Some(match again {
             Some(c) => WithdrawnNote {
-                message: "This card was replaced: a new message reached the chat, so it was withdrawn and nothing was done. The chat asked again — see the new card.".into(),
+                message: "This card was replaced: the user wrote to the chat, so it was withdrawn and nothing was done. The chat asked again — see the new card.".into(),
                 replaced_by: Some(c.request_id),
             },
             None => WithdrawnNote {
-                message: "This card was withdrawn when a new message reached the chat, so nothing was done. If the chat still needs it, it asks again with a new card.".into(),
+                message: "This card was withdrawn when the user wrote to the chat, so nothing was done. If the chat still needs it, it asks again with a new card.".into(),
                 replaced_by: None,
             },
         })
@@ -334,7 +341,7 @@ mod tests {
         let text = waiting_card_reason(&json!({"requestId": "r1", "tool": "Bash", "input": {"command": "rm -rf build"}, "isQuestion": false}), Some(at));
         assert_eq!(
             text,
-            "The chat waits on the user's answer to an approval for Bash since 2026-12-03T08:00:00.000Z, so your message is read once the user answers it. The user can answer it in PPM or from Telegram, where it was sent with a link. Do not send the message again: tell the user which card holds the chat."
+            "The chat waits on the user's answer to an approval for Bash since 2026-12-03T08:00:00.000Z, so your message waits in its queue and is read once the user answers it. A PPM restart before then loses it (after a planned restart PPM tells you so). The user can answer it in PPM or from Telegram, where it was sent with a link. Tell the user which card holds the chat."
         );
         assert!(!text.contains("rm -rf"));
         let long = json!({"requestId": "r2", "tool": "Bash", "input": {"command": format!("echo {}", "x".repeat(10_000))}, "isQuestion": false});
@@ -395,6 +402,9 @@ mod tests {
             let behind = out.waiting_behind_card().expect("the sender hears why its message waits");
             assert!(behind.contains("ppm:session_collab") && behind.contains("never withdraws"), "{behind}");
             assert!(!behind.contains("already withdrawn"), "{behind}");
+            // The message waits in memory: the sender is told a restart loses it, never "do not send it again".
+            assert!(behind.contains("waits in that chat's queue") && behind.contains("A PPM restart before then loses it"), "{behind}");
+            assert!(!behind.contains("Do not send it again"), "{behind}");
         }
         assert!(s.collab_approvals.has(&first), "the card still waits");
         assert!(!task.is_finished());

@@ -480,8 +480,8 @@ async fn call_inner(
         }
     }
     let delivery = format!("{}{}", crate::chat::turn_bindings::CLIENT_ID_PREFIX, uuid::Uuid::new_v4());
-    // Only a real message withdraws a PPM card the target waits on: never one PPM itself started (the morning digest,
-    // restart news), or a card could be taken away from a user about to answer it.
+    // A message PPM itself started (the morning digest, restart news) goes past the card check below: no AI message
+    // withdraws a card any more, and its sender only hears of the card a chat waits on from the chat's live card.
     let started_by_ppm = is_assistant
         && is_manager
         && s.assistant_provenance.provenance(&s.chats.assistant_canonical(&from.id), Some(&to.project)).started_by
@@ -558,14 +558,26 @@ async fn call_inner(
         }
         // A sender waiting for the answer is told at once that the chat stands on a card (`waiting_for_user`), as it is
         // when a card comes up while it waits, rather than waiting out its whole wait for an answer that cannot come.
-        if wait.is_some() && waiting_behind_card.is_some() {
-            let card = match (behind.kept.first(), &live_card) {
-                (Some(kept), _) => json!({"kind": "approval", "title": crate::chat::card_withdrawal::card_title(&kept.tool)}),
-                (None, Some((card, _))) if card["isQuestion"] == true => json!({"kind": "question", "title": "A question"}),
-                (None, Some((card, _))) => json!({"kind": "approval", "title": card["tool"].as_str().unwrap_or("An approval")}),
-                (None, None) => json!({"kind": "approval", "title": "An approval"}),
-            };
-            s.collab_waits.target_card(&to.original, card);
+        let holding = waiting_behind_card.as_ref().and_then(|_| crate::chat::messages_behind_cards::holding_card(&s, &[&to.id, &to.original]));
+        if let Some(card) = &holding {
+            if wait.is_some() {
+                s.collab_waits.target_card(&to.original, json!({"kind": card.kind, "title": card.title}));
+            }
+            // Kept in memory only: noted, so session_status can say who waits and a planned restart can tell the sender.
+            s.card_withdrawals.behind.note(&s, crate::chat::messages_behind_cards::Waiting {
+                sender_id: from.original.clone(),
+                sender_project: project.clone(),
+                sender_provider: from.provider.to_owned(),
+                sender_title: from.title.clone(),
+                target_ids: vec![to.id.clone(), to.original.clone()],
+                target_project: to.project.clone(),
+                target_title: to.title.clone(),
+                card_request_id: card.request_id.clone(),
+                card_kind: card.kind.into(),
+                card_title: card.title.clone(),
+                text_start: crate::chat::messages_behind_cards::text_start(message),
+                at: crate::notifications::now_ms(),
+            });
         }
         Ok::<_, Failure>((delivered, wait))
     }
@@ -758,6 +770,13 @@ mod card_withdrawal_tests {
             assert!(s.collab_approvals.has(&card), "round {round}: the card still waits");
             assert!(!task.is_finished(), "round {round}");
         }
+        // session_status shows the card the chat stands on and who waits behind it (titles, never text).
+        let view = super::super::status(s.clone(), "proj".into(), sender.into(), json!({"session_ids": [target]}), false).await.unwrap();
+        let view: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap()).unwrap();
+        let card_view = &view["sessions"][0]["waitingCard"];
+        assert_eq!((card_view["kind"].as_str(), card_view["title"].as_str(), card_view["messagesWaiting"].as_u64()), (Some("approval"), Some("A session tool's card"), Some(3)), "{view}");
+        assert_eq!(card_view["from"].as_array().map(Vec::len), Some(1), "one sender, named once: {view}");
+        assert!(!view.to_string().contains("look at this"), "never the messages' text");
         // The user answers the card: the call goes on with that answer, and the queued messages are read after it.
         assert!(s.collab_approvals.settle_test(&card, "allow_once"));
         assert_eq!(task.await.unwrap(), super::super::approvals::Outcome::Allowed("allow_once".into()));

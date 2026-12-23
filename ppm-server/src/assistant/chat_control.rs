@@ -275,12 +275,12 @@ impl ChatControl for Control {
                     request.supersede,
                 )
                 .map_err(|e| e.to_string())?;
-            // Words the user typed for this chat (a reply with no card, Telegram words about a task) withdraw a card of
-            // PPM's own it waits on (nothing done; the chat asks again if it must), or they would sit unread until that
-            // card was answered. Words that answer that card already settled it. The user's answer to another card
-            // (an OK, a choice, a reply on it) is not words for this chat: it waits behind the card like any message,
-            // so pressing a card elsewhere never takes this one away (told apart by the card it came from, never by
-            // its text).
+            // Words the user typed for this chat (today the one door is their Telegram words about a task,
+            // `telegram::task_message`, which carry no card) withdraw a card of PPM's own it waits on (nothing done; the
+            // chat asks again if it must), or they would sit unread until that card was answered. Words that answer that
+            // card already settled it. The user's answer to another card (an OK, a choice, a reply typed on it) is not
+            // words for this chat: it waits behind the card like any message, so pressing a card elsewhere never takes
+            // this one away (told apart by the card it came from, never by its text).
             if !request.supersede && typed_for_the_chat(&request.user_words) {
                 let canonical = server.chats.canonical_of(&request.target_session_id);
                 server.card_withdrawals.withdraw_for_message(
