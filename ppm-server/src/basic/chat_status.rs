@@ -196,7 +196,10 @@ pub(crate) fn list_chat_session_status(
         let unread_type = current
             .and_then(|m| m.unread_type.as_deref())
             .or_else(|| original.and_then(|m| m.unread_type.as_deref()));
+        let own_turn = entry.is_some_and(|e| e.own_turn);
+        let background_tasks = entry.map_or(0, |e| e.background_tasks);
         let running = phase != "idle"
+            || own_turn
             || deps.is_turn_running(&session_id)
             || deps.is_turn_running(&trace_id);
         let updated_iso = iso(updated_at);
@@ -206,23 +209,28 @@ pub(crate) fn list_chat_session_status(
             (Some(u), Some(a)) if u > a
         );
 
-        sessions.push((
-            updated_iso.clone(),
-            json!({
-                "sessionId": session_id,
-                "providerId": provider_id,
-                "projectName": project_name,
-                "title": title,
-                "updatedAt": updated_iso,
-                "phase": phase,
-                "pending": pending,
-                "lastTurn": last_turn,
-                "lastAnswerAt": turn_status.last_answer_at.map(iso),
-                "lastUserMessageAt": turn_status.last_user_message_at.map(iso),
-                "userRepliedSinceAnswer": user_replied,
-                "unreadType": unread_type,
-            }),
-        ));
+        let mut row = json!({
+            "sessionId": session_id,
+            "providerId": provider_id,
+            "projectName": project_name,
+            "title": title,
+            "updatedAt": updated_iso,
+            "phase": phase,
+            "pending": pending,
+            "lastTurn": last_turn,
+            "lastAnswerAt": turn_status.last_answer_at.map(iso),
+            "lastUserMessageAt": turn_status.last_user_message_at.map(iso),
+            "userRepliedSinceAnswer": user_replied,
+            "unreadType": unread_type,
+        });
+        // What a restart would cut or stop though `phase` says idle (ppm/300). Not in the reference's row, so only when set.
+        if own_turn {
+            row["ownTurn"] = json!(true);
+        }
+        if background_tasks > 0 {
+            row["backgroundTasks"] = json!(background_tasks);
+        }
+        sessions.push((updated_iso, row));
     }
 
     sessions.sort_by(|a, b| b.0.cmp(&a.0));
@@ -613,6 +621,8 @@ mod tests {
                         request_id: "r-9".into(),
                         since: NOW - 500,
                     }),
+                    own_turn: false,
+                    background_tasks: 0,
                 },
             )]),
             ..Default::default()
@@ -644,6 +654,8 @@ mod tests {
                         request_id: "r1".into(),
                         since: NOW - 250,
                     }),
+                    own_turn: false,
+                    background_tasks: 0,
                 },
             )]),
             ..Default::default()
@@ -651,6 +663,26 @@ mod tests {
         let out2 = list_chat_session_status(&deps2, 1, None);
         assert_eq!(out2["sessions"][0]["pending"]["kind"], "approval");
         assert_eq!(out2["sessions"][0]["pending"]["since"], iso(NOW - 250));
+    }
+
+    #[test]
+    fn a_turn_the_cli_opened_by_itself_runs_though_the_phase_is_idle() {
+        let row = |own_turn, background_tasks| {
+            let deps = FakeDeps {
+                traces: vec![trace("s1", NOW - 10 * 60_000, None)],
+                status: HashMap::from([("s1".into(), TraceTurnStatus { last: Some(TraceTurnOutcome::Unfinished { at: NOW - 10 * 60_000 }), ..Default::default() })]),
+                meta: vec![meta("s1")],
+                live: HashMap::from([("s1".into(), LiveSessionState { phase: "idle".into(), provider_id: "claude".into(), pending: None, own_turn, background_tasks })]),
+                ..Default::default()
+            };
+            list_chat_session_status(&deps, 1, None)["sessions"][0].clone()
+        };
+        let own = row(true, 2);
+        assert_eq!((&own["phase"], &own["ownTurn"], &own["backgroundTasks"]), (&json!("idle"), &json!(true), &json!(2)));
+        assert_eq!(own["lastTurn"]["outcome"], "running");
+        let idle = row(false, 0);
+        assert!(idle.get("ownTurn").is_none() && idle.get("backgroundTasks").is_none(), "{idle}");
+        assert_eq!(idle["lastTurn"]["outcome"], "error");
     }
 
     #[test]
