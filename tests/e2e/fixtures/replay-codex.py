@@ -437,8 +437,8 @@ for line in sys.stdin:
                 else:
                     rust_defs=json.loads(record.read_text())
                     # The reference (76b70b9d1) predates ppm/96, which added to `wait` of both tools what a message does to a card of PPM's own
-                    # (withdrawn, or kept: waitingBehindCard). Compare the rest, and check the text is there, so a tool that lost it still fails.
-                    withdrawn=" When that card is one of PPM's own (a session tool's card, a database change, a vault unlock), your message withdraws it instead: nothing it asked for is done, and that session reads you and asks again if it still must. `waitingBehindCard` in the result says why your message waits instead: the card was kept (the same request was already withdrawn twice in ten minutes). Then tell the user which card holds that chat and where to answer it."
+                    # (since ppm/444 it never withdraws one: waitingBehindCard). Compare the rest, and check the text is there, so a tool that lost it still fails.
+                    withdrawn=" That holds for PPM's own cards too (a session tool's card, a database change, a vault unlock): your message never withdraws one, and `waitingBehindCard` in the result says which card your message waits behind. That chat stays blocked until the user answers the card or it times out, so tell the user which card holds it and that it needs their answer."
                     for tool in ("send_to_session","create_session"):
                         wait=rust_defs.get(tool,{}).get("inputSchema",{}).get("properties",{}).get("wait",{})
                         if wait.get("description","").endswith(withdrawn):

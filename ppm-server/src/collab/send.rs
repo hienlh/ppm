@@ -535,32 +535,37 @@ async fn call_inner(
         let mut by = json!({"kind": if is_assistant { "assistant" } else { "session" }, "sessionId": from.id});
         if !title.is_empty() { by["title"] = json!(title); }
         s.collab_waits.incoming(&to.original, by);
-        // A card of PPM's own holds the target's tool call, so it would read this only once the user answered: the card
-        // is withdrawn (nothing done) and the chat asks again if it must. Never a provider's own card, and never a card
-        // the loop guard keeps (said back to the sender).
-        let mut delivered = if queued { "queued" } else { "started" };
-        // `queued` is false for the withdrawal (TS `queuedForNextTurn`): a session message goes with priority "next",
-        // so it is never held for a turn of its own.
-        let withdrawal = if started_by_ppm {
+        // A card of PPM's own holds the target's tool call, so it reads this only once the user answers that card (or it
+        // times out): a message from an AI never withdraws it. The sender is told the message waits behind it, so it can
+        // tell the user which card holds that chat.
+        let delivered = if queued { "queued" } else { "started" };
+        // `queued` is false here (TS `queuedForNextTurn`): a session message goes with priority "next", so it is never
+        // held for a turn of its own.
+        let behind = if started_by_ppm {
             crate::chat::card_withdrawal::Withdrawn::default()
         } else {
             let who = if is_assistant { crate::chat::card_withdrawal::By::Assistant } else { crate::chat::card_withdrawal::By::Session };
-            s.card_withdrawals.withdraw_for_message(&s, &[&to.id, &to.original], who, false, crate::notifications::now_ms())
+            s.card_withdrawals.withdraw_for_message(&s, &[&to.id, &to.original], who, false)
         };
-        waiting_behind_card = withdrawal.waiting_behind_card();
-        // Queued behind a card nothing withdraws (the provider's own: a Bash approval, a question): the sender is told
-        // which, and where the user can answer it.
-        // A PPM card just withdrawn leaves the screen once its call has read why (TS announces its end at once).
-        let live_card = if queued { s.chats.live_card_since(&to.original).or_else(|| s.chats.live_card_since(&to.id)) } else { None }
-            .filter(|(card, _)| !withdrawal.withdrawn.iter().any(|id| card["requestId"] == id.as_str()));
+        waiting_behind_card = behind.waiting_behind_card();
+        // Queued behind a provider's own card (a Bash approval, a question): the sender is told which, and where the
+        // user can answer it.
+        let live_card = if queued { s.chats.live_card_since(&to.original).or_else(|| s.chats.live_card_since(&to.id)) } else { None };
         if waiting_behind_card.is_none() {
             if let Some((card, shown_at)) = &live_card {
                 waiting_behind_card = Some(crate::chat::card_withdrawal::waiting_card_reason(card, *shown_at));
             }
         }
-        // Queued only behind the card just withdrawn: the chat reads it at its next step after all.
-        if queued && !withdrawal.withdrawn.is_empty() && withdrawal.kept.is_empty() && live_card.is_none() {
-            delivered = "inserted";
+        // A sender waiting for the answer is told at once that the chat stands on a card (`waiting_for_user`), as it is
+        // when a card comes up while it waits, rather than waiting out its whole wait for an answer that cannot come.
+        if wait.is_some() && waiting_behind_card.is_some() {
+            let card = match (behind.kept.first(), &live_card) {
+                (Some(kept), _) => json!({"kind": "approval", "title": crate::chat::card_withdrawal::card_title(&kept.tool)}),
+                (None, Some((card, _))) if card["isQuestion"] == true => json!({"kind": "question", "title": "A question"}),
+                (None, Some((card, _))) => json!({"kind": "approval", "title": card["tool"].as_str().unwrap_or("An approval")}),
+                (None, None) => json!({"kind": "approval", "title": "An approval"}),
+            };
+            s.collab_waits.target_card(&to.original, card);
         }
         Ok::<_, Failure>((delivered, wait))
     }
@@ -700,10 +705,11 @@ mod card_withdrawal_tests {
         panic!("no card appeared for {session}");
     }
 
-    /// TS `withdrawPpmCardsForMessage` at `deliverToSession`: another chat's message withdraws the PPM card the target
-    /// waits on; the third time the same request is withdrawn within ten minutes the card stays and the sender hears why.
+    /// Another chat's message never withdraws the PPM card the target waits on: it queues behind it, every time, and the
+    /// sender is told the user must answer the card. Real case (QL Nxsys, 23/12 11:28 and 11:29 UK): two database change
+    /// cards withdrawn by "a message from Session".
     #[tokio::test]
-    async fn a_message_from_another_chat_withdraws_the_targets_ppm_card_until_the_loop_guard_keeps_it() {
+    async fn a_message_from_another_chat_waits_behind_the_targets_ppm_card_and_never_withdraws_it() {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("proj");
         std::fs::create_dir_all(&proj).unwrap();
@@ -740,33 +746,42 @@ mod card_withdrawal_tests {
         assert!(plain.get("waitingBehindCard").is_none(), "{plain}");
         assert!(commands.try_recv().is_ok(), "the message reached the chat");
 
-        for round in 1..=2 {
-            let task = ask();
-            let card = pending(&s, target).await;
-            let out = send("look at this").await;
-            assert!(out.get("waitingBehindCard").is_none(), "round {round}: {out}");
-            assert_eq!(out["delivered"], "inserted", "round {round}: queued only behind the card just withdrawn");
-            assert!(commands.try_recv().is_ok());
-            assert!(!s.collab_approvals.has(&card), "round {round}: the card is withdrawn");
-            match task.await.unwrap() {
-                super::super::approvals::Outcome::Refused { reason, message } => {
-                    assert_eq!(reason, "withdrawn");
-                    assert!(message.starts_with("Interrupted: Another chat sent this chat a message"), "{message}");
-                }
-                other => panic!("round {round}: {other:?}"),
-            }
-        }
-
-        // Third time within ten minutes: the card stays and the sender is told the message waits behind it.
+        // A session tool's card: three messages in a row queue behind it, each sender told why; the card stays.
         let task = ask();
         let card = pending(&s, target).await;
-        let out = send("again").await;
-        let why = out["waitingBehindCard"].as_str().expect("the sender hears why");
-        assert!(why.contains("already withdrawn 2 times"), "{why}");
-        assert!(s.collab_approvals.has(&card), "the kept card still waits");
-        assert!(!task.is_finished());
-        assert!(s.collab_approvals.settle_test(&card, "deny"));
-        let _ = task.await;
+        for round in 1..=3 {
+            let out = send("look at this").await;
+            assert!(commands.try_recv().is_ok(), "round {round}: the message reached the chat's queue");
+            assert_eq!(out["delivered"], "queued", "round {round}: {out}");
+            let why = out["waitingBehindCard"].as_str().expect("the sender hears why");
+            assert!(why.contains("ppm:session_collab") && why.contains("never withdraws"), "round {round}: {why}");
+            assert!(s.collab_approvals.has(&card), "round {round}: the card still waits");
+            assert!(!task.is_finished(), "round {round}");
+        }
+        // The user answers the card: the call goes on with that answer, and the queued messages are read after it.
+        assert!(s.collab_approvals.settle_test(&card, "allow_once"));
+        assert_eq!(task.await.unwrap(), super::super::approvals::Outcome::Allowed("allow_once".into()));
+
+        // Two database change cards in turn, each with another chat's message behind it: neither is withdrawn.
+        for (n, sql) in [(1, "UPDATE a SET x=1"), (2, "UPDATE b SET x=2")] {
+            let id = format!("db-1128-{n}");
+            let mut rx = s.db_approvals.register_for_test(&id, target, json!({"sql": sql}));
+            let out = send("status?").await;
+            assert!(commands.try_recv().is_ok());
+            assert!(s.db_approvals.has(&id) && rx.try_recv().is_err(), "card {n} still waits: {out}");
+            assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("ppm:db_execute")), "{out}");
+            assert!(s.card_withdrawals.withdraw_for_message(&s, &[target], crate::chat::card_withdrawal::By::User, false).withdrawn == vec![id]);
+        }
+
+        // A sender that waits for the answer is told at once that the chat stands on a card, never left to wait it out.
+        let mut rx = s.db_approvals.register_for_test("db-wait", target, json!({"sql": "UPDATE c SET x=3"}));
+        let call = super::call(s.clone(), "proj".into(), sender.into(), json!({"session_id": target, "message": "reply please", "wait": true}));
+        let out = tokio::time::timeout(std::time::Duration::from_secs(20), call).await.expect("the wait ends at once").unwrap();
+        let out: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(commands.try_recv().is_ok());
+        assert_eq!(out["reply"], json!({"replied": false, "reason": "waiting_for_user", "card": {"kind": "approval", "title": "A database change"}}), "{out}");
+        assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("ppm:db_execute")), "{out}");
+        assert!(s.db_approvals.has("db-wait") && rx.try_recv().is_err(), "the card still waits");
     }
 
     /// TS `deliverToSession`: a message queued behind the provider's own card (nothing withdraws it) tells the sender
@@ -811,13 +826,16 @@ mod card_withdrawal_tests {
         assert!(!out.to_string().contains("rm -rf"));
         assert_eq!(state.lock().unwrap()["pendingApproval"]["requestId"], "bash-1", "a provider's card is never withdrawn");
 
-        // A PPM card is withdrawn beside it: still queued behind the provider's card, which the sender is told about.
+        // A PPM card beside it is not withdrawn either: still queued, and the sender is told about the PPM card the user
+        // must answer.
         let mut db_rx = s.db_approvals.register_for_test("db-1", target, json!({"sql": "DELETE FROM t"}));
         let out = send("second").await;
         assert!(commands.try_recv().is_ok());
-        assert!(db_rx.try_recv().is_ok(), "the PPM card was withdrawn");
+        assert!(db_rx.try_recv().is_err(), "the PPM card still waits");
         assert_eq!(out["delivered"], "queued", "{out}");
-        assert_eq!(out["waitingBehindCard"], reason.as_str(), "{out}");
+        assert!(out["waitingBehindCard"].as_str().is_some_and(|w| w.contains("ppm:db_execute")), "{out}");
+        assert!(!out.to_string().contains("DELETE FROM"));
+        assert!(s.card_withdrawals.withdraw_for_message(&s, &[target], crate::chat::card_withdrawal::By::User, false).withdrawn == vec!["db-1".to_owned()]);
 
         // The provider's card answered: a busy chat with no card queues the message and says nothing about cards.
         state.lock().unwrap()["pendingApproval"] = Value::Null;

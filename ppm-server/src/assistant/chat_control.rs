@@ -275,17 +275,19 @@ impl ChatControl for Control {
                     request.supersede,
                 )
                 .map_err(|e| e.to_string())?;
-            // The user's words withdraw a card of PPM's own the chat waits on (nothing done; the chat asks again if it
-            // must), or the words would sit unread until that card was answered. Words that answered the card already
-            // settled it.
-            if !request.supersede {
+            // Words the user typed for this chat (a reply with no card, Telegram words about a task) withdraw a card of
+            // PPM's own it waits on (nothing done; the chat asks again if it must), or they would sit unread until that
+            // card was answered. Words that answer that card already settled it. The user's answer to another card
+            // (an OK, a choice, a reply on it) is not words for this chat: it waits behind the card like any message,
+            // so pressing a card elsewhere never takes this one away (told apart by the card it came from, never by
+            // its text).
+            if !request.supersede && typed_for_the_chat(&request.user_words) {
                 let canonical = server.chats.canonical_of(&request.target_session_id);
                 server.card_withdrawals.withdraw_for_message(
                     &server,
                     &[&canonical, &request.target_session_id],
                     crate::chat::card_withdrawal::By::User,
                     false,
-                    crate::notifications::now_ms(),
                 );
             }
             Ok(Delivered {
@@ -295,6 +297,12 @@ impl ChatControl for Control {
             })
         })
     }
+}
+
+/// Words the user typed for the chat itself, not their answer to a card (an OK, a choice, a reply on a card) forwarded
+/// into it: only those withdraw a card of PPM's own the chat waits on.
+fn typed_for_the_chat(words: &forward_blocks::UserWords) -> bool {
+    words.card_id.is_none() && !words.ok && words.choice.is_none() && words.choices.is_empty()
 }
 
 /// Shared approval-answer path for both HTTP (`POST /api/assistant/cards/:id/answer`) and Telegram:
@@ -380,40 +388,63 @@ mod card_withdrawal_tests {
         }
     }
 
-    /// TS `deliverUserWords`: the user's own words withdraw a PPM card the chat waits on, however many times the same
-    /// request was withdrawn before; words that answer the card (`supersede`) withdraw nothing.
+    /// The user's answer to ANOTHER card, forwarded into the chat, never withdraws the card the chat waits on: it waits
+    /// behind it. Real case (QL Nxsys, 23/12 10:48:48 UK): a database change card opened, the user pressed OK on an
+    /// unrelated card two seconds later, and the database card was withdrawn. Words the user typed for the chat itself
+    /// (a reply with no card, Telegram words about a task) still withdraw it; words that answer it leave it to the answer.
     #[tokio::test]
-    async fn the_users_forwarded_words_withdraw_a_ppm_card_always_but_never_when_they_answer_it() {
+    async fn a_card_answer_forwarded_into_the_chat_waits_behind_its_ppm_card_and_typed_words_withdraw_it() {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("proj");
         std::fs::create_dir_all(&proj).unwrap();
         let s = crate::test_server(dir.path());
-        let target = "cccccccc-0000-4000-8000-000000000003";
+        let target = "cccccccc-0000-4000-8000-000000000444";
         let path = proj.to_string_lossy().into_owned();
         let p = path.clone();
         crate::api::db(s.clone(), move |db| {
             db.execute("INSERT INTO projects(name,path,sort_order) VALUES('proj',?1,0)", [&p])?;
-            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','Chat','2026-12-09T00:00:00Z')", [target])?;
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'proj','Chat','2026-12-23T00:00:00Z')", [target])?;
             Ok(())
         })
         .await
         .unwrap();
         let _chat = s.chats.insert_test_handle(&s, "proj", proj.clone(), target, "thinking");
         let control = Control(s.clone());
-        let now = crate::notifications::now_ms();
+        let card_answer = |ok: bool, choice: Option<(&str, &str)>, choices: Vec<(&str, &str)>| {
+            let mut w = words(target, &path, false);
+            w.text = "OK".into();
+            // An unrelated decision card's id (a card id is a UUID, or the forward refuses the words).
+            w.user_words.card_id = Some("a1b2c3d4-0000-4000-8000-000000000444".into());
+            w.user_words.ok = ok;
+            w.user_words.choice = choice.map(|(a, b)| (a.to_owned(), b.to_owned()));
+            w.user_words.choices = choices.into_iter().map(|(a, b)| (a.to_owned(), b.to_owned())).collect();
+            w
+        };
 
-        // The same request already withdrawn twice by other chats' messages: the user still withdraws it.
-        for _ in 0..2 {
-            let mut rx = s.db_approvals.register_for_test("db-x", target, json!({"sql": "DELETE FROM t"}));
-            let out = s.card_withdrawals.withdraw_for_message(&s, &[target], crate::chat::card_withdrawal::By::Session, false, now);
-            assert_eq!(out.withdrawn, vec!["db-x".to_owned()]);
-            assert!(rx.try_recv().is_ok());
+        // An OK, a choice, a multi-choice and a typed reply, each on a card other than the one the chat waits on.
+        let mut rx = s.db_approvals.register_for_test("8b87d736", target, json!({"sql": "UPDATE payroll SET x=1"}));
+        for (what, w) in [
+            ("ok", card_answer(true, None, Vec::new())),
+            ("choice", card_answer(false, Some(("a", "Ship tonight")), Vec::new())),
+            ("choices", card_answer(false, None, vec![("a", "One"), ("b", "Two")])),
+            ("reply on a card", card_answer(false, None, Vec::new())),
+        ] {
+            control.deliver_user_words(w).await.unwrap();
+            assert!(s.db_approvals.has("8b87d736"), "{what}: the card the chat waits on stays");
+            assert!(rx.try_recv().is_err(), "{what}: its call is still waiting");
         }
-        let mut rx = s.db_approvals.register_for_test("db-y", target, json!({"sql": "DELETE FROM t"}));
+
+        // Words the user typed on Telegram about a task (`task_message.rs`: no card) withdraw it.
         control.deliver_user_words(words(target, &path, false)).await.unwrap();
-        assert!(!s.db_approvals.has("db-y"), "the user's words withdraw it");
+        assert!(!s.db_approvals.has("8b87d736"), "the user's own words withdraw it");
         let told = format!("{:?}", rx.try_recv().unwrap());
         assert!(told.contains("The user wrote to this chat"), "{told}");
+        // Every time, however often the same request was withdrawn before.
+        for round in 0..3 {
+            let mut rx = s.db_approvals.register_for_test("db-y", target, json!({"sql": "UPDATE payroll SET x=1"}));
+            control.deliver_user_words(words(target, &path, false)).await.unwrap();
+            assert!(!s.db_approvals.has("db-y") && rx.try_recv().is_ok(), "round {round}");
+        }
 
         // Words that answer the card leave the withdrawal to the answer.
         let _rx = s.db_approvals.register_for_test("db-z", target, json!({"sql": "DELETE FROM u"}));

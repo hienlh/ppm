@@ -120,6 +120,16 @@ pub(crate) fn answer_facts(card: &Value, hidden: bool, zone: Option<&str>) -> Op
     if card["status"] == "dismissed" {
         return with(vec![("what", json!(if a["by"] == "user" { "dismissed" } else { "closed" }))]);
     }
+    // A waiting card PPM ended without the user's answer (withdrawn when the user wrote to its chat, expired, its chat
+    // stopped): what happened, never read as the user's Deny.
+    if card["status"] == "resolved" && a["by"] == "ppm" {
+        let what = match a["note"].as_str() {
+            Some(super::waiting_cards::WITHDRAWN_NOTE) => "withdrawn",
+            Some(super::waiting_cards::EXPIRED_NOTE) => "expired",
+            _ => "no longer waiting",
+        };
+        return with(vec![("what", json!(what))]);
+    }
     if card["status"] == "answered" && a["by"] == "user" {
         if card["kind"] == "rules_change" {
             return with(vec![("what", json!(super::card_notes::listener::outcome(card)))]);
@@ -430,6 +440,30 @@ mod tests {
         let w = run(json!({"card": MAIN}), &[withdrawn], false, false).unwrap();
         assert_eq!(w["card"]["answer"]["what"], "withdrawn");
         assert_eq!(w["card"]["afterwards"]["withdrawn"], json!({"reason": "Superseded", "replacedBy": {"id": "y", "title": "New plan"}}));
+    }
+
+    /// The mirror of a PPM card that ended without the user's answer (withdrawn when the user wrote to the chat, expired,
+    /// or its chat stopped) reads as what happened: never "denied", never the user's.
+    #[test]
+    fn a_ppm_card_that_ended_without_an_answer_is_never_read_as_the_users_deny() {
+        let ended = |note: &str| {
+            card(MAIN, json!({"kind": "approval", "status": "resolved", "payload": {"requestId": "8b87d736", "answerInPpm": "db_execute"},
+                "answer": {"by": "ppm", "channel": "chat", "at": AT, "note": note}}))
+        };
+        for (note, what) in [
+            (super::super::waiting_cards::WITHDRAWN_NOTE, "withdrawn"),
+            (super::super::waiting_cards::EXPIRED_NOTE, "expired"),
+            ("No longer waiting", "no longer waiting"),
+        ] {
+            let out = run(json!({"card": MAIN}), &[ended(note)], false, false).unwrap();
+            assert_eq!(out["card"]["answer"]["what"], what, "{note}");
+            assert_eq!(out["card"]["answer"]["by"], "ppm", "{note}");
+            assert_eq!(out["card"]["answer"]["note"], note);
+        }
+        // The user's own Deny is still a Deny.
+        let denied = card(MAIN, json!({"kind": "approval", "status": "resolved", "payload": {"requestId": "r"},
+            "answer": {"by": "user", "channel": "chat", "at": AT, "note": "Answered in the manager chat", "approved": false}}));
+        assert_eq!(run(json!({"card": MAIN}), &[denied], false, false).unwrap()["card"]["answer"]["what"], "denied");
     }
 
     #[test]

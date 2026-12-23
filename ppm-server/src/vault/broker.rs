@@ -97,6 +97,8 @@ pub enum CardOutcome {
     Saved(Value),
     Declined(String),
     Cancelled(String),
+    /// Withdrawn because the user wrote to the chat (`chat::card_withdrawal`): nothing was done, and the AI reads why.
+    Withdrawn(String),
     Refused(String),
     TimedOut(String),
 }
@@ -163,7 +165,8 @@ struct CardCleanup<'a> {
     project: &'a str,
     session_id: &'a str,
     request_id: String,
-    approved: bool,
+    /// How the card ended, recorded on its mirror; a call dropped before any answer ended it without one.
+    end: crate::chat::card_withdrawal::CardEnd,
     announced: bool,
 }
 
@@ -175,7 +178,7 @@ impl Drop for CardCleanup<'_> {
                 self.project,
                 self.session_id,
                 &self.request_id,
-                self.approved,
+                self.end,
             );
         }
     }
@@ -227,7 +230,7 @@ impl VaultUnlockBroker {
             return false;
         }
         let mut entry = map.remove(request_id).unwrap();
-        entry.tx.take().is_some_and(|tx| tx.send(CardOutcome::Cancelled(message.to_string())).is_ok())
+        entry.tx.take().is_some_and(|tx| tx.send(CardOutcome::Withdrawn(message.to_string())).is_ok())
     }
 
     pub fn cancel_session(&self, session_id: &str, message: &str) -> bool {
@@ -330,7 +333,7 @@ impl VaultUnlockBroker {
             project,
             session_id,
             request_id: request_id.clone(),
-            approved: false,
+            end: crate::chat::card_withdrawal::CardEnd::Ended,
             announced: false,
         };
         let event = json!({
@@ -357,21 +360,26 @@ impl VaultUnlockBroker {
         }
         match tokio::time::timeout(Duration::from_millis(VAULT_CARD_WAIT_MS), rx).await {
             Ok(Ok(outcome)) => {
-                guard.approved = matches!(
-                    outcome,
-                    CardOutcome::ReadItems { .. }
-                        | CardOutcome::ShownToUser { .. }
-                        | CardOutcome::Saved(_)
-                );
+                use crate::chat::card_withdrawal::CardEnd;
+                guard.end = match outcome {
+                    CardOutcome::ReadItems { .. } | CardOutcome::ShownToUser { .. } | CardOutcome::Saved(_) => {
+                        CardEnd::Answered { approved: true }
+                    }
+                    CardOutcome::Declined(_) => CardEnd::Answered { approved: false },
+                    CardOutcome::Withdrawn(_) => CardEnd::Withdrawn,
+                    CardOutcome::TimedOut(_) => CardEnd::Expired,
+                    // The chat was deleted, or the answer could not be carried out: nobody denied it.
+                    CardOutcome::Cancelled(_) | CardOutcome::Refused(_) => CardEnd::Ended,
+                };
                 outcome
             }
             Ok(Err(_)) => {
                 CardOutcome::Cancelled("The call was cancelled before the user answered.".into())
             }
-            Err(_) => CardOutcome::TimedOut(format!(
-                "The user did not answer within {} minutes.",
-                VAULT_CARD_WAIT_MS / 60_000
-            )),
+            Err(_) => {
+                guard.end = crate::chat::card_withdrawal::CardEnd::Expired;
+                CardOutcome::TimedOut(format!("The user did not answer within {} minutes.", VAULT_CARD_WAIT_MS / 60_000))
+            }
         }
     }
 
@@ -1428,5 +1436,56 @@ mod tests {
         assert!(!broker.revoke_session(&grants, "sess-win-first", "The chat was deleted."));
         assert!(grants.list().is_empty());
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod card_end_tests {
+    use super::*;
+    use crate::chat::card_withdrawal::{resolved_for_test, By};
+
+    async fn pending(s: &Server, session: &str) -> String {
+        for _ in 0..500 {
+            if let Some((id, _, _)) = s.vault.broker.pending_cards(session).into_iter().next() {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no vault card appeared for {session}");
+    }
+
+    /// A vault card that ends without the user's answer is recorded as what happened, never as the user's Deny; an AI's
+    /// message waits behind it and only the user's own words withdraw it.
+    #[tokio::test]
+    async fn a_vault_card_ends_as_what_happened_never_as_the_users_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::test_server(dir.path());
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let session = "vvvvvvvv-0000-4000-8000-000000000444";
+        let _handle = s.chats.insert_test_handle(&s, "proj", proj.clone(), session, "thinking");
+        let propose = || {
+            let s2 = s.clone();
+            tokio::spawn(async move {
+                let kind = CardKind::Propose { name: "deploy key".into(), item_kind: "other".into(), suggested_tier: "secure".into() };
+                s2.vault.broker.ask(&s2, "proj", session, kind, json!({"name": "deploy key"}), None, None).await
+            })
+        };
+
+        // 1. The Assistant's message waits behind the card; the user's words withdraw it: recorded as withdrawn.
+        let task = propose();
+        let id = pending(&s, session).await;
+        assert!(s.card_withdrawals.withdraw_for_message(&s, &[session], By::Assistant, false).withdrawn.is_empty());
+        assert!(s.vault.broker.has(&id), "an AI's message leaves the card waiting");
+        assert_eq!(s.card_withdrawals.withdraw_for_message(&s, &[session], By::User, false).withdrawn, vec![id.clone()]);
+        let _ = task.await.unwrap();
+        assert_eq!(resolved_for_test(&id), vec![("withdrawn", false)], "a withdrawn card is never the user's Deny");
+
+        // 2. The chat is deleted while the card waits: no longer waiting, not denied.
+        let task = propose();
+        let id = pending(&s, session).await;
+        assert!(s.vault.broker.cancel_session(session, "The chat was deleted."));
+        let _ = task.await.unwrap();
+        assert_eq!(resolved_for_test(&id), vec![("request_ended", false)]);
     }
 }
