@@ -22,6 +22,14 @@ pub(crate) fn rank(mode: Option<&str>) -> u8 {
     }
 }
 
+/// The mode that asks for more of the two; an absent one adds nothing.
+pub(crate) fn stricter<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Option<&'a str> {
+    match (a, b) {
+        (Some(_), Some(_)) if rank(b) < rank(a) => b,
+        _ => a.or(b),
+    }
+}
+
 pub(crate) fn is_chat_permission_mode(mode: &str) -> bool {
     CHAT_PERMISSION_MODES.contains(&mode)
 }
