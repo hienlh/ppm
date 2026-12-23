@@ -1237,7 +1237,7 @@ async fn a_design_codex_chat_in_smart_leaves_remembered_approvals_alone() {
         }
         assert_eq!(first["type"], "approval_request", "{case}: approved without a card: {first}");
         assert_eq!(first.get("remember").is_some(), !design, "{case}: {first}");
-        // The second send of "remember" is what a browser with the box ticked sends; a Design chat ignores it.
+        // Answered as a browser with "remember" ticked would; a Design chat ignores the tick.
         let request = first["requestId"].as_str().unwrap().to_owned();
         let handle = f.server.chats.handle(&format!("demo/{}", f.sid)).expect("live chat");
         let ClaimOutcome::Claimed { token, .. } = handle.cards.lock().unwrap().claim(&handle.state.lock().unwrap(), &request) else {
