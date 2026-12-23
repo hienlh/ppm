@@ -57,7 +57,7 @@ export function PlanApprovalCard({ requestId, plan, projectName, onRespond }: {
       </div>
       {preview ? (
         <div className="max-h-[28rem] overflow-y-auto rounded border border-border bg-background p-3 text-sm">
-          <MarkdownContent content={plan} projectName={projectName} />
+          <MarkdownContent content={plan} projectName={projectName} chat={false} />
         </div>
       ) : (
         <div className="max-h-[28rem] overflow-y-auto rounded border border-border bg-background py-1 text-[13px]" data-plan-lines="">

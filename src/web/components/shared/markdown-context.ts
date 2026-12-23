@@ -55,9 +55,11 @@ export interface MdContextValue {
   isStreaming: boolean;
   openFileOrSearch: (path: string, line?: SourceLine) => void;
   openImageOverlay: (url: string, alt: string, gallery?: { src: string; alt: string }[]) => void;
-  openDiagramOverlay: (svg: string) => void;
+  openDiagramOverlay: (svg: string, themed?: boolean) => void;
   /** The Markdown being drawn, which a node's `position` offsets point into. */
   source: string;
+  /** Drawn as a chat answer: see `MarkdownRendererProps.chat`. */
+  chat?: boolean;
 }
 
 export const MdContext = createContext<MdContextValue>(null!);
