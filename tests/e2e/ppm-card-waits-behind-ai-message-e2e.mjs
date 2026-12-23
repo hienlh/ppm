@@ -70,6 +70,15 @@ try {
 
   assert.equal((await call("POST", "/api/projects", { path: alphaDir, name: "alpha" }))[0], 201);
   for (const intro of (await call("GET", "/api/feature-intros"))[1]?.data?.pending ?? []) await call("POST", "/api/feature-intros/" + encodeURIComponent(intro.id) + "/answer", { answer: "off" });
+  // Answering the intros "off" also turned off the session tools they introduce: S needs send_to_session.
+  {
+    const c = new DatabaseSync(join(rsHome, "ppm-rs.db"));
+    try {
+      c.exec("PRAGMA busy_timeout=5000");
+      c.exec("INSERT OR IGNORE INTO settings(key,value) VALUES('ai','{}')");
+      c.exec("UPDATE settings SET value=json_set(value,'$.ppm_tools.send_to_session',json('true')) WHERE key='ai'");
+    } finally { c.close(); }
+  }
   const [connStatus] = await call("POST", "/api/db/connections", { name: "scratch", type: "sqlite", connectionConfig: { path: scratchDb }, aiAccess: true, readonly: false });
   assert.ok(connStatus < 300, "the scratch connection is saved: " + connStatus);
   const chat = async (title) => (await call("POST", "/api/project/alpha/chat/sessions", { providerId: "claude", title }))[1].data.id;
