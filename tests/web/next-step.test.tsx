@@ -80,7 +80,7 @@ describe("the tool's card", () => {
     ["Codex's name and plain text", "ppm_tabs:next_step", { server: "ppm_tabs", tool: "next_step", arguments: ARGS }, NEW_REFUSAL, true],
     ["a Codex call not marked as failed", "ppm_tabs:next_step", { server: "ppm_tabs", tool: "next_step", arguments: ARGS }, NEW_REFUSAL, false],
   ] as const) {
-    it(`a box refused for want of an answer is one gray line, opening to the call and the reason: `, async () => {
+    it(`a box refused for want of an answer is one gray line, opening to the call and the reason: ${name}`, async () => {
       const h = await header(tool, input, { output, isError });
       const c = view!.container;
       expect(h.text).toBe("Next step · not shown, the answer comes first");
