@@ -33,7 +33,7 @@ use std::{
 const MAX_REMEMBERED: usize = 500;
 
 /// Why an AI's message waits behind a card of PPM's own, said back to its sender.
-const AN_AI_MESSAGE_WAITS: &str = "a message from another chat or the PPM Assistant never withdraws a card of PPM's own, so your message waits in that chat's queue until the user answers that card or it times out, and is read then. A PPM restart before then loses it (after a planned restart PPM tells you so). Tell the user which card holds that chat and that it needs their answer";
+const AN_AI_MESSAGE_WAITS: &str = "a message from another chat or the PPM Assistant never withdraws a card of PPM's own, so your message waits in that chat's queue until the user answers that card or it times out, and is read then. A PPM restart before then drops it unread, and PPM tells you after the restart so you can send it again. Tell the user which card holds that chat and that it needs their answer";
 
 /// How one of PPM's own cards ended, for the record its mirror keeps (the Assistant's card, `card_lookup`, Telegram).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,7 +223,7 @@ pub(crate) fn waiting_card_reason(card: &Value, shown_at: Option<i64>) -> String
         "It can be allowed only in PPM (Telegram can only deny it, and links to the chat)."
     };
     format!(
-        "The chat waits on the user's answer to {what}{since}, so your message waits in its queue and is read once the user answers it. A PPM restart before then loses it (after a planned restart PPM tells you so). {place} Tell the user which card holds the chat."
+        "The chat waits on the user's answer to {what}{since}, so your message waits in its queue and is read once the user answers it. A PPM restart before then drops it unread, and PPM tells you after the restart so you can send it again. {place} Tell the user which card holds the chat."
     )
 }
 
@@ -317,8 +317,7 @@ pub(crate) fn late_press(s: &Server, request_id: &str) -> Option<axum::response:
 /// chat's cards of PPM's own end as withdrawn, as any of the user's typed words withdraw them. A card the user is
 /// answering this moment stays for the caller to cancel.
 pub(crate) fn withdraw_for_typed_reply(s: &Server, ids: &[&str]) -> Withdrawn {
-    let _ = (s, ids);
-    Withdrawn::default()
+    s.card_withdrawals.withdraw_for_message(s, ids, By::User, false)
 }
 
 /// What was published for `request_id` when its card ended (lifecycle reason, approved), for tests of other modules.

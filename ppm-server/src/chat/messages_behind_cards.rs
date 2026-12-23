@@ -118,11 +118,6 @@ fn prune(s: &Server, list: &mut Vec<Waiting>, now: i64) -> bool {
 
 /// Writes the list for the next start, atomically (a new file renamed over the old one); an empty list leaves no file.
 fn persist(s: &Server, list: &[Waiting]) {
-    let _ = (s, list);
-    #[allow(unreachable_code)]
-    if true {
-        return;
-    }
     let path = s.home.join(SHUTDOWN_FILE);
     if list.is_empty() {
         if let Err(e) = std::fs::remove_file(&path) {
@@ -156,11 +151,6 @@ impl MessagesBehindCards {
 
     /// A chat's queue changed: entries that left it leave the list, and the list on disk follows.
     pub(crate) fn queue_changed(&self, s: &Server) {
-        let _ = s;
-        #[allow(unreachable_code)]
-        if true {
-            return;
-        }
         let mut list = self.0.lock().unwrap();
         if list.is_empty() {
             return;
@@ -251,11 +241,6 @@ pub(crate) fn notes_from_file(text: &str) -> Vec<(Waiting, String)> {
 /// At start, before any chat can send: the list the last run left (killed, crashed or stopped), taken off the disk so a
 /// second start never tells the same senders again, and so this run's list starts clean.
 pub(crate) fn take_left_list(s: &Server) -> Option<String> {
-    let _ = s;
-    #[allow(unreachable_code)]
-    if true {
-        return None;
-    }
     let path = s.home.join(SHUTDOWN_FILE);
     let text = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(&path);
