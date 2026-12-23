@@ -26,13 +26,15 @@ describe("code block Send to terminal", () => {
   });
 
   test("the block renders it beside Run, not gated on streaming, and it types without pressing Enter", () => {
-    const src = readFileSync(join(import.meta.dir, "../../../src/web/components/shared/markdown-code-block.tsx"), "utf8");
-    const canSend = src.match(/const canSend = (.*);/)?.[1] ?? "";
+    const read = (file: string) => readFileSync(join(import.meta.dir, "../../../src/web/components/shared", file), "utf8");
+    const canSend = read("markdown-code-block.tsx").match(/const canSend = (.*);/)?.[1] ?? "";
     expect(canSend).toContain("sendToTerminalShown(");
     expect(canSend).not.toContain("isStreaming");
-    expect(src).toContain('<ActionBtn title="Send to terminal" icon={<SendToTerminalIcon />} onClick={() => runInTerminal(text, projectName)} />');
+    const src = read("code-block.tsx");
+    expect(src).toContain("const send = () => runInTerminal(code, projectName);");
+    expect(src).toContain('{canSend && <Act label="Send to terminal" second onClick={send}>');
     // Run and Run in terminal are still there, beside it.
-    expect(src.indexOf('title="Send to terminal"')).toBeLessThan(src.indexOf('title="Run (output below)"'));
-    expect(src).toContain('title="Run in terminal"');
+    expect(src.indexOf('title="Run (output below)"')).toBeLessThan(src.indexOf('label="Send to terminal"'));
+    expect(src).toContain('label="Run in terminal"');
   });
 });
