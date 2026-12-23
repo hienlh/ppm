@@ -3607,7 +3607,7 @@ impl Chats {
         }
     }
 
-    #[cfg(test)]
+    /// A turn driven outside the chat's own actor (a prompt schedule's), for as long as the guard is held.
     pub(crate) async fn begin_turn(&self, id: &str, canonical: Option<&str>) -> Option<TurnGuard> {
         let scope = self.begin_scope();
         let deleted = std::sync::atomic::AtomicBool::new(false);
@@ -6036,10 +6036,25 @@ impl Turn {
             return;
         }
         if let Ok(main_file) = super::history::transcript_path(&self.cwd.to_string_lossy(), &self.id) {
-            self.server.vault.redactor.schedule_turn_ended(self.id.clone(), move || {
+            self.server.vault.redactor.schedule_turn_ended(self.id.clone(), self.runs_again(), move || {
                 crate::vault::redactor::TranscriptRedactor::claude_files(&main_file)
             });
         }
+    }
+    /// However a Codex turn ended, and once its app-server is gone: the vault values its AI was handed leave the rollout.
+    fn hide_codex_vault_values(&self) {
+        let canonical = self.preview.lock().unwrap().canonical.clone();
+        let (home, ids) = (self.server.home.clone(), [canonical.clone(), Some(self.id.clone())]);
+        self.server.vault.redactor.schedule_turn_ended(canonical.unwrap_or_else(|| self.id.clone()), self.runs_again(), move || {
+            ids.iter().flatten().map(|id| super::rollout::copies(&home, id)).find(|found| !found.is_empty()).unwrap_or_default()
+        });
+    }
+    /// Whether a turn of this chat runs, asked after this one: its transcript is not replaced meanwhile.
+    fn runs_again(&self) -> crate::vault::redactor::Running {
+        let (chats, project) = (self.server.chats.clone(), self.project.clone());
+        let mut ids = vec![self.id.clone()];
+        ids.extend(self.preview.lock().unwrap().canonical.clone());
+        Arc::new(move || chats.is_any_running(&project, &ids))
     }
     /// Every account is at its own usage cap: the turn is refused before a CLI starts, with a stop the chat keeps
     /// across a reload (`error_accounts_capped`) naming each account and when it frees up. Nothing goes over a cap.
@@ -8437,7 +8452,7 @@ async fn run(
 
         if msg["type"] == "message" {
             let canonical_at_start = turn.preview.lock().unwrap().canonical.clone();
-            let Some(_turn_guard) = turn
+            let Some(turn_guard) = turn
                 .server
                 .chats
                 .begin_turn_for_handle(
@@ -8549,6 +8564,10 @@ async fn run(
                 } else {
                     crate::assistant::full_mode::TurnOrigin::after_turn(&mut p.origin, &mut p.next_origin);
                 }
+            }
+            drop(turn_guard);
+            if provider == Provider::Codex {
+                turn.hide_codex_vault_values();
             }
         }
     }
@@ -9702,14 +9721,6 @@ impl Turn {
                                 }
                             }
                             self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
-                            let codex_canonical = canonical.clone();
-                            let codex_self_id = self.id.clone();
-                            self.server.vault.redactor.schedule_turn_ended(canonical.clone(), move || {
-                                super::rollout::find(&codex_canonical)
-                                    .or_else(|| super::rollout::find(&codex_self_id))
-                                    .into_iter()
-                                    .collect()
-                            });
                             break;}
                         "error"=>refusal=Some((p.clone(),false)),
                         // A steered message joins the running turn once Codex takes it: the turn is named
@@ -15992,6 +16003,10 @@ mod agy_vault_tests;
 #[cfg(all(test, unix))]
 #[path = "live_mode_tests.rs"]
 mod live_mode_tests;
+
+#[cfg(all(test, unix))]
+#[path = "socket_codex_vault_tests.rs"]
+mod codex_vault_tests;
 
 #[cfg(all(test, unix))]
 #[path = "socket_codex_resume_tests.rs"]

@@ -33,6 +33,15 @@ const BUF_BASE_CAPACITY: usize = 64 * 1024;
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Whether a turn of the chat runs now (TS `deps.running`). A provider may hold its transcript open for a whole turn: Codex
+/// does, and one replaced meanwhile loses everything that turn writes.
+pub type Running = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// For a store that is changed in place, never replaced.
+pub(super) fn never_running() -> Running {
+    Arc::new(|| false)
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -176,13 +185,14 @@ fn read_bounded_line<R: BufRead>(
 /// `Oversized` if a line exceeds `MAX_REDACT_LINE_BYTES` (preserving the original untouched),
 /// or `Incomplete` if an issued value remained unredacted in a line.
 pub fn redact_jsonl_file(path: &Path, values: &[(String, String)]) -> RedactOutcome {
-    redact_jsonl_file_with_limit(path, values, MAX_REDACT_LINE_BYTES)
+    redact_jsonl_file_with_limit(path, values, MAX_REDACT_LINE_BYTES, || false)
 }
 
 pub(crate) fn redact_jsonl_file_with_limit(
     path: &Path,
     values: &[(String, String)],
     max_line_bytes: usize,
+    running: impl Fn() -> bool,
 ) -> RedactOutcome {
     let items = compile_items(values);
     if items.is_empty() {
@@ -296,7 +306,7 @@ pub(crate) fn redact_jsonl_file_with_limit(
         let _ = fs::remove_file(&tmp);
         return RedactOutcome::Missing;
     };
-    if after.len() != before_len || after.modified().ok() != before_mtime {
+    if after.len() != before_len || after.modified().ok() != before_mtime || running() {
         let _ = fs::remove_file(&tmp);
         return RedactOutcome::Busy;
     }
@@ -322,17 +332,21 @@ fn redact_store_file_with(
     path: &Path,
     values: &[(String, String)],
     scrub_db: impl Fn(&Path, &[(String, String)]) -> RedactOutcome,
+    running: &Running,
 ) -> RedactOutcome {
     if is_db_file(path) {
         scrub_db(path, values)
     } else if super::agy_store::is_summaries_proto(path) {
         super::agy_store::scrub_summaries_proto(path, values)
     } else {
-        redact_jsonl_file(path, values)
+        redact_jsonl_file_with_limit(path, values, MAX_REDACT_LINE_BYTES, || running())
     }
 }
 
-fn db_busy_warning(path: &Path, tries: usize) -> String {
+fn busy_warning(session_id: &str, path: &Path, tries: usize) -> String {
+    if !is_db_file(path) && !super::agy_store::is_summaries_proto(path) {
+        return format!("session={session_id}: its transcript is still busy after {tries} tries; an issued vault value may remain in it");
+    }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("db");
     format!(
         "agy store {name}: still busy after {tries} tries; an issued vault value may remain in the file or its WAL"
@@ -470,6 +484,7 @@ impl TranscriptRedactor {
     async fn redact_pass<F, D>(
         &self,
         session_id: &str,
+        running: &Running,
         collect_files: &F,
         settle: Duration,
         stable: Duration,
@@ -482,17 +497,26 @@ impl TranscriptRedactor {
     {
         let mut warnings = Vec::new();
         tokio::time::sleep(settle).await;
-        for attempt in 0..max_tries {
+        let mut attempt = 0;
+        while attempt < max_tries {
             let values = self.values_for(session_id);
             if values.is_empty() {
                 break;
             }
+            // However long the turn goes on: what it is waited for costs no try.
+            if running() {
+                tokio::time::sleep(settle.max(stable)).await;
+                continue;
+            }
             let files = collect_files();
             if files.is_empty() {
+                let msg = format!("session={session_id}: its transcript was not found; an issued vault value may remain in it");
+                log_warn!("vault", "{msg}");
+                warnings.push(msg);
                 break;
             }
             let mut all_done = true;
-            let mut busy_dbs: Vec<PathBuf> = Vec::new();
+            let mut busy: Vec<PathBuf> = Vec::new();
             for file in files {
                 if !file.exists() {
                     continue;
@@ -504,32 +528,32 @@ impl TranscriptRedactor {
                 let Ok(b) = fs::metadata(&file) else {
                     continue;
                 };
-                if a.len() != b.len() || a.modified().ok() != b.modified().ok() {
+                if a.len() != b.len() || a.modified().ok() != b.modified().ok() || running() {
                     all_done = false;
-                    if (is_db_file(&file) || super::agy_store::is_summaries_proto(&file)) && !busy_dbs.contains(&file) {
-                        busy_dbs.push(file);
-                    }
+                    busy.push(file);
                     continue;
                 }
                 let vals = values.clone();
-                let f = file.clone();
+                let (f, running) = (file.clone(), running.clone());
                 let res =
-                    tokio::task::spawn_blocking(move || redact_store_file_with(&f, &vals, scrub_db))
+                    tokio::task::spawn_blocking(move || redact_store_file_with(&f, &vals, scrub_db, &running))
                         .await
                         .ok();
                 if res == Some(RedactOutcome::Busy) {
                     all_done = false;
-                    if (is_db_file(&file) || super::agy_store::is_summaries_proto(&file)) && !busy_dbs.contains(&file) {
-                        busy_dbs.push(file);
-                    }
+                    busy.push(file);
                 }
             }
             if all_done {
                 break;
             }
-            if attempt + 1 == max_tries {
-                for db in busy_dbs {
-                    let msg = db_busy_warning(&db, max_tries);
+            // A turn that started meanwhile is waited for above.
+            if !running() {
+                attempt += 1;
+            }
+            if attempt == max_tries {
+                for file in busy {
+                    let msg = busy_warning(session_id, &file, max_tries);
                     log_warn!("vault", "{msg}");
                     warnings.push(msg);
                 }
@@ -552,7 +576,8 @@ impl TranscriptRedactor {
 
     /// Redacts the transcript files produced by `collect_files` after settling + stability check,
     /// matching TS `transcript-redactor.ts` (`SETTLE_MS=3000`, `STABLE_MS=1000`, `MAX_TRIES=8`).
-    pub fn schedule_turn_ended<F>(&self, session_id: String, collect_files: F)
+    /// Nothing is replaced while `running`: the pass waits for that turn, whoever runs it, for as long as the values are held.
+    pub fn schedule_turn_ended<F>(&self, session_id: String, running: Running, collect_files: F)
     where
         F: Fn() -> Vec<PathBuf> + Send + Sync + 'static,
     {
@@ -573,6 +598,7 @@ impl TranscriptRedactor {
                 let _ = me
                     .redact_pass(
                         &session_id,
+                        &running,
                         &collect_files,
                         Duration::from_millis(SETTLE_MS),
                         Duration::from_millis(STABLE_MS),
@@ -580,9 +606,10 @@ impl TranscriptRedactor {
                         super::agy_store::scrub_conversation_db,
                     )
                     .await;
-                let run_again = me.again.lock().unwrap().remove(&session_id);
-                if !run_again {
-                    me.working.lock().unwrap().remove(&session_id);
+                // Under one lock, or a turn that ends between the two would find this pass at work and be left to it.
+                let mut working = me.working.lock().unwrap();
+                if !me.again.lock().unwrap().remove(&session_id) {
+                    working.remove(&session_id);
                     break;
                 }
             }
@@ -593,6 +620,105 @@ impl TranscriptRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transcript nobody can find, or one that never comes to rest, is said once, without the value or its name.
+    #[tokio::test]
+    async fn a_value_that_stays_in_a_transcript_is_logged_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (secret, name) = ("made-up-horse-battery-91", "Mail of the user");
+        let redactor = TranscriptRedactor::default();
+        redactor.note("chat-1", &[(name.into(), secret.into())]);
+        let none = redactor.redact_pass("chat-1", &never_running(), &Vec::new, Duration::ZERO, Duration::ZERO, MAX_TRIES, |_, _| RedactOutcome::Clean).await;
+        // Written to between every two looks at it; its other copy is at rest and is cleaned all the same.
+        let (busy, at_rest) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
+        for file in [&busy, &at_rest] {
+            fs::write(file, format!("{{\"m\":\"{secret}\"}}\n")).unwrap();
+        }
+        let files = vec![busy.clone(), at_rest.clone()];
+        let writer = tokio::spawn(async move {
+            loop {
+                use std::io::Write;
+                writeln!(fs::OpenOptions::new().append(true).open(&busy).unwrap(), "{{}}").unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let stuck = redactor.redact_pass("chat-1", &never_running(), &move || files.clone(), Duration::ZERO, Duration::from_millis(40), 2, |_, _| RedactOutcome::Clean).await;
+        writer.abort();
+        for (said, what) in [(&none, "not found"), (&stuck, "still busy after 2 tries")] {
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].contains("chat-1") && said[0].contains(what) && !said[0].contains(secret) && !said[0].contains(name), "{said:?}");
+        }
+        assert!(!fs::read_to_string(&at_rest).unwrap().contains(secret));
+    }
+
+    /// However long another turn goes on, the pass is still there when it ends.
+    #[tokio::test]
+    async fn a_pass_waits_for_a_turn_longer_than_its_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.jsonl");
+        fs::write(&file, "{\"m\":\"made-up-horse-battery-91\"}\n").unwrap();
+        let redactor = TranscriptRedactor::default();
+        redactor.note("chat-1", &[("Mail".into(), "made-up-horse-battery-91".into())]);
+        let asked = Arc::new(AtomicU64::new(0));
+        let running: Running = {
+            let asked = asked.clone();
+            Arc::new(move || asked.fetch_add(1, Ordering::SeqCst) < 40)
+        };
+        let files = vec![file.clone()];
+        let said = redactor.redact_pass("chat-1", &running, &move || files.clone(), Duration::ZERO, Duration::from_millis(1), 2, |_, _| RedactOutcome::Clean).await;
+        assert!(said.is_empty() && asked.load(Ordering::SeqCst) > 40, "{said:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\"m\":\"[vault:Mail]\"}\n");
+    }
+
+    /// A pass that waits for a turn hides what that turn was handed too, and does not outlive the values: not a deleted chat's,
+    /// not those past their 24 hours.
+    #[tokio::test]
+    async fn a_waiting_pass_takes_what_is_noted_meanwhile_and_ends_with_its_values() {
+        for how in ["noted", "deleted", "expired"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("a.jsonl");
+            let text = "{\"m\":\"made-up-horse-battery-91 made-up-second-value-17\"}\n";
+            fs::write(&file, text).unwrap();
+            let redactor = TranscriptRedactor::default();
+            redactor.note("chat-1", &[("Mail".into(), "made-up-horse-battery-91".into())]);
+            let turn = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let running: Running = {
+                let turn = turn.clone();
+                Arc::new(move || turn.load(Ordering::SeqCst))
+            };
+            let (me, files) = (redactor.clone(), vec![file.clone()]);
+            let pass = tokio::spawn(async move {
+                me.redact_pass("chat-1", &running, &move || files.clone(), Duration::ZERO, Duration::from_millis(1), 2, |_, _| RedactOutcome::Clean).await
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(!pass.is_finished(), "{how}");
+            match how {
+                "noted" => {
+                    redactor.note("chat-1", &[("Bank".into(), "made-up-second-value-17".into())]);
+                    turn.store(false, Ordering::SeqCst);
+                }
+                "deleted" => redactor.forget("chat-1"),
+                _ => redactor.state.lock().unwrap().noted.get_mut("chat-1").unwrap().until = 0,
+            }
+            let said = tokio::time::timeout(Duration::from_secs(5), pass).await.expect(how).unwrap();
+            assert!(said.is_empty(), "{how}: {said:?}");
+            let want = if how == "noted" { "{\"m\":\"[vault:Mail] [vault:Bank]\"}\n" } else { text };
+            assert_eq!(fs::read_to_string(&file).unwrap(), want, "{how}");
+        }
+    }
+
+    /// The chat's next turn starts while its transcript is being rewritten: the transcript stays, and nothing is left beside it.
+    #[test]
+    fn a_turn_that_starts_before_the_replacement_keeps_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rollout.jsonl");
+        let text = "{\"m\":\"made-up-horse-battery-91\"}\n";
+        fs::write(&file, text).unwrap();
+        let values = [("Mail".to_owned(), "made-up-horse-battery-91".to_owned())];
+        assert_eq!(redact_jsonl_file_with_limit(&file, &values, MAX_REDACT_LINE_BYTES, || true), RedactOutcome::Busy);
+        assert_eq!((fs::read_to_string(&file).unwrap().as_str(), fs::read_dir(dir.path()).unwrap().count()), (text, 1));
+        assert_eq!(redact_jsonl_file(&file, &values), RedactOutcome::Changed);
+    }
 
     fn nested_json(depth: usize, leaf: &str) -> String {
         let mut v = Value::String(leaf.to_owned());
@@ -661,7 +787,7 @@ mod tests {
         let original = format!("{line1}\n{big}\n");
         fs::write(&p, &original).unwrap();
 
-        let out = redact_jsonl_file_with_limit(&p, &vals, 1024);
+        let out = redact_jsonl_file_with_limit(&p, &vals, 1024, || false);
         assert_eq!(out, RedactOutcome::Oversized);
         assert_eq!(fs::read_to_string(&p).unwrap(), original, "original must remain intact");
         let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
@@ -770,6 +896,7 @@ mod tests {
         let warnings = redactor
             .redact_pass(
                 "s-busy",
+                &never_running(),
                 &move || {
                     calls_ref.fetch_add(1, AtomicOrdering::SeqCst);
                     files_list.clone()
@@ -807,6 +934,7 @@ mod tests {
         let warnings_transient = redactor
             .redact_pass(
                 "s-busy",
+                &never_running(),
                 &move || {
                     let n = attempt_ref.fetch_add(1, AtomicOrdering::SeqCst);
                     if n == 2 {
@@ -846,6 +974,7 @@ mod tests {
         let warnings_wal = redactor
             .redact_pass(
                 "s-busy",
+                &never_running(),
                 &move || wal_list.clone(),
                 Duration::ZERO,
                 Duration::from_millis(5),

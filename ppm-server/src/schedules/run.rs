@@ -323,6 +323,10 @@ async fn drive_codex(
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let prompt = schedule["prompt"].as_str().unwrap_or("");
 
+    // The chat counts as running, so nothing replaces the transcript this app-server is about to hold open (ppm/304).
+    let Some(_running) = s.chats.begin_turn(&target.session_id, target.provider_id_on_disk.as_deref()).await else {
+        return Err("The chat was deleted".into());
+    };
     let mut rpc: Option<crate::codex::Client> = None;
     let mut canonical: Option<String> = None;
     let mut buffer = Buffer::default();
@@ -755,6 +759,8 @@ for line in sys.stdin:
             .unwrap()
         };
 
+        let running = |id: &str| server.chats.is_any_running("sched-proj", &[id.to_owned()]);
+
         // 1. First run: starts a Codex thread, maps codex_sessions, no duplicate delta+completed text, 25% context -> no rotation.
         let (sched1, run1) = run_once("FIRST", 10_000);
         execute_with_clis(&server, &sched1, run1, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
@@ -835,12 +841,23 @@ for line in sys.stdin:
         let (status4, _, _, err4, _, _) = fetch_run(run4);
         assert_eq!(status4, "error");
         assert_eq!(err4.as_deref(), Some("quota blown"));
+        assert!(!running("codex-thr-2"), "a failed run leaves the chat running");
 
         // 5. Timeout -> status="error" with Timed out message and turn/interrupt sent.
         //    Give child startup enough headroom under parallel load (especially macOS Python cold/warm exec).
         std::fs::remove_file(&rpc_log).unwrap();
         let (sched5, run5) = run_once("SLEEP", 1_500);
-        execute_with_clis(&server, &sched5, run5, OsStr::new("/no-claude"), fake_codex.as_os_str()).await;
+        let seen_running = async {
+            while !running("codex-thr-2") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        // Its chat counts as running for as long as the app-server lives, however the run ends (ppm/304).
+        let (_, seen) = tokio::join!(
+            execute_with_clis(&server, &sched5, run5, OsStr::new("/no-claude"), fake_codex.as_os_str()),
+            tokio::time::timeout(Duration::from_secs(20), seen_running)
+        );
+        assert!(seen.is_ok() && !running("codex-thr-2"));
         let (status5, _, _, err5, _, _) = fetch_run(run5);
         assert_eq!(status5, "error");
         assert!(err5.as_deref().unwrap_or("").contains("Timed out after 1500ms (aborted)"), "err={err5:?}");
@@ -860,6 +877,19 @@ for line in sys.stdin:
         let (status6, _, _, err6, _, _) = fetch_run(run6);
         assert_eq!(status6, "error");
         assert_eq!(err6.as_deref(), Some("Provider \"no-such-provider\" not found"));
+
+        // 7. The chat is deleted while the run waits its turn: a clean refusal, no app-server.
+        std::fs::remove_file(&rpc_log).unwrap();
+        let lock = server.chats.try_begin_assistant_delete("sched-proj", &["codex-thr-2".to_owned()], false).ok().unwrap();
+        let (sched7, run7) = run_once("FIRST", 10_000);
+        let deleted = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            lock.mark_deleted(&[]);
+        };
+        tokio::join!(execute_with_clis(&server, &sched7, run7, OsStr::new("/no-claude"), fake_codex.as_os_str()), deleted);
+        let (status7, _, _, err7, _, _) = fetch_run(run7);
+        assert_eq!((status7.as_str(), err7.as_deref()), ("error", Some("The chat was deleted")));
+        assert!(!rpc_log.exists() && !running("codex-thr-2"));
     }
 
     /// A scheduled Codex prompt gets the ordinary chat's MCP plan (scheduler-runner.ts sends it through
