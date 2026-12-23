@@ -167,11 +167,9 @@ type Ended = Option<Result<(), String>>;
 
 /// How long a reader that hit the end of the output waits for the reason the query ended.
 const END_REASON_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-/// The CLI's last stderr line, kept this long in a death's message.
-const STDERR_LINE_CHARS: usize = 300;
 
 /// A death's message with the CLI's last stderr line after it, unless it already says it.
-fn with_last_stderr(message: String, stderr: Option<&str>) -> String {
+pub(crate) fn with_last_stderr(message: String, stderr: Option<&str>) -> String {
     match stderr {
         Some(line) if !message.contains(line) => format!("{message}: {line}"),
         _ => message,
@@ -189,6 +187,9 @@ pub(crate) struct HostLink {
     on_purpose: Arc<AtomicBool>,
     /// `query.close` was sent (or need not be): dropping the link does not send it again.
     closed: bool,
+    /// The CLI the query runs, and whether it went refusing one of PPM's flags.
+    pub(crate) cli: std::path::PathBuf,
+    pub(crate) refused: Arc<AtomicBool>,
 }
 
 impl HostLink {
@@ -427,6 +428,7 @@ pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, Dupl
     wait_for_close(&session).await;
     // §3, "No two CLIs on one session": the session's last CLI must be gone before another opens it.
     host.ensure_session_free(&session).await.map_err(|e| io::Error::other(e.to_string()))?;
+    let cli = std::path::PathBuf::from(options["pathToClaudeCodeExecutable"].as_str().unwrap_or("claude"));
     let q = uuid::Uuid::new_v4().to_string();
     let events = host.watch_query(&q, Some(&session));
     let mut ask = json!({"q": q, "options": options, "stderr": true});
@@ -446,7 +448,7 @@ pub(crate) async fn open(open: Open) -> io::Result<(HostLink, DuplexStream, Dupl
         }
     };
     let pid = opened["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
-    Ok(link_up(host, q, session, pid, events))
+    Ok(link_up(host, q, session, pid, cli, events))
 }
 
 /// The pump between the host's events and the frames Rust reads and writes, with the link that says how it ended.
@@ -455,15 +457,17 @@ fn link_up(
     q: String,
     session: String,
     pid: Option<u32>,
+    cli: std::path::PathBuf,
     events: tokio::sync::mpsc::UnboundedReceiver<QueryEvent>,
 ) -> (HostLink, DuplexStream, DuplexStream) {
     let (rust_in, pump_in) = tokio::io::duplex(PIPE_BYTES);
     let (pump_out, rust_out) = tokio::io::duplex(PIPE_BYTES);
     let (ended_tx, ended) = watch::channel(None);
     let on_purpose = Arc::new(AtomicBool::new(false));
-    let pump = Pump { host: host.clone(), q: q.clone(), gens: Arc::new(Mutex::new(HashMap::new())), on_purpose: on_purpose.clone() };
+    let refused = Arc::new(AtomicBool::new(false));
+    let pump = Pump { host: host.clone(), q: q.clone(), gens: Arc::new(Mutex::new(HashMap::new())), on_purpose: on_purpose.clone(), refused: refused.clone() };
     tokio::spawn(pump.run(events, pump_in, pump_out, ended_tx));
-    (HostLink { host, q, session, pid, ended, on_purpose, closed: false }, rust_in, rust_out)
+    (HostLink { host, q, session, pid, ended, on_purpose, closed: false, cli, refused }, rust_in, rust_out)
 }
 
 #[derive(Clone)]
@@ -474,6 +478,8 @@ struct Pump {
     gens: Arc<Mutex<HashMap<String, u64>>>,
     /// Set before the output ends when the host went on purpose: [`HostLink::ended_on_purpose`].
     on_purpose: Arc<AtomicBool>,
+    /// Set before the output ends: [`HostLink::refused`].
+    refused: Arc<AtomicBool>,
 }
 
 impl Pump {
@@ -539,15 +545,18 @@ impl Pump {
                     log_warn!("sdk-host", "a Claude message over 1 GiB was dropped (q {})", self.q);
                 }
                 QueryEvent::Stderr(line) => {
-                    let line = line.trim();
-                    if !line.is_empty() {
-                        last_stderr = Some(line.chars().take(STDERR_LINE_CHARS).collect());
+                    let line = crate::claude::refusal_text(&crate::tasks::child_check::strip_ansi(&line));
+                    if !line.is_empty() && !crate::claude::is_suggestion(&line) {
+                        last_stderr = Some(line);
                     }
                 }
                 QueryEvent::Spawned { .. } => {}
             }
         }
         if let Some(result) = exited {
+            if result.is_err() && last_stderr.as_deref().is_some_and(crate::claude::refused_an_option) {
+                self.refused.store(true, Ordering::SeqCst);
+            }
             let _ = ended.send(Some(result.map_err(|e| with_last_stderr(end_error.clone().unwrap_or(e), last_stderr.as_deref()))));
         }
         // The output ends: Rust reads "Claude closed its output", as from a CLI that exited.
@@ -788,8 +797,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = SdkHost::start(ppm_sdk_host::Config::new(dir.path().join("no-such-host.ts"), dir.path().to_path_buf()));
         let (tx, events) = tokio::sync::mpsc::unbounded_channel();
-        let (link, input, output) = link_up(host, "q".into(), "session".into(), None, events);
+        let (link, input, output) = link_up(host, "q".into(), "session".into(), None, dir.path().join("cli"), events);
         (tx, crate::claude::Connection::from_host(link, input, output), dir)
+    }
+
+    /// ppm/287: the stderr line a death carries is read by the user, a log and a notification: secrets come out.
+    #[tokio::test]
+    async fn exit_reason_from_the_host_hides_secrets() {
+        let (tx, mut conn, _dir) = hand_fed();
+        tx.send(QueryEvent::Stderr("Error: bad key sk-ant-oat01-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into())).unwrap();
+        tx.send(QueryEvent::Exit { code: Some(1), signal: None }).unwrap();
+        tx.send(QueryEvent::End { error: None }).unwrap();
+        let said = conn.receive().await.unwrap_err().to_string();
+        assert!(said.starts_with("Claude exited unsuccessfully (exit 1): Error: bad key"), "{said}");
+        assert!(!said.contains("AAAAAAAA"), "{said}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_reason_from_the_host_tells_an_old_cli_to_update() {
+        for (lines, said) in [
+            (
+                vec!["error: unknown option '--thinkin'", "(Did you mean --thinking?)"],
+                "Claude exited unsuccessfully (exit 1): error: unknown option '--thinkin'. Claude Code on this machine is version 2.1.92, PPM needs at least 2.1.94: run `claude update`.",
+            ),
+            (vec!["hook said: error: unknown option '--x'"], "Claude exited unsuccessfully (exit 1): hook said: error: unknown option '--x'"),
+        ] {
+            let (tx, mut conn, dir) = hand_fed();
+            crate::test_fake_script::write_fake_script(&dir.path().join("cli"), "#!/bin/sh\necho '2.1.92 (Claude Code)'\n");
+            lines.iter().for_each(|line| tx.send(QueryEvent::Stderr((*line).into())).unwrap());
+            tx.send(QueryEvent::Exit { code: Some(1), signal: None }).unwrap();
+            tx.send(QueryEvent::End { error: None }).unwrap();
+            assert_eq!(conn.receive().await.unwrap_err().to_string(), said);
+        }
     }
 
     /// ppm/109: a CLI that dies says how (exit code or signal) and its last stderr line, not just that its output ended.
