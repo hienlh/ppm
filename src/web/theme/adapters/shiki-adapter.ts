@@ -1,6 +1,8 @@
 import { createHighlighter, type Highlighter, type ThemedToken } from "shiki";
 import type { PpmTheme } from "../types";
 import { THEME_CHANGE_EVENT, getCurrentAppliedTheme } from "../apply-theme";
+import { isChunkLoadError } from "../../lib/chunk-recovery";
+import { offerReload } from "../../lib/stale-web-version";
 
 /**
  * Shiki syntax-highlighting singleton. Replaces highlight.js for chat code
@@ -29,7 +31,8 @@ const LANG_ALIASES: Record<string, string> = {
   golang: "go",
 };
 
-let highlighterPromise: Promise<Highlighter> | null = null;
+/** Whether a load was asked for: until then a theme is only noted, not loaded. */
+let highlighterStarted = false;
 // Sync handle to the resolved highlighter — lets warm code blocks highlight on
 // their very first render instead of null→async→grow, which reflows the row and
 // jerks the virtualized transcript while scrolling up. Null until the async
@@ -44,8 +47,103 @@ const loadedThemes = new Set(BUILTIN_SHIKI_THEMES);
 // remounts (scroll virtualization) gets its final markup synchronously.
 const htmlCache = new Map<string, string>();
 const HTML_CACHE_MAX = 600;
-function cacheKey(code: string, lang: string): string {
-  return `${activeThemeName}::${lang}::${code}`;
+function cacheKey(code: string, lang: string, readable = false): string {
+  return `${activeThemeName}::${readable ? "readable::" : ""}${lang}::${code}`;
+}
+
+/**
+ * The built-in themes' token colours that fall under 4.5:1 on the chat's code card (diff line tints
+ * included), darkened or lightened until they pass. An imported theme is drawn as it is.
+ * Only the chat's code blocks ask for these.
+ */
+export const READABLE_COLORS: Record<string, Record<string, string>> = {
+  "github-light": { "#6a737d": "#646c76", "#22863a": "#1f7b35", "#d73a49": "#c13442", "#e36209": "#b14c07" },
+  "github-dark-dimmed": { "#768390": "#9ca6af", "#f47067": "#f6847c" },
+  "one-dark-pro": { "#e06c75": "#e27880", "#5c6370": "#9398a1", "#f44747": "#f66c6c", "#7f848e": "#9398a0", "#be5046": "#d2857e" },
+};
+
+/** A token colour of the active theme as the chat's code card draws it. */
+export function readableColor(color: string | undefined): string | undefined {
+  return (color && READABLE_COLORS[activeThemeName]?.[color.toLowerCase()]) || color;
+}
+
+function renderHtml(hl: Highlighter, code: string, lang: string, readable: boolean): string {
+  return hl.codeToHtml(code, {
+    lang,
+    theme: activeThemeName,
+    ...(readable ? { colorReplacements: READABLE_COLORS[activeThemeName] } : null),
+  });
+}
+
+/**
+ * Loading the highlighter or a grammar can fail: the network drops, or PPM was upgraded under an
+ * open tab and the chunk it names is gone from the server. A failure is never kept as the answer:
+ * the load is tried `MAX_LOADS` times in all (one after another, shared by every block), and after
+ * that a chunk that will not come offers a reload.
+ */
+const MAX_LOADS = 3;
+/** The wait before PPM itself asks again, after the first and the second failure. */
+const RETRY_MS = [2_000, 10_000];
+
+interface Load {
+  pending?: Promise<unknown>;
+  failures: number;
+  /** After a second failure, a block that asks before this is told the last error again. */
+  notBefore: number;
+  error?: unknown;
+  timer?: ReturnType<typeof setTimeout>;
+}
+const loads = new Map<string, Load>();
+
+function sharedLoad<T>(name: string, load: () => Promise<T>): Promise<T> {
+  let state = loads.get(name);
+  if (!state) loads.set(name, (state = { failures: 0, notBefore: 0 }));
+  const s = state;
+  if (s.pending) return s.pending as Promise<T>;
+  if (s.failures >= MAX_LOADS || Date.now() < s.notBefore) return Promise.reject(s.error);
+  clearTimeout(s.timer);
+  const pending = load().then(
+    (value) => {
+      // Blocks drawn plain since the failure redraw themselves, once.
+      if (s.failures && typeof window !== "undefined") window.dispatchEvent(new CustomEvent("ppm:shiki-theme-change"));
+      s.failures = 0;
+      return value;
+    },
+    (error: unknown) => {
+      s.pending = undefined;
+      // A grammar PPM does not have is an answer, not a failed load.
+      if (name !== HIGHLIGHTER && !isChunkLoadError(error)) throw error;
+      s.error = error;
+      s.failures++;
+      if (s.failures === 1) console.warn(`[shiki] could not load ${name}`, error);
+      const wait = RETRY_MS[s.failures - 1];
+      if (s.failures >= 2) s.notBefore = Date.now() + (wait ?? 0);
+      if (s.failures < MAX_LOADS) s.timer = setTimeout(() => { s.notBefore = 0; void sharedLoad(name, load).catch(() => {}); }, wait);
+      else if (isChunkLoadError(error)) offerReload("Code colours could not load", "Reload the page to get them back.");
+      throw error;
+    },
+  );
+  s.pending = pending;
+  return pending;
+}
+
+const HIGHLIGHTER = "the highlighter";
+
+/**
+ * A grammar, loaded. False when PPM has none by that name; throws when its chunk did not arrive.
+ */
+async function loadGrammar(hl: Highlighter, lang: string): Promise<boolean> {
+  if (loadedLangs.has(lang)) return true;
+  if (missingLangs.has(lang)) return false;
+  try {
+    await sharedLoad(lang, () => hl.loadLanguage(lang as never));
+    loadedLangs.add(lang);
+    return true;
+  } catch (error) {
+    if (isChunkLoadError(error)) throw error;
+    missingLangs.add(lang);
+    return false;
+  }
 }
 function cacheSet(key: string, html: string): void {
   if (htmlCache.size >= HTML_CACHE_MAX) {
@@ -56,9 +154,10 @@ function cacheSet(key: string, html: string): void {
 }
 
 function getHighlighter(): Promise<Highlighter> {
-  if (!highlighterPromise) {
+  return sharedLoad(HIGHLIGHTER, () => {
     const requestedTheme = pendingTheme;
-    highlighterPromise = createHighlighter({
+    highlighterStarted = true;
+    return createHighlighter({
       themes: BUILTIN_SHIKI_THEMES,
       langs: PRELOAD_LANGS,
     }).then(async (hl) => {
@@ -76,8 +175,7 @@ function getHighlighter(): Promise<Highlighter> {
       readyHighlighter = hl;
       return hl;
     });
-  }
-  return highlighterPromise;
+  });
 }
 
 /**
@@ -86,15 +184,16 @@ function getHighlighter(): Promise<Highlighter> {
  * highlight synchronously (cold highlighter, unloaded language) — the caller then
  * falls back to the async path. Never throws.
  */
-export function highlightSync(code: string, lang?: string): string | null {
+export function highlightSync(code: string, lang?: string, readable = false): string | null {
   const resolvedLang = normalizeLang(lang) || "text";
-  const key = cacheKey(code, resolvedLang);
+  const key = cacheKey(code, resolvedLang, readable);
   const cached = htmlCache.get(key);
   if (cached !== undefined) return cached;
   if (!readyHighlighter) return null;
-  if (resolvedLang !== "text" && !loadedLangs.has(resolvedLang)) return null;
+  const usable = missingLangs.has(resolvedLang) ? "text" : resolvedLang;
+  if (usable !== "text" && !loadedLangs.has(usable)) return null;
   try {
-    const html = readyHighlighter.codeToHtml(code, { lang: resolvedLang, theme: activeThemeName });
+    const html = renderHtml(readyHighlighter, code, usable, readable);
     cacheSet(key, html);
     return html;
   } catch {
@@ -104,10 +203,10 @@ export function highlightSync(code: string, lang?: string): string | null {
 
 /** Kick off highlighter creation early (idle) so first render isn't cold. */
 export function warmShiki(): void {
-  void getHighlighter();
+  void getHighlighter().catch(() => { /* logged; a block asks again */ });
 }
 
-function normalizeLang(lang?: string): string {
+export function normalizeLang(lang?: string): string {
   const l = (lang || "").toLowerCase().trim();
   return LANG_ALIASES[l] ?? l;
 }
@@ -116,22 +215,12 @@ function normalizeLang(lang?: string): string {
  * Highlight code to an HTML string using the active theme. Loads the language
  * on demand; falls back to plain text for unknown languages.
  */
-export async function highlightToHtml(code: string, lang?: string): Promise<string> {
+export async function highlightToHtml(code: string, lang?: string, readable = false): Promise<string> {
   const hl = await getHighlighter();
-  let resolvedLang = normalizeLang(lang);
-
-  if (resolvedLang && !loadedLangs.has(resolvedLang)) {
-    try {
-      await hl.loadLanguage(resolvedLang as never);
-      loadedLangs.add(resolvedLang);
-    } catch {
-      resolvedLang = "text";
-    }
-  }
-  if (!resolvedLang) resolvedLang = "text";
-
-  const html = hl.codeToHtml(code, { lang: resolvedLang, theme: activeThemeName });
-  cacheSet(cacheKey(code, resolvedLang), html);
+  const asked = normalizeLang(lang) || "text";
+  const usable = asked === "text" || (await loadGrammar(hl, asked)) ? asked : "text";
+  const html = renderHtml(hl, code, usable, readable);
+  cacheSet(cacheKey(code, asked, readable), html);
   return html;
 }
 
@@ -175,18 +264,9 @@ export function tokensSync(code: string, lang?: string): ThemedToken[][] | null 
 /** `tokensSync`, after loading the highlighter and the language; plain text for an unknown one. */
 export async function highlightToTokens(code: string, lang?: string): Promise<ThemedToken[][]> {
   const hl = await getHighlighter();
-  let resolvedLang = normalizeLang(lang) || "text";
-  if (missingLangs.has(resolvedLang)) resolvedLang = "text";
-  if (resolvedLang !== "text" && !loadedLangs.has(resolvedLang)) {
-    try {
-      await hl.loadLanguage(resolvedLang as never);
-      loadedLangs.add(resolvedLang);
-    } catch {
-      missingLangs.add(resolvedLang);
-      resolvedLang = "text";
-    }
-  }
-  return tokensFor(hl, code, resolvedLang);
+  const asked = normalizeLang(lang) || "text";
+  const usable = asked === "text" || (await loadGrammar(hl, asked)) ? asked : "text";
+  return tokensFor(hl, code, usable);
 }
 
 export function getActiveShikiTheme(): string {
@@ -199,12 +279,18 @@ export function getActiveShikiTheme(): string {
  */
 async function setActiveShikiTheme(shikiTheme: string | Record<string, unknown>): Promise<void> {
   pendingTheme = shikiTheme;
-  if (!highlighterPromise) {
+  if (!highlighterStarted) {
     const name = typeof shikiTheme === "string" ? shikiTheme : shikiTheme.name;
     if (typeof name === "string") activeThemeName = name;
     return;
   }
-  const hl = await getHighlighter();
+  const hl = await getHighlighter().catch(() => null);
+  if (!hl) {
+    // The next load starts with this theme.
+    const name = typeof shikiTheme === "string" ? shikiTheme : shikiTheme.name;
+    if (typeof name === "string") activeThemeName = name;
+    return;
+  }
   if (typeof shikiTheme === "string") {
     if (!loadedThemes.has(shikiTheme)) {
       try {

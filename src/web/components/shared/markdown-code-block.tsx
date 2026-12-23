@@ -1,50 +1,13 @@
 import { useSettingsStore } from "@/stores/settings-store";
-import { useState, useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useState, useEffect, useMemo, type ReactNode } from "react";
 import { useMdContext, FILE_EXT_RE, GLOB_CHARS_RE } from "./markdown-context";
 import { inlineCodePath } from "@/lib/local-path-detect";
 import { LocalPathCode } from "./markdown-local-paths";
-import { highlightToHtml, highlightSync, getActiveShikiTheme } from "@/theme/adapters/shiki-adapter";
-import { copyToClipboard } from "@/lib/clipboard";
-import { runInTerminal } from "@/lib/run-in-terminal";
 import { isShellCodeBlock } from "@/lib/shell-block-detect";
 import { sendToTerminalShown } from "@/lib/code-block-send-to-terminal";
-import { CodeBlockRunOutput, useCodeBlockRun } from "./code-block-run-output";
-
-/**
- * Shiki-highlighted HTML for a code block. Returns null while streaming or
- * before the async highlight resolves (caller renders raw code meanwhile).
- * Re-highlights on theme change (listens to the adapter's re-emit event).
- */
-function useShikiHtml(code: string, lang: string | undefined, enabled: boolean): string | null {
-  // Seed from the synchronous warm path so an already-highlightable block renders
-  // at its final height on the FIRST paint — no null→async→grow reflow that jerks
-  // the virtualized transcript on scroll. Falls back to the async effect when cold.
-  const [html, setHtml] = useState<string | null>(() => (enabled ? highlightSync(code, lang) : null));
-
-  useEffect(() => {
-    if (!enabled) {
-      setHtml(null);
-      return;
-    }
-    let cancelled = false;
-    let themeAtRequest = getActiveShikiTheme();
-    const run = () => {
-      themeAtRequest = getActiveShikiTheme();
-      highlightToHtml(code, lang)
-        .then((h) => { if (!cancelled) setHtml(h); })
-        .catch(() => { if (!cancelled) setHtml(null); });
-    };
-    run();
-    const onThemeChange = () => { void themeAtRequest; run(); };
-    window.addEventListener("ppm:shiki-theme-change", onThemeChange);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("ppm:shiki-theme-change", onThemeChange);
-    };
-  }, [code, lang, enabled]);
-
-  return html;
-}
+import { fenceClosed } from "@/lib/code-block-info";
+import { CodeBlock } from "./code-block";
+import { useShikiHtml } from "./use-shiki-html";
 
 const MERMAID_KEYWORDS = /^(sequenceDiagram|flowchart|graph\s|classDiagram|stateDiagram|erDiagram|journey|gantt|pie|quadrantChart|requirementDiagram|gitGraph|mindmap|timeline|sankey|xychart|block-beta|packet-beta|architecture-beta|kanban)\b/;
 
@@ -69,10 +32,13 @@ function hastToText(node: any): string {
   return "";
 }
 
-/** Pre — code block wrapper with mermaid detection, Shiki highlighting, action buttons */
+/**
+ * Pre: the one place a fenced block's drawing is chosen. A Mermaid diagram, the chat's block with
+ * its header bar (wherever code actions are on), or the plain block every other Markdown view draws.
+ */
 export function MdPre({ children, node, ...rest }: any) {
   const minimalMode = useSettingsStore((s) => s.minimalMode);
-  const { codeActions, projectName, isStreaming, assistantContent } = useMdContext();
+  const { codeActions, projectName, isStreaming, assistantContent, source } = useMdContext();
 
   const codeNode = node?.children?.[0];
   const langClass = (codeNode?.properties?.className ?? []).find((c: string) => c.startsWith("language-"));
@@ -85,15 +51,30 @@ export function MdPre({ children, node, ...rest }: any) {
     return <MermaidDiagram source={text.trim()} />;
   }
 
+  if (!codeActions) {
+    return <PlainCodeBlock text={text} lang={lang} streaming={isStreaming} preProps={rest}>{children}</PlainCodeBlock>;
+  }
+
   const isBash = isShellCodeBlock(lang, text);
   const canRun = !minimalMode && isBash && !!projectName && !assistantContent && !isStreaming;
   // Types the command without running it, as TS main does, streaming or not.
   const canSend = sendToTerminalShown({ lang, text, minimalMode, projectName, assistantContent: !!assistantContent });
 
-  // Highlight once the block is done streaming; render raw code until then to
-  // avoid re-highlighting on every token (and Shiki being async).
-  const shikiHtml = useShikiHtml(text, lang, !isStreaming);
-  const blockRun = useCodeBlockRun(projectName);
+  // Only a block still being written waits for its colours: one with its closing fence, or with
+  // anything after it, is done however long the rest of the reply takes.
+  const start = node?.position?.start?.offset;
+  const end = node?.position?.end?.offset;
+  const streaming = isStreaming && !(typeof start === "number" && typeof end === "number"
+    && (fenceClosed(source.slice(start, end)) || end < source.trimEnd().length));
+
+  return <CodeBlock code={text} info={lang} streaming={streaming} canRun={canRun} canSend={canSend} />;
+}
+
+/** Outside a chat's code actions: highlighted once the text is no longer streaming. */
+function PlainCodeBlock({ text, lang, streaming, preProps, children }: {
+  text: string; lang: string | undefined; streaming: boolean; preProps: object; children: ReactNode;
+}) {
+  const shikiHtml = useShikiHtml(text, lang, !streaming);
   // Stable object: React 19 re-sets innerHTML whenever this prop's identity changes, which
   // would rebuild the highlighted subtree on every re-render of the surrounding message.
   const shikiProp = useMemo(() => (shikiHtml ? { __html: shikiHtml } : null), [shikiHtml]);
@@ -102,22 +83,7 @@ export function MdPre({ children, node, ...rest }: any) {
     <div className="relative group">
       {shikiProp
         ? <div className="shiki-block" dangerouslySetInnerHTML={shikiProp} />
-        : <pre {...rest}>{children}</pre>}
-      {codeActions && (
-        <div className="code-actions absolute top-1 right-1 flex gap-1">
-          <ActionBtn title="Copy" icon={<CopyIcon />} activeIcon={<CheckIcon />} onClick={() => void copyToClipboard(text)} />
-          {canSend && (
-            <ActionBtn title="Send to terminal" icon={<SendToTerminalIcon />} onClick={() => runInTerminal(text, projectName)} />
-          )}
-          {canRun && (
-            <>
-              <ActionBtn title="Run (output below)" icon={<PlayIcon />} onClick={() => void blockRun.run(text)} />
-              <ActionBtn title="Run in terminal" icon={<TerminalIcon />} onClick={() => runInTerminal(text, projectName, { execute: true })} />
-            </>
-          )}
-        </div>
-      )}
-      <CodeBlockRunOutput state={blockRun.state} onStop={blockRun.stop} onClose={blockRun.close} />
+        : <pre {...preProps}>{children}</pre>}
     </div>
   );
 }
@@ -217,48 +183,3 @@ function MermaidDiagram({ source }: { source: string }) {
     </div>
   );
 }
-
-/** Reusable code-block action button with optional active state */
-function ActionBtn({ title, icon, activeIcon, onClick }: { title: string; icon: ReactNode; activeIcon?: ReactNode; onClick: () => void }) {
-  const [active, setActive] = useState(false);
-  return (
-    <button
-      className="flex items-center justify-center size-6 rounded bg-surface-elevated/80 hover:bg-surface-elevated text-text-secondary hover:text-text-primary transition-colors border border-border/50"
-      title={title}
-      onClick={() => { onClick(); if (activeIcon) { setActive(true); setTimeout(() => setActive(false), 2000); } }}
-    >
-      {active && activeIcon ? activeIcon : icon}
-    </button>
-  );
-}
-
-const CopyIcon = () => (
-  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
-  </svg>
-);
-
-const CheckIcon = () => (
-  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <polyline points="20 6 9 17 4 12" />
-  </svg>
-);
-
-const PlayIcon = () => (
-  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <polygon points="6 4 20 12 6 20 6 4" />
-  </svg>
-);
-
-/** A prompt with a cursor: typed, not run (Run in terminal has the plain prompt). */
-const SendToTerminalIcon = () => (
-  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <polyline points="4 17 10 11 4 5" /><line x1="14" y1="7" x2="14" y2="19" />
-  </svg>
-);
-
-const TerminalIcon = () => (
-  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <polyline points="4 17 10 11 4 5" /><line x1="12" y1="19" x2="20" y2="19" />
-  </svg>
-);

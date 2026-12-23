@@ -56,6 +56,8 @@ export interface MdContextValue {
   openFileOrSearch: (path: string, line?: SourceLine) => void;
   openImageOverlay: (url: string, alt: string, gallery?: { src: string; alt: string }[]) => void;
   openDiagramOverlay: (svg: string) => void;
+  /** The Markdown being drawn, which a node's `position` offsets point into. */
+  source: string;
 }
 
 export const MdContext = createContext<MdContextValue>(null!);
