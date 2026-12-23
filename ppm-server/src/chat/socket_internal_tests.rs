@@ -449,14 +449,14 @@ fn started_windows(st: &Setup) -> Vec<Value> {
     std::fs::read_to_string(st.cli_dir.join("env.log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
-/// Sends a person's message and waits for its turn to end; panics on an error frame.
-async fn person_turn(chat: &DeliveryChat, events: &mut broadcast::Receiver<Value>, id: &str) {
+/// Sends a person's message and waits for its turn to end; panics on an error frame. Answers the turn's `done`.
+async fn person_turn(chat: &DeliveryChat, events: &mut broadcast::Receiver<Value>, id: &str) -> Value {
     chat.submit(json!({"type":"message","content":"hi","permissionMode":"default","clientMessageId":id,"_fromUserSocket":true})).unwrap();
     loop {
         let ev = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("event").expect("recv");
         match ev["type"].as_str() {
             Some("error") => panic!("the turn ended in an error: {ev}"),
-            Some("done") => break,
+            Some("done") => return ev,
             _ => {}
         }
     }
@@ -485,14 +485,11 @@ async fn a_cli_opened_without_1m_is_never_taken_for_a_1m_turn() {
     }
     assert_eq!(started_models(&st), ["claude-opus-5-6"], "two 1M-off messages, one CLI");
     // Once that CLI is parked between turns (a message sent while its turn is still closing goes into it as TS pushes
-    // into a live stream), the chat's 1M turn must not take it.
-    for _ in 0..100 {
-        if !chat.live().running { break }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    person_turn(&chat, &mut events, "person-1").await;
-    assert_eq!(started_models(&st), ["claude-opus-5-6", "claude-opus-5-6[1m]"], "the 1M turn got its own CLI");
+    // into a live stream), the chat's 1M turn must not take it. `live().running` reads false through an internal turn,
+    // so the test waits out the closing turn instead.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let done = person_turn(&chat, &mut events, "person-1").await;
+    assert_eq!(started_models(&st), ["claude-opus-5-6", "claude-opus-5-6[1m]"], "the 1M turn got its own CLI; its done: {done}");
     let windows = started_windows(&st);
     assert_eq!(windows[0], json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000", "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1"}));
     assert_eq!(windows[1], json!({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": null, "CLAUDE_CODE_DISABLE_1M_CONTEXT": null}));
