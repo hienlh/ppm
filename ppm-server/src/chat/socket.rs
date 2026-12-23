@@ -6106,12 +6106,19 @@ impl Turn {
     async fn store_mode(&self,msg:&Value)->io::Result<()> {
         let Some(mode)=msg["permissionMode"].as_str() else{return Ok(())};
         let id=self.id.clone();let selected=mode.to_owned();
+        // Before the database: a mode picked while that runs must not be written over afterwards.
+        self.state.lock().unwrap()["permissionMode"]=json!(mode);
         api::db(self.server.clone(),move|db|{
             db.execute("INSERT OR REPLACE INTO chat_permission_modes VALUES(?,?)",[id,selected])?;
             Ok(())
         }).await.map_err(|e|io::Error::other(e.1))?;
-        self.state.lock().unwrap()["permissionMode"]=json!(mode);
         Ok(())
+    }
+    /// A message pushed into a running CLI went in because its mode was the one in force then. A switchable chat's mode
+    /// is what was picked since, so the message's must not be written over it.
+    async fn store_steered_mode(&self,msg:&Value,live:&super::live_mode::LiveMode)->io::Result<()> {
+        if live.switchable {return Ok(())}
+        self.store_mode(msg).await
     }
     /// A mode picked while this turn's CLI was starting reached no CLI. Called once it can be switched: the pick holds
     /// for its calls at once, and the CLI is asked without holding the loop that reads the answer.
@@ -6755,6 +6762,15 @@ impl Turn {
                         let mut p = self.preview.lock().unwrap();
                         p.claude_control = Some(conn.controller());
                         p.claude_live = Some(live.clone());
+                        if live.switchable {
+                            p.live_mode = Some(restart_mode);
+                            p.pending_live_mode = None;
+                            // A restart waiting to put a mode in force is this one.
+                            if p.restart_why.as_deref() == Some("permission_mode") {
+                                p.binding_restart_pending = false;
+                                p.restart_why = None;
+                            }
+                        }
                     }
                     self.catch_up_mode(&live);
                     // Whatever the old CLI was waiting on or about to do went with it.
@@ -6780,7 +6796,7 @@ impl Turn {
                         self.take_queued_id(&next_id);
                         self.last_error=None;
                         self.queued_turn_started();
-                        self.store_mode(&next).await?;
+                        self.store_steered_mode(&next,&live).await?;
                         (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
                         turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
                         self.preview.lock().unwrap().origin = Some(turn_origin);
@@ -7274,7 +7290,7 @@ impl Turn {
                                 self.take_queued_id(&id);
                                 if ended {self.last_error=None;}
                                 self.queued_turn_started();
-                                self.store_mode(&msg).await?;
+                                self.store_steered_mode(&msg,&live).await?;
                                 (is_extension_turn, turn_budget) = self.steered_turn_owner(&msg);
                                 turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&msg);
                                 self.preview.lock().unwrap().origin = Some(turn_origin);
@@ -8099,7 +8115,7 @@ impl Turn {
                             self.take_queued_id(&next_id);
                             self.last_error=None;
                             self.queued_turn_started();
-                            self.store_mode(&next).await?;
+                            self.store_steered_mode(&next,&live).await?;
                             (is_extension_turn, turn_budget) = self.steered_turn_owner(&next);
                             turn_origin = crate::assistant::full_mode::TurnOrigin::of_message(&next);
                             {

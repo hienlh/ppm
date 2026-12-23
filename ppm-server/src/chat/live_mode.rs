@@ -151,7 +151,9 @@ pub(crate) fn set_mode_request(cli_mode: &str) -> Value {
 const SWITCH_WAIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
 
 /// Brings the running CLI to the mode last picked ([`LiveMode::want`]). Its answer is recorded by the loop that reads
-/// it, before that loop reads the CLI's next frame. Nothing is recorded when the CLI refuses or says nothing: its
+/// it, before that loop reads the CLI's next frame — the direct CLI only: the SDK host answers a control request from a
+/// task of its own, so a call asked right after the CLI took a raise may still be judged in the old mode, and ask once
+/// more than it had to. A lowering holds from the pick either way. Nothing is recorded when the CLI refuses or says nothing: its
 /// confirmed mode stays, and the calls are still decided in the stricter of that and the pick
 /// (`switchLivePermissionMode`).
 pub(crate) async fn switch_claude(live: &Arc<LiveMode>, control: &crate::claude::Controller) -> LiveSwitch {

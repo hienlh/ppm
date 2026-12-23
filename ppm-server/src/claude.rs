@@ -400,7 +400,8 @@ impl Controller {
     }
 
     /// [`Controller::request`], with `accepted` run by the reader of the CLI's output the moment it reads that the CLI
-    /// accepted: what the CLI writes next is already handled with it done.
+    /// accepted: what the CLI writes next is already handled with it done. Through the SDK host the answer comes from a
+    /// task of its own, so `accepted` then has no such order with the CLI's next frames.
     pub(crate) async fn request_then(&self, request: Value, cancel_on_drop: bool, accepted: impl FnOnce() + Send + 'static) -> io::Result<Value> {
         self.ask(request, cancel_on_drop, Some(Box::new(accepted))).await
     }
