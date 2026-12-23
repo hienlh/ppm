@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// The protocol this build speaks; the host says the same in `hello`.
 pub const PROTOCOL: u64 = 1;
 /// The SDK version the host must have loaded (the TS reference's exact pin).
-pub const SDK_VERSION: &str = "0.3.322";
+pub const SDK_VERSION: &str = "0.3.357";
 /// The oldest Bun the host runs on (docs/design/sdk-host.md §4): older Windows releases leak every idle helper
 /// thread's handle and memory, which the TS reference also refuses (`bun-runtime-advisory.ts`).
 pub const BUN_FLOOR: (u64, u64, u64) = if cfg!(windows) { (1, 4, 4) } else { (1, 3, 11) };

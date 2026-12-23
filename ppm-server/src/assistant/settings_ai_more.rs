@@ -198,7 +198,8 @@ fn provider_rows(db: &Connection) -> Vec<Entry> {
             );
             for (f, l, default) in [
                 ("agent_teams", "Agent teams", false),
-                ("context_1m", "1M context window", false),
+                // On unless switched off (`claude_spawn::one_m_switch`): an unsaved switch reads as on.
+                ("context_1m", "1M context window", true),
                 ("inherit_claude_mcp", "Use Claude Code's own MCP servers", true),
             ] {
                 out.push(
@@ -286,6 +287,22 @@ mod tests {
         assert_eq!(change_tier(&entry(&db, "ai.next_message_suggestions.enabled"), &json!(false), &json!(true)), Tier::Card);
         assert_eq!(change_tier(&entry(&db, "ai.providers.claude.system_prompt"), &json!(""), &json!("x")), Tier::Card);
         assert_eq!(change_tier(&entry(&db, "ai.resume_recovery"), &json!(true), &json!(false)), Tier::Direct);
+    }
+
+    /// "1M context" is on unless switched off (`claude_spawn::one_m_switch`): the Assistant reads an unsaved switch as on,
+    /// a saved `false` as off, writes the pane's route, and still asks with a card only to switch it on.
+    #[test]
+    fn the_1m_switch_reads_on_until_switched_off_and_keeps_its_protection() {
+        let db = scratch(ai_fixture());
+        let one_m = entry(&db, "ai.providers.claude.context_1m");
+        assert_eq!((one_m.read)(&db), json!(true), "never saved: on");
+        assert_eq!((one_m.write)(&db, &json!(false)).body, json!({"providers":{"claude":{"context_1m":false}}}));
+        assert_eq!(change_tier(&one_m, &json!(false), &json!(true)), Tier::Card);
+        assert_eq!(change_tier(&one_m, &json!(true), &json!(false)), Tier::Direct);
+        let mut off = ai_fixture();
+        off["providers"]["claude"]["context_1m"] = json!(false);
+        let db = scratch(off);
+        assert_eq!((entry(&db, "ai.providers.claude.context_1m").read)(&db), json!(false), "switched off: off");
     }
 }
 

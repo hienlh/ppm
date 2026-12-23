@@ -40,7 +40,7 @@ is required". Point 0.28 at the CLI the pinned SDK ships, for the user, so the a
 
 ```powershell
 $cli = 'C:\Users\PC\ppm-rs\node_modules\@anthropic-ai\claude-agent-sdk-win32-x64\claude.exe'
-& $cli --version                                    # 2.1.322 with SDK 0.3.322
+& $cli --version                                    # 2.1.357 with SDK 0.3.357
 [Environment]::SetEnvironmentVariable('PPM_RS_CLAUDE_CLI', $cli, 'User')
 ```
 
@@ -71,7 +71,7 @@ Set-Location "$dir\npm"; npm pack "@hienlh/ppm-linux-x64@$v"
 Set-Location $dir; tar xzf "npm\hienlh-ppm-linux-x64-$v.tgz" --strip-components=1 package/app package/web
 # A package.json of its own first: `bun add` in a folder without one installs into the folder above.
 [IO.File]::WriteAllText("$dir\package.json", '{"name":"ppm-rs-install","private":true}')
-cmd /c "bun add @anthropic-ai/claude-agent-sdk@0.3.322"
+cmd /c "bun add @anthropic-ai/claude-agent-sdk@0.3.357"
 Copy-Item <built>\ppm.exe, <built>\ppm-walk.exe $dir
 Unblock-File "$dir\ppm.exe", "$dir\ppm-walk.exe"   # downloaded/copied from another machine
 & "$dir\ppm.exe" --version

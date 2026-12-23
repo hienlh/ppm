@@ -328,6 +328,9 @@ impl Controller {
     }
 }
 
+/// Lets `claude -p` continue a session another account started (see `strip_claude_child_env`).
+pub(crate) const ACCOUNT_SWITCH_ENV: (&str, &str) = ("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1");
+
 /// Strip host environment variables that alter the Claude CLI's built-in tool set or ripgrep search
 /// scope (`claudeChildBaseEnv` in TS `src/providers/claude-agent-sdk.ts`, commit `c56cd8679`).
 ///
@@ -335,8 +338,13 @@ impl Controller {
 ///   listed in `--allowedTools`, which Assistant and design chats never list. Strip for every chat.
 /// - `RIPGREP_CONFIG_PATH`: stripped for Assistant sessions so a user's ripgrep config cannot
 ///   enable `--follow` inside Assistant `Glob`/`Grep` (when PATH ripgrep or another CLI runs).
+///
+/// And one entry is set: `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` (`ACCOUNT_SWITCH_ENV`). From 2.1.341 `claude -p`
+/// stops before continuing a session another account or API key started; PPM resumes a chat on whichever account
+/// has room, so that stop would end the turn whenever the account changed.
 pub(crate) fn strip_claude_child_env(command: &mut Command, assistant_isolated: bool) {
     command.env_remove("EMBEDDED_SEARCH_TOOLS");
+    command.env(ACCOUNT_SWITCH_ENV.0, ACCOUNT_SWITCH_ENV.1);
     if assistant_isolated {
         command.env_remove("RIPGREP_CONFIG_PATH");
     }
@@ -991,6 +999,10 @@ mod tests {
         assert!(
             ord_envs.contains(&(OsStr::new("PPM_TEST_NEIGHBOUR_VAR"), Some(OsStr::new("kept")))),
             "unrelated env vars must be preserved: {ord_envs:?}"
+        );
+        assert!(
+            ord_envs.contains(&(OsStr::new("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"), Some(OsStr::new("1")))),
+            "a chat resumed on another account must not stop at the CLI's account check: {ord_envs:?}"
         );
 
         let mut assistant = Command::new("claude");

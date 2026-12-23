@@ -92,6 +92,72 @@ pub(crate) struct Inputs<'a> {
     /// A new chat asked to run in a worktree of its own with this name (`--worktree`, TS `extraArgs.worktree`). The CLI
     /// creates it and, from then on, resumes the session there by itself, so only the session's first spawn carries it.
     pub(crate) worktree: Option<&'a str>,
+    /// The turn's own `oneMContext` (an internal caller's); None follows the provider's `context_1m` switch.
+    pub(crate) one_m: Option<bool>,
+}
+
+/// The model name a chat's CLI is started with (`--model`, the SDK host's `model`). The CLI gives a model its 1M-token
+/// context window only when the name carries the `[1m]` suffix, so "1M context" (the turn's own `oneMContext`, else the
+/// provider's `context_1m` switch) is carried by the name, on the argv path as on the SDK host's: before this the argv
+/// named the model bare and the switch never reached the CLI (ppm/441). Only Opus and Sonnet take the suffix; Haiku has
+/// no 1M window. A chat's own pick that already names `[1m]` keeps it, unless the turn turned 1M off. The name differs
+/// with the switch, so a warm or spare CLI started under the other setting is never reused for the turn (its
+/// fingerprint holds the argv).
+pub(crate) fn cli_model(model: &str, one_m: Option<bool>, provider: &Value) -> String {
+    let bare = strip_1m(model);
+    let picked_1m = bare.len() != model.len();
+    let on = match one_m {
+        Some(on) => on,
+        None => picked_1m || one_m_switch(provider),
+    };
+    if on && (picked_1m || takes_1m(bare)) {
+        format!("{bare}[1m]")
+    } else {
+        bare.to_owned()
+    }
+}
+
+/// The provider's "1M context" switch: on unless someone switched it off. PPM writes `context_1m` only when the switch
+/// is turned (Settings, the Assistant's settings tools), so a fresh config and an upgraded one that never touched it have
+/// no value, and both mean on; `false` is a choice and stays.
+pub(crate) fn one_m_switch(provider: &Value) -> bool {
+    match &provider["context_1m"] {
+        Value::Null => true,
+        v => truthy(v),
+    }
+}
+
+/// `model` without the `[1m]` context suffix, whatever its case.
+pub(crate) fn strip_1m(model: &str) -> &str {
+    let lower = model.to_ascii_lowercase();
+    if lower.ends_with("[1m]") { &model[..model.len() - 4] } else { model }
+}
+
+/// Whether a model has a 1M-token window to ask for: the Opus and Sonnet families, by id or alias.
+fn takes_1m(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("opus") || m.contains("sonnet")
+}
+
+/// The CLI's auto-compaction window, in tokens, for a model started with `[1m]`.
+const ONE_M_WINDOW: &str = "1000000";
+
+/// What the CLI's environment says about the context window of `cli_model` (the name `cli_model` gave it). The name
+/// alone does not decide it on a current CLI: Opus 5.6 and Sonnet 5.6 have a 1M window under their bare names, and from
+/// 2.1.334 the CLI auto-compacts a 1M model near 400K. So the switch is said twice. On (`[1m]`): compact at 1M
+/// (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`), not 400K. Off (a bare Opus or Sonnet): hold the chat to 200K
+/// (`CLAUDE_CODE_DISABLE_1M_CONTEXT`, which compacts any model with a native 1M window at 200K). Other models (Haiku,
+/// Fable) get neither, as before. The entries are part of the CLI's fingerprint, so a CLI started under the other
+/// setting is never reused.
+pub(crate) fn context_env(cli_model: &str) -> Vec<(&'static str, String)> {
+    let bare = strip_1m(cli_model);
+    if bare.len() != cli_model.len() {
+        vec![("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ONE_M_WINDOW.to_owned())]
+    } else if takes_1m(bare) {
+        vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned())]
+    } else {
+        Vec::new()
+    }
 }
 
 /// The arguments, and the accesses that must live as long as the process they were minted for.
@@ -114,6 +180,8 @@ pub(crate) struct Plan {
     pub(crate) extension_instructions: Option<String>,
     /// The worktree the first spawn asked for, which the SDK host's options carry as `extraArgs` (the argv has `--worktree`).
     pub(crate) worktree: Option<String>,
+    /// The context window the CLI's environment names for the model (`context_env`): spawned with it and fingerprinted.
+    pub(crate) context_env: Vec<(&'static str, String)>,
 }
 
 impl Plan {
@@ -153,9 +221,10 @@ pub(crate) fn mode_switchable(restricted: bool, extension_policy: bool) -> bool 
 }
 
 pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
-    let Inputs { server, project, id, started, mode, model, effort, binding, extension_turn, restricted, design, sessions_on, tabs_on, ai, assistant_cfg, limit, ppm_tools, worktree } = i;
+    let Inputs { server, project, id, started, mode, model, effort, binding, extension_turn, restricted, design, sessions_on, tabs_on, ai, assistant_cfg, limit, ppm_tools, worktree, one_m } = i;
     let provider = &ai["providers"]["claude"];
     let policy = binding.get("toolPolicy").filter(|v| !v.is_null());
+    let model = cli_model(model, one_m, provider);
     let mut args = vec![
         "--include-partial-messages",
         if started { "--resume" } else { "--session-id" },
@@ -163,7 +232,7 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
         "--permission-mode",
         mode,
         "--model",
-        model,
+        model.as_str(),
     ];
     // The thinking flags the reference's SDK puts on the CLI's command line from `thinking` (`host_options`), in its
     // order: without `--thinking-display` the CLI asks for `display: "updates"` and its `thinking_delta`s come back empty.
@@ -253,8 +322,9 @@ pub(crate) async fn plan(i: Inputs<'_>) -> io::Result<Plan> {
     let session_instructions = assistant_instructions.clone().or_else(|| design_access.as_ref().map(|a| a.instructions.clone()));
     let extension_instructions = binding["instructions"].as_str().map(str::to_owned);
     let args = args.into_iter().map(str::to_owned).collect();
+    let context_env = context_env(&model);
     Ok(Plan { args, extension_access, spec_access, db_access, design_access, tab_access, assistant_access, attached_ppm_mcp, design_policy, design_check_tool,
-        allowed_tools, disallowed_tools, session_instructions, extension_instructions, worktree })
+        allowed_tools, disallowed_tools, session_instructions, extension_instructions, worktree, context_env })
 }
 
 /// TS `resolveThinkingConfig` over the provider's `thinking_budget_tokens`: 0 turns thinking off, a budget enables it,
@@ -370,15 +440,11 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
         merge(plan.spec_access.as_ref().map(|a| a.path()))?;
         merge(plan.extension_access.as_ref().map(|a| a.path()))?;
     }
-    // `buildModelQueryOptions`: the [1m] suffix, effort, thinking.
-    let use_1m = i.one_m.unwrap_or_else(|| truthy(&p["context_1m"]));
-    let model = i.model.filter(|m| !m.is_empty()).map(|m| {
-        if use_1m && !m.to_ascii_lowercase().ends_with("[1m]") {
-            format!("{m}[1m]")
-        } else {
-            m.to_owned()
-        }
-    });
+    // `buildModelQueryOptions`: the [1m] suffix (`cli_model`, the argv's rule), effort, thinking.
+    let model = i.model.filter(|m| !m.is_empty()).map(|m| cli_model(m, i.one_m, p));
+    let use_1m = model.as_deref().is_some_and(|m| m.to_ascii_lowercase().ends_with("[1m]"));
+    let mut env = i.env.clone();
+    env.extend(model.as_deref().map(context_env).unwrap_or_default().into_iter().map(|(k, v)| (k.to_owned(), v)));
     let thinking = thinking_config(p);
     let mut o = serde_json::Map::new();
     let cli = i.cli.to_string_lossy();
@@ -394,7 +460,7 @@ pub(crate) fn host_options(plan: &Plan, i: OptionInputs<'_>) -> io::Result<Value
     o.insert("cwd".into(), json!(i.cwd));
     o.insert("systemPrompt".into(), system_prompt);
     o.insert("settingSources".into(), if i.restricted { json!([]) } else { json!(["user", "project"]) });
-    o.insert("env".into(), json!(i.env));
+    o.insert("env".into(), json!(env));
     o.insert("settings".into(), json!({"permissions": {"allow": [], "deny": []}}));
     o.insert("allowedTools".into(), json!(plan.allowed_tools));
     if !plan.disallowed_tools.is_empty() {
@@ -534,9 +600,13 @@ pub(crate) fn open_turn_host(
 
 /// The options of a CLI started again (a crash retry, a new account or token): `buildQueryEnv` for the token it now
 /// uses, the `betas` that depend on it, and `resume` once the conversation exists (TS `rebuildQuery`).
-pub(crate) fn respawn_options(options: &Value, env: std::collections::HashMap<String, String>, provider: &Value, resume: bool) -> Value {
+pub(crate) fn respawn_options(options: &Value, mut env: std::collections::HashMap<String, String>, provider: &Value, resume: bool) -> Value {
     let mut o = options.clone();
     let api_key = env.get("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty());
+    // The window the CLI was opened with (`context_env` of its model) holds for the CLI started again.
+    if let Some(model) = o["model"].as_str() {
+        env.extend(context_env(model).into_iter().map(|(k, v)| (k.to_owned(), v)));
+    }
     o["env"] = json!(env);
     if let Some(map) = o.as_object_mut() {
         map.remove("betas");
@@ -548,7 +618,7 @@ pub(crate) fn respawn_options(options: &Value, env: std::collections::HashMap<St
     }
     // A turn that turned 1M off (`oneMContext: false`) named its model without the suffix; keep it off.
     let turned_off = o["model"].as_str().is_some_and(|m| !m.to_ascii_lowercase().ends_with("[1m]"));
-    if truthy(&provider["context_1m"]) && api_key && !turned_off {
+    if one_m_switch(provider) && api_key && !turned_off {
         o["betas"] = json!(["context-1m-2025-08-07"]);
     }
     o
@@ -561,6 +631,117 @@ fn truthy(v: &Value) -> bool {
         Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
         Value::String(s) => !s.is_empty(),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod cli_model_tests {
+    use super::{cli_model, strip_1m};
+    use serde_json::json;
+
+    #[test]
+    fn the_1m_switch_reaches_the_model_argument() {
+        let on = json!({"context_1m": true});
+        let off = json!({"context_1m": false});
+        let unset = json!({});
+        for model in ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "opus", "sonnet"] {
+            assert_eq!(cli_model(model, None, &on), format!("{model}[1m]"), "{model} with the switch on");
+            assert_eq!(cli_model(model, None, &off), model, "{model} with the switch off");
+            assert_eq!(cli_model(model, None, &unset), format!("{model}[1m]"), "{model} with no switch saved: on by default");
+        }
+        // Haiku and Fable never get the suffix, whatever the switch says.
+        for model in ["claude-haiku-5-5", "haiku", "claude-fable-5-2", "fable"] {
+            assert_eq!(cli_model(model, None, &on), model);
+            assert_eq!(cli_model(model, None, &off), model);
+            assert_eq!(cli_model(model, None, &unset), model);
+        }
+    }
+
+    /// "1M context" is on unless the user switched it off: a fresh config and an upgraded one that never saved the
+    /// switch have no `context_1m` at all (PPM writes it only when the switch is turned, in Settings or by the
+    /// Assistant); `false` is a choice someone made, and stays.
+    #[test]
+    fn the_1m_switch_is_on_unless_switched_off() {
+        use super::one_m_switch;
+        // A fresh install's provider (`ppm init`, `ensure_codex_config_entry_db`): no `context_1m`.
+        let fresh = json!({"type": "agent-sdk", "model": "claude-opus-5-6", "effort": "high", "max_turns": 1000,
+            "permission_mode": "acceptEdits", "inherit_claude_mcp": true});
+        // An upgraded machine that kept its settings and never touched the switch.
+        let upgraded = json!({"type": "agent-sdk", "api_key_env": "", "model": "claude-opus-5-5", "effort": "high", "max_turns": 1000});
+        let mut chose_off = upgraded.clone();
+        chose_off["context_1m"] = json!(false);
+        let mut chose_on = upgraded.clone();
+        chose_on["context_1m"] = json!(true);
+        assert!(one_m_switch(&fresh));
+        assert!(one_m_switch(&upgraded));
+        assert!(!one_m_switch(&chose_off));
+        assert!(one_m_switch(&chose_on));
+        assert_eq!(cli_model("claude-opus-5-6", None, &fresh), "claude-opus-5-6[1m]");
+        assert_eq!(cli_model("claude-opus-5-5", None, &upgraded), "claude-opus-5-5[1m]");
+        assert_eq!(cli_model("claude-opus-5-6", None, &chose_off), "claude-opus-5-6");
+        assert_eq!(cli_model("claude-haiku-5-5", None, &fresh), "claude-haiku-5-5");
+    }
+
+    #[test]
+    fn a_turn_s_own_choice_wins_over_the_switch() {
+        let on = json!({"context_1m": true});
+        let off = json!({"context_1m": false});
+        // An internal caller that turned 1M off (the group-chat router) gets the bare name, an own `[1m]` pick included.
+        assert_eq!(cli_model("claude-opus-5-6", Some(false), &on), "claude-opus-5-6");
+        assert_eq!(cli_model("claude-sonnet-5-5[1m]", Some(false), &on), "claude-sonnet-5-5");
+        assert_eq!(cli_model("claude-opus-5-6", Some(true), &off), "claude-opus-5-6[1m]");
+        // A chat's own pick that names `[1m]` keeps it with the switch off, and is never doubled with it on.
+        assert_eq!(cli_model("claude-sonnet-5-5[1m]", None, &off), "claude-sonnet-5-5[1m]");
+        assert_eq!(cli_model("claude-sonnet-5-5[1m]", None, &on), "claude-sonnet-5-5[1m]");
+        assert_eq!(cli_model("claude-opus-5-6[1M]", None, &on), "claude-opus-5-6[1m]");
+    }
+
+    #[test]
+    fn the_suffix_is_not_part_of_the_model_s_name() {
+        assert_eq!(strip_1m("claude-opus-5-6[1m]"), "claude-opus-5-6");
+        assert_eq!(strip_1m("claude-opus-5-6[1M]"), "claude-opus-5-6");
+        assert_eq!(strip_1m("claude-opus-5-6"), "claude-opus-5-6");
+        assert_eq!(strip_1m("1m"), "1m");
+    }
+
+    #[test]
+    fn the_switch_names_the_window_in_the_cli_s_environment_too() {
+        use super::context_env;
+        let on = json!({"context_1m": true});
+        let off = json!({"context_1m": false});
+        let window = |model: &str, provider: &serde_json::Value| context_env(&cli_model(model, None, provider));
+        for model in ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "opus", "sonnet"] {
+            // On: compact at 1M, not near 400K as the CLI does by itself from 2.1.334.
+            assert_eq!(window(model, &on), vec![("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000".to_owned())], "{model} on");
+            // Off: held to 200K, though a 5.6 model has a 1M window under its bare name.
+            assert_eq!(window(model, &off), vec![("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1".to_owned())], "{model} off");
+        }
+        for model in ["claude-haiku-5-5", "haiku", "claude-fable-5-2"] {
+            assert!(window(model, &on).is_empty() && window(model, &off).is_empty(), "{model}: no window said");
+        }
+    }
+
+    #[test]
+    fn an_sdk_host_cli_opened_again_keeps_the_1m_beta_when_the_switch_was_never_saved() {
+        use super::respawn_options;
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let key = || env(&[("ANTHROPIC_API_KEY", "k")]);
+        let never_saved = respawn_options(&json!({"model": "claude-opus-5-6[1m]"}), key(), &json!({}), false);
+        assert_eq!(never_saved["betas"], json!(["context-1m-2025-08-07"]));
+        let chose_off = respawn_options(&json!({"model": "claude-opus-5-6"}), key(), &json!({"context_1m": false}), false);
+        assert!(chose_off.get("betas").is_none());
+    }
+
+    #[test]
+    fn a_cli_opened_again_on_the_sdk_host_keeps_its_window() {
+        use super::respawn_options;
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let on = respawn_options(&json!({"model": "claude-opus-5-6[1m]", "sessionId": "s"}), env(&[("PATH", "/bin")]), &json!({"context_1m": true}), true);
+        assert_eq!(on["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "1000000");
+        assert_eq!(on["resume"], "s");
+        let off = respawn_options(&json!({"model": "claude-opus-5-6"}), env(&[]), &json!({}), false);
+        assert_eq!(off["env"]["CLAUDE_CODE_DISABLE_1M_CONTEXT"], "1");
+        assert!(off["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none());
     }
 }
 

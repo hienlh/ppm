@@ -648,12 +648,12 @@ export function AISettingsSection({ compact }: { compact?: boolean } = {}) {
               <div>
                 <Label htmlFor="ai-context-1m" className={compact ? labelSize : undefined}>1M Context Window</Label>
                 <p className={`${compact ? "text-[9px]" : "text-[11px]"} text-muted-foreground`}>
-                  Requires an entitled account (Max/Team/Enterprise) and an Opus 4 / Sonnet 4 model. Other accounts will error.
+                  On by default: Opus and Sonnet chats get a 1M-token window; off holds them to 200K. Needs an account with 1M access.
                 </p>
               </div>
               <Switch
                 id="ai-context-1m"
-                checked={config?.context_1m ?? false}
+                checked={config?.context_1m ?? true}
                 onCheckedChange={(v) => handleSave("context_1m", v)}
               />
             </div>

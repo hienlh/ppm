@@ -29,7 +29,7 @@ const MAX_DRAFT_CHARS: usize = 400_000;
 const MAX_LINES: usize = 400;
 const MAX_LINE_CHARS: usize = 600;
 /// The Claude Agent SDK the reference depends on, as its package.json states it.
-const SDK_VERSION: &str = "0.3.322";
+const SDK_VERSION: &str = "0.3.357";
 
 static LABELS: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
 static SEARCHES: LazyLock<Mutex<HashMap<String, (Instant, Value)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));

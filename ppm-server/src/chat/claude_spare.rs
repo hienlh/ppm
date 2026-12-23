@@ -338,13 +338,17 @@ pub(crate) async fn prewarm(server: crate::Server, project: String, cwd: std::pa
         limit: &limit,
         ppm_tools: true,
         worktree: None,
+        // A spare follows the provider's "1M context" switch as it is now; turned since, the turn's own argv names the
+        // model differently and the spare is not taken.
+        one_m: None,
     })
     .await;
     let plan = match plan {
         Ok(plan) => plan,
         Err(e) => return log_warn!("sdk", "prewarm failed: {e}"),
     };
-    let env = spawn::child_env(&server, &project);
+    let mut env = spawn::child_env(&server, &project);
+    env.extend(plan.context_env.iter().cloned());
     let login = crate::accounts::CliLogin { token: token.clone(), ..Default::default() };
     // The hooks a turn would send (`socket.rs`): the same in every mode.
     let hooks_init = spawn::chat_init(&ai);

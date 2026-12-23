@@ -117,7 +117,7 @@ body (bodies carry tokens).
 
 ```jsonc
 // host → Rust, first line after start; gen is the generation Rust passed in PPM_SDK_HOST_GEN
-{"t":"hello","protocol":1,"gen":7,"sdk":"0.3.322","bun":"1.x.y","pid":1234}
+{"t":"hello","protocol":1,"gen":7,"sdk":"0.3.357","bun":"1.x.y","pid":1234}
 // Rust → host request, host → Rust response
 {"t":"req","id":17,"op":"query.open","args":{…}}
 {"t":"res","id":17,"ok":true,"result":{…}}          // or "ok":false,"error":{"message":"…","code":"…"}
@@ -222,7 +222,7 @@ rename must never produce an error or an empty chat:
     turned off too (flag checked on the pinned Bun in step 1; the test is in §5).
   - Environment: `cwd = <ppm dir>/sdk-host/`; `env_clear()` plus only `PATH`, `HOME`/`USERPROFILE`,
     `SystemRoot`/`TEMP` on Windows, `LANG`, `PPM_RS_HOME`, `PPM_SDK_HOST_GEN`.
-  - stdin/stdout are piped. Rust waits for `hello` and checks `protocol == 1`, `gen`, and `sdk == "0.3.322"`.
+  - stdin/stdout are piped. Rust waits for `hello` and checks `protocol == 1`, `gen`, and `sdk == "0.3.357"` (the pin in package.json).
   - At every start the host deletes what is left in `claude-mcp-config/`: files of a dead generation.
 - **Health.** `host.ping` every 10 s. Three misses in a row (5 s each) count as a hang: Rust kills the host and
   restarts it. If RSS stays over 1.5 GB for 3 pings while no query is live, Rust recycles the host quietly.
