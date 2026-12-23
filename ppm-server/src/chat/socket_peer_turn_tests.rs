@@ -9,7 +9,8 @@ use super::*;
 
 /// Plays, for each message, the steps its text names: `@@say hello;end;idle;peer;say hi;end-peer@@`. `ask <command>` asks
 /// PPM through `can_use_tool` whether the shell command may run and waits for the answer; `hook <command>` asks through the
-/// `PreToolUse` hook, where an ordinary chat's cards come from.
+/// `PreToolUse` hook, where an ordinary chat's cards come from; `prompt` asks what a CLI behind the SDK host asks before each
+/// turn's `init`.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, re, sys, time, uuid
 
@@ -38,11 +39,14 @@ def play(step):
               "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": rest}}})
         send({"type": "assistant", "session_id": sid, "parent_tool_use_id": None, "uuid": "a-%d" % n,
               "message": {"role": "assistant", "content": [{"type": "text", "text": rest}]}})
-    elif word in ("ask", "hook"):
+    elif word in ("ask", "hook", "prompt"):
         rid = "ask-%s" % rest.replace(" ", "-")
         call = {"tool_name": "Bash", "tool_use_id": "tu-%d" % n}
         if word == "ask":
             call.update({"subtype": "can_use_tool", "input": {"command": rest}})
+        elif word == "prompt":
+            call = {"subtype": "hook_callback", "callback_id": "prompt-turn", "input": {"hook_event_name": "UserPromptSubmit",
+                    "prompt_id": str(uuid.uuid4()), "prompt": "<cross-session-message from=\"uds:x\">do it</cross-session-message>"}}
         else:
             call = {"subtype": "hook_callback", "callback_id": "approve-write",
                     "input": dict(call, hook_event_name="PreToolUse", tool_input={"command": rest})}
@@ -172,12 +176,14 @@ async fn renew_the_token_once_refused(rig: &Rig) {
 /// The reported fault: the CLI was closed at the first word, so the answer was neither shown nor written down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_chat_shows_the_answer_to_another_sessions_message_and_keeps_its_cli() {
-    let mut rig = chat("say hello;end;idle;peer;init;say read it;idle 1;say all of it;end-peer").await;
-    assert_eq!(heard(&mut rig).await, ["text:hello", "done:1", "text:read it", "text:all of it", "done:1"]);
-    rig.commands.send(message("go on", true)).await.unwrap();
-    assert_eq!(heard(&mut rig).await, ["text:carried on", "done:1"]);
-    assert_eq!((starts(&rig), lines(&rig, "prompts").len()), (1, 2), "the same CLI, and nothing sent to it for the turn it opened");
-    rig.task.abort();
+    for opens in ["init", "prompt;init"] {
+        let mut rig = chat(&format!("say hello;end;idle;peer;{opens};say read it;idle 1;say all of it;end-peer")).await;
+        assert_eq!(heard(&mut rig).await, ["text:hello", "done:1", "text:read it", "text:all of it", "done:1"], "{opens}");
+        rig.commands.send(message("go on", true)).await.unwrap();
+        assert_eq!(heard(&mut rig).await, ["text:carried on", "done:1"], "{opens}");
+        assert_eq!((starts(&rig), lines(&rig, "prompts").len()), (1, 2), "{opens}: the same CLI, and nothing sent to it for the turn it opened");
+        rig.task.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -242,10 +248,12 @@ async fn another_sessions_turn_beside_background_work_does_not_act_with_the_user
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_sessions_turn_in_an_idle_chat_does_not_act_with_the_users_word() {
     use crate::assistant::full_mode::TurnOrigin;
-    let mut rig = assistant("ask make build;end;idle;peer;init;ask make install;end-peer").await;
-    assert_eq!(heard(&mut rig).await, ["done:1", "card:make install"]);
-    assert_eq!(origin(&rig, "__assistant__"), Some(TurnOrigin::Session));
-    rig.task.abort();
+    for opens in ["init", "prompt;init"] {
+        let mut rig = assistant(&format!("ask make build;end;idle;peer;{opens};ask make install;end-peer")).await;
+        assert_eq!(heard(&mut rig).await, ["done:1", "card:make install"], "{opens}");
+        assert_eq!(origin(&rig, "__assistant__"), Some(TurnOrigin::Session), "{opens}");
+        rig.task.abort();
+    }
 }
 
 /// Read into the user's running turn: from there on the turn is not only the user's, as with another PPM chat's message.

@@ -124,19 +124,20 @@ pub(crate) enum Idle<T = Value> {
 }
 
 /// Waits for the chat's next command while reading the parked CLI, which is what delivers the answers to `/btw` and
-/// `/context-usage` asked between turns. A CLI that exits is `stream_ended`. Every turn starts with an `init`, so one that
-/// comes here is a turn of the CLI's own; anything of a turn without it (a message, a result, a permission request nobody
-/// can answer) closes the CLI as `idle_output`.
+/// `/context-usage` asked between turns. A CLI that exits is `stream_ended`. Every turn starts with an `init`, and through
+/// the SDK host with the question that names its prompt before it, so one that comes here is a turn of the CLI's own;
+/// anything of a turn without them (a message, a result, a permission request nobody can answer) closes the CLI as
+/// `idle_output`.
 pub(crate) async fn idle_wait<T>(parked: &mut Parked, command: impl Future<Output = Option<T>>) -> Idle<T> {
     tokio::select! {
         cmd = command => Idle::Command(cmd),
         frame = parked.conn.receive() => match frame {
             Err(_) => Idle::Gone("stream_ended"),
-            Ok(f) if matches!(f["type"].as_str(), Some("assistant" | "user" | "result" | "stream_event" | "control_request")) => Idle::Gone("idle_output"),
-            Ok(f) if f["type"] == "system" && f["subtype"] == "init" => {
+            Ok(f) if (f["type"] == "system" && f["subtype"] == "init") || f["request"]["callback_id"] == crate::claude_host::PROMPT_TURN_HOOK => {
                 parked.conn.unread(f);
                 Idle::OwnTurn
             }
+            Ok(f) if matches!(f["type"].as_str(), Some("assistant" | "user" | "result" | "stream_event" | "control_request")) => Idle::Gone("idle_output"),
             Ok(f) if f["type"] == "prompt_suggestion" => Idle::Frame(f),
             // A background task that ends between turns: the chat keeps its end for PPM's own note (ppm/371).
             Ok(f) if f["type"] == "system" && f["subtype"] == "task_notification" => Idle::Frame(f),
