@@ -1905,7 +1905,8 @@ export function useChat(
       // must never match a message another tab sent in the same millisecond.
       const optimisticId = `user-${Date.now()}-${++sendOrdinalRef.current}-${randomId()}`;
       pendingSendsRef.current = pendingSendsRef.current.filter((pending) => Date.now() - pending.sentAt < 60_000);
-      if (opts?.replyTo || turnRefs || taskRefs) pendingSendsRef.current.push({
+      // An edit is kept too: the server refuses one whose message is no longer held for it, and its text comes back.
+      if (opts?.replyTo || turnRefs || taskRefs || opts?.replacesQueued) pendingSendsRef.current.push({
         id: optimisticId, content, encoded: encodedContent, replyTo: opts?.replyTo, turnRefs, sentAt: Date.now(),
         wasIdle: phaseRef.current === "idle",
       });

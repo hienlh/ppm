@@ -2,8 +2,9 @@
 //! marker line names each image sent with it (`[Attached image (contents included in this message): <path>]`, written by
 //! the web's `buildMessageWithAttachments`); the pictures themselves (`images`, and `imagePaths` / `mediaPaths` beside
 //! them) do not come back to the composer. So the edit keeps each original image whose marker line is still in the new
-//! text, and drops one whose line the person deleted. An image added in the edit has its marker in front of the text, so
-//! its payload goes first. The markers are the text's own: nothing is added to the text.
+//! text, and drops one whose line the person deleted. An image with no marker line at all (a photo sent from Telegram)
+//! cannot be deleted from the composer, so it always stays. An image added in the edit has its marker in front of the
+//! text, so its payload goes first. The markers are the text's own: nothing is added to the text.
 
 use serde_json::Value;
 
@@ -23,11 +24,13 @@ fn inline_paths(text: &str) -> Vec<&str> {
 pub(crate) fn keep_images(original: &Value, new: &mut Value) {
     let text = new["content"].as_str().unwrap_or("").to_owned();
     let still = |path: &str| text.contains(&format!("{INLINE_MARKER}{path}]"));
-    let kept: Vec<Value> = inline_paths(original["content"].as_str().unwrap_or(""))
-        .into_iter()
-        .zip(original["images"].as_array().into_iter().flatten())
-        .filter(|(path, _)| still(path))
-        .map(|(_, image)| image.clone())
+    let marked = inline_paths(original["content"].as_str().unwrap_or(""));
+    let images: Vec<&Value> = original["images"].as_array().into_iter().flatten().collect();
+    let kept: Vec<Value> = images
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| marked.get(*i).is_none_or(|path| still(path)))
+        .map(|(_, image)| (*image).clone())
         .collect();
     append(new, "images", kept);
     for key in ["imagePaths", "mediaPaths"] {

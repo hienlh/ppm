@@ -8,7 +8,7 @@
 // Usage: PORT=<odd> PLAYWRIGHT_MODULE=<index.mjs> CHROME=<chrome> PPM_RS_BINARY=<exe> PPM_RS_WEB=<dist/web> node queued-message-edit-in-place-e2e.mjs <out dir>
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -148,7 +148,8 @@ try {
     await waitFor("replaced", () => entry(tab, "at 390px"));
     const q = lastQueue(tab);
     assert.equal(q.length, 2, "one entry for it, not two: " + JSON.stringify(q));
-    assert.equal(entry(tab, "at 390px").id, first, "the same message, in its place");
+    assert.equal(q.findIndex((e) => String(e.content).includes("at 390px")), 0, "in its place");
+    assert.notEqual(entry(tab, "at 390px").id, first, "under a new id, which the CLI has not been told to cancel");
     assert.equal(entry(tab, "at 390px").content, "Please also check the phone layout at 390px.", "exactly the typed text");
     assert.ok(!entry(tab, "at 390px").editing);
     await waitFor("the banner is gone", async () => (await banner(a.pg).count()) === 0);
@@ -179,21 +180,29 @@ Check this screenshot.`, images: [{ data: png, mediaType: "image/png" }], imageP
     await composer(a.pg).press("Enter");
     await waitFor("replaced", () => entry(tab, "top left corner"));
     const edited = entry(tab, "top left corner");
-    assert.equal(edited.id, shot.id, "in its place");
+    assert.notEqual(edited.id, shot.id, "under a new id");
     assert.equal(edited.imageCount, 1, "the image stays: " + JSON.stringify(edited));
     assert.equal(edited.content.split(marker).length - 1, 1, "its marker once, not doubled: " + edited.content);
     await a.ctx.close();
     ok("an edited message keeps its image, and its marker once");
   }
 
-  // 3. The editing tab closing puts it back to waiting.
+  // 3. The editing tab closing gives nothing up: the message stays held until Send, a Cancel from any tab, or the limit.
   {
     const a = await page(url);
     await row(a.pg, "tablet one").locator('[aria-label="Edit queued message"]').click();
     await waitFor("held for the edit", () => entry(tab, "tablet one")?.editing === true);
+    await a.pg.waitForTimeout(1600); // the draft's debounced save
     await a.ctx.close();
-    await waitFor("back to waiting when its tab went", () => entry(tab, "tablet one") && !entry(tab, "tablet one").editing);
-    ok("closing the editing tab puts the message back to waiting");
+    await new Promise((r) => setTimeout(r, 3000));
+    assert.equal(entry(tab, "tablet one")?.editing, true, "still held after its tab went");
+    const b = await page(url);
+    await waitFor("the other tab shows the edit", async () => (await banner(b.pg).getAttribute("data-status").catch(() => null)) === "editing");
+    await banner(b.pg).getByRole("button", { name: "Cancel edit" }).click();
+    await waitFor("back to waiting on another tab's Cancel", () => entry(tab, "tablet one") && !entry(tab, "tablet one").editing);
+    await b.pg.waitForTimeout(1600);
+    await b.ctx.close();
+    ok("closing the editing tab keeps the message held; another tab's Cancel puts it back");
   }
 
   // 4. A reload of the editing tab takes the edit back, with the edited text. (Opening the chat again may already
@@ -232,11 +241,73 @@ Check this screenshot.`, images: [{ data: png, mediaType: "image/png" }], imageP
     await composer(a.pg).fill("Codex, also update the README and the CHANGELOG.");
     await composer(a.pg).press("Enter");
     await waitFor("replaced on Codex", () => entry(ctab, "CHANGELOG"));
-    assert.equal(entry(ctab, "CHANGELOG").id, id);
-    assert.equal(lastQueue(ctab).length, 1);
+    assert.notEqual(entry(ctab, "CHANGELOG").id, id);
+    assert.equal(lastQueue(ctab).length, 1, "replaced, not added");
     await a.pg.screenshot({ path: join(out, "edit-codex-desktop-replaced.png") });
     await a.ctx.close();
     ok("Codex: the edit replaces the queued message in place");
+  }
+
+  // 6. A socket drop and reconnect while the chat is idle, at both widths: the message stays held (nothing is sent),
+  // the tab that comes back takes the edit up, and the CLI then reads the edited text once and the original never.
+  const inputs = () => (existsSync(join(cli, "inputs.jsonl")) ? readFileSync(join(cli, "inputs.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  for (const [device, width, height] of [["desktop", 1440, 900], ["phone-390", 390, 844]]) {
+    const idle = await chat("claude", "Idle " + device);
+    const itab = await open(idle, "claude");
+    const original = `The original words, ${device}.`, edited = `The edited words, ${device}.`;
+    itab.send({ type: "message", content: "HOLD 6", clientMessageId: crypto.randomUUID() });
+    await waitFor(device + ": the turn runs", () => itab.frames.some((f) => f.type === "phase_changed" && f.phase !== "idle"));
+    itab.send({ type: "message", content: original, clientMessageId: crypto.randomUUID() });
+    await waitFor(device + ": queued", () => entry(itab, original));
+    const iurl = `${base}/project/alpha/chat/claude/${idle}`;
+    const a = await page(iurl, width, height);
+    await row(a.pg, original).locator('[aria-label="Edit queued message"]').click();
+    await waitFor(device + ": held for the edit", () => entry(itab, original)?.editing === true);
+    await waitFor(device + ": the chat is idle", () => itab.frames.filter((f) => f.type === "phase_changed").at(-1)?.phase === "idle", 30000);
+    await a.pg.waitForTimeout(1600); // the draft's debounced save
+    await a.ctx.close(); // the socket drops
+    await new Promise((r) => setTimeout(r, 4000));
+    assert.equal(entry(itab, original)?.editing, true, device + ": still held while idle");
+    assert.ok(!inputs().some((i) => i.sid === idle && i.text.includes(original)), device + ": the original was not sent");
+    const b = await page(iurl, width, height); // the reconnect
+    await waitFor(device + ": the edit is taken up again", async () => (await banner(b.pg).getAttribute("data-status").catch(() => null)) === "editing");
+    assert.equal(await composer(b.pg).inputValue(), original, device + ": the draft has the text");
+    await b.pg.screenshot({ path: join(out, `edit-${device}-after-reconnect.png`) });
+    await composer(b.pg).fill(edited);
+    await composer(b.pg).press("Enter");
+    await waitFor(device + ": the CLI reads the edit", () => inputs().some((i) => i.sid === idle && i.text.includes(edited)), 30000);
+    await new Promise((r) => setTimeout(r, 2000));
+    const read = inputs().filter((i) => i.sid === idle);
+    assert.equal(read.filter((i) => i.text.includes(edited)).length, 1, device + ": the edit once");
+    assert.ok(!read.some((i) => i.text.includes(original)), device + ": the original never");
+    assert.equal(await composer(b.pg).inputValue(), "", device + ": the composer is empty after Send");
+    await b.ctx.close();
+    ok(device + ": a socket drop while idle keeps the edit; after the reconnect the CLI reads only the edit");
+  }
+
+  // 7. Send while the tab is offline, after another tab cancelled the edit: refused, nothing added, the text comes back.
+  {
+    const off = await chat("claude", "Offline");
+    const otab = await open(off, "claude");
+    otab.send({ type: "message", content: "HOLD 600", clientMessageId: crypto.randomUUID() });
+    await waitFor("the turn runs", () => otab.frames.some((f) => f.type === "phase_changed" && f.phase !== "idle"));
+    otab.send({ type: "message", content: "Waiting words.", clientMessageId: crypto.randomUUID() });
+    await waitFor("queued", () => entry(otab, "Waiting words."));
+    const a = await page(`${base}/project/alpha/chat/claude/${off}`);
+    await row(a.pg, "Waiting words.").locator('[aria-label="Edit queued message"]').click();
+    await waitFor("held for the edit", () => entry(otab, "Waiting words.")?.editing === true);
+    await a.ctx.setOffline(true);
+    await composer(a.pg).fill("Offline edit.");
+    await composer(a.pg).press("Enter");
+    otab.send({ type: "queue_edit_cancel", id: entry(otab, "Waiting words.").id });
+    await waitFor("cancelled from another tab", () => !entry(otab, "Waiting words.").editing);
+    await a.ctx.setOffline(false);
+    await waitFor("the text comes back", async () => (await composer(a.pg).inputValue()).includes("Offline edit."), 45000);
+    await a.pg.waitForTimeout(1500);
+    assert.ok(!lastQueue(otab).some((e) => String(e.content).includes("Offline edit.")), "nothing was added");
+    assert.equal(lastQueue(otab).length, 1, "only the original waits");
+    await a.ctx.close();
+    ok("Send while offline after the edit was cancelled elsewhere is refused and the text comes back");
   }
 
   writeFileSync(join(out, "result.json"), JSON.stringify({ ok: true, passed: results }, null, 2));
