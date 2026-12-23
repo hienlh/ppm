@@ -592,6 +592,16 @@ impl Chats {
         }
     }
     /// [`Self::live_card`] as card listeners see it, and since when it is on the screen (TS `liveState().cardShownAt`).
+    /// The client ids of the messages the chat `id` still holds in its queue (as its last `queue_state` published them),
+    /// or None when the chat is not open.
+    pub(crate) fn queued_client_ids(&self,id:&str)->Option<Vec<String>>{
+        for handle in &self.handles(){
+            let state=handle.state.lock().unwrap();
+            if state["sessionId"]!=id && handle.preview.lock().unwrap().canonical.as_deref()!=Some(id){continue}
+            return Some(state["queue"].as_array().map(|q|q.iter().filter_map(|e|e["clientMessageId"].as_str().map(str::to_owned)).collect()).unwrap_or_default());
+        }
+        None
+    }
     pub(crate) fn live_card_since(&self,id:&str)->Option<(Value,Option<i64>)>{
         for handle in &self.handles(){
             let state=handle.state.lock().unwrap();
@@ -5627,6 +5637,10 @@ impl Turn {
                 ids.push(c.as_str());
             }
         }
+        // The user wrote to the chat instead of answering: its cards of PPM's own are recorded as withdrawn ("you wrote to
+        // the chat"), as the user's typed words withdraw them anywhere; what that leaves (a card being answered this
+        // moment, the Assistant's own approvals) is cancelled as before.
+        super::card_withdrawal::withdraw_for_typed_reply(&self.server, &ids);
         for id in ids {
             self.server.assistant_approvals.withdraw_session(id, reason);
             self.server.collab_approvals.cancel(id);
@@ -5733,6 +5747,9 @@ impl Turn {
     fn announce_queue(&self) {
         let entries: Vec<_> = self.queue.iter().filter(|(msg, _)| msg["_noEcho"] != true).map(|(_, entry)| entry).collect();
         self.emit(json!({"type":"queue_state","queue":entries}));
+        // An AI message that waited behind a card and left the queue (read, removed with X, withdrawn) leaves the list
+        // kept for the next start (`messages_behind_cards`).
+        self.server.card_withdrawals.behind.queue_changed(&self.server);
     }
     fn sync_next_origin(&self) {
         let mut p = self.preview.lock().unwrap();

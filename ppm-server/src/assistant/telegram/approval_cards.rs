@@ -1373,11 +1373,11 @@ mod tests {
         assert_eq!(r.press(&Rig::code(&r.sent_buttons(0), "Deny")).await, "This card is no longer waiting.");
     }
 
-    /// TS `withdrawnCardNote`: a card withdrawn because a message reached its chat says so, both when it closes and to a
+    /// TS `withdrawnCardNote`: a card withdrawn because the user wrote to its chat says so, both when it closes and to a
     /// late press; any other card that left reads as before.
     #[tokio::test]
     async fn a_withdrawn_card_says_why_when_it_closes_and_to_a_late_press() {
-        let note = "This card was withdrawn when a new message reached the chat, so nothing was done. If the chat still needs it, it asks again with a new card.";
+        let note = "This card was withdrawn when the user wrote to the chat, so nothing was done. If the chat still needs it, it asks again with a new card.";
         // Closed by the chat engine (`ApprovalResolved` after the withdrawal).
         let r = rig();
         r.cards.shown("5", "s1", &bash("r1", "ls"));

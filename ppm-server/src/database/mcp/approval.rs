@@ -439,5 +439,13 @@ mod card_end_tests {
         assert!(why.contains("did not answer"), "{why}");
         assert!(!s.db_approvals.has(&id));
         assert_eq!(resolved_for_test(&id), vec![("expired", false)]);
+
+        // 5. The user types a reply instead of answering (a reply that supersedes the chat's approvals): withdrawn, as the
+        //    user's words withdraw it anywhere; never "request ended".
+        let task = ask_once("DELETE FROM e");
+        let id = pending(&s, target).await;
+        assert_eq!(crate::chat::card_withdrawal::withdraw_for_typed_reply(&s, &[target]).withdrawn, vec![id.clone()]);
+        assert!(task.await.unwrap().unwrap_err().1.starts_with("Interrupted: The user wrote to this chat"));
+        assert_eq!(resolved_for_test(&id), vec![("withdrawn", false)]);
     }
 }

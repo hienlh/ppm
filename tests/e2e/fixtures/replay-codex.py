@@ -441,6 +441,7 @@ for line in sys.stdin:
                     withdrawn=" That holds for PPM's own cards too (a session tool's card, a database change, a vault unlock): your message never withdraws one, and `waitingBehindCard` in the result says which card your message waits behind. That chat stays blocked until the user answers the card or it times out, so tell the user which card holds it and that it needs their answer."
                     for tool in ("send_to_session","create_session"):
                         wait=rust_defs.get(tool,{}).get("inputSchema",{}).get("properties",{}).get("wait",{})
+                        wait["description"]=wait.get("description","").replace("Your message waits in that session's queue and is read once the user has answered, so do not send it again while it waits; a PPM restart before then drops it unread, and PPM tells you after the restart so you can send it again.",'Your message is not lost: that session goes on with it once the user has answered, so do not send it again unless the user stops that session instead.')
                         if wait.get("description","").endswith(withdrawn):
                             wait["description"]=wait["description"][:-len(withdrawn)]
                         else:

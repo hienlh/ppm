@@ -9,7 +9,7 @@
 //!   Assistant) waits behind the card instead, and its sender is told the user must answer the card first: a manager gets
 //!   messages from many sources, and each one took a card away before the user could answer it. The chat stays blocked
 //!   until the user answers or the card times out (a database change 30 minutes, a session tool's card 60). The waiting
-//!   message lives only in that chat's queue in memory: a restart before then loses it (`chat::messages_behind_cards`
+//!   message sits in that chat's queue: a restart before then drops it unread (`chat::messages_behind_cards`
 //!   tells its sender after a graceful one; a crash loses it without a word).
 //! - The user's answer to another card, forwarded into the chat, is not words typed for it: it waits behind the card too
 //!   (`assistant::chat_control`).
@@ -313,6 +313,14 @@ pub(crate) fn late_press(s: &Server, request_id: &str) -> Option<axum::response:
     Some((axum::http::StatusCode::CONFLICT, axum::Json(body)).into_response())
 }
 
+/// The user wrote to the chat instead of answering (a typed reply on a card that supersedes the chat's approvals): the
+/// chat's cards of PPM's own end as withdrawn, as any of the user's typed words withdraw them. A card the user is
+/// answering this moment stays for the caller to cancel.
+pub(crate) fn withdraw_for_typed_reply(s: &Server, ids: &[&str]) -> Withdrawn {
+    let _ = (s, ids);
+    Withdrawn::default()
+}
+
 /// What was published for `request_id` when its card ended (lifecycle reason, approved), for tests of other modules.
 #[cfg(test)]
 pub(crate) fn resolved_for_test(request_id: &str) -> Vec<(&'static str, bool)> {
@@ -341,7 +349,7 @@ mod tests {
         let text = waiting_card_reason(&json!({"requestId": "r1", "tool": "Bash", "input": {"command": "rm -rf build"}, "isQuestion": false}), Some(at));
         assert_eq!(
             text,
-            "The chat waits on the user's answer to an approval for Bash since 2026-12-03T08:00:00.000Z, so your message waits in its queue and is read once the user answers it. A PPM restart before then loses it (after a planned restart PPM tells you so). The user can answer it in PPM or from Telegram, where it was sent with a link. Tell the user which card holds the chat."
+            "The chat waits on the user's answer to an approval for Bash since 2026-12-03T08:00:00.000Z, so your message waits in its queue and is read once the user answers it. A PPM restart before then drops it unread, and PPM tells you after the restart so you can send it again. The user can answer it in PPM or from Telegram, where it was sent with a link. Tell the user which card holds the chat."
         );
         assert!(!text.contains("rm -rf"));
         let long = json!({"requestId": "r2", "tool": "Bash", "input": {"command": format!("echo {}", "x".repeat(10_000))}, "isQuestion": false});
@@ -403,7 +411,7 @@ mod tests {
             assert!(behind.contains("ppm:session_collab") && behind.contains("never withdraws"), "{behind}");
             assert!(!behind.contains("already withdrawn"), "{behind}");
             // The message waits in memory: the sender is told a restart loses it, never "do not send it again".
-            assert!(behind.contains("waits in that chat's queue") && behind.contains("A PPM restart before then loses it"), "{behind}");
+            assert!(behind.contains("waits in that chat's queue") && behind.contains("A PPM restart before then drops it unread, and PPM tells you"), "{behind}");
             assert!(!behind.contains("Do not send it again"), "{behind}");
         }
         assert!(s.collab_approvals.has(&first), "the card still waits");

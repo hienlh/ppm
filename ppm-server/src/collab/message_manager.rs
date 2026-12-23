@@ -225,11 +225,13 @@ pub(crate) async fn send(s: &Server, caller: &str, target: &str, text: &str, abo
                 target_ids: vec![to.id.clone(), to.original.clone()],
                 target_project: to.project.clone(),
                 target_title: to.title.clone(),
+                delivery_id: delivery.clone(),
                 card_request_id: card.request_id,
                 card_kind: card.kind.into(),
                 card_title: card.title,
                 text_start: crate::chat::messages_behind_cards::text_start(&m.text),
                 at: crate::notifications::now_ms(),
+                seen: false,
             });
         }
     }
