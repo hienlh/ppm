@@ -1,5 +1,5 @@
 /**
- * ppm/175: a compact tool row's output has a default size and an Expand control, and an MCP tool's
+ * ppm/175: a tool line's output has a default size and an Expand control, and an MCP tool's
  * block array reads as its text. Before, one long line (a JSON string) was a single "line" for the
  * preview, so the box grew with the output, showed `\n` as two characters, and offered no Expand.
  */
@@ -11,9 +11,8 @@ afterAll(() => uninstallDom());
 
 const lib = await import("../../src/web/lib/tool-row");
 const { ToolCard } = await import("../../src/web/components/chat/tool-cards");
-const { useSettingsStore } = await import("../../src/web/stores/settings-store");
+const { forgetToolChoices } = await import("../../src/web/lib/tool-choices");
 const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
-const realCompactRows = useSettingsStore.getState().compactToolRows;
 const realViewMode = useChatViewMode.getState().mode;
 
 const tool = { type: "tool_use", tool: "mcp__slack__conversations_replies", toolUseId: "t1", input: { channel_id: "C1" } } as never;
@@ -39,40 +38,43 @@ describe("a tool row's output size", () => {
   let view: Mounted | null = null;
   // Verbose mode opens every block; a file that ran before this one must not decide that for us.
   beforeEach(() => {
-    useSettingsStore.setState({ compactToolRows: true });
     useChatViewMode.setState({ mode: "normal" });
   });
   afterEach(async () => {
     await view?.unmount();
     view = null;
-    useSettingsStore.setState({ compactToolRows: realCompactRows });
+    forgetToolChoices();
     useChatViewMode.setState({ mode: realViewMode });
   });
 
-  const pre =() => document.querySelector("[data-tool-output] pre") as HTMLElement;
+  const show = async (output: string) => {
+    view = await mount(<ToolCard tool={tool} result={result(output)} completed />);
+    await click(document.querySelector("[data-tool-row] .tl-row")!);
+  };
+  const pre = () => document.querySelector("[data-tool-output] pre") as HTMLElement;
   const button = (label: RegExp) => [...document.querySelectorAll("[data-tool-output] button")].find((b) => label.test(b.textContent ?? "")) ?? null;
 
   it("shows blocks as text, not as JSON with literal \\n", async () => {
-    view = await mount(<ToolCard tool={tool} result={result(BLOCKS)} completed />);
+    await show(BLOCKS);
     expect(pre().textContent).not.toContain('"type"');
     expect(pre().textContent).not.toContain("\\n");
     expect(pre().textContent!.startsWith("MsgID,UserID,Text\n0,U0")).toBe(true);
   });
 
   it("folds a long output to a default size and Expand shows all of it", async () => {
-    view = await mount(<ToolCard tool={tool} result={result(BLOCKS)} completed />);
+    await show(BLOCKS);
     expect(pre().textContent!.length).toBeLessThanOrEqual(lib.PREVIEW_CHARS.desktop + 1);
-    expect(pre().className).not.toContain("max-h-80");
+    expect(pre().className).not.toContain("max-h-96");
     await click(button(/more lines/));
     expect(pre().textContent).toBe(CSV);
-    expect(pre().className).toContain("max-h-80");
+    expect(pre().className).toContain("max-h-96");
     await click(button(/Show less/));
     expect(pre().textContent!.length).toBeLessThanOrEqual(lib.PREVIEW_CHARS.desktop + 1);
   });
 
   it("folds one very long line too, and says how many characters it holds", async () => {
     const line = "y".repeat(5000);
-    view = await mount(<ToolCard tool={tool} result={result(line)} completed />);
+    await show(line);
     expect(pre().textContent!.length).toBeLessThanOrEqual(lib.PREVIEW_CHARS.desktop + 1);
     const expand = button(/Show all/)!;
     expect(expand.textContent).toContain("5,000 characters");
@@ -81,13 +83,13 @@ describe("a tool row's output size", () => {
   });
 
   it("keeps a short output as it is, with no Expand", async () => {
-    view = await mount(<ToolCard tool={tool} result={result("one\ntwo")} completed />);
+    await show("one\ntwo");
     expect(pre().textContent).toBe("one\ntwo");
     expect(button(/more lines|Show all|Show less/)).toBeNull();
   });
 
   it("brings the raw JSON back on request", async () => {
-    view = await mount(<ToolCard tool={tool} result={result(BLOCKS)} completed />);
+    await show(BLOCKS);
     await click(button(/Show raw/));
     expect(pre().textContent).toContain('"type":"text"');
     await click(button(/Show text/));

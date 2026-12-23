@@ -24,13 +24,17 @@ function stripTeammateMessages(text: string): string {
  * Wrapper: delegates to shared MarkdownRenderer with code actions enabled. `rawHtml={false}`
  * for content that came from a system tag rather than from the user or the model.
  */
-export function MarkdownContent({ content, projectName, isStreaming, rawHtml }: { content: string; projectName?: string; isStreaming?: boolean; rawHtml?: boolean }) {
+export function MarkdownContent({ content, projectName, isStreaming, rawHtml, chat = true }: {
+  content: string; projectName?: string; isStreaming?: boolean; rawHtml?: boolean;
+  /** Off for a box that shows Markdown outside the conversation's own text, such as a plan to approve. */
+  chat?: boolean;
+}) {
   const cleaned = stripTeammateMessages(content);
   if (!cleaned) return null;
   return (
     <RenderErrorBoundary fallbackContent={cleaned}>
       <Suspense fallback={<div className="animate-pulse h-4 bg-muted rounded" />}>
-        <MarkdownRenderer content={cleaned} projectName={projectName} codeActions isStreaming={isStreaming} rawHtml={rawHtml} />
+        <MarkdownRenderer content={cleaned} projectName={projectName} codeActions isStreaming={isStreaming} rawHtml={rawHtml} chat={chat} />
       </Suspense>
     </RenderErrorBoundary>
   );

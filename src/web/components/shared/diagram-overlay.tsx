@@ -8,7 +8,7 @@ const ZOOM_STEP = 0.25;
 
 /** Global diagram lightbox overlay with zoom & pan — mount once in app root */
 export function DiagramOverlay() {
-  const { svg, close } = useDiagramOverlay();
+  const { svg, themed, close } = useDiagramOverlay();
   const containerRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -129,7 +129,7 @@ export function DiagramOverlay() {
           }}
         >
           <div
-            className="mermaid-overlay-content bg-white rounded-lg p-6 shadow-2xl [&_svg]:max-w-full [&_svg]:h-auto"
+            className={`mermaid-overlay-content ${themed ? "bg-panel-2" : "bg-white"} rounded-lg p-6 shadow-2xl [&_svg]:max-w-full [&_svg]:h-auto`}
             dangerouslySetInnerHTML={{ __html: svg }}
           />
         </div>

@@ -30,7 +30,7 @@ import { resolveReplyMessage } from "./message-reply-reference";
 import { BackToLatestPill } from "./back-to-latest-pill";
 import { HistoryWindowSpinner, LoadErrorBanner, LoadingOlderNotice } from "./history-window-status";
 import { flashRow } from "./flash-row";
-import { attrSelector, firstVisibleRow, restoreRow, turnStartAt, type RowAnchor } from "./scroll-row-anchor";
+import { attrSelector, firstVisibleRow, restoreRow, rowContentTop, turnStartAt, type RowAnchor } from "./scroll-row-anchor";
 
 export interface HistoryWindowHandle {
   /** Land on a turn the window holds; false when it does not hold it. */
@@ -53,7 +53,7 @@ function rendered(m: { role: string; content: string; events?: unknown[] }): boo
 }
 
 /** Memoised: the live list underneath re-renders on every streamed token, and nothing here changes with it. */
-export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, controls, canMerge, onMerge, onBackToLatest, liveActivity, projectName, sessionId, providerId, handleRef }: {
+export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, controls, canMerge, onMerge, onBackToLatest, liveActivity, isStreaming, projectName, sessionId, providerId, handleRef }: {
   view: WindowView;
   controls: Pick<HistoryWindowControls, "loadOlder" | "loadNewer" | "retry">;
   /** The live list now holds the window's last turn whole (`canMergeToLive`). */
@@ -62,6 +62,8 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
   onMerge: (anchor: MergeAnchor | null) => boolean;
   onBackToLatest: () => void;
   liveActivity: boolean;
+  /** The live chat has a turn running. */
+  isStreaming: boolean;
   projectName?: string;
   sessionId?: string;
   providerId?: string;
@@ -77,6 +79,14 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
   const pin = useScrollAnchorPin(scrollEl, () => setUnpins((n) => n + 1), undefined, READING_ANCHOR);
   useHistoryWindowFocus(scrollEl);
   const rows = useMemo(() => view.messages.filter(rendered), [view.messages]);
+  // The page is read once, so a turn it read as running ends without it being told.
+  const endedTurns = useRef(new Set<string>());
+  const pageTurns = new Map<string, "running" | "unknown">();
+  for (const turn of view.turns) {
+    if (turn.status !== "running") continue;
+    if (!isStreaming) endedTurns.current.add(turn.turnId);
+    pageTurns.set(turn.turnId, endedTurns.current.has(turn.turnId) ? "unknown" : "running");
+  }
   const flashCleanup = useRef<(() => void) | null>(null);
   useEffect(() => () => flashCleanup.current?.(), []);
 
@@ -147,7 +157,7 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
       const pinned = pin.pinned();
       const turnId = pinned?.dataset.turnStart;
       const anchor: MergeAnchor | null = pinned && turnId
-        ? { key: turnId, offset: pinned.getBoundingClientRect().top - el.getBoundingClientRect().top, pinned: true }
+        ? { key: turnId, offset: rowContentTop(pinned) - el.getBoundingClientRect().top, pinned: true }
         : (() => { const at = turnStartAt(el); return at ? { ...at, pinned: false } : null; })();
       if (onMerge(anchor)) return;
     }
@@ -180,6 +190,7 @@ export const ChatHistoryWindow = memo(function ChatHistoryWindow({ view, control
             userOrdinals={NO_ORDINALS}
             userOrdinalOffset={0}
             isStreaming={false}
+            pageTurns={pageTurns}
             projectName={projectName}
             sessionId={sessionId}
             providerId={providerId}

@@ -131,6 +131,7 @@ export default function AgentSessionWindowContent({ payload }: WindowContentProp
           events={events}
           projectName={p.projectName}
           variant="window"
+          running={running}
           className="flex-1 min-h-0 overflow-y-auto px-3 py-2 space-y-1"
         />
       )}

@@ -18,21 +18,19 @@ const BLOCKS = [{ type: "text", text: "MsgID,UserID\n1,U1" }, { type: "text", te
 const MCP_OUTPUT = JSON.stringify(BLOCKS);
 
 const { useChatViewMode } = await import("../../src/web/stores/chat-view-mode-store");
-const { useSettingsStore } = await import("../../src/web/stores/settings-store");
+const { forgetToolChoices } = await import("../../src/web/lib/tool-choices");
 
-// Stores are process-wide under `bun test tests/web`: pin what this file's cards read (the row look, normal view mode),
+// Stores are process-wide under `bun test tests/web`: pin what this file's cards read (normal view mode),
 // whatever a file that ran before it left, and put back what it found.
-const realCompactRows = useSettingsStore.getState().compactToolRows;
 const realViewMode = useChatViewMode.getState().mode;
 let view: Mounted | null = null;
 beforeEach(() => {
-  useSettingsStore.setState({ compactToolRows: true });
   useChatViewMode.setState({ mode: "normal" });
 });
 afterEach(async () => {
   await view?.unmount();
   view = null;
-  useSettingsStore.setState({ compactToolRows: realCompactRows });
+  forgetToolChoices();
   useChatViewMode.setState({ mode: realViewMode });
 });
 
@@ -57,16 +55,8 @@ it("opens an MCP tool's block array, sent as text, without tripping the message'
   expect([...shown.querySelectorAll("pre")].at(-1)?.textContent).toBe("MsgID,UserID\n1,U1\n\ntwo");
 });
 
-it("the array itself, as 6b2b97cf sent it, is what tripped it", async () => {
-  // React reports the render error it caught; it is the point of this case, not noise.
-  const quiet = spyOn(console, "error").mockImplementation(() => {});
-  try {
-    const shown = await openCard(BLOCKS);
-    // Guards the crash path itself: this card still throws on a raw array (`output.split`), and the boundary is what keeps
-    // that from replacing the whole answer. If the card is ever made to accept an array, delete this case with that change;
-    // while it fails, the server must keep sending the text form the first case draws (`tool_result_output`).
-    expect(shown.querySelector('[data-testid="boundary-fallback"]')).not.toBeNull();
-  } finally {
-    quiet.mockRestore();
-  }
+it("reads the array itself as its text too, instead of breaking the message", async () => {
+  const shown = await openCard(BLOCKS);
+  expect(shown.querySelector('[data-testid="boundary-fallback"]')).toBeNull();
+  expect([...shown.querySelectorAll("pre")].at(-1)?.textContent).toBe("MsgID,UserID\n1,U1\n\ntwo");
 });

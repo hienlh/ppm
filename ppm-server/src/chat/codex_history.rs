@@ -294,7 +294,7 @@ enum Mapped {
     User(String),
     Assistant(String),
     Events(Vec<Value>),
-    Subagent { thread_id: String, path: String, done: bool },
+    Subagent { thread_id: String, path: String, done: bool, interrupted: bool },
     Ignore,
 }
 
@@ -480,7 +480,7 @@ fn map_item(item: &Value) -> Mapped {
         if let Some(thread_id) = named("agent_thread_id", "agentThreadId") {
             let path = named("agent_path", "agentPath").unwrap_or_else(|| "subagent".into());
             let k = js_str_or(field(item, "kind").unwrap_or(&Value::Null), "");
-            return Mapped::Subagent { thread_id, path, done: k == "completed" || k == "failed" };
+            return Mapped::Subagent { thread_id, path, done: k == "completed" || k == "failed", interrupted: k == "interrupted" };
         }
     }
     match kind {
@@ -539,8 +539,12 @@ pub(crate) struct SubagentTranscript {
     final_text: String,
 }
 
-fn subagent_tool_use(thread_id: &str, path: &str, transcript: Option<&SubagentTranscript>) -> Value {
+fn subagent_tool_use(thread_id: &str, path: &str, transcript: Option<&SubagentTranscript>, interrupted: bool) -> Value {
     let mut event = obj(vec![("type", json!("tool_use")), ("tool", json!("Agent")), ("input", json!({"description": path})), ("toolUseId", json!(format!("subagent-{thread_id}")))]);
+    // Without it the card cannot tell an agent that was stopped from one that has not reported.
+    if interrupted {
+        event.insert("interrupted".into(), json!(true));
+    }
     if let Some(t) = transcript {
         if !t.events.is_empty() {
             event.insert("children".into(), Value::Array(t.events.clone()));
@@ -728,13 +732,13 @@ impl Steps<'_> {
                         self.flush_assistant(&text, &ts);
                     }
                     Mapped::Events(events) => self.pending.extend(events),
-                    Mapped::Subagent { thread_id, path, done } => {
+                    Mapped::Subagent { thread_id, path, done, interrupted } => {
                         if !self.subagents.contains_key(&thread_id) {
                             let loaded = (self.load)(&thread_id);
                             self.subagents.insert(thread_id.clone(), loaded);
                         }
                         let transcript = self.subagents.get(&thread_id).and_then(Option::as_ref);
-                        let event = if done { subagent_tool_result(&thread_id, &path, transcript) } else { subagent_tool_use(&thread_id, &path, transcript) };
+                        let event = if done { subagent_tool_result(&thread_id, &path, transcript) } else { subagent_tool_use(&thread_id, &path, transcript, interrupted) };
                         self.pending.push(event);
                     }
                     Mapped::Ignore => {}
@@ -1606,11 +1610,11 @@ impl RolloutTailParser {
                             self.push(&mut out, ev, ts);
                         }
                     }
-                    Mapped::Subagent { thread_id, path, done } => {
+                    Mapped::Subagent { thread_id, path, done, interrupted } => {
                         if !links.contains(&thread_id) {
                             links.push(thread_id.clone());
                         }
-                        let ev = if done { subagent_tool_result(&thread_id, &path, None) } else { subagent_tool_use(&thread_id, &path, None) };
+                        let ev = if done { subagent_tool_result(&thread_id, &path, None) } else { subagent_tool_use(&thread_id, &path, None, interrupted) };
                         self.push(&mut out, ev, ts);
                     }
                     Mapped::Ignore => {}
