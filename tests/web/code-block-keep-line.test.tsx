@@ -137,6 +137,25 @@ describe("holdReadingLine", () => {
     holdReadingLine(l.block)!();
     expect(heard).toEqual(["scroller"]);
   });
+
+  it("says the view moved off the bottom only when the change added to what was below it", () => {
+    let n = 1;
+    let below = 112;
+    const l = build("line", TEXTS, () => wrapping(n));
+    Object.defineProperties(l.scroller, { clientHeight: { value: 600 }, scrollHeight: { get: () => l.scroller.scrollTop + 600 + below } });
+    const told: boolean[] = [];
+    l.scroller.addEventListener(READER_HELD_EVENT, (e) => told.push((e as CustomEvent<boolean>).detail));
+    for (const added of [0, 300]) {
+      n = 1;
+      below = 112;
+      readAt(l, 10, 5);
+      const put = holdReadingLine(l.block)!;
+      n = 2;
+      below += added;
+      put();
+    }
+    expect(told).toEqual([false, true]);
+  });
 });
 
 describe("Wrap on the block", () => {

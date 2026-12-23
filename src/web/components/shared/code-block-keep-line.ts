@@ -9,7 +9,8 @@ import { scrollParent } from "@/lib/reveal-in-scroll-list";
 
 /**
  * Sent to the scroller itself (it does not bubble) once a block has put the reader's line back, so
- * what keeps a place or follows the bottom there takes this one.
+ * what keeps a place or follows the bottom there takes this one. `detail` is true when that left
+ * the view farther from the bottom than the change found it.
  */
 export const READER_HELD_EVENT = "ppm:reader-held";
 
@@ -48,6 +49,10 @@ export function holdReadingLine(block: HTMLElement): (() => void) | null {
   // A folded block keeps its height, and its lines are clipped inside it.
   if (pre.scrollHeight > pre.clientHeight + 1) return null;
 
+  const toBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  // A chat that is following can be a paragraph behind at this moment, so the change is judged by
+  // what it adds to this, not by whether the view is at the bottom.
+  const wasToBottom = toBottom();
   const edge = bar.getBoundingClientRect().bottom;
   const lines = linesOf(pre);
   const index = firstBelow(lines, edge);
@@ -68,6 +73,6 @@ export function holdReadingLine(block: HTMLElement): (() => void) | null {
   return () => {
     const drift = place() - want;
     if (Math.abs(drift) >= 0.5) scroller.scrollTop += drift;
-    scroller.dispatchEvent(new CustomEvent(READER_HELD_EVENT));
+    scroller.dispatchEvent(new CustomEvent(READER_HELD_EVENT, { detail: toBottom() > wasToBottom + 1 }));
   };
 }
