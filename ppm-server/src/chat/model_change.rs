@@ -35,7 +35,7 @@ pub(crate) fn current(db: &Connection, ai: &Value, session: &str, provider: &str
 
 /// A model id without the `[1m]` suffix the context-size choice adds.
 fn bare(model: &str) -> &str {
-    model.strip_suffix("[1m]").unwrap_or(model)
+    super::claude_spawn::strip_1m(model)
 }
 
 /// Whether a Claude chat's provider offers `model` (the list the chat footer offers).

@@ -935,6 +935,8 @@ fn agent_request(prompt: &str, model: Option<&str>) -> crate::chat::internal_tur
     request.mode = Some("plan".into());
     request.model = model.filter(|m| !m.is_empty()).map(str::to_owned);
     request.no_ppm_tools = true;
+    // A proxied request names any model a client asks for; it never gets the 1M window added (`claude_spawn::cli_model`).
+    request.one_m_context = Some(false);
     request
 }
 
@@ -1851,7 +1853,8 @@ while True:
         assert_eq!((m["_internalOrigin"].as_str(), m["permissionMode"].as_str(), m["model"].as_str()), (Some("proxy"), Some("plan"), Some("claude-opus-4-1")));
         assert_eq!(m["_noPpmTools"], true);
         assert_eq!(m["content"], marker, "not neutralised");
-        assert!(m.get("_maxTurns").is_none() && m.get("_oneMContext").is_none());
+        assert!(m.get("_maxTurns").is_none());
+        assert_eq!(m["_oneMContext"], false, "a proxied model never gets [1m]");
         assert!(agent_request("x", Some("")).message("c").get("model").is_none());
     }
 
