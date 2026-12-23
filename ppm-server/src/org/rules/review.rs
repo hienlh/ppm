@@ -7,13 +7,15 @@ use crate::assistant::telegram::card_format::escape_hidden_characters;
 pub(crate) const STALE_RULES_CARD_NOTE: &str =
     "No longer waiting: the change was decided, replaced or edited";
 
-fn read_manager_columns(
+/// The rules columns of `table`: `manager_chats`, or `manager_project_settings` for a project without a manager.
+pub(super) fn read_manager_columns(
     db: &Connection,
+    table: &str,
     project_key: &str,
 ) -> rusqlite::Result<Option<guard::StoredRules>> {
     db.query_row(
-        "SELECT rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at
-           FROM manager_chats WHERE project_key=?",
+        &format!("SELECT rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at
+           FROM {table} WHERE project_key=?"),
         [project_key],
         |r| {
             Ok(guard::StoredRules {
@@ -33,7 +35,7 @@ pub(super) fn read_project_rules_any(
     db: &Connection,
     project_key: &str,
 ) -> Result<Option<guard::StoredRules>, Failure> {
-    let columns = read_manager_columns(db, project_key)?;
+    let columns = read_manager_columns(db, "manager_chats", project_key)?;
     if !enabled(db)? {
         return Ok(columns);
     }
