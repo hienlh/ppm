@@ -168,12 +168,26 @@ async fn session_info(s: &Server, session: &str) -> Result<(String, String, Opti
     .await
 }
 
+/// What a `browser_*` call may take once it is allowed to run (ppm/271).
+pub(super) const BROWSER_TOOL_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+
 pub(super) async fn call(
     s: &Server,
     session: &str,
     wb_setting: &Value,
     tool: &str,
     args: &Value,
+) -> Result<Value, Failure> {
+    call_within(s, session, wb_setting, tool, args, BROWSER_TOOL_BUDGET).await
+}
+
+async fn call_within(
+    s: &Server,
+    session: &str,
+    wb_setting: &Value,
+    tool: &str,
+    args: &Value,
+    budget: std::time::Duration,
 ) -> Result<Value, Failure> {
     if let Some(off) = unavailable(wb_setting) {
         return Ok(text_result(off, true));
@@ -219,101 +233,127 @@ pub(super) async fn call(
     }
     s.web_browser.touch_ai();
 
-    if let Err(err) = s.web_browser.ensure_started(s).await {
-        return Ok(text_result(
-            &format!("The browser could not do that: {}", err.message),
-            true,
-        ));
+    // Everything from here has one budget. agy's call ends at 3 minutes however long its card waited.
+    let mut deadline = tokio::time::Instant::now() + budget;
+    if let Some(by) = crate::collab::answer_by() {
+        deadline = deadline.min(by + std::time::Duration::from_secs(10));
+    }
+    // Starting Chrome runs in a task of its own: giving up the wait must not leave it half started.
+    let server = s.clone();
+    let start = tokio::spawn(async move { server.web_browser.ensure_started(&server).await });
+    match tokio::time::timeout_at(deadline, start).await {
+        Err(_) => {
+            return Ok(text_result(
+                "The browser was still starting when the call's time was up, so nothing was done on a page. Call the tool again.",
+                true,
+            ))
+        }
+        Ok(Err(e)) => return Ok(text_result(&format!("The browser could not do that: {e}"), true)),
+        Ok(Ok(Err(err))) => {
+            return Ok(text_result(
+                &format!("The browser could not do that: {}", err.message),
+                true,
+            ))
+        }
+        Ok(Ok(Ok(()))) => {}
     }
     let fresh_wb = read_wb_setting(s).await?;
     if let Some(off) = unavailable(&fresh_wb) {
         return Ok(text_result(off, true));
     }
 
-    let outcome: Result<Value, crate::web_browser::ai_control::AiActionError> = match tool {
-        "browser_open" => {
-            let Some(u) = url.filter(|u| !u.is_empty()) else {
-                return Ok(text_result("`url` is required.", true));
-            };
-            s.web_browser.ai_open(u).await.map(|t| text_result(&t, false))
-        }
-        "browser_snapshot" => s
-            .web_browser
-            .ai_snapshot()
-            .await
-            .map(|t| text_result(&t, false)),
-        "browser_screenshot" => s.web_browser.ai_screenshot().await.map(|data| {
-            json!({
-                "content": [{
-                    "type": "image",
-                    "data": data,
-                    "mimeType": "image/jpeg",
-                }]
-            })
-        }),
-        "browser_click" => {
-            let Some(r) = str_arg(args.get("ref"), 16).filter(|r| !r.is_empty()) else {
-                return Ok(text_result("`ref` is required.", true));
-            };
-            s.web_browser
-                .ai_click(r)
+    let work = async {
+        match tool {
+            "browser_open" => {
+                let Some(u) = url.filter(|u| !u.is_empty()) else {
+                    return Ok(text_result("`url` is required.", true));
+                };
+                s.web_browser.ai_open(u).await.map(|t| text_result(&t, false))
+            }
+            "browser_snapshot" => s
+                .web_browser
+                .ai_snapshot()
                 .await
-                .map(|t| text_result(&t, false))
-        }
-        "browser_type" => {
-            let Some(text) = str_arg(args.get("text"), 64 * 1024) else {
-                return Ok(text_result("`text` is required.", true));
-            };
-            let ref_opt = str_arg(args.get("ref"), 16).filter(|r| !r.is_empty());
-            let submit = args.get("submit") == Some(&Value::Bool(true));
-            s.web_browser
-                .ai_type(text, ref_opt, submit)
+                .map(|t| text_result(&t, false)),
+            "browser_screenshot" => s.web_browser.ai_screenshot().await.map(|data| {
+                json!({
+                    "content": [{
+                        "type": "image",
+                        "data": data,
+                        "mimeType": "image/jpeg",
+                    }]
+                })
+            }),
+            "browser_click" => {
+                let Some(r) = str_arg(args.get("ref"), 16).filter(|r| !r.is_empty()) else {
+                    return Ok(text_result("`ref` is required.", true));
+                };
+                s.web_browser
+                    .ai_click(r)
+                    .await
+                    .map(|t| text_result(&t, false))
+            }
+            "browser_type" => {
+                let Some(text) = str_arg(args.get("text"), 64 * 1024) else {
+                    return Ok(text_result("`text` is required.", true));
+                };
+                let ref_opt = str_arg(args.get("ref"), 16).filter(|r| !r.is_empty());
+                let submit = args.get("submit") == Some(&Value::Bool(true));
+                s.web_browser
+                    .ai_type(text, ref_opt, submit)
+                    .await
+                    .map(|t| text_result(&t, false))
+            }
+            "browser_press" => {
+                let Some(key) = str_arg(args.get("key"), 32).filter(|k| !k.is_empty()) else {
+                    return Ok(text_result("`key` is required.", true));
+                };
+                s.web_browser
+                    .ai_press(key)
+                    .await
+                    .map(|t| text_result(&t, false))
+            }
+            "browser_scroll" => {
+                let dy = args
+                    .get("dy")
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.clamp(-10_000.0, 10_000.0))
+                    .unwrap_or(600.0);
+                s.web_browser
+                    .ai_scroll(dy)
+                    .await
+                    .map(|t| text_result(&t, false))
+            }
+            "browser_back" => s
+                .web_browser
+                .ai_back()
                 .await
-                .map(|t| text_result(&t, false))
+                .map(|t| text_result(&t, false)),
+            "browser_wait" => {
+                let ms = args
+                    .get("ms")
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(2000.0);
+                let text = str_arg(args.get("text"), 500);
+                s.web_browser
+                    .ai_wait_for(text, ms)
+                    .await
+                    .map(|t| text_result(&t, false))
+            }
+            _ => return Ok(text_result(&format!("Unknown tool: {tool}"), true)),
         }
-        "browser_press" => {
-            let Some(key) = str_arg(args.get("key"), 32).filter(|k| !k.is_empty()) else {
-                return Ok(text_result("`key` is required.", true));
-            };
-            s.web_browser
-                .ai_press(key)
-                .await
-                .map(|t| text_result(&t, false))
-        }
-        "browser_scroll" => {
-            let dy = args
-                .get("dy")
-                .and_then(Value::as_f64)
-                .filter(|n| n.is_finite())
-                .map(|n| n.clamp(-10_000.0, 10_000.0))
-                .unwrap_or(600.0);
-            s.web_browser
-                .ai_scroll(dy)
-                .await
-                .map(|t| text_result(&t, false))
-        }
-        "browser_back" => s
-            .web_browser
-            .ai_back()
-            .await
-            .map(|t| text_result(&t, false)),
-        "browser_wait" => {
-            let ms = args
-                .get("ms")
-                .and_then(Value::as_f64)
-                .filter(|n| n.is_finite())
-                .unwrap_or(2000.0);
-            let text = str_arg(args.get("text"), 500);
-            s.web_browser
-                .ai_wait_for(text, ms)
-                .await
-                .map(|t| text_result(&t, false))
-        }
-        _ => return Ok(text_result(&format!("Unknown tool: {tool}"), true)),
     };
+    let outcome: Result<Value, crate::web_browser::ai_control::AiActionError> =
+        crate::web_browser::cdp::AI_DEADLINE.scope(deadline, work).await;
 
     match outcome {
         Ok(val) => Ok(val),
+        Err(err) if tokio::time::Instant::now() >= deadline => Ok(text_result(
+            &format!("The browser did not finish in the call's time: {}", err.message()),
+            true,
+        )),
         Err(err) => Ok(text_result(&err.message(), true)),
     }
 }
