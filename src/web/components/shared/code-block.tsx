@@ -26,14 +26,17 @@ const CAP = { desktop: 20, phone: 14 } as const;
 const choices = new Map<string, { expanded: boolean; wrap: boolean }>();
 const MAX_CHOICES = 100;
 
-function useChoice(key: string) {
+function useChoice(key: string, streaming: boolean) {
   const [choice, setChoice] = useState(() => choices.get(key) ?? { expanded: false, wrap: false });
   useEffect(() => {
+    // The key holds the block's text: written while it streams, every delta would leave an entry
+    // behind and push other blocks' choices out.
+    if (streaming) return;
     choices.delete(key);
     if (!choice.expanded && !choice.wrap) return;
     choices.set(key, choice);
     if (choices.size > MAX_CHOICES) choices.delete(choices.keys().next().value!);
-  }, [key, choice]);
+  }, [key, choice, streaming]);
   return [choice, setChoice] as const;
 }
 
@@ -70,7 +73,7 @@ export function CodeBlock({ code, info, streaming, canRun, canSend }: {
   const lines = shown.split("\n").length;
   const long = lines > CAP.desktop ? "all" : lines > CAP.phone ? "phone" : undefined;
 
-  const [{ expanded, wrap }, setChoice] = useChoice(`${tabId ?? ""}\0${info ?? ""}\0${shown}`);
+  const [{ expanded, wrap }, setChoice] = useChoice(`${tabId ?? ""}\0${info ?? ""}\0${shown}`, streaming);
   const html = useShikiHtml(shown, lang || undefined, !streaming && !diff, true);
   const htmlProp = useMemo(() => (html ? { __html: html } : null), [html]);
   const blockRun = useCodeBlockRun(projectName);
@@ -90,7 +93,7 @@ export function CodeBlock({ code, info, streaming, canRun, canSend }: {
   useEffect(() => {
     const pre = bodyRef.current?.querySelector("pre");
     return pre ? watchSize(pre, measure) : undefined;
-  }, [htmlProp]);
+  }, [htmlProp, diff]);
 
   // A folded block that is being written follows its last line.
   useLayoutEffect(() => {
@@ -163,7 +166,7 @@ export function CodeBlock({ code, info, streaming, canRun, canSend }: {
       </div>
 
       {long && (
-        <button type="button" className={`code-block-more ${long === "phone" ? "md:hidden" : ""}`} aria-expanded={expanded} onClick={toggleExpanded}>
+        <button type="button" className={`code-block-more ${long === "phone" ? "md:!hidden" : ""}`} aria-expanded={expanded} onClick={toggleExpanded}>
           {expanded ? <ChevronUp className="size-[15px]" /> : <ChevronDown className="size-[15px]" />}
           {expanded ? "Show less" : wrap ? "Show all" : (
             <>

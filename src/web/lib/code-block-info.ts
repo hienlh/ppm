@@ -29,8 +29,11 @@ const isFilePath = (s: string): boolean => FILE_EXT_RE.test(s) && !GLOB_CHARS_RE
 
 /** The file a diff's own headers name: the new side, or the old one for a deleted file. */
 function diffFile(code: string): string | undefined {
-  const named = (re: RegExp) => code.match(re)?.[1]?.replace(/^[ab]\//, "");
-  for (const path of [named(/^\+\+\+ ([^\t\n]+)/m), named(/^--- ([^\t\n]+)/m), named(/^diff --git \S+ (\S+)/m)]) {
+  // `--- ` directly above `+++ `, as `diffRows` reads them: alone, either is a changed line.
+  const pair = code.match(/^--- ([^\t\n]+)[^\n]*\n\+\+\+ ([^\t\n]+)/m);
+  const git = code.match(/^diff --git \S+ (\S+)/m);
+  for (const named of [pair?.[2], pair?.[1], git?.[1]]) {
+    const path = named?.replace(/^[ab]\//, "");
     if (path && path !== "/dev/null") return path;
   }
   return undefined;
